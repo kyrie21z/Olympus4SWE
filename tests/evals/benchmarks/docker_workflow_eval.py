@@ -69,10 +69,18 @@ DEFAULT_INSTRUCTION_CONTAINER_PATH = "/tmp/olympus-instruction.txt"
 DEFAULT_HILLCLIMB_CONTAINER_PATH = "/tmp/olympus-hillclimb-config.json"
 DEFAULT_ARCHIVE_CONTAINER_PATH = "/tmp/olympus-src.tar.gz"
 DEFAULT_HOST_UV_CONTAINER_PATH = "/opt/olympus-host-bin/uv"
+DEFAULT_HOST_PI_BIN_DIR_CONTAINER_PATH = "/opt/olympus-host-pi/bin"
+DEFAULT_HOST_PI_INSTALL_DIR_CONTAINER_PATH = "/opt/olympus-host-pi/install"
+DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH = "/opt/olympus-host-node/bin"
+DEFAULT_PI_BUNDLE_CONTAINER_PATH = "/tmp/olympus-pi-bundle.tar.gz"
+DEFAULT_PI_WRAPPER_CONTAINER_PATH = "/tmp/olympus-pi/bin/pi"
+DEFAULT_PI_PACKAGE = "@mariozechner/pi-coding-agent"
 DEFAULT_AGENT_PGID_FILE = "/tmp/olympus-agent.pgid"
 DEFAULT_REWARD_PATH = "/logs/verifier/reward.txt"
 
 _NODE_TRACE_MARKER = "# OLYMPUS_NODE_TRACE"
+_DRIVERS_USED_MARKER = "# OLYMPUS_DRIVERS_USED"
+_PI_PROVISION_MARKER = "# OLYMPUS_PI_PROVISION"
 _PATCH_CAPTURE_MARKER = "# OLYMPUS_PATCH_CAPTURE"
 _UNTRACKED_DIFF_MAX_FILES = 64
 _TRACE_MAX_EVENTS = 80
@@ -303,21 +311,112 @@ def _uv_python_dir_has_313(py_dir: Path) -> bool:
     return False
 
 
-def _arm_uses_opencode(arm: WorkflowArmSpec) -> bool:
-    for drv in (arm.stage_driver, arm.worker_driver, arm.reviewer_driver):
-        if (drv or "").strip().lower().startswith("opencode"):
-            return True
-    driver_flags = {"--stage-driver", "--worker-driver", "--reviewer-driver"}
+def _arm_driver_specs(arm: WorkflowArmSpec) -> tuple[str, str, str, list[str]]:
+    """Return effective (stage, worker, reviewer, extra_role_specs) for an arm."""
+    stage = (arm.stage_driver or "auto").strip()
+    worker = (arm.worker_driver or "auto").strip()
+    reviewer = (arm.reviewer_driver or "auto").strip()
+    extra_specs: list[str] = []
     extras = arm.extra_cli_args
     for idx, token in enumerate(extras):
-        if token in driver_flags and idx + 1 < len(extras):
-            if extras[idx + 1].strip().lower().startswith("opencode"):
-                return True
-        elif "=" in token:
-            flag, val = token.split("=", 1)
-            if flag in driver_flags and val.strip().lower().startswith("opencode"):
-                return True
+        flag, eq, val = token.partition("=")
+        if not eq and idx + 1 < len(extras):
+            val = extras[idx + 1]
+        if flag == "--stage-driver" and (eq or idx + 1 < len(extras)):
+            stage = val.strip()
+        elif flag == "--worker-driver" and (eq or idx + 1 < len(extras)):
+            worker = val.strip()
+        elif flag == "--reviewer-driver" and (eq or idx + 1 < len(extras)):
+            reviewer = val.strip()
+        elif flag == "--role-driver" and (eq or idx + 1 < len(extras)):
+            _, _, role_spec = val.partition("=")
+            if role_spec.strip():
+                extra_specs.append(role_spec.strip())
+    return stage, worker, reviewer, extra_specs
+
+
+def _arm_uses_opencode(arm: WorkflowArmSpec) -> bool:
+    stage, worker, reviewer, extra_specs = _arm_driver_specs(arm)
+    for spec in (stage, worker, reviewer, *extra_specs):
+        if spec.lower().partition("@")[0].strip() == "opencode":
+            return True
     return False
+
+
+def _arm_needs_pi(arm: WorkflowArmSpec) -> bool:
+    """Return True whenever any arm role resolves to ``pi`` or ``auto``."""
+    stage, worker, reviewer, extra_specs = _arm_driver_specs(arm)
+    for spec in (stage, worker, reviewer, *extra_specs):
+        name = spec.lower().partition("@")[0].strip()
+        if name in ("", "auto", "pi"):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class HostPiLayout:
+    """Validated read-only host Pi + Node layout safe to bind-mount into Docker."""
+
+    pi_bin_dir: Path
+    pi_exec_name: str
+    node_bin_dir: Path
+    pi_install_dir: Path | None = None
+
+
+def discover_host_pi_layout(
+    *,
+    pi_bin: Path | None = None,
+    node_bin: Path | None = None,
+) -> HostPiLayout | None:
+    """Discover a host Pi launcher and Node bin dir without exposing ``~/.pi/agent`` secrets."""
+    candidate_pi: Path | None = None
+    if pi_bin is not None:
+        expanded = pi_bin.expanduser()
+        if expanded.is_file():
+            candidate_pi = expanded.resolve()
+    else:
+        found = shutil.which("pi")
+        if found:
+            resolved = Path(found).expanduser().resolve()
+            if resolved.is_file():
+                candidate_pi = resolved
+        if candidate_pi is None:
+            managed = Path.home() / ".pi" / "agent" / "bin" / "pi"
+            if managed.is_file():
+                candidate_pi = managed.resolve()
+    if candidate_pi is None:
+        return None
+
+    pi_bin_dir = candidate_pi.parent
+    pi_agent_dir = pi_bin_dir.parent
+    install_dir: Path | None = None
+    if (pi_agent_dir / "install" / "current-version").is_file():
+        install_dir = (pi_agent_dir / "install").resolve()
+
+    candidate_node: Path | None = None
+    if node_bin is not None:
+        expanded_node = node_bin.expanduser()
+        if expanded_node.is_file():
+            candidate_node = expanded_node.resolve()
+    else:
+        pi_node = Path.home() / ".local" / "share" / "pi-node" / "current" / "bin" / "node"
+        if pi_node.is_file():
+            candidate_node = pi_node.resolve()
+        else:
+            found_node = shutil.which("node")
+            if found_node:
+                resolved_node = Path(found_node).expanduser().resolve()
+                if resolved_node.is_file():
+                    candidate_node = resolved_node
+    if candidate_node is None:
+        return None
+
+    return HostPiLayout(
+        pi_bin_dir=pi_bin_dir,
+        pi_exec_name=candidate_pi.name,
+        node_bin_dir=candidate_node.parent,
+        pi_install_dir=install_dir,
+    )
 
 
 def _task_content_digest(task: DockerBenchmarkTask) -> str:
@@ -462,6 +561,15 @@ class WorkflowArmSpec:
     hillclimb_config: str | None = None
     extra_cli_args: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        stage, worker, reviewer, extra_specs = _arm_driver_specs(self)
+        for spec in (stage, worker, reviewer, *extra_specs):
+            if spec.lower().partition("@")[0].strip() == "native":
+                raise ValueError(
+                    "Custom native coding agent has been removed; configure an external driver "
+                    "('auto', 'pi', or 'opencode')."
+                )
+
     @classmethod
     def parse(
         cls,
@@ -521,6 +629,10 @@ class EvalRunOptions:
     uv_cache_dir: Path | None = None
     uv_python_dir: Path | None = None
     uv_bin: Path | None = None
+    host_pi_layout: HostPiLayout | None = None
+    pi_bundle: Path | None = None
+    pi_package: str = DEFAULT_PI_PACKAGE
+    install_pi_fallback: bool = True
     forward_host_proxy: bool = True
     allow_unsandboxed_repro: bool = True
     opencode_bin: Path | None = None
@@ -566,6 +678,7 @@ class TrialResult:
     artifact_dir: str
     trial_fingerprint: str = ""
     patch_status: str = "ok"
+    drivers_used: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -607,6 +720,7 @@ class TrialResult:
             artifact_dir=str(payload.get("artifact_dir") or ""),
             trial_fingerprint=str(payload.get("trial_fingerprint") or ""),
             patch_status=str(payload.get("patch_status") or "ok"),
+            drivers_used=[str(item) for item in payload.get("drivers_used") or []],
         )
 
 
@@ -795,6 +909,70 @@ def parse_node_trace_stdout(stdout: str | None) -> list[dict[str, Any]]:
     return []
 
 
+def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
+    """Build a stdlib-only command extracting distinct coding agent drivers from ``olympus.db``."""
+    script = "\n".join(
+        [
+            "import json, re, sqlite3, sys",
+            "db_path, run_id = sys.argv[1], sys.argv[2]",
+            "conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)",
+            "try:",
+            "    if run_id:",
+            "        rows = conn.execute(",
+            "            'SELECT payload_json FROM events WHERE run_id = ?', (run_id,)",
+            "        ).fetchall()",
+            "    else:",
+            "        rows = conn.execute('SELECT payload_json FROM events').fetchall()",
+            "finally:",
+            "    conn.close()",
+            "found = set()",
+            "purpose_re = re.compile(r'^([a-z0-9_-]+)_(?:step|structured)_\\d+$')",
+            "for (raw,) in rows:",
+            "    try:",
+            "        data = json.loads(raw) if raw else {}",
+            "    except Exception:",
+            "        continue",
+            "    if not isinstance(data, dict):",
+            "        continue",
+            "    for key in ('driver_name', 'driver', 'driver_spec'):",
+            "        val = data.get(key)",
+            "        if isinstance(val, str) and val.strip():",
+            "            name = val.strip().partition('@')[0].strip().lower()",
+            "            if name:",
+            "                found.add(name)",
+            "    purpose = data.get('purpose')",
+            "    if isinstance(purpose, str):",
+            "        m = purpose_re.match(purpose.strip().lower())",
+            "        if m:",
+            "            found.add(m.group(1))",
+            "print(json.dumps(sorted(found)))",
+        ]
+    )
+    return (
+        f"{_DRIVERS_USED_MARKER}\n"
+        f"if [ -f {shlex.quote(db_path)} ]; then "
+        "PY=$(command -v python3 || command -v python || true); "
+        'if [ -n "$PY" ]; then '
+        f'"$PY" -c {shlex.quote(script)} '
+        f"{shlex.quote(db_path)} {shlex.quote(run_id or '')}; "
+        "fi; fi"
+    )
+
+
+def parse_drivers_used_stdout(stdout: str | None) -> list[str]:
+    if not stdout or not stdout.strip():
+        return []
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("["):
+            continue
+        with suppress(json.JSONDecodeError):
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                return sorted({str(item).strip().lower() for item in parsed if str(item).strip()})
+    return []
+
+
 def build_patch_capture_command(
     repo_dir: str,
     base_sha: str,
@@ -898,6 +1076,7 @@ def build_session_start_command(
     instruction_path: str = DEFAULT_INSTRUCTION_CONTAINER_PATH,
     hillclimb_config_container_path: str | None = None,
     pgid_file: str | None = DEFAULT_AGENT_PGID_FILE,
+    pi_bin: str | None = None,
 ) -> str:
     """Build the ``olympus session start`` shell command for one workflow arm."""
     args: list[str] = [
@@ -927,6 +1106,8 @@ def build_session_start_command(
         args.extend(arm.extra_cli_args)
     joined = shlex.join(args)
     prefix_parts = ["set -o pipefail"]
+    if pi_bin:
+        prefix_parts.append(f"export OLYMPUS_PI_BIN={shlex.quote(pi_bin)}")
     if pgid_file:
         quoted_pgid = shlex.quote(pgid_file)
         prefix_parts.append(f"rm -f {quoted_pgid}")
@@ -1375,6 +1556,14 @@ class DockerWorkflowEvaluator:
         source_digest: str,
         image: str,
     ) -> str:
+        host_pi_version = ""
+        if self.options.host_pi_layout is not None and self.options.pi_bundle is None:
+            install_dir = self.options.host_pi_layout.pi_install_dir
+            if install_dir is not None:
+                ver_file = install_dir / "current-version"
+                with suppress(OSError):
+                    if ver_file.is_file():
+                        host_pi_version = ver_file.read_text(encoding="utf-8").strip()
         payload = {
             "task_id": task.task_id,
             "task_digest": _task_content_digest(task),
@@ -1385,6 +1574,18 @@ class DockerWorkflowEvaluator:
             "hillclimb_digest": _hillclimb_content_digest(task, arm),
             "allow_unsandboxed_repro": self.options.allow_unsandboxed_repro,
             "host_uv_enabled": bool(self.options.uv_bin and self.options.uv_bin.is_file()),
+            "arm_needs_pi": _arm_needs_pi(arm),
+            "host_pi_enabled": (
+                self.options.host_pi_layout is not None and self.options.pi_bundle is None
+            ),
+            "host_pi_version": host_pi_version,
+            "pi_bundle_digest": (
+                _file_sha256(self.options.pi_bundle)
+                if (self.options.pi_bundle and self.options.pi_bundle.is_file())
+                else ""
+            ),
+            "pi_package": self.options.pi_package,
+            "install_pi_fallback": self.options.install_pi_fallback,
             "extra_envs_digest": hashlib.sha256(
                 json.dumps(dict(self.options.extra_envs), sort_keys=True, ensure_ascii=True).encode(
                     "utf-8"
@@ -1493,6 +1694,148 @@ class DockerWorkflowEvaluator:
                 return line
         return "olympus"
 
+    async def _provision_pi(self, container: DockerWorkflowContainer) -> str:
+        """Ensure a working external Pi CLI exists inside ``container`` and return its path."""
+        host_layout = self.options.host_pi_layout
+        host_pi_exec = (
+            f"{DEFAULT_HOST_PI_BIN_DIR_CONTAINER_PATH}/{host_layout.pi_exec_name}"
+            if host_layout is not None
+            else ""
+        )
+        has_bundle = self.options.pi_bundle is not None
+        if has_bundle:
+            bundle_path = self.options.pi_bundle.expanduser().resolve()  # type: ignore[union-attr]
+            if not bundle_path.is_file():
+                raise FileNotFoundError(f"Pi bundle not found: {bundle_path}")
+            await container.copy_host_path(
+                bundle_path,
+                DEFAULT_PI_BUNDLE_CONTAINER_PATH,
+            )
+
+        lines: list[str] = [
+            _PI_PROVISION_MARKER,
+            "set -eu",
+            'PI_BIN=""',
+        ]
+        if has_bundle:
+            q_bundle = shlex.quote(DEFAULT_PI_BUNDLE_CONTAINER_PATH)
+            lines.extend(
+                [
+                    "PI_DIR=/opt/olympus-pi",
+                    'if ! mkdir -p "$PI_DIR" 2>/dev/null || [ ! -w "$PI_DIR" ]; then '
+                    'PI_DIR=/tmp/olympus-pi; mkdir -p "$PI_DIR"; fi',
+                    f'tar -xzf {q_bundle} -C "$PI_DIR"',
+                    f"rm -f {q_bundle}",
+                    'PI_BIN="$PI_DIR/bin/pi"',
+                    'chmod 755 "$PI_BIN"',
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    # 1. Reuse a working pre-installed Pi CLI in the image if present.
+                    'if command -v pi >/dev/null 2>&1 && pi --version >/dev/null 2>&1 '
+                    '&& pi --help 2>&1 | grep -q -- "--mode"; then',
+                    "  PI_BIN=$(command -v pi)",
+                ]
+            )
+            if host_layout is not None:
+                q_node = shlex.quote(DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH)
+                q_pi = shlex.quote(host_pi_exec)
+                q_wrap = shlex.quote(DEFAULT_PI_WRAPPER_CONTAINER_PATH)
+                lines.extend(
+                    [
+                        # 2. Probe read-only mounted host Node + Pi (glibc-safe check).
+                        f'elif PATH={q_node}:"$PATH" node --version >/dev/null 2>&1 '
+                        f'&& PATH={q_node}:"$PATH" {q_pi} --version >/dev/null 2>&1 '
+                        f'&& PATH={q_node}:"$PATH" {q_pi} --help 2>&1 | grep -q -- "--mode"; then',
+                        f'  mkdir -p "$(dirname {q_wrap})"',
+                        f'  printf \'#!/bin/sh\\nexport PATH="%s:$PATH"\\nexec "%s" "$@"\\n\' '
+                        f"{q_node} {q_pi} > {q_wrap}",
+                        f"  chmod 755 {q_wrap}",
+                        f"  PI_BIN={q_wrap}",
+                    ]
+                )
+            if self.options.install_pi_fallback:
+                pkg = shlex.quote(self.options.pi_package)
+                lines.extend(
+                    [
+                        "else",
+                        "  PI_DIR=/opt/olympus-pi",
+                        '  if ! mkdir -p "$PI_DIR" 2>/dev/null || [ ! -w "$PI_DIR" ]; then '
+                        'PI_DIR=/tmp/olympus-pi; mkdir -p "$PI_DIR"; fi',
+                        '  NODE_BIN=""',
+                        '  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 '
+                        "&& node -e \"const [a,b]=process.versions.node.split('.').map(Number); "
+                        'process.exit(a>22||(a===22&&b>=19)?0:1)" >/dev/null 2>&1; then',
+                        '    NODE_BIN=$(dirname "$(command -v node)")',
+                        "  elif command -v curl >/dev/null 2>&1; then",
+                        "    ARCH=$(uname -m)",
+                        '    case "$ARCH" in x86_64|amd64) NARCH=x64;; '
+                        'aarch64|arm64) NARCH=arm64;; '
+                        '*) echo "unsupported arch: $ARCH" >&2; exit 1;; esac',
+                        '    NODE_DIR="$PI_DIR/node"',
+                        '    mkdir -p "$NODE_DIR"',
+                        "    curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors "
+                        '"https://nodejs.org/dist/v22.21.1/node-v22.21.1-linux-${NARCH}.tar.gz" '
+                        "-o /tmp/olympus-node.tar.gz",
+                        '    tar -xzf /tmp/olympus-node.tar.gz -C "$NODE_DIR" '
+                        "--strip-components=1",
+                        "    rm -f /tmp/olympus-node.tar.gz",
+                        '    NODE_BIN="$NODE_DIR/bin"',
+                        "  else",
+                        '    echo "no compatible host Pi, bundle, or curl/node available" >&2',
+                        "    exit 1",
+                        "  fi",
+                        '  PATH="$NODE_BIN:$PATH" npm install -g --ignore-scripts '
+                        f'--prefix "$PI_DIR" {pkg} >/dev/null',
+                        '  WRAP="$PI_DIR/bin/pi-olympus"',
+                        '  printf \'#!/bin/sh\\nexport PATH="%s:$PATH"\\n'
+                        'exec "%s/bin/pi" "$@"\\n\' "$NODE_BIN" "$PI_DIR" > "$WRAP"',
+                        '  chmod 755 "$WRAP"',
+                        '  PI_BIN="$WRAP"',
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        "else",
+                        '  echo "Pi CLI unavailable and install_pi_fallback disabled" >&2',
+                        "  exit 1",
+                    ]
+                )
+            lines.append("fi")
+        lines.extend(
+            [
+                'if [ -w /usr/local/bin ] && [ -x "$PI_BIN" ] && '
+                '[ "$PI_BIN" != "/usr/local/bin/pi" ]; then',
+                '  ln -sf "$PI_BIN" /usr/local/bin/pi',
+                "fi",
+                '"$PI_BIN" --version >/dev/null',
+                'echo "OLYMPUS_PI_BIN=$PI_BIN"',
+            ]
+        )
+        outcome = await container.exec(
+            "\n".join(lines),
+            timeout=self.options.setup_timeout_sec,
+            shell="/bin/sh",
+        )
+        if outcome.exit_code != 0:
+            combined = "\n".join(
+                part for part in (outcome.stderr.strip(), outcome.stdout.strip()) if part
+            )
+            detail = _tail(_redact_text(combined, self._known_secrets)) or "(no output)"
+            raise RuntimeError(
+                f"failed to provision Pi CLI in container (exit={outcome.exit_code}): {detail}"
+            )
+        for line in reversed(outcome.stdout.splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("OLYMPUS_PI_BIN="):
+                resolved = stripped.split("=", 1)[1].strip()
+                if resolved:
+                    return resolved
+        raise RuntimeError("Pi provisioning succeeded without reporting OLYMPUS_PI_BIN")
+
     async def _prepare_hillclimb_config(
         self,
         container: DockerWorkflowContainer,
@@ -1539,6 +1882,7 @@ class DockerWorkflowEvaluator:
         fingerprint = ""
         usage: dict[str, Any] = zero_token_usage()
         node_trace: list[dict[str, Any]] = []
+        drivers_used: list[str] = []
         patch_lines = 0
         patch_files: list[str] = []
         patch_status = "not_captured"
@@ -1595,7 +1939,20 @@ class DockerWorkflowEvaluator:
                         continue
                     proxy_val = os.environ.get(proxy_key)
                     if proxy_val:
+                        if proxy_key.lower() == "no_proxy":
+                            items = [p.strip() for p in proxy_val.split(",") if p.strip()]
+                            for local_entry in ("127.0.0.1", "localhost"):
+                                if local_entry not in items:
+                                    items.append(local_entry)
+                            proxy_val = ",".join(items)
                         envs[proxy_key] = proxy_val
+                if any(
+                    k in envs for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+                ):
+                    if "NO_PROXY" not in envs and "no_proxy" not in explicit_lower:
+                        envs["NO_PROXY"] = "127.0.0.1,localhost"
+                    if "no_proxy" not in envs and "no_proxy" not in explicit_lower:
+                        envs["no_proxy"] = "127.0.0.1,localhost"
             envs.update(dict(self.options.extra_envs))
             if self.options.providers_file and self.options.providers_file.is_file():
                 mounts.append(
@@ -1627,6 +1984,36 @@ class DockerWorkflowEvaluator:
             ):
                 opencode_host = self.options.opencode_bin.expanduser().resolve()
                 mounts.append((opencode_host, "/usr/local/bin/opencode", True))
+            arm_needs_pi = _arm_needs_pi(arm)
+            if (
+                arm_needs_pi
+                and self.options.pi_bundle is None
+                and self.options.host_pi_layout is not None
+            ):
+                layout = self.options.host_pi_layout
+                if layout.pi_bin_dir.is_dir() and layout.node_bin_dir.is_dir():
+                    mounts.append(
+                        (
+                            layout.pi_bin_dir.expanduser().resolve(),
+                            DEFAULT_HOST_PI_BIN_DIR_CONTAINER_PATH,
+                            True,
+                        )
+                    )
+                    mounts.append(
+                        (
+                            layout.node_bin_dir.expanduser().resolve(),
+                            DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH,
+                            True,
+                        )
+                    )
+                    if layout.pi_install_dir and layout.pi_install_dir.is_dir():
+                        mounts.append(
+                            (
+                                layout.pi_install_dir.expanduser().resolve(),
+                                DEFAULT_HOST_PI_INSTALL_DIR_CONTAINER_PATH,
+                                True,
+                            )
+                        )
 
             container = await DockerWorkflowContainer.create(
                 image=image,
@@ -1636,6 +2023,9 @@ class DockerWorkflowEvaluator:
                 cli=self.cli,
             )
             olympus_bin = await self._install_olympus(container, archive_path)
+            pi_bin: str | None = None
+            if arm_needs_pi:
+                pi_bin = await self._provision_pi(container)
             workspace = await self._discover_workspace(container)
 
             quoted_state = shlex.quote(DEFAULT_STATE_DIR)
@@ -1686,6 +2076,7 @@ class DockerWorkflowEvaluator:
                 instruction_path=DEFAULT_INSTRUCTION_CONTAINER_PATH,
                 hillclimb_config_container_path=hillclimb_path,
                 pgid_file=DEFAULT_AGENT_PGID_FILE,
+                pi_bin=pi_bin,
             )
             agent_start = time.monotonic()
             agent_res = await container.exec(
@@ -1758,6 +2149,12 @@ class DockerWorkflowEvaluator:
                 trial_dir / "node_trace.json",
                 json.dumps(node_trace, indent=2, ensure_ascii=False) + "\n",
             )
+            drivers_res = await container.exec(
+                build_drivers_used_command(db_path, run_id or None),
+                timeout=20,
+                shell="/bin/sh",
+            )
+            drivers_used = parse_drivers_used_stdout(drivers_res.stdout)
 
             if termination_confirmed:
                 patch_res = await container.exec(
@@ -1928,6 +2325,7 @@ class DockerWorkflowEvaluator:
                 artifact_dir=str(trial_dir),
                 trial_fingerprint=fingerprint,
                 patch_status=patch_status,
+                drivers_used=drivers_used,
             )
         except Exception as exc:
             log.error(
@@ -1971,6 +2369,7 @@ class DockerWorkflowEvaluator:
                 artifact_dir=str(trial_dir),
                 trial_fingerprint=fingerprint,
                 patch_status=patch_status,
+                drivers_used=drivers_used,
             )
         finally:
             if container is not None and not self.options.keep_containers:
@@ -2028,11 +2427,13 @@ def summarize_scorecard(
         costs = [r.estimated_cost for r in arm_rows if r.estimated_cost is not None]
         currencies = {r.cost_currency for r in arm_rows if r.cost_currency}
         failures = dict(Counter(r.failure_category for r in arm_rows))
+        drivers_used = sorted({d for r in arm_rows for d in r.drivers_used if d})
 
         denom = input_tokens + cache_read
         arm_summaries[arm] = {
             "workflow": arm_rows[0].workflow if arm_rows else arm,
             "model": arm_rows[0].model if arm_rows else "",
+            "drivers_used": drivers_used,
             "total": total,
             "valid_trials": len(valid_rows),
             "infra_or_verifier_errors": total - len(valid_rows),
@@ -2144,14 +2545,15 @@ def render_scorecard_markdown(scorecard: Mapping[str, Any]) -> str:
         "## Arm Summary",
         "",
         (
-            "| Arm | Workflow | Model | Resolve Rate (Valid) | Avg Tokens (Med) "
+            "| Arm | Workflow | Drivers | Model | Resolve Rate (Valid) | Avg Tokens (Med) "
             "| Cache Hit | Avg Agent (s) | Avg Verifier (s) | Avg Setup (s) "
             "| Est. Cost | Failures |"
         ),
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for arm in arms:
         s = summaries[arm]
+        drivers_str = ", ".join(s.get("drivers_used") or []) or "-"
         rate = (
             f"{s['resolved']}/{s['total']} ({s['resolve_rate'] * 100:.1f}%; "
             f"valid {s['valid_trials']})"
@@ -2167,7 +2569,8 @@ def render_scorecard_markdown(scorecard: Mapping[str, Any]) -> str:
             f"{k}:{v}" for k, v in sorted(s["failure_breakdown"].items()) if k != "passed"
         ) or "-"
         lines.append(
-            f"| `{arm}` | `{s['workflow']}` | `{s['model'] or '-'}` | {rate} | {tok} | "
+            f"| `{arm}` | `{s['workflow']}` | `{drivers_str}` | `{s['model'] or '-'}` "
+            f"| {rate} | {tok} | "
             f"{cache} | {s['avg_agent_sec']:.1f} | {s['avg_verifier_sec']:.1f} "
             f"| {s['avg_setup_sec']:.1f} | {cost_str} | {fail_str} |"
         )
@@ -2394,6 +2797,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Host opencode binary mounted into containers when using an opencode driver.",
     )
     parser.add_argument(
+        "--pi-bin",
+        type=Path,
+        default=None,
+        help="Host Pi launcher binary mounted read-only into containers when using Pi.",
+    )
+    parser.add_argument(
+        "--node-bin",
+        type=Path,
+        default=None,
+        help="Host Node binary mounted read-only alongside host Pi.",
+    )
+    parser.add_argument(
+        "--no-host-pi",
+        action="store_true",
+        help="Disable mounting host Pi and Node into containers (use --pi-bundle or fallback).",
+    )
+    parser.add_argument(
+        "--pi-bundle",
+        type=Path,
+        default=None,
+        help="Optional prebuilt Pi .tar.gz bundle uploaded into containers.",
+    )
+    parser.add_argument(
+        "--pi-package",
+        default=DEFAULT_PI_PACKAGE,
+        help=f"Fallback npm package for Pi install (default: {DEFAULT_PI_PACKAGE}).",
+    )
+    parser.add_argument(
         "--agent-timeout",
         type=float,
         default=None,
@@ -2531,6 +2962,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if opencode_raw and opencode_raw.expanduser().is_file()
         else None
     )
+    host_pi_layout = (
+        None
+        if args.no_host_pi
+        else discover_host_pi_layout(pi_bin=args.pi_bin, node_bin=args.node_bin)
+    )
+    pi_bundle: Path | None = None
+    if args.pi_bundle is not None:
+        candidate_bundle = args.pi_bundle.expanduser().resolve()
+        if not candidate_bundle.is_file():
+            raise FileNotFoundError(f"Pi bundle not found: {candidate_bundle}")
+        pi_bundle = candidate_bundle
     options = EvalRunOptions(
         output_dir=args.output_dir.expanduser().resolve(),
         providers_file=providers_file,
@@ -2538,6 +2980,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         uv_cache_dir=uv_cache_dir,
         uv_python_dir=uv_python_dir,
         uv_bin=uv_bin,
+        host_pi_layout=host_pi_layout,
+        pi_bundle=pi_bundle,
+        pi_package=args.pi_package,
         forward_host_proxy=not args.no_forward_proxy,
         allow_unsandboxed_repro=not args.disallow_unsandboxed_repro,
         opencode_bin=opencode_bin,

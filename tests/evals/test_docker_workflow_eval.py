@@ -836,3 +836,48 @@ def test_redacts_access_token_in_structure_and_password_in_patch_and_preserves_t
     assert "credentials_redacted" in res.patch_status
     saved_patch = (Path(res.artifact_dir) / "final.patch").read_text(encoding="utf-8")
     assert "my_secret_pw" not in saved_patch
+
+
+def test_r3_edge_cases_quoted_secret_dash_fallback_and_cancel_before_start(
+    tmp_path: Path,
+) -> None:
+    quoted_patch = '+password="synthetic passphrase"\n'
+    redacted = _redact_text(quoted_patch)
+    assert "synthetic passphrase" not in redacted
+    assert 'password="<REDACTED>"' in redacted
+
+    # Dash fallback without python must still succeed even if killed child is a zombie.
+    pgid_file = tmp_path / "agent_dash.pgid"
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", f'printf "%s\\n" "$$" > {pgid_file}; sleep 30 & wait'],
+        start_new_session=True,
+    )
+    try:
+        for _ in range(40):
+            if pgid_file.is_file() and pgid_file.read_text().strip():
+                break
+            subprocess.run(["sleep", "0.05"], check=False)
+        term_cmd = build_terminate_pgid_command(str(pgid_file)).replace(
+            "command -v python3 || command -v python", "false"
+        )
+        res = subprocess.run(["/bin/sh", "-c", term_cmd], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert "TERMINATED" in res.stdout
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=3)
+
+    # Cancelling create() immediately (before docker run starts) must not hang.
+    def _dummy_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    async def _cancel_immediately() -> None:
+        task = asyncio.create_task(
+            DockerWorkflowContainer.create(image="img:1", cli=DockerCli(runner=_dummy_runner))
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_cancel_immediately())

@@ -82,7 +82,7 @@ _JSON_SECRET_RE = re.compile(
 _BEARER_SECRET_RE = re.compile(r"(?i)(authorization\s*[:=]\s*['\"]?bearer\s+)([^\s'\",}]+)")
 _KV_SECRET_RE = re.compile(
     r"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\b"
-    r"\s*[:=]\s*)(['\"]?)([^\s'\",}]+)\2"
+    r"\s*[:=]\s*)(?:\"([^\"]+)\"|'([^']+)'|([^\s'\",}]+))"
 )
 _PROVIDER_TOKEN_RE = re.compile(r"\b(?:sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,})\b")
 _RETRYABLE_CATEGORIES = frozenset({"infra_error", "verifier_error", "verifier_timeout"})
@@ -142,6 +142,15 @@ def extract_known_secrets(
     return tuple(deduped)
 
 
+def _replace_kv_secret(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    if match.group(2) is not None:
+        return f'{prefix}"<REDACTED>"'
+    if match.group(3) is not None:
+        return f"{prefix}'<REDACTED>'"
+    return f"{prefix}<REDACTED>"
+
+
 def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     redacted = text
     for secret in secrets:
@@ -149,7 +158,7 @@ def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
             redacted = redacted.replace(secret, "<REDACTED>")
     redacted = _JSON_SECRET_RE.sub(r"\1<REDACTED>\3", redacted)
     redacted = _BEARER_SECRET_RE.sub(r"\1<REDACTED>", redacted)
-    redacted = _KV_SECRET_RE.sub(r"\1\2<REDACTED>\2", redacted)
+    redacted = _KV_SECRET_RE.sub(_replace_kv_secret, redacted)
     redacted = _PROVIDER_TOKEN_RE.sub("<REDACTED>", redacted)
     return redacted
 
@@ -959,6 +968,22 @@ def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> st
             "sleep 0.5",
             'kill -KILL -"$PGID" "$PGID" 2>/dev/null || true',
             "sleep 0.5",
+            "if [ -d /proc ]; then",
+            "  ALIVE=0",
+            "  for _st in /proc/[0-9]*/stat; do",
+            '    [ -r "$_st" ] || continue',
+            '    _pid=${_st#/proc/}; _pid=${_pid%/stat}',
+            '    _line=$(cat "$_st" 2>/dev/null) || continue',
+            '    _rest=${_line##*) }',
+            '    set -- $_rest',
+            '    _state=$1; _pgrp=$3',
+            '    if [ "$_pid" = "$PGID" ] || [ "$_pgrp" = "$PGID" ]; then',
+            '      case "$_state" in Z|X|x) ;; *) ALIVE=1; break ;; esac',
+            "    fi",
+            "  done",
+            '  if [ "$ALIVE" -eq 0 ]; then echo TERMINATED; exit 0; fi',
+            "  echo STILL_ALIVE; exit 1",
+            "fi",
             'if ! kill -0 -"$PGID" 2>/dev/null && ! kill -0 "$PGID" 2>/dev/null; then',
             "  echo TERMINATED; exit 0",
             "fi",
@@ -1115,9 +1140,16 @@ class DockerWorkflowContainer:
             args.extend(["--env-file", env_file])
         args.extend(["--entrypoint", "/bin/sh", image, "-c", "sleep infinity"])
 
+        state_lock = threading.Lock()
+        state = {"started": False, "cancelled": False}
         run_done = threading.Event()
 
-        def _run_sync() -> subprocess.CompletedProcess[str]:
+        def _run_sync() -> subprocess.CompletedProcess[str] | None:
+            with state_lock:
+                if state["cancelled"]:
+                    run_done.set()
+                    return None
+                state["started"] = True
             try:
                 return docker.run(args, timeout=180)
             finally:
@@ -1127,13 +1159,17 @@ class DockerWorkflowContainer:
         try:
             proc = await run_task
         except BaseException:
-            while not run_done.is_set():
-                try:
-                    await asyncio.shield(asyncio.to_thread(run_done.wait, 0.2))
-                except asyncio.CancelledError:
-                    continue
-                except BaseException:
-                    break
+            with state_lock:
+                state["cancelled"] = True
+                should_wait = state["started"]
+            if should_wait:
+                while not run_done.is_set():
+                    try:
+                        await asyncio.shield(asyncio.to_thread(run_done.wait, 0.2))
+                    except asyncio.CancelledError:
+                        continue
+                    except BaseException:
+                        break
             await cls._force_remove_by_name(docker, container)
             raise
         finally:
@@ -1141,12 +1177,10 @@ class DockerWorkflowContainer:
                 with suppress(OSError):
                     os.unlink(env_file)
 
-        if proc.returncode != 0:
+        if proc is None or proc.returncode != 0:
             await cls._force_remove_by_name(docker, container)
-            raise RuntimeError(
-                f"docker run failed for {image!r}: "
-                f"{(proc.stderr or proc.stdout or '').strip()[-1200:]}"
-            )
+            detail = (proc.stderr or proc.stdout or "").strip()[-1200:] if proc else "cancelled"
+            raise RuntimeError(f"docker run failed for {image!r}: {detail}")
 
         instance = cls(name=container, image=image, cli=docker)
         try:
@@ -1700,6 +1734,14 @@ class DockerWorkflowEvaluator:
                 verifier_timed_out = (
                     verifier_res.exit_code == 124 and "timed out" in verifier_res.stderr.lower()
                 )
+                verifier_tail = _redact_text(
+                    _tail(
+                        f"{verifier_res.stdout}\n{verifier_res.stderr}",
+                        max_lines=18,
+                        max_chars=1000,
+                    ),
+                    self._known_secrets,
+                )
                 verifier_log = (
                     f"exit_code={verifier_res.exit_code}\n"
                     f"--- STDOUT ---\n{verifier_res.stdout}\n"
@@ -1708,14 +1750,6 @@ class DockerWorkflowEvaluator:
                 _atomic_write_text(
                     trial_dir / "verifier.log",
                     _redact_text(verifier_log, self._known_secrets),
-                )
-                verifier_tail = _redact_text(
-                    _tail(
-                        f"{verifier_res.stdout}\n{verifier_res.stderr}",
-                        max_lines=18,
-                        max_chars=1000,
-                    ),
-                    self._known_secrets,
                 )
                 if verifier_timed_out:
                     verifier_status = "timeout"

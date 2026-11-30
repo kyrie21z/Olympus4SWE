@@ -53,6 +53,9 @@ from tests.evals.benchmarks.local_docker_judge import (
     _write_env_file,
     task_docker_image,
 )
+from tests.evals.benchmarks.local_docker_judge import (
+    _slug as _judge_slug,
+)
 from tests.evals.benchmarks.token_usage import (
     build_budget_settled_command,
     merge_token_usage,
@@ -712,6 +715,7 @@ class EvalRunOptions:
     verifier_timeout_override_sec: float | None = None
     setup_timeout_sec: float = 300.0
     build_missing_images: bool = True
+    rebuild_images: bool = False
     resume: bool = True
     retry_infra_errors: bool = True
     keep_containers: bool = False
@@ -1624,6 +1628,10 @@ class DockerWorkflowEvaluator:
         self.cli = cli or DockerCli()
         self._archive_path: Path | None = None
         self._archive_sha256: str | None = None
+        self._image_lock = threading.Lock()
+        self._image_tag_locks: dict[str, threading.Lock] = {}
+        self._resolved_images: dict[tuple[str, str], tuple[str, str]] = {}
+        self._rebuilt_tags: set[str] = set()
         self._known_secrets = extract_known_secrets(
             providers_file=options.providers_file,
             extra_envs=options.extra_envs,
@@ -1711,6 +1719,75 @@ class DockerWorkflowEvaluator:
             resolved["no_proxy"] = combined
         return resolved
 
+    def _inspect_local_image_id(self, image_ref: str) -> str:
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc = self.cli.run(
+                ["image", "inspect", "--format", "{{.Id}}", image_ref],
+                timeout=20,
+            )
+            if proc.returncode == 0:
+                image_id = (proc.stdout or "").strip()
+                if image_id:
+                    return image_id
+        return ""
+
+    def _resolve_task_image(self, task: DockerBenchmarkTask) -> tuple[str, str]:
+        """Resolve task image, reusing an already-built local tag unless rebuilding."""
+        configured = (task.docker_image or "").strip()
+        resolved_dir = task.task_dir.expanduser().resolve()
+        if not configured:
+            task_toml = resolved_dir / "task.toml"
+            if task_toml.is_file():
+                with suppress(OSError, tomllib.TOMLDecodeError):
+                    config = tomllib.loads(task_toml.read_text(encoding="utf-8"))
+                    toml_image = (config.get("environment") or {}).get("docker_image")
+                    if isinstance(toml_image, str) and toml_image.strip():
+                        configured = toml_image.strip()
+        if configured:
+            cache_key = (str(resolved_dir), f"configured:{configured}")
+            with self._image_lock:
+                cached = self._resolved_images.get(cache_key)
+                if cached is not None:
+                    return cached
+            resolved = (configured, self._inspect_local_image_id(configured))
+            with self._image_lock:
+                self._resolved_images[cache_key] = resolved
+            return resolved
+        dockerfile_path = resolved_dir / "environment" / "Dockerfile"
+        local_tag = f"olympus-judge-{_judge_slug(resolved_dir.name)}:local"
+        cache_key = (str(resolved_dir), f"local:{local_tag}")
+        with self._image_lock:
+            cached = self._resolved_images.get(cache_key)
+            if cached is not None:
+                return cached
+            tag_lock = self._image_tag_locks.setdefault(local_tag, threading.Lock())
+        with tag_lock:
+            with self._image_lock:
+                cached = self._resolved_images.get(cache_key)
+                if cached is not None:
+                    return cached
+                already_rebuilt = local_tag in self._rebuilt_tags
+            should_reuse = (not self.options.rebuild_images) or already_rebuilt
+            if should_reuse and dockerfile_path.is_file():
+                existing_id = self._inspect_local_image_id(local_tag)
+                if existing_id:
+                    resolved = (local_tag, existing_id)
+                    with self._image_lock:
+                        self._resolved_images[cache_key] = resolved
+                    return resolved
+            image = task_docker_image(
+                resolved_dir,
+                image=None,
+                build=self.options.build_missing_images,
+                cli=self.cli,
+            )
+            resolved = (image, self._inspect_local_image_id(image))
+            with self._image_lock:
+                if self.options.rebuild_images:
+                    self._rebuilt_tags.add(local_tag)
+                self._resolved_images[cache_key] = resolved
+            return resolved
+
     def _trial_fingerprint(
         self,
         task: DockerBenchmarkTask,
@@ -1718,6 +1795,7 @@ class DockerWorkflowEvaluator:
         *,
         source_digest: str,
         image: str,
+        image_id: str = "",
     ) -> str:
         host_pi_version = ""
         host_pi_paths: dict[str, str] = {}
@@ -1743,6 +1821,12 @@ class DockerWorkflowEvaluator:
             "task_id": task.task_id,
             "task_digest": _task_content_digest(task),
             "image": image,
+            "image_id": image_id,
+            "dockerfile_digest": (
+                _file_sha256(task.task_dir / "environment" / "Dockerfile")
+                if (task.task_dir / "environment" / "Dockerfile").is_file()
+                else ""
+            ),
             "source_digest": source_digest,
             "providers_digest": _providers_config_digest(self.options.providers_file),
             "effective_model": self._resolve_effective_model(arm),
@@ -2091,15 +2175,9 @@ class DockerWorkflowEvaluator:
 
         try:
             archive_path, source_digest = self._ensure_source_archive()
-            image = await asyncio.to_thread(
-                task_docker_image,
-                task.task_dir,
-                image=task.docker_image,
-                build=self.options.build_missing_images,
-                cli=self.cli,
-            )
+            image, image_id = await asyncio.to_thread(self._resolve_task_image, task)
             fingerprint = self._trial_fingerprint(
-                task, arm, source_digest=source_digest, image=image
+                task, arm, source_digest=source_digest, image=image, image_id=image_id
             )
             if self.options.resume and result_path.is_file():
                 with suppress(OSError, json.JSONDecodeError, KeyError, ValueError):
@@ -3057,6 +3135,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Re-run trials even when result.json already exists.",
     )
     parser.add_argument(
+        "--rebuild-images",
+        action="store_true",
+        help="Force docker build even when olympus-judge-<task>:local already exists.",
+    )
+    parser.add_argument(
         "--keep-containers",
         action="store_true",
         help="Do not remove containers after completion (for debugging).",
@@ -3191,6 +3274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         opencode_bin=opencode_bin,
         agent_timeout_override_sec=args.agent_timeout,
         verifier_timeout_override_sec=args.verifier_timeout,
+        rebuild_images=args.rebuild_images,
         resume=not args.no_resume,
         keep_containers=args.keep_containers,
         pricing_by_model=load_key_ledger_pricing(),

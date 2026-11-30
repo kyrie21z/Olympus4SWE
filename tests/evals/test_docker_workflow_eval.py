@@ -21,6 +21,7 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     _last_trace_node,
     _redact_structure,
     _redact_text,
+    build_arg_parser,
     build_node_trace_command,
     build_patch_capture_command,
     build_session_start_command,
@@ -1507,3 +1508,143 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     res_pi = asyncio.run(ev_auto.run_trial(task, explicit_pi_arm))
     assert res_pi.resolved is False
     assert res_pi.failure_category == "infra_error"
+
+
+def test_local_image_reuse_rebuild_flag_concurrency_and_fingerprint(tmp_path: Path) -> None:
+    """Reuse existing olympus-judge-<slug>:local unless --rebuild-images is passed."""
+    src_root = _make_source_checkout(tmp_path)
+    task_dir = tmp_path / "tasks" / "Task__Alpha_V1"
+    (task_dir / "tests").mkdir(parents=True)
+    (task_dir / "environment").mkdir(parents=True)
+    (task_dir / "instruction.md").write_text("Fix issue alpha.", encoding="utf-8")
+    (task_dir / "tests" / "test.sh").write_text("#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n")
+    (task_dir / "task.toml").write_text("[agent]\ntimeout_sec = 300\n", encoding="utf-8")
+    dockerfile = task_dir / "environment" / "Dockerfile"
+    dockerfile.write_text("FROM scratch\n# v1\n", encoding="utf-8")
+    task = discover_tasks(tmp_path / "tasks")[0]
+    assert task.docker_image is None
+    expected_tag = "olympus-judge-task__alpha_v1:local"
+
+    # 1. Existing local image is reused without invoking docker build (even if build would fail).
+    class _ImageStubRunner(_FakeDockerRunner):
+        def __init__(self, *, existing: dict[str, str], fail_build: bool = False) -> None:
+            super().__init__(
+                envelope_by_workflow={
+                    "pstack_bugfix": {"status": "completed", "run_id": "r1"},
+                    "repo_fast_patch": {"status": "completed", "run_id": "r2"},
+                },
+                reward_by_workflow={"pstack_bugfix": "1", "repo_fast_patch": "1"},
+            )
+            self.existing = dict(existing)
+            self.fail_build = fail_build
+            self.build_count = 0
+
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) >= 5 and argv[1] == "image" and argv[2] == "inspect":
+                self.calls.append(list(argv))
+                ref = argv[-1]
+                image_id = self.existing.get(ref)
+                if image_id:
+                    return subprocess.CompletedProcess(argv, 0, stdout=f"{image_id}\n", stderr="")
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="No such image")
+            if len(argv) >= 2 and argv[1] == "build":
+                self.calls.append(list(argv))
+                self.build_count += 1
+                if self.fail_build:
+                    return subprocess.CompletedProcess(
+                        argv, 1, stdout="", stderr="failed to fetch anonymous token: EOF"
+                    )
+                tag = argv[argv.index("-t") + 1]
+                self.existing[tag] = f"sha256:built-{self.build_count}"
+                return subprocess.CompletedProcess(argv, 0, stdout="built\n", stderr="")
+            return super().__call__(argv, **kwargs)
+
+    reuse_runner = _ImageStubRunner(
+        existing={expected_tag: "sha256:cached-1"},
+        fail_build=True,
+    )
+    ev_reuse = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out-reuse", source_root=src_root),
+        cli=DockerCli(runner=reuse_runner),
+    )
+    image, image_id = ev_reuse._resolve_task_image(task)
+    assert image == expected_tag
+    assert image_id == "sha256:cached-1"
+    assert reuse_runner.build_count == 0
+
+    # 2. Missing local image builds once across two arms of the same task.
+    miss_runner = _ImageStubRunner(existing={})
+    ev_miss = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out-miss", source_root=src_root),
+        cli=DockerCli(runner=miss_runner),
+    )
+    arms = [
+        WorkflowArmSpec(label="a1", workflow="pstack_bugfix"),
+        WorkflowArmSpec(label="a2", workflow="repo_fast_patch"),
+    ]
+    results = asyncio.run(ev_miss.run_matrix([task], arms, concurrency=2))
+    assert len(results) == 2
+    assert all(r.resolved for r in results)
+    assert miss_runner.build_count == 1
+
+    # 3. rebuild_images=True rebuilds once per tag across arms, and CLI parses --rebuild-images.
+    rebuild_runner = _ImageStubRunner(existing={expected_tag: "sha256:old"})
+    ev_rebuild = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-rebuild",
+            source_root=src_root,
+            rebuild_images=True,
+        ),
+        cli=DockerCli(runner=rebuild_runner),
+    )
+    img1, id1 = ev_rebuild._resolve_task_image(task)
+    img2, id2 = ev_rebuild._resolve_task_image(task)
+    assert (img1, id1) == (expected_tag, "sha256:built-1")
+    assert (img2, id2) == (expected_tag, "sha256:built-1")
+    assert rebuild_runner.build_count == 1
+    parsed = build_arg_parser().parse_args(
+        [
+            "--tasks-root",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "cli-out"),
+            "--rebuild-images",
+        ]
+    )
+    assert parsed.rebuild_images is True
+
+    # 4. task.toml docker_image overrides an existing local tag; missing Dockerfile fails.
+    toml_task_dir = _make_task(tmp_path / "toml_tasks", "Task__Alpha_V1", image="registry/img:2")
+    toml_task = DockerBenchmarkTask(
+        task_id="Task__Alpha_V1",
+        task_dir=toml_task_dir,
+        instruction="Fix",
+        docker_image=None,
+    )
+    cfg_img, _ = ev_reuse._resolve_task_image(toml_task)
+    assert cfg_img == "registry/img:2"
+
+    orphan_dir = tmp_path / "orphan_tasks" / "Task__Alpha_V1"
+    orphan_dir.mkdir(parents=True)
+    orphan_task = DockerBenchmarkTask(
+        task_id="Task__Alpha_V1",
+        task_dir=orphan_dir,
+        instruction="Fix",
+        docker_image=None,
+    )
+    with pytest.raises(FileNotFoundError):
+        ev_reuse._resolve_task_image(orphan_task)
+
+    # 5. Fingerprint invalidates when image_id or environment/Dockerfile changes.
+    fp1 = ev_reuse._trial_fingerprint(
+        task, arms[0], source_digest="src1", image=expected_tag, image_id="sha256:cached-1"
+    )
+    fp2 = ev_reuse._trial_fingerprint(
+        task, arms[0], source_digest="src1", image=expected_tag, image_id="sha256:built-2"
+    )
+    assert fp1 != fp2
+    dockerfile.write_text("FROM scratch\n# v2\n", encoding="utf-8")
+    fp3 = ev_reuse._trial_fingerprint(
+        task, arms[0], source_digest="src1", image=expected_tag, image_id="sha256:cached-1"
+    )
+    assert fp1 != fp3

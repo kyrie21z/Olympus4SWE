@@ -26,6 +26,7 @@ import shlex
 import statistics
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 import uuid
@@ -153,6 +154,12 @@ def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     return redacted
 
 
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|password|authorization|"
+    r"(?:access|auth|refresh|api|bearer|id)[_-]?token|^token$)"
+)
+
+
 def _redact_structure(value: Any, secrets: Sequence[str] = ()) -> Any:
     if isinstance(value, str):
         return _redact_text(value, secrets)
@@ -160,11 +167,7 @@ def _redact_structure(value: Any, secrets: Sequence[str] = ()) -> Any:
         out: dict[str, Any] = {}
         for k, v in value.items():
             key_str = str(k)
-            lowered = key_str.lower()
-            if isinstance(v, str) and any(
-                marker in lowered
-                for marker in ("api_key", "apikey", "secret", "password", "authorization")
-            ):
+            if isinstance(v, str) and _SENSITIVE_KEY_RE.search(key_str):
                 out[key_str] = "<REDACTED>"
             else:
                 out[key_str] = _redact_structure(v, secrets)
@@ -183,6 +186,7 @@ def _contains_credentials(text: str, secrets: Sequence[str] = ()) -> bool:
     return bool(
         _JSON_SECRET_RE.search(text)
         or _BEARER_SECRET_RE.search(text)
+        or _KV_SECRET_RE.search(text)
         or _PROVIDER_TOKEN_RE.search(text)
     )
 
@@ -220,6 +224,55 @@ def _file_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _source_tree_digest(source_root: Path) -> str:
+    root = source_root.resolve()
+    digest = hashlib.sha256()
+    for rel in ("pyproject.toml", "README.md"):
+        candidate = root / rel
+        if candidate.is_file():
+            digest.update(rel.encode("utf-8"))
+            digest.update(_file_sha256(candidate).encode("utf-8"))
+    pkg_dir = root / "src" / "olympus"
+    if pkg_dir.is_dir():
+        for file_path in sorted(p for p in pkg_dir.rglob("*") if p.is_file()):
+            parts = file_path.relative_to(root).parts
+            if any(part in {"__pycache__", ".git"} for part in parts):
+                continue
+            if file_path.suffix in {".pyc", ".pyo"}:
+                continue
+            digest.update("/".join(parts).encode("utf-8"))
+            digest.update(_file_sha256(file_path).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _providers_config_digest(providers_file: Path | None) -> str:
+    if not providers_file or not providers_file.is_file():
+        return ""
+    try:
+        parsed = json.loads(providers_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return _file_sha256(providers_file)
+    sanitized = _redact_structure(parsed)
+    encoded = json.dumps(sanitized, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _hillclimb_content_digest(task: DockerBenchmarkTask, arm: WorkflowArmSpec) -> str:
+    raw = arm.hillclimb_config
+    if raw:
+        if _is_inline_json_object(raw):
+            canonical = json.dumps(json.loads(raw), sort_keys=True, ensure_ascii=True)
+            return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        candidate = Path(raw).expanduser()
+        with suppress(OSError):
+            if candidate.is_file():
+                return _file_sha256(candidate)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    if "hillclimb" in arm.workflow and task.hillclimb_config_path is not None:
+        return _file_sha256(task.hillclimb_config_path)
+    return ""
 
 
 def _task_content_digest(task: DockerBenchmarkTask) -> str:
@@ -828,28 +881,87 @@ def build_session_start_command(
 
 
 def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> str:
-    """Terminate and wait for a timed-out in-container process group."""
+    """Terminate and wait for a timed-out in-container process group (POSIX/dash-safe)."""
     quoted = shlex.quote(pgid_file)
+    py_script = "\n".join(
+        [
+            "import errno, os, signal, sys, time",
+            "path = sys.argv[1]",
+            "if not os.path.exists(path):",
+            "    print('TERMINATED_NO_PGID')",
+            "    raise SystemExit(0)",
+            "raw = ''.join(ch for ch in open(path, encoding='utf-8').read() if ch.isdigit())",
+            "if not raw:",
+            "    print('TERMINATED_EMPTY_PGID')",
+            "    raise SystemExit(0)",
+            "pgid = int(raw)",
+            "def _alive(gid):",
+            "    if os.path.isdir('/proc'):",
+            "        for name in os.listdir('/proc'):",
+            "            if not name.isdigit():",
+            "                continue",
+            "            try:",
+            "                stat = open(f'/proc/{name}/stat', encoding='utf-8').read()",
+            "                rparen = stat.rfind(')')",
+            "                fields = stat[rparen + 2 :].split()",
+            "                state = fields[0]",
+            "                proc_pgrp = int(fields[2])",
+            "                if (int(name) == gid or proc_pgrp == gid) "
+            "and state not in ('Z', 'X', 'x'):",
+            "                    return True",
+            "            except OSError:",
+            "                continue",
+            "        return False",
+            "    for fn in (os.killpg, os.kill):",
+            "        try:",
+            "            fn(gid, 0)",
+            "            return True",
+            "        except ProcessLookupError:",
+            "            continue",
+            "        except PermissionError:",
+            "            return True",
+            "        except OSError as exc:",
+            "            if exc.errno == errno.ESRCH:",
+            "                continue",
+            "            return True",
+            "    return False",
+            "def _signal_all(gid, sig):",
+            "    for fn in (os.killpg, os.kill):",
+            "        try:",
+            "            fn(gid, sig)",
+            "        except OSError:",
+            "            pass",
+            "for sig in (signal.SIGTERM, signal.SIGKILL):",
+            "    _signal_all(pgid, sig)",
+            "    for _ in range(10):",
+            "        if not _alive(pgid):",
+            "            print('TERMINATED')",
+            "            raise SystemExit(0)",
+            "        time.sleep(0.2)",
+            "print('STILL_ALIVE')",
+            "raise SystemExit(1)",
+        ]
+    )
     return "\n".join(
         [
             "set +e",
+            'PY=$(command -v python3 || command -v python || true)',
+            'if [ -n "$PY" ]; then',
+            f'  "$PY" - {quoted} <<\'OLYMPUS_TERM_PGID_EOF\'',
+            py_script,
+            "OLYMPUS_TERM_PGID_EOF",
+            "  exit $?",
+            "fi",
             f"if [ ! -f {quoted} ]; then echo TERMINATED_NO_PGID; exit 0; fi",
             f"PGID=$(cat {quoted} 2>/dev/null | tr -dc '0-9')",
             'if [ -z "$PGID" ]; then echo TERMINATED_EMPTY_PGID; exit 0; fi',
-            'kill -TERM -- -"$PGID" "$PGID" 2>/dev/null || true',
-            "for _ in 1 2 3 4 5; do",
-            '  if ! kill -0 -- -"$PGID" 2>/dev/null && ! kill -0 "$PGID" 2>/dev/null; then',
-            "    echo TERMINATED; exit 0",
-            "  fi",
-            "  sleep 0.4",
-            "done",
-            'kill -KILL -- -"$PGID" "$PGID" 2>/dev/null || true',
-            "for _ in 1 2 3 4 5; do",
-            '  if ! kill -0 -- -"$PGID" 2>/dev/null && ! kill -0 "$PGID" 2>/dev/null; then',
-            "    echo TERMINATED; exit 0",
-            "  fi",
-            "  sleep 0.4",
-            "done",
+            'kill -TERM -"$PGID" "$PGID" 2>/dev/null || true',
+            "sleep 0.5",
+            'kill -KILL -"$PGID" "$PGID" 2>/dev/null || true',
+            "sleep 0.5",
+            'if ! kill -0 -"$PGID" 2>/dev/null && ! kill -0 "$PGID" 2>/dev/null; then',
+            "  echo TERMINATED; exit 0",
+            "fi",
             "echo STILL_ALIVE; exit 1",
         ]
     )
@@ -952,9 +1064,19 @@ class DockerWorkflowContainer:
         self._cli = cli or DockerCli()
 
     @classmethod
+    async def _await_task_uncancelled(cls, task: asyncio.Task[Any]) -> Any:
+        while not task.done():
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        return task.result()
+
+    @classmethod
     async def _force_remove_by_name(cls, docker: DockerCli, container: str) -> None:
+        rm_task = asyncio.create_task(docker.arun(["rm", "-f", container], timeout=60))
         try:
-            proc = await asyncio.shield(docker.arun(["rm", "-f", container], timeout=60))
+            proc = await cls._await_task_uncancelled(rm_task)
         except Exception as exc:
             log.warning("failed to remove container %s: %s", container, exc)
             return
@@ -993,12 +1115,25 @@ class DockerWorkflowContainer:
             args.extend(["--env-file", env_file])
         args.extend(["--entrypoint", "/bin/sh", image, "-c", "sleep infinity"])
 
-        run_task = asyncio.create_task(docker.arun(args, timeout=180))
+        run_done = threading.Event()
+
+        def _run_sync() -> subprocess.CompletedProcess[str]:
+            try:
+                return docker.run(args, timeout=180)
+            finally:
+                run_done.set()
+
+        run_task = asyncio.create_task(asyncio.to_thread(_run_sync))
         try:
             proc = await run_task
         except BaseException:
-            with suppress(BaseException):
-                await asyncio.shield(run_task)
+            while not run_done.is_set():
+                try:
+                    await asyncio.shield(asyncio.to_thread(run_done.wait, 0.2))
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
             await cls._force_remove_by_name(docker, container)
             raise
         finally:
@@ -1129,7 +1264,7 @@ class DockerWorkflowEvaluator:
             archive = self.options.output_dir / ".olympus-src.tar.gz"
             stage_source_archive(self.options.source_root, archive)
             self._archive_path = archive
-            self._archive_sha256 = _file_sha256(archive)
+            self._archive_sha256 = _source_tree_digest(self.options.source_root)
         return self._archive_path, self._archive_sha256
 
     def _trial_dir(self, task: DockerBenchmarkTask, arm: WorkflowArmSpec) -> Path:
@@ -1156,14 +1291,17 @@ class DockerWorkflowEvaluator:
         task: DockerBenchmarkTask,
         arm: WorkflowArmSpec,
         *,
-        archive_sha256: str,
+        source_digest: str,
         image: str,
     ) -> str:
         payload = {
             "task_id": task.task_id,
             "task_digest": _task_content_digest(task),
             "image": image,
-            "archive_sha256": archive_sha256,
+            "source_digest": source_digest,
+            "providers_digest": _providers_config_digest(self.options.providers_file),
+            "effective_model": self._resolve_effective_model(arm),
+            "hillclimb_digest": _hillclimb_content_digest(task, arm),
             "arm": asdict(arm),
             "agent_timeout": (
                 self.options.agent_timeout_override_sec
@@ -1312,11 +1450,12 @@ class DockerWorkflowEvaluator:
         patch_files: list[str] = []
         patch_status = "not_captured"
         run_id = ""
+        verifier_tail = ""
         effective_model = self._resolve_effective_model(arm)
         container: DockerWorkflowContainer | None = None
 
         try:
-            archive_path, archive_sha = self._ensure_source_archive()
+            archive_path, source_digest = self._ensure_source_archive()
             image = await asyncio.to_thread(
                 task_docker_image,
                 task.task_dir,
@@ -1325,7 +1464,7 @@ class DockerWorkflowEvaluator:
                 cli=self.cli,
             )
             fingerprint = self._trial_fingerprint(
-                task, arm, archive_sha256=archive_sha, image=image
+                task, arm, source_digest=source_digest, image=image
             )
             if self.options.resume and result_path.is_file():
                 with suppress(OSError, json.JSONDecodeError, KeyError, ValueError):
@@ -1471,6 +1610,8 @@ class DockerWorkflowEvaluator:
             )
 
             env_usage = normalize_token_usage(envelope.raw.get("token_usage"))
+            if env_usage is not None:
+                usage = env_usage
             db_path = f"{DEFAULT_STATE_DIR}/olympus.db"
             budget_res = await container.exec(
                 build_budget_settled_command(db_path, run_id or None),
@@ -1478,7 +1619,7 @@ class DockerWorkflowEvaluator:
                 shell="/bin/sh",
             )
             db_usage = parse_budget_settled_stdout(budget_res.stdout)
-            usage = merge_token_usage(env_usage, db_usage) or zero_token_usage()
+            usage = merge_token_usage(usage if env_usage is not None else None, db_usage) or usage
 
             trace_res = await container.exec(
                 build_node_trace_command(db_path, run_id or None),
@@ -1699,7 +1840,7 @@ class DockerWorkflowEvaluator:
                 failure_excerpt=_redact_text(
                     f"{type(exc).__name__}: {exc}", self._known_secrets
                 )[:800],
-                verifier_tail="",
+                verifier_tail=verifier_tail,
                 artifact_dir=str(trial_dir),
                 trial_fingerprint=fingerprint,
                 patch_status=patch_status,

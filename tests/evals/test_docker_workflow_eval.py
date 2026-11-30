@@ -19,10 +19,12 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     TrialResult,
     WorkflowArmSpec,
     _last_trace_node,
+    _redact_structure,
     _redact_text,
     build_node_trace_command,
     build_patch_capture_command,
     build_session_start_command,
+    build_terminate_pgid_command,
     classify_failure,
     discover_tasks,
     load_key_ledger_pricing,
@@ -672,3 +674,165 @@ pools:
         )
     ]
     assert summarize_scorecard(sample)["arm_summaries"]["pstack_bugfix"]["resolve_rate"] == 1.0
+
+
+def test_real_posix_sh_terminate_pgid_kills_process_group(tmp_path: Path) -> None:
+    pgid_file = tmp_path / "agent.pgid"
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", f'printf "%s\\n" "$$" > {pgid_file}; sleep 30 & wait'],
+        start_new_session=True,
+    )
+    try:
+        for _ in range(40):
+            if pgid_file.is_file() and pgid_file.read_text().strip():
+                break
+            subprocess.run(["sleep", "0.05"], check=False)
+        term_cmd = build_terminate_pgid_command(str(pgid_file))
+        res = subprocess.run(["/bin/sh", "-c", term_cmd], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert "TERMINATED" in res.stdout
+        assert proc.wait(timeout=3) != 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+def test_fingerprint_is_deterministic_across_instances_and_sensitive_to_configs(
+    tmp_path: Path,
+) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1")
+    source_root = _make_source_checkout(tmp_path)
+    providers = tmp_path / "providers.json"
+    providers.write_text(
+        json.dumps({"providers": [{"id": "bailian", "default": True, "default_model": "m1"}]}),
+        encoding="utf-8",
+    )
+    hc_file = tmp_path / "hc.json"
+    hc_file.write_text(json.dumps({"metric_command": "echo 1"}), encoding="utf-8")
+
+    task = DockerBenchmarkTask.from_dir(tasks_root / "t1")
+    arm = WorkflowArmSpec(
+        label="hill", workflow="pstack_hillclimb", provider="bailian", hillclimb_config=str(hc_file)
+    )
+    opts = EvalRunOptions(
+        output_dir=tmp_path / "out", source_root=source_root, providers_file=providers
+    )
+
+    ev1 = DockerWorkflowEvaluator(opts)
+    _, src1 = ev1._ensure_source_archive()
+    fp1 = ev1._trial_fingerprint(task, arm, source_digest=src1, image="img:1")
+
+    ev2 = DockerWorkflowEvaluator(opts)
+    _, src2 = ev2._ensure_source_archive()
+    fp2 = ev2._trial_fingerprint(task, arm, source_digest=src2, image="img:1")
+    assert src1 == src2
+    assert fp1 == fp2
+
+    providers.write_text(
+        json.dumps({"providers": [{"id": "bailian", "default": True, "default_model": "m2"}]}),
+        encoding="utf-8",
+    )
+    fp_model_changed = ev2._trial_fingerprint(task, arm, source_digest=src2, image="img:1")
+    assert fp_model_changed != fp1
+
+    hc_file.write_text(json.dumps({"metric_command": "echo 2"}), encoding="utf-8")
+    fp_hc_changed = ev2._trial_fingerprint(task, arm, source_digest=src2, image="img:1")
+    assert fp_hc_changed != fp_model_changed
+
+
+def test_create_waits_for_docker_run_before_rm_on_cancellation() -> None:
+    import threading
+
+    run_started = threading.Event()
+    allow_run_finish = threading.Event()
+    order: list[str] = []
+
+    def runner(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        sub = argv[1]
+        if sub == "run":
+            run_started.set()
+            allow_run_finish.wait(timeout=5)
+            order.append("run_finished")
+            return subprocess.CompletedProcess(argv, 0, stdout="cid\n", stderr="")
+        if sub == "rm":
+            order.append("rm_finished")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    async def _scenario() -> None:
+        create_task = asyncio.create_task(
+            DockerWorkflowContainer.create(image="img:1", cli=DockerCli(runner=runner))
+        )
+        await asyncio.to_thread(run_started.wait, 2)
+        create_task.cancel()
+        await asyncio.sleep(0.05)
+        allow_run_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await create_task
+
+    asyncio.run(_scenario())
+    assert order == ["run_finished", "rm_finished"]
+
+
+def test_redacts_access_token_in_structure_and_password_in_patch_and_preserves_telemetry(
+    tmp_path: Path,
+) -> None:
+    redacted_obj = _redact_structure(
+        {
+            "access_token": "tok_live_secret",
+            "token_usage": {"input_tokens": 100, "total_tokens": 142},
+            "nested": [{"auth_token": "another_secret"}],
+        }
+    )
+    assert redacted_obj["access_token"] == "<REDACTED>"
+    assert redacted_obj["nested"][0]["auth_token"] == "<REDACTED>"
+    assert redacted_obj["token_usage"]["total_tokens"] == 142
+
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1")
+    source_root = _make_source_checkout(tmp_path)
+
+    class _PostFailRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "exec" and "/logs/verifier/reward.txt" in argv[-1]:
+                raise RuntimeError("reward exec dropped")
+            return super().__call__(argv, **kwargs)
+
+    runner = _PostFailRunner(
+        envelope_by_workflow={
+            "pstack_bugfix": {
+                "run_id": "r1",
+                "status": "completed",
+                "token_usage": {"llm_calls": 1, "input_tokens": 30, "output_tokens": 12},
+            }
+        },
+        reward_by_workflow={"pstack_bugfix": "0"},
+        patch_by_workflow={
+            "pstack_bugfix": "diff --git a/a.py b/a.py\n+password=my_secret_pw\n",
+        },
+    )
+    ev = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out", source_root=source_root),
+        cli=DockerCli(runner=runner),
+    )
+    res = asyncio.run(
+        ev.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t1"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res.failure_category == "infra_error"
+    assert res.token_usage["total_tokens"] == 42
+    assert "AssertionError" in res.verifier_tail
+    assert "credentials_redacted" in res.patch_status
+    saved_patch = (Path(res.artifact_dir) / "final.patch").read_text(encoding="utf-8")
+    assert "my_secret_pw" not in saved_patch

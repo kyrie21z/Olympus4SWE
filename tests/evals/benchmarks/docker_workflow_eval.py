@@ -311,27 +311,32 @@ def _uv_python_dir_has_313(py_dir: Path) -> bool:
     return False
 
 
-def _parse_role_drivers_env(extra_envs: Mapping[str, str] | None) -> list[str]:
+def _parse_role_drivers_env(extra_envs: Mapping[str, str] | None) -> dict[str, str]:
     if not extra_envs:
-        return []
+        return {}
     raw = str(extra_envs.get("OLYMPUS_ROLE_DRIVERS") or "").strip()
     if not raw:
-        return []
+        return {}
     with suppress(json.JSONDecodeError, TypeError, ValueError):
         parsed = json.loads(raw)
         if isinstance(parsed, Mapping):
-            return [str(v).strip() for v in parsed.values() if isinstance(v, str) and v.strip()]
-    return []
+            normalized: dict[str, str] = {}
+            for k, v in parsed.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                    normalized[k.strip().lower()] = v.strip()
+            return normalized
+    return {}
 
 
 def _arm_driver_specs(
     arm: WorkflowArmSpec,
     extra_envs: Mapping[str, str] | None = None,
 ) -> tuple[str, str, str, list[str]]:
-    """Return effective (stage, worker, reviewer, role_driver_specs) for an arm."""
-    stage = (arm.stage_driver or "auto").strip()
-    worker = (arm.worker_driver or "auto").strip()
-    reviewer = (arm.reviewer_driver or "auto").strip()
+    """Return effective (stage, worker, reviewer, role_driver_specs) matching runtime precedence."""
+    env_map = extra_envs or {}
+    stage = (arm.stage_driver or env_map.get("OLYMPUS_STAGE_DRIVER") or "auto").strip()
+    worker = (arm.worker_driver or env_map.get("OLYMPUS_WORKER_DRIVER") or "auto").strip()
+    reviewer = (arm.reviewer_driver or env_map.get("OLYMPUS_REVIEWER_DRIVER") or "auto").strip()
     extras = arm.extra_cli_args
     for idx, token in enumerate(extras):
         flag, eq, val = token.partition("=")
@@ -343,7 +348,7 @@ def _arm_driver_specs(
             worker = val.strip()
         elif flag == "--reviewer-driver" and (eq or idx + 1 < len(extras)):
             reviewer = val.strip()
-    role_specs = _parse_role_drivers_env(extra_envs)
+    role_specs = list(_parse_role_drivers_env(extra_envs).values())
     return stage, worker, reviewer, role_specs
 
 
@@ -385,11 +390,32 @@ def _arm_needs_pi(
 
 
 def _dir_exposes_pi_secrets(directory: Path) -> bool:
-    """Reject mounting directories that contain Pi credentials/sessions or the user's home."""
+    """Reject mounting directories that contain or enclose Pi credentials/sessions."""
     resolved = directory.expanduser().resolve()
-    if resolved == Path.home().resolve() or resolved == Path("/"):
+    home = Path.home().resolve()
+    if resolved == home or resolved == Path("/"):
         return True
-    return (resolved / "auth.json").exists() or (resolved / "sessions").exists()
+    pi_agent_root = (home / ".pi" / "agent").resolve()
+    with suppress(ValueError):
+        pi_agent_root.relative_to(resolved)
+        return True
+    # Bounded depth walk (skipping node_modules/.git) catches nested agent/auth.json & sessions/.
+    queue: list[tuple[Path, int]] = [(resolved, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        with suppress(OSError):
+            for entry in cur.iterdir():
+                name = entry.name
+                if name in ("auth.json", "sessions"):
+                    return True
+                if (
+                    depth < 3
+                    and entry.is_dir()
+                    and not entry.is_symlink()
+                    and name not in ("node_modules", ".git", "releases", "staging")
+                ):
+                    queue.append((entry, depth + 1))
+    return False
 
 
 @dataclass(frozen=True)
@@ -956,7 +982,7 @@ def parse_node_trace_stdout(stdout: str | None) -> list[dict[str, Any]]:
 
 
 def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
-    """Build a stdlib-only command extracting distinct coding agent drivers from ``olympus.db``."""
+    """Build a stdlib-only command extracting executed coding agent drivers from ``olympus.db``."""
     script = "\n".join(
         [
             "import json, re, sqlite3, sys",
@@ -965,24 +991,52 @@ def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
             "try:",
             "    if run_id:",
             "        rows = conn.execute(",
-            "            'SELECT event_type, payload_json FROM events WHERE run_id = ?', (run_id,)",
+            "            'SELECT event_type, actor, payload_json FROM events WHERE run_id = ?'",
+            "            ' ORDER BY event_seq ASC', (run_id,)",
             "        ).fetchall()",
             "    else:",
-            "        rows = conn.execute('SELECT event_type, payload_json FROM events').fetchall()",
+            "        rows = conn.execute(",
+            "            'SELECT event_type, actor, payload_json FROM events'",
+            "            ' ORDER BY event_seq ASC'",
+            "        ).fetchall()",
             "finally:",
             "    conn.close()",
             "found = set()",
+            "reserved_by_actor = {}",
+            "dispatched_by_actor = {}",
+            "settled_actors = set()",
             "purpose_re = re.compile(r'^([a-z0-9_-]+)_(?:step|structured)_\\d+$')",
-            "for etype, raw in rows:",
-            "    if etype in ('budget.reserved', 'budget.released'):",
-            "        continue",
+            "for etype, actor, raw in rows:",
             "    try:",
             "        data = json.loads(raw) if raw else {}",
             "    except Exception:",
             "        continue",
             "    if not isinstance(data, dict):",
             "        continue",
-            "    for key in ('driver_name', 'driver', 'driver_spec'):",
+            "    actor_key = str(actor or '')",
+            "    if etype == 'budget.reserved':",
+            "        purpose = data.get('purpose')",
+            "        if isinstance(purpose, str):",
+            "            m = purpose_re.match(purpose.strip().lower())",
+            "            if m:",
+            "                reserved_by_actor.setdefault(actor_key, set()).add(m.group(1))",
+            "        continue",
+            "    if etype == 'budget.released':",
+            "        continue",
+            "    if etype.endswith('.role_dispatched'):",
+            "        val = data.get('driver_spec')",
+            "        if isinstance(val, str) and val.strip():",
+            "            name = val.strip().partition('@')[0].strip().lower()",
+            "            if name:",
+            "                dispatched_by_actor.setdefault(actor_key, set()).add(name)",
+            "        continue",
+            "    if etype == 'budget.settled':",
+            "        if not data.get('unknown'):",
+            "            settled_actors.add(actor_key)",
+            "    elif etype.startswith('agent.') "
+            "or etype in ('turn.receipt', 'budget.external_usage'):",
+            "        settled_actors.add(actor_key)",
+            "    for key in ('driver_name', 'driver'):",
             "        val = data.get(key)",
             "        if isinstance(val, str) and val.strip():",
             "            name = val.strip().partition('@')[0].strip().lower()",
@@ -993,6 +1047,12 @@ def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
             "        m = purpose_re.match(purpose.strip().lower())",
             "        if m:",
             "            found.add(m.group(1))",
+            "for actor_key in settled_actors:",
+            "    found.update(reserved_by_actor.get(actor_key, ()))",
+            "    found.update(dispatched_by_actor.get(actor_key, ()))",
+            "if settled_actors and not found:",
+            "    for drivers in dispatched_by_actor.values():",
+            "        found.update(drivers)",
             "print(json.dumps(sorted(found)))",
         ]
     )
@@ -1608,21 +1668,28 @@ class DockerWorkflowEvaluator:
             proxy_val = os.environ.get(proxy_key)
             if proxy_val:
                 resolved[proxy_key] = proxy_val
-        if "no_proxy" not in explicit_lower:
-            merged_no_proxy: list[str] = []
+        merged_no_proxy: list[str] = []
+        if "no_proxy" in explicit_lower:
+            for k, v in self.options.extra_envs.items():
+                if k.lower() == "no_proxy":
+                    for item in str(v).split(","):
+                        cleaned = item.strip()
+                        if cleaned and cleaned not in merged_no_proxy:
+                            merged_no_proxy.append(cleaned)
+        else:
             for key in ("NO_PROXY", "no_proxy"):
                 raw = os.environ.get(key) or ""
                 for item in raw.split(","):
                     cleaned = item.strip()
                     if cleaned and cleaned not in merged_no_proxy:
                         merged_no_proxy.append(cleaned)
-            if resolved or merged_no_proxy:
-                for local_entry in ("127.0.0.1", "localhost"):
-                    if local_entry not in merged_no_proxy:
-                        merged_no_proxy.append(local_entry)
-                combined = ",".join(merged_no_proxy)
-                resolved["NO_PROXY"] = combined
-                resolved["no_proxy"] = combined
+        if resolved or merged_no_proxy:
+            for local_entry in ("127.0.0.1", "localhost"):
+                if local_entry not in merged_no_proxy:
+                    merged_no_proxy.append(local_entry)
+            combined = ",".join(merged_no_proxy)
+            resolved["NO_PROXY"] = combined
+            resolved["no_proxy"] = combined
         return resolved
 
     def _trial_fingerprint(
@@ -1667,6 +1734,11 @@ class DockerWorkflowEvaluator:
                 json.dumps(proxy_envs, sort_keys=True, ensure_ascii=True).encode("utf-8")
             ).hexdigest(),
             "host_uv_enabled": bool(self.options.uv_bin and self.options.uv_bin.is_file()),
+            "opencode_bin": (
+                str(self.options.opencode_bin.expanduser().resolve())
+                if (self.options.opencode_bin and self.options.opencode_bin.is_file())
+                else ""
+            ),
             "arm_needs_pi": _arm_needs_pi(arm, self.options.extra_envs),
             "arm_requires_pi": _arm_requires_pi(arm, self.options.extra_envs),
             "host_pi_enabled": (
@@ -1816,8 +1888,8 @@ class DockerWorkflowEvaluator:
             '  [ -x "$cand" ] || return 1',
             '  "$cand" --version >/dev/null 2>&1 || return 1',
             '  help_out=$("$cand" --help 2>&1) || return 1',
-            '  printf "%s\\n" "$help_out" | grep -q -- "--mode" || return 1',
-            '  printf "%s\\n" "$help_out" | grep -q "json" || return 1',
+            '  printf "%s\\n" "$help_out" | grep -E -- "--mode" '
+            "| grep -Eq '(^|[^[:alnum:]_.-])json([^[:alnum:]_.-]|$)' || return 1",
             "}",
         ]
         if has_bundle:
@@ -2032,8 +2104,12 @@ class DockerWorkflowEvaluator:
             }
             if self.options.allow_unsandboxed_repro:
                 envs["OLYMPUS_ALLOW_UNSANDBOXED_REPRO"] = "1"
-            envs.update(self._resolved_proxy_envs())
+            proxy_envs = self._resolved_proxy_envs()
+            envs.update(proxy_envs)
             envs.update(dict(self.options.extra_envs))
+            if "NO_PROXY" in proxy_envs and "no_proxy" in proxy_envs:
+                envs["NO_PROXY"] = proxy_envs["NO_PROXY"]
+                envs["no_proxy"] = proxy_envs["no_proxy"]
             if self.options.providers_file and self.options.providers_file.is_file():
                 mounts.append(
                     (
@@ -2127,6 +2203,8 @@ class DockerWorkflowEvaluator:
                     )
                     if oc_probe.exit_code != 0:
                         raise
+                    # Disable any incompatible PATH `pi` so runtime `auto` selects opencode.
+                    pi_bin = "/nonexistent/olympus-pi-disabled"
                     log.warning(
                         "Pi CLI provisioning failed for auto arm %s; falling back to container "
                         "opencode",

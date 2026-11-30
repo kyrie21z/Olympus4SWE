@@ -1181,35 +1181,48 @@ def test_host_pi_mount_provisioning_fingerprint_and_drivers_used(tmp_path: Path)
     fp_bumped = evaluator._trial_fingerprint(task, arm, source_digest="abc", image="img:1")
     assert fp_bumped != fp_with_host
 
-    # 4. Real SQLite drivers_used extraction ignores budget.reserved + renders Drivers column.
+    # 4. Real SQLite drivers_used extraction ignores unsettled reservations & unexecuted
+    # dispatches, while counting settled OpenCode reservations and executed Pi turns.
     db_file = tmp_path / "olympus.db"
     conn = sqlite3.connect(db_file)
-    conn.execute("CREATE TABLE events (run_id TEXT, event_type TEXT, payload_json TEXT)")
     conn.execute(
-        "INSERT INTO events VALUES (?, ?, ?)",
-        ("r1", "craft.role_dispatched", json.dumps({"driver_spec": "pi@demo-model"})),
+        "CREATE TABLE events (event_seq INTEGER, run_id TEXT, event_type TEXT, "
+        "actor TEXT, payload_json TEXT)"
     )
     conn.execute(
-        "INSERT INTO events VALUES (?, ?, ?)",
-        ("r1", "budget.reserved", json.dumps({"purpose": "opencode_step_1"})),
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (1, "r1", "craft.role_dispatched", "craft:builder", json.dumps({"driver_spec": "pi@m"})),
     )
     conn.execute(
-        "INSERT INTO events VALUES (?, ?, ?)",
-        ("r1", "budget.settled", json.dumps({"purpose": "pi_step_1"})),
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (2, "r1", "budget.reserved", "hephaestus:T1", json.dumps({"purpose": "opencode_step_1"})),
     )
     conn.execute(
-        "INSERT INTO events VALUES (?, ?, ?)",
-        ("r-other", "craft.role_dispatched", json.dumps({"driver_name": "other_run_driver"})),
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (3, "r1", "budget.settled", "craft:builder", json.dumps({"purpose": "pi_step_1"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (4, "r-unexec", "craft.role_dispatched", "craft:b", json.dumps({"driver_spec": "pi@m"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (5, "r-oc", "budget.reserved", "hephaestus:T1", json.dumps({"purpose": "opencode_step_1"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (6, "r-oc", "budget.settled", "hephaestus:T1", json.dumps({"used": 1})),
     )
     conn.commit()
     conn.close()
-    proc = subprocess.run(
-        ["/bin/sh", "-c", build_drivers_used_command(str(db_file), "r1")],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert parse_drivers_used_stdout(proc.stdout) == ["pi"]
+    for rid, expected in (("r1", ["pi"]), ("r-unexec", []), ("r-oc", ["opencode"])):
+        proc = subprocess.run(
+            ["/bin/sh", "-c", build_drivers_used_command(str(db_file), rid)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert parse_drivers_used_stdout(proc.stdout) == expected
 
     scorecard = summarize_scorecard([res], arm_order=["pstack_bugfix"], task_order=["t1"])
     assert scorecard["arm_summaries"]["pstack_bugfix"]["drivers_used"] == ["pi"]
@@ -1241,8 +1254,16 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     safe_node.write_text("#!/bin/sh\necho v24\n", encoding="utf-8")
     safe_node.chmod(0o755)
     assert discover_host_pi_layout(pi_bin=unsafe_pi, node_bin=safe_node) is None
+    # Ancestor directory enclosing agent/auth.json + agent/sessions/ is also rejected.
+    nested_root = tmp_path / "dot-pi"
+    (nested_root / "agent" / "sessions").mkdir(parents=True)
+    (nested_root / "agent" / "auth.json").write_text('{"k":"v"}', encoding="utf-8")
+    nested_pi = nested_root / "pi"
+    nested_pi.write_text("#!/bin/sh\necho 1.0\n", encoding="utf-8")
+    nested_pi.chmod(0o755)
+    assert discover_host_pi_layout(pi_bin=nested_pi, node_bin=safe_node) is None
 
-    # 2. OLYMPUS_ROLE_DRIVERS requesting pi makes _arm_needs_pi / _arm_requires_pi True.
+    # 2. OLYMPUS_ROLE_DRIVERS normalization + OLYMPUS_WORKER_DRIVER=pi parity.
     oc_arm = WorkflowArmSpec(
         label="oc-only",
         workflow="pstack_bugfix",
@@ -1254,6 +1275,13 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     assert _arm_needs_pi(oc_arm) is False
     assert _arm_needs_pi(oc_arm, role_env) is True
     assert _arm_requires_pi(oc_arm, role_env) is True
+    overridden_role_env = {"OLYMPUS_ROLE_DRIVERS": '{"builder": "pi", " BUILDER ": "opencode"}'}
+    assert _arm_requires_pi(oc_arm, overridden_role_env) is False
+    assert _arm_needs_pi(oc_arm, overridden_role_env) is False
+    assert _arm_requires_pi(
+        WorkflowArmSpec(label="auto-arm", workflow="pstack_bugfix"),
+        {"OLYMPUS_WORKER_DRIVER": "pi"},
+    ) is True
 
     # 3. Uppercase-only NO_PROXY propagates identically to NO_PROXY & no_proxy + affects fp.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
@@ -1284,6 +1312,33 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
         EvalRunOptions(output_dir=tmp_path / "o2", source_root=src_root, forward_host_proxy=False)
     )
     assert ev_no_proxy._trial_fingerprint(task, arm, source_digest="s1", image="img:1") != fp_b
+    # Explicit NO_PROXY in extra_envs still gets both cases + loopback entries.
+    ev_explicit_np = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "o-np",
+            source_root=src_root,
+            forward_host_proxy=True,
+            extra_envs={"NO_PROXY": "custom.local"},
+        )
+    )
+    np_resolved = ev_explicit_np._resolved_proxy_envs()
+    assert np_resolved["NO_PROXY"] == "custom.local,127.0.0.1,localhost"
+    assert np_resolved["no_proxy"] == "custom.local,127.0.0.1,localhost"
+    # Swapping opencode_bin alters fingerprint.
+    oc_a = tmp_path / "oc-a"
+    oc_b = tmp_path / "oc-b"
+    oc_a.write_text("#!/bin/sh\n", encoding="utf-8")
+    oc_b.write_text("#!/bin/sh\n", encoding="utf-8")
+    ev_oca = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "oca", source_root=src_root, opencode_bin=oc_a)
+    )
+    ev_ocb = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "ocb", source_root=src_root, opencode_bin=oc_b)
+    )
+    assert (
+        ev_oca._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
+        != ev_ocb._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
+    )
 
     # Host Pi/Node path change alters fingerprint.
     dir_a = tmp_path / "pi-a" / "bin"
@@ -1313,11 +1368,12 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
         != ev_pb._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
     )
 
-    # 4. Real /bin/sh test of strict check_pi: exit-2 --mode text rejected; --mode json accepted.
+    # 4. Real /bin/sh test of strict check_pi: --mode text + config.json rejected;
+    # --mode <mode> json accepted.
     bad_pi = tmp_path / "bad-pi"
     bad_pi.write_text(
         '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0; exit 0; fi\n'
-        "echo '--mode text'; exit 2\n",
+        "printf '%s\\n%s\\n' '--mode text' '--config config.json'; exit 0\n",
         encoding="utf-8",
     )
     bad_pi.chmod(0o755)
@@ -1332,13 +1388,14 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
         'check_pi() { cand="$1"; [ -x "$cand" ] || return 1; '
         '"$cand" --version >/dev/null 2>&1 || return 1; '
         'help_out=$("$cand" --help 2>&1) || return 1; '
-        'printf "%s\\n" "$help_out" | grep -q -- "--mode" || return 1; '
-        'printf "%s\\n" "$help_out" | grep -q "json" || return 1; }\n'
+        'printf "%s\\n" "$help_out" | grep -E -- "--mode" '
+        "| grep -Eq '(^|[^[:alnum:]_.-])json([^[:alnum:]_.-]|$)' || return 1; }\n"
     )
     assert subprocess.run(["/bin/sh", "-c", check_fn + f'check_pi "{bad_pi}"']).returncode != 0
     assert subprocess.run(["/bin/sh", "-c", check_fn + f'check_pi "{good_pi}"']).returncode == 0
 
-    # 5. Auto arm continues when Pi provisioning fails if container opencode is available.
+    # 5. Auto arm continues when Pi provisioning fails if container opencode is available,
+    # and disables incompatible PATH pi via OLYMPUS_PI_BIN so runtime auto selects opencode.
     class _PiFailOpenCodeOkRunner(_FakeDockerRunner):
         def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             if len(argv) > 1 and argv[1] == "exec":
@@ -1363,6 +1420,8 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     )
     res_auto = asyncio.run(ev_auto.run_trial(task, arm))
     assert res_auto.resolved is True
+    session_cmds = [c[-1] for c in runner.calls if c[1] == "exec" and " session start " in c[-1]]
+    assert "OLYMPUS_PI_BIN=/nonexistent/olympus-pi-disabled" in session_cmds[0]
 
     # Explicit pi arm still fails closed when Pi provisioning fails even if opencode exists.
     explicit_pi_arm = WorkflowArmSpec(

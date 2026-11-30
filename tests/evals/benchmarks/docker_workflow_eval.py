@@ -311,12 +311,27 @@ def _uv_python_dir_has_313(py_dir: Path) -> bool:
     return False
 
 
-def _arm_driver_specs(arm: WorkflowArmSpec) -> tuple[str, str, str, list[str]]:
-    """Return effective (stage, worker, reviewer, extra_role_specs) for an arm."""
+def _parse_role_drivers_env(extra_envs: Mapping[str, str] | None) -> list[str]:
+    if not extra_envs:
+        return []
+    raw = str(extra_envs.get("OLYMPUS_ROLE_DRIVERS") or "").strip()
+    if not raw:
+        return []
+    with suppress(json.JSONDecodeError, TypeError, ValueError):
+        parsed = json.loads(raw)
+        if isinstance(parsed, Mapping):
+            return [str(v).strip() for v in parsed.values() if isinstance(v, str) and v.strip()]
+    return []
+
+
+def _arm_driver_specs(
+    arm: WorkflowArmSpec,
+    extra_envs: Mapping[str, str] | None = None,
+) -> tuple[str, str, str, list[str]]:
+    """Return effective (stage, worker, reviewer, role_driver_specs) for an arm."""
     stage = (arm.stage_driver or "auto").strip()
     worker = (arm.worker_driver or "auto").strip()
     reviewer = (arm.reviewer_driver or "auto").strip()
-    extra_specs: list[str] = []
     extras = arm.extra_cli_args
     for idx, token in enumerate(extras):
         flag, eq, val = token.partition("=")
@@ -328,29 +343,53 @@ def _arm_driver_specs(arm: WorkflowArmSpec) -> tuple[str, str, str, list[str]]:
             worker = val.strip()
         elif flag == "--reviewer-driver" and (eq or idx + 1 < len(extras)):
             reviewer = val.strip()
-        elif flag == "--role-driver" and (eq or idx + 1 < len(extras)):
-            _, _, role_spec = val.partition("=")
-            if role_spec.strip():
-                extra_specs.append(role_spec.strip())
-    return stage, worker, reviewer, extra_specs
+    role_specs = _parse_role_drivers_env(extra_envs)
+    return stage, worker, reviewer, role_specs
 
 
-def _arm_uses_opencode(arm: WorkflowArmSpec) -> bool:
-    stage, worker, reviewer, extra_specs = _arm_driver_specs(arm)
-    for spec in (stage, worker, reviewer, *extra_specs):
-        if spec.lower().partition("@")[0].strip() == "opencode":
+def _arm_uses_opencode(
+    arm: WorkflowArmSpec,
+    extra_envs: Mapping[str, str] | None = None,
+) -> bool:
+    stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
+    for spec in (stage, worker, reviewer, *role_specs):
+        name = spec.lower().partition("@")[0].strip()
+        if name in ("", "auto", "opencode"):
             return True
     return False
 
 
-def _arm_needs_pi(arm: WorkflowArmSpec) -> bool:
+def _arm_requires_pi(
+    arm: WorkflowArmSpec,
+    extra_envs: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when any role explicitly requests the ``pi`` driver."""
+    stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
+    for spec in (stage, worker, reviewer, *role_specs):
+        if spec.lower().partition("@")[0].strip() == "pi":
+            return True
+    return False
+
+
+def _arm_needs_pi(
+    arm: WorkflowArmSpec,
+    extra_envs: Mapping[str, str] | None = None,
+) -> bool:
     """Return True whenever any arm role resolves to ``pi`` or ``auto``."""
-    stage, worker, reviewer, extra_specs = _arm_driver_specs(arm)
-    for spec in (stage, worker, reviewer, *extra_specs):
+    stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
+    for spec in (stage, worker, reviewer, *role_specs):
         name = spec.lower().partition("@")[0].strip()
         if name in ("", "auto", "pi"):
             return True
     return False
+
+
+def _dir_exposes_pi_secrets(directory: Path) -> bool:
+    """Reject mounting directories that contain Pi credentials/sessions or the user's home."""
+    resolved = directory.expanduser().resolve()
+    if resolved == Path.home().resolve() or resolved == Path("/"):
+        return True
+    return (resolved / "auth.json").exists() or (resolved / "sessions").exists()
 
 
 @dataclass(frozen=True)
@@ -387,11 +426,15 @@ def discover_host_pi_layout(
     if candidate_pi is None:
         return None
 
-    pi_bin_dir = candidate_pi.parent
+    pi_bin_dir = candidate_pi.parent.resolve()
+    if _dir_exposes_pi_secrets(pi_bin_dir):
+        return None
     pi_agent_dir = pi_bin_dir.parent
     install_dir: Path | None = None
     if (pi_agent_dir / "install" / "current-version").is_file():
-        install_dir = (pi_agent_dir / "install").resolve()
+        candidate_install = (pi_agent_dir / "install").resolve()
+        if not _dir_exposes_pi_secrets(candidate_install):
+            install_dir = candidate_install
 
     candidate_node: Path | None = None
     if node_bin is not None:
@@ -410,11 +453,14 @@ def discover_host_pi_layout(
                     candidate_node = resolved_node
     if candidate_node is None:
         return None
+    node_bin_dir = candidate_node.parent.resolve()
+    if _dir_exposes_pi_secrets(node_bin_dir):
+        return None
 
     return HostPiLayout(
         pi_bin_dir=pi_bin_dir,
         pi_exec_name=candidate_pi.name,
-        node_bin_dir=candidate_node.parent,
+        node_bin_dir=node_bin_dir,
         pi_install_dir=install_dir,
     )
 
@@ -919,15 +965,17 @@ def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
             "try:",
             "    if run_id:",
             "        rows = conn.execute(",
-            "            'SELECT payload_json FROM events WHERE run_id = ?', (run_id,)",
+            "            'SELECT event_type, payload_json FROM events WHERE run_id = ?', (run_id,)",
             "        ).fetchall()",
             "    else:",
-            "        rows = conn.execute('SELECT payload_json FROM events').fetchall()",
+            "        rows = conn.execute('SELECT event_type, payload_json FROM events').fetchall()",
             "finally:",
             "    conn.close()",
             "found = set()",
             "purpose_re = re.compile(r'^([a-z0-9_-]+)_(?:step|structured)_\\d+$')",
-            "for (raw,) in rows:",
+            "for etype, raw in rows:",
+            "    if etype in ('budget.reserved', 'budget.released'):",
+            "        continue",
             "    try:",
             "        data = json.loads(raw) if raw else {}",
             "    except Exception:",
@@ -1548,6 +1596,35 @@ class DockerWorkflowEvaluator:
                     )
                 seen[path] = key
 
+    def _resolved_proxy_envs(self) -> dict[str, str]:
+        """Compute forwarded host proxy env vars with consistent NO_PROXY/no_proxy."""
+        resolved: dict[str, str] = {}
+        if not (self.options.forward_host_proxy and self.options.network == "host"):
+            return resolved
+        explicit_lower = {k.lower() for k in self.options.extra_envs}
+        for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            if proxy_key.lower() in explicit_lower:
+                continue
+            proxy_val = os.environ.get(proxy_key)
+            if proxy_val:
+                resolved[proxy_key] = proxy_val
+        if "no_proxy" not in explicit_lower:
+            merged_no_proxy: list[str] = []
+            for key in ("NO_PROXY", "no_proxy"):
+                raw = os.environ.get(key) or ""
+                for item in raw.split(","):
+                    cleaned = item.strip()
+                    if cleaned and cleaned not in merged_no_proxy:
+                        merged_no_proxy.append(cleaned)
+            if resolved or merged_no_proxy:
+                for local_entry in ("127.0.0.1", "localhost"):
+                    if local_entry not in merged_no_proxy:
+                        merged_no_proxy.append(local_entry)
+                combined = ",".join(merged_no_proxy)
+                resolved["NO_PROXY"] = combined
+                resolved["no_proxy"] = combined
+        return resolved
+
     def _trial_fingerprint(
         self,
         task: DockerBenchmarkTask,
@@ -1557,13 +1634,25 @@ class DockerWorkflowEvaluator:
         image: str,
     ) -> str:
         host_pi_version = ""
+        host_pi_paths: dict[str, str] = {}
         if self.options.host_pi_layout is not None and self.options.pi_bundle is None:
-            install_dir = self.options.host_pi_layout.pi_install_dir
-            if install_dir is not None:
-                ver_file = install_dir / "current-version"
+            layout = self.options.host_pi_layout
+            host_pi_paths = {
+                "pi_bin_dir": str(layout.pi_bin_dir.expanduser().resolve()),
+                "pi_exec_name": layout.pi_exec_name,
+                "node_bin_dir": str(layout.node_bin_dir.expanduser().resolve()),
+                "pi_install_dir": (
+                    str(layout.pi_install_dir.expanduser().resolve())
+                    if layout.pi_install_dir is not None
+                    else ""
+                ),
+            }
+            if layout.pi_install_dir is not None:
+                ver_file = layout.pi_install_dir / "current-version"
                 with suppress(OSError):
                     if ver_file.is_file():
                         host_pi_version = ver_file.read_text(encoding="utf-8").strip()
+        proxy_envs = self._resolved_proxy_envs()
         payload = {
             "task_id": task.task_id,
             "task_digest": _task_content_digest(task),
@@ -1573,11 +1662,17 @@ class DockerWorkflowEvaluator:
             "effective_model": self._resolve_effective_model(arm),
             "hillclimb_digest": _hillclimb_content_digest(task, arm),
             "allow_unsandboxed_repro": self.options.allow_unsandboxed_repro,
+            "forward_host_proxy": self.options.forward_host_proxy,
+            "proxy_envs_digest": hashlib.sha256(
+                json.dumps(proxy_envs, sort_keys=True, ensure_ascii=True).encode("utf-8")
+            ).hexdigest(),
             "host_uv_enabled": bool(self.options.uv_bin and self.options.uv_bin.is_file()),
-            "arm_needs_pi": _arm_needs_pi(arm),
+            "arm_needs_pi": _arm_needs_pi(arm, self.options.extra_envs),
+            "arm_requires_pi": _arm_requires_pi(arm, self.options.extra_envs),
             "host_pi_enabled": (
                 self.options.host_pi_layout is not None and self.options.pi_bundle is None
             ),
+            "host_pi_paths": host_pi_paths,
             "host_pi_version": host_pi_version,
             "pi_bundle_digest": (
                 _file_sha256(self.options.pi_bundle)
@@ -1716,6 +1811,14 @@ class DockerWorkflowEvaluator:
             _PI_PROVISION_MARKER,
             "set -eu",
             'PI_BIN=""',
+            "check_pi() {",
+            '  cand="$1"',
+            '  [ -x "$cand" ] || return 1',
+            '  "$cand" --version >/dev/null 2>&1 || return 1',
+            '  help_out=$("$cand" --help 2>&1) || return 1',
+            '  printf "%s\\n" "$help_out" | grep -q -- "--mode" || return 1',
+            '  printf "%s\\n" "$help_out" | grep -q "json" || return 1',
+            "}",
         ]
         if has_bundle:
             q_bundle = shlex.quote(DEFAULT_PI_BUNDLE_CONTAINER_PATH)
@@ -1734,12 +1837,15 @@ class DockerWorkflowEvaluator:
             lines.extend(
                 [
                     # 1. Reuse a working pre-installed Pi CLI in the image if present.
-                    'if command -v pi >/dev/null 2>&1 && pi --version >/dev/null 2>&1 '
-                    '&& pi --help 2>&1 | grep -q -- "--mode"; then',
+                    'if command -v pi >/dev/null 2>&1 && check_pi "$(command -v pi)"; then',
                     "  PI_BIN=$(command -v pi)",
                 ]
             )
-            if host_layout is not None:
+            if (
+                host_layout is not None
+                and not _dir_exposes_pi_secrets(host_layout.pi_bin_dir)
+                and not _dir_exposes_pi_secrets(host_layout.node_bin_dir)
+            ):
                 q_node = shlex.quote(DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH)
                 q_pi = shlex.quote(host_pi_exec)
                 q_wrap = shlex.quote(DEFAULT_PI_WRAPPER_CONTAINER_PATH)
@@ -1747,8 +1853,7 @@ class DockerWorkflowEvaluator:
                     [
                         # 2. Probe read-only mounted host Node + Pi (glibc-safe check).
                         f'elif PATH={q_node}:"$PATH" node --version >/dev/null 2>&1 '
-                        f'&& PATH={q_node}:"$PATH" {q_pi} --version >/dev/null 2>&1 '
-                        f'&& PATH={q_node}:"$PATH" {q_pi} --help 2>&1 | grep -q -- "--mode"; then',
+                        f'&& PATH={q_node}:"$PATH" check_pi {q_pi}; then',
                         f'  mkdir -p "$(dirname {q_wrap})"',
                         f'  printf \'#!/bin/sh\\nexport PATH="%s:$PATH"\\nexec "%s" "$@"\\n\' '
                         f"{q_node} {q_pi} > {q_wrap}",
@@ -1802,16 +1907,18 @@ class DockerWorkflowEvaluator:
                         "else",
                         '  echo "Pi CLI unavailable and install_pi_fallback disabled" >&2',
                         "  exit 1",
+                        "fi",
                     ]
                 )
-            lines.append("fi")
+            if self.options.install_pi_fallback:
+                lines.append("fi")
         lines.extend(
             [
                 'if [ -w /usr/local/bin ] && [ -x "$PI_BIN" ] && '
                 '[ "$PI_BIN" != "/usr/local/bin/pi" ]; then',
                 '  ln -sf "$PI_BIN" /usr/local/bin/pi',
                 "fi",
-                '"$PI_BIN" --version >/dev/null',
+                'check_pi "$PI_BIN"',
                 'echo "OLYMPUS_PI_BIN=$PI_BIN"',
             ]
         )
@@ -1925,34 +2032,7 @@ class DockerWorkflowEvaluator:
             }
             if self.options.allow_unsandboxed_repro:
                 envs["OLYMPUS_ALLOW_UNSANDBOXED_REPRO"] = "1"
-            if self.options.forward_host_proxy and self.options.network == "host":
-                explicit_lower = {k.lower() for k in self.options.extra_envs}
-                for proxy_key in (
-                    "HTTP_PROXY",
-                    "HTTPS_PROXY",
-                    "NO_PROXY",
-                    "http_proxy",
-                    "https_proxy",
-                    "no_proxy",
-                ):
-                    if proxy_key.lower() in explicit_lower:
-                        continue
-                    proxy_val = os.environ.get(proxy_key)
-                    if proxy_val:
-                        if proxy_key.lower() == "no_proxy":
-                            items = [p.strip() for p in proxy_val.split(",") if p.strip()]
-                            for local_entry in ("127.0.0.1", "localhost"):
-                                if local_entry not in items:
-                                    items.append(local_entry)
-                            proxy_val = ",".join(items)
-                        envs[proxy_key] = proxy_val
-                if any(
-                    k in envs for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-                ):
-                    if "NO_PROXY" not in envs and "no_proxy" not in explicit_lower:
-                        envs["NO_PROXY"] = "127.0.0.1,localhost"
-                    if "no_proxy" not in envs and "no_proxy" not in explicit_lower:
-                        envs["no_proxy"] = "127.0.0.1,localhost"
+            envs.update(self._resolved_proxy_envs())
             envs.update(dict(self.options.extra_envs))
             if self.options.providers_file and self.options.providers_file.is_file():
                 mounts.append(
@@ -1978,42 +2058,52 @@ class DockerWorkflowEvaluator:
                 mounts.append((py_dir, str(py_dir), True))
                 envs["UV_PYTHON_INSTALL_DIR"] = str(py_dir)
             if (
-                _arm_uses_opencode(arm)
+                _arm_uses_opencode(arm, self.options.extra_envs)
                 and self.options.opencode_bin
                 and self.options.opencode_bin.is_file()
             ):
                 opencode_host = self.options.opencode_bin.expanduser().resolve()
                 mounts.append((opencode_host, "/usr/local/bin/opencode", True))
-            arm_needs_pi = _arm_needs_pi(arm)
+            arm_needs_pi = _arm_needs_pi(arm, self.options.extra_envs)
+            arm_requires_pi = _arm_requires_pi(arm, self.options.extra_envs)
             if (
                 arm_needs_pi
                 and self.options.pi_bundle is None
                 and self.options.host_pi_layout is not None
             ):
                 layout = self.options.host_pi_layout
-                if layout.pi_bin_dir.is_dir() and layout.node_bin_dir.is_dir():
+                pi_bin_dir = layout.pi_bin_dir.expanduser().resolve()
+                node_bin_dir = layout.node_bin_dir.expanduser().resolve()
+                if (
+                    pi_bin_dir.is_dir()
+                    and node_bin_dir.is_dir()
+                    and not _dir_exposes_pi_secrets(pi_bin_dir)
+                    and not _dir_exposes_pi_secrets(node_bin_dir)
+                ):
                     mounts.append(
                         (
-                            layout.pi_bin_dir.expanduser().resolve(),
+                            pi_bin_dir,
                             DEFAULT_HOST_PI_BIN_DIR_CONTAINER_PATH,
                             True,
                         )
                     )
                     mounts.append(
                         (
-                            layout.node_bin_dir.expanduser().resolve(),
+                            node_bin_dir,
                             DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH,
                             True,
                         )
                     )
                     if layout.pi_install_dir and layout.pi_install_dir.is_dir():
-                        mounts.append(
-                            (
-                                layout.pi_install_dir.expanduser().resolve(),
-                                DEFAULT_HOST_PI_INSTALL_DIR_CONTAINER_PATH,
-                                True,
+                        install_dir = layout.pi_install_dir.expanduser().resolve()
+                        if not _dir_exposes_pi_secrets(install_dir):
+                            mounts.append(
+                                (
+                                    install_dir,
+                                    DEFAULT_HOST_PI_INSTALL_DIR_CONTAINER_PATH,
+                                    True,
+                                )
                             )
-                        )
 
             container = await DockerWorkflowContainer.create(
                 image=image,
@@ -2025,7 +2115,23 @@ class DockerWorkflowEvaluator:
             olympus_bin = await self._install_olympus(container, archive_path)
             pi_bin: str | None = None
             if arm_needs_pi:
-                pi_bin = await self._provision_pi(container)
+                try:
+                    pi_bin = await self._provision_pi(container)
+                except RuntimeError:
+                    if arm_requires_pi:
+                        raise
+                    oc_probe = await container.exec(
+                        "command -v opencode >/dev/null 2>&1 && opencode --version >/dev/null 2>&1",
+                        timeout=15,
+                        shell="/bin/sh",
+                    )
+                    if oc_probe.exit_code != 0:
+                        raise
+                    log.warning(
+                        "Pi CLI provisioning failed for auto arm %s; falling back to container "
+                        "opencode",
+                        arm.label,
+                    )
             workspace = await self._discover_workspace(container)
 
             quoted_state = shlex.quote(DEFAULT_STATE_DIR)

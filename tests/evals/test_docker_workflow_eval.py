@@ -892,3 +892,82 @@ def test_r3_edge_cases_quoted_secret_dash_fallback_and_cancel_before_start(
 
     asyncio.run(_cancel_immediately())
     assert seen_calls == []
+
+
+def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1")
+    source_root = _make_source_checkout(tmp_path)
+    uv_py_dir = tmp_path / "uv-python"
+    uv_py_dir.mkdir()
+    fake_opencode = tmp_path / "opencode"
+    fake_opencode.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+
+    captured_env_files: list[str] = []
+
+    class _EnvCaptureRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "run" and "--env-file" in argv:
+                idx = argv.index("--env-file")
+                captured_env_files.append(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+            return super().__call__(argv, **kwargs)
+
+    runner = _EnvCaptureRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r1", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+    ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out",
+            source_root=source_root,
+            uv_python_dir=uv_py_dir,
+            opencode_bin=fake_opencode,
+            forward_host_proxy=True,
+        ),
+        cli=DockerCli(runner=runner),
+    )
+    res = asyncio.run(
+        ev.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t1"),
+            WorkflowArmSpec(
+                label="pstack_bugfix",
+                workflow="pstack_bugfix",
+                worker_driver="opencode@demo/free-model",
+            ),
+        )
+    )
+    assert res.resolved is True
+    run_calls = [c for c in runner.calls if c[1] == "run"]
+    assert len(run_calls) == 1
+    assert f"{uv_py_dir.resolve()}:{uv_py_dir.resolve()}:ro" in run_calls[0]
+    assert f"{fake_opencode.resolve()}:/usr/local/bin/opencode:ro" in run_calls[0]
+    assert "HTTP_PROXY=http://127.0.0.1:7890" in captured_env_files[0]
+    assert f"UV_PYTHON_INSTALL_DIR={uv_py_dir.resolve()}" in captured_env_files[0]
+
+    rc = main(
+        [
+            "--tasks-root",
+            str(tasks_root),
+            "--arm",
+            "pstack_bugfix",
+            "--stage-driver",
+            "native",
+            "--worker-driver",
+            "opencode@demo/free-model",
+            "--reviewer-driver",
+            "opencode@demo/free-model",
+            "--output-dir",
+            str(tmp_path / "out-dry"),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["arms"][0]["stage_driver"] == "native"
+    assert payload["arms"][0]["worker_driver"] == "opencode@demo/free-model"
+    assert payload["arms"][0]["reviewer_driver"] == "opencode@demo/free-model"

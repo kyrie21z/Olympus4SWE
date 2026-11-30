@@ -161,11 +161,11 @@ def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     for secret in secrets:
         if secret and len(secret) >= 6:
             redacted = redacted.replace(secret, "<REDACTED>")
+    redacted = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", redacted)
     redacted = _JSON_SECRET_RE.sub(r"\1<REDACTED>\3", redacted)
     redacted = _BEARER_SECRET_RE.sub(r"\1<REDACTED>", redacted)
     redacted = _KV_SECRET_RE.sub(_replace_kv_secret, redacted)
     redacted = _PROVIDER_TOKEN_RE.sub("<REDACTED>", redacted)
-    redacted = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", redacted)
     return redacted
 
 

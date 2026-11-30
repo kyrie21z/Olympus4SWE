@@ -912,6 +912,8 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
     monkeypatch.setenv("https_proxy", "http://user:pass@127.0.0.1:7890")
     assert "user:pass" not in _redact_text("proxy=http://user:pass@127.0.0.1:7890")
+    redacted_complex_url = _redact_text("https://alice:prod-abc-password=secret@proxy.example")
+    assert "alice" not in redacted_complex_url and "prod-abc" not in redacted_complex_url
 
     captured_env_files: list[str] = []
 

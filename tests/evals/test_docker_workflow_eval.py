@@ -841,10 +841,15 @@ def test_redacts_access_token_in_structure_and_password_in_patch_and_preserves_t
 def test_r3_edge_cases_quoted_secret_dash_fallback_and_cancel_before_start(
     tmp_path: Path,
 ) -> None:
-    quoted_patch = '+password="synthetic passphrase"\n'
+    quoted_patch = (
+        '+password="synthetic passphrase"\n'
+        '+# password="unclosed quote\n'
+        '+api_key=plain_next_line_secret\n'
+    )
     redacted = _redact_text(quoted_patch)
     assert "synthetic passphrase" not in redacted
     assert 'password="<REDACTED>"' in redacted
+    assert "plain_next_line_secret" not in redacted
 
     # Dash fallback without python must still succeed even if killed child is a zombie.
     pgid_file = tmp_path / "agent_dash.pgid"
@@ -868,8 +873,11 @@ def test_r3_edge_cases_quoted_secret_dash_fallback_and_cancel_before_start(
             proc.kill()
         proc.wait(timeout=3)
 
-    # Cancelling create() immediately (before docker run starts) must not hang.
+    # Cancelling create() immediately (before docker run starts) must not hang or call rm.
+    seen_calls: list[list[str]] = []
+
     def _dummy_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_calls.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     async def _cancel_immediately() -> None:
@@ -881,3 +889,4 @@ def test_r3_edge_cases_quoted_secret_dash_fallback_and_cancel_before_start(
             await asyncio.wait_for(task, timeout=2.0)
 
     asyncio.run(_cancel_immediately())
+    assert seen_calls == []

@@ -77,12 +77,15 @@ _TRACE_MAX_EVENTS = 80
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _STRICT_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 _JSON_SECRET_RE = re.compile(
-    r'(?i)("[^"]*(?:api[_-]?key|token|secret|password|authorization)[^"]*"\s*:\s*")([^"]+)(")'
+    r'(?i)("[^"\r\n]*(?:api[_-]?key|token|secret|password|authorization)[^"\r\n]*"'
+    r'[ \t]*:[ \t]*")([^"\r\n]+)(")'
 )
-_BEARER_SECRET_RE = re.compile(r"(?i)(authorization\s*[:=]\s*['\"]?bearer\s+)([^\s'\",}]+)")
+_BEARER_SECRET_RE = re.compile(
+    r"(?i)(authorization[ \t]*[:=][ \t]*['\"]?bearer[ \t]+)([^\s'\",}]+)"
+)
 _KV_SECRET_RE = re.compile(
     r"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\b"
-    r"\s*[:=]\s*)(?:\"([^\"]+)\"|'([^']+)'|([^\s'\",}]+))"
+    r"[ \t]*[:=][ \t]*)(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s'\",}]+))"
 )
 _PROVIDER_TOKEN_RE = re.compile(r"\b(?:sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,})\b")
 _RETRYABLE_CATEGORIES = frozenset({"infra_error", "verifier_error", "verifier_timeout"})
@@ -1170,7 +1173,7 @@ class DockerWorkflowContainer:
                         continue
                     except BaseException:
                         break
-            await cls._force_remove_by_name(docker, container)
+                await cls._force_remove_by_name(docker, container)
             raise
         finally:
             if env_file is not None:

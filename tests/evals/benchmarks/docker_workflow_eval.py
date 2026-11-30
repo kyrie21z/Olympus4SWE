@@ -1384,7 +1384,12 @@ class DockerWorkflowEvaluator:
             "effective_model": self._resolve_effective_model(arm),
             "hillclimb_digest": _hillclimb_content_digest(task, arm),
             "allow_unsandboxed_repro": self.options.allow_unsandboxed_repro,
-            "extra_envs": _redact_structure(dict(self.options.extra_envs), self._known_secrets),
+            "host_uv_enabled": bool(self.options.uv_bin and self.options.uv_bin.is_file()),
+            "extra_envs_digest": hashlib.sha256(
+                json.dumps(dict(self.options.extra_envs), sort_keys=True, ensure_ascii=True).encode(
+                    "utf-8"
+                )
+            ).hexdigest(),
             "arm": asdict(arm),
             "agent_timeout": (
                 self.options.agent_timeout_override_sec
@@ -1464,8 +1469,8 @@ class DockerWorkflowEvaluator:
                 "rm -rf /tmp/olympus-src && mkdir -p /tmp/olympus-src",
                 f"tar -xzf {shlex.quote(DEFAULT_ARCHIVE_CONTAINER_PATH)} -C /tmp/olympus-src",
                 "export UV_LINK_MODE=copy",
-                f'if [ -x {shlex.quote(DEFAULT_HOST_UV_CONTAINER_PATH)} ]; then '
-                'export PATH="/opt/olympus-host-bin:$PATH"; fi',
+                f"if {shlex.quote(DEFAULT_HOST_UV_CONTAINER_PATH)} --version >/dev/null 2>&1; "
+                'then export PATH="/opt/olympus-host-bin:$PATH"; fi',
                 build_install_script(install_target="/tmp/olympus-src", olympus_bin="olympus"),
             ]
         )

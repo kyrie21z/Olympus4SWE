@@ -969,6 +969,42 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
     ]
     assert len(verifier_calls) == 1
     assert "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY" in verifier_calls[0]
+    install_calls = [c[-1] for c in runner.calls if c[1] == "exec" and "tar -xzf" in c[-1]]
+    assert len(install_calls) == 1
+    assert "/opt/olympus-host-bin/uv --version >/dev/null 2>&1" in install_calls[0]
+
+    # Fingerprint must distinguish uv_bin toggle and env values whose keys contain "key".
+    task_obj = DockerBenchmarkTask.from_dir(tasks_root / "t1")
+    arm_obj = WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix")
+    ev_a = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "fpa",
+            source_root=source_root,
+            uv_bin=fake_uv,
+            extra_envs={"UV_KEYRING_PROVIDER": "disabled"},
+        )
+    )
+    ev_b = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "fpb",
+            source_root=source_root,
+            uv_bin=fake_uv,
+            extra_envs={"UV_KEYRING_PROVIDER": "subprocess"},
+        )
+    )
+    ev_c = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "fpc",
+            source_root=source_root,
+            uv_bin=None,
+            extra_envs={"UV_KEYRING_PROVIDER": "disabled"},
+        )
+    )
+    fp_a = ev_a._trial_fingerprint(task_obj, arm_obj, source_digest="s", image="i")
+    fp_b = ev_b._trial_fingerprint(task_obj, arm_obj, source_digest="s", image="i")
+    fp_c = ev_c._trial_fingerprint(task_obj, arm_obj, source_digest="s", image="i")
+    assert fp_a != fp_b
+    assert fp_a != fp_c
 
     # Host uv_python_dir without cpython-3.13 must NOT be mounted read-only.
     runner2 = _EnvCaptureRunner(

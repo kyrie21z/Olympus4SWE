@@ -901,12 +901,17 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
     _make_task(tasks_root, "t1")
     source_root = _make_source_checkout(tmp_path)
     uv_py_dir = tmp_path / "uv-python"
-    uv_py_dir.mkdir()
+    py313_bin = uv_py_dir / "cpython-3.13.16-linux-x86_64-gnu" / "bin"
+    py313_bin.mkdir(parents=True)
+    (py313_bin / "python3.13").write_text("", encoding="utf-8")
+    uv_py_empty = tmp_path / "uv-python-empty"
+    uv_py_empty.mkdir()
     fake_opencode = tmp_path / "opencode"
     fake_opencode.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("https_proxy", "http://user:pass@127.0.0.1:7890")
+    assert "user:pass" not in _redact_text("proxy=http://user:pass@127.0.0.1:7890")
 
     captured_env_files: list[str] = []
 
@@ -928,6 +933,7 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
             uv_python_dir=uv_py_dir,
             opencode_bin=fake_opencode,
             forward_host_proxy=True,
+            extra_envs={"HTTPS_PROXY": "http://127.0.0.1:9999"},
         ),
         cli=DockerCli(runner=runner),
     )
@@ -937,7 +943,7 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
             WorkflowArmSpec(
                 label="pstack_bugfix",
                 workflow="pstack_bugfix",
-                worker_driver="opencode@demo/free-model",
+                extra_cli_args=("--worker-driver", "opencode@demo/free-model"),
             ),
         )
     )
@@ -947,7 +953,32 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
     assert f"{uv_py_dir.resolve()}:{uv_py_dir.resolve()}:ro" in run_calls[0]
     assert f"{fake_opencode.resolve()}:/usr/local/bin/opencode:ro" in run_calls[0]
     assert "HTTP_PROXY=http://127.0.0.1:7890" in captured_env_files[0]
+    assert "HTTPS_PROXY=http://127.0.0.1:9999" in captured_env_files[0]
+    assert "https_proxy=" not in captured_env_files[0]
     assert f"UV_PYTHON_INSTALL_DIR={uv_py_dir.resolve()}" in captured_env_files[0]
+
+    # Host uv_python_dir without cpython-3.13 must NOT be mounted read-only.
+    runner2 = _EnvCaptureRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r2", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+    ev2 = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out2",
+            source_root=source_root,
+            uv_python_dir=uv_py_empty,
+            forward_host_proxy=False,
+        ),
+        cli=DockerCli(runner=runner2),
+    )
+    asyncio.run(
+        ev2.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t1"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    run_calls2 = [c for c in runner2.calls if c[1] == "run"]
+    assert not any("uv-python-empty" in arg for arg in run_calls2[0])
 
     rc = main(
         [

@@ -89,6 +89,7 @@ _KV_SECRET_RE = re.compile(
     r"[ \t]*[:=][ \t]*)(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s'\",}]+))"
 )
 _PROVIDER_TOKEN_RE = re.compile(r"\b(?:sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,})\b")
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@\"']+:[^/\s@\"']+@)")
 _RETRYABLE_CATEGORIES = frozenset({"infra_error", "verifier_error", "verifier_timeout"})
 
 
@@ -164,6 +165,7 @@ def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     redacted = _BEARER_SECRET_RE.sub(r"\1<REDACTED>", redacted)
     redacted = _KV_SECRET_RE.sub(_replace_kv_secret, redacted)
     redacted = _PROVIDER_TOKEN_RE.sub("<REDACTED>", redacted)
+    redacted = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", redacted)
     return redacted
 
 
@@ -201,6 +203,7 @@ def _contains_credentials(text: str, secrets: Sequence[str] = ()) -> bool:
         or _BEARER_SECRET_RE.search(text)
         or _KV_SECRET_RE.search(text)
         or _PROVIDER_TOKEN_RE.search(text)
+        or _URL_USERINFO_RE.search(text)
     )
 
 
@@ -286,6 +289,34 @@ def _hillclimb_content_digest(task: DockerBenchmarkTask, arm: WorkflowArmSpec) -
     if "hillclimb" in arm.workflow and task.hillclimb_config_path is not None:
         return _file_sha256(task.hillclimb_config_path)
     return ""
+
+
+def _uv_python_dir_has_313(py_dir: Path) -> bool:
+    if not py_dir.is_dir():
+        return False
+    for child in py_dir.iterdir():
+        if child.name.startswith("cpython-3.13"):
+            with suppress(OSError):
+                if (child / "bin" / "python3").exists() or (child / "bin" / "python3.13").exists():
+                    return True
+    return False
+
+
+def _arm_uses_opencode(arm: WorkflowArmSpec) -> bool:
+    for drv in (arm.stage_driver, arm.worker_driver, arm.reviewer_driver):
+        if (drv or "").strip().lower().startswith("opencode"):
+            return True
+    driver_flags = {"--stage-driver", "--worker-driver", "--reviewer-driver"}
+    extras = arm.extra_cli_args
+    for idx, token in enumerate(extras):
+        if token in driver_flags and idx + 1 < len(extras):
+            if extras[idx + 1].strip().lower().startswith("opencode"):
+                return True
+        elif "=" in token:
+            flag, val = token.split("=", 1)
+            if flag in driver_flags and val.strip().lower().startswith("opencode"):
+                return True
+    return False
 
 
 def _task_content_digest(task: DockerBenchmarkTask) -> str:
@@ -1537,6 +1568,7 @@ class DockerWorkflowEvaluator:
                 "OLYMPUS_NON_INTERACTIVE": "1",
             }
             if self.options.forward_host_proxy and self.options.network == "host":
+                explicit_lower = {k.lower() for k in self.options.extra_envs}
                 for proxy_key in (
                     "HTTP_PROXY",
                     "HTTPS_PROXY",
@@ -1545,6 +1577,8 @@ class DockerWorkflowEvaluator:
                     "https_proxy",
                     "no_proxy",
                 ):
+                    if proxy_key.lower() in explicit_lower:
+                        continue
                     proxy_val = os.environ.get(proxy_key)
                     if proxy_val:
                         envs[proxy_key] = proxy_val
@@ -1563,15 +1597,17 @@ class DockerWorkflowEvaluator:
                     (self.options.uv_cache_dir.expanduser().resolve(), "/root/.cache/uv", False)
                 )
                 envs["UV_CACHE_DIR"] = "/root/.cache/uv"
-            if self.options.uv_python_dir and self.options.uv_python_dir.is_dir():
+            if self.options.uv_python_dir and _uv_python_dir_has_313(
+                self.options.uv_python_dir.expanduser().resolve()
+            ):
                 py_dir = self.options.uv_python_dir.expanduser().resolve()
                 mounts.append((py_dir, str(py_dir), True))
                 envs["UV_PYTHON_INSTALL_DIR"] = str(py_dir)
-            uses_opencode = any(
-                (drv or "").strip().lower().startswith("opencode")
-                for drv in (arm.stage_driver, arm.worker_driver, arm.reviewer_driver)
-            )
-            if uses_opencode and self.options.opencode_bin and self.options.opencode_bin.is_file():
+            if (
+                _arm_uses_opencode(arm)
+                and self.options.opencode_bin
+                and self.options.opencode_bin.is_file()
+            ):
                 opencode_host = self.options.opencode_bin.expanduser().resolve()
                 mounts.append((opencode_host, "/usr/local/bin/opencode", True))
 

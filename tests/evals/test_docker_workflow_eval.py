@@ -454,10 +454,11 @@ def test_end_to_end_matrix_resume_fingerprint_and_scorecard(tmp_path: Path) -> N
     env_text = (Path(by_arm["pstack_bugfix"].artifact_dir) / "envelope.json").read_text()
     assert "super-secret-key-99999" not in env_text
 
-    # Resume reuses cache when fingerprint matches.
-    calls_before = len(runner.calls)
+    # Resume reuses cache when fingerprint matches (only read-only image inspect may run).
+    exec_calls_before = [c for c in runner.calls if c[1:3] != ["image", "inspect"]]
     asyncio.run(evaluator.run_matrix(tasks, arms, concurrency=1))
-    assert len(runner.calls) == calls_before
+    exec_calls_after = [c for c in runner.calls if c[1:3] != ["image", "inspect"]]
+    assert len(exec_calls_after) == len(exec_calls_before)
 
     # Changing model invalidates fingerprint and triggers re-execution.
     changed_arms = [
@@ -469,7 +470,8 @@ def test_end_to_end_matrix_resume_fingerprint_and_scorecard(tmp_path: Path) -> N
         )
     ]
     asyncio.run(evaluator.run_matrix(tasks, changed_arms, concurrency=1))
-    assert len(runner.calls) > calls_before
+    exec_calls_changed = [c for c in runner.calls if c[1:3] != ["image", "inspect"]]
+    assert len(exec_calls_changed) > len(exec_calls_after)
 
     json_path, md_path, scorecard = write_scorecard_artifacts(
         out_dir,
@@ -1587,7 +1589,7 @@ def test_local_image_reuse_rebuild_flag_concurrency_and_fingerprint(tmp_path: Pa
     assert all(r.resolved for r in results)
     assert miss_runner.build_count == 1
 
-    # 3. rebuild_images=True rebuilds once per tag across arms, and CLI parses --rebuild-images.
+    # 3. rebuild_images=True rebuilds once per content tag across arms, and CLI parses flag.
     rebuild_runner = _ImageStubRunner(existing={expected_tag: "sha256:old"})
     ev_rebuild = DockerWorkflowEvaluator(
         EvalRunOptions(
@@ -1599,8 +1601,9 @@ def test_local_image_reuse_rebuild_flag_concurrency_and_fingerprint(tmp_path: Pa
     )
     img1, id1 = ev_rebuild._resolve_task_image(task)
     img2, id2 = ev_rebuild._resolve_task_image(task)
-    assert (img1, id1) == (expected_tag, "sha256:built-1")
-    assert (img2, id2) == (expected_tag, "sha256:built-1")
+    assert img1.startswith("olympus-judge-task__alpha_v1:local-")
+    assert (img1, id1) == (img2, id2)
+    assert id1 == "sha256:built-1"
     assert rebuild_runner.build_count == 1
     parsed = build_arg_parser().parse_args(
         [
@@ -1613,7 +1616,75 @@ def test_local_image_reuse_rebuild_flag_concurrency_and_fingerprint(tmp_path: Pa
     )
     assert parsed.rebuild_images is True
 
-    # 4. task.toml docker_image overrides an existing local tag; missing Dockerfile fails.
+    # 4. Colliding slug tasks ("Task" vs "task") with different context files build distinct tags
+    # in both default mode and --rebuild-images mode (never sharing the wrong image).
+    colliding_root = tmp_path / "colliding"
+    for dir_name, payload in (("Task", "payload-upper"), ("task", "payload-lower")):
+        tdir = colliding_root / dir_name
+        (tdir / "tests").mkdir(parents=True)
+        (tdir / "environment").mkdir(parents=True)
+        (tdir / "instruction.md").write_text(f"Fix {dir_name}", encoding="utf-8")
+        (tdir / "tests" / "test.sh").write_text("#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n")
+        (tdir / "task.toml").write_text("[agent]\ntimeout_sec = 300\n", encoding="utf-8")
+        (tdir / "environment" / "Dockerfile").write_text(
+            "FROM scratch\nCOPY payload.txt /payload.txt\n", encoding="utf-8"
+        )
+        (tdir / "environment" / "payload.txt").write_text(payload, encoding="utf-8")
+    discovered = {t.task_id: t for t in discover_tasks(colliding_root)}
+    upper_task = discovered["Task"]
+    lower_task = discovered["task"]
+
+    for rebuild_flag in (False, True):
+        col_runner = _ImageStubRunner(existing={"olympus-judge-task:local": "sha256:legacy"})
+        ev_col = DockerWorkflowEvaluator(
+            EvalRunOptions(
+                output_dir=tmp_path / f"out-col-{rebuild_flag}",
+                source_root=src_root,
+                rebuild_images=rebuild_flag,
+            ),
+            cli=DockerCli(runner=col_runner),
+        )
+        col_results = asyncio.run(
+            ev_col.run_matrix(
+                [upper_task, lower_task],
+                [WorkflowArmSpec(label="a1", workflow="pstack_bugfix")],
+                concurrency=1,
+            )
+        )
+        assert len(col_results) == 2
+        assert col_runner.build_count == 2
+        assert col_results[0].image != col_results[1].image
+        assert col_results[0].image != "olympus-judge-task:local"
+        assert col_results[1].image != "olympus-judge-task:local"
+
+    # 5. Moving a tag from image A to image B updates both container launch image_id and
+    # trial fingerprint, and invalidates resume even when reusing the same evaluator instance.
+    mutable_runner = _ImageStubRunner(existing={expected_tag: "sha256:img-a"})
+    ev_mutable = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out-mutable", source_root=src_root),
+        cli=DockerCli(runner=mutable_runner),
+    )
+    res_a = asyncio.run(ev_mutable.run_trial(task, arms[0]))
+    assert res_a.resolved is True
+    run_calls_a = [c for c in mutable_runner.calls if c[1] == "run"]
+    assert "sha256:img-a" in run_calls_a[-1]
+
+    # Repoint tag to image B before arm 2 and before resuming arm 1 on the same evaluator.
+    mutable_runner.existing[expected_tag] = "sha256:img-b"
+    res_b_arm2 = asyncio.run(ev_mutable.run_trial(task, arms[1]))
+    assert res_b_arm2.resolved is True
+    run_calls_b2 = [c for c in mutable_runner.calls if c[1] == "run"]
+    assert "sha256:img-b" in run_calls_b2[-1]
+    assert res_b_arm2.trial_fingerprint != res_a.trial_fingerprint
+
+    runs_before_resume = len([c for c in mutable_runner.calls if c[1] == "run"])
+    res_b_arm1 = asyncio.run(ev_mutable.run_trial(task, arms[0]))
+    runs_after_resume = len([c for c in mutable_runner.calls if c[1] == "run"])
+    assert runs_after_resume == runs_before_resume + 1
+    assert res_b_arm1.trial_fingerprint != res_a.trial_fingerprint
+    assert "sha256:img-b" in [c for c in mutable_runner.calls if c[1] == "run"][-1]
+
+    # 6. task.toml docker_image overrides an existing local tag; missing Dockerfile fails.
     toml_task_dir = _make_task(tmp_path / "toml_tasks", "Task__Alpha_V1", image="registry/img:2")
     toml_task = DockerBenchmarkTask(
         task_id="Task__Alpha_V1",
@@ -1635,7 +1706,7 @@ def test_local_image_reuse_rebuild_flag_concurrency_and_fingerprint(tmp_path: Pa
     with pytest.raises(FileNotFoundError):
         ev_reuse._resolve_task_image(orphan_task)
 
-    # 5. Fingerprint invalidates when image_id or environment/Dockerfile changes.
+    # 7. Fingerprint invalidates when image_id or environment context files change.
     fp1 = ev_reuse._trial_fingerprint(
         task, arms[0], source_digest="src1", image=expected_tag, image_id="sha256:cached-1"
     )

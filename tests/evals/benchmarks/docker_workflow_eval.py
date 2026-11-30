@@ -254,6 +254,25 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _environment_context_digest(env_dir: Path) -> str:
+    """Hash a task's Docker build context (Dockerfile + sibling context files)."""
+    if not env_dir.is_dir():
+        return ""
+    digest = hashlib.sha256()
+    entries = sorted(env_dir.rglob("*"), key=lambda p: p.relative_to(env_dir).as_posix())
+    for entry in entries:
+        rel = entry.relative_to(env_dir).as_posix()
+        if entry.is_symlink():
+            target = os.readlink(entry)
+            digest.update(f"L\0{rel}\0{target}\0".encode())
+        elif entry.is_file():
+            exec_bit = "1" if (entry.stat().st_mode & 0o111) else "0"
+            digest.update(f"F\0{rel}\0{exec_bit}\0{_file_sha256(entry)}\0".encode())
+        elif entry.is_dir():
+            digest.update(f"D\0{rel}\0".encode())
+    return digest.hexdigest()
+
+
 def _source_tree_digest(source_root: Path) -> str:
     root = source_root.resolve()
     digest = hashlib.sha256()
@@ -1630,8 +1649,9 @@ class DockerWorkflowEvaluator:
         self._archive_sha256: str | None = None
         self._image_lock = threading.Lock()
         self._image_tag_locks: dict[str, threading.Lock] = {}
-        self._resolved_images: dict[tuple[str, str], tuple[str, str]] = {}
         self._rebuilt_tags: set[str] = set()
+        self._legacy_tag_owners: dict[str, str] = {}
+        self._ambiguous_legacy_tags: set[str] = set()
         self._known_secrets = extract_known_secrets(
             providers_file=options.providers_file,
             extra_envs=options.extra_envs,
@@ -1731,62 +1751,98 @@ class DockerWorkflowEvaluator:
                     return image_id
         return ""
 
-    def _resolve_task_image(self, task: DockerBenchmarkTask) -> tuple[str, str]:
-        """Resolve task image, reusing an already-built local tag unless rebuilding."""
+    @staticmethod
+    def _configured_task_image(task: DockerBenchmarkTask) -> str:
         configured = (task.docker_image or "").strip()
-        resolved_dir = task.task_dir.expanduser().resolve()
-        if not configured:
-            task_toml = resolved_dir / "task.toml"
-            if task_toml.is_file():
-                with suppress(OSError, tomllib.TOMLDecodeError):
-                    config = tomllib.loads(task_toml.read_text(encoding="utf-8"))
-                    toml_image = (config.get("environment") or {}).get("docker_image")
-                    if isinstance(toml_image, str) and toml_image.strip():
-                        configured = toml_image.strip()
         if configured:
-            cache_key = (str(resolved_dir), f"configured:{configured}")
+            return configured
+        task_toml = task.task_dir.expanduser().resolve() / "task.toml"
+        if task_toml.is_file():
+            with suppress(OSError, tomllib.TOMLDecodeError):
+                config = tomllib.loads(task_toml.read_text(encoding="utf-8"))
+                toml_image = (config.get("environment") or {}).get("docker_image")
+                if isinstance(toml_image, str) and toml_image.strip():
+                    return toml_image.strip()
+        return ""
+
+    def _mark_ambiguous_legacy_tags(self, tasks: Sequence[DockerBenchmarkTask]) -> None:
+        """Disable legacy tag fallback when multiple tasks collide with different contexts."""
+        seen: dict[str, str] = {}
+        ambiguous: set[str] = set()
+        for task in tasks:
+            if self._configured_task_image(task):
+                continue
+            resolved_dir = task.task_dir.expanduser().resolve()
+            dockerfile_path = resolved_dir / "environment" / "Dockerfile"
+            if not dockerfile_path.is_file():
+                continue
+            legacy_tag = f"olympus-judge-{_judge_slug(resolved_dir.name)}:local"
+            env_digest = _environment_context_digest(dockerfile_path.parent)
+            prev = seen.get(legacy_tag)
+            if prev is not None and prev != env_digest:
+                ambiguous.add(legacy_tag)
+            else:
+                seen[legacy_tag] = env_digest
+        if ambiguous:
             with self._image_lock:
-                cached = self._resolved_images.get(cache_key)
-                if cached is not None:
-                    return cached
-            resolved = (configured, self._inspect_local_image_id(configured))
-            with self._image_lock:
-                self._resolved_images[cache_key] = resolved
-            return resolved
+                self._ambiguous_legacy_tags.update(ambiguous)
+
+    def _resolve_task_image(self, task: DockerBenchmarkTask) -> tuple[str, str]:
+        """Resolve task image and live image ID, reusing cached local images by default."""
+        configured = self._configured_task_image(task)
+        if configured:
+            return configured, self._inspect_local_image_id(configured)
+        resolved_dir = task.task_dir.expanduser().resolve()
         dockerfile_path = resolved_dir / "environment" / "Dockerfile"
-        local_tag = f"olympus-judge-{_judge_slug(resolved_dir.name)}:local"
-        cache_key = (str(resolved_dir), f"local:{local_tag}")
-        with self._image_lock:
-            cached = self._resolved_images.get(cache_key)
-            if cached is not None:
-                return cached
-            tag_lock = self._image_tag_locks.setdefault(local_tag, threading.Lock())
-        with tag_lock:
-            with self._image_lock:
-                cached = self._resolved_images.get(cache_key)
-                if cached is not None:
-                    return cached
-                already_rebuilt = local_tag in self._rebuilt_tags
-            should_reuse = (not self.options.rebuild_images) or already_rebuilt
-            if should_reuse and dockerfile_path.is_file():
-                existing_id = self._inspect_local_image_id(local_tag)
-                if existing_id:
-                    resolved = (local_tag, existing_id)
-                    with self._image_lock:
-                        self._resolved_images[cache_key] = resolved
-                    return resolved
+        if not dockerfile_path.is_file():
             image = task_docker_image(
                 resolved_dir,
                 image=None,
                 build=self.options.build_missing_images,
                 cli=self.cli,
             )
-            resolved = (image, self._inspect_local_image_id(image))
+            return image, self._inspect_local_image_id(image)
+        env_digest = _environment_context_digest(dockerfile_path.parent)
+        slug = _judge_slug(resolved_dir.name)
+        content_tag = f"olympus-judge-{slug}:local-{env_digest[:12]}"
+        legacy_tag = f"olympus-judge-{slug}:local"
+        with self._image_lock:
+            tag_lock = self._image_tag_locks.setdefault(content_tag, threading.Lock())
+        with tag_lock:
             with self._image_lock:
-                if self.options.rebuild_images:
-                    self._rebuilt_tags.add(local_tag)
-                self._resolved_images[cache_key] = resolved
-            return resolved
+                already_rebuilt = content_tag in self._rebuilt_tags
+                legacy_allowed = (
+                    not self.options.rebuild_images
+                    and legacy_tag not in self._ambiguous_legacy_tags
+                    and self._legacy_tag_owners.get(legacy_tag) in (None, env_digest)
+                )
+            should_reuse = (not self.options.rebuild_images) or already_rebuilt
+            if should_reuse:
+                existing_id = self._inspect_local_image_id(content_tag)
+                if existing_id:
+                    return content_tag, existing_id
+                if legacy_allowed:
+                    legacy_id = self._inspect_local_image_id(legacy_tag)
+                    if legacy_id:
+                        with self._image_lock:
+                            owner = self._legacy_tag_owners.get(legacy_tag)
+                            if owner in (None, env_digest) and (
+                                legacy_tag not in self._ambiguous_legacy_tags
+                            ):
+                                self._legacy_tag_owners[legacy_tag] = env_digest
+                                return legacy_tag, legacy_id
+            image = task_docker_image(
+                resolved_dir,
+                image=None,
+                tag=content_tag,
+                build=self.options.build_missing_images,
+                cli=self.cli,
+            )
+            built_id = self._inspect_local_image_id(image)
+            if self.options.rebuild_images:
+                with self._image_lock:
+                    self._rebuilt_tags.add(content_tag)
+            return image, built_id
 
     def _trial_fingerprint(
         self,
@@ -1822,11 +1878,7 @@ class DockerWorkflowEvaluator:
             "task_digest": _task_content_digest(task),
             "image": image,
             "image_id": image_id,
-            "dockerfile_digest": (
-                _file_sha256(task.task_dir / "environment" / "Dockerfile")
-                if (task.task_dir / "environment" / "Dockerfile").is_file()
-                else ""
-            ),
+            "environment_digest": _environment_context_digest(task.task_dir / "environment"),
             "source_digest": source_digest,
             "providers_digest": _providers_config_digest(self.options.providers_file),
             "effective_model": self._resolve_effective_model(arm),
@@ -2279,7 +2331,7 @@ class DockerWorkflowEvaluator:
                             )
 
             container = await DockerWorkflowContainer.create(
-                image=image,
+                image=image_id or image,
                 envs=envs,
                 mounts=mounts,
                 network=self.options.network,
@@ -2671,6 +2723,7 @@ class DockerWorkflowEvaluator:
         concurrency: int = 1,
     ) -> list[TrialResult]:
         self._validate_unique_trial_dirs(tasks, arms)
+        self._mark_ambiguous_legacy_tags(tasks)
         semaphore = asyncio.Semaphore(max(1, concurrency))
 
         async def _guarded(task: DockerBenchmarkTask, arm: WorkflowArmSpec) -> TrialResult:

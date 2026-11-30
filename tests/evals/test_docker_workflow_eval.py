@@ -1657,6 +1657,56 @@ def test_local_image_reuse_rebuild_flag_concurrency_and_fingerprint(tmp_path: Pa
         assert col_results[0].image != "olympus-judge-task:local"
         assert col_results[1].image != "olympus-judge-task:local"
 
+    # Separate single-task evaluators (e.g. --task Task then --task task) must also refuse
+    # the ambiguous pre-existing legacy tag and build distinct content-addressed images.
+    shared_existing = {"olympus-judge-task:local": "sha256:legacy"}
+    sep_imgs: list[str] = []
+    for idx, single_task in enumerate((upper_task, lower_task)):
+        sep_runner = _ImageStubRunner(existing=shared_existing)
+        ev_sep = DockerWorkflowEvaluator(
+            EvalRunOptions(output_dir=tmp_path / f"out-sep-{idx}", source_root=src_root),
+            cli=DockerCli(runner=sep_runner),
+        )
+        img, _ = ev_sep._resolve_task_image(single_task)
+        assert sep_runner.build_count == 1
+        assert img != "olympus-judge-task:local"
+        sep_imgs.append(img)
+    assert sep_imgs[0] != sep_imgs[1]
+
+    # File permission differences (0644 vs 0600) with identical content produce distinct tags
+    # and invalidate fingerprints.
+    perm_root = tmp_path / "perm_tasks"
+    perm_tags: list[str] = []
+    perm_fps: list[str] = []
+    for dir_name, mode in (("PermA", 0o644), ("PermB", 0o600)):
+        pdir = perm_root / dir_name
+        (pdir / "tests").mkdir(parents=True)
+        (pdir / "environment").mkdir(parents=True)
+        (pdir / "instruction.md").write_text("Fix perm", encoding="utf-8")
+        (pdir / "tests" / "test.sh").write_text("#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n")
+        (pdir / "task.toml").write_text("[agent]\ntimeout_sec = 300\n", encoding="utf-8")
+        (pdir / "environment" / "Dockerfile").write_text(
+            "FROM scratch\nCOPY secret.txt /secret.txt\n", encoding="utf-8"
+        )
+        secret_file = pdir / "environment" / "secret.txt"
+        secret_file.write_text("same-bytes", encoding="utf-8")
+        secret_file.chmod(mode)
+    perm_by_id = {t.task_id: t for t in discover_tasks(perm_root)}
+    perm_runner = _ImageStubRunner(existing={})
+    ev_perm = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out-perm", source_root=src_root),
+        cli=DockerCli(runner=perm_runner),
+    )
+    for tid in ("PermA", "PermB"):
+        t = perm_by_id[tid]
+        ptag, pid = ev_perm._resolve_task_image(t)
+        perm_tags.append(ptag.split(":", 1)[1])
+        perm_fps.append(
+            ev_perm._trial_fingerprint(t, arms[0], source_digest="src1", image=ptag, image_id=pid)
+        )
+    assert perm_tags[0] != perm_tags[1]
+    assert perm_fps[0] != perm_fps[1]
+
     # 5. Moving a tag from image A to image B updates both container launch image_id and
     # trial fingerprint, and invalidates resume even when reusing the same evaluator instance.
     mutable_runner = _ImageStubRunner(existing={expected_tag: "sha256:img-a"})

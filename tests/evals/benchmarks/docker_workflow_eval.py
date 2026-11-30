@@ -24,6 +24,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import statistics
 import subprocess
 import tempfile
@@ -266,10 +267,11 @@ def _environment_context_digest(env_dir: Path) -> str:
             target = os.readlink(entry)
             digest.update(f"L\0{rel}\0{target}\0".encode())
         elif entry.is_file():
-            exec_bit = "1" if (entry.stat().st_mode & 0o111) else "0"
-            digest.update(f"F\0{rel}\0{exec_bit}\0{_file_sha256(entry)}\0".encode())
+            mode_octal = f"{stat.S_IMODE(entry.stat().st_mode):04o}"
+            digest.update(f"F\0{rel}\0{mode_octal}\0{_file_sha256(entry)}\0".encode())
         elif entry.is_dir():
-            digest.update(f"D\0{rel}\0".encode())
+            mode_octal = f"{stat.S_IMODE(entry.stat().st_mode):04o}"
+            digest.update(f"D\0{rel}\0{mode_octal}\0".encode())
     return digest.hexdigest()
 
 
@@ -1787,6 +1789,25 @@ class DockerWorkflowEvaluator:
             with self._image_lock:
                 self._ambiguous_legacy_tags.update(ambiguous)
 
+    @staticmethod
+    def _has_colliding_sibling_context(
+        resolved_dir: Path, slug: str, env_digest: str
+    ) -> bool:
+        """Return True if a sibling task dir shares ``slug`` with a different build context."""
+        parent = resolved_dir.parent
+        with suppress(OSError):
+            for sibling in parent.iterdir():
+                if not sibling.is_dir() or sibling.resolve() == resolved_dir:
+                    continue
+                if _judge_slug(sibling.name) != slug:
+                    continue
+                sib_dockerfile = sibling / "environment" / "Dockerfile"
+                if not sib_dockerfile.is_file():
+                    continue
+                if _environment_context_digest(sib_dockerfile.parent) != env_digest:
+                    return True
+        return False
+
     def _resolve_task_image(self, task: DockerBenchmarkTask) -> tuple[str, str]:
         """Resolve task image and live image ID, reusing cached local images by default."""
         configured = self._configured_task_image(task)
@@ -1806,7 +1827,13 @@ class DockerWorkflowEvaluator:
         slug = _judge_slug(resolved_dir.name)
         content_tag = f"olympus-judge-{slug}:local-{env_digest[:12]}"
         legacy_tag = f"olympus-judge-{slug}:local"
+        sibling_collision = (
+            not self.options.rebuild_images
+            and self._has_colliding_sibling_context(resolved_dir, slug, env_digest)
+        )
         with self._image_lock:
+            if sibling_collision:
+                self._ambiguous_legacy_tags.add(legacy_tag)
             tag_lock = self._image_tag_locks.setdefault(content_tag, threading.Lock())
         with tag_lock:
             with self._image_lock:

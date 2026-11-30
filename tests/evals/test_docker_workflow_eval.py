@@ -356,9 +356,9 @@ def test_end_to_end_matrix_resume_fingerprint_and_scorecard(tmp_path: Path) -> N
             {
                 "providers": [
                     {
-                        "id": "bailian",
+                        "id": "acme",
                         "default": True,
-                        "default_model": "qwen3.8-flash",
+                        "default_model": "demo-flash",
                         "endpoints": [{"api_key": "super-secret-key-99999"}],
                     }
                 ]
@@ -423,7 +423,7 @@ def test_end_to_end_matrix_resume_fingerprint_and_scorecard(tmp_path: Path) -> N
         source_root=source_root,
         providers_file=providers_file,
         pricing_by_model={
-            "qwen3.8-flash": ModelPricing(
+            "demo-flash": ModelPricing(
                 input_per_1m=0.80, output_per_1m=2.70, cached_input_per_1m=0.10, currency="CNY"
             )
         },
@@ -431,14 +431,14 @@ def test_end_to_end_matrix_resume_fingerprint_and_scorecard(tmp_path: Path) -> N
     evaluator = DockerWorkflowEvaluator(options, cli=DockerCli(runner=runner))
     tasks = discover_tasks(tasks_root)
     arms = [
-        WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix", provider="bailian"),
-        WorkflowArmSpec(label="repo_fast_patch", workflow="repo_fast_patch", provider="bailian"),
+        WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix", provider="acme"),
+        WorkflowArmSpec(label="repo_fast_patch", workflow="repo_fast_patch", provider="acme"),
     ]
 
     results = asyncio.run(evaluator.run_matrix(tasks, arms, concurrency=1))
     by_arm = {r.arm: r for r in results}
     assert by_arm["pstack_bugfix"].resolved is True
-    assert by_arm["pstack_bugfix"].model == "qwen3.8-flash"
+    assert by_arm["pstack_bugfix"].model == "demo-flash"
     assert by_arm["pstack_bugfix"].estimated_cost is not None
     assert by_arm["repo_fast_patch"].token_usage["total_tokens"] == 22_000
 
@@ -455,8 +455,8 @@ def test_end_to_end_matrix_resume_fingerprint_and_scorecard(tmp_path: Path) -> N
         WorkflowArmSpec(
             label="pstack_bugfix",
             workflow="pstack_bugfix",
-            provider="bailian",
-            model="qwen3-coder-flash",
+            provider="acme",
+            model="demo-coder",
         )
     ]
     asyncio.run(evaluator.run_matrix(tasks, changed_arms, concurrency=1))
@@ -590,10 +590,10 @@ def test_load_pricing_and_cli_arm_arg_dry_run(
     cfg.write_text(
         """
 pools:
-  bailian:
+  acme:
     currency: CNY
     pricing:
-      qwen3.8-flash:
+      demo-flash:
         currency: CNY
         input_per_1m: "0.80"
         output_per_1m: "2.70"
@@ -604,7 +604,7 @@ pools:
         encoding="utf-8",
     )
     pricing = load_key_ledger_pricing(cfg)
-    assert pricing["qwen3.8-flash"].estimate(
+    assert pricing["demo-flash"].estimate(
         {"input_tokens": 1_000_000, "output_tokens": 500_000, "cache_read_tokens": 2_000_000}
     ) == pytest.approx(2.35)
 
@@ -706,7 +706,7 @@ def test_fingerprint_is_deterministic_across_instances_and_sensitive_to_configs(
     source_root = _make_source_checkout(tmp_path)
     providers = tmp_path / "providers.json"
     providers.write_text(
-        json.dumps({"providers": [{"id": "bailian", "default": True, "default_model": "m1"}]}),
+        json.dumps({"providers": [{"id": "acme", "default": True, "default_model": "m1"}]}),
         encoding="utf-8",
     )
     hc_file = tmp_path / "hc.json"
@@ -714,7 +714,7 @@ def test_fingerprint_is_deterministic_across_instances_and_sensitive_to_configs(
 
     task = DockerBenchmarkTask.from_dir(tasks_root / "t1")
     arm = WorkflowArmSpec(
-        label="hill", workflow="pstack_hillclimb", provider="bailian", hillclimb_config=str(hc_file)
+        label="hill", workflow="pstack_hillclimb", provider="acme", hillclimb_config=str(hc_file)
     )
     opts = EvalRunOptions(
         output_dir=tmp_path / "out", source_root=source_root, providers_file=providers
@@ -731,7 +731,7 @@ def test_fingerprint_is_deterministic_across_instances_and_sensitive_to_configs(
     assert fp1 == fp2
 
     providers.write_text(
-        json.dumps({"providers": [{"id": "bailian", "default": True, "default_model": "m2"}]}),
+        json.dumps({"providers": [{"id": "acme", "default": True, "default_model": "m2"}]}),
         encoding="utf-8",
     )
     fp_model_changed = ev2._trial_fingerprint(task, arm, source_digest=src2, image="img:1")

@@ -412,7 +412,7 @@ def _dir_exposes_pi_secrets(directory: Path) -> bool:
                     depth < 3
                     and entry.is_dir()
                     and not entry.is_symlink()
-                    and name not in ("node_modules", ".git", "releases", "staging")
+                    and name not in ("node_modules", ".git")
                 ):
                     queue.append((entry, depth + 1))
     return False
@@ -1002,7 +1002,7 @@ def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
             "finally:",
             "    conn.close()",
             "found = set()",
-            "reserved_by_actor = {}",
+            "reserved_queue = {}",
             "dispatched_by_actor = {}",
             "settled_actors = set()",
             "purpose_re = re.compile(r'^([a-z0-9_-]+)_(?:step|structured)_\\d+$')",
@@ -1016,12 +1016,17 @@ def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
             "    actor_key = str(actor or '')",
             "    if etype == 'budget.reserved':",
             "        purpose = data.get('purpose')",
+            "        drv = None",
             "        if isinstance(purpose, str):",
             "            m = purpose_re.match(purpose.strip().lower())",
             "            if m:",
-            "                reserved_by_actor.setdefault(actor_key, set()).add(m.group(1))",
+            "                drv = m.group(1)",
+            "        reserved_queue.setdefault(actor_key, []).append(drv)",
             "        continue",
             "    if etype == 'budget.released':",
+            "        q = reserved_queue.get(actor_key)",
+            "        if q:",
+            "            q.pop(0)",
             "        continue",
             "    if etype.endswith('.role_dispatched'):",
             "        val = data.get('driver_spec')",
@@ -1031,8 +1036,12 @@ def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
             "                dispatched_by_actor.setdefault(actor_key, set()).add(name)",
             "        continue",
             "    if etype == 'budget.settled':",
+            "        q = reserved_queue.get(actor_key)",
+            "        popped = q.pop(0) if q else None",
             "        if not data.get('unknown'):",
             "            settled_actors.add(actor_key)",
+            "            if popped:",
+            "                found.add(popped)",
             "    elif etype.startswith('agent.') "
             "or etype in ('turn.receipt', 'budget.external_usage'):",
             "        settled_actors.add(actor_key)",
@@ -1048,11 +1057,7 @@ def build_drivers_used_command(db_path: str, run_id: str | None = None) -> str:
             "        if m:",
             "            found.add(m.group(1))",
             "for actor_key in settled_actors:",
-            "    found.update(reserved_by_actor.get(actor_key, ()))",
             "    found.update(dispatched_by_actor.get(actor_key, ()))",
-            "if settled_actors and not found:",
-            "    for drivers in dispatched_by_actor.values():",
-            "        found.update(drivers)",
             "print(json.dumps(sorted(found)))",
         ]
     )
@@ -1659,34 +1664,41 @@ class DockerWorkflowEvaluator:
     def _resolved_proxy_envs(self) -> dict[str, str]:
         """Compute forwarded host proxy env vars with consistent NO_PROXY/no_proxy."""
         resolved: dict[str, str] = {}
-        if not (self.options.forward_host_proxy and self.options.network == "host"):
-            return resolved
         explicit_lower = {k.lower() for k in self.options.extra_envs}
-        for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            if proxy_key.lower() in explicit_lower:
-                continue
-            proxy_val = os.environ.get(proxy_key)
-            if proxy_val:
-                resolved[proxy_key] = proxy_val
+        forward_active = self.options.forward_host_proxy and self.options.network == "host"
+        if forward_active:
+            for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                if proxy_key.lower() in explicit_lower:
+                    continue
+                proxy_val = os.environ.get(proxy_key)
+                if proxy_val:
+                    resolved[proxy_key] = proxy_val
+
+        has_any_proxy = bool(resolved) or any(
+            k.lower() in ("http_proxy", "https_proxy") and str(v).strip()
+            for k, v in self.options.extra_envs.items()
+        )
+        has_explicit_no_proxy = "no_proxy" in explicit_lower
         merged_no_proxy: list[str] = []
-        if "no_proxy" in explicit_lower:
+        if has_explicit_no_proxy:
             for k, v in self.options.extra_envs.items():
                 if k.lower() == "no_proxy":
                     for item in str(v).split(","):
                         cleaned = item.strip()
                         if cleaned and cleaned not in merged_no_proxy:
                             merged_no_proxy.append(cleaned)
-        else:
+        elif forward_active:
             for key in ("NO_PROXY", "no_proxy"):
                 raw = os.environ.get(key) or ""
                 for item in raw.split(","):
                     cleaned = item.strip()
                     if cleaned and cleaned not in merged_no_proxy:
                         merged_no_proxy.append(cleaned)
-        if resolved or merged_no_proxy:
-            for local_entry in ("127.0.0.1", "localhost"):
-                if local_entry not in merged_no_proxy:
-                    merged_no_proxy.append(local_entry)
+        if has_any_proxy or merged_no_proxy or has_explicit_no_proxy:
+            if has_any_proxy or (forward_active and merged_no_proxy):
+                for local_entry in ("127.0.0.1", "localhost"):
+                    if local_entry not in merged_no_proxy:
+                        merged_no_proxy.append(local_entry)
             combined = ",".join(merged_no_proxy)
             resolved["NO_PROXY"] = combined
             resolved["no_proxy"] = combined

@@ -1213,9 +1213,53 @@ def test_host_pi_mount_provisioning_fingerprint_and_drivers_used(tmp_path: Path)
         "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
         (6, "r-oc", "budget.settled", "hephaestus:T1", json.dumps({"used": 1})),
     )
+    # Released Pi reservation followed by settled OpenCode on same actor -> only opencode.
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (7, "r-rel", "budget.reserved", "hephaestus:T1", json.dumps({"purpose": "pi_step_1"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (8, "r-rel", "budget.released", "hephaestus:T1", json.dumps({})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (
+            9,
+            "r-rel",
+            "budget.reserved",
+            "hephaestus:T1",
+            json.dumps({"purpose": "opencode_step_1"}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (10, "r-rel", "budget.settled", "hephaestus:T1", json.dumps({"used": 1})),
+    )
+    # Unrelated actor settling does not attribute an unexecuted Pi dispatch on another actor.
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (
+            11,
+            "r-other-actor",
+            "craft.role_dispatched",
+            "craft:b",
+            json.dumps({"driver_spec": "pi"}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (12, "r-other-actor", "budget.settled", "align:proposer", json.dumps({"used": 1})),
+    )
     conn.commit()
     conn.close()
-    for rid, expected in (("r1", ["pi"]), ("r-unexec", []), ("r-oc", ["opencode"])):
+    for rid, expected in (
+        ("r1", ["pi"]),
+        ("r-unexec", []),
+        ("r-oc", ["opencode"]),
+        ("r-rel", ["opencode"]),
+        ("r-other-actor", []),
+    ):
         proc = subprocess.run(
             ["/bin/sh", "-c", build_drivers_used_command(str(db_file), rid)],
             check=True,
@@ -1262,6 +1306,14 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     nested_pi.write_text("#!/bin/sh\necho 1.0\n", encoding="utf-8")
     nested_pi.chmod(0o755)
     assert discover_host_pi_layout(pi_bin=nested_pi, node_bin=safe_node) is None
+    # Credentials inside releases/ are also caught (not skipped).
+    rel_root = tmp_path / "rel-pi"
+    (rel_root / "releases").mkdir(parents=True)
+    (rel_root / "releases" / "auth.json").write_text('{"k":"v"}', encoding="utf-8")
+    rel_pi = rel_root / "pi"
+    rel_pi.write_text("#!/bin/sh\necho 1.0\n", encoding="utf-8")
+    rel_pi.chmod(0o755)
+    assert discover_host_pi_layout(pi_bin=rel_pi, node_bin=safe_node) is None
 
     # 2. OLYMPUS_ROLE_DRIVERS normalization + OLYMPUS_WORKER_DRIVER=pi parity.
     oc_arm = WorkflowArmSpec(
@@ -1324,6 +1376,19 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     np_resolved = ev_explicit_np._resolved_proxy_envs()
     assert np_resolved["NO_PROXY"] == "custom.local,127.0.0.1,localhost"
     assert np_resolved["no_proxy"] == "custom.local,127.0.0.1,localhost"
+    # With forward_host_proxy=False / bridge, explicit HTTP_PROXY + empty NO_PROXY adds loopback.
+    ev_bridge_np = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "o-bnp",
+            source_root=src_root,
+            network="bridge",
+            forward_host_proxy=False,
+            extra_envs={"HTTP_PROXY": "http://proxy:8080", "NO_PROXY": ""},
+        )
+    )
+    bnp = ev_bridge_np._resolved_proxy_envs()
+    assert bnp["NO_PROXY"] == "127.0.0.1,localhost"
+    assert bnp["no_proxy"] == "127.0.0.1,localhost"
     # Swapping opencode_bin alters fingerprint.
     oc_a = tmp_path / "oc-a"
     oc_b = tmp_path / "oc-b"

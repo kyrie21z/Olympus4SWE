@@ -850,6 +850,8 @@ def test_r3_edge_cases_quoted_secret_dash_fallback_and_cancel_before_start(
     assert "synthetic passphrase" not in redacted
     assert 'password="<REDACTED>"' in redacted
     assert "plain_next_line_secret" not in redacted
+    multiline_json = '{\n  "access_token":\n  "multiline_json_secret"\n}'
+    assert "multiline_json_secret" not in _redact_text(multiline_json)
 
     # Dash fallback without python must still succeed even if killed child is a zombie.
     pgid_file = tmp_path / "agent_dash.pgid"

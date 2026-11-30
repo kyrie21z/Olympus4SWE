@@ -78,7 +78,7 @@ _SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _STRICT_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 _JSON_SECRET_RE = re.compile(
     r'(?i)("[^"\r\n]*(?:api[_-]?key|token|secret|password|authorization)[^"\r\n]*"'
-    r'[ \t]*:[ \t]*")([^"\r\n]+)(")'
+    r'\s*:\s*")([^"\r\n]+)(")'
 )
 _BEARER_SECRET_RE = re.compile(
     r"(?i)(authorization[ \t]*[:=][ \t]*['\"]?bearer[ \t]+)([^\s'\",}]+)"

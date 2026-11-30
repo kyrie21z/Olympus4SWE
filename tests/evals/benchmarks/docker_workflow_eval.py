@@ -1667,7 +1667,14 @@ class DockerWorkflowEvaluator:
         explicit_lower = {k.lower() for k in self.options.extra_envs}
         forward_active = self.options.forward_host_proxy and self.options.network == "host"
         if forward_active:
-            for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            for proxy_key in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ):
                 if proxy_key.lower() in explicit_lower:
                     continue
                 proxy_val = os.environ.get(proxy_key)
@@ -1675,7 +1682,7 @@ class DockerWorkflowEvaluator:
                     resolved[proxy_key] = proxy_val
 
         has_any_proxy = bool(resolved) or any(
-            k.lower() in ("http_proxy", "https_proxy") and str(v).strip()
+            k.lower() in ("http_proxy", "https_proxy", "all_proxy") and str(v).strip()
             for k, v in self.options.extra_envs.items()
         )
         has_explicit_no_proxy = "no_proxy" in explicit_lower

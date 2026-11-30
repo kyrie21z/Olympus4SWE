@@ -1389,6 +1389,18 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     bnp = ev_bridge_np._resolved_proxy_envs()
     assert bnp["NO_PROXY"] == "127.0.0.1,localhost"
     assert bnp["no_proxy"] == "127.0.0.1,localhost"
+    ev_all_proxy = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "o-ap",
+            source_root=src_root,
+            network="bridge",
+            forward_host_proxy=False,
+            extra_envs={"ALL_PROXY": "socks5://proxy:1080", "NO_PROXY": ""},
+        )
+    )
+    ap_resolved = ev_all_proxy._resolved_proxy_envs()
+    assert ap_resolved["NO_PROXY"] == "127.0.0.1,localhost"
+    assert ap_resolved["no_proxy"] == "127.0.0.1,localhost"
     # Swapping opencode_bin alters fingerprint.
     oc_a = tmp_path / "oc-a"
     oc_b = tmp_path / "oc-b"

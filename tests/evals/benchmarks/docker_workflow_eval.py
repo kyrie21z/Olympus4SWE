@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -65,15 +66,25 @@ DEFAULT_PROVIDERS_CONTAINER_PATH = "/tmp/olympus-providers.json"
 DEFAULT_INSTRUCTION_CONTAINER_PATH = "/tmp/olympus-instruction.txt"
 DEFAULT_HILLCLIMB_CONTAINER_PATH = "/tmp/olympus-hillclimb-config.json"
 DEFAULT_ARCHIVE_CONTAINER_PATH = "/tmp/olympus-src.tar.gz"
+DEFAULT_AGENT_PGID_FILE = "/tmp/olympus-agent.pgid"
 DEFAULT_REWARD_PATH = "/logs/verifier/reward.txt"
 
 _NODE_TRACE_MARKER = "# OLYMPUS_NODE_TRACE"
+_PATCH_CAPTURE_MARKER = "# OLYMPUS_PATCH_CAPTURE"
 _UNTRACKED_DIFF_MAX_FILES = 64
 _TRACE_MAX_EVENTS = 80
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
-_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)(api[_-]?key|token|secret|authorization)(\s*[:=]\s*)(['\"]?)([^\s'\",}]+)\3"
+_STRICT_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_JSON_SECRET_RE = re.compile(
+    r'(?i)("[^"]*(?:api[_-]?key|token|secret|password|authorization)[^"]*"\s*:\s*")([^"]+)(")'
 )
+_BEARER_SECRET_RE = re.compile(r"(?i)(authorization\s*[:=]\s*['\"]?bearer\s+)([^\s'\",}]+)")
+_KV_SECRET_RE = re.compile(
+    r"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\b"
+    r"\s*[:=]\s*)(['\"]?)([^\s'\",}]+)\2"
+)
+_PROVIDER_TOKEN_RE = re.compile(r"\b(?:sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,})\b")
+_RETRYABLE_CATEGORIES = frozenset({"infra_error", "verifier_error", "verifier_timeout"})
 
 
 def _slug(value: str) -> str:
@@ -81,12 +92,99 @@ def _slug(value: str) -> str:
     return cleaned or "item"
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _collect_secrets_from_value(value: Any, *, key_hint: str = "") -> list[str]:
+    found: list[str] = []
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            found.extend(_collect_secrets_from_value(v, key_hint=str(k)))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_collect_secrets_from_value(item, key_hint=key_hint))
+    elif isinstance(value, str):
+        text = value.strip()
+        lowered = key_hint.lower()
+        if text and len(text) >= 6 and any(
+            marker in lowered for marker in ("key", "token", "secret", "password", "authorization")
+        ):
+            found.append(text)
+    return found
+
+
+def extract_known_secrets(
+    *,
+    providers_file: Path | None = None,
+    extra_envs: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    secrets: list[str] = []
+    if providers_file and providers_file.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            parsed = json.loads(providers_file.read_text(encoding="utf-8"))
+            secrets.extend(_collect_secrets_from_value(parsed))
+    if extra_envs:
+        secrets.extend(_collect_secrets_from_value(extra_envs))
+    deduped = sorted(set(secrets), key=len, reverse=True)
+    return tuple(deduped)
+
+
 def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
-    redacted = _SECRET_ASSIGN_RE.sub(r"\1\2\3<REDACTED>\3", text)
+    redacted = text
     for secret in secrets:
         if secret and len(secret) >= 6:
             redacted = redacted.replace(secret, "<REDACTED>")
+    redacted = _JSON_SECRET_RE.sub(r"\1<REDACTED>\3", redacted)
+    redacted = _BEARER_SECRET_RE.sub(r"\1<REDACTED>", redacted)
+    redacted = _KV_SECRET_RE.sub(r"\1\2<REDACTED>\2", redacted)
+    redacted = _PROVIDER_TOKEN_RE.sub("<REDACTED>", redacted)
     return redacted
+
+
+def _redact_structure(value: Any, secrets: Sequence[str] = ()) -> Any:
+    if isinstance(value, str):
+        return _redact_text(value, secrets)
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            lowered = key_str.lower()
+            if isinstance(v, str) and any(
+                marker in lowered
+                for marker in ("api_key", "apikey", "secret", "password", "authorization")
+            ):
+                out[key_str] = "<REDACTED>"
+            else:
+                out[key_str] = _redact_structure(v, secrets)
+        return out
+    if isinstance(value, list):
+        return [_redact_structure(item, secrets) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_structure(item, secrets) for item in value]
+    return value
+
+
+def _contains_credentials(text: str, secrets: Sequence[str] = ()) -> bool:
+    for secret in secrets:
+        if secret and len(secret) >= 6 and secret in text:
+            return True
+    return bool(
+        _JSON_SECRET_RE.search(text)
+        or _BEARER_SECRET_RE.search(text)
+        or _PROVIDER_TOKEN_RE.search(text)
+    )
 
 
 def _tail(text: str, *, max_lines: int = 25, max_chars: int = 1600) -> str:
@@ -114,6 +212,58 @@ def _patch_stats(patch_text: str) -> tuple[int, list[str]]:
         ):
             changed_lines += 1
     return changed_lines, files
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _task_content_digest(task: DockerBenchmarkTask) -> str:
+    digest = hashlib.sha256()
+    for rel in ("task.toml", "instruction.md", "hillclimb_config.json"):
+        candidate = task.task_dir / rel
+        if candidate.is_file():
+            digest.update(rel.encode("utf-8"))
+            digest.update(_file_sha256(candidate).encode("utf-8"))
+    tests_dir = task.task_dir / "tests"
+    if tests_dir.is_dir():
+        for file_path in sorted(p for p in tests_dir.rglob("*") if p.is_file()):
+            rel_name = file_path.relative_to(task.task_dir).as_posix()
+            digest.update(rel_name.encode("utf-8"))
+            digest.update(_file_sha256(file_path).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _resolve_default_model_from_providers(
+    providers_file: Path | None,
+    provider_id: str | None,
+) -> str | None:
+    if not providers_file or not providers_file.is_file():
+        return None
+    with suppress(OSError, json.JSONDecodeError):
+        payload = json.loads(providers_file.read_text(encoding="utf-8"))
+        entries = payload.get("providers") if isinstance(payload, Mapping) else None
+        if not isinstance(entries, list):
+            return None
+        fallback: str | None = None
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            model = entry.get("default_model")
+            if not isinstance(model, str) or not model.strip():
+                continue
+            eid = str(entry.get("id") or "")
+            aliases = [str(a) for a in entry.get("aliases") or []]
+            if provider_id and (provider_id == eid or provider_id in aliases):
+                return model.strip()
+            if entry.get("default") or fallback is None:
+                fallback = model.strip()
+        return fallback
+    return None
 
 
 @dataclass(frozen=True)
@@ -223,6 +373,7 @@ class WorkflowArmSpec:
         default_model: str | None = None,
         default_base_url: str | None = None,
         default_hillclimb_config: str | None = None,
+        extra_cli_args: Sequence[str] = (),
     ) -> WorkflowArmSpec:
         """Parse ``workflow`` or ``label=workflow`` or ``label=workflow@model``."""
         text = raw.strip()
@@ -251,6 +402,7 @@ class WorkflowArmSpec:
             model=model,
             base_url=default_base_url,
             hillclimb_config=default_hillclimb_config if "hillclimb" in workflow else None,
+            extra_cli_args=tuple(extra_cli_args),
         )
 
 
@@ -285,7 +437,7 @@ class TrialResult:
     model: str
     image: str
     resolved: bool
-    reward: float
+    reward: float | None
     status: str
     failure_category: str
     run_id: str
@@ -303,12 +455,15 @@ class TrialResult:
     failure_excerpt: str
     verifier_tail: str
     artifact_dir: str
+    trial_fingerprint: str = ""
+    patch_status: str = "ok"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> TrialResult:
+        raw_reward = payload.get("reward")
         return cls(
             task_id=str(payload["task_id"]),
             category=str(payload.get("category") or "unknown"),
@@ -317,7 +472,7 @@ class TrialResult:
             model=str(payload.get("model") or ""),
             image=str(payload.get("image") or ""),
             resolved=bool(payload.get("resolved")),
-            reward=float(payload.get("reward") or 0.0),
+            reward=None if raw_reward is None else float(raw_reward),
             status=str(payload.get("status") or "unknown"),
             failure_category=str(payload.get("failure_category") or "unknown"),
             run_id=str(payload.get("run_id") or ""),
@@ -341,6 +496,8 @@ class TrialResult:
             failure_excerpt=str(payload.get("failure_excerpt") or ""),
             verifier_tail=str(payload.get("verifier_tail") or ""),
             artifact_dir=str(payload.get("artifact_dir") or ""),
+            trial_fingerprint=str(payload.get("trial_fingerprint") or ""),
+            patch_status=str(payload.get("patch_status") or "ok"),
         )
 
 
@@ -529,29 +686,98 @@ def parse_node_trace_stdout(stdout: str | None) -> list[dict[str, Any]]:
     return []
 
 
-def build_patch_capture_command(repo_dir: str, base_sha: str) -> str:
+def build_patch_capture_command(
+    repo_dir: str,
+    base_sha: str,
+    *,
+    max_untracked_files: int = _UNTRACKED_DIFF_MAX_FILES,
+) -> str:
     """Capture tracked and untracked changes vs. ``base_sha`` without mutating git state."""
-    quoted_repo = shlex.quote(repo_dir)
-    quoted_base = shlex.quote(base_sha)
-    return "\n".join(
+    py_script = "\n".join(
         [
-            "set +e",
-            f"cd {quoted_repo} || exit 0",
-            'git -c safe.directory="$PWD" --no-pager diff '
-            f"{quoted_base} -- 2>/dev/null",
-            'git -c safe.directory="$PWD" ls-files --others --exclude-standard -z '
-            "2>/dev/null | "
-            f"python3 -c 'import subprocess, sys; "
-            f"raw = sys.stdin.buffer.read().split(b\"\\0\"); "
-            f"paths = [p.decode(\"utf-8\", \"replace\") for p in raw if p]"
-            f"[:{_UNTRACKED_DIFF_MAX_FILES}]; "
-            'for p in paths: '
-            'res = subprocess.run(["git", "-c", "safe.directory=*", "--no-pager", '
-            '"diff", "--no-index", "--", "/dev/null", p], '
-            'capture_output=True, text=True); '
-            'sys.stdout.write(res.stdout or "")\'',
+            "import json, subprocess, sys",
+            "repo_dir, base_sha, max_files = sys.argv[1], sys.argv[2], int(sys.argv[3])",
+            "git = ['git', '-c', f'safe.directory={repo_dir}', '-C', repo_dir]",
+            "verify = subprocess.run(",
+            "    git + ['rev-parse', '--verify', f'{base_sha}^{{commit}}'],",
+            "    capture_output=True, text=True,",
+            ")",
+            "if verify.returncode != 0:",
+            "    sys.stderr.write(f'invalid base_sha {base_sha!r}: {verify.stderr.strip()}\\n')",
+            "    raise SystemExit(2)",
+            "tracked = subprocess.run(",
+            "    git + ['--no-pager', 'diff', base_sha, '--'],",
+            "    capture_output=True, text=True, errors='replace',",
+            ")",
+            "if tracked.returncode != 0:",
+            "    sys.stderr.write(tracked.stderr or 'git diff failed\\n')",
+            "    raise SystemExit(3)",
+            "chunks = [tracked.stdout]",
+            "ls_res = subprocess.run(",
+            "    git + ['ls-files', '--others', '--exclude-standard', '-z'],",
+            "    capture_output=True,",
+            ")",
+            "if ls_res.returncode != 0:",
+            "    sys.stderr.write(ls_res.stderr.decode('utf-8', 'replace'))",
+            "    raise SystemExit(4)",
+            "paths = [p.decode('utf-8', 'replace') for p in ls_res.stdout.split(b'\\0') if p]",
+            "truncated = len(paths) > max_files",
+            "binary_files = []",
+            "for rel in paths[:max_files]:",
+            "    diff_res = subprocess.run(",
+            "        git + ['--no-pager', 'diff', '--no-index', '--', '/dev/null', rel],",
+            "        capture_output=True, text=True, errors='replace',",
+            "    )",
+            "    if diff_res.returncode not in (0, 1):",
+            "        sys.stderr.write(diff_res.stderr or f'diff --no-index failed for {rel}\\n')",
+            "        raise SystemExit(5)",
+            "    if 'Binary files ' in diff_res.stdout:",
+            "        binary_files.append(rel)",
+            "    if diff_res.stdout:",
+            "        chunks.append(diff_res.stdout)",
+            "payload = {",
+            "    'patch': ''.join(chunks),",
+            "    'untracked_total': len(paths),",
+            "    'untracked_truncated': truncated,",
+            "    'binary_untracked': binary_files,",
+            "}",
+            "print(json.dumps(payload))",
         ]
     )
+    return "\n".join(
+        [
+            _PATCH_CAPTURE_MARKER,
+            "set -eu",
+            'PY=$(command -v python3 || command -v python || true)',
+            'if [ -z "$PY" ]; then echo "python3 required for patch capture" >&2; exit 127; fi',
+            f'"$PY" - {shlex.quote(repo_dir)} {shlex.quote(base_sha)} '
+            f"{int(max_untracked_files)} <<'OLYMPUS_PATCH_CAPTURE_EOF'",
+            py_script,
+            "OLYMPUS_PATCH_CAPTURE_EOF",
+        ]
+    )
+
+
+def parse_patch_capture_stdout(stdout: str | None) -> tuple[str, str]:
+    """Parse JSON output from :func:`build_patch_capture_command` into ``(patch, status)``."""
+    text = stdout or ""
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("patch"), str):
+            flags: list[str] = []
+            if payload.get("untracked_truncated"):
+                flags.append(f"untracked_truncated(total={payload.get('untracked_total')})")
+            binary_files = payload.get("binary_untracked")
+            if isinstance(binary_files, list) and binary_files:
+                flags.append(f"binary_untracked({len(binary_files)})")
+            return payload["patch"], ",".join(flags) if flags else "ok"
+    return text, "raw_fallback"
 
 
 def build_session_start_command(
@@ -562,6 +788,7 @@ def build_session_start_command(
     arm: WorkflowArmSpec,
     instruction_path: str = DEFAULT_INSTRUCTION_CONTAINER_PATH,
     hillclimb_config_container_path: str | None = None,
+    pgid_file: str | None = DEFAULT_AGENT_PGID_FILE,
 ) -> str:
     """Build the ``olympus session start`` shell command for one workflow arm."""
     args: list[str] = [
@@ -590,24 +817,56 @@ def build_session_start_command(
     if arm.extra_cli_args:
         args.extend(arm.extra_cli_args)
     joined = shlex.join(args)
-    return (
-        f"set -o pipefail; "
-        f'MSG=$(cat {shlex.quote(instruction_path)}); '
-        f'{joined} --message "$MSG"'
+    prefix_parts = ["set -o pipefail"]
+    if pgid_file:
+        quoted_pgid = shlex.quote(pgid_file)
+        prefix_parts.append(f"rm -f {quoted_pgid}")
+        prefix_parts.append(f'printf "%s\\n" "$$" > {quoted_pgid}')
+    prefix_parts.append(f'MSG=$(cat {shlex.quote(instruction_path)})')
+    prefix_parts.append(f'{joined} --message "$MSG"')
+    return "; ".join(prefix_parts)
+
+
+def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> str:
+    """Terminate and wait for a timed-out in-container process group."""
+    quoted = shlex.quote(pgid_file)
+    return "\n".join(
+        [
+            "set +e",
+            f"if [ ! -f {quoted} ]; then echo TERMINATED_NO_PGID; exit 0; fi",
+            f"PGID=$(cat {quoted} 2>/dev/null | tr -dc '0-9')",
+            'if [ -z "$PGID" ]; then echo TERMINATED_EMPTY_PGID; exit 0; fi',
+            'kill -TERM -- -"$PGID" "$PGID" 2>/dev/null || true',
+            "for _ in 1 2 3 4 5; do",
+            '  if ! kill -0 -- -"$PGID" 2>/dev/null && ! kill -0 "$PGID" 2>/dev/null; then',
+            "    echo TERMINATED; exit 0",
+            "  fi",
+            "  sleep 0.4",
+            "done",
+            'kill -KILL -- -"$PGID" "$PGID" 2>/dev/null || true',
+            "for _ in 1 2 3 4 5; do",
+            '  if ! kill -0 -- -"$PGID" 2>/dev/null && ! kill -0 "$PGID" 2>/dev/null; then',
+            "    echo TERMINATED; exit 0",
+            "  fi",
+            "  sleep 0.4",
+            "done",
+            "echo STILL_ALIVE; exit 1",
+        ]
     )
 
 
-def parse_reward_text(text: str | None) -> float:
-    if not text:
-        return 0.0
-    for token in text.strip().split():
-        try:
-            value = float(token)
-        except ValueError:
-            continue
-        if math.isfinite(value):
-            return value
-    return 0.0
+def parse_reward_text(text: str | None) -> float | None:
+    """Strictly parse a single finite numeric reward from ``reward.txt``."""
+    if text is None:
+        return None
+    stripped = text.strip()
+    if not stripped or not _STRICT_FLOAT_RE.fullmatch(stripped):
+        return None
+    try:
+        value = float(stripped)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
 
 
 def classify_failure(
@@ -617,13 +876,18 @@ def classify_failure(
     patch_lines: int,
     timed_out: bool,
     infra_error: bool,
+    verifier_status: str = "ok",
 ) -> str:
-    if resolved:
-        return "passed"
     if infra_error:
         return "infra_error"
     if timed_out or status == "timeout":
         return "timeout"
+    if verifier_status == "timeout":
+        return "verifier_timeout"
+    if verifier_status != "ok":
+        return "verifier_error"
+    if resolved:
+        return "passed"
     if status == "needs_input":
         return "needs_input"
     if status == "failed":
@@ -640,11 +904,43 @@ def _last_trace_node(trace: Sequence[Mapping[str, Any]]) -> str:
             node = summary.get("node") or summary.get("node_name")
             if node:
                 return f"{node} ({event.get('event_type', '')})"
+    for event in reversed(trace):
+        etype = str(event.get("event_type") or "")
+        if etype and not etype.startswith("session."):
+            stage = str(event.get("stage") or "")
+            return f"{stage}:{etype}" if stage else etype
+    for event in reversed(trace):
         etype = str(event.get("event_type") or "")
         if etype:
             stage = str(event.get("stage") or "")
             return f"{stage}:{etype}" if stage else etype
     return ""
+
+
+def _parse_discovered_repo(stdout: str | None) -> str | None:
+    if not stdout:
+        return None
+    matches = re.findall(r"^OLYMPUS_REPO=(.+)$", stdout, flags=re.MULTILINE)
+    if matches:
+        candidate = matches[-1].strip()
+        if candidate.startswith("/"):
+            return candidate
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("/") and stripped != "/":
+            return stripped
+    return None
+
+
+def _is_inline_json_object(raw: str) -> bool:
+    stripped = raw.strip()
+    if not stripped.startswith("{"):
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, dict)
 
 
 class DockerWorkflowContainer:
@@ -654,6 +950,23 @@ class DockerWorkflowContainer:
         self.container_id = name
         self.image = image
         self._cli = cli or DockerCli()
+
+    @classmethod
+    async def _force_remove_by_name(cls, docker: DockerCli, container: str) -> None:
+        try:
+            proc = await asyncio.shield(docker.arun(["rm", "-f", container], timeout=60))
+        except Exception as exc:
+            log.warning("failed to remove container %s: %s", container, exc)
+            return
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").lower()
+            if "no such container" not in stderr:
+                log.warning(
+                    "docker rm -f %s returned %s: %s",
+                    container,
+                    proc.returncode,
+                    (proc.stderr or proc.stdout).strip(),
+                )
 
     @classmethod
     async def create(
@@ -679,30 +992,43 @@ class DockerWorkflowContainer:
         if env_file is not None:
             args.extend(["--env-file", env_file])
         args.extend(["--entrypoint", "/bin/sh", image, "-c", "sleep infinity"])
+
+        run_task = asyncio.create_task(docker.arun(args, timeout=180))
         try:
-            proc = await docker.arun(args, timeout=180)
+            proc = await run_task
+        except BaseException:
+            with suppress(BaseException):
+                await asyncio.shield(run_task)
+            await cls._force_remove_by_name(docker, container)
+            raise
         finally:
             if env_file is not None:
                 with suppress(OSError):
                     os.unlink(env_file)
+
         if proc.returncode != 0:
+            await cls._force_remove_by_name(docker, container)
             raise RuntimeError(
                 f"docker run failed for {image!r}: "
                 f"{(proc.stderr or proc.stdout or '').strip()[-1200:]}"
             )
+
         instance = cls(name=container, image=image, cli=docker)
-        deadline = time.monotonic() + ready_timeout_sec
-        while True:
-            probe = await docker.arun(["exec", container, "/bin/sh", "-c", "true"], timeout=15)
-            if probe.returncode == 0:
-                return instance
-            if time.monotonic() >= deadline:
-                with suppress(RuntimeError):
-                    await instance.kill()
-                raise RuntimeError(
-                    f"container {container!r} did not become ready within {ready_timeout_sec:.0f}s"
-                )
-            await asyncio.sleep(0.5)
+        try:
+            deadline = time.monotonic() + ready_timeout_sec
+            while True:
+                probe = await docker.arun(["exec", container, "/bin/sh", "-c", "true"], timeout=15)
+                if probe.returncode == 0:
+                    return instance
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"container {container!r} did not become ready within "
+                        f"{ready_timeout_sec:.0f}s"
+                    )
+                await asyncio.sleep(0.5)
+        except BaseException:
+            await cls._force_remove_by_name(docker, container)
+            raise
 
     async def exec(
         self,
@@ -764,7 +1090,10 @@ class DockerWorkflowContainer:
             )
 
     async def kill(self) -> None:
-        proc = await self._cli.arun(["rm", "-f", self.container_id], timeout=60)
+        try:
+            proc = await asyncio.shield(self._cli.arun(["rm", "-f", self.container_id], timeout=60))
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"docker rm -f {self.container_id} timed out") from exc
         if proc.returncode != 0:
             stderr = (proc.stderr or "").lower()
             if "no such container" not in stderr:
@@ -784,17 +1113,87 @@ class DockerWorkflowEvaluator:
         self.options = options
         self.cli = cli or DockerCli()
         self._archive_path: Path | None = None
+        self._archive_sha256: str | None = None
+        self._known_secrets = extract_known_secrets(
+            providers_file=options.providers_file,
+            extra_envs=options.extra_envs,
+        )
 
-    def _ensure_source_archive(self) -> Path:
-        if self._archive_path is None or not self._archive_path.is_file():
+    def _ensure_source_archive(self) -> tuple[Path, str]:
+        if (
+            self._archive_path is None
+            or self._archive_sha256 is None
+            or not self._archive_path.is_file()
+        ):
             self.options.output_dir.mkdir(parents=True, exist_ok=True)
             archive = self.options.output_dir / ".olympus-src.tar.gz"
             stage_source_archive(self.options.source_root, archive)
             self._archive_path = archive
-        return self._archive_path
+            self._archive_sha256 = _file_sha256(archive)
+        return self._archive_path, self._archive_sha256
 
     def _trial_dir(self, task: DockerBenchmarkTask, arm: WorkflowArmSpec) -> Path:
         return self.options.output_dir / "trials" / _slug(task.task_id) / _slug(arm.label)
+
+    def _validate_unique_trial_dirs(
+        self,
+        tasks: Sequence[DockerBenchmarkTask],
+        arms: Sequence[WorkflowArmSpec],
+    ) -> None:
+        seen: dict[Path, tuple[str, str]] = {}
+        for task in tasks:
+            for arm in arms:
+                path = self._trial_dir(task, arm)
+                key = (task.task_id, arm.label)
+                if path in seen and seen[path] != key:
+                    raise ValueError(
+                        f"artifact directory collision at {path} between {seen[path]} and {key}"
+                    )
+                seen[path] = key
+
+    def _trial_fingerprint(
+        self,
+        task: DockerBenchmarkTask,
+        arm: WorkflowArmSpec,
+        *,
+        archive_sha256: str,
+        image: str,
+    ) -> str:
+        payload = {
+            "task_id": task.task_id,
+            "task_digest": _task_content_digest(task),
+            "image": image,
+            "archive_sha256": archive_sha256,
+            "arm": asdict(arm),
+            "agent_timeout": (
+                self.options.agent_timeout_override_sec
+                if self.options.agent_timeout_override_sec is not None
+                else task.agent_timeout_sec
+            ),
+            "verifier_timeout": (
+                self.options.verifier_timeout_override_sec
+                if self.options.verifier_timeout_override_sec is not None
+                else task.verifier_timeout_sec
+            ),
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def _resolve_effective_model(
+        self,
+        arm: WorkflowArmSpec,
+        envelope: SessionEnvelopeView | None = None,
+    ) -> str:
+        if arm.model:
+            return arm.model
+        if envelope is not None:
+            raw = envelope.raw
+            for key in ("model", "primary_model"):
+                val = raw.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        inferred = _resolve_default_model_from_providers(self.options.providers_file, arm.provider)
+        return inferred or ""
 
     def _resolve_pricing(self, model: str | None) -> ModelPricing | None:
         if not model:
@@ -810,17 +1209,27 @@ class DockerWorkflowEvaluator:
             timeout=30,
             shell="/bin/sh",
         )
-        discovered = (probe.stdout or "").strip().splitlines()
-        if discovered and discovered[-1].strip().startswith("/"):
-            return discovered[-1].strip()
-        fallback = await container.exec(
-            'for d in /app /testbed /workspace/repo /workspace; do '
-            'if [ -d "$d/.git" ]; then echo "$d"; exit 0; fi; done; pwd',
-            timeout=30,
+        candidate = _parse_discovered_repo(probe.stdout)
+        if not candidate:
+            fallback = await container.exec(
+                'for d in /app /testbed /workspace/repo /workspace; do '
+                'if [ -d "$d/.git" ] || [ -f "$d/.git" ]; then '
+                'echo "OLYMPUS_REPO=$d"; exit 0; fi; done',
+                timeout=30,
+                shell="/bin/sh",
+            )
+            candidate = _parse_discovered_repo(fallback.stdout)
+        if not candidate:
+            raise RuntimeError("could not discover a valid git repository inside container")
+        verify = await container.exec(
+            'git -c safe.directory="$PWD" rev-parse --is-inside-work-tree 2>/dev/null',
+            timeout=20,
+            cwd=candidate,
             shell="/bin/sh",
         )
-        lines = [line.strip() for line in fallback.stdout.splitlines() if line.strip()]
-        return lines[-1] if lines else "/app"
+        if verify.exit_code != 0 or verify.stdout.strip() != "true":
+            raise RuntimeError(f"discovered workspace {candidate!r} is not a git work tree")
+        return candidate
 
     async def _install_olympus(
         self,
@@ -845,7 +1254,7 @@ class DockerWorkflowEvaluator:
         if outcome.exit_code != 0:
             raise RuntimeError(
                 "failed to install olympus in container: "
-                f"{_tail(outcome.stderr or outcome.stdout)}"
+                f"{_tail(_redact_text(outcome.stderr or outcome.stdout, self._known_secrets))}"
             )
         lines = [line.strip() for line in outcome.stdout.splitlines() if line.strip()]
         for line in reversed(lines):
@@ -861,12 +1270,22 @@ class DockerWorkflowEvaluator:
     ) -> str | None:
         raw = arm.hillclimb_config
         if raw:
+            if _is_inline_json_object(raw):
+                await container.copy_bytes(DEFAULT_HILLCLIMB_CONTAINER_PATH, raw)
+                return DEFAULT_HILLCLIMB_CONTAINER_PATH
             candidate = Path(raw).expanduser()
-            if candidate.is_file():
+            try:
+                is_file = candidate.is_file()
+            except OSError as exc:
+                raise ValueError(
+                    f"invalid --hillclimb-config: expected a JSON object or file path ({exc})"
+                ) from exc
+            if is_file:
                 await container.copy_host_path(candidate, DEFAULT_HILLCLIMB_CONTAINER_PATH)
                 return DEFAULT_HILLCLIMB_CONTAINER_PATH
-            await container.copy_bytes(DEFAULT_HILLCLIMB_CONTAINER_PATH, raw)
-            return DEFAULT_HILLCLIMB_CONTAINER_PATH
+            raise FileNotFoundError(
+                f"--hillclimb-config is neither valid JSON nor an existing file: {raw[:120]!r}"
+            )
         if "hillclimb" in arm.workflow and task.hillclimb_config_path is not None:
             await container.copy_host_path(
                 task.hillclimb_config_path, DEFAULT_HILLCLIMB_CONTAINER_PATH
@@ -881,25 +1300,23 @@ class DockerWorkflowEvaluator:
     ) -> TrialResult:
         trial_dir = self._trial_dir(task, arm)
         result_path = trial_dir / "result.json"
-        if self.options.resume and result_path.is_file():
-            with suppress(OSError, json.JSONDecodeError, KeyError, ValueError):
-                cached = TrialResult.from_dict(
-                    json.loads(result_path.read_text(encoding="utf-8"))
-                )
-                if cached.failure_category != "infra_error" or not self.options.retry_infra_errors:
-                    log.info("Reusing cached trial %s / %s", task.task_id, arm.label)
-                    return cached
-
-        trial_dir.mkdir(parents=True, exist_ok=True)
         total_start = time.monotonic()
         setup_duration = 0.0
         agent_duration = 0.0
         verifier_duration = 0.0
         image = task.docker_image or ""
+        fingerprint = ""
+        usage: dict[str, Any] = zero_token_usage()
+        node_trace: list[dict[str, Any]] = []
+        patch_lines = 0
+        patch_files: list[str] = []
+        patch_status = "not_captured"
+        run_id = ""
+        effective_model = self._resolve_effective_model(arm)
         container: DockerWorkflowContainer | None = None
 
         try:
-            setup_start = time.monotonic()
+            archive_path, archive_sha = self._ensure_source_archive()
             image = await asyncio.to_thread(
                 task_docker_image,
                 task.task_dir,
@@ -907,7 +1324,23 @@ class DockerWorkflowEvaluator:
                 build=self.options.build_missing_images,
                 cli=self.cli,
             )
-            archive_path = self._ensure_source_archive()
+            fingerprint = self._trial_fingerprint(
+                task, arm, archive_sha256=archive_sha, image=image
+            )
+            if self.options.resume and result_path.is_file():
+                with suppress(OSError, json.JSONDecodeError, KeyError, ValueError):
+                    cached = TrialResult.from_dict(
+                        json.loads(result_path.read_text(encoding="utf-8"))
+                    )
+                    retryable = cached.failure_category in _RETRYABLE_CATEGORIES
+                    if cached.trial_fingerprint == fingerprint and (
+                        not retryable or not self.options.retry_infra_errors
+                    ):
+                        log.info("Reusing cached trial %s / %s", task.task_id, arm.label)
+                        return cached
+
+            trial_dir.mkdir(parents=True, exist_ok=True)
+            setup_start = time.monotonic()
 
             mounts: list[tuple[Path, str, bool]] = []
             envs: dict[str, str] = {
@@ -941,9 +1374,10 @@ class DockerWorkflowEvaluator:
             workspace = await self._discover_workspace(container)
 
             quoted_state = shlex.quote(DEFAULT_STATE_DIR)
-            await container.exec(
+            prep = await container.exec(
                 "\n".join(
                     [
+                        "set -eu",
                         "git config --global --add safe.directory '*'",
                         'git config --global user.name "${GIT_AUTHOR_NAME:-Olympus Eval}"',
                         'git config --global user.email "${GIT_AUTHOR_EMAIL:-eval@olympus.local}"',
@@ -954,14 +1388,21 @@ class DockerWorkflowEvaluator:
                 cwd=workspace,
                 shell="/bin/sh",
             )
+            if prep.exit_code != 0:
+                detail = _tail(_redact_text(prep.stderr, self._known_secrets))
+                raise RuntimeError(f"workspace setup failed: {detail}")
             base_sha_res = await container.exec(
-                'git -c safe.directory="$PWD" rev-parse HEAD 2>/dev/null || echo HEAD',
+                'git -c safe.directory="$PWD" rev-parse --verify HEAD^{commit}',
                 timeout=20,
                 cwd=workspace,
                 shell="/bin/sh",
             )
             sha_lines = [line.strip() for line in base_sha_res.stdout.splitlines() if line.strip()]
-            base_sha = sha_lines[-1] if sha_lines else "HEAD"
+            if base_sha_res.exit_code != 0 or not sha_lines:
+                raise RuntimeError(
+                    f"failed to resolve base HEAD commit in {workspace}: {base_sha_res.stderr}"
+                )
+            base_sha = sha_lines[-1]
 
             await container.copy_bytes(DEFAULT_INSTRUCTION_CONTAINER_PATH, task.instruction)
             hillclimb_path = await self._prepare_hillclimb_config(container, task, arm)
@@ -979,6 +1420,7 @@ class DockerWorkflowEvaluator:
                 arm=arm,
                 instruction_path=DEFAULT_INSTRUCTION_CONTAINER_PATH,
                 hillclimb_config_container_path=hillclimb_path,
+                pgid_file=DEFAULT_AGENT_PGID_FILE,
             )
             agent_start = time.monotonic()
             agent_res = await container.exec(
@@ -989,93 +1431,171 @@ class DockerWorkflowEvaluator:
             )
             agent_duration = round(time.monotonic() - agent_start, 3)
 
-            (trial_dir / "agent_stdout.log").write_text(
-                _redact_text(agent_res.stdout), encoding="utf-8"
+            _atomic_write_text(
+                trial_dir / "agent_stdout.log",
+                _redact_text(agent_res.stdout, self._known_secrets),
             )
-            (trial_dir / "agent_stderr.log").write_text(
-                _redact_text(agent_res.stderr), encoding="utf-8"
+            _atomic_write_text(
+                trial_dir / "agent_stderr.log",
+                _redact_text(agent_res.stderr, self._known_secrets),
             )
 
             timed_out = agent_res.exit_code == 124 and "timed out" in agent_res.stderr.lower()
+            termination_confirmed = True
+            if timed_out:
+                term_res = await container.exec(
+                    build_terminate_pgid_command(DEFAULT_AGENT_PGID_FILE),
+                    timeout=30,
+                    shell="/bin/sh",
+                )
+                termination_confirmed = (
+                    term_res.exit_code == 0 and "STILL_ALIVE" not in term_res.stdout
+                )
+
             envelope = parse_session_envelope(agent_res.stdout)
             if envelope is None:
-                err_detail = _tail(agent_res.stderr or agent_res.stdout)
+                raw_err = agent_res.stderr or agent_res.stdout
+                err_detail = _tail(_redact_text(raw_err, self._known_secrets))
                 envelope = SessionEnvelopeView.failure(
                     "olympus session timed out"
                     if timed_out
                     else (err_detail or "olympus session produced no JSON envelope")
                 )
-            (trial_dir / "envelope.json").write_text(
-                json.dumps(dict(envelope.raw), indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
+            run_id = envelope.run_id
+            effective_model = self._resolve_effective_model(arm, envelope)
+
+            safe_envelope = _redact_structure(dict(envelope.raw), self._known_secrets)
+            _atomic_write_text(
+                trial_dir / "envelope.json",
+                json.dumps(safe_envelope, indent=2, ensure_ascii=False) + "\n",
             )
 
-            usage = normalize_token_usage(envelope.raw.get("token_usage"))
+            env_usage = normalize_token_usage(envelope.raw.get("token_usage"))
             db_path = f"{DEFAULT_STATE_DIR}/olympus.db"
             budget_res = await container.exec(
-                build_budget_settled_command(db_path, envelope.run_id or None),
+                build_budget_settled_command(db_path, run_id or None),
                 timeout=30,
                 shell="/bin/sh",
             )
             db_usage = parse_budget_settled_stdout(budget_res.stdout)
-            usage = merge_token_usage(usage, db_usage) or zero_token_usage()
+            usage = merge_token_usage(env_usage, db_usage) or zero_token_usage()
 
             trace_res = await container.exec(
-                build_node_trace_command(db_path, envelope.run_id or None),
+                build_node_trace_command(db_path, run_id or None),
                 timeout=30,
                 shell="/bin/sh",
             )
-            node_trace = parse_node_trace_stdout(trace_res.stdout)
-            (trial_dir / "node_trace.json").write_text(
+            raw_trace = parse_node_trace_stdout(trace_res.stdout)
+            node_trace = _redact_structure(raw_trace, self._known_secrets)
+            _atomic_write_text(
+                trial_dir / "node_trace.json",
                 json.dumps(node_trace, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
             )
 
-            patch_res = await container.exec(
-                build_patch_capture_command(workspace, base_sha),
-                timeout=60,
-                cwd=workspace,
-                shell="/bin/sh",
-            )
-            patch_text = patch_res.stdout or ""
-            (trial_dir / "final.patch").write_text(patch_text, encoding="utf-8")
-            patch_lines, patch_files = _patch_stats(patch_text)
+            if termination_confirmed:
+                patch_res = await container.exec(
+                    build_patch_capture_command(workspace, base_sha),
+                    timeout=60,
+                    cwd=workspace,
+                    shell="/bin/sh",
+                )
+                if patch_res.exit_code != 0:
+                    patch_status = f"capture_failed(exit={patch_res.exit_code})"
+                    patch_text = ""
+                else:
+                    patch_text, patch_status = parse_patch_capture_stdout(patch_res.stdout)
+                if patch_text and _contains_credentials(patch_text, self._known_secrets):
+                    patch_status = (
+                        f"{patch_status},credentials_redacted"
+                        if patch_status != "ok"
+                        else "credentials_redacted"
+                    )
+                    patch_text = _redact_text(patch_text, self._known_secrets)
+                _atomic_write_text(trial_dir / "final.patch", patch_text)
+                patch_lines, patch_files = _patch_stats(patch_text)
+            else:
+                patch_status = "skipped_unterminated_timeout"
+                _atomic_write_text(trial_dir / "final.patch", "")
 
-            verifier_start = time.monotonic()
-            await container.exec(
-                "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier /logs/artifacts",
-                timeout=30,
-                shell="/bin/sh",
-            )
-            await container.copy_host_path(task.task_dir / "tests", "/tests")
-            verifier_timeout = (
-                self.options.verifier_timeout_override_sec
-                if self.options.verifier_timeout_override_sec is not None
-                else task.verifier_timeout_sec
-            )
-            verifier_res = await container.exec(
-                "chmod +x /tests/test.sh 2>/dev/null || true; bash /tests/test.sh",
-                timeout=verifier_timeout,
-                cwd=workspace,
-                shell="/bin/bash",
-            )
-            reward_res = await container.exec(
-                f"cat {shlex.quote(DEFAULT_REWARD_PATH)} 2>/dev/null || true",
-                timeout=20,
-                shell="/bin/sh",
-            )
-            verifier_duration = round(time.monotonic() - verifier_start, 3)
+            reward: float | None = None
+            resolved = False
+            verifier_status = "ok"
+            verifier_tail = ""
+            verifier_exit_code = 0
 
-            verifier_log = (
-                f"exit_code={verifier_res.exit_code}\n"
-                f"--- STDOUT ---\n{verifier_res.stdout}\n"
-                f"--- STDERR ---\n{verifier_res.stderr}\n"
-            )
-            (trial_dir / "verifier.log").write_text(
-                _redact_text(verifier_log), encoding="utf-8"
-            )
-            reward = parse_reward_text(reward_res.stdout)
-            resolved = reward >= 1.0
+            if timed_out:
+                verifier_status = "skipped_agent_timeout"
+                verifier_tail = (
+                    "verifier skipped after agent timeout"
+                    if termination_confirmed
+                    else "verifier skipped: timed-out agent process group remained alive"
+                )
+                _atomic_write_text(trial_dir / "verifier.log", verifier_tail + "\n")
+            else:
+                verifier_start = time.monotonic()
+                clean_res = await container.exec(
+                    "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier /logs/artifacts",
+                    timeout=30,
+                    shell="/bin/sh",
+                )
+                if clean_res.exit_code != 0:
+                    raise RuntimeError(
+                        f"failed to prepare /tests and /logs/verifier: {clean_res.stderr}"
+                    )
+                await container.copy_host_path(task.task_dir / "tests", "/tests")
+                verifier_timeout = (
+                    self.options.verifier_timeout_override_sec
+                    if self.options.verifier_timeout_override_sec is not None
+                    else task.verifier_timeout_sec
+                )
+                verifier_res = await container.exec(
+                    "chmod +x /tests/test.sh 2>/dev/null || true; bash /tests/test.sh",
+                    timeout=verifier_timeout,
+                    cwd=workspace,
+                    shell="/bin/bash",
+                )
+                verifier_duration = round(time.monotonic() - verifier_start, 3)
+                verifier_exit_code = verifier_res.exit_code
+                verifier_timed_out = (
+                    verifier_res.exit_code == 124 and "timed out" in verifier_res.stderr.lower()
+                )
+                verifier_log = (
+                    f"exit_code={verifier_res.exit_code}\n"
+                    f"--- STDOUT ---\n{verifier_res.stdout}\n"
+                    f"--- STDERR ---\n{verifier_res.stderr}\n"
+                )
+                _atomic_write_text(
+                    trial_dir / "verifier.log",
+                    _redact_text(verifier_log, self._known_secrets),
+                )
+                verifier_tail = _redact_text(
+                    _tail(
+                        f"{verifier_res.stdout}\n{verifier_res.stderr}",
+                        max_lines=18,
+                        max_chars=1000,
+                    ),
+                    self._known_secrets,
+                )
+                if verifier_timed_out:
+                    verifier_status = "timeout"
+                else:
+                    reward_res = await container.exec(
+                        f"if [ -f {shlex.quote(DEFAULT_REWARD_PATH)} ]; then "
+                        f"cat {shlex.quote(DEFAULT_REWARD_PATH)}; else exit 44; fi",
+                        timeout=20,
+                        shell="/bin/sh",
+                    )
+                    if reward_res.exit_code == 44:
+                        verifier_status = "missing_reward"
+                    elif reward_res.exit_code != 0:
+                        verifier_status = f"reward_read_failed(exit={reward_res.exit_code})"
+                    else:
+                        parsed_reward = parse_reward_text(reward_res.stdout)
+                        if parsed_reward is None:
+                            verifier_status = "invalid_reward"
+                        else:
+                            reward = parsed_reward
+                            resolved = reward >= 1.0
 
             status = "timeout" if timed_out else envelope.status
             failure_category = classify_failure(
@@ -1084,15 +1604,18 @@ class DockerWorkflowEvaluator:
                 patch_lines=patch_lines,
                 timed_out=timed_out,
                 infra_error=False,
-            )
-            verifier_tail = _tail(
-                f"{verifier_res.stdout}\n{verifier_res.stderr}",
-                max_lines=18,
-                max_chars=1000,
+                verifier_status=verifier_status,
             )
             failure_excerpt = ""
             if not resolved:
                 parts: list[str] = []
+                if timed_out:
+                    parts.append(
+                        f"agent timed out after {agent_timeout:.0f}s"
+                        + ("" if termination_confirmed else " (process group still alive)")
+                    )
+                elif verifier_status != "ok":
+                    parts.append(f"verifier {verifier_status} (exit={verifier_exit_code})")
                 if envelope.error:
                     parts.append(envelope.error.strip()[:400])
                 elif envelope.message and status != "completed":
@@ -1101,11 +1624,11 @@ class DockerWorkflowEvaluator:
                     parts.append("blockers=" + "; ".join(envelope.unresolved_blockers)[:300])
                 if not parts and patch_lines == 0:
                     parts.append("no workspace diff produced")
-                if not parts:
-                    parts.append(f"verifier reward={reward:.2f} (exit={verifier_res.exit_code})")
-                failure_excerpt = _redact_text(" | ".join(parts))
+                if not parts and reward is not None:
+                    parts.append(f"verifier reward={reward:.2f} (exit={verifier_exit_code})")
+                failure_excerpt = _redact_text(" | ".join(parts), self._known_secrets)
 
-            pricing = self._resolve_pricing(arm.model)
+            pricing = self._resolve_pricing(effective_model)
             estimated_cost = pricing.estimate(usage) if pricing else None
             cost_currency = pricing.currency if (pricing and estimated_cost is not None) else None
 
@@ -1114,13 +1637,13 @@ class DockerWorkflowEvaluator:
                 category=task.category,
                 arm=arm.label,
                 workflow=arm.workflow,
-                model=arm.model or "",
+                model=effective_model,
                 image=image,
                 resolved=resolved,
                 reward=reward,
                 status=status,
                 failure_category=failure_category,
-                run_id=envelope.run_id,
+                run_id=run_id,
                 setup_duration_sec=setup_duration,
                 agent_duration_sec=agent_duration,
                 verifier_duration_sec=verifier_duration,
@@ -1133,46 +1656,62 @@ class DockerWorkflowEvaluator:
                 node_trace=node_trace,
                 last_node=_last_trace_node(node_trace),
                 failure_excerpt=failure_excerpt,
-                verifier_tail=_redact_text(verifier_tail),
+                verifier_tail=verifier_tail,
                 artifact_dir=str(trial_dir),
+                trial_fingerprint=fingerprint,
+                patch_status=patch_status,
             )
         except Exception as exc:
-            log.exception("Trial failed with infra error: %s / %s", task.task_id, arm.label)
+            log.error(
+                "Trial failed with infra error (%s / %s): %s",
+                task.task_id,
+                arm.label,
+                _redact_text(f"{type(exc).__name__}: {exc}", self._known_secrets),
+            )
+            pricing = self._resolve_pricing(effective_model)
+            estimated_cost = (
+                pricing.estimate(usage) if pricing and usage.get("total_tokens") else None
+            )
+            cost_currency = pricing.currency if (pricing and estimated_cost is not None) else None
             result = TrialResult(
                 task_id=task.task_id,
                 category=task.category,
                 arm=arm.label,
                 workflow=arm.workflow,
-                model=arm.model or "",
+                model=effective_model,
                 image=image,
                 resolved=False,
-                reward=0.0,
+                reward=None,
                 status="infra_error",
                 failure_category="infra_error",
-                run_id="",
+                run_id=run_id,
                 setup_duration_sec=setup_duration,
                 agent_duration_sec=agent_duration,
                 verifier_duration_sec=verifier_duration,
                 total_duration_sec=round(time.monotonic() - total_start, 3),
-                token_usage=zero_token_usage(),
-                estimated_cost=None,
-                cost_currency=None,
-                patch_lines=0,
-                patch_files=[],
-                node_trace=[],
-                last_node="",
-                failure_excerpt=_redact_text(f"{type(exc).__name__}: {exc}")[:800],
+                token_usage=usage,
+                estimated_cost=estimated_cost,
+                cost_currency=cost_currency,
+                patch_lines=patch_lines,
+                patch_files=patch_files,
+                node_trace=node_trace,
+                last_node=_last_trace_node(node_trace),
+                failure_excerpt=_redact_text(
+                    f"{type(exc).__name__}: {exc}", self._known_secrets
+                )[:800],
                 verifier_tail="",
                 artifact_dir=str(trial_dir),
+                trial_fingerprint=fingerprint,
+                patch_status=patch_status,
             )
         finally:
             if container is not None and not self.options.keep_containers:
                 with suppress(RuntimeError):
-                    await container.kill()
+                    await asyncio.shield(container.kill())
 
-        result_path.write_text(
+        _atomic_write_text(
+            result_path,
             json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
         )
         return result
 
@@ -1183,6 +1722,7 @@ class DockerWorkflowEvaluator:
         *,
         concurrency: int = 1,
     ) -> list[TrialResult]:
+        self._validate_unique_trial_dirs(tasks, arms)
         semaphore = asyncio.Semaphore(max(1, concurrency))
 
         async def _guarded(task: DockerBenchmarkTask, arm: WorkflowArmSpec) -> TrialResult:
@@ -1208,6 +1748,7 @@ def summarize_scorecard(
     for arm in arms:
         arm_rows = [r for r in results if r.arm == arm]
         total = len(arm_rows)
+        valid_rows = [r for r in arm_rows if r.failure_category not in _RETRYABLE_CATEGORIES]
         resolved = sum(1 for r in arm_rows if r.resolved)
         tokens = [int(r.token_usage.get("total_tokens") or 0) for r in arm_rows]
         input_tokens = sum(int(r.token_usage.get("input_tokens") or 0) for r in arm_rows)
@@ -1225,8 +1766,11 @@ def summarize_scorecard(
             "workflow": arm_rows[0].workflow if arm_rows else arm,
             "model": arm_rows[0].model if arm_rows else "",
             "total": total,
+            "valid_trials": len(valid_rows),
+            "infra_or_verifier_errors": total - len(valid_rows),
             "resolved": resolved,
             "resolve_rate": round(resolved / total, 4) if total else 0.0,
+            "valid_resolve_rate": round(resolved / len(valid_rows), 4) if valid_rows else 0.0,
             "total_tokens": sum(tokens),
             "avg_tokens": round(sum(tokens) / total, 1) if total else 0.0,
             "median_tokens": round(statistics.median(tokens), 1) if tokens else 0.0,
@@ -1293,6 +1837,7 @@ def summarize_scorecard(
             "status": r.status,
             "reward": r.reward,
             "patch_lines": r.patch_lines,
+            "patch_status": r.patch_status,
             "total_tokens": int(r.token_usage.get("total_tokens") or 0),
             "agent_duration_sec": r.agent_duration_sec,
             "last_node": r.last_node,
@@ -1331,14 +1876,18 @@ def render_scorecard_markdown(scorecard: Mapping[str, Any]) -> str:
         "## Arm Summary",
         "",
         (
-            "| Arm | Workflow | Model | Resolve Rate | Avg Tokens (Med) "
-            "| Cache Hit | Avg Agent (s) | Avg Setup (s) | Est. Cost | Failures |"
+            "| Arm | Workflow | Model | Resolve Rate (Valid) | Avg Tokens (Med) "
+            "| Cache Hit | Avg Agent (s) | Avg Verifier (s) | Avg Setup (s) "
+            "| Est. Cost | Failures |"
         ),
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for arm in arms:
         s = summaries[arm]
-        rate = f"{s['resolved']}/{s['total']} ({s['resolve_rate'] * 100:.1f}%)"
+        rate = (
+            f"{s['resolved']}/{s['total']} ({s['resolve_rate'] * 100:.1f}%; "
+            f"valid {s['valid_trials']})"
+        )
         tok = f"{s['avg_tokens']:,.0f} ({s['median_tokens']:,.0f})"
         cache = f"{s['cache_hit_rate'] * 100:.1f}%"
         cost_str = (
@@ -1351,8 +1900,8 @@ def render_scorecard_markdown(scorecard: Mapping[str, Any]) -> str:
         ) or "-"
         lines.append(
             f"| `{arm}` | `{s['workflow']}` | `{s['model'] or '-'}` | {rate} | {tok} | "
-            f"{cache} | {s['avg_agent_sec']:.1f} | {s['avg_setup_sec']:.1f} "
-            f"| {cost_str} | {fail_str} |"
+            f"{cache} | {s['avg_agent_sec']:.1f} | {s['avg_verifier_sec']:.1f} "
+            f"| {s['avg_setup_sec']:.1f} | {cost_str} | {fail_str} |"
         )
 
     h2h = scorecard.get("head_to_head")
@@ -1426,12 +1975,22 @@ def write_scorecard_artifacts(
     scorecard = summarize_scorecard(results, arm_order=arm_order, task_order=task_order)
     json_path = output_dir / "scorecard.json"
     md_path = output_dir / "scorecard.md"
-    json_path.write_text(
-        json.dumps(scorecard, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    md_path.write_text(render_scorecard_markdown(scorecard), encoding="utf-8")
+    _atomic_write_text(json_path, json.dumps(scorecard, indent=2, ensure_ascii=False) + "\n")
+    _atomic_write_text(md_path, render_scorecard_markdown(scorecard))
     return json_path, md_path, scorecard
+
+
+def _parse_arm_cli_args(raw_items: Sequence[str]) -> dict[str, list[str]]:
+    per_arm: dict[str, list[str]] = {}
+    for item in raw_items:
+        if ":" not in item:
+            raise ValueError(f"--arm-arg expects '<label>:<args>', got {item!r}")
+        label, raw_args = item.split(":", 1)
+        label = label.strip()
+        if not label:
+            raise ValueError(f"--arm-arg missing arm label in {item!r}")
+        per_arm.setdefault(label, []).extend(shlex.split(raw_args))
+    return per_arm
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1472,6 +2031,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Workflow arm spec: workflow, label=workflow, or label=workflow@model (repeatable).",
+    )
+    parser.add_argument(
+        "--arm-arg",
+        action="append",
+        default=[],
+        help="Per-arm extra CLI args as '<label>:<args>' (repeatable).",
     )
     parser.add_argument("--provider", default=None, help="Olympus --provider override.")
     parser.add_argument("--model", default=None, help="Olympus --model override.")
@@ -1562,16 +2127,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("No matching Harbor-format tasks found.")
 
     raw_arms = args.arm or ["pstack_bugfix", "repo_fast_patch"]
-    arms = [
-        WorkflowArmSpec.parse(
+    per_arm_args = _parse_arm_cli_args(args.arm_arg)
+    arms = []
+    for item in raw_arms:
+        parsed = WorkflowArmSpec.parse(
             item,
             default_provider=args.provider,
             default_model=args.model,
             default_base_url=args.base_url,
             default_hillclimb_config=args.hillclimb_config,
         )
-        for item in raw_arms
-    ]
+        extras = tuple(per_arm_args.get(parsed.label, ()))
+        if extras:
+            parsed = WorkflowArmSpec(**{**asdict(parsed), "extra_cli_args": extras})
+        arms.append(parsed)
 
     if args.dry_run:
         plan = {

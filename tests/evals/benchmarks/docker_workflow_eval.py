@@ -219,7 +219,9 @@ def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     redacted = text
     variants = _secret_search_variants(secrets)
     if variants:
-        pattern = re.compile("|".join(re.escape(v) for v in variants))
+        pattern = re.compile(
+            "<REDACTED>|" + "|".join(re.escape(v) for v in variants)
+        )
         redacted = pattern.sub("<REDACTED>", redacted)
     redacted = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", redacted)
     redacted = _JSON_SECRET_RE.sub(r"\1<REDACTED>\3", redacted)
@@ -1424,14 +1426,14 @@ class _AgentExecutionOutcome:
     termination_confirmed: bool
 
 
-def _validate_pure_pi_extra_cli_args(args: Sequence[str]) -> None:
-    """Enforce a strict allowlist of safe tuning flags for bare-Pi arms.
+def _normalize_pure_pi_extra_cli_args(args: Sequence[str]) -> list[str]:
+    """Validate and normalize bare-Pi ``extra_cli_args`` into space-separated tokens.
 
-    Rejects flags that bypass evaluation (``--version``, ``--help``), alter model
-    or provider parity (``--model``, ``--models``, ``--provider``, ``--api-key``),
-    or weaken JSON/isolation guarantees (``--mode``, ``--approve``, ``--extension``).
+    Pi 1.5.2 rejects ``--flag=value`` syntax with ``Unknown options``, so allowed
+    value flags passed in ``=`` form are split into ``[flag, value]``.
     """
     allowed_str = ", ".join(sorted(_BARE_PI_ALLOWED_VALUE_FLAGS | _BARE_PI_ALLOWED_BOOL_FLAGS))
+    normalized: list[str] = []
     idx = 0
     while idx < len(args):
         token = args[idx]
@@ -1444,20 +1446,29 @@ def _validate_pure_pi_extra_cli_args(args: Sequence[str]) -> None:
                 )
             if not value.strip():
                 raise ValueError(f"bare Pi arm flag {flag!r} requires a non-empty value")
+            normalized.extend([flag, value])
             idx += 1
             continue
         if token in _BARE_PI_ALLOWED_BOOL_FLAGS:
+            normalized.append(token)
             idx += 1
             continue
         if token in _BARE_PI_ALLOWED_VALUE_FLAGS:
             if idx + 1 >= len(args) or not args[idx + 1].strip() or args[idx + 1].startswith("-"):
                 raise ValueError(f"bare Pi arm flag {token!r} requires a value")
+            normalized.extend([token, args[idx + 1]])
             idx += 2
             continue
         raise ValueError(
             f"bare Pi arm forbids unsupported extra_cli_args token {token!r}; "
             f"allowed flags: {allowed_str}"
         )
+    return normalized
+
+
+def _validate_pure_pi_extra_cli_args(args: Sequence[str]) -> None:
+    """Enforce a strict allowlist of safe tuning flags for bare-Pi arms."""
+    _normalize_pure_pi_extra_cli_args(args)
 
 
 def load_pstack_skill_prompt(
@@ -1627,7 +1638,7 @@ def build_pure_pi_command(
     pgid_file: str | None = DEFAULT_AGENT_PGID_FILE,
 ) -> str:
     """Build the bare ``pi -p --mode json`` shell command for a bare-Pi arm."""
-    _validate_pure_pi_extra_cli_args(arm.extra_cli_args)
+    normalized_extras = _normalize_pure_pi_extra_cli_args(arm.extra_cli_args)
     args: list[str] = [
         pi_bin,
         "-p",
@@ -1650,11 +1661,11 @@ def build_pure_pi_command(
     if gateway_model:
         args.extend(["--model", gateway_model])
     if not _extra_args_has_flag(
-        arm.extra_cli_args, frozenset({"--tools", "-t", "--no-tools", "-nt"})
+        normalized_extras, frozenset({"--tools", "-t", "--no-tools", "-nt"})
     ):
         args.extend(["--tools", PURE_PI_DEFAULT_TOOLS])
-    if arm.extra_cli_args:
-        args.extend(arm.extra_cli_args)
+    if normalized_extras:
+        args.extend(normalized_extras)
 
     quoted_events = shlex.quote(events_path)
     lines = [
@@ -2719,6 +2730,7 @@ class DockerWorkflowEvaluator:
         pricing_table = self.options.pricing_by_model
         if not pricing_table:
             return None
+        provider_clean = (provider or "").strip()
         candidates: list[str] = []
         for raw in (model, fallback_model):
             cleaned = (raw or "").strip()
@@ -2726,13 +2738,16 @@ class DockerWorkflowEvaluator:
                 continue
             if cleaned not in candidates:
                 candidates.append(cleaned)
-            if provider and "/" not in cleaned:
-                prefixed = f"{provider.strip()}/{cleaned}"
+            if provider_clean and not cleaned.startswith(f"{provider_clean}/"):
+                prefixed = f"{provider_clean}/{cleaned}"
                 if prefixed not in candidates:
                     candidates.append(prefixed)
-            bare = cleaned.split("/", 1)[-1]
-            if bare and bare not in candidates:
-                candidates.append(bare)
+            bare_first = cleaned.split("/", 1)[-1]
+            if bare_first and bare_first not in candidates:
+                candidates.append(bare_first)
+            bare_last = cleaned.rsplit("/", 1)[-1]
+            if bare_last and bare_last not in candidates:
+                candidates.append(bare_last)
         for cand in candidates:
             if cand in pricing_table:
                 return pricing_table[cand]
@@ -2742,7 +2757,7 @@ class DockerWorkflowEvaluator:
             matches = [
                 price
                 for key, price in pricing_table.items()
-                if "/" in key and key.split("/", 1)[-1] == cand
+                if "/" in key and key.rsplit("/", 1)[-1] == cand
             ]
             if len(matches) == 1:
                 return matches[0]
@@ -3173,7 +3188,7 @@ class DockerWorkflowEvaluator:
             raw_events,
             exit_code=agent_res.exit_code,
             timed_out=timed_out,
-            stderr=_redact_text(agent_res.stderr, secrets),
+            stderr=agent_res.stderr,
             actor=arm.workflow,
         )
         envelope = parsed.to_envelope_view(

@@ -1941,7 +1941,7 @@ def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) ->
 
     override_arm = WorkflowArmSpec.parse(
         "pure_pi@demo-model-v1",
-        extra_cli_args=("--tools", "read,bash"),
+        extra_cli_args=("--tools=read,bash", "--thinking=high"),
     )
     override_cmd = build_pure_pi_command(
         pi_bin="/tmp/olympus-pi/bin/pi",
@@ -1951,6 +1951,9 @@ def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) ->
     )
     assert override_cmd.count("--tools") == 1
     assert "--tools read,bash" in override_cmd
+    assert "--thinking high" in override_cmd
+    assert "--tools=" not in override_cmd
+    assert "--thinking=" not in override_cmd
 
     # 5b. Strict allowlist rejects bypass/protocol/isolation/auth/model flags.
     for bad_args in (
@@ -1986,6 +1989,8 @@ def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) ->
     assert quoted_secret not in redacted_blob
     assert json.dumps(quoted_secret)[1:-1] not in redacted_blob
     assert "<<REDACTED>" not in redacted_blob
+    # Redacting an already-redacted string with substring secret 'RED' must stay idempotent.
+    assert _redact_text(redacted_blob, (short_secret, quoted_secret, "RED")) == redacted_blob
 
     # 6. Verify events read command and the @-prefix guard in real /bin/bash.
     read_cmd = build_pure_pi_events_read_command()
@@ -2715,3 +2720,20 @@ def test_pi_pstack_skill_arm_injection_pricing_and_head_to_head_scorecard(tmp_pa
     )
     assert fp_pure_before == fp_pure_after
     assert fp_skill_before != fp_skill_after
+
+    # Pricing lookup handles provider-prefixed keys even when model ID itself contains '/'.
+    slash_ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-slash",
+            source_root=src_root,
+            pricing_by_model={
+                "acme/vendor/model-v1": ModelPricing(
+                    input_per_1m=1.5, output_per_1m=3.0, currency="CNY"
+                )
+            },
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    resolved_price = slash_ev._resolve_pricing("vendor/model-v1", provider="acme")
+    assert resolved_price is not None
+    assert resolved_price.input_per_1m == 1.5

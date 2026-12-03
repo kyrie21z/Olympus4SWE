@@ -273,7 +273,12 @@ def _tail(text: str, *, max_lines: int = 25, max_chars: int = 1600) -> str:
     lines = [line for line in text.splitlines() if line.strip()]
     snippet = "\n".join(lines[-max_lines:])
     if len(snippet) > max_chars:
-        snippet = snippet[-max_chars:]
+        start = len(snippet) - max_chars
+        sentinel = "<REDACTED>"
+        overlap = snippet.rfind(sentinel, 0, start + len(sentinel) - 1)
+        if overlap != -1 and overlap < start < overlap + len(sentinel):
+            start = overlap + len(sentinel)
+        snippet = snippet[start:]
     return snippet
 
 
@@ -2745,12 +2750,13 @@ class DockerWorkflowEvaluator:
                 prefixed = f"{provider_clean}/{cleaned}"
                 if prefixed not in exact_candidates:
                     exact_candidates.append(prefixed)
-            if provider_clean and cleaned.startswith(f"{provider_clean}/"):
-                stripped = cleaned[len(provider_clean) + 1 :]
-                if stripped and stripped not in exact_candidates:
-                    exact_candidates.append(stripped)
-            elif "/" in cleaned:
-                # Preserve legacy ``provider/model -> model`` lookup only against exact keys.
+            if provider_clean:
+                if cleaned.startswith(f"{provider_clean}/"):
+                    stripped = cleaned[len(provider_clean) + 1 :]
+                    if stripped and stripped not in exact_candidates:
+                        exact_candidates.append(stripped)
+            elif cleaned.count("/") == 1:
+                # Preserve legacy ``provider/model -> model`` lookup only for single-slash IDs.
                 bare_first = cleaned.split("/", 1)[-1]
                 if bare_first and bare_first not in exact_candidates:
                     exact_candidates.append(bare_first)

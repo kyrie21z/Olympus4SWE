@@ -39,6 +39,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from olympus.providers.auth import ExternalGatewayBinding
 from olympus.providers.factory import build_provider, resolve_external_gateway_from_env
@@ -97,6 +98,43 @@ _PURE_PI_RUN_MARKER = "# OLYMPUS_PURE_PI_RUN"
 _PURE_PI_EVENTS_MARKER = "# OLYMPUS_PURE_PI_EVENTS"
 _PURE_PI_RUNNER_VERSION = "1"
 _NONEXISTENT_PROJECT_PROVIDERS_PATH = Path("/nonexistent-olympus-project-providers.json")
+_PURE_PI_PROTECTED_FLAGS = frozenset(
+    {
+        "--",
+        "--mode",
+        "--print",
+        "-p",
+        "--offline",
+        "--no-session",
+        "--session",
+        "--session-id",
+        "--session-dir",
+        "--continue",
+        "-c",
+        "--resume",
+        "-r",
+        "--fork",
+        "--no-mcp",
+        "--no-approve",
+        "--approve",
+        "-a",
+        "--no-extensions",
+        "--extension",
+        "-e",
+        "--no-context-files",
+        "-nc",
+        "--no-skills",
+        "--skill",
+        "--no-prompt-templates",
+        "--prompt-template",
+        "--no-themes",
+        "--theme",
+        "--use-theme",
+        "--api-key",
+        "--provider",
+        "--model",
+    }
+)
 _UNTRACKED_DIFF_MAX_FILES = 64
 _TRACE_MAX_EVENTS = 80
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -677,6 +715,7 @@ class WorkflowArmSpec:
     def __post_init__(self) -> None:
         if self.workflow.strip().lower() == PURE_PI_WORKFLOW:
             object.__setattr__(self, "workflow", PURE_PI_WORKFLOW)
+            _validate_pure_pi_extra_cli_args(self.extra_cli_args)
             return
         stage, worker, reviewer, extra_specs = _arm_driver_specs(self)
         for spec in (stage, worker, reviewer, *extra_specs):
@@ -1300,10 +1339,16 @@ class PurePiGatewayConfig:
     extra_secrets: tuple[str, ...] = ()
 
     def fingerprint_digest(self) -> str:
+        header_envs = {
+            k: _redact_text(v, self.extra_secrets)
+            for k, v in self.extra_envs
+            if k.startswith("OLYMPUS_PI_HEADER_")
+        }
         payload = {
             "pi_provider": self.pi_provider or "",
             "model_id": self.model_id or "",
             "models_json": _redact_text(self.models_json or "", self.extra_secrets),
+            "headers": header_envs,
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
@@ -1363,6 +1408,26 @@ class _AgentExecutionOutcome:
     termination_confirmed: bool
 
 
+def _validate_pure_pi_extra_cli_args(args: Sequence[str]) -> None:
+    """Reject extra Pi flags that would break JSON telemetry, isolation, or model parity."""
+    for token in args:
+        head = token.partition("=")[0].strip()
+        if head in _PURE_PI_PROTECTED_FLAGS:
+            raise ValueError(
+                f"pure_pi arm forbids overriding protected flag {head!r} via extra_cli_args; "
+                "configure provider/model via --provider/--model/arm@model."
+            )
+
+
+def _reject_embedded_url_credentials(url: str) -> None:
+    parsed = urlsplit(url)
+    if parsed.username is not None or parsed.password is not None or _URL_USERINFO_RE.search(url):
+        raise ValueError(
+            "pure_pi gateway base_url must not contain embedded URL credentials; "
+            "pass credentials via api_key/env instead."
+        )
+
+
 def resolve_pure_pi_gateway(
     arm: WorkflowArmSpec,
     *,
@@ -1371,8 +1436,8 @@ def resolve_pure_pi_gateway(
 ) -> PurePiGatewayConfig:
     """Resolve Pi ``models.json`` + env wiring matching Olympus ``PiDriver``.
 
-    Credentials remain ``$ENV_VAR`` references in ``models.json`` so API keys are
-    never written in plaintext to disk inside the container.
+    Credentials remain ``$ENV_VAR`` references in ``models.json`` so API keys and
+    custom header values are never written in plaintext to disk inside the container.
     """
     if (container_envs.get("PI_CODING_AGENT_DIR") or "").strip():
         return PurePiGatewayConfig(
@@ -1381,6 +1446,7 @@ def resolve_pure_pi_gateway(
         )
 
     binding: ExternalGatewayBinding | None = None
+    endpoint_headers: dict[str, str] = {}
     try:
         provider_obj = build_provider(
             provider=arm.provider or "auto",
@@ -1398,6 +1464,15 @@ def resolve_pure_pi_gateway(
             candidate = binder(arm.model)
             if isinstance(candidate, ExternalGatewayBinding):
                 binding = candidate
+        pool = getattr(provider_obj, "pool", None)
+        active_ep = getattr(pool, "active", None)
+        raw_headers = getattr(active_ep, "headers", None)
+        if isinstance(raw_headers, Mapping):
+            for hk, hv in raw_headers.items():
+                key_s = str(hk).strip()
+                val_s = str(hv)
+                if key_s and val_s:
+                    endpoint_headers[key_s] = val_s
     except ProviderError:
         binding = None
 
@@ -1415,6 +1490,8 @@ def resolve_pure_pi_gateway(
             model_id=fallback_model,
         )
 
+    _reject_embedded_url_credentials(binding.base_url)
+
     extra_envs: list[tuple[str, str]] = []
     extra_secrets: list[str] = []
     if binding.api_key_env and (container_envs.get(binding.api_key_env) or "").strip():
@@ -1429,16 +1506,25 @@ def resolve_pure_pi_gateway(
         if binding.api_key:
             extra_secrets.append(binding.api_key)
 
-    models_doc = {
-        "providers": {
-            "olympus-gateway": {
-                "baseUrl": binding.base_url,
-                "api": binding.api,
-                "apiKey": api_key_ref,
-                "models": [{"id": binding.model_id}],
-            }
-        }
+    provider_entry: dict[str, Any] = {
+        "baseUrl": binding.base_url,
+        "api": binding.api,
+        "apiKey": api_key_ref,
+        "models": [{"id": binding.model_id}],
     }
+    if endpoint_headers:
+        headers_doc: dict[str, str] = {}
+        for idx, (h_name, h_val) in enumerate(sorted(endpoint_headers.items())):
+            if "\n" in h_val or "\r" in h_val:
+                raise ValueError(f"pure_pi gateway header {h_name!r} contains a newline")
+            env_name = f"OLYMPUS_PI_HEADER_{idx}"
+            extra_envs.append((env_name, h_val))
+            headers_doc[h_name] = f"${env_name}"
+            if _SENSITIVE_KEY_RE.search(h_name) or _contains_credentials(h_val):
+                extra_secrets.append(h_val)
+        provider_entry["headers"] = headers_doc
+
+    models_doc = {"providers": {"olympus-gateway": provider_entry}}
     extra_envs.append(("PI_CODING_AGENT_DIR", DEFAULT_PURE_PI_CFG_DIR))
     if "PI_OFFLINE" not in container_envs:
         extra_envs.append(("PI_OFFLINE", "1"))
@@ -1472,6 +1558,7 @@ def build_pure_pi_command(
     pgid_file: str | None = DEFAULT_AGENT_PGID_FILE,
 ) -> str:
     """Build the bare ``pi -p --mode json`` shell command for a ``pure_pi`` arm."""
+    _validate_pure_pi_extra_cli_args(arm.extra_cli_args)
     args: list[str] = [
         pi_bin,
         "-p",
@@ -1487,9 +1574,9 @@ def build_pure_pi_command(
         "--no-themes",
         "--offline",
     ]
-    if gateway_provider and not _extra_args_has_flag(arm.extra_cli_args, frozenset({"--provider"})):
+    if gateway_provider:
         args.extend(["--provider", gateway_provider])
-    if gateway_model and not _extra_args_has_flag(arm.extra_cli_args, frozenset({"--model"})):
+    if gateway_model:
         args.extend(["--model", gateway_model])
     if not _extra_args_has_flag(
         arm.extra_cli_args, frozenset({"--tools", "-t", "--no-tools", "-nt"})
@@ -1579,8 +1666,30 @@ def parse_pure_pi_jsonl(
     last_error_message = ""
     final_text = ""
     detected_model = ""
+    pending_streaming_message: Mapping[str, Any] | None = None
     fallback_agent_end_messages: list[Mapping[str, Any]] = []
     trace: list[dict[str, Any]] = []
+
+    def _usage_has_tokens(message: Mapping[str, Any]) -> bool:
+        raw_usage = message.get("usage")
+        if not isinstance(raw_usage, Mapping):
+            return False
+        return any(
+            _pi_non_negative_int(raw_usage.get(k)) > 0
+            for k in ("input", "output", "cacheRead", "cacheWrite", "reasoning")
+        )
+
+    def _extract_streaming_assistant_message(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        msg = record.get("message")
+        if isinstance(msg, Mapping) and msg.get("role") == "assistant":
+            return msg
+        delta = record.get("assistantMessageEvent")
+        if isinstance(delta, Mapping):
+            for key in ("partial", "message"):
+                cand = delta.get(key)
+                if isinstance(cand, Mapping) and cand.get("role") == "assistant":
+                    return cand
+        return None
 
     def _record_assistant_message(message: Mapping[str, Any]) -> None:
         nonlocal input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
@@ -1650,9 +1759,14 @@ def parse_pure_pi_jsonl(
             continue
         valid_events += 1
 
-        if record_type == "message_end":
+        if record_type == "message_update":
+            streaming_msg = _extract_streaming_assistant_message(record)
+            if streaming_msg is not None and _usage_has_tokens(streaming_msg):
+                pending_streaming_message = streaming_msg
+        elif record_type == "message_end":
             message = record.get("message")
             if isinstance(message, Mapping) and message.get("role") == "assistant":
+                pending_streaming_message = None
                 _record_assistant_message(message)
         elif record_type == "tool_execution_start":
             tool_calls += 1
@@ -1717,6 +1831,10 @@ def parse_pure_pi_jsonl(
                     "summary": {"error": str(record.get("error") or "")[:300]},
                 }
             )
+
+    if pending_streaming_message is not None:
+        _record_assistant_message(pending_streaming_message)
+        pending_streaming_message = None
 
     if llm_calls == 0 and fallback_agent_end_messages:
         for message in fallback_agent_end_messages:
@@ -2445,6 +2563,7 @@ class DockerWorkflowEvaluator:
             "effective_model": self._resolve_effective_model(arm),
             "hillclimb_digest": "" if is_pure else _hillclimb_content_digest(task, arm),
             "allow_unsandboxed_repro": False if is_pure else self.options.allow_unsandboxed_repro,
+            "network": self.options.network,
             "forward_host_proxy": self.options.forward_host_proxy,
             "proxy_envs_digest": hashlib.sha256(
                 json.dumps(proxy_envs, sort_keys=True, ensure_ascii=True).encode("utf-8")
@@ -2500,6 +2619,10 @@ class DockerWorkflowEvaluator:
         arm: WorkflowArmSpec,
         envelope: SessionEnvelopeView | None = None,
     ) -> str:
+        if arm.is_pure_pi and envelope is not None:
+            raw_model = envelope.raw.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                return raw_model.strip()
         if arm.model:
             return arm.model
         if envelope is not None:

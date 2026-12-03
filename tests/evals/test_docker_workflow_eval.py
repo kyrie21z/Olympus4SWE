@@ -1825,6 +1825,10 @@ def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) ->
                             {
                                 "base_url": "http://127.0.0.1:8788/p/acme/v1",
                                 "api_key": secret_key,
+                                "headers": {
+                                    "X-Ledger-Tag": "olympus4swe",
+                                    "X-Auth-Token": "tok-header-secret-777",
+                                },
                             }
                         ],
                     }
@@ -1838,17 +1842,35 @@ def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) ->
     assert gw.model_id == "demo-model-v1"
     assert gw.models_json is not None
     assert secret_key not in gw.models_json
+    assert "tok-header-secret-777" not in gw.models_json
+    assert "olympus4swe" not in gw.models_json
     parsed_models = json.loads(gw.models_json)
     entry = parsed_models["providers"]["olympus-gateway"]
     assert entry["baseUrl"] == "http://127.0.0.1:8788/p/acme/v1"
     assert entry["api"] == "openai-completions"
     assert entry["apiKey"] == "$OLYMPUS_PI_GATEWAY_KEY"
     assert entry["models"] == [{"id": "demo-model-v1"}]
+    assert entry["headers"] == {
+        "X-Auth-Token": "$OLYMPUS_PI_HEADER_0",
+        "X-Ledger-Tag": "$OLYMPUS_PI_HEADER_1",
+    }
     gw_env_map = dict(gw.extra_envs)
     assert gw_env_map["OLYMPUS_PI_GATEWAY_KEY"] == secret_key
+    assert gw_env_map["OLYMPUS_PI_HEADER_0"] == "tok-header-secret-777"
+    assert gw_env_map["OLYMPUS_PI_HEADER_1"] == "olympus4swe"
     assert gw_env_map["PI_CODING_AGENT_DIR"] == DEFAULT_PURE_PI_CFG_DIR
     assert gw_env_map["PI_OFFLINE"] == "1"
     assert secret_key in gw.extra_secrets
+    assert "tok-header-secret-777" in gw.extra_secrets
+
+    # 2b. Embedded URL credentials in base_url are rejected before writing models.json.
+    cred_url_arm = WorkflowArmSpec.parse(
+        "pure_pi@demo-model-v1",
+        default_provider="acme-gw",
+        default_base_url="https://alice:topsecret@gateway.example.test/v1",
+    )
+    with pytest.raises(ValueError, match="embedded URL credentials"):
+        resolve_pure_pi_gateway(cred_url_arm, providers_file=providers_file, container_envs={})
 
     # 3. Caller-owned PI_CODING_AGENT_DIR is respected untouched.
     custom_gw = resolve_pure_pi_gateway(
@@ -1924,6 +1946,21 @@ def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) ->
     )
     assert override_cmd.count("--tools") == 1
     assert "--tools read,bash" in override_cmd
+
+    # 5b. Protected protocol, isolation, auth, and model flags are forbidden in extra_cli_args.
+    for bad_args in (
+        ("--mode", "text"),
+        ("--mode=text",),
+        ("--approve",),
+        ("-a",),
+        ("--model", "other-model"),
+        ("--provider", "other-provider"),
+        ("--api-key", "sk-leak"),
+        ("--extension", "/tmp/ext.ts"),
+        ("--", "extra"),
+    ):
+        with pytest.raises(ValueError, match="forbids overriding protected flag"):
+            WorkflowArmSpec.parse("pure_pi@demo-model-v1", extra_cli_args=bad_args)
 
     # 6. Verify events read command and the @-prefix guard in real /bin/bash.
     read_cmd = build_pure_pi_events_read_command()
@@ -2043,7 +2080,7 @@ def test_parse_pure_pi_jsonl_tokens_trace_timeout_and_error_recovery() -> None:
     assert fallback.token_usage["total_tokens"] == 2100
     assert fallback.llm_calls == 1
 
-    # 3. Partial JSONL on timeout preserves accumulated tokens.
+    # 3. Partial JSONL on timeout preserves accumulated tokens, including streaming message_update.
     partial_timeout = parse_pure_pi_jsonl(
         json.dumps(events[4]) + "\n" + json.dumps(events[5]) + "\n",
         exit_code=124,
@@ -2053,6 +2090,81 @@ def test_parse_pure_pi_jsonl_tokens_trace_timeout_and_error_recovery() -> None:
     assert partial_timeout.status == "timeout"
     assert partial_timeout.token_usage["total_tokens"] == 5200
     assert partial_timeout.tool_calls == 1
+
+    streaming_only_timeout = parse_pure_pi_jsonl(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "message_update",
+                        "message": {
+                            "role": "assistant",
+                            "model": "demo-model-v1",
+                            "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message_update",
+                        "assistantMessageEvent": {
+                            "type": "text_delta",
+                            "partial": {
+                                "role": "assistant",
+                                "model": "demo-model-v1",
+                                "usage": {
+                                    "input": 12,
+                                    "output": 8,
+                                    "cacheRead": 0,
+                                    "cacheWrite": 0,
+                                },
+                            },
+                        },
+                    }
+                ),
+            ]
+        ),
+        exit_code=124,
+        timed_out=True,
+        stderr="docker exec timed out after 600s",
+    )
+    assert streaming_only_timeout.status == "timeout"
+    # Latest cumulative snapshot replaces earlier snapshot (no delta double-counting).
+    assert streaming_only_timeout.token_usage["total_tokens"] == 20
+    assert streaming_only_timeout.llm_calls == 1
+
+    # When message_end arrives after message_update, final message_end replaces partial snapshot.
+    settled_after_stream = parse_pure_pi_jsonl(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "message_update",
+                        "message": {
+                            "role": "assistant",
+                            "model": "demo-model-v1",
+                            "usage": {"input": 12, "output": 8, "cacheRead": 0, "cacheWrite": 0},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "model": "demo-model-v1",
+                            "stopReason": "stop",
+                            "usage": {"input": 12, "output": 18, "cacheRead": 0, "cacheWrite": 0},
+                        },
+                    }
+                ),
+            ]
+        ),
+        exit_code=0,
+    )
+    assert settled_after_stream.status == "completed"
+    assert settled_after_stream.token_usage["total_tokens"] == 30
+    assert settled_after_stream.llm_calls == 1
 
     # 4. Terminal assistant error or empty stream marks failed.
     terminal_err = parse_pure_pi_jsonl(json.dumps(events[4]) + "\n", exit_code=0)
@@ -2319,3 +2431,27 @@ def test_pure_pi_end_to_end_matrix_timeout_fingerprint_and_scorecard(tmp_path: P
     assert fp_a == fp_b
     assert fp_a != fp_c
 
+    # Network mode changes invalidate fingerprint even when proxy forwarding is disabled.
+    ev_host = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-host",
+            source_root=src_root,
+            network="host",
+            forward_host_proxy=False,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    ev_bridge = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-bridge",
+            source_root=src_root,
+            network="bridge",
+            forward_host_proxy=False,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    assert ev_host._trial_fingerprint(
+        tasks[0], arm, source_digest="src-v1", image="example/bench:latest", gateway_digest="gw-1"
+    ) != ev_bridge._trial_fingerprint(
+        tasks[0], arm, source_digest="src-v1", image="example/bench:latest", gateway_digest="gw-1"
+    )

@@ -2731,33 +2731,37 @@ class DockerWorkflowEvaluator:
         if not pricing_table:
             return None
         provider_clean = (provider or "").strip()
-        candidates: list[str] = []
+        raw_candidates: list[str] = []
+        exact_candidates: list[str] = []
         for raw in (model, fallback_model):
             cleaned = (raw or "").strip()
             if not cleaned:
                 continue
-            if cleaned not in candidates:
-                candidates.append(cleaned)
+            if cleaned not in raw_candidates:
+                raw_candidates.append(cleaned)
+            if cleaned not in exact_candidates:
+                exact_candidates.append(cleaned)
             if provider_clean and not cleaned.startswith(f"{provider_clean}/"):
                 prefixed = f"{provider_clean}/{cleaned}"
-                if prefixed not in candidates:
-                    candidates.append(prefixed)
-            bare_first = cleaned.split("/", 1)[-1]
-            if bare_first and bare_first not in candidates:
-                candidates.append(bare_first)
-            bare_last = cleaned.rsplit("/", 1)[-1]
-            if bare_last and bare_last not in candidates:
-                candidates.append(bare_last)
-        for cand in candidates:
+                if prefixed not in exact_candidates:
+                    exact_candidates.append(prefixed)
+            if provider_clean and cleaned.startswith(f"{provider_clean}/"):
+                stripped = cleaned[len(provider_clean) + 1 :]
+                if stripped and stripped not in exact_candidates:
+                    exact_candidates.append(stripped)
+            elif "/" in cleaned:
+                # Preserve legacy ``provider/model -> model`` lookup only against exact keys.
+                bare_first = cleaned.split("/", 1)[-1]
+                if bare_first and bare_first not in exact_candidates:
+                    exact_candidates.append(bare_first)
+        for cand in exact_candidates:
             if cand in pricing_table:
                 return pricing_table[cand]
-        for cand in candidates:
-            if "/" in cand:
-                continue
+        for cand in raw_candidates:
             matches = [
                 price
                 for key, price in pricing_table.items()
-                if "/" in key and key.rsplit("/", 1)[-1] == cand
+                if "/" in key and key.split("/", 1)[-1] == cand
             ]
             if len(matches) == 1:
                 return matches[0]
@@ -3188,7 +3192,7 @@ class DockerWorkflowEvaluator:
             raw_events,
             exit_code=agent_res.exit_code,
             timed_out=timed_out,
-            stderr=agent_res.stderr,
+            stderr=_redact_text(agent_res.stderr, secrets),
             actor=arm.workflow,
         )
         envelope = parsed.to_envelope_view(

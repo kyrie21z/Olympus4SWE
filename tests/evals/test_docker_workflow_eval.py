@@ -11,19 +11,29 @@ from typing import Any
 import pytest
 
 from tests.evals.benchmarks.docker_workflow_eval import (
+    DEFAULT_PURE_PI_CFG_DIR,
+    DEFAULT_PURE_PI_EVENTS_PATH,
+    PURE_PI_DEFAULT_TOOLS,
+    PURE_PI_WORKFLOW,
     DockerBenchmarkTask,
     DockerWorkflowContainer,
     DockerWorkflowEvaluator,
     EvalRunOptions,
+    HostPiLayout,
     ModelPricing,
     TrialResult,
     WorkflowArmSpec,
+    _arm_needs_pi,
+    _arm_requires_pi,
+    _arm_uses_opencode,
     _last_trace_node,
     _redact_structure,
     _redact_text,
     build_arg_parser,
     build_node_trace_command,
     build_patch_capture_command,
+    build_pure_pi_command,
+    build_pure_pi_events_read_command,
     build_session_start_command,
     build_terminate_pgid_command,
     classify_failure,
@@ -32,8 +42,10 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     main,
     parse_node_trace_stdout,
     parse_patch_capture_stdout,
+    parse_pure_pi_jsonl,
     parse_reward_text,
     render_scorecard_markdown,
+    resolve_pure_pi_gateway,
     summarize_scorecard,
     write_scorecard_artifacts,
 )
@@ -1769,3 +1781,541 @@ def test_local_image_reuse_rebuild_flag_concurrency_and_fingerprint(tmp_path: Pa
         task, arms[0], source_digest="src1", image=expected_tag, image_id="sha256:cached-1"
     )
     assert fp1 != fp3
+
+
+def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) -> None:
+    # 1. Arm parsing normalizes pure_pi and strips Olympus-only driver/hillclimb flags.
+    arm = WorkflowArmSpec.parse(
+        "baseline=PURE_PI@demo-model-v1",
+        default_provider="acme-gw",
+        default_stage_driver="opencode",
+        default_worker_driver="opencode",
+        default_reviewer_driver="opencode",
+        default_hillclimb_config='{"metric_command": "pytest"}',
+        extra_cli_args=("--thinking", "high"),
+    )
+    assert arm.label == "baseline"
+    assert arm.workflow == PURE_PI_WORKFLOW
+    assert arm.runner == "pure_pi"
+    assert arm.is_pure_pi is True
+    assert arm.provider == "acme-gw"
+    assert arm.model == "demo-model-v1"
+    assert arm.stage_driver is None
+    assert arm.worker_driver is None
+    assert arm.reviewer_driver is None
+    assert arm.hillclimb_config is None
+    assert arm.extra_cli_args == ("--thinking", "high")
+    assert _arm_requires_pi(arm) is True
+    assert _arm_needs_pi(arm) is True
+    assert _arm_uses_opencode(arm) is False
+
+    # 2. Gateway resolution from providers.json never writes plaintext API key to models.json.
+    secret_key = "sk-acme-super-secret-value-999"
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "acme-gw",
+                        "dialect": "openai-chat",
+                        "default_model": "demo-model-v1",
+                        "default": True,
+                        "endpoints": [
+                            {
+                                "base_url": "http://127.0.0.1:8788/p/acme/v1",
+                                "api_key": secret_key,
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    gw = resolve_pure_pi_gateway(arm, providers_file=providers_file, container_envs={})
+    assert gw.pi_provider == "olympus-gateway"
+    assert gw.model_id == "demo-model-v1"
+    assert gw.models_json is not None
+    assert secret_key not in gw.models_json
+    parsed_models = json.loads(gw.models_json)
+    entry = parsed_models["providers"]["olympus-gateway"]
+    assert entry["baseUrl"] == "http://127.0.0.1:8788/p/acme/v1"
+    assert entry["api"] == "openai-completions"
+    assert entry["apiKey"] == "$OLYMPUS_PI_GATEWAY_KEY"
+    assert entry["models"] == [{"id": "demo-model-v1"}]
+    gw_env_map = dict(gw.extra_envs)
+    assert gw_env_map["OLYMPUS_PI_GATEWAY_KEY"] == secret_key
+    assert gw_env_map["PI_CODING_AGENT_DIR"] == DEFAULT_PURE_PI_CFG_DIR
+    assert gw_env_map["PI_OFFLINE"] == "1"
+    assert secret_key in gw.extra_secrets
+
+    # 3. Caller-owned PI_CODING_AGENT_DIR is respected untouched.
+    custom_gw = resolve_pure_pi_gateway(
+        arm,
+        providers_file=providers_file,
+        container_envs={"PI_CODING_AGENT_DIR": "/custom/pi-cfg"},
+    )
+    assert custom_gw.models_json is None
+    assert custom_gw.extra_envs == ()
+    assert custom_gw.pi_provider == "acme-gw"
+    assert custom_gw.model_id == "demo-model-v1"
+
+    # 4. Env-based gateway reuses $OPENAI_API_KEY without synthesizing a duplicate env var.
+    env_arm = WorkflowArmSpec.parse("pure_pi@gpt-5-mini")
+    env_gw = resolve_pure_pi_gateway(
+        env_arm,
+        providers_file=None,
+        container_envs={
+            "OPENAI_BASE_URL": "http://127.0.0.1:8788/p/openai/v1",
+            "OPENAI_API_KEY": "sk-env-secret-123456",
+        },
+    )
+    assert env_gw.models_json is not None
+    assert "sk-env-secret-123456" not in env_gw.models_json
+    env_gw_doc = json.loads(env_gw.models_json)
+    assert env_gw_doc["providers"]["olympus-gateway"]["apiKey"] in (
+        "$OPENAI_API_KEY",
+        "$OLYMPUS_PI_GATEWAY_KEY",
+    )
+    assert env_gw_doc["providers"]["olympus-gateway"]["baseUrl"] == (
+        "http://127.0.0.1:8788/p/openai/v1"
+    )
+
+    # 5. Command construction enforces JSON mode, isolation flags, PGID, @-prefix guard,
+    # and respects custom --tools override without duplicating flags.
+    cmd = build_pure_pi_command(
+        pi_bin="/tmp/olympus-pi/bin/pi",
+        arm=arm,
+        gateway_provider=gw.pi_provider,
+        gateway_model=gw.model_id,
+    )
+    assert "# OLYMPUS_PURE_PI_RUN" in cmd
+    assert "set -o pipefail" in cmd
+    assert "/tmp/olympus-pi/bin/pi -p --mode json" in cmd
+    for flag in (
+        "--no-session",
+        "--no-mcp",
+        "--no-approve",
+        "--no-extensions",
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--offline",
+    ):
+        assert flag in cmd
+    assert "--provider olympus-gateway" in cmd
+    assert "--model demo-model-v1" in cmd
+    assert f"--tools {PURE_PI_DEFAULT_TOOLS}" in cmd
+    assert "--thinking high" in cmd
+    assert f"> {DEFAULT_PURE_PI_EVENTS_PATH}" in cmd
+    assert 'case "$MSG" in @*) MSG=" $MSG" ;; esac' in cmd
+
+    override_arm = WorkflowArmSpec.parse(
+        "pure_pi@demo-model-v1",
+        extra_cli_args=("--tools", "read,bash"),
+    )
+    override_cmd = build_pure_pi_command(
+        pi_bin="/tmp/olympus-pi/bin/pi",
+        arm=override_arm,
+        gateway_provider="olympus-gateway",
+        gateway_model="demo-model-v1",
+    )
+    assert override_cmd.count("--tools") == 1
+    assert "--tools read,bash" in override_cmd
+
+    # 6. Verify events read command and the @-prefix guard in real /bin/bash.
+    read_cmd = build_pure_pi_events_read_command()
+    assert "# OLYMPUS_PURE_PI_EVENTS" in read_cmd
+    assert DEFAULT_PURE_PI_EVENTS_PATH in read_cmd
+    guard_script = (
+        'MSG="@pytest.mark.parametrize bug"; '
+        'case "$MSG" in @*) MSG=" $MSG" ;; esac; '
+        'printf "%s" "$MSG"'
+    )
+    guard_res = subprocess.run(
+        ["/bin/bash", "-c", guard_script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert guard_res.stdout == " @pytest.mark.parametrize bug"
+
+
+def test_parse_pure_pi_jsonl_tokens_trace_timeout_and_error_recovery() -> None:
+    # 1. Multi-step stream with transient error recovery + agent_end (must NOT double count).
+    events = [
+        {"type": "session", "id": "sess-1"},
+        {"type": "tool_execution_start", "toolName": "read", "args": {"path": "src/app.py"}},
+        {"type": "tool_execution_end", "toolName": "read", "isError": False},
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "thinking..."},
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "demo-model-v1",
+                "stopReason": "error",
+                "errorMessage": "transient 429",
+                "usage": {
+                    "input": 1000,
+                    "output": 200,
+                    "cacheRead": 4000,
+                    "cacheWrite": 0,
+                    "reasoning": 50,
+                },
+                "content": [],
+            },
+        },
+        {"type": "tool_execution_start", "toolName": "edit", "args": {"path": "src/app.py"}},
+        {"type": "tool_execution_end", "toolName": "edit", "isError": False},
+        {"type": "compaction_start"},
+        {"type": "compaction_end"},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "demo-model-v1",
+                "stopReason": "stop",
+                "usage": {
+                    "input": 2000,
+                    "output": 500,
+                    "cacheRead": 6000,
+                    "cacheWrite": 100,
+                    "reasoning": 120,
+                },
+                "content": [{"type": "text", "text": "Patched src/app.py and verified tests."}],
+            },
+        },
+        {
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "model": "demo-model-v1",
+                    "stopReason": "stop",
+                    "usage": {"input": 2000, "output": 500, "cacheRead": 6000, "cacheWrite": 100},
+                }
+            ],
+        },
+    ]
+    raw = "non-json warning line\n" + "\n".join(json.dumps(e) for e in events) + "\n"
+    parsed = parse_pure_pi_jsonl(raw, exit_code=0, timed_out=False)
+    assert parsed.status == "completed"
+    assert parsed.error == ""
+    assert parsed.model == "demo-model-v1"
+    assert parsed.llm_calls == 2
+    assert parsed.tool_calls == 2
+    assert parsed.message == "Patched src/app.py and verified tests."
+    usage = parsed.token_usage
+    assert usage["llm_calls"] == 2
+    assert usage["input_tokens"] == 3000
+    assert usage["output_tokens"] == 700
+    assert usage["cache_read_tokens"] == 10000
+    assert usage["cache_write_tokens"] == 100
+    assert usage["reasoning_tokens"] == 170
+    # reasoning_tokens must NOT be double-counted into total_tokens.
+    assert usage["total_tokens"] == 3000 + 700 + 10000 + 100
+    assert usage["cache_hit_rate"] == round(10000 / (3000 + 10000), 4)
+    assert usage["by_actor"]["pure_pi"]["calls"] == 2
+    assert _last_trace_node(parsed.node_trace) == "pure_pi:llm.completed"
+
+    # 2. Fallback to agent_end.messages when no message_end was emitted.
+    agent_end_only = json.dumps(
+        {
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "model": "demo-model-v1",
+                    "stopReason": "stop",
+                    "usage": {"input": 500, "output": 100, "cacheRead": 1500, "cacheWrite": 0},
+                    "content": "Done.",
+                }
+            ],
+        }
+    )
+    fallback = parse_pure_pi_jsonl(agent_end_only, exit_code=0)
+    assert fallback.status == "completed"
+    assert fallback.token_usage["total_tokens"] == 2100
+    assert fallback.llm_calls == 1
+
+    # 3. Partial JSONL on timeout preserves accumulated tokens.
+    partial_timeout = parse_pure_pi_jsonl(
+        json.dumps(events[4]) + "\n" + json.dumps(events[5]) + "\n",
+        exit_code=124,
+        timed_out=True,
+        stderr="docker exec timed out after 600s",
+    )
+    assert partial_timeout.status == "timeout"
+    assert partial_timeout.token_usage["total_tokens"] == 5200
+    assert partial_timeout.tool_calls == 1
+
+    # 4. Terminal assistant error or empty stream marks failed.
+    terminal_err = parse_pure_pi_jsonl(json.dumps(events[4]) + "\n", exit_code=0)
+    assert terminal_err.status == "failed"
+    assert "transient 429" in terminal_err.error
+
+    empty_fail = parse_pure_pi_jsonl("", exit_code=1, stderr="fatal: connection refused")
+    assert empty_fail.status == "failed"
+    assert "connection refused" in empty_fail.error
+
+
+def test_pure_pi_end_to_end_matrix_timeout_fingerprint_and_scorecard(tmp_path: Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "task_pass", instruction="Fix parser bug.")
+    _make_task(tasks_root, "task_timeout", instruction="Fix slow timeout bug.")
+    tasks = discover_tasks(tasks_root)
+    src_root = _make_source_checkout(tmp_path)
+
+    # Host read-only Node + Pi layout fixture.
+    host_pi_bin = tmp_path / "host-pi-bin"
+    host_node_bin = tmp_path / "host-node-bin"
+    host_pi_bin.mkdir()
+    host_node_bin.mkdir()
+    (host_pi_bin / "pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (host_node_bin / "node").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_layout = HostPiLayout(
+        pi_bin_dir=host_pi_bin,
+        pi_exec_name="pi",
+        node_bin_dir=host_node_bin,
+    )
+
+    secret_key = "sk-pure-pi-live-secret-abcdef"
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "acme-gw",
+                        "dialect": "openai-chat",
+                        "default_model": "demo-model-v1",
+                        "default": True,
+                        "endpoints": [
+                            {
+                                "base_url": "http://127.0.0.1:8788/p/acme/v1",
+                                "api_key": secret_key,
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pass_jsonl = "\n".join(
+        [
+            json.dumps(
+                {"type": "tool_execution_start", "toolName": "edit", "args": {"path": "foo.py"}}
+            ),
+            json.dumps({"type": "tool_execution_end", "toolName": "edit", "isError": False}),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "model": "demo-model-v1",
+                        "stopReason": "stop",
+                        "usage": {
+                            "input": 4000,
+                            "output": 800,
+                            "cacheRead": 16000,
+                            "cacheWrite": 0,
+                        },
+                        "content": [{"type": "text", "text": f"Done (leaked {secret_key})."}],
+                    },
+                }
+            ),
+        ]
+    )
+    timeout_jsonl = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "demo-model-v1",
+                "stopReason": "toolUse",
+                "usage": {"input": 3000, "output": 400, "cacheRead": 9000, "cacheWrite": 0},
+                "content": [],
+            },
+        }
+    )
+
+    copied_models_json: list[str] = []
+    run_calls: list[list[str]] = []
+    exec_cmds: list[str] = []
+    active_instruction: dict[str, str] = {}
+
+    def fake_docker(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text
+        sub = argv[1]
+        if sub == "image":
+            return subprocess.CompletedProcess(argv, 0, "sha256:fakeimg\n", "")
+        if sub == "run":
+            run_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "cid-pure-pi\n", "")
+        if sub == "cp":
+            src_arg, dst_arg = argv[2], argv[3]
+            if dst_arg.endswith("/models.json"):
+                copied_models_json.append(Path(src_arg).read_text(encoding="utf-8"))
+            elif dst_arg.endswith("/olympus-instruction.txt"):
+                active_instruction["current"] = Path(src_arg).read_text(encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if sub == "rm":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if sub == "exec":
+            cmd = argv[-1]
+            exec_cmds.append(cmd)
+            is_timeout_task = "slow timeout" in active_instruction.get("current", "")
+            if cmd == "true":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "# OLYMPUS_PI_PROVISION" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, "OLYMPUS_PI_BIN=/tmp/olympus-pi/bin/pi\n", ""
+                )
+            if "--is-inside-work-tree" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "true\n", "")
+            if "OLYMPUS_REPO=" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "rev-parse --verify HEAD^{commit}" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "deadbeef1234\n", "")
+            if "# OLYMPUS_PURE_PI_RUN" in cmd:
+                if is_timeout_task:
+                    raise subprocess.TimeoutExpired(argv, timeout or 10)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "# OLYMPUS_PURE_PI_EVENTS" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, (timeout_jsonl if is_timeout_task else pass_jsonl) + "\n", ""
+                )
+            if "TERM_DONE" in cmd or "STILL_ALIVE" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "TERM_DONE\n", "")
+            if "# OLYMPUS_PATCH_CAPTURE" in cmd:
+                diff = (
+                    "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n"
+                    "@@ -1 +1 @@\n-old\n+new\n"
+                )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    json.dumps({"patch": "" if is_timeout_task else diff}) + "\n",
+                    "",
+                )
+            if "bash /tests/test.sh" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "1 passed\n", "")
+            if "/logs/verifier/reward.txt" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "1\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected docker command: {argv}")
+
+    arm = WorkflowArmSpec.parse(
+        "pure_pi",
+        default_provider="acme-gw",
+        default_model="demo-model-v1",
+    )
+    options = EvalRunOptions(
+        output_dir=tmp_path / "out",
+        source_root=src_root,
+        providers_file=providers_file,
+        host_pi_layout=host_layout,
+        pricing_by_model={
+            "demo-model-v1": ModelPricing(
+                input_per_1m=0.5,
+                output_per_1m=2.0,
+                cached_input_per_1m=0.1,
+                currency="CNY",
+            )
+        },
+    )
+    evaluator = DockerWorkflowEvaluator(options, cli=DockerCli(runner=fake_docker))
+    results = asyncio.run(evaluator.run_matrix(tasks, [arm], concurrency=1))
+    by_task = {r.task_id: r for r in results}
+
+    # Verify zero Olympus install/archive and read-only host Pi/Node mounts.
+    assert not (options.output_dir / ".olympus-src.tar.gz").exists()
+    assert not any("olympus session start" in c for c in exec_cmds)
+    assert not any("tar -xzf /tmp/olympus-src.tar.gz" in c for c in exec_cmds)
+    assert len(run_calls) == 2
+    for rc in run_calls:
+        joined_rc = " ".join(rc)
+        assert "/opt/olympus-host-pi/bin:ro" in joined_rc
+        assert "/opt/olympus-host-node/bin:ro" in joined_rc
+        assert "/tmp/olympus-providers.json" not in joined_rc
+    assert len(copied_models_json) == 2
+    assert all(secret_key not in doc for doc in copied_models_json)
+
+    # Verify passing trial metrics, redaction, and drivers_used.
+    r_pass = by_task["task_pass"]
+    assert r_pass.resolved is True
+    assert r_pass.workflow == "pure_pi"
+    assert r_pass.drivers_used == ["pi"]
+    assert r_pass.model == "demo-model-v1"
+    assert r_pass.token_usage["total_tokens"] == 20800
+    assert r_pass.token_usage["cache_hit_rate"] == 0.8
+    assert r_pass.patch_lines > 0
+    assert r_pass.estimated_cost is not None and r_pass.estimated_cost > 0
+    env_text = (Path(r_pass.artifact_dir) / "envelope.json").read_text(encoding="utf-8")
+    assert secret_key not in env_text
+    assert "<REDACTED>" in env_text
+
+    # Verify timed-out trial skips verifier yet recovers partial JSONL tokens.
+    r_to = by_task["task_timeout"]
+    assert r_to.resolved is False
+    assert r_to.failure_category == "timeout"
+    assert r_to.drivers_used == ["pi"]
+    assert r_to.token_usage["total_tokens"] == 12400
+
+    # Scorecard JSON + Markdown render cleanly with pure_pi arm metrics.
+    json_path, md_path, scorecard = write_scorecard_artifacts(
+        options.output_dir,
+        results,
+        arm_order=[arm.label],
+        task_order=[t.task_id for t in tasks],
+    )
+    assert json_path.is_file() and md_path.is_file()
+    summary = scorecard["arm_summaries"]["pure_pi"]
+    assert summary["workflow"] == "pure_pi"
+    assert summary["drivers_used"] == ["pi"]
+    assert summary["resolved"] == 1
+    assert summary["total"] == 2
+    assert summary["total_tokens"] == 20800 + 12400
+    md = render_scorecard_markdown(scorecard)
+    assert "| `pure_pi` | `pure_pi` | `pi` | `demo-model-v1` |" in md
+    assert "1/2 (50.0%; valid 2)" in md
+
+    # Pure Pi fingerprint is invariant to Olympus source_digest, sensitive to gateway changes.
+    fp_a = evaluator._trial_fingerprint(
+        tasks[0],
+        arm,
+        source_digest="src-v1",
+        image="example/bench:latest",
+        gateway_digest="gw-1",
+    )
+    fp_b = evaluator._trial_fingerprint(
+        tasks[0],
+        arm,
+        source_digest="src-v2",
+        image="example/bench:latest",
+        gateway_digest="gw-1",
+    )
+    fp_c = evaluator._trial_fingerprint(
+        tasks[0],
+        arm,
+        source_digest="src-v1",
+        image="example/bench:latest",
+        gateway_digest="gw-2",
+    )
+    assert fp_a == fp_b
+    assert fp_a != fp_c
+

@@ -86,9 +86,21 @@ DEFAULT_PI_PACKAGE = "@mariozechner/pi-coding-agent"
 DEFAULT_AGENT_PGID_FILE = "/tmp/olympus-agent.pgid"
 DEFAULT_REWARD_PATH = "/logs/verifier/reward.txt"
 PURE_PI_WORKFLOW = "pure_pi"
+PI_PSTACK_SKILL_WORKFLOW = "pi_pstack_skill"
+BARE_PI_WORKFLOWS = frozenset({PURE_PI_WORKFLOW, PI_PSTACK_SKILL_WORKFLOW})
 DEFAULT_PURE_PI_CFG_DIR = "/tmp/olympus-pure-pi-cfg"
 DEFAULT_PURE_PI_EVENTS_PATH = "/tmp/olympus-pure-pi-events.jsonl"
+DEFAULT_PURE_PI_SKILLS_PROMPT_PATH = "/tmp/olympus-pstack-skills.md"
 PURE_PI_DEFAULT_TOOLS = "read,bash,edit,write,grep,find,ls"
+PURE_PI_PSTACK_SKILL_FILES: tuple[str, ...] = (
+    "explore.md",
+    "bugfix.md",
+    "architect.md",
+    "build.md",
+    "verify.md",
+    "hygiene.md",
+    "thermo-review.md",
+)
 
 _NODE_TRACE_MARKER = "# OLYMPUS_NODE_TRACE"
 _DRIVERS_USED_MARKER = "# OLYMPUS_DRIVERS_USED"
@@ -98,42 +110,11 @@ _PURE_PI_RUN_MARKER = "# OLYMPUS_PURE_PI_RUN"
 _PURE_PI_EVENTS_MARKER = "# OLYMPUS_PURE_PI_EVENTS"
 _PURE_PI_RUNNER_VERSION = "1"
 _NONEXISTENT_PROJECT_PROVIDERS_PATH = Path("/nonexistent-olympus-project-providers.json")
-_PURE_PI_PROTECTED_FLAGS = frozenset(
-    {
-        "--",
-        "--mode",
-        "--print",
-        "-p",
-        "--offline",
-        "--no-session",
-        "--session",
-        "--session-id",
-        "--session-dir",
-        "--continue",
-        "-c",
-        "--resume",
-        "-r",
-        "--fork",
-        "--no-mcp",
-        "--no-approve",
-        "--approve",
-        "-a",
-        "--no-extensions",
-        "--extension",
-        "-e",
-        "--no-context-files",
-        "-nc",
-        "--no-skills",
-        "--skill",
-        "--no-prompt-templates",
-        "--prompt-template",
-        "--no-themes",
-        "--theme",
-        "--use-theme",
-        "--api-key",
-        "--provider",
-        "--model",
-    }
+_BARE_PI_ALLOWED_VALUE_FLAGS = frozenset(
+    {"--thinking", "--tools", "-t", "--exclude-tools", "-xt"}
+)
+_BARE_PI_ALLOWED_BOOL_FLAGS = frozenset(
+    {"--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--verbose"}
 )
 _UNTRACKED_DIFF_MAX_FILES = 64
 _TRACE_MAX_EVENTS = 80
@@ -218,11 +199,28 @@ def _replace_kv_secret(match: re.Match[str]) -> str:
     return f"{prefix}<REDACTED>"
 
 
+def _secret_search_variants(secrets: Sequence[str]) -> list[str]:
+    """Expand registered secrets into raw + JSON-escaped forms, longest-first."""
+    variants: set[str] = set()
+    for secret in secrets:
+        if not secret:
+            continue
+        variants.add(secret)
+        escaped_utf8 = json.dumps(secret, ensure_ascii=False)[1:-1]
+        escaped_ascii = json.dumps(secret, ensure_ascii=True)[1:-1]
+        if escaped_utf8:
+            variants.add(escaped_utf8)
+        if escaped_ascii:
+            variants.add(escaped_ascii)
+    return sorted(variants, key=len, reverse=True)
+
+
 def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     redacted = text
-    for secret in secrets:
-        if secret and len(secret) >= 6:
-            redacted = redacted.replace(secret, "<REDACTED>")
+    variants = _secret_search_variants(secrets)
+    if variants:
+        pattern = re.compile("|".join(re.escape(v) for v in variants))
+        redacted = pattern.sub("<REDACTED>", redacted)
     redacted = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", redacted)
     redacted = _JSON_SECRET_RE.sub(r"\1<REDACTED>\3", redacted)
     redacted = _BEARER_SECRET_RE.sub(r"\1<REDACTED>", redacted)
@@ -257,8 +255,8 @@ def _redact_structure(value: Any, secrets: Sequence[str] = ()) -> Any:
 
 
 def _contains_credentials(text: str, secrets: Sequence[str] = ()) -> bool:
-    for secret in secrets:
-        if secret and len(secret) >= 6 and secret in text:
+    for variant in _secret_search_variants(secrets):
+        if variant in text:
             return True
     return bool(
         _JSON_SECRET_RE.search(text)
@@ -429,7 +427,7 @@ def _arm_uses_opencode(
     arm: WorkflowArmSpec,
     extra_envs: Mapping[str, str] | None = None,
 ) -> bool:
-    if arm.is_pure_pi:
+    if arm.is_bare_pi:
         return False
     stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
     for spec in (stage, worker, reviewer, *role_specs):
@@ -444,7 +442,7 @@ def _arm_requires_pi(
     extra_envs: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True when any role explicitly requests the ``pi`` driver."""
-    if arm.is_pure_pi:
+    if arm.is_bare_pi:
         return True
     stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
     for spec in (stage, worker, reviewer, *role_specs):
@@ -458,7 +456,7 @@ def _arm_needs_pi(
     extra_envs: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True whenever any arm role resolves to ``pi`` or ``auto``."""
-    if arm.is_pure_pi:
+    if arm.is_bare_pi:
         return True
     stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
     for spec in (stage, worker, reviewer, *role_specs):
@@ -713,8 +711,9 @@ class WorkflowArmSpec:
     extra_cli_args: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.workflow.strip().lower() == PURE_PI_WORKFLOW:
-            object.__setattr__(self, "workflow", PURE_PI_WORKFLOW)
+        normalized_wf = self.workflow.strip().lower()
+        if normalized_wf in BARE_PI_WORKFLOWS:
+            object.__setattr__(self, "workflow", normalized_wf)
             _validate_pure_pi_extra_cli_args(self.extra_cli_args)
             return
         stage, worker, reviewer, extra_specs = _arm_driver_specs(self)
@@ -726,13 +725,25 @@ class WorkflowArmSpec:
                 )
 
     @property
-    def runner(self) -> Literal["olympus", "pure_pi"]:
+    def runner(self) -> Literal["olympus", "pure_pi", "pi_pstack_skill"]:
         """Return the execution backend for this arm."""
-        return "pure_pi" if self.workflow == PURE_PI_WORKFLOW else "olympus"
+        if self.workflow == PURE_PI_WORKFLOW:
+            return "pure_pi"
+        if self.workflow == PI_PSTACK_SKILL_WORKFLOW:
+            return "pi_pstack_skill"
+        return "olympus"
 
     @property
     def is_pure_pi(self) -> bool:
-        return self.runner == "pure_pi"
+        return self.workflow == PURE_PI_WORKFLOW
+
+    @property
+    def is_bare_pi(self) -> bool:
+        return self.workflow in BARE_PI_WORKFLOWS
+
+    @property
+    def uses_pstack_skills(self) -> bool:
+        return self.workflow == PI_PSTACK_SKILL_WORKFLOW
 
     @classmethod
     def parse(
@@ -767,21 +778,21 @@ class WorkflowArmSpec:
             workflow = rhs.strip()
         if not workflow:
             raise ValueError(f"missing workflow name in arm spec {raw!r}")
-        if workflow.lower() == PURE_PI_WORKFLOW:
-            workflow = PURE_PI_WORKFLOW
+        if workflow.lower() in BARE_PI_WORKFLOWS:
+            workflow = workflow.lower()
         final_label = label or workflow
-        is_pure = workflow == PURE_PI_WORKFLOW
+        is_bare = workflow in BARE_PI_WORKFLOWS
         return cls(
             label=final_label,
             workflow=workflow,
             provider=default_provider,
             model=model,
             base_url=default_base_url,
-            stage_driver=None if is_pure else default_stage_driver,
-            worker_driver=None if is_pure else default_worker_driver,
-            reviewer_driver=None if is_pure else default_reviewer_driver,
+            stage_driver=None if is_bare else default_stage_driver,
+            worker_driver=None if is_bare else default_worker_driver,
+            reviewer_driver=None if is_bare else default_reviewer_driver,
             hillclimb_config=(
-                None if is_pure else (default_hillclimb_config if "hillclimb" in workflow else None)
+                None if is_bare else (default_hillclimb_config if "hillclimb" in workflow else None)
             ),
             extra_cli_args=tuple(extra_cli_args),
         )
@@ -1370,11 +1381,16 @@ class PurePiParsedOutput:
     token_usage: dict[str, Any]
     node_trace: list[dict[str, Any]]
 
-    def to_envelope_view(self, *, fallback_model: str | None = None) -> SessionEnvelopeView:
+    def to_envelope_view(
+        self,
+        *,
+        fallback_model: str | None = None,
+        runner: str = PURE_PI_WORKFLOW,
+    ) -> SessionEnvelopeView:
         effective_model = self.model or (fallback_model or "")
         raw: dict[str, Any] = {
             "status": self.status,
-            "runner": PURE_PI_WORKFLOW,
+            "runner": runner,
             "model": effective_model,
             "stop_reason": self.stop_reason,
             "llm_calls": self.llm_calls,
@@ -1396,7 +1412,7 @@ class PurePiParsedOutput:
 
 @dataclass(frozen=True)
 class _AgentExecutionOutcome:
-    """Unified output of the agent phase across Olympus and ``pure_pi`` runners."""
+    """Unified output of the agent phase across Olympus and bare-Pi runners."""
 
     envelope: SessionEnvelopeView
     usage: dict[str, Any]
@@ -1409,14 +1425,66 @@ class _AgentExecutionOutcome:
 
 
 def _validate_pure_pi_extra_cli_args(args: Sequence[str]) -> None:
-    """Reject extra Pi flags that would break JSON telemetry, isolation, or model parity."""
-    for token in args:
-        head = token.partition("=")[0].strip()
-        if head in _PURE_PI_PROTECTED_FLAGS:
-            raise ValueError(
-                f"pure_pi arm forbids overriding protected flag {head!r} via extra_cli_args; "
-                "configure provider/model via --provider/--model/arm@model."
-            )
+    """Enforce a strict allowlist of safe tuning flags for bare-Pi arms.
+
+    Rejects flags that bypass evaluation (``--version``, ``--help``), alter model
+    or provider parity (``--model``, ``--models``, ``--provider``, ``--api-key``),
+    or weaken JSON/isolation guarantees (``--mode``, ``--approve``, ``--extension``).
+    """
+    allowed_str = ", ".join(sorted(_BARE_PI_ALLOWED_VALUE_FLAGS | _BARE_PI_ALLOWED_BOOL_FLAGS))
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if "=" in token:
+            flag, _, value = token.partition("=")
+            if flag not in _BARE_PI_ALLOWED_VALUE_FLAGS:
+                raise ValueError(
+                    f"bare Pi arm forbids unsupported extra_cli_args flag {flag!r}; "
+                    f"allowed flags: {allowed_str}"
+                )
+            if not value.strip():
+                raise ValueError(f"bare Pi arm flag {flag!r} requires a non-empty value")
+            idx += 1
+            continue
+        if token in _BARE_PI_ALLOWED_BOOL_FLAGS:
+            idx += 1
+            continue
+        if token in _BARE_PI_ALLOWED_VALUE_FLAGS:
+            if idx + 1 >= len(args) or not args[idx + 1].strip() or args[idx + 1].startswith("-"):
+                raise ValueError(f"bare Pi arm flag {token!r} requires a value")
+            idx += 2
+            continue
+        raise ValueError(
+            f"bare Pi arm forbids unsupported extra_cli_args token {token!r}; "
+            f"allowed flags: {allowed_str}"
+        )
+
+
+def load_pstack_skill_prompt(
+    source_root: Path,
+    skill_files: Sequence[str] = PURE_PI_PSTACK_SKILL_FILES,
+) -> str:
+    """Assemble decoupled ``src/olympus/skills/pstack/*.md`` guidance for ``pi_pstack_skill``.
+
+    Only single-agent coding workflow skills are included (excluding read-only
+    forensics/interrogate or multi-worktree arena/hillclimb templates).
+    """
+    skills_dir = source_root.expanduser().resolve() / "src" / "olympus" / "skills" / "pstack"
+    sections: list[str] = [
+        "Apply the following pstack engineering workflow discipline while solving this "
+        "task end-to-end in the workspace (explore -> reproduce/test -> sketch minimal "
+        "fix -> implement -> verify on real tests -> self-review & diff hygiene). "
+        "Ignore any Olympus-internal JSON output schema or multi-agent role handoff "
+        "terms that do not apply to single-agent execution."
+    ]
+    for name in skill_files:
+        path = skills_dir / name
+        if not path.is_file():
+            raise FileNotFoundError(f"required pstack skill file missing: {path}")
+        content = path.read_text(encoding="utf-8").strip()
+        if content:
+            sections.append(content)
+    return "\n\n---\n\n".join(sections) + "\n"
 
 
 def _reject_embedded_url_credentials(url: str) -> None:
@@ -1553,11 +1621,12 @@ def build_pure_pi_command(
     arm: WorkflowArmSpec,
     gateway_provider: str | None = None,
     gateway_model: str | None = None,
+    append_system_prompt_path: str | None = None,
     instruction_path: str = DEFAULT_INSTRUCTION_CONTAINER_PATH,
     events_path: str = DEFAULT_PURE_PI_EVENTS_PATH,
     pgid_file: str | None = DEFAULT_AGENT_PGID_FILE,
 ) -> str:
-    """Build the bare ``pi -p --mode json`` shell command for a ``pure_pi`` arm."""
+    """Build the bare ``pi -p --mode json`` shell command for a bare-Pi arm."""
     _validate_pure_pi_extra_cli_args(arm.extra_cli_args)
     args: list[str] = [
         pi_bin,
@@ -1574,6 +1643,8 @@ def build_pure_pi_command(
         "--no-themes",
         "--offline",
     ]
+    if append_system_prompt_path:
+        args.extend(["--append-system-prompt", append_system_prompt_path])
     if gateway_provider:
         args.extend(["--provider", gateway_provider])
     if gateway_model:
@@ -1650,6 +1721,7 @@ def parse_pure_pi_jsonl(
     exit_code: int = 0,
     timed_out: bool = False,
     stderr: str = "",
+    actor: str = PURE_PI_WORKFLOW,
 ) -> PurePiParsedOutput:
     """Parse ``pi -p --mode json`` JSONL events into canonical eval telemetry."""
     input_tokens = 0
@@ -1733,9 +1805,9 @@ def parse_pure_pi_jsonl(
 
         trace.append(
             {
-                "stage": PURE_PI_WORKFLOW,
+                "stage": actor,
                 "event_type": "llm.completed",
-                "actor": PURE_PI_WORKFLOW,
+                "actor": actor,
                 "created_at": "",
                 "summary": {
                     "step": llm_calls,
@@ -1777,9 +1849,9 @@ def parse_pure_pi_jsonl(
                 summary["target"] = target
             trace.append(
                 {
-                    "stage": PURE_PI_WORKFLOW,
+                    "stage": actor,
                     "event_type": "agent.tool_started",
-                    "actor": PURE_PI_WORKFLOW,
+                    "actor": actor,
                     "created_at": "",
                     "summary": summary,
                 }
@@ -1789,9 +1861,9 @@ def parse_pure_pi_jsonl(
             is_error = bool(record.get("isError"))
             trace.append(
                 {
-                    "stage": PURE_PI_WORKFLOW,
+                    "stage": actor,
                     "event_type": "agent.tool_finished",
-                    "actor": PURE_PI_WORKFLOW,
+                    "actor": actor,
                     "created_at": "",
                     "summary": {
                         "tool": tool_name,
@@ -1802,9 +1874,9 @@ def parse_pure_pi_jsonl(
         elif record_type in ("compaction_start", "compaction_end"):
             trace.append(
                 {
-                    "stage": PURE_PI_WORKFLOW,
+                    "stage": actor,
                     "event_type": "agent.compaction",
-                    "actor": PURE_PI_WORKFLOW,
+                    "actor": actor,
                     "created_at": "",
                     "summary": {
                         "phase": "start" if record_type == "compaction_start" else "end"
@@ -1824,9 +1896,9 @@ def parse_pure_pi_jsonl(
         elif record_type == "extension_error":
             trace.append(
                 {
-                    "stage": PURE_PI_WORKFLOW,
+                    "stage": actor,
                     "event_type": "pi.extension_error",
-                    "actor": PURE_PI_WORKFLOW,
+                    "actor": actor,
                     "created_at": "",
                     "summary": {"error": str(record.get("error") or "")[:300]},
                 }
@@ -1849,7 +1921,7 @@ def parse_pure_pi_jsonl(
         "cache_write_tokens": cache_write_tokens,
         "by_actor": (
             {
-                PURE_PI_WORKFLOW: {
+                actor: {
                     "calls": llm_calls,
                     "input_tokens": input_tokens,
                     "output_tokens": output_tokens,
@@ -1868,10 +1940,10 @@ def parse_pure_pi_jsonl(
     stderr_tail = _tail(stderr, max_lines=10, max_chars=400)
     if timed_out:
         status = "timeout"
-        error = last_error_message or "pure_pi timed out"
+        error = last_error_message or f"{actor} timed out"
     elif aborted:
         status = "failed"
-        error = last_error_message or "pure_pi aborted"
+        error = last_error_message or f"{actor} aborted"
     elif saw_error_message:
         status = "failed"
         error = last_error_message or "pi assistant message ended with error"
@@ -2527,6 +2599,7 @@ class DockerWorkflowEvaluator:
         image: str,
         image_id: str = "",
         gateway_digest: str = "",
+        skills_digest: str = "",
     ) -> str:
         host_pi_version = ""
         host_pi_paths: dict[str, str] = {}
@@ -2548,32 +2621,32 @@ class DockerWorkflowEvaluator:
                     if ver_file.is_file():
                         host_pi_version = ver_file.read_text(encoding="utf-8").strip()
         proxy_envs = self._resolved_proxy_envs()
-        is_pure = arm.is_pure_pi
-        payload = {
+        is_bare = arm.is_bare_pi
+        payload: dict[str, Any] = {
             "task_id": task.task_id,
             "task_digest": _task_content_digest(task),
             "image": image,
             "image_id": image_id,
             "environment_digest": _environment_context_digest(task.task_dir / "environment"),
-            "source_digest": "" if is_pure else source_digest,
+            "source_digest": "" if is_bare else source_digest,
             "arm_runner": arm.runner,
-            "pure_pi_runner_version": _PURE_PI_RUNNER_VERSION if is_pure else "",
-            "pure_pi_gateway_digest": gateway_digest if is_pure else "",
+            "pure_pi_runner_version": _PURE_PI_RUNNER_VERSION if is_bare else "",
+            "pure_pi_gateway_digest": gateway_digest if is_bare else "",
             "providers_digest": _providers_config_digest(self.options.providers_file),
             "effective_model": self._resolve_effective_model(arm),
-            "hillclimb_digest": "" if is_pure else _hillclimb_content_digest(task, arm),
-            "allow_unsandboxed_repro": False if is_pure else self.options.allow_unsandboxed_repro,
+            "hillclimb_digest": "" if is_bare else _hillclimb_content_digest(task, arm),
+            "allow_unsandboxed_repro": False if is_bare else self.options.allow_unsandboxed_repro,
             "network": self.options.network,
             "forward_host_proxy": self.options.forward_host_proxy,
             "proxy_envs_digest": hashlib.sha256(
                 json.dumps(proxy_envs, sort_keys=True, ensure_ascii=True).encode("utf-8")
             ).hexdigest(),
             "host_uv_enabled": (
-                False if is_pure else bool(self.options.uv_bin and self.options.uv_bin.is_file())
+                False if is_bare else bool(self.options.uv_bin and self.options.uv_bin.is_file())
             ),
             "opencode_bin": (
                 ""
-                if is_pure
+                if is_bare
                 else (
                     str(self.options.opencode_bin.expanduser().resolve())
                     if (self.options.opencode_bin and self.options.opencode_bin.is_file())
@@ -2611,6 +2684,8 @@ class DockerWorkflowEvaluator:
                 else task.verifier_timeout_sec
             ),
         }
+        if arm.uses_pstack_skills:
+            payload["pstack_skills_digest"] = skills_digest
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -2619,7 +2694,7 @@ class DockerWorkflowEvaluator:
         arm: WorkflowArmSpec,
         envelope: SessionEnvelopeView | None = None,
     ) -> str:
-        if arm.is_pure_pi and envelope is not None:
+        if arm.is_bare_pi and envelope is not None:
             raw_model = envelope.raw.get("model")
             if isinstance(raw_model, str) and raw_model.strip():
                 return raw_model.strip()
@@ -2634,13 +2709,44 @@ class DockerWorkflowEvaluator:
         inferred = _resolve_default_model_from_providers(self.options.providers_file, arm.provider)
         return inferred or ""
 
-    def _resolve_pricing(self, model: str | None) -> ModelPricing | None:
-        if not model:
+    def _resolve_pricing(
+        self,
+        model: str | None,
+        *,
+        fallback_model: str | None = None,
+        provider: str | None = None,
+    ) -> ModelPricing | None:
+        pricing_table = self.options.pricing_by_model
+        if not pricing_table:
             return None
-        if model in self.options.pricing_by_model:
-            return self.options.pricing_by_model[model]
-        bare = model.split("/", 1)[-1]
-        return self.options.pricing_by_model.get(bare)
+        candidates: list[str] = []
+        for raw in (model, fallback_model):
+            cleaned = (raw or "").strip()
+            if not cleaned:
+                continue
+            if cleaned not in candidates:
+                candidates.append(cleaned)
+            if provider and "/" not in cleaned:
+                prefixed = f"{provider.strip()}/{cleaned}"
+                if prefixed not in candidates:
+                    candidates.append(prefixed)
+            bare = cleaned.split("/", 1)[-1]
+            if bare and bare not in candidates:
+                candidates.append(bare)
+        for cand in candidates:
+            if cand in pricing_table:
+                return pricing_table[cand]
+        for cand in candidates:
+            if "/" in cand:
+                continue
+            matches = [
+                price
+                for key, price in pricing_table.items()
+                if "/" in key and key.split("/", 1)[-1] == cand
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        return None
 
     async def _discover_workspace(self, container: DockerWorkflowContainer) -> str:
         probe = await container.exec(
@@ -3014,12 +3120,14 @@ class DockerWorkflowEvaluator:
         gateway: PurePiGatewayConfig,
         agent_timeout: float,
         secrets: Sequence[str],
+        append_system_prompt_path: str | None = None,
     ) -> _AgentExecutionOutcome:
         pi_cmd = build_pure_pi_command(
             pi_bin=pi_bin,
             arm=arm,
             gateway_provider=gateway.pi_provider,
             gateway_model=gateway.model_id,
+            append_system_prompt_path=append_system_prompt_path,
             instruction_path=DEFAULT_INSTRUCTION_CONTAINER_PATH,
             events_path=DEFAULT_PURE_PI_EVENTS_PATH,
             pgid_file=DEFAULT_AGENT_PGID_FILE,
@@ -3066,8 +3174,12 @@ class DockerWorkflowEvaluator:
             exit_code=agent_res.exit_code,
             timed_out=timed_out,
             stderr=_redact_text(agent_res.stderr, secrets),
+            actor=arm.workflow,
         )
-        envelope = parsed.to_envelope_view(fallback_model=gateway.model_id)
+        envelope = parsed.to_envelope_view(
+            fallback_model=gateway.model_id,
+            runner=arm.workflow,
+        )
 
         safe_envelope = _redact_structure(dict(envelope.raw), secrets)
         _atomic_write_text(
@@ -3119,7 +3231,7 @@ class DockerWorkflowEvaluator:
         try:
             proxy_envs = self._resolved_proxy_envs()
             base_envs: dict[str, str] = {}
-            if not arm.is_pure_pi:
+            if not arm.is_bare_pi:
                 base_envs["UV_LINK_MODE"] = "copy"
                 base_envs["OLYMPUS_NON_INTERACTIVE"] = "1"
                 if self.options.allow_unsandboxed_repro:
@@ -3131,10 +3243,12 @@ class DockerWorkflowEvaluator:
                 base_envs["no_proxy"] = proxy_envs["no_proxy"]
 
             pure_pi_gateway: PurePiGatewayConfig | None = None
+            pstack_skills_prompt: str | None = None
             archive_path: Path | None = None
             source_digest = ""
             gateway_digest = ""
-            if arm.is_pure_pi:
+            skills_digest = ""
+            if arm.is_bare_pi:
                 pure_pi_gateway = resolve_pure_pi_gateway(
                     arm,
                     providers_file=self.options.providers_file,
@@ -3151,6 +3265,11 @@ class DockerWorkflowEvaluator:
                         )
                     )
                 gateway_digest = pure_pi_gateway.fingerprint_digest()
+                if arm.uses_pstack_skills:
+                    pstack_skills_prompt = load_pstack_skill_prompt(self.options.source_root)
+                    skills_digest = hashlib.sha256(
+                        pstack_skills_prompt.encode("utf-8")
+                    ).hexdigest()
                 if not effective_model and pure_pi_gateway.model_id:
                     effective_model = pure_pi_gateway.model_id
             else:
@@ -3164,6 +3283,7 @@ class DockerWorkflowEvaluator:
                 image=image,
                 image_id=image_id,
                 gateway_digest=gateway_digest,
+                skills_digest=skills_digest,
             )
             if self.options.resume and result_path.is_file():
                 with suppress(OSError, json.JSONDecodeError, KeyError, ValueError):
@@ -3182,7 +3302,7 @@ class DockerWorkflowEvaluator:
 
             mounts: list[tuple[Path, str, bool]] = []
             envs = dict(base_envs)
-            if not arm.is_pure_pi:
+            if not arm.is_bare_pi:
                 if self.options.providers_file and self.options.providers_file.is_file():
                     mounts.append(
                         (
@@ -3268,7 +3388,7 @@ class DockerWorkflowEvaluator:
             )
             olympus_bin = ""
             pi_bin: str | None = None
-            if arm.is_pure_pi:
+            if arm.is_bare_pi:
                 pi_bin = await self._provision_pi(container)
                 if pure_pi_gateway is not None and pure_pi_gateway.models_json is not None:
                     models_path = f"{DEFAULT_PURE_PI_CFG_DIR}/models.json"
@@ -3282,6 +3402,10 @@ class DockerWorkflowEvaluator:
                     if chmod_res.exit_code != 0:
                         detail = _tail(_redact_text(chmod_res.stderr, trial_secrets))
                         raise RuntimeError(f"failed to secure pure_pi models.json: {detail}")
+                if pstack_skills_prompt is not None:
+                    await container.copy_bytes(
+                        DEFAULT_PURE_PI_SKILLS_PROMPT_PATH, pstack_skills_prompt
+                    )
             else:
                 if archive_path is None:
                     raise RuntimeError("Olympus source archive was not prepared")
@@ -3315,7 +3439,7 @@ class DockerWorkflowEvaluator:
                 'git config --global user.name "${GIT_AUTHOR_NAME:-Olympus Eval}"',
                 'git config --global user.email "${GIT_AUTHOR_EMAIL:-eval@olympus.local}"',
             ]
-            if not arm.is_pure_pi:
+            if not arm.is_bare_pi:
                 quoted_state = shlex.quote(DEFAULT_STATE_DIR)
                 prep_lines.append(f"rm -rf {quoted_state} && mkdir -p {quoted_state}")
             prep = await container.exec(
@@ -3343,7 +3467,7 @@ class DockerWorkflowEvaluator:
             await container.copy_bytes(DEFAULT_INSTRUCTION_CONTAINER_PATH, task.instruction)
             hillclimb_path = (
                 None
-                if arm.is_pure_pi
+                if arm.is_bare_pi
                 else await self._prepare_hillclimb_config(container, task, arm)
             )
             setup_duration = round(time.monotonic() - setup_start, 3)
@@ -3353,7 +3477,7 @@ class DockerWorkflowEvaluator:
                 if self.options.agent_timeout_override_sec is not None
                 else task.agent_timeout_sec
             )
-            if arm.is_pure_pi:
+            if arm.is_bare_pi:
                 if pi_bin is None or pure_pi_gateway is None:
                     raise RuntimeError("pure_pi prerequisites (pi_bin/gateway) were not prepared")
                 outcome = await self._run_pure_pi_agent(
@@ -3365,6 +3489,11 @@ class DockerWorkflowEvaluator:
                     gateway=pure_pi_gateway,
                     agent_timeout=agent_timeout,
                     secrets=trial_secrets,
+                    append_system_prompt_path=(
+                        DEFAULT_PURE_PI_SKILLS_PROMPT_PATH
+                        if pstack_skills_prompt is not None
+                        else None
+                    ),
                 )
             else:
                 outcome = await self._run_olympus_agent(
@@ -3526,7 +3655,9 @@ class DockerWorkflowEvaluator:
                     parts.append(f"verifier reward={reward:.2f} (exit={verifier_exit_code})")
                 failure_excerpt = _redact_text(" | ".join(parts), trial_secrets)
 
-            pricing = self._resolve_pricing(effective_model)
+            pricing = self._resolve_pricing(
+                effective_model, fallback_model=arm.model, provider=arm.provider
+            )
             estimated_cost = pricing.estimate(usage) if pricing else None
             cost_currency = pricing.currency if (pricing and estimated_cost is not None) else None
 
@@ -3567,7 +3698,9 @@ class DockerWorkflowEvaluator:
                 arm.label,
                 _redact_text(f"{type(exc).__name__}: {exc}", trial_secrets),
             )
-            pricing = self._resolve_pricing(effective_model)
+            pricing = self._resolve_pricing(
+                effective_model, fallback_model=arm.model, provider=arm.provider
+            )
             estimated_cost = (
                 pricing.estimate(usage) if pricing and usage.get("total_tokens") else None
             )
@@ -3950,7 +4083,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help=(
             "Workflow arm spec: workflow, label=workflow, or label=workflow@model "
-            "(repeatable; supports 'pure_pi' for bare Pi baseline)."
+            "(repeatable; supports 'pure_pi' and 'pi_pstack_skill' bare-Pi baselines)."
         ),
     )
     parser.add_argument(

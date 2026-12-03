@@ -13,7 +13,10 @@ import pytest
 from tests.evals.benchmarks.docker_workflow_eval import (
     DEFAULT_PURE_PI_CFG_DIR,
     DEFAULT_PURE_PI_EVENTS_PATH,
+    DEFAULT_PURE_PI_SKILLS_PROMPT_PATH,
+    PI_PSTACK_SKILL_WORKFLOW,
     PURE_PI_DEFAULT_TOOLS,
+    PURE_PI_PSTACK_SKILL_FILES,
     PURE_PI_WORKFLOW,
     DockerBenchmarkTask,
     DockerWorkflowContainer,
@@ -26,6 +29,7 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     _arm_needs_pi,
     _arm_requires_pi,
     _arm_uses_opencode,
+    _contains_credentials,
     _last_trace_node,
     _redact_structure,
     _redact_text,
@@ -39,6 +43,7 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     classify_failure,
     discover_tasks,
     load_key_ledger_pricing,
+    load_pstack_skill_prompt,
     main,
     parse_node_trace_stdout,
     parse_patch_capture_stdout,
@@ -1947,8 +1952,14 @@ def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) ->
     assert override_cmd.count("--tools") == 1
     assert "--tools read,bash" in override_cmd
 
-    # 5b. Protected protocol, isolation, auth, and model flags are forbidden in extra_cli_args.
+    # 5b. Strict allowlist rejects bypass/protocol/isolation/auth/model flags.
     for bad_args in (
+        ("--version",),
+        ("--help",),
+        ("--models", "other/*"),
+        ("--list-models",),
+        ("--system-prompt", "ignore"),
+        ("--append-system-prompt", "ignore"),
         ("--mode", "text"),
         ("--mode=text",),
         ("--approve",),
@@ -1958,9 +1969,23 @@ def test_pure_pi_arm_parsing_gateway_and_command_construction(tmp_path: Path) ->
         ("--api-key", "sk-leak"),
         ("--extension", "/tmp/ext.ts"),
         ("--", "extra"),
+        ("stray-positional",),
+        ("--thinking",),
     ):
-        with pytest.raises(ValueError, match="forbids overriding protected flag"):
+        with pytest.raises(ValueError, match="bare Pi arm"):
             WorkflowArmSpec.parse("pure_pi@demo-model-v1", extra_cli_args=bad_args)
+
+    # 5c. Short registered sensitive headers and JSON-escaped secrets are always redacted.
+    short_secret = "s3cr"
+    quoted_secret = 'tok"quoted\\val'
+    json_blob = json.dumps({"msg": f"leaked {short_secret} and {quoted_secret}"})
+    assert _contains_credentials(json_blob, (short_secret,)) is True
+    assert _contains_credentials(json_blob, (quoted_secret,)) is True
+    redacted_blob = _redact_text(json_blob, (short_secret, quoted_secret, "RED"))
+    assert short_secret not in redacted_blob
+    assert quoted_secret not in redacted_blob
+    assert json.dumps(quoted_secret)[1:-1] not in redacted_blob
+    assert "<<REDACTED>" not in redacted_blob
 
     # 6. Verify events read command and the @-prefix guard in real /bin/bash.
     read_cmd = build_pure_pi_events_read_command()
@@ -2455,3 +2480,238 @@ def test_pure_pi_end_to_end_matrix_timeout_fingerprint_and_scorecard(tmp_path: P
     ) != ev_bridge._trial_fingerprint(
         tasks[0], arm, source_digest="src-v1", image="example/bench:latest", gateway_digest="gw-1"
     )
+
+
+def test_pi_pstack_skill_arm_injection_pricing_and_head_to_head_scorecard(tmp_path: Path) -> None:
+    # 1. Arm parsing for pi_pstack_skill strips Olympus drivers and flags bare-Pi + pstack skills.
+    skill_arm = WorkflowArmSpec.parse(
+        "skill=PI_PSTACK_SKILL@demo-model-v1",
+        default_provider="acme-gw",
+        default_stage_driver="opencode",
+        default_worker_driver="opencode",
+        default_reviewer_driver="opencode",
+    )
+    assert skill_arm.label == "skill"
+    assert skill_arm.workflow == PI_PSTACK_SKILL_WORKFLOW
+    assert skill_arm.runner == "pi_pstack_skill"
+    assert skill_arm.is_bare_pi is True
+    assert skill_arm.is_pure_pi is False
+    assert skill_arm.uses_pstack_skills is True
+    assert skill_arm.stage_driver is None
+    assert _arm_requires_pi(skill_arm) is True
+    assert _arm_needs_pi(skill_arm) is True
+    assert _arm_uses_opencode(skill_arm) is False
+
+    # 2. Skill loader reads the real repo's decoupled pstack skills and excludes read-only skills.
+    repo_root = Path(__file__).resolve().parents[2]
+    prompt_text = load_pstack_skill_prompt(repo_root)
+    assert "Evidence-First Exploration" in prompt_text
+    assert "Root-Cause Bugfix Discipline" in prompt_text
+    assert "Surgical Worktree Build" in prompt_text
+    assert "Real-Surface Verification" in prompt_text
+    assert "Thermo-Nuclear Dual-Lane Audit" in prompt_text
+    assert "Operate strictly read-only" not in prompt_text
+    assert "InterrogateReport" not in prompt_text
+
+    # Missing skill file fails loudly.
+    with pytest.raises(FileNotFoundError):
+        load_pstack_skill_prompt(tmp_path)
+
+    # 3. Command builder injects --append-system-prompt while keeping isolation flags intact.
+    cmd = build_pure_pi_command(
+        pi_bin="/tmp/olympus-pi/bin/pi",
+        arm=skill_arm,
+        gateway_provider="olympus-gateway",
+        gateway_model="demo-model-v1",
+        append_system_prompt_path=DEFAULT_PURE_PI_SKILLS_PROMPT_PATH,
+    )
+    assert f"--append-system-prompt {DEFAULT_PURE_PI_SKILLS_PROMPT_PATH}" in cmd
+    assert "--no-skills" in cmd
+    assert "--no-extensions" in cmd
+    assert "--no-context-files" in cmd
+
+    # 4. End-to-end pure_pi vs pi_pstack_skill matrix + prefixed pricing lookup + fingerprint.
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "task_ab", instruction="Fix edge case.")
+    tasks = discover_tasks(tasks_root)
+
+    src_root = _make_source_checkout(tmp_path)
+    skills_dir = src_root / "src" / "olympus" / "skills" / "pstack"
+    skills_dir.mkdir(parents=True)
+    for fname in PURE_PI_PSTACK_SKILL_FILES:
+        (skills_dir / fname).write_text(f"# Skill {fname}\nFollow {fname}.\n", encoding="utf-8")
+
+    host_pi_bin = tmp_path / "host-pi-bin"
+    host_node_bin = tmp_path / "host-node-bin"
+    host_pi_bin.mkdir()
+    host_node_bin.mkdir()
+    (host_pi_bin / "pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (host_node_bin / "node").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_layout = HostPiLayout(
+        pi_bin_dir=host_pi_bin,
+        pi_exec_name="pi",
+        node_bin_dir=host_node_bin,
+    )
+
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "acme-gw",
+                        "dialect": "openai-chat",
+                        "default_model": "demo-model-v1",
+                        "default": True,
+                        "endpoints": [
+                            {
+                                "base_url": "http://127.0.0.1:8788/p/acme/v1",
+                                "api_key": "sk-acme-key-123456",
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    copied_skills: list[str] = []
+    pi_run_cmds: list[str] = []
+    active_is_skill = [False]
+
+    def fake_docker(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text, timeout
+        sub = argv[1]
+        if sub == "image":
+            return subprocess.CompletedProcess(argv, 0, "sha256:fakeimg\n", "")
+        if sub == "run":
+            active_is_skill[0] = False
+            return subprocess.CompletedProcess(argv, 0, "cid-ab\n", "")
+        if sub == "cp":
+            src_arg, dst_arg = argv[2], argv[3]
+            if dst_arg.endswith("/olympus-pstack-skills.md"):
+                copied_skills.append(Path(src_arg).read_text(encoding="utf-8"))
+                active_is_skill[0] = True
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if sub == "rm":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if sub == "exec":
+            cmd_str = argv[-1]
+            if cmd_str == "true":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "# OLYMPUS_PI_PROVISION" in cmd_str:
+                return subprocess.CompletedProcess(
+                    argv, 0, "OLYMPUS_PI_BIN=/tmp/olympus-pi/bin/pi\n", ""
+                )
+            if "--is-inside-work-tree" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "true\n", "")
+            if "OLYMPUS_REPO=" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "rev-parse --verify HEAD^{commit}" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "deadbeef\n", "")
+            if "# OLYMPUS_PURE_PI_RUN" in cmd_str:
+                pi_run_cmds.append(cmd_str)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "# OLYMPUS_PURE_PI_EVENTS" in cmd_str:
+                jsonl = json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "model": "demo-model-v1",
+                            "stopReason": "stop",
+                            "usage": {
+                                "input": 2000,
+                                "output": 500,
+                                "cacheRead": 8000,
+                                "cacheWrite": 0,
+                            },
+                            "content": [{"type": "text", "text": "Fixed."}],
+                        },
+                    }
+                )
+                return subprocess.CompletedProcess(argv, 0, jsonl + "\n", "")
+            if "# OLYMPUS_PATCH_CAPTURE" in cmd_str:
+                diff = (
+                    "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+                    "@@ -1 +1 @@\n-x\n+y\n"
+                )
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"patch": diff}) + "\n", ""
+                )
+            if "bash /tests/test.sh" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+            if "/logs/verifier/reward.txt" in cmd_str:
+                return subprocess.CompletedProcess(
+                    argv, 0, "1\n" if active_is_skill[0] else "0\n", ""
+                )
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected docker command: {argv}")
+
+    arms = [
+        WorkflowArmSpec.parse("pure_pi", default_provider="acme-gw", default_model="demo-model-v1"),
+        WorkflowArmSpec.parse(
+            "pi_pstack_skill", default_provider="acme-gw", default_model="demo-model-v1"
+        ),
+    ]
+    # Pricing table keyed only by prefixed name 'acme-gw/demo-model-v1' while Pi reports bare ID.
+    options = EvalRunOptions(
+        output_dir=tmp_path / "out-ab",
+        source_root=src_root,
+        providers_file=providers_file,
+        host_pi_layout=host_layout,
+        pricing_by_model={
+            "acme-gw/demo-model-v1": ModelPricing(
+                input_per_1m=1.0, output_per_1m=2.0, cached_input_per_1m=0.1, currency="CNY"
+            )
+        },
+    )
+    evaluator = DockerWorkflowEvaluator(options, cli=DockerCli(runner=fake_docker))
+    results = asyncio.run(evaluator.run_matrix(tasks, arms, concurrency=1))
+    by_arm = {r.arm: r for r in results}
+
+    assert len(copied_skills) == 1
+    assert "Skill bugfix.md" in copied_skills[0]
+    assert len(pi_run_cmds) == 2
+    assert "--append-system-prompt" not in pi_run_cmds[0]
+    assert f"--append-system-prompt {DEFAULT_PURE_PI_SKILLS_PROMPT_PATH}" in pi_run_cmds[1]
+
+    assert by_arm["pure_pi"].resolved is False
+    assert by_arm["pi_pstack_skill"].resolved is True
+    assert by_arm["pure_pi"].estimated_cost is not None
+    assert by_arm["pi_pstack_skill"].estimated_cost is not None
+    assert by_arm["pi_pstack_skill"].drivers_used == ["pi"]
+    assert "pi_pstack_skill" in by_arm["pi_pstack_skill"].token_usage["by_actor"]
+
+    scorecard = summarize_scorecard(
+        results, arm_order=["pure_pi", "pi_pstack_skill"], task_order=["task_ab"]
+    )
+    assert scorecard["head_to_head"]["resolve_rate_delta"] == -1.0
+    assert scorecard["head_to_head"]["only_arm_b"] == ["task_ab"]
+    md = render_scorecard_markdown(scorecard)
+    assert "## Head-to-Head (`pure_pi` vs `pi_pstack_skill`)" in md
+    assert "| `pi_pstack_skill` | `pi_pstack_skill` | `pi` | `demo-model-v1` |" in md
+
+    # Editing a pstack skill invalidates pi_pstack_skill fingerprint but NOT pure_pi fingerprint.
+    fp_pure_before = evaluator._trial_fingerprint(
+        tasks[0], arms[0], source_digest="", image="example/bench:latest", skills_digest="s1"
+    )
+    fp_pure_after = evaluator._trial_fingerprint(
+        tasks[0], arms[0], source_digest="", image="example/bench:latest", skills_digest="s2"
+    )
+    fp_skill_before = evaluator._trial_fingerprint(
+        tasks[0], arms[1], source_digest="", image="example/bench:latest", skills_digest="s1"
+    )
+    fp_skill_after = evaluator._trial_fingerprint(
+        tasks[0], arms[1], source_digest="", image="example/bench:latest", skills_digest="s2"
+    )
+    assert fp_pure_before == fp_pure_after
+    assert fp_skill_before != fp_skill_after

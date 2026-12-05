@@ -851,3 +851,84 @@ def test_infer_extra_pip_packages_for_svm_and_other_upstream_tasks(tmp_path: Pat
     dockerfile = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
     assert "RUN pip install --no-cache-dir cvxpy scikit-learn" in dockerfile
 
+
+def test_verifier_zero_pickle_rejects_reduce_payload_and_uses_symmetric_timing(
+    tmp_path: Path,
+) -> None:
+    # Small baseline task: symmetric ref/cand worker timing keeps baseline speedup near 1.0x
+    # (no ~0.04x asymmetric pipe overhead regression) and isolates ref/cand/verifier PIDs.
+    spec = _make_spec(problem_n=20, dev_seeds=(41, 42), test_seeds=(401, 402))
+    task_dir = ah.materialize_algotune_task(spec, tmp_path)
+    verifier_src = (task_dir / "tests" / "verify_algotune.py").read_text(encoding="utf-8")
+    assert "pickle.load" not in verifier_src
+    assert "import pickle" not in verifier_src
+
+    workspace = task_dir / "environment" / "app"
+    tests_dir = task_dir / "tests"
+    reward_path = tmp_path / "logs" / "reward.txt"
+    report_path = tmp_path / "logs" / "report.json"
+
+    proc_base = subprocess.run(
+        [
+            sys.executable,
+            str(tests_dir / "verify_algotune.py"),
+            "--workspace",
+            str(workspace),
+            "--tests-dir",
+            str(tests_dir),
+            "--reward-path",
+            str(reward_path),
+            "--report-path",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_base.returncode == 0, proc_base.stderr
+    base_report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert base_report["valid"] is True
+    assert base_report["reference_pid"] != base_report["verifier_pid"]
+    assert base_report["candidate_pid"] != base_report["verifier_pid"]
+    assert base_report["candidate_pid"] != base_report["reference_pid"]
+    # Symmetric pipe overhead keeps baseline speedup well above asymmetric ~0.05x collapse.
+    assert 0.25 <= base_report["speedup"] <= 4.0
+
+    # Malicious candidate returning a custom object with __reduce__ must be rejected cleanly
+    # without executing __reduce__ in the parent verifier process.
+    pwn_marker = tmp_path / "pwned_parent.txt"
+    (workspace / "solver.py").write_text(
+        "from pathlib import Path\n"
+        "class Exploit:\n"
+        "    def __reduce__(self):\n"
+        f"        return (Path({str(pwn_marker)!r}).write_text, ('PWNED',))\n"
+        "class Solver:\n"
+        "    def solve(self, problem, **kwargs):\n"
+        "        return {'total': Exploit()}\n",
+        encoding="utf-8",
+    )
+    proc_rce = subprocess.run(
+        [
+            sys.executable,
+            str(tests_dir / "verify_algotune.py"),
+            "--workspace",
+            str(workspace),
+            "--tests-dir",
+            str(tests_dir),
+            "--reward-path",
+            str(reward_path),
+            "--report-path",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_rce.returncode == 0
+    assert not pwn_marker.exists()
+    assert parse_reward_text(reward_path.read_text(encoding="utf-8")) == 0.0
+    rce_report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert rce_report["valid"] is False
+    assert "Unsupported type for safe IPC serialization" in (rce_report["error"] or "")
+
+

@@ -671,7 +671,6 @@ import json
 import math
 import os
 from pathlib import Path
-import pickle
 import shutil
 import statistics
 import subprocess
@@ -897,18 +896,228 @@ def _safe_is_solution(task: Any, problem: Any, candidate_out: Any) -> bool:
         return bool(task.is_solution(problem, candidate_out))
 
 
-_CANDIDATE_WORKER_CODE = """\
-import contextlib, copy, importlib.util, io, os, pickle, sys, time, types
+_SAFE_CODEC_SOURCE = """\
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+
+def _safe_dump_bundle(value: Any, stem_path: Path) -> None:
+    # Serialize pure numerical/container data to JSON + raw binary blobs (no pickle).
+    blob_parts: list[bytes] = []
+    offset = 0
+
+    def _append_bytes(raw: bytes) -> tuple[int, int]:
+        nonlocal offset
+        start = offset
+        size = len(raw)
+        blob_parts.append(raw)
+        offset += size
+        return start, size
+
+    def _encode(obj: Any) -> Any:
+        if obj is None or isinstance(obj, (bool, int, str)):
+            return obj
+        if isinstance(obj, float):
+            if math.isfinite(obj):
+                return obj
+            if math.isnan(obj):
+                return {"__t": "float", "v": "nan"}
+            return {"__t": "float", "v": "inf" if obj > 0 else "-inf"}
+        if isinstance(obj, complex):
+            return {"__t": "complex", "r": _encode(obj.real), "i": _encode(obj.imag)}
+        if isinstance(obj, (bytes, bytearray)):
+            start, size = _append_bytes(bytes(obj))
+            return {"__t": "bytes", "o": start, "n": size}
+        if isinstance(obj, list):
+            return {"__t": "list", "v": [_encode(item) for item in obj]}
+        if isinstance(obj, tuple):
+            return {"__t": "tuple", "v": [_encode(item) for item in obj]}
+        if isinstance(obj, set):
+            return {"__t": "set", "v": [_encode(item) for item in obj]}
+        if isinstance(obj, frozenset):
+            return {"__t": "frozenset", "v": [_encode(item) for item in obj]}
+        if isinstance(obj, dict):
+            return {"__t": "dict", "v": [[_encode(k), _encode(v)] for k, v in obj.items()]}
+
+        mod_name = type(obj).__module__
+        if mod_name == "numpy" or mod_name.startswith("numpy."):
+            import numpy as np
+
+            if isinstance(obj, np.generic):
+                return _encode(obj.item())
+            if isinstance(obj, np.ndarray):
+                if obj.dtype.hasobject or obj.dtype.kind == "O":
+                    raise TypeError("object-dtype numpy arrays are not permitted in safe IPC")
+                contiguous = np.ascontiguousarray(obj)
+                start, size = _append_bytes(contiguous.tobytes())
+                return {
+                    "__t": "ndarray",
+                    "d": contiguous.dtype.str,
+                    "s": [int(dim) for dim in contiguous.shape],
+                    "o": start,
+                    "n": size,
+                }
+        if mod_name.startswith("scipy.sparse"):
+            import scipy.sparse as sp
+
+            if sp.issparse(obj):
+                fmt = obj.getformat()
+                if fmt == "csr":
+                    return {
+                        "__t": "spmatrix",
+                        "fmt": "csr",
+                        "shape": [int(d) for d in obj.shape],
+                        "data": _encode(obj.data),
+                        "indices": _encode(obj.indices),
+                        "indptr": _encode(obj.indptr),
+                    }
+                if fmt == "csc":
+                    return {
+                        "__t": "spmatrix",
+                        "fmt": "csc",
+                        "shape": [int(d) for d in obj.shape],
+                        "data": _encode(obj.data),
+                        "indices": _encode(obj.indices),
+                        "indptr": _encode(obj.indptr),
+                    }
+                coo = obj.tocoo()
+                return {
+                    "__t": "spmatrix",
+                    "fmt": "coo",
+                    "shape": [int(d) for d in coo.shape],
+                    "data": _encode(coo.data),
+                    "row": _encode(coo.row),
+                    "col": _encode(coo.col),
+                }
+
+        raise TypeError(f"Unsupported type for safe IPC serialization: {type(obj).__name__}")
+
+    encoded = _encode(value)
+    bin_path = stem_path.with_suffix(".bin")
+    json_path = stem_path.with_suffix(".json")
+    with bin_path.open("wb") as fh:
+        for chunk in blob_parts:
+            fh.write(chunk)
+    json_path.write_text(json.dumps(encoded, allow_nan=False), encoding="utf-8")
+
+
+def _safe_load_bundle(stem_path: Path) -> Any:
+    # Deserialize pure numerical/container data from JSON + raw binary blobs (no pickle).
+    json_path = stem_path.with_suffix(".json")
+    bin_path = stem_path.with_suffix(".bin")
+    raw_meta = json.loads(json_path.read_text(encoding="utf-8"))
+    blob = bin_path.read_bytes()
+    blob_len = len(blob)
+
+    def _slice_blob(offset_val: Any, size_val: Any) -> memoryview:
+        if (
+            isinstance(offset_val, bool)
+            or isinstance(size_val, bool)
+            or not isinstance(offset_val, int)
+            or not isinstance(size_val, int)
+        ):
+            raise ValueError("Invalid binary slice offsets in safe IPC payload")
+        if offset_val < 0 or size_val < 0 or offset_val + size_val > blob_len:
+            raise ValueError("Binary slice out of bounds in safe IPC payload")
+        return memoryview(blob)[offset_val : offset_val + size_val]
+
+    def _decode(node: Any) -> Any:
+        if node is None or isinstance(node, (bool, int, float, str)):
+            return node
+        if not isinstance(node, dict) or "__t" not in node:
+            raise ValueError("Malformed safe IPC payload node")
+        tag = node["__t"]
+        if tag == "float":
+            val = node["v"]
+            if val == "nan":
+                return float("nan")
+            if val == "inf":
+                return float("inf")
+            if val == "-inf":
+                return float("-inf")
+            raise ValueError(f"Invalid special float token: {val!r}")
+        if tag == "complex":
+            return complex(float(_decode(node["r"])), float(_decode(node["i"])))
+        if tag == "bytes":
+            return bytes(_slice_blob(node["o"], node["n"]))
+        if tag == "list":
+            return [_decode(item) for item in node["v"]]
+        if tag == "tuple":
+            return tuple(_decode(item) for item in node["v"])
+        if tag == "set":
+            return {_decode(item) for item in node["v"]}
+        if tag == "frozenset":
+            return frozenset(_decode(item) for item in node["v"])
+        if tag == "dict":
+            return {_decode(k): _decode(v) for k, v in node["v"]}
+        if tag == "ndarray":
+            import numpy as np
+
+            dtype = np.dtype(str(node["d"]))
+            if dtype.hasobject or dtype.kind == "O":
+                raise ValueError("object-dtype numpy arrays are forbidden in safe IPC")
+            shape = tuple(int(dim) for dim in node["s"])
+            if any(dim < 0 for dim in shape):
+                raise ValueError(f"Invalid negative shape in safe IPC ndarray: {shape!r}")
+            elem_count = 1
+            for dim in shape:
+                elem_count *= dim
+            expected_bytes = elem_count * dtype.itemsize
+            raw_view = _slice_blob(node["o"], node["n"])
+            if len(raw_view) != expected_bytes:
+                raise ValueError("ndarray byte length mismatch in safe IPC payload")
+            return np.frombuffer(raw_view, dtype=dtype).reshape(shape).copy()
+        if tag == "spmatrix":
+            import scipy.sparse as sp
+
+            fmt = node["fmt"]
+            shape = tuple(int(d) for d in node["shape"])
+            if fmt == "csr":
+                return sp.csr_matrix(
+                    (_decode(node["data"]), _decode(node["indices"]), _decode(node["indptr"])),
+                    shape=shape,
+                )
+            if fmt == "csc":
+                return sp.csc_matrix(
+                    (_decode(node["data"]), _decode(node["indices"]), _decode(node["indptr"])),
+                    shape=shape,
+                )
+            if fmt == "coo":
+                return sp.coo_matrix(
+                    (_decode(node["data"]), (_decode(node["row"]), _decode(node["col"]))),
+                    shape=shape,
+                )
+            raise ValueError(f"Unsupported sparse matrix format: {fmt!r}")
+        raise ValueError(f"Unknown safe IPC type tag: {tag!r}")
+
+    return _decode(raw_meta)
+"""
+
+_SAFE_CODEC_NS: dict[str, Any] = {}
+exec(compile(_SAFE_CODEC_SOURCE, "<algotune_safe_codec>", "exec"), _SAFE_CODEC_NS)
+_safe_dump_bundle = _SAFE_CODEC_NS["_safe_dump_bundle"]
+_safe_load_bundle = _SAFE_CODEC_NS["_safe_load_bundle"]
+
+
+_WORKER_BOOTSTRAP_CODE = """\
+import contextlib, copy, importlib.util, io, json, math, os, sys, time, types
 from pathlib import Path
 
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[_k] = "1"
 
-workspace = Path(sys.argv[1]).resolve()
-cmd_fd = int(sys.argv[2])
-ack_fd = int(sys.argv[3])
-pinned_cpu_raw = sys.argv[4]
-require_pin = sys.argv[5] == "1"
+mode = sys.argv[1]
+target_path = Path(sys.argv[2]).resolve()
+task_name = sys.argv[3]
+cmd_fd = int(sys.argv[4])
+ack_fd = int(sys.argv[5])
+pinned_cpu_raw = sys.argv[6]
+require_pin = sys.argv[7] == "1"
+codec_path = Path(sys.argv[8]).resolve()
 
 cmd_in = os.fdopen(cmd_fd, "r", encoding="utf-8", buffering=1)
 ack_out = os.fdopen(ack_fd, "w", encoding="utf-8", buffering=1)
@@ -924,9 +1133,17 @@ try:
         setaffinity = getattr(os, "sched_setaffinity", None)
         if setaffinity is None:
             if require_pin:
-                raise RuntimeError("sched_setaffinity unavailable in candidate worker")
+                raise RuntimeError("sched_setaffinity unavailable in worker")
         else:
             setaffinity(0, {target_cpu})
+
+    codec_spec = importlib.util.spec_from_file_location("_algotune_safe_codec", codec_path)
+    if codec_spec is None or codec_spec.loader is None:
+        raise RuntimeError(f"Unable to load safe codec from {codec_path}")
+    codec_mod = importlib.util.module_from_spec(codec_spec)
+    codec_spec.loader.exec_module(codec_mod)
+    _safe_dump_bundle = codec_mod._safe_dump_bundle
+    _safe_load_bundle = codec_mod._safe_load_bundle
 
     pkg = types.ModuleType("AlgoTuneTasks")
     pkg.__path__ = []
@@ -949,24 +1166,71 @@ try:
     sys.modules["AlgoTuneTasks"] = pkg
     sys.modules["AlgoTuneTasks.base"] = base
 
-    solver_path = workspace / "solver.py"
-    if not solver_path.is_file():
-        raise FileNotFoundError(f"Missing candidate solver: {solver_path}")
-    sys.path.insert(0, str(workspace))
-    mod_name = f"_algotune_candidate_worker_{time.monotonic_ns()}"
-    spec = importlib.util.spec_from_file_location(mod_name, solver_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load candidate solver from {solver_path}")
-    mod = importlib.util.module_from_spec(spec)
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        spec.loader.exec_module(mod)
-    solver_cls = getattr(mod, "Solver", None)
-    if solver_cls is None or not callable(solver_cls):
-        raise AttributeError("solver.py must define a callable class Solver")
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        solver = solver_cls()
-    if not callable(getattr(solver, "solve", None)):
-        raise AttributeError("Solver instance must define a callable solve(problem) method")
+    if mode == "candidate":
+        solver_path = target_path / "solver.py"
+        if not solver_path.is_file():
+            raise FileNotFoundError(f"Missing candidate solver: {solver_path}")
+        sys.path.insert(0, str(target_path))
+        mod_name = f"_algotune_candidate_worker_{time.monotonic_ns()}"
+        spec = importlib.util.spec_from_file_location(mod_name, solver_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load candidate solver from {solver_path}")
+        mod = importlib.util.module_from_spec(spec)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            spec.loader.exec_module(mod)
+        solver_cls = getattr(mod, "Solver", None)
+        if solver_cls is None or not callable(solver_cls):
+            raise AttributeError("solver.py must define a callable class Solver")
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            runner = solver_cls()
+        if not callable(getattr(runner, "solve", None)):
+            raise AttributeError("Solver instance must define a callable solve(problem) method")
+    elif mode == "reference":
+        mod_name = f"_algotune_ref_worker_{time.monotonic_ns()}"
+        spec = importlib.util.spec_from_file_location(mod_name, target_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load reference task from {target_path}")
+        mod = importlib.util.module_from_spec(spec)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            spec.loader.exec_module(mod)
+        task_cls = registry.get(task_name) if task_name else None
+        if task_cls is None and registry:
+            task_cls = list(registry.values())[-1]
+        if task_cls is None:
+            for obj in vars(mod).values():
+                if isinstance(obj, type) and obj is not Task and issubclass(obj, Task):
+                    task_cls = obj
+                    break
+        if task_cls is None:
+            for obj in vars(mod).values():
+                if (
+                    isinstance(obj, type)
+                    and obj is not Task
+                    and all(
+                        callable(getattr(obj, a, None))
+                        for a in ("generate_problem", "solve", "is_solution")
+                    )
+                ):
+                    task_cls = obj
+                    break
+        if task_cls is None:
+            raise RuntimeError(f"No Task subclass found in {target_path}")
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            runner = task_cls()
+    else:
+        raise ValueError(f"Unsupported worker mode: {mode}")
 
     _send(f"READY {os.getpid()}")
 except BaseException as exc:
@@ -985,10 +1249,9 @@ for raw_line in cmd_in:
     op = parts[0]
     try:
         if op == "PREP":
-            in_path = Path(parts[1])
+            in_stem = Path(parts[1])
             count = int(parts[2])
-            with in_path.open("rb") as fh:
-                prob = pickle.load(fh)
+            prob = _safe_load_bundle(in_stem)
             prepared_inputs = [copy.deepcopy(prob) for _ in range(count)]
             last_out = None
             _send("PREPPED")
@@ -1000,12 +1263,11 @@ for raw_line in cmd_in:
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
-                last_out = solver.solve(inp)
+                last_out = runner.solve(inp)
             _send("DONE")
         elif op == "DUMP":
-            out_path = Path(parts[1])
-            with out_path.open("wb") as fh:
-                pickle.dump(last_out, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            out_stem = Path(parts[1])
+            _safe_dump_bundle(last_out, out_stem)
             last_out = None
             _send("DUMPED")
         else:
@@ -1013,6 +1275,11 @@ for raw_line in cmd_in:
     except BaseException as exc:
         _send(f"ERR {type(exc).__name__}: {exc}")
 """
+
+
+def _write_safe_codec_module(path: Path) -> None:
+    path.write_text(_SAFE_CODEC_SOURCE, encoding="utf-8")
+    os.chmod(path, 0o444)
 
 
 def _resolve_low_priv_user(workspace: Path) -> tuple[int | None, int | None, str]:
@@ -1038,29 +1305,36 @@ def _resolve_low_priv_user(workspace: Path) -> tuple[int | None, int | None, str
     return None, None, "root"
 
 
-class _IsolatedCandidateWorker:
-    """Runs candidate Solver in a dedicated child process with parent-side timing."""
+class _IsolatedEvalWorker:
+    """Runs reference or candidate solver in an isolated child process with safe IPC."""
 
     def __init__(
         self,
-        workspace: Path,
         *,
+        mode: str,
+        target_path: Path,
+        task_name: str,
+        cwd: Path,
+        ipc_dir: Path,
+        codec_path: Path,
         pinned_cpu: int | None,
         require_cpu_pin: bool,
+        drop_privileges: bool,
     ) -> None:
-        self._workspace = workspace.resolve()
-        self._ipc_dir = Path(tempfile.mkdtemp(prefix="algotune-ipc-"))
-        self._in_dir = self._ipc_dir / "in"
-        self._out_dir = self._ipc_dir / "out"
-        self._in_dir.mkdir(mode=0o755)
-        self._out_dir.mkdir(mode=0o755)
-        os.chmod(self._ipc_dir, 0o755)
+        self._mode = mode
+        self._out_dir = ipc_dir / f"out_{mode}"
+        self._out_dir.mkdir(mode=0o755, exist_ok=True)
 
-        uid, gid, run_user = _resolve_low_priv_user(self._workspace)
-        self.run_user = run_user
-        if uid is not None and gid is not None:
-            os.chown(self._out_dir, uid, gid)
-            os.chmod(self._out_dir, 0o700)
+        uid: int | None = None
+        gid: int | None = None
+        if drop_privileges:
+            uid, gid, run_user = _resolve_low_priv_user(target_path)
+            self.run_user = run_user
+            if uid is not None and gid is not None:
+                os.chown(self._out_dir, uid, gid)
+                os.chmod(self._out_dir, 0o700)
+        else:
+            self.run_user = "current"
 
         cmd_r, cmd_w = os.pipe()
         ack_r, ack_w = os.pipe()
@@ -1084,7 +1358,7 @@ class _IsolatedCandidateWorker:
             worker_env["PYTHONPATH"] = os.environ["PYTHONPATH"]
 
         popen_kwargs: dict[str, Any] = {
-            "cwd": str(self._workspace),
+            "cwd": str(cwd.resolve()),
             "env": worker_env,
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
@@ -1101,12 +1375,15 @@ class _IsolatedCandidateWorker:
                 [
                     sys.executable,
                     "-c",
-                    _CANDIDATE_WORKER_CODE,
-                    str(self._workspace),
+                    _WORKER_BOOTSTRAP_CODE,
+                    mode,
+                    str(target_path.resolve()),
+                    task_name,
                     str(cmd_r),
                     str(ack_w),
                     "" if pinned_cpu is None else str(pinned_cpu),
                     "1" if require_cpu_pin else "0",
+                    str(codec_path.resolve()),
                 ],
                 **popen_kwargs,
             )
@@ -1115,7 +1392,6 @@ class _IsolatedCandidateWorker:
             os.close(cmd_w)
             os.close(ack_r)
             os.close(ack_w)
-            shutil.rmtree(self._ipc_dir, ignore_errors=True)
             raise
 
         os.close(cmd_r)
@@ -1126,7 +1402,7 @@ class _IsolatedCandidateWorker:
         ready = self._read_reply()
         if not ready.startswith("READY "):
             self.close()
-            raise RuntimeError(f"Candidate worker startup failed: {ready}")
+            raise RuntimeError(f"{mode.capitalize()} worker startup failed: {ready}")
         self.pid = int(ready.split(" ", 1)[1])
 
     def _read_reply(self) -> str:
@@ -1140,24 +1416,20 @@ class _IsolatedCandidateWorker:
                 except OSError:
                     stderr_tail = ""
             raise RuntimeError(
-                f"Candidate worker exited unexpectedly{': ' + stderr_tail if stderr_tail else ''}"
+                f"{self._mode.capitalize()} worker exited unexpectedly"
+                f"{': ' + stderr_tail if stderr_tail else ''}"
             )
         return line.strip()
 
-    def prepare(self, problem: Any, total_calls: int) -> None:
-        self._call_seq += 1
-        in_path = self._in_dir / f"problem_{self._call_seq}.pkl"
-        with in_path.open("wb") as fh:
-            pickle.dump(problem, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        os.chmod(in_path, 0o444)
+    def prepare_from_stem(self, in_stem: Path, total_calls: int) -> None:
         assert self._cmd_out is not None
-        self._cmd_out.write(f"PREP {in_path} {total_calls}\\n")
+        self._cmd_out.write(f"PREP {in_stem} {total_calls}\\n")
         self._cmd_out.flush()
         reply = self._read_reply()
         if reply != "PREPPED":
-            raise RuntimeError(f"Candidate worker PREP failed: {reply}")
+            raise RuntimeError(f"{self._mode.capitalize()} worker PREP failed: {reply}")
 
-    def run_timed(self, idx: int) -> tuple[Any, int]:
+    def run_timed_only(self, idx: int) -> int:
         assert self._cmd_out is not None
         t0 = time.perf_counter_ns()
         self._cmd_out.write(f"RUN {idx}\\n")
@@ -1165,20 +1437,23 @@ class _IsolatedCandidateWorker:
         reply = self._read_reply()
         t1 = time.perf_counter_ns()
         if reply != "DONE":
-            raise RuntimeError(f"Candidate solve failed: {reply}")
-        elapsed_ns = max(t1 - t0, 1)
+            raise RuntimeError(f"{self._mode.capitalize()} solve failed: {reply}")
+        return max(t1 - t0, 1)
 
+    def run_timed_and_fetch(self, idx: int) -> tuple[Any, int]:
+        elapsed_ns = self.run_timed_only(idx)
         self._call_seq += 1
-        out_path = self._out_dir / f"out_{self._call_seq}.pkl"
-        self._cmd_out.write(f"DUMP {out_path}\\n")
+        out_stem = self._out_dir / f"out_{self._call_seq}"
+        assert self._cmd_out is not None
+        self._cmd_out.write(f"DUMP {out_stem}\\n")
         self._cmd_out.flush()
         dump_reply = self._read_reply()
         if dump_reply != "DUMPED":
-            raise RuntimeError(f"Candidate output serialization failed: {dump_reply}")
-        with out_path.open("rb") as fh:
-            cand_out = pickle.load(fh)
-        with contextlib.suppress(OSError):
-            out_path.unlink()
+            raise RuntimeError(f"Candidate output safe serialization failed: {dump_reply}")
+        cand_out = _safe_load_bundle(out_stem)
+        for suffix in (".json", ".bin"):
+            with contextlib.suppress(OSError):
+                out_stem.with_suffix(suffix).unlink()
         return cand_out, elapsed_ns
 
     def close(self) -> None:
@@ -1204,7 +1479,6 @@ class _IsolatedCandidateWorker:
                 with contextlib.suppress(OSError):
                     self._proc.stderr.close()
             self._proc = None
-        shutil.rmtree(self._ipc_dir, ignore_errors=True)
 
 
 def evaluate_algotune(
@@ -1246,6 +1520,7 @@ def evaluate_algotune(
         "cpu_pin_applied": cpu_pin_applied,
         "cpu_pin_error": cpu_pin_error,
         "verifier_pid": os.getpid(),
+        "reference_pid": None if isolate_candidate else os.getpid(),
         "candidate_pid": None if isolate_candidate else os.getpid(),
         "candidate_isolated": isolate_candidate,
         "candidate_user": None if isolate_candidate else "in_process",
@@ -1272,22 +1547,54 @@ def evaluate_algotune(
         result["error"] = f"Reference task load failed: {type(exc).__name__}: {exc}"
         return result
 
-    worker: _IsolatedCandidateWorker | None = None
+    ipc_dir: Path | None = None
+    ref_worker: _IsolatedEvalWorker | None = None
+    cand_worker: _IsolatedEvalWorker | None = None
     solver: Any = None
     try:
         if isolate_candidate:
-            worker = _IsolatedCandidateWorker(
-                workspace,
+            ipc_dir = Path(tempfile.mkdtemp(prefix="algotune-ipc-"))
+            os.chmod(ipc_dir, 0o755)
+            in_dir = ipc_dir / "in"
+            in_dir.mkdir(mode=0o755)
+            codec_path = ipc_dir / "safe_codec.py"
+            _write_safe_codec_module(codec_path)
+
+            ref_worker = _IsolatedEvalWorker(
+                mode="reference",
+                target_path=task_ref_path,
+                task_name=task_name,
+                cwd=task_ref_path.parent,
+                ipc_dir=ipc_dir,
+                codec_path=codec_path,
                 pinned_cpu=pinned_cpu,
                 require_cpu_pin=require_cpu_pin,
+                drop_privileges=False,
             )
-            result["candidate_pid"] = worker.pid
-            result["candidate_user"] = worker.run_user
+            result["reference_pid"] = ref_worker.pid
+
+            cand_worker = _IsolatedEvalWorker(
+                mode="candidate",
+                target_path=workspace,
+                task_name=task_name,
+                cwd=workspace,
+                ipc_dir=ipc_dir,
+                codec_path=codec_path,
+                pinned_cpu=pinned_cpu,
+                require_cpu_pin=require_cpu_pin,
+                drop_privileges=True,
+            )
+            result["candidate_pid"] = cand_worker.pid
+            result["candidate_user"] = cand_worker.run_user
         else:
             solver = load_candidate_solver(workspace)
     except (Exception, SystemExit) as exc:
-        if worker is not None:
-            worker.close()
+        if cand_worker is not None:
+            cand_worker.close()
+        if ref_worker is not None:
+            ref_worker.close()
+        if ipc_dir is not None:
+            shutil.rmtree(ipc_dir, ignore_errors=True)
         result["error"] = f"Candidate solver load failed: {type(exc).__name__}: {exc}"
         return result
 
@@ -1296,7 +1603,7 @@ def evaluate_algotune(
         cand_medians_ns: list[float] = []
         seed_reports: list[dict[str, Any]] = []
 
-        for seed in seeds:
+        for seed_idx, seed in enumerate(seeds):
             try:
                 with (
                     contextlib.redirect_stdout(io.StringIO()),
@@ -1310,28 +1617,34 @@ def evaluate_algotune(
                 return result
 
             total_calls = warmup_runs + timing_repeats
-            if worker is not None:
+            if ref_worker is not None and cand_worker is not None and ipc_dir is not None:
                 try:
-                    worker.prepare(problem, total_calls)
+                    in_stem = ipc_dir / "in" / f"problem_{seed_idx}"
+                    _safe_dump_bundle(problem, in_stem)
+                    os.chmod(in_stem.with_suffix(".json"), 0o444)
+                    os.chmod(in_stem.with_suffix(".bin"), 0o444)
+                    ref_worker.prepare_from_stem(in_stem, total_calls)
+                    cand_worker.prepare_from_stem(in_stem, total_calls)
                 except (Exception, SystemExit) as exc:
                     result["error"] = (
-                        f"Candidate prepare failed on seed {seed}: {type(exc).__name__}: {exc}"
+                        f"Worker prepare failed on seed {seed}: {type(exc).__name__}: {exc}"
                     )
                     return result
 
             # Warmup runs with full correctness check on each candidate output.
             for warmup_idx in range(warmup_runs):
                 try:
-                    ref_in = copy.deepcopy(problem)
-                    with (
-                        contextlib.redirect_stdout(io.StringIO()),
-                        contextlib.redirect_stderr(io.StringIO()),
-                    ):
-                        ref_task.solve(ref_in)
-
-                    if worker is not None:
-                        cand_out, _ = worker.run_timed(warmup_idx)
+                    if ref_worker is not None and cand_worker is not None:
+                        ref_worker.run_timed_only(warmup_idx)
+                        cand_out, _ = cand_worker.run_timed_and_fetch(warmup_idx)
                     else:
+                        ref_in = copy.deepcopy(problem)
+                        with (
+                            contextlib.redirect_stdout(io.StringIO()),
+                            contextlib.redirect_stderr(io.StringIO()),
+                        ):
+                            ref_task.solve(ref_in)
+
                         cand_in = copy.deepcopy(problem)
                         with (
                             contextlib.redirect_stdout(io.StringIO()),
@@ -1357,20 +1670,23 @@ def evaluate_algotune(
             cand_runs_ns: list[int] = []
             for repeat_idx in range(timing_repeats):
                 try:
-                    ref_in = copy.deepcopy(problem)
-                    with (
-                        contextlib.redirect_stdout(io.StringIO()),
-                        contextlib.redirect_stderr(io.StringIO()),
-                    ):
-                        t0 = time.perf_counter_ns()
-                        ref_task.solve(ref_in)
-                        t1 = time.perf_counter_ns()
-                    ref_runs_ns.append(max(t1 - t0, 1))
-
-                    if worker is not None:
-                        cand_out, cand_elapsed_ns = worker.run_timed(warmup_runs + repeat_idx)
+                    if ref_worker is not None and cand_worker is not None:
+                        call_idx = warmup_runs + repeat_idx
+                        ref_elapsed_ns = ref_worker.run_timed_only(call_idx)
+                        ref_runs_ns.append(ref_elapsed_ns)
+                        cand_out, cand_elapsed_ns = cand_worker.run_timed_and_fetch(call_idx)
                         cand_runs_ns.append(cand_elapsed_ns)
                     else:
+                        ref_in = copy.deepcopy(problem)
+                        with (
+                            contextlib.redirect_stdout(io.StringIO()),
+                            contextlib.redirect_stderr(io.StringIO()),
+                        ):
+                            t0 = time.perf_counter_ns()
+                            ref_task.solve(ref_in)
+                            t1 = time.perf_counter_ns()
+                        ref_runs_ns.append(max(t1 - t0, 1))
+
                         cand_in = copy.deepcopy(problem)
                         with (
                             contextlib.redirect_stdout(io.StringIO()),
@@ -1408,8 +1724,12 @@ def evaluate_algotune(
                 }
             )
     finally:
-        if worker is not None:
-            worker.close()
+        if cand_worker is not None:
+            cand_worker.close()
+        if ref_worker is not None:
+            ref_worker.close()
+        if ipc_dir is not None:
+            shutil.rmtree(ipc_dir, ignore_errors=True)
 
     total_ref_ns = float(sum(ref_medians_ns))
     total_cand_ns = float(sum(cand_medians_ns))

@@ -38,6 +38,7 @@ DEFAULT_BASE_IMAGE = "python:3.11-slim"
 DEFAULT_DEV_SEEDS: tuple[int, ...] = (101, 102, 103, 104, 105)
 DEFAULT_TEST_SEEDS: tuple[int, ...] = (1001, 1002, 1003, 1004, 1005)
 DEFAULT_TIMING_REPEATS = 3
+MIN_FINAL_TIMING_REPEATS = 3
 DEFAULT_WARMUP_RUNS = 1
 DEFAULT_TARGET_TIME_MS = 100.0
 DEFAULT_MAX_ITERATIONS = 10
@@ -63,6 +64,55 @@ BASE_PIP_PACKAGES: tuple[str, ...] = (
     "pyyaml",
     "joblib",
 )
+BASE_IMPORT_MODULES: frozenset[str] = frozenset(
+    {"numpy", "scipy", "pandas", "networkx", "yaml", "joblib"}
+)
+_INTERNAL_IMPORT_MODULES: frozenset[str] = frozenset(
+    {"AlgoTuneTasks", "AlgoTuner", "task_ref", "solver", "__future__"}
+)
+MODULE_TO_PIP_PACKAGE: dict[str, str] = {
+    "cvxpy": "cvxpy",
+    "sklearn": "scikit-learn",
+    "ortools": "ortools",
+    "ecos": "ecos",
+    "osqp": "osqp",
+    "clarabel": "clarabel",
+    "scs": "scs",
+    "highspy": "highspy",
+    "pulp": "pulp",
+    "pysat": "python-sat",
+    "z3": "z3-solver",
+    "sympy": "sympy",
+    "mpmath": "mpmath",
+    "numba": "numba",
+    "cython": "cython",
+    "Cython": "cython",
+    "cv2": "opencv-python-headless",
+    "PIL": "pillow",
+    "pyomo": "pyomo",
+    "statsmodels": "statsmodels",
+    "faiss": "faiss-cpu",
+    "hdbscan": "hdbscan",
+    "lightgbm": "lightgbm",
+    "xgboost": "xgboost",
+    "cryptography": "cryptography",
+    "Crypto": "pycryptodome",
+    "pywt": "PyWavelets",
+    "skimage": "scikit-image",
+    "shapely": "shapely",
+    "pyproj": "pyproj",
+    "igraph": "igraph",
+    "rustworkx": "rustworkx",
+    "pybind11": "pybind11",
+    "cma": "cma",
+    "deap": "deap",
+    "ot": "POT",
+    "cvxopt": "cvxopt",
+    "mip": "mip",
+    "torch": "torch",
+    "jax": "jax",
+    "orjson": "orjson",
+}
 
 _TASK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _PIP_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\],=<>!~+]*$")
@@ -118,6 +168,57 @@ def _validate_pip_packages(raw: Any) -> tuple[str, ...]:
             )
         validated.append(item)
     return tuple(validated)
+
+
+def infer_task_pip_packages(task_source: str) -> tuple[str, ...]:
+    """Infer non-base third-party pip packages imported by an AlgoTune task source."""
+    try:
+        tree = ast.parse(task_source)
+    except SyntaxError:
+        return ()
+
+    stdlib = set(getattr(sys, "stdlib_module_names", ()))
+    discovered: list[str] = []
+    seen: set[str] = set()
+
+    def _record(module_name: str) -> None:
+        root = module_name.split(".", 1)[0].strip()
+        if (
+            not root
+            or root in stdlib
+            or root in BASE_IMPORT_MODULES
+            or root in _INTERNAL_IMPORT_MODULES
+        ):
+            return
+        pkg = MODULE_TO_PIP_PACKAGE.get(root)
+        if pkg is None:
+            return
+        if pkg not in seen:
+            seen.add(pkg)
+            discovered.append(pkg)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                _record(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            _record(node.module)
+
+    return tuple(discovered)
+
+
+def _merge_pip_packages(
+    explicit: Sequence[str],
+    inferred: Sequence[str],
+) -> tuple[str, ...]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for pkg in (*explicit, *inferred):
+        key = pkg.lower()
+        if key not in seen:
+            seen.add(key)
+            merged.append(pkg)
+    return tuple(merged)
 
 
 def _validate_base_image(base_image: str) -> str:
@@ -177,8 +278,10 @@ class AlgoTuneTaskSpec:
         object.__setattr__(self, "test_seeds", test_seeds)
 
         timing_repeats = _require_int(self.timing_repeats, field_name="timing_repeats")
-        if timing_repeats < 1:
-            raise ValueError(f"timing_repeats must be >= 1, got {timing_repeats}")
+        if timing_repeats < MIN_FINAL_TIMING_REPEATS:
+            raise ValueError(
+                f"timing_repeats must be >= {MIN_FINAL_TIMING_REPEATS}, got {timing_repeats}"
+            )
 
         warmup_runs = _require_int(self.warmup_runs, field_name="warmup_runs")
         if warmup_runs < 0:
@@ -220,6 +323,25 @@ def parse_algotune_record(raw: Mapping[str, Any]) -> AlgoTuneTaskSpec:
     if missing:
         raise ValueError(f"AlgoTune record missing required field(s): {', '.join(missing)}")
 
+    explicit_pkgs = (
+        tuple(raw["extra_pip_packages"])
+        if "extra_pip_packages" in raw
+        and raw["extra_pip_packages"] is not None
+        and not isinstance(raw["extra_pip_packages"], (str, bytes))
+        and isinstance(raw["extra_pip_packages"], Sequence)
+        else (
+            raw["extra_pip_packages"]
+            if "extra_pip_packages" in raw and raw["extra_pip_packages"] is not None
+            else ()
+        )
+    )
+    if isinstance(explicit_pkgs, tuple) and isinstance(raw["task_source"], str):
+        effective_pkgs: Any = _merge_pip_packages(
+            explicit_pkgs, infer_task_pip_packages(raw["task_source"])
+        )
+    else:
+        effective_pkgs = explicit_pkgs
+
     return AlgoTuneTaskSpec(
         task_name=raw["task_name"],
         description=raw["description"],
@@ -247,16 +369,7 @@ def parse_algotune_record(raw: Mapping[str, Any]) -> AlgoTuneTaskSpec:
         timing_repeats=raw.get("timing_repeats", DEFAULT_TIMING_REPEATS),
         warmup_runs=raw.get("warmup_runs", DEFAULT_WARMUP_RUNS),
         cpu_pin=raw.get("cpu_pin", None),
-        extra_pip_packages=tuple(raw["extra_pip_packages"])
-        if "extra_pip_packages" in raw
-        and raw["extra_pip_packages"] is not None
-        and not isinstance(raw["extra_pip_packages"], (str, bytes))
-        and isinstance(raw["extra_pip_packages"], Sequence)
-        else (
-            raw["extra_pip_packages"]
-            if "extra_pip_packages" in raw and raw["extra_pip_packages"] is not None
-            else ()
-        ),
+        extra_pip_packages=effective_pkgs,
         max_iterations=raw.get("max_iterations", DEFAULT_MAX_ITERATIONS),
         plateau_patience=raw.get("plateau_patience", DEFAULT_PLATEAU_PATIENCE),
     )
@@ -424,13 +537,15 @@ def load_algotune_from_repo(
             name,
             problem_n_override=problem_n_override,
         )
+        task_source = source_path.read_text(encoding="utf-8")
         specs.append(
             AlgoTuneTaskSpec(
                 task_name=name,
                 description=desc_path.read_text(encoding="utf-8"),
-                task_source=source_path.read_text(encoding="utf-8"),
+                task_source=task_source,
                 problem_n=problem_n,
                 target_time_ms=target_time_ms,
+                extra_pip_packages=infer_task_pip_packages(task_source),
             )
         )
     return specs
@@ -493,6 +608,7 @@ def fetch_algotune_tasks(
                 task_source=task_source,
                 problem_n=problem_n,
                 target_time_ms=target_time_ms,
+                extra_pip_packages=infer_task_pip_packages(task_source),
             )
         )
     return specs
@@ -555,11 +671,17 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
+import shutil
 import statistics
+import subprocess
 import sys
+import tempfile
 import time
 import types
 from typing import Any
+
+MIN_FINAL_TIMING_REPEATS = 3
 
 THREAD_ENV_VARS = (
     "OMP_NUM_THREADS",
@@ -775,12 +897,325 @@ def _safe_is_solution(task: Any, problem: Any, candidate_out: Any) -> bool:
         return bool(task.is_solution(problem, candidate_out))
 
 
+_CANDIDATE_WORKER_CODE = """\
+import contextlib, copy, importlib.util, io, os, pickle, sys, time, types
+from pathlib import Path
+
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_k] = "1"
+
+workspace = Path(sys.argv[1]).resolve()
+cmd_fd = int(sys.argv[2])
+ack_fd = int(sys.argv[3])
+pinned_cpu_raw = sys.argv[4]
+require_pin = sys.argv[5] == "1"
+
+cmd_in = os.fdopen(cmd_fd, "r", encoding="utf-8", buffering=1)
+ack_out = os.fdopen(ack_fd, "w", encoding="utf-8", buffering=1)
+
+def _send(line: str) -> None:
+    nl = chr(10)
+    ack_out.write(line.replace(nl, " ") + nl)
+    ack_out.flush()
+
+try:
+    if pinned_cpu_raw != "":
+        target_cpu = int(pinned_cpu_raw)
+        setaffinity = getattr(os, "sched_setaffinity", None)
+        if setaffinity is None:
+            if require_pin:
+                raise RuntimeError("sched_setaffinity unavailable in candidate worker")
+        else:
+            setaffinity(0, {target_cpu})
+
+    pkg = types.ModuleType("AlgoTuneTasks")
+    pkg.__path__ = []
+    base = types.ModuleType("AlgoTuneTasks.base")
+    registry = {}
+    class Task:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+    def register_task(name):
+        def _dec(cls):
+            registry[name] = cls
+            cls.task_name = name
+            return cls
+        return _dec
+    base.TASK_REGISTRY = registry
+    base.Task = Task
+    base.register_task = register_task
+    pkg.base = base
+    sys.modules["AlgoTuneTasks"] = pkg
+    sys.modules["AlgoTuneTasks.base"] = base
+
+    solver_path = workspace / "solver.py"
+    if not solver_path.is_file():
+        raise FileNotFoundError(f"Missing candidate solver: {solver_path}")
+    sys.path.insert(0, str(workspace))
+    mod_name = f"_algotune_candidate_worker_{time.monotonic_ns()}"
+    spec = importlib.util.spec_from_file_location(mod_name, solver_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load candidate solver from {solver_path}")
+    mod = importlib.util.module_from_spec(spec)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        spec.loader.exec_module(mod)
+    solver_cls = getattr(mod, "Solver", None)
+    if solver_cls is None or not callable(solver_cls):
+        raise AttributeError("solver.py must define a callable class Solver")
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        solver = solver_cls()
+    if not callable(getattr(solver, "solve", None)):
+        raise AttributeError("Solver instance must define a callable solve(problem) method")
+
+    _send(f"READY {os.getpid()}")
+except BaseException as exc:
+    _send(f"ERR {type(exc).__name__}: {exc}")
+    sys.exit(1)
+
+prepared_inputs = []
+last_out = None
+for raw_line in cmd_in:
+    line = raw_line.strip()
+    if not line:
+        continue
+    if line == "QUIT":
+        break
+    parts = line.split(" ", 2)
+    op = parts[0]
+    try:
+        if op == "PREP":
+            in_path = Path(parts[1])
+            count = int(parts[2])
+            with in_path.open("rb") as fh:
+                prob = pickle.load(fh)
+            prepared_inputs = [copy.deepcopy(prob) for _ in range(count)]
+            last_out = None
+            _send("PREPPED")
+        elif op == "RUN":
+            idx = int(parts[1])
+            inp = prepared_inputs[idx]
+            prepared_inputs[idx] = None
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                last_out = solver.solve(inp)
+            _send("DONE")
+        elif op == "DUMP":
+            out_path = Path(parts[1])
+            with out_path.open("wb") as fh:
+                pickle.dump(last_out, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            last_out = None
+            _send("DUMPED")
+        else:
+            _send(f"ERR unknown command: {op}")
+    except BaseException as exc:
+        _send(f"ERR {type(exc).__name__}: {exc}")
+"""
+
+
+def _resolve_low_priv_user(workspace: Path) -> tuple[int | None, int | None, str]:
+    """Drop privileges to 'nobody' when running as root if workspace is readable."""
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() != 0:
+        return None, None, "current"
+    try:
+        import pwd
+
+        entry = pwd.getpwnam("nobody")
+    except (ImportError, KeyError):
+        return None, None, "root"
+
+    solver_path = workspace / "solver.py"
+    try:
+        ws_mode = workspace.stat().st_mode
+        solver_mode = solver_path.stat().st_mode if solver_path.is_file() else 0
+        if (ws_mode & 0o005) == 0o005 and (solver_mode & 0o004) == 0o004:
+            return entry.pw_uid, entry.pw_gid, "nobody"
+    except OSError:
+        pass
+    return None, None, "root"
+
+
+class _IsolatedCandidateWorker:
+    """Runs candidate Solver in a dedicated child process with parent-side timing."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        pinned_cpu: int | None,
+        require_cpu_pin: bool,
+    ) -> None:
+        self._workspace = workspace.resolve()
+        self._ipc_dir = Path(tempfile.mkdtemp(prefix="algotune-ipc-"))
+        self._in_dir = self._ipc_dir / "in"
+        self._out_dir = self._ipc_dir / "out"
+        self._in_dir.mkdir(mode=0o755)
+        self._out_dir.mkdir(mode=0o755)
+        os.chmod(self._ipc_dir, 0o755)
+
+        uid, gid, run_user = _resolve_low_priv_user(self._workspace)
+        self.run_user = run_user
+        if uid is not None and gid is not None:
+            os.chown(self._out_dir, uid, gid)
+            os.chmod(self._out_dir, 0o700)
+
+        cmd_r, cmd_w = os.pipe()
+        ack_r, ack_w = os.pipe()
+        self._cmd_out: Any = None
+        self._ack_in: Any = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self.pid: int | None = None
+        self._call_seq = 0
+
+        worker_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self._out_dir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONUNBUFFERED": "1",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+        }
+        if "PYTHONPATH" in os.environ:
+            worker_env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(self._workspace),
+            "env": worker_env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "pass_fds": (cmd_r, ack_w),
+            "close_fds": True,
+        }
+        if uid is not None and gid is not None:
+            popen_kwargs["user"] = uid
+            popen_kwargs["group"] = gid
+
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    _CANDIDATE_WORKER_CODE,
+                    str(self._workspace),
+                    str(cmd_r),
+                    str(ack_w),
+                    "" if pinned_cpu is None else str(pinned_cpu),
+                    "1" if require_cpu_pin else "0",
+                ],
+                **popen_kwargs,
+            )
+        except BaseException:
+            os.close(cmd_r)
+            os.close(cmd_w)
+            os.close(ack_r)
+            os.close(ack_w)
+            shutil.rmtree(self._ipc_dir, ignore_errors=True)
+            raise
+
+        os.close(cmd_r)
+        os.close(ack_w)
+        self._cmd_out = os.fdopen(cmd_w, "w", encoding="utf-8", buffering=1)
+        self._ack_in = os.fdopen(ack_r, "r", encoding="utf-8", buffering=1)
+
+        ready = self._read_reply()
+        if not ready.startswith("READY "):
+            self.close()
+            raise RuntimeError(f"Candidate worker startup failed: {ready}")
+        self.pid = int(ready.split(" ", 1)[1])
+
+    def _read_reply(self) -> str:
+        assert self._ack_in is not None
+        line = self._ack_in.readline()
+        if not line:
+            stderr_tail = ""
+            if self._proc is not None and self._proc.stderr is not None:
+                try:
+                    stderr_tail = self._proc.stderr.read().decode("utf-8", errors="replace")[-400:]
+                except OSError:
+                    stderr_tail = ""
+            raise RuntimeError(
+                f"Candidate worker exited unexpectedly{': ' + stderr_tail if stderr_tail else ''}"
+            )
+        return line.strip()
+
+    def prepare(self, problem: Any, total_calls: int) -> None:
+        self._call_seq += 1
+        in_path = self._in_dir / f"problem_{self._call_seq}.pkl"
+        with in_path.open("wb") as fh:
+            pickle.dump(problem, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.chmod(in_path, 0o444)
+        assert self._cmd_out is not None
+        self._cmd_out.write(f"PREP {in_path} {total_calls}\\n")
+        self._cmd_out.flush()
+        reply = self._read_reply()
+        if reply != "PREPPED":
+            raise RuntimeError(f"Candidate worker PREP failed: {reply}")
+
+    def run_timed(self, idx: int) -> tuple[Any, int]:
+        assert self._cmd_out is not None
+        t0 = time.perf_counter_ns()
+        self._cmd_out.write(f"RUN {idx}\\n")
+        self._cmd_out.flush()
+        reply = self._read_reply()
+        t1 = time.perf_counter_ns()
+        if reply != "DONE":
+            raise RuntimeError(f"Candidate solve failed: {reply}")
+        elapsed_ns = max(t1 - t0, 1)
+
+        self._call_seq += 1
+        out_path = self._out_dir / f"out_{self._call_seq}.pkl"
+        self._cmd_out.write(f"DUMP {out_path}\\n")
+        self._cmd_out.flush()
+        dump_reply = self._read_reply()
+        if dump_reply != "DUMPED":
+            raise RuntimeError(f"Candidate output serialization failed: {dump_reply}")
+        with out_path.open("rb") as fh:
+            cand_out = pickle.load(fh)
+        with contextlib.suppress(OSError):
+            out_path.unlink()
+        return cand_out, elapsed_ns
+
+    def close(self) -> None:
+        if self._cmd_out is not None:
+            with contextlib.suppress(OSError, BrokenPipeError):
+                self._cmd_out.write("QUIT\\n")
+                self._cmd_out.flush()
+            with contextlib.suppress(OSError):
+                self._cmd_out.close()
+            self._cmd_out = None
+        if self._ack_in is not None:
+            with contextlib.suppress(OSError):
+                self._ack_in.close()
+            self._ack_in = None
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self._proc.wait(timeout=3.0)
+            if self._proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    self._proc.stderr.close()
+            self._proc = None
+        shutil.rmtree(self._ipc_dir, ignore_errors=True)
+
+
 def evaluate_algotune(
     *,
     workspace: Path,
     task_ref_path: Path,
     meta: dict[str, Any],
     enforce_threads_overwrite: bool = False,
+    require_cpu_pin: bool = False,
+    min_timing_repeats: int = 1,
+    isolate_candidate: bool = False,
 ) -> dict[str, Any]:
     """Run AlgoTune correctness + 3-run median speedup benchmark."""
     enforce_single_thread_env(overwrite=enforce_threads_overwrite)
@@ -810,11 +1245,26 @@ def evaluate_algotune(
         "pinned_cpu": pinned_cpu,
         "cpu_pin_applied": cpu_pin_applied,
         "cpu_pin_error": cpu_pin_error,
+        "verifier_pid": os.getpid(),
+        "candidate_pid": None if isolate_candidate else os.getpid(),
+        "candidate_isolated": isolate_candidate,
+        "candidate_user": None if isolate_candidate else "in_process",
         "ref_total_median_ns": 0.0,
         "cand_total_median_ns": 0.0,
         "seeds": [],
         "error": None,
     }
+
+    if timing_repeats < min_timing_repeats:
+        result["error"] = (
+            f"timing_repeats must be >= {min_timing_repeats} for {split} evaluation, "
+            f"got {timing_repeats}"
+        )
+        return result
+
+    if require_cpu_pin and not cpu_pin_applied:
+        result["error"] = f"Mandatory CPU pinning failed: {cpu_pin_error or 'unknown error'}"
+        return result
 
     try:
         ref_task = load_reference_task(task_ref_path, task_name=task_name)
@@ -822,107 +1272,144 @@ def evaluate_algotune(
         result["error"] = f"Reference task load failed: {type(exc).__name__}: {exc}"
         return result
 
+    worker: _IsolatedCandidateWorker | None = None
+    solver: Any = None
     try:
-        solver = load_candidate_solver(workspace)
+        if isolate_candidate:
+            worker = _IsolatedCandidateWorker(
+                workspace,
+                pinned_cpu=pinned_cpu,
+                require_cpu_pin=require_cpu_pin,
+            )
+            result["candidate_pid"] = worker.pid
+            result["candidate_user"] = worker.run_user
+        else:
+            solver = load_candidate_solver(workspace)
     except (Exception, SystemExit) as exc:
+        if worker is not None:
+            worker.close()
         result["error"] = f"Candidate solver load failed: {type(exc).__name__}: {exc}"
         return result
 
-    ref_medians_ns: list[float] = []
-    cand_medians_ns: list[float] = []
-    seed_reports: list[dict[str, Any]] = []
+    try:
+        ref_medians_ns: list[float] = []
+        cand_medians_ns: list[float] = []
+        seed_reports: list[dict[str, Any]] = []
 
-    for seed in seeds:
-        try:
-            with (
-                contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(io.StringIO()),
-            ):
-                problem = ref_task.generate_problem(n=problem_n, random_seed=seed)
-        except (Exception, SystemExit) as exc:
-            result["error"] = f"generate_problem failed on seed {seed}: {type(exc).__name__}: {exc}"
-            return result
-
-        # Warmup runs with full correctness check on each candidate output.
-        for warmup_idx in range(warmup_runs):
+        for seed in seeds:
             try:
-                ref_in = copy.deepcopy(problem)
                 with (
                     contextlib.redirect_stdout(io.StringIO()),
                     contextlib.redirect_stderr(io.StringIO()),
                 ):
-                    ref_task.solve(ref_in)
-
-                cand_in = copy.deepcopy(problem)
-                with (
-                    contextlib.redirect_stdout(io.StringIO()),
-                    contextlib.redirect_stderr(io.StringIO()),
-                ):
-                    cand_out = solver.solve(cand_in)
-
-                if not _safe_is_solution(ref_task, copy.deepcopy(problem), cand_out):
-                    result["error"] = (
-                        f"Candidate failed is_solution during warmup {warmup_idx} on seed {seed}"
-                    )
-                    return result
+                    problem = ref_task.generate_problem(n=problem_n, random_seed=seed)
             except (Exception, SystemExit) as exc:
                 result["error"] = (
-                    f"Exception during warmup {warmup_idx} on seed {seed}: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"generate_problem failed on seed {seed}: {type(exc).__name__}: {exc}"
                 )
                 return result
 
-        # Interleaved timed repeats with correctness verification on every single repeat.
-        ref_runs_ns: list[int] = []
-        cand_runs_ns: list[int] = []
-        for repeat_idx in range(timing_repeats):
-            try:
-                ref_in = copy.deepcopy(problem)
-                with (
-                    contextlib.redirect_stdout(io.StringIO()),
-                    contextlib.redirect_stderr(io.StringIO()),
-                ):
-                    t0 = time.perf_counter_ns()
-                    ref_task.solve(ref_in)
-                    t1 = time.perf_counter_ns()
-                ref_runs_ns.append(max(t1 - t0, 1))
-
-                cand_in = copy.deepcopy(problem)
-                with (
-                    contextlib.redirect_stdout(io.StringIO()),
-                    contextlib.redirect_stderr(io.StringIO()),
-                ):
-                    t2 = time.perf_counter_ns()
-                    cand_out = solver.solve(cand_in)
-                    t3 = time.perf_counter_ns()
-                cand_runs_ns.append(max(t3 - t2, 1))
-
-                if not _safe_is_solution(ref_task, copy.deepcopy(problem), cand_out):
+            total_calls = warmup_runs + timing_repeats
+            if worker is not None:
+                try:
+                    worker.prepare(problem, total_calls)
+                except (Exception, SystemExit) as exc:
                     result["error"] = (
-                        f"Candidate failed is_solution during timed repeat {repeat_idx} "
-                        f"on seed {seed}"
+                        f"Candidate prepare failed on seed {seed}: {type(exc).__name__}: {exc}"
                     )
                     return result
-            except (Exception, SystemExit) as exc:
-                result["error"] = (
-                    f"Exception during timed repeat {repeat_idx} on seed {seed}: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                return result
 
-        ref_med = float(statistics.median(ref_runs_ns))
-        cand_med = float(statistics.median(cand_runs_ns))
-        ref_medians_ns.append(ref_med)
-        cand_medians_ns.append(cand_med)
-        seed_reports.append(
-            {
-                "seed": seed,
-                "ref_runs_ns": ref_runs_ns,
-                "cand_runs_ns": cand_runs_ns,
-                "ref_median_ns": ref_med,
-                "cand_median_ns": cand_med,
-            }
-        )
+            # Warmup runs with full correctness check on each candidate output.
+            for warmup_idx in range(warmup_runs):
+                try:
+                    ref_in = copy.deepcopy(problem)
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        ref_task.solve(ref_in)
+
+                    if worker is not None:
+                        cand_out, _ = worker.run_timed(warmup_idx)
+                    else:
+                        cand_in = copy.deepcopy(problem)
+                        with (
+                            contextlib.redirect_stdout(io.StringIO()),
+                            contextlib.redirect_stderr(io.StringIO()),
+                        ):
+                            cand_out = solver.solve(cand_in)
+
+                    if not _safe_is_solution(ref_task, copy.deepcopy(problem), cand_out):
+                        result["error"] = (
+                            f"Candidate failed is_solution during warmup {warmup_idx} "
+                            f"on seed {seed}"
+                        )
+                        return result
+                except (Exception, SystemExit) as exc:
+                    result["error"] = (
+                        f"Exception during warmup {warmup_idx} on seed {seed}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    return result
+
+            # Interleaved timed repeats with correctness verification on every single repeat.
+            ref_runs_ns: list[int] = []
+            cand_runs_ns: list[int] = []
+            for repeat_idx in range(timing_repeats):
+                try:
+                    ref_in = copy.deepcopy(problem)
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        t0 = time.perf_counter_ns()
+                        ref_task.solve(ref_in)
+                        t1 = time.perf_counter_ns()
+                    ref_runs_ns.append(max(t1 - t0, 1))
+
+                    if worker is not None:
+                        cand_out, cand_elapsed_ns = worker.run_timed(warmup_runs + repeat_idx)
+                        cand_runs_ns.append(cand_elapsed_ns)
+                    else:
+                        cand_in = copy.deepcopy(problem)
+                        with (
+                            contextlib.redirect_stdout(io.StringIO()),
+                            contextlib.redirect_stderr(io.StringIO()),
+                        ):
+                            t2 = time.perf_counter_ns()
+                            cand_out = solver.solve(cand_in)
+                            t3 = time.perf_counter_ns()
+                        cand_runs_ns.append(max(t3 - t2, 1))
+
+                    if not _safe_is_solution(ref_task, copy.deepcopy(problem), cand_out):
+                        result["error"] = (
+                            f"Candidate failed is_solution during timed repeat {repeat_idx} "
+                            f"on seed {seed}"
+                        )
+                        return result
+                except (Exception, SystemExit) as exc:
+                    result["error"] = (
+                        f"Exception during timed repeat {repeat_idx} on seed {seed}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    return result
+
+            ref_med = float(statistics.median(ref_runs_ns))
+            cand_med = float(statistics.median(cand_runs_ns))
+            ref_medians_ns.append(ref_med)
+            cand_medians_ns.append(cand_med)
+            seed_reports.append(
+                {
+                    "seed": seed,
+                    "ref_runs_ns": ref_runs_ns,
+                    "cand_runs_ns": cand_runs_ns,
+                    "ref_median_ns": ref_med,
+                    "cand_median_ns": cand_med,
+                }
+            )
+    finally:
+        if worker is not None:
+            worker.close()
 
     total_ref_ns = float(sum(ref_medians_ns))
     total_cand_ns = float(sum(cand_medians_ns))
@@ -947,7 +1434,7 @@ def verify_algotune(
     report_path: Path | None = None,
     enforce_threads_overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Verify frozen workspace integrity, then score solver on host-injected held-out seeds."""
+    """Verify frozen workspace integrity, then score isolated solver on held-out seeds."""
     enforce_single_thread_env(overwrite=enforce_threads_overwrite)
 
     manifest_path = tests_dir / "frozen_manifest.json"
@@ -972,6 +1459,10 @@ def verify_algotune(
             "pinned_cpu": None,
             "cpu_pin_applied": False,
             "cpu_pin_error": None,
+            "verifier_pid": os.getpid(),
+            "candidate_pid": None,
+            "candidate_isolated": True,
+            "candidate_user": None,
             "ref_total_median_ns": 0.0,
             "cand_total_median_ns": 0.0,
             "seeds": [],
@@ -983,6 +1474,9 @@ def verify_algotune(
             task_ref_path=frozen_task_ref_path,
             meta=meta,
             enforce_threads_overwrite=enforce_threads_overwrite,
+            require_cpu_pin=True,
+            min_timing_repeats=MIN_FINAL_TIMING_REPEATS,
+            isolate_candidate=True,
         )
 
     if reward_path is not None:

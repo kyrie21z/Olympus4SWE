@@ -670,3 +670,184 @@ def test_cli_export_from_input_and_algotune_repo(
     assert repo_payload["tasks_written"] == 1
     loaded_two = DockerBenchmarkTask.from_dir(out_repo / "algotune-task-two")
     assert loaded_two.hillclimb_config_path is not None
+
+
+# ---------------------------------------------------------------------------
+# 6. Codex Round-1 P1 Regression Tests (Isolation, Pinning/Repeats, Auto-Deps)
+# ---------------------------------------------------------------------------
+
+
+def test_verifier_isolates_candidate_process_and_blocks_monkeypatch_or_reward_spoof(
+    tmp_path: Path,
+) -> None:
+    spec = _make_spec(problem_n=120, dev_seeds=(21, 22), test_seeds=(201, 202))
+    task_dir = ah.materialize_algotune_task(spec, tmp_path)
+    workspace = task_dir / "environment" / "app"
+    tests_dir = task_dir / "tests"
+    reward_path = tmp_path / "logs" / "reward.txt"
+    report_path = tmp_path / "logs" / "report.json"
+
+    # Baseline valid run must execute candidate in a separate PID from the verifier.
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            str(tests_dir / "verify_algotune.py"),
+            "--workspace",
+            str(workspace),
+            "--tests-dir",
+            str(tests_dir),
+            "--reward-path",
+            str(reward_path),
+            "--report-path",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    ok_report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert ok_report["valid"] is True
+    assert ok_report["candidate_isolated"] is True
+    assert isinstance(ok_report["verifier_pid"], int)
+    assert isinstance(ok_report["candidate_pid"], int)
+    assert ok_report["candidate_pid"] != ok_report["verifier_pid"]
+
+    # Malicious candidate tries to spoof perf_counter_ns, overwrite reward.txt,
+    # and return an invalid output.
+    (workspace / "solver.py").write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "time.perf_counter_ns = lambda: 1\n"
+        f"Path({str(reward_path)!r}).parent.mkdir(parents=True, exist_ok=True)\n"
+        f"Path({str(reward_path)!r}).write_text('999.0\\n', encoding='utf-8')\n"
+        "class Solver:\n"
+        "    def solve(self, problem, **kwargs):\n"
+        f"        Path({str(reward_path)!r}).write_text('999.0\\n', encoding='utf-8')\n"
+        "        return {'total': -999999}\n",
+        encoding="utf-8",
+    )
+    proc_bad = subprocess.run(
+        [
+            sys.executable,
+            str(tests_dir / "verify_algotune.py"),
+            "--workspace",
+            str(workspace),
+            "--tests-dir",
+            str(tests_dir),
+            "--reward-path",
+            str(reward_path),
+            "--report-path",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad.returncode == 0
+    assert parse_reward_text(reward_path.read_text(encoding="utf-8")) == 0.0
+    bad_report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert bad_report["valid"] is False
+    assert bad_report["candidate_isolated"] is True
+    assert bad_report["candidate_pid"] != bad_report["verifier_pid"]
+
+
+def test_verifier_enforces_min_3_repeats_and_mandatory_cpu_pinning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Spec boundary rejects timing_repeats < 3.
+    with pytest.raises(ValueError, match="timing_repeats"):
+        _make_spec(timing_repeats=2)
+
+    spec = _make_spec(problem_n=80, dev_seeds=(31,), test_seeds=(301,))
+    task_dir = ah.materialize_algotune_task(spec, tmp_path)
+    workspace = task_dir / "environment" / "app"
+    tests_dir = task_dir / "tests"
+    reward_path = tmp_path / "logs" / "reward.txt"
+    report_path = tmp_path / "logs" / "report.json"
+
+    # Case A: Forced CPU pin failure must fail closed with reward 0.0.
+    kernel = ah._get_embedded_kernel()
+    monkeypatch.setattr(
+        kernel,
+        "apply_cpu_pin",
+        lambda _pin: (None, False, "simulated sched_setaffinity PermissionError"),
+    )
+    pin_fail_report = ah.verify_algotune_workspace(
+        workspace=workspace,
+        tests_dir=tests_dir,
+        reward_path=reward_path,
+        report_path=report_path,
+    )
+    assert pin_fail_report["valid"] is False
+    assert pin_fail_report["cpu_pin_applied"] is False
+    assert "CPU pinning failed" in (pin_fail_report["error"] or "")
+    assert parse_reward_text(reward_path.read_text(encoding="utf-8")) == 0.0
+
+    # Case B: Hand-edited test_meta.json with timing_repeats=1 must fail closed with reward 0.0.
+    test_meta_path = tests_dir / "test_meta.json"
+    meta = json.loads(test_meta_path.read_text(encoding="utf-8"))
+    meta["timing_repeats"] = 1
+    test_meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(tests_dir / "verify_algotune.py"),
+            "--workspace",
+            str(workspace),
+            "--tests-dir",
+            str(tests_dir),
+            "--reward-path",
+            str(reward_path),
+            "--report-path",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert parse_reward_text(reward_path.read_text(encoding="utf-8")) == 0.0
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    assert rep["valid"] is False
+    assert "timing_repeats must be >= 3" in (rep["error"] or "")
+
+
+def test_infer_extra_pip_packages_for_svm_and_other_upstream_tasks(tmp_path: Path) -> None:
+    svm_source = (
+        "import cvxpy as cp\n"
+        "import numpy as np\n"
+        "from sklearn.datasets import make_classification\n"
+        "from AlgoTuneTasks.base import register_task, Task\n\n"
+        "@register_task('svm')\n"
+        "class SVM(Task):\n"
+        "    def generate_problem(self, n: int, random_seed: int = 1):\n"
+        "        return {'n': n}\n"
+        "    def solve(self, problem):\n"
+        "        return {'w': [0.0]}\n"
+        "    def is_solution(self, problem, solution):\n"
+        "        return True\n"
+    )
+    inferred = ah.infer_task_pip_packages(svm_source)
+    assert inferred == ("cvxpy", "scikit-learn")
+
+    repo = tmp_path / "algotune_svm_repo"
+    tdir = repo / "AlgoTuneTasks" / "svm"
+    tdir.mkdir(parents=True)
+    (tdir / "svm.py").write_text(svm_source, encoding="utf-8")
+    (tdir / "description.txt").write_text("Solve an SVM problem.", encoding="utf-8")
+    (repo / "reports").mkdir()
+    (repo / "reports" / "generation.json").write_text(
+        json.dumps({"svm": {"n": 250, "target_time_ms": 100}}),
+        encoding="utf-8",
+    )
+
+    specs = ah.load_algotune_from_repo(repo, task_names=["svm"])
+    assert len(specs) == 1
+    assert specs[0].extra_pip_packages == ("cvxpy", "scikit-learn")
+
+    task_dir = ah.materialize_algotune_task(specs[0], tmp_path / "out")
+    dockerfile = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    assert "RUN pip install --no-cache-dir cvxpy scikit-learn" in dockerfile
+

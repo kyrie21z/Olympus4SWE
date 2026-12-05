@@ -18,6 +18,7 @@ EXPECTED_COMMANDS = {
     "approve_spec",
     "approve_design",
     "approve_plan",
+    "apply_plan_edits",
     "clarify",
     "retry_task",
     "accept_risk",

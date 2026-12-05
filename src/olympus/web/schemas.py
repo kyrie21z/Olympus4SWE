@@ -22,6 +22,7 @@ from olympus.core.contracts import (
     AcceptanceCheck,
     DesignSpec,
     GoalSpec,
+    ManualTaskEdit,
     ProviderTimeoutRetry,
     ReviewVerdict,
     RunEvent,
@@ -320,6 +321,13 @@ class ApprovePlanCommand(_CommandBase):
     reason: str = ""
 
 
+class ApplyPlanEditsCommand(_CommandBase):
+    action: Literal["apply_plan_edits"]
+    target_hash: str = Field(min_length=1)
+    expected_state_revision: int = Field(ge=0)
+    task_overrides: dict[str, ManualTaskEdit] = Field(min_length=1)
+
+
 class ClarifyCommand(_CommandBase):
     action: Literal["clarify"]
     answers: dict[str, str] = Field(default_factory=dict)
@@ -397,6 +405,7 @@ CommandRequest = Annotated[
     | ApproveSpecCommand
     | ApproveDesignCommand
     | ApprovePlanCommand
+    | ApplyPlanEditsCommand
     | ClarifyCommand
     | RetryTaskCommand
     | AcceptRiskCommand

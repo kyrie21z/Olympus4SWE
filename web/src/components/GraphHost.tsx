@@ -289,6 +289,11 @@ export function DagGraphHost(props: DagGraphProps) {
   return <LazyGraphHost props={props} kind="dag" name={t("任务依赖图")} pick={pickDag} />;
 }
 
+export function PlanDraftGraphHost(props: DagGraphProps) {
+  const t = useT();
+  return <LazyGraphHost props={props} kind="plan-draft" name={t("任务依赖图")} pick={pickDag} />;
+}
+
 export function ArchitectureGraphHost(props: ArchitectureGraphProps) {
   const t = useT();
   return <LazyGraphHost props={props} kind="architecture" name={t("模块依赖图")} pick={pickArchitecture} />;

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, overload
 
 from olympus.core.contracts import (
@@ -21,6 +22,7 @@ from olympus.core.contracts import (
     BudgetPolicy,
     DesignSpec,
     GoalSpec,
+    ManualTaskEdit,
     RunEvent,
     RunStatus,
     SpecStatus,
@@ -29,7 +31,7 @@ from olympus.core.contracts import (
     TaskStatus,
     utc_now,
 )
-from olympus.core.dag import validate_goal_spec
+from olympus.core.dag import validate_goal_spec, validate_plan
 from olympus.core.store import ConcurrencyConflictError, RunStore
 
 _TARGET_HASH_MISMATCH = "Approval target hash no longer matches"
@@ -180,6 +182,92 @@ class RunControl:
 
     def __init__(self, store: RunStore) -> None:
         self.store = store
+
+    def apply_plan_edits(
+        self,
+        run_id: str,
+        *,
+        task_overrides: Mapping[str, ManualTaskEdit],
+        expected_target_hash: str,
+        expected_revision: int,
+        operation_id: str,
+        actor: str,
+        workspace_root: Path,
+        topology: str,
+    ) -> dict[str, Any]:
+        """Save exact human edits as a new unapproved TaskPlan at the plan gate."""
+        overrides = {
+            task_id: edit.model_dump(exclude_none=True) for task_id, edit in task_overrides.items()
+        }
+
+        def handler(conn: sqlite3.Connection, cur_rev: int) -> dict[str, Any]:
+            snap = self.store.get_run_in_tx(conn, run_id)
+            plan: TaskPlan | None = snap["plan"]
+            if plan is None or plan.content_hash != expected_target_hash:
+                raise ConcurrencyConflictError(_TARGET_HASH_MISMATCH)
+            if (
+                snap["status"] != RunStatus.AWAITING_HUMAN
+                or self.store.is_approved(
+                    run_id=run_id,
+                    target=ApprovalTarget.TASK_PLAN,
+                    target_id=plan.plan_id,
+                    target_hash=plan.content_hash,
+                )
+                or any(
+                    task.status not in (TaskStatus.WAITING, TaskStatus.READY)
+                    or task.attempt or task.lease_generation
+                    for task in plan.tasks
+                )
+                or has_unfulfilled_revision(self.store.list_events_in_tx(conn, run_id))
+                or not is_plan_bound_to_upstream(self.store, run_id, snap)
+            ):
+                raise ConcurrencyConflictError(
+                    "Manual edits require a current, unapproved plan waiting at the plan gate"
+                )
+
+            if overrides.keys() - {task.task_id for task in plan.tasks}:
+                raise ValueError("Manual edits reference an unknown task")
+            tasks: list[TaskNode] = []
+            for task in plan.tasks:
+                changes = overrides.get(task.task_id, {})
+                if "depends_on" in changes and len(changes["depends_on"]) != len(
+                    set(changes["depends_on"])
+                ):
+                    raise ValueError(f"Task {task.task_id} has duplicate dependencies")
+                tasks.append(task.model_copy(update=changes))
+            if tasks == plan.tasks:
+                raise ValueError("No task plan changes to save")
+
+            revised = plan.model_copy(update={"version": plan.version + 1, "tasks": tasks})
+            issues = validate_plan(
+                revised,
+                spec=snap["spec"],
+                design=snap["design"] if revised.design_id is not None else None,
+                workspace_root=workspace_root,
+                topology=topology,
+            )
+            if issues:
+                raise ValueError("\n".join(issues))
+            revision = self.store.save_plan_in_tx(
+                conn, run_id=run_id, plan=revised, actor=actor, cur_rev=cur_rev,
+                previous_hash=plan.content_hash,
+            )
+            return {
+                "run_id": run_id,
+                "state_revision": revision,
+                "target_hash": revised.content_hash,
+                "version": revised.version,
+            }
+
+        return self.store.apply_idempotent_command(
+            operation_id=operation_id,
+            run_id=run_id,
+            actor=actor,
+            action="apply_plan_edits",
+            expected_state_revision=expected_revision,
+            payload={"target_hash": expected_target_hash, "task_overrides": overrides},
+            handler=handler,
+        )
 
     # ------------------------------------------------------------------ run status
 

@@ -222,6 +222,74 @@
         "title": "AmbiguityItem",
         "type": "object"
       },
+      "ApplyPlanEditsCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "apply_plan_edits",
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "auto_advance": {
+            "default": true,
+            "title": "Auto Advance",
+            "type": "boolean"
+          },
+          "expected_state_revision": {
+            "minimum": 0.0,
+            "title": "Expected State Revision",
+            "type": "integer"
+          },
+          "operation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation Id"
+          },
+          "sync": {
+            "default": false,
+            "title": "Sync",
+            "type": "boolean"
+          },
+          "target_hash": {
+            "minLength": 1,
+            "title": "Target Hash",
+            "type": "string"
+          },
+          "task_overrides": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ManualTaskEdit"
+            },
+            "minProperties": 1,
+            "title": "Task Overrides",
+            "type": "object"
+          }
+        },
+        "required": [
+          "action",
+          "expected_state_revision",
+          "target_hash",
+          "task_overrides"
+        ],
+        "title": "ApplyPlanEditsCommand",
+        "type": "object"
+      },
       "ApprovalReview": {
         "additionalProperties": false,
         "properties": {
@@ -2870,6 +2938,52 @@
           "steer_count"
         ],
         "title": "LiveProgress",
+        "type": "object"
+      },
+      "ManualTaskEdit": {
+        "additionalProperties": false,
+        "properties": {
+          "depends_on": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Depends On"
+          },
+          "max_cycles": {
+            "anyOf": [
+              {
+                "maximum": 5.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Cycles"
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Objective"
+          }
+        },
+        "title": "ManualTaskEdit",
         "type": "object"
       },
       "PantheonSeatSummary": {
@@ -7192,6 +7306,7 @@
                 "discriminator": {
                   "mapping": {
                     "accept_risk": "#/components/schemas/AcceptRiskCommand",
+                    "apply_plan_edits": "#/components/schemas/ApplyPlanEditsCommand",
                     "approve_design": "#/components/schemas/ApproveDesignCommand",
                     "approve_plan": "#/components/schemas/ApprovePlanCommand",
                     "approve_spec": "#/components/schemas/ApproveSpecCommand",
@@ -7222,6 +7337,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/ApprovePlanCommand"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ApplyPlanEditsCommand"
                   },
                   {
                     "$ref": "#/components/schemas/ClarifyCommand"

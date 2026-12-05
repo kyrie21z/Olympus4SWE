@@ -73,6 +73,7 @@ export type CommandBody =
   | Loose<Schemas["ApproveSpecCommand"], Defaults | "accept_risk" | "reason">
   | Loose<Schemas["ApproveDesignCommand"], Defaults | "reason">
   | Loose<Schemas["ApprovePlanCommand"], Defaults | "reason">
+  | Loose<Schemas["ApplyPlanEditsCommand"], Defaults>
   | Loose<Schemas["ClarifyCommand"], Defaults>
   | Loose<Schemas["RetryTaskCommand"], Defaults | "hint">
   | Loose<Schemas["ReassignHumanCommand"], Defaults | "note">

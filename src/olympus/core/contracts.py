@@ -957,6 +957,12 @@ class DeliveryCheck(StrictModel):
     command: str = Field(pattern=r"\S")
 
 
+class ManualTaskEdit(StrictModel):
+    depends_on: list[str] | None = None
+    objective: str | None = Field(default=None, pattern=r"\S")
+    max_cycles: int | None = Field(default=None, strict=True, ge=1, le=5)
+
+
 class TaskPlan(FingerprintedModel):
     plan_id: str = Field(default_factory=lambda: new_id("plan"))
     spec_id: str | None = None

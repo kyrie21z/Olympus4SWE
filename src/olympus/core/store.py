@@ -944,28 +944,41 @@ class RunStore:
     def save_plan(self, run_id: str, plan: TaskPlan, *, actor: str = "orchestrate") -> int:
         with self._tx() as conn:
             row = self._get_run_row(conn, run_id)
-            new_rev = self._bump_run_field(
-                conn,
-                run_id=run_id,
-                column="plan_json",
-                value=plan.model_dump_json(),
-                cur_rev=int(row["state_revision"]),
+            return self.save_plan_in_tx(
+                conn, run_id=run_id, plan=plan, actor=actor, cur_rev=int(row["state_revision"]),
             )
-            self._insert_event(
-                conn,
-                run_id=run_id,
-                stage="orchestrate",
-                event_type="plan.saved",
-                actor=actor,
-                payload={
-                    "plan_id": plan.plan_id,
-                    "version": plan.version,
-                    "content_hash": plan.content_hash,
-                    "task_count": len(plan.tasks),
-                },
-                state_revision=new_rev,
-            )
-            return new_rev
+
+    def save_plan_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run_id: str,
+        plan: TaskPlan,
+        actor: str,
+        cur_rev: int,
+        previous_hash: str | None = None,
+    ) -> int:
+        new_rev = self._bump_run_field(
+            conn, run_id=run_id, column="plan_json", value=plan.model_dump_json(), cur_rev=cur_rev,
+        )
+        payload = {
+            "plan_id": plan.plan_id,
+            "version": plan.version,
+            "content_hash": plan.content_hash,
+            "task_count": len(plan.tasks),
+        }
+        if previous_hash is not None:
+            payload["previous_hash"] = previous_hash
+        self._insert_event(
+            conn,
+            run_id=run_id,
+            stage="orchestrate",
+            event_type="plan.saved",
+            actor=actor,
+            payload=payload,
+            state_revision=new_rev,
+        )
+        return new_rev
 
     def reserve_llm_call(self, run_id: str, *, actor: str, purpose: str) -> BudgetLedger:
         with self._tx() as conn:

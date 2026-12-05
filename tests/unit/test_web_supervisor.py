@@ -525,27 +525,133 @@ def test_supervisor_restart_recovery_and_env_file_provider_detection(tmp_path: P
         sup2.shutdown()
 
 
+def _exec_responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+    system = messages[0].content
+    if "Execution Engineer (Hephaestus)" in system:
+        return LLMResponse(content="Implemented task changes cleanly.")
+    if "Independent Verifier (Argus)" in system:
+        return LLMResponse(
+            content=json.dumps(
+                {
+                    "task_id": "T0",
+                    "attempt": 1,
+                    "passed": True,
+                    "summary": "All checks verified.",
+                    "findings": [],
+                }
+            )
+        )
+    return _responder(messages, tools)
+
+
+def test_manual_plan_edits_dispatch_saved_dependencies(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    store = RunStore(tmp_path / ".olympus" / "olympus.db")
+    supervisor = RunSupervisor(
+        store=store,
+        workspace_root=tmp_path,
+        provider_builder=lambda **kwargs: MockLLMProvider(responder=_exec_responder),
+    )
+    app = AriadneApp(store=store, workspace_root=tmp_path, supervisor=supervisor)
+    try:
+        with TestClient(create_fastapi_app(app)) as client:
+            created = client.post(
+                "/api/runs",
+                json={
+                    "title": "Manual plan test",
+                    "raw_input": (
+                        "Build an inventory REST API so operators can create and read items"
+                    ),
+                    "workflow_name": "full_sdlc_tdd",
+                    "provider_config": {"provider": "mock"},
+                    "sync": True,
+                },
+            )
+            assert created.status_code == 200, created.text
+            run_id = created.json()["run_id"]
+            url = f"/api/runs/{run_id}/command"
+            for action in ("approve_spec", "approve_design"):
+                response = client.post(url, json={"action": action, "sync": True})
+                assert response.status_code == 200, response.text
+            assert response.json()["command_result"]["workflow"]["paused"]["node"] == "gate_plan"
+            before = response.json()["projection"]
+            original = before["plan"]
+            target = {
+                "action": "apply_plan_edits",
+                "target_hash": original["content_hash"],
+                "expected_state_revision": before["state_revision"],
+            }
+            invalid = client.post(url, json={
+                **target, "task_overrides": {"T0": {"depends_on": ["T1"]}},
+            })
+            assert invalid.status_code == 400 and "dependency cycle" in invalid.json()["error"]
+            frozen = client.post(url, json={
+                **target, "task_overrides": {"T1": {"write_scope": ["auth.py"]}},
+            })
+            assert frozen.status_code == 400
+            assert store.get_run(run_id)["state_revision"] == before["state_revision"]
+
+            edit = {
+                **target,
+                "operation_id": "exact-plan-revision",
+                "task_overrides": {"T1": {
+                    "depends_on": ["T0", "T2"],
+                    "objective": "Expose POST /items once storage is accepted",
+                    "max_cycles": 2,
+                }},
+            }
+            applied = client.post(url, json=edit)
+            assert applied.status_code == 200, applied.text
+            after = applied.json()["projection"]
+            revised = after["plan"]
+            assert after["status"] == "awaiting_human" and not after["plan_approved"]
+            assert revised["version"] == original["version"] + 1
+            assert revised["content_hash"] != original["content_hash"]
+            assert after["spec"] == before["spec"] and after["design"] == before["design"]
+            assert revised["delivery_checks"] == original["delivery_checks"]
+            assert (
+                revised["tasks"][1]["acceptance_checks"]
+                == original["tasks"][1]["acceptance_checks"]
+            )
+            assert not any(e.event_type == "task.leased" for e in store.list_events(run_id))
+            assert client.post(url, json=edit).json()["command_result"]["deduplicated"]
+
+            approval = {
+                "action": "approve_plan",
+                "expected_state_revision": after["state_revision"],
+                "sync": True,
+            }
+            assert client.post(url, json={
+                **approval, "target_hash": original["content_hash"],
+            }).status_code == 409
+            approved = client.post(url, json={**approval, "target_hash": revised["content_hash"]})
+            assert approved.status_code == 200, approved.text
+            final = approved.json()["projection"]
+            assert final["status"] == "completed", final["status"]
+            assert final["plan"]["content_hash"] == revised["content_hash"]
+            assert final["plan"]["tasks"][1]["depends_on"] == ["T0", "T2"]
+            assert final["plan"]["tasks"][1]["max_cycles"] == 2
+            events = store.list_events(run_id)
+            accepted = next(
+                e for e in events
+                if e.event_type == "task.accepted" and e.payload["task_id"] == "T2"
+            )
+            leased = next(
+                e for e in events if e.event_type == "task.leased" and e.payload["task_id"] == "T1"
+            )
+            assert accepted.event_seq < leased.event_seq
+            assert client.post(url, json={
+                **edit, "operation_id": "post-completion-edit",
+                "target_hash": revised["content_hash"],
+                "expected_state_revision": final["state_revision"],
+            }).status_code == 409
+    finally:
+        supervisor.shutdown()
+
+
 def test_promote_completed_blueprint_to_execute_and_blocked_status(tmp_path: Path) -> None:
     _init_git_repo(tmp_path)
     store = RunStore(tmp_path / ".olympus" / "olympus.db")
-
-    def _exec_responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
-        system = messages[0].content
-        if "Execution Engineer (Hephaestus)" in system:
-            return LLMResponse(content="Implemented task changes cleanly.")
-        if "Independent Verifier (Argus)" in system:
-            return LLMResponse(
-                content=json.dumps(
-                    {
-                        "task_id": "T0",
-                        "attempt": 1,
-                        "passed": True,
-                        "summary": "All checks verified.",
-                        "findings": [],
-                    }
-                )
-            )
-        return _responder(messages, tools)
 
     supervisor = RunSupervisor(
         store=store,

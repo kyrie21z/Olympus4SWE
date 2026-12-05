@@ -399,6 +399,36 @@ export interface components {
             /** Question */
             question: string;
         };
+        /** ApplyPlanEditsCommand */
+        ApplyPlanEditsCommand: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "apply_plan_edits";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Expected State Revision */
+            expected_state_revision: number;
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash: string;
+            /** Task Overrides */
+            task_overrides: {
+                [key: string]: components["schemas"]["ManualTaskEdit"];
+            };
+        };
         /** ApprovalReview */
         ApprovalReview: {
             /**
@@ -1367,6 +1397,15 @@ export interface components {
             recent_tools: components["schemas"]["RecentTool"][];
             /** Steer Count */
             steer_count: number;
+        };
+        /** ManualTaskEdit */
+        ManualTaskEdit: {
+            /** Depends On */
+            depends_on?: string[] | null;
+            /** Max Cycles */
+            max_cycles?: number | null;
+            /** Objective */
+            objective?: string | null;
         };
         /** PantheonSeatSummary */
         PantheonSeatSummary: {
@@ -2983,7 +3022,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PauseCommand"] | components["schemas"]["ResumeCommand"] | components["schemas"]["ApproveSpecCommand"] | components["schemas"]["ApproveDesignCommand"] | components["schemas"]["ApprovePlanCommand"] | components["schemas"]["ClarifyCommand"] | components["schemas"]["RetryTaskCommand"] | components["schemas"]["AcceptRiskCommand"] | components["schemas"]["ReassignHumanCommand"] | components["schemas"]["RetryWorkflowCommand"] | components["schemas"]["PromoteToExecuteCommand"] | components["schemas"]["RequestRevisionCommand"] | components["schemas"]["ReopenRunCommand"];
+                "application/json": components["schemas"]["PauseCommand"] | components["schemas"]["ResumeCommand"] | components["schemas"]["ApproveSpecCommand"] | components["schemas"]["ApproveDesignCommand"] | components["schemas"]["ApprovePlanCommand"] | components["schemas"]["ApplyPlanEditsCommand"] | components["schemas"]["ClarifyCommand"] | components["schemas"]["RetryTaskCommand"] | components["schemas"]["AcceptRiskCommand"] | components["schemas"]["ReassignHumanCommand"] | components["schemas"]["RetryWorkflowCommand"] | components["schemas"]["PromoteToExecuteCommand"] | components["schemas"]["RequestRevisionCommand"] | components["schemas"]["ReopenRunCommand"];
             };
         };
         responses: {

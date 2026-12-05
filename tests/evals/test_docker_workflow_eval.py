@@ -4115,6 +4115,31 @@ def test_codex_r1_p1_regressions_detached_kill_workspace_db_pi_recovery_and_ipv6
     assert s_dir1 is not None and s_dir2 is not None
     assert s_dir1["workspace_digest"] != s_dir2["workspace_digest"]
 
+    # Non-ASCII untracked filename inside subdirectory must not be broken by git path quoting.
+    unicode_file = sub / "船名.py"
+    unicode_file.write_text("name = 'v1'\n", encoding="utf-8")
+    s_u1 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    unicode_file.write_text("name = 'v2-longer-content'\n", encoding="utf-8")
+    s_u2 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_u1 is not None and s_u2 is not None
+    assert s_u1["workspace_digest"] != s_u2["workspace_digest"]
+
     # Committing restores clean tree, yet head_sha & workspace_digest advance.
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
     subprocess.run(

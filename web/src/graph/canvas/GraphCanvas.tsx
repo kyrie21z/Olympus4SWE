@@ -14,6 +14,8 @@ import {
   type EdgeTypes,
   type Node,
   type NodeTypes,
+  type OnConnect,
+  type OnNodesChange,
 } from "@xyflow/react";
 
 import { ArrowMarkers } from "../edges/OrthogonalEdge";
@@ -273,6 +275,8 @@ export interface GraphCanvasProps<N extends Node, E extends Edge> {
   edgeTypes: EdgeTypes;
   markerPrefix: string;
   controller: IslandController;
+  onConnect?: OnConnect;
+  onNodesChange?: OnNodesChange<N>;
   /** Lower bound of the initial auto-fit zoom (default 1); the upper bound is always 1. */
   minFitZoom?: number;
   /** Graph-space point kept in view when the graph overflows the frame on initial fit. */
@@ -282,8 +286,7 @@ export interface GraphCanvasProps<N extends Node, E extends Edge> {
 }
 
 /**
- * The one read-only, scroll-safe React Flow canvas both Topology graphs share: fixed-size
- * tone-matched markers, non-draggable cards, page-scrolling wheel, drag-to-pan and auto-fit.
+ * Shared scroll-safe canvas with auto-fit and opt-in editing for plan drafts.
  */
 export function GraphCanvas<N extends Node, E extends Edge>(props: GraphCanvasProps<N, E>) {
   const { layout, controller } = props;
@@ -297,6 +300,7 @@ export function GraphCanvas<N extends Node, E extends Edge>(props: GraphCanvasPr
       ref={rootRef}
       className="ag-island"
       data-graph={props.graph}
+      data-editable={props.onConnect ? "true" : undefined}
       data-layout={layout ? layout.mode : "pending"}
       role="group"
       aria-label={props.ariaLabel}
@@ -308,8 +312,10 @@ export function GraphCanvas<N extends Node, E extends Edge>(props: GraphCanvasPr
         edges={props.edges}
         nodeTypes={props.nodeTypes}
         edgeTypes={props.edgeTypes}
-        nodesDraggable={false}
-        nodesConnectable={false}
+        nodesDraggable={Boolean(props.onNodesChange)}
+        nodesConnectable={Boolean(props.onConnect)}
+        onConnect={props.onConnect}
+        onNodesChange={props.onNodesChange}
         nodesFocusable={false}
         edgesFocusable={false}
         elementsSelectable={false}

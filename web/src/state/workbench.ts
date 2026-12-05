@@ -1353,7 +1353,13 @@ export class Workbench {
     return this.sendCommand({ action: "retry_workflow" }, tr("已从断点重新启动工作流"));
   }
 
-  requestRevision(feedback: string): Promise<void> {
+  async requestRevision(feedback: string, plan?: { runId: string; planHash: string }): Promise<void> {
+    const projection = this.state.projection;
+    if (plan && (this.state.runId !== plan.runId || projection?.run_id !== plan.runId ||
+      projection.plan_approved || projection.approval_reviews?.approve_plan?.target_hash !== plan.planHash)) {
+      this.toast(tr("计划版本或审批状态已变化。请重新打开最新计划后再提交修订。"));
+      return;
+    }
     return this.sendCommand(
       { action: "request_revision", feedback: feedback.trim() },
       tr("已提交修订请求，工作流从需求对齐阶段重新启动"),

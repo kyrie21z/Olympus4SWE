@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   ApprovalAction,
@@ -158,6 +158,8 @@ export function ApprovalReviewCard({
   projection,
   onLocate: onLocateOverride,
   onOpenTaskGraph: onOpenTaskGraphOverride,
+  onEditPlan,
+  preparedFeedback,
   onApprove: onApproveOverride,
   onRequestRevision: onRequestRevisionOverride,
   disabled = false,
@@ -170,6 +172,8 @@ export function ApprovalReviewCard({
   projection?: RunProjection | null;
   onLocate?: (ref: string, baseline: boolean) => void;
   onOpenTaskGraph?: (targetHash: string) => void;
+  onEditPlan?: () => void;
+  preparedFeedback?: { text: string };
   onApprove?: (action: ApprovalAction) => void;
   onRequestRevision?: (action: ApprovalAction, feedback: string) => Promise<void> | void;
   disabled?: boolean;
@@ -177,6 +181,16 @@ export function ApprovalReviewCard({
   const t = useT();
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [revisionFeedback, setRevisionFeedback] = useState("");
+  const feedbackField = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (preparedFeedback) {
+      setRevisionFeedback(preparedFeedback.text);
+      setRevisionOpen(true);
+    }
+  }, [preparedFeedback]);
+  useEffect(() => {
+    if (revisionOpen && preparedFeedback) feedbackField.current?.focus();
+  }, [revisionOpen, preparedFeedback]);
   const title = APPROVAL_LABELS[action];
   const visible = (sections: ReviewSection[]) =>
     sections.filter((section) => section.entries.length || section.empty_text);
@@ -244,6 +258,11 @@ export function ApprovalReviewCard({
             {t("查看任务依赖图")}
           </button>
         ) : null}
+        {onEditPlan && (
+          <button type="button" className="btn" disabled={disabled} onClick={onEditPlan}>
+            {t("编辑任务计划")}
+          </button>
+        )}
         <details data-review-disclosure="candidate">
           <summary>{t("查看完整 {title}", { title })}</summary>
           <OriginPanel origin={origin?.version === "candidate" ? origin : undefined} />
@@ -280,6 +299,7 @@ export function ApprovalReviewCard({
             <textarea
               className="field"
               id={`revision-feedback-${action}`}
+              ref={feedbackField}
               rows={3}
               value={revisionFeedback}
               placeholder={t("描述需要修订的需求、边界或验收标准…")}
@@ -303,7 +323,13 @@ export function ApprovalReviewCard({
 
 const TONE_GLYPHS: Record<string, string> = { ok: "✓", warn: "⚠", info: "◷" };
 
-export function HitlBanner({ workbench, state }: { workbench: Workbench; state: WorkbenchState }) {
+export function HitlBanner({ workbench, state, onEditPlan, preparedPlanFeedback, onPlanFeedbackSubmitted }: {
+  workbench: Workbench;
+  state: WorkbenchState;
+  onEditPlan?: () => void;
+  preparedPlanFeedback?: { text: string };
+  onPlanFeedbackSubmitted: () => void;
+}) {
   const t = useT();
   const projection = state.projection;
   if (!projection) {
@@ -431,13 +457,21 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
           if (!binding || !review) return null;
           return (
             <ApprovalReviewCard
-              key={action}
+              key={action === "approve_plan" ? `${projection.run_id}:${review.target_hash}` : action}
               workbench={workbench}
               action={action}
               review={review}
               artifact={binding.artifact}
               origin={state.approvalOrigins[action]}
               projection={projection}
+              onEditPlan={action === "approve_plan" ? onEditPlan : undefined}
+              preparedFeedback={action === "approve_plan" ? preparedPlanFeedback : undefined}
+              onRequestRevision={action === "approve_plan" ? (_, text) => {
+                onPlanFeedbackSubmitted();
+                return workbench.requestRevision(text, {
+                  runId: projection.run_id, planHash: review.target_hash,
+                });
+              } : undefined}
             />
           );
         })}

@@ -87,6 +87,7 @@ DEFAULT_AGENT_PGID_FILE = "/tmp/olympus-agent.pgid"
 DEFAULT_REWARD_PATH = "/logs/verifier/reward.txt"
 DEFAULT_NETWORK_MODE = "isolated"
 DEFAULT_GATEWAY_RELAY_CONTAINER_DIR = "/run/olympus-gateway"
+DEFAULT_GATEWAY_RELAY_PID_FILE = "/tmp/olympus-gateway-relay.pid"
 DEFAULT_STALL_CHECK_INTERVAL_SEC = 600.0
 DEFAULT_STALL_IDLE_THRESHOLD_SEC = 600.0
 DEFAULT_STALL_REPEAT_ERROR_THRESHOLD = 3
@@ -839,7 +840,7 @@ class LocalGatewayTarget:
             raise ValueError(
                 f"LocalGatewayTarget host must be loopback, got {self.host!r}"
             )
-        object.__setattr__(self, "host", "127.0.0.1")
+        object.__setattr__(self, "host", normalized_host)
         object.__setattr__(self, "port", validate_gateway_port(self.port, name="port"))
 
 
@@ -886,7 +887,7 @@ def discover_local_gateway_targets(
     targets: set[LocalGatewayTarget] = set()
     remote_endpoints: set[str] = set()
     for port in explicit_ports:
-        targets.add(LocalGatewayTarget("127.0.0.1", validate_gateway_port(port)))
+        targets.add(LocalGatewayTarget("localhost", validate_gateway_port(port)))
 
     for raw_url in raw_urls:
         try:
@@ -907,11 +908,22 @@ def discover_local_gateway_targets(
             parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
         )
         if hostname in _LOOPBACK_HOSTS:
-            targets.add(LocalGatewayTarget("127.0.0.1", resolved_port))
+            targets.add(LocalGatewayTarget(hostname, resolved_port))
         else:
             remote_endpoints.add(f"{scheme}://{hostname}:{resolved_port}")
 
     return tuple(sorted(targets)), tuple(sorted(remote_endpoints))
+
+
+def _resolve_loopback_candidates(hosts: Sequence[str]) -> tuple[str, ...]:
+    ordered: list[str] = []
+    for host in hosts:
+        norm = host.strip().lower()
+        expanded = ("127.0.0.1", "::1") if norm == "localhost" else (norm,)
+        for cand in expanded:
+            if cand not in ordered:
+                ordered.append(cand)
+    return tuple(ordered)
 
 
 class LocalGatewayRelay:
@@ -919,6 +931,12 @@ class LocalGatewayRelay:
 
     def __init__(self, targets: Sequence[LocalGatewayTarget]) -> None:
         self.targets: tuple[LocalGatewayTarget, ...] = tuple(sorted(set(targets)))
+        by_port: dict[int, list[str]] = {}
+        for target in self.targets:
+            by_port.setdefault(target.port, []).append(target.host)
+        self._port_hosts: dict[int, tuple[str, ...]] = {
+            port: _resolve_loopback_candidates(hosts) for port, hosts in sorted(by_port.items())
+        }
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._servers: list[asyncio.AbstractServer] = []
         self._client_tasks: set[asyncio.Task[Any]] = set()
@@ -948,17 +966,27 @@ class LocalGatewayRelay:
                 with suppress(OSError):
                     writer.write_eof()
 
+    async def _open_upstream(
+        self, hosts: Sequence[str], port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        last_exc: OSError | None = None
+        for host in hosts:
+            try:
+                return await asyncio.open_connection(host, port)
+            except OSError as exc:
+                last_exc = exc
+        raise last_exc or OSError(f"failed to connect to loopback gateway port {port}")
+
     async def _handle_client(
         self,
-        target: LocalGatewayTarget,
+        hosts: tuple[str, ...],
+        port: int,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
         upstream_writer: asyncio.StreamWriter | None = None
         try:
-            upstream_reader, upstream_writer = await asyncio.open_connection(
-                target.host, target.port
-            )
+            upstream_reader, upstream_writer = await self._open_upstream(hosts, port)
             await asyncio.gather(
                 self._pump(reader, upstream_writer),
                 self._pump(upstream_reader, writer),
@@ -982,23 +1010,24 @@ class LocalGatewayRelay:
         os.chmod(temp_dir.name, 0o755)
         self._temp_dir = temp_dir
         try:
-            for target in self.targets:
-                sock_path = self.socket_path_for(target.port)
+            for port, hosts in self._port_hosts.items():
+                sock_path = self.socket_path_for(port)
 
                 def _make_handler(
-                    t: LocalGatewayTarget,
+                    h: tuple[str, ...],
+                    p: int,
                 ) -> Callable[[asyncio.StreamReader, asyncio.StreamWriter], None]:
                     def _on_connect(
                         r: asyncio.StreamReader, w: asyncio.StreamWriter
                     ) -> None:
-                        task = asyncio.create_task(self._handle_client(t, r, w))
+                        task = asyncio.create_task(self._handle_client(h, p, r, w))
                         self._client_tasks.add(task)
                         task.add_done_callback(self._client_tasks.discard)
 
                     return _on_connect
 
                 server = await asyncio.start_unix_server(
-                    _make_handler(target), path=str(sock_path)
+                    _make_handler(hosts, port), path=str(sock_path)
                 )
                 os.chmod(sock_path, 0o666)
                 self._servers.append(server)
@@ -1043,6 +1072,7 @@ def build_gateway_relay_command(
     node_bin_dir: str = DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH,
     ready_file: str = "/tmp/olympus-gateway-relay.ready",
     log_file: str = "/tmp/olympus-gateway-relay.log",
+    pid_file: str = DEFAULT_GATEWAY_RELAY_PID_FILE,
 ) -> str:
     """Build an in-container detached loopback TCP->UDS bridge for allowlisted gateway ports."""
     ports = sorted({target.port for target in targets})
@@ -1051,6 +1081,7 @@ def build_gateway_relay_command(
     q_node_dir = shlex.quote(node_bin_dir)
     q_ready = shlex.quote(ready_file)
     q_log = shlex.quote(log_file)
+    q_pid = shlex.quote(pid_file)
     py_relay = "\n".join(
         [
             "import os, socket, sys, threading",
@@ -1194,6 +1225,7 @@ def build_gateway_relay_command(
             "  exit 1",
             "fi",
             "RELAY_PID=$!",
+            f'printf "%s\\n" "$RELAY_PID" > {q_pid}',
             "i=0",
             'while [ "$i" -lt 100 ]; do',
             f'  if [ -f {q_ready} ]; then',
@@ -1447,6 +1479,7 @@ class StallProbeSnapshot:
     db_event_count: int = 0
     error_signature: str = ""
     error_sample: str = ""
+    head_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -1492,10 +1525,13 @@ class StallMonitor:
                 checks_performed=self._checks_performed,
             )
 
+        head_changed = bool(
+            prev.head_sha and snapshot.head_sha and snapshot.head_sha != prev.head_sha
+        )
         if prev.workspace_digest == "":
-            workspace_changed = snapshot.workspace_dirty
+            workspace_changed = snapshot.workspace_dirty or head_changed
         else:
-            workspace_changed = snapshot.workspace_digest != prev.workspace_digest
+            workspace_changed = (snapshot.workspace_digest != prev.workspace_digest) or head_changed
         output_grew = snapshot.output_bytes > prev.output_bytes
         db_progressed = snapshot.db_event_count > prev.db_event_count
         self._last_snapshot = snapshot
@@ -1566,20 +1602,32 @@ def build_stall_probe_command(
     *,
     events_path: str | None = None,
     db_path: str | None = None,
+    events_offset: int = 0,
+    db_offset: int = 0,
 ) -> str:
-    """Build a lightweight in-container progress probe (workspace + events + db)."""
+    """Build a lightweight in-container progress probe (workspace + delta events + db)."""
     q_ws = shlex.quote(workspace)
     q_events = shlex.quote(events_path or "")
     q_db = shlex.quote(db_path or "")
+    q_ev_off = shlex.quote(str(max(0, int(events_offset))))
+    q_db_off = shlex.quote(str(max(0, int(db_offset))))
     py_script = "\n".join(
         [
             "import hashlib, json, os, sqlite3, subprocess, sys",
             "ws, events_path, db_path = sys.argv[1], sys.argv[2], sys.argv[3]",
+            "events_offset, db_offset = int(sys.argv[4]), int(sys.argv[5])",
             "h = hashlib.sha256()",
             "dirty = False",
+            "head_sha = ''",
             "try:",
+            "    hd = subprocess.run("
+            "['git', '-c', f'safe.directory={ws}', 'rev-parse', '--verify', 'HEAD^{commit}'], "
+            "cwd=ws, capture_output=True, text=True, timeout=10)",
+            "    head_sha = (hd.stdout or '').strip()",
+            "    h.update(head_sha.encode('utf-8', 'replace'))",
+            "    h.update(b'\\0')",
             "    st = subprocess.run("
-            "['git', '-c', f'safe.directory={ws}', 'status', '--porcelain'], "
+            "['git', '-c', f'safe.directory={ws}', 'status', '--porcelain', '-uall'], "
             "cwd=ws, capture_output=True, text=True, timeout=10)",
             "    status_out = st.stdout or ''",
             "    dirty = bool(status_out.strip())",
@@ -1591,10 +1639,11 @@ def build_stall_probe_command(
             "    h.update(df.stdout or b'')",
             "    h.update(b'\\0')",
             "    untracked = ["
-            "line[3:] for line in status_out.splitlines() if line.startswith('?? ')][:200]",
+            "line[3:] for line in status_out.splitlines() if line.startswith('?? ')][:400]",
             "    for rel in sorted(untracked):",
-            "        full = os.path.join(ws, rel)",
-            "        h.update(rel.encode('utf-8', 'replace'))",
+            "        rel_clean = rel.strip('\"')",
+            "        full = os.path.join(ws, rel_clean)",
+            "        h.update(rel_clean.encode('utf-8', 'replace'))",
             "        try:",
             "            info = os.stat(full)",
             "            h.update(f':{info.st_size}:{info.st_mtime_ns}:'.encode())",
@@ -1610,36 +1659,44 @@ def build_stall_probe_command(
             "if events_path and os.path.isfile(events_path):",
             "    try:",
             "        events_bytes = os.path.getsize(events_path)",
-            "        with open(events_path, 'rb') as fh:",
-            "            if events_bytes > 4096:",
-            "                fh.seek(events_bytes - 4096)",
-            "            events_tail = fh.read().decode('utf-8', 'replace')",
+            "        if events_bytes > events_offset:",
+            "            start_pos = max(events_offset, events_bytes - 4096)",
+            "            with open(events_path, 'rb') as fh:",
+            "                fh.seek(start_pos)",
+            "                events_tail = fh.read(events_bytes - start_pos)"
+            ".decode('utf-8', 'replace')",
             "    except OSError:",
             "        pass",
             "db_events = 0",
+            "db_cursor = 0",
             "db_error_tail = ''",
             "if db_path and os.path.isfile(db_path):",
             "    try:",
             "        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=2.0)",
             "        cur = conn.cursor()",
-            "        row = cur.execute('SELECT COUNT(*) FROM events').fetchone()",
+            "        row = cur.execute("
+            "'SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM events'"
+            ").fetchone()",
             "        db_events = int(row[0] or 0) if row else 0",
-            "        rows = cur.execute("
-            "'SELECT event_type, payload_json FROM events ORDER BY id DESC LIMIT 5'"
+            "        db_cursor = int(row[1] or 0) if row else 0",
+            "        if db_cursor > db_offset:",
+            "            rows = cur.execute("
+            "'SELECT event_type, payload_json FROM events "
+            "WHERE rowid > ? ORDER BY rowid DESC LIMIT 10', (db_offset,)"
             ").fetchall()",
+            "            parts = [f'{et} {pl or \"\"}' for et, pl in reversed(rows)]",
+            "            db_error_tail = '\\n'.join(parts)[-2048:]",
             "        conn.close()",
-            "        parts = []",
-            "        for etype, payload in reversed(rows):",
-            "            parts.append(f'{etype} {payload or \"\"}')",
-            "        db_error_tail = '\\n'.join(parts)[-2048:]",
             "    except Exception:",
             "        pass",
             "out = {",
             "    'workspace_digest': h.hexdigest(),",
             "    'workspace_dirty': dirty,",
+            "    'head_sha': head_sha,",
             "    'events_bytes': events_bytes,",
             "    'events_tail': events_tail,",
             "    'db_event_count': db_events,",
+            "    'db_cursor': db_cursor,",
             "    'db_error_tail': db_error_tail,",
             "}",
             "print('OLYMPUS_STALL_PROBE=' + json.dumps(out, ensure_ascii=True))",
@@ -1657,21 +1714,26 @@ def build_stall_probe_command(
             "  fi",
             "done",
             'if [ -n "$PY" ]; then',
-            f'  "$PY" - {q_ws} {q_events} {q_db} <<\'OLYMPUS_STALL_PROBE_EOF\'',
+            f'  "$PY" - {q_ws} {q_events} {q_db} {q_ev_off} {q_db_off} '
+            "<<'OLYMPUS_STALL_PROBE_EOF'",
             py_script,
             "OLYMPUS_STALL_PROBE_EOF",
             "  exit $?",
             "fi",
             f"cd {q_ws} 2>/dev/null || exit 1",
-            'ST=$(git -c safe.directory="$PWD" status --porcelain 2>/dev/null || true)',
+            'HD=$(git -c safe.directory="$PWD" rev-parse --verify HEAD^{commit} '
+            "2>/dev/null || true)",
+            'ST=$(git -c safe.directory="$PWD" status --porcelain -uall 2>/dev/null || true)',
             'DIRTY=false; [ -n "$ST" ] && DIRTY=true',
-            'DIGEST=$(printf "%s" "$ST" | (sha256sum 2>/dev/null || cksum) | awk \'{print $1}\')',
+            'DIGEST=$(printf "%s\\n%s" "$HD" "$ST" '
+            "| (sha256sum 2>/dev/null || cksum) | awk '{print $1}')",
             "EV_BYTES=0",
             f"if [ -n {q_events} ] && [ -f {q_events} ]; then "
             f'EV_BYTES=$(wc -c < {q_events} | tr -d " "); fi',
             'printf \'OLYMPUS_STALL_PROBE={"workspace_digest":"%s","workspace_dirty":%s,'
-            '"events_bytes":%s,"events_tail":"","db_event_count":0,"db_error_tail":""}\\n\' '
-            '"$DIGEST" "$DIRTY" "$EV_BYTES"',
+            '"head_sha":"%s","events_bytes":%s,"events_tail":"",'
+            '"db_event_count":0,"db_cursor":0,"db_error_tail":""}\\n\' '
+            '"$DIGEST" "$DIRTY" "$HD" "$EV_BYTES"',
         ]
     )
 
@@ -3156,37 +3218,116 @@ def parse_pure_pi_jsonl(
     )
 
 
-def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> str:
-    """Terminate and wait for a timed-out in-container process group (POSIX/dash-safe)."""
+def build_terminate_pgid_command(
+    pgid_file: str = DEFAULT_AGENT_PGID_FILE,
+    *,
+    run_token: str | None = None,
+    exclude_pid_file: str = DEFAULT_GATEWAY_RELAY_PID_FILE,
+) -> str:
+    """Terminate and wait for an in-container agent process tree (including detached sessions)."""
     quoted = shlex.quote(pgid_file)
+    q_token = shlex.quote(run_token or "")
+    q_exclude = shlex.quote(exclude_pid_file)
     py_script = "\n".join(
         [
             "import errno, os, signal, sys, time",
-            "path = sys.argv[1]",
-            "if not os.path.exists(path):",
-            "    print('TERMINATED_NO_PGID')",
+            "path, run_token, exclude_path = sys.argv[1], sys.argv[2], sys.argv[3]",
+            "pgid = 0",
+            "if os.path.exists(path):",
+            "    raw = ''.join(ch for ch in open(path, encoding='utf-8').read() if ch.isdigit())",
+            "    if raw:",
+            "        pgid = int(raw)",
+            "if pgid <= 0 and not run_token:",
+            "    print('TERMINATED_NO_PGID' if not os.path.exists(path) "
+            "else 'TERMINATED_EMPTY_PGID')",
             "    raise SystemExit(0)",
-            "raw = ''.join(ch for ch in open(path, encoding='utf-8').read() if ch.isdigit())",
-            "if not raw:",
-            "    print('TERMINATED_EMPTY_PGID')",
-            "    raise SystemExit(0)",
-            "pgid = int(raw)",
-            "def _alive(gid):",
-            "    if os.path.isdir('/proc'):",
-            "        for name in os.listdir('/proc'):",
-            "            if not name.isdigit():",
+            "exclude_pids = {1}",
+            "if exclude_path and os.path.exists(exclude_path):",
+            "    try:",
+            "        ex_raw = ''.join(ch for ch in open(exclude_path, encoding='utf-8').read() "
+            "if ch.isdigit())",
+            "        if ex_raw:",
+            "            exclude_pids.add(int(ex_raw))",
+            "    except OSError:",
+            "        pass",
+            "def _read_proc_table():",
+            "    table = {}",
+            "    if not os.path.isdir('/proc'):",
+            "        return table",
+            "    for name in os.listdir('/proc'):",
+            "        if not name.isdigit():",
+            "            continue",
+            "        pid = int(name)",
+            "        try:",
+            "            stat_txt = open(f'/proc/{name}/stat', encoding='utf-8').read()",
+            "            rparen = stat_txt.rfind(')')",
+            "            fields = stat_txt[rparen + 2 :].split()",
+            "            state = fields[0]",
+            "            ppid = int(fields[1])",
+            "            pgrp = int(fields[2])",
+            "            sid = int(fields[3])",
+            "            table[pid] = (state, ppid, pgrp, sid)",
+            "        except (OSError, IndexError, ValueError):",
+            "            continue",
+            "    return table",
+            "def _self_ancestors(table):",
+            "    anc = set()",
+            "    cur = os.getpid()",
+            "    while cur > 1 and cur not in anc:",
+            "        anc.add(cur)",
+            "        entry = table.get(cur)",
+            "        if not entry:",
+            "            break",
+            "        cur = entry[1]",
+            "    return anc",
+            "token_bytes = (f'OLYMPUS_AGENT_RUN_TOKEN={run_token}'.encode('utf-8') "
+            "if run_token else b'')",
+            "def _has_token(pid):",
+            "    if not token_bytes:",
+            "        return False",
+            "    try:",
+            "        env_raw = open(f'/proc/{pid}/environ', 'rb').read()",
+            "        return token_bytes in env_raw.split(b'\\0')",
+            "    except OSError:",
+            "        return False",
+            "known_pids = set()",
+            "known_pgids = set()",
+            "if pgid > 1:",
+            "    known_pids.add(pgid)",
+            "    known_pgids.add(pgid)",
+            "def _discover_targets(table):",
+            "    protected_pids = exclude_pids | _self_ancestors(table)",
+            "    protected_pgids = {1}",
+            "    for pp in protected_pids:",
+            "        if pp in table:",
+            "            protected_pgids.add(table[pp][2])",
+            "    seeds = set()",
+            "    for pid, (state, ppid, pgrp, sid) in table.items():",
+            "        if pid in protected_pids or state in ('Z', 'X', 'x'):",
+            "            continue",
+            "        if pid in known_pids or pgrp in known_pgids or (pgid > 1 and sid == pgid):",
+            "            seeds.add(pid)",
+            "        elif _has_token(pid):",
+            "            seeds.add(pid)",
+            "    changed = True",
+            "    while changed:",
+            "        changed = False",
+            "        for pid, (state, ppid, pgrp, sid) in table.items():",
+            "            if pid in seeds or pid in protected_pids or state in ('Z', 'X', 'x'):",
             "                continue",
-            "            try:",
-            "                stat = open(f'/proc/{name}/stat', encoding='utf-8').read()",
-            "                rparen = stat.rfind(')')",
-            "                fields = stat[rparen + 2 :].split()",
-            "                state = fields[0]",
-            "                proc_pgrp = int(fields[2])",
-            "                if (int(name) == gid or proc_pgrp == gid) "
-            "and state not in ('Z', 'X', 'x'):",
-            "                    return True",
-            "            except OSError:",
-            "                continue",
+            "            if ppid in seeds:",
+            "                seeds.add(pid)",
+            "                changed = True",
+            "    known_pids.update(seeds)",
+            "    pgids = set()",
+            "    for pid in seeds:",
+            "        entry = table.get(pid)",
+            "        if entry and entry[2] > 1 and entry[2] not in protected_pgids:",
+            "            pgids.add(entry[2])",
+            "            known_pgids.add(entry[2])",
+            "    return seeds, pgids, protected_pids, protected_pgids",
+            "def _alive_without_proc(gid):",
+            "    if gid <= 1:",
             "        return False",
             "    for fn in (os.killpg, os.kill):",
             "        try:",
@@ -3201,16 +3342,39 @@ def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> st
             "                continue",
             "            return True",
             "    return False",
-            "def _signal_all(gid, sig):",
-            "    for fn in (os.killpg, os.kill):",
-            "        try:",
-            "            fn(gid, sig)",
-            "        except OSError:",
-            "            pass",
+            "def _signal_targets(sig):",
+            "    if os.path.isdir('/proc'):",
+            "        table = _read_proc_table()",
+            "        seeds, pgids, protected_pids, protected_pgids = _discover_targets(table)",
+            "        for gid in sorted(pgids | (known_pgids - protected_pgids)):",
+            "            if gid > 1 and gid not in protected_pgids:",
+            "                try:",
+            "                    os.killpg(gid, sig)",
+            "                except OSError:",
+            "                    pass",
+            "        for pid in sorted(seeds | (known_pids - protected_pids)):",
+            "            if pid > 1 and pid not in protected_pids:",
+            "                try:",
+            "                    os.kill(pid, sig)",
+            "                except OSError:",
+            "                    pass",
+            "        return",
+            "    if pgid > 1:",
+            "        for fn in (os.killpg, os.kill):",
+            "            try:",
+            "                fn(pgid, sig)",
+            "            except OSError:",
+            "                pass",
+            "def _any_alive():",
+            "    if os.path.isdir('/proc'):",
+            "        table = _read_proc_table()",
+            "        seeds, _, _, _ = _discover_targets(table)",
+            "        return bool(seeds)",
+            "    return _alive_without_proc(pgid)",
             "for sig in (signal.SIGTERM, signal.SIGKILL):",
-            "    _signal_all(pgid, sig)",
+            "    _signal_targets(sig)",
             "    for _ in range(10):",
-            "        if not _alive(pgid):",
+            "        if not _any_alive():",
             "            print('TERMINATED')",
             "            raise SystemExit(0)",
             "        time.sleep(0.2)",
@@ -3221,9 +3385,15 @@ def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> st
     return "\n".join(
         [
             "set +e",
-            'PY=$(command -v python3 || command -v python || true)',
+            "PY=''",
+            "for _cand in python3 python /opt/olympus/venv/bin/python "
+            "/tmp/olympus-venv/bin/python; do",
+            '  if command -v "$_cand" >/dev/null 2>&1 || [ -x "$_cand" ]; then',
+            '    PY="$_cand"; break',
+            "  fi",
+            "done",
             'if [ -n "$PY" ]; then',
-            f'  "$PY" - {quoted} <<\'OLYMPUS_TERM_PGID_EOF\'',
+            f'  "$PY" - {quoted} {q_token} {q_exclude} <<\'OLYMPUS_TERM_PGID_EOF\'',
             py_script,
             "OLYMPUS_TERM_PGID_EOF",
             "  exit $?",
@@ -4301,15 +4471,18 @@ class DockerWorkflowEvaluator:
         exec_timeout: float | None,
         events_path: str | None = None,
         db_path: str | None = None,
+        base_sha: str = "",
     ) -> tuple[CmdResult, float, bool, bool, str, bool]:
         """Run an in-container agent command with optional progress-based stall detection."""
         stall_cfg = self._stall_config()
         live_state = _LiveStreamState()
+        run_token = f"olympus-run-{uuid.uuid4().hex}"
+        tagged_cmd = f"export OLYMPUS_AGENT_RUN_TOKEN={shlex.quote(run_token)}\n{cmd}"
         agent_start = time.monotonic()
 
         if not stall_cfg.enabled:
             agent_res = await container.exec(
-                cmd,
+                tagged_cmd,
                 timeout=exec_timeout,
                 cwd=workspace,
                 shell="/bin/bash",
@@ -4323,7 +4496,9 @@ class DockerWorkflowEvaluator:
             termination_confirmed = True
             if timed_out:
                 term_res = await container.exec(
-                    build_terminate_pgid_command(DEFAULT_AGENT_PGID_FILE),
+                    build_terminate_pgid_command(
+                        DEFAULT_AGENT_PGID_FILE, run_token=run_token
+                    ),
                     timeout=30,
                     shell="/bin/sh",
                 )
@@ -4337,11 +4512,12 @@ class DockerWorkflowEvaluator:
             workspace_dirty=False,
             output_bytes=0,
             db_event_count=0,
+            head_sha=base_sha,
         )
         monitor = StallMonitor(stall_cfg, start_time=agent_start, baseline=baseline)
         agent_task = asyncio.create_task(
             container.exec_monitored(
-                cmd,
+                tagged_cmd,
                 timeout=exec_timeout,
                 cwd=workspace,
                 shell="/bin/bash",
@@ -4353,6 +4529,7 @@ class DockerWorkflowEvaluator:
         termination_confirmed = True
         prev_events_bytes = 0
         prev_db_events = 0
+        prev_db_cursor = 0
 
         try:
             while not agent_task.done():
@@ -4364,6 +4541,8 @@ class DockerWorkflowEvaluator:
                         workspace,
                         events_path=events_path,
                         db_path=db_path,
+                        events_offset=prev_events_bytes,
+                        db_offset=prev_db_cursor,
                     ),
                     timeout=30,
                     cwd=workspace,
@@ -4383,6 +4562,7 @@ class DockerWorkflowEvaluator:
                 live_bytes, live_delta = live_state.consume_delta()
                 events_bytes = int(parsed_probe.get("events_bytes") or 0)
                 db_events = int(parsed_probe.get("db_event_count") or 0)
+                db_cursor = int(parsed_probe.get("db_cursor") or db_events)
                 total_output_bytes = live_bytes + events_bytes
 
                 error_sources: list[str] = []
@@ -4392,12 +4572,13 @@ class DockerWorkflowEvaluator:
                     ev_tail = str(parsed_probe.get("events_tail") or "")
                     if ev_tail:
                         error_sources.append(ev_tail)
-                if db_events > prev_db_events:
+                if db_cursor > prev_db_cursor or db_events > prev_db_events:
                     db_tail = str(parsed_probe.get("db_error_tail") or "")
                     if db_tail:
                         error_sources.append(db_tail)
-                prev_events_bytes = events_bytes
-                prev_db_events = db_events
+                prev_events_bytes = max(prev_events_bytes, events_bytes)
+                prev_db_events = max(prev_db_events, db_events)
+                prev_db_cursor = max(prev_db_cursor, db_cursor)
 
                 error_sig, error_sample = (
                     extract_error_signature("\n".join(error_sources))
@@ -4411,14 +4592,17 @@ class DockerWorkflowEvaluator:
                     db_event_count=db_events,
                     error_signature=error_sig,
                     error_sample=error_sample,
+                    head_sha=str(parsed_probe.get("head_sha") or ""),
                 )
                 decision = monitor.observe(snapshot, now=time.monotonic())
                 if decision.stalled:
                     stalled = True
                     stall_reason = decision.reason
-                    log.warning("Agent stalled (%s); terminating process group", stall_reason)
+                    log.warning("Agent stalled (%s); terminating process tree", stall_reason)
                     term_res = await container.exec(
-                        build_terminate_pgid_command(DEFAULT_AGENT_PGID_FILE),
+                        build_terminate_pgid_command(
+                            DEFAULT_AGENT_PGID_FILE, run_token=run_token
+                        ),
                         timeout=30,
                         shell="/bin/sh",
                     )
@@ -4468,7 +4652,7 @@ class DockerWorkflowEvaluator:
         )
         if timed_out:
             term_res = await container.exec(
-                build_terminate_pgid_command(DEFAULT_AGENT_PGID_FILE),
+                build_terminate_pgid_command(DEFAULT_AGENT_PGID_FILE, run_token=run_token),
                 timeout=30,
                 shell="/bin/sh",
             )
@@ -4489,6 +4673,7 @@ class DockerWorkflowEvaluator:
         pi_bin: str | None,
         agent_timeout: float | None,
         secrets: Sequence[str],
+        base_sha: str = "",
     ) -> _AgentExecutionOutcome:
         session_cmd = build_session_start_command(
             olympus_bin=olympus_bin,
@@ -4515,6 +4700,7 @@ class DockerWorkflowEvaluator:
             workspace=workspace,
             exec_timeout=exec_timeout,
             db_path=db_path,
+            base_sha=base_sha,
         )
 
         _atomic_write_text(
@@ -4602,6 +4788,7 @@ class DockerWorkflowEvaluator:
         agent_timeout: float | None,
         secrets: Sequence[str],
         append_system_prompt_path: str | None = None,
+        base_sha: str = "",
     ) -> _AgentExecutionOutcome:
         pi_cmd = build_pure_pi_command(
             pi_bin=pi_bin,
@@ -4627,6 +4814,7 @@ class DockerWorkflowEvaluator:
             workspace=workspace,
             exec_timeout=exec_timeout,
             events_path=DEFAULT_PURE_PI_EVENTS_PATH,
+            base_sha=base_sha,
         )
 
         events_res = await container.exec(
@@ -5030,6 +5218,7 @@ class DockerWorkflowEvaluator:
                         if pstack_skills_prompt is not None
                         else None
                     ),
+                    base_sha=base_sha,
                 )
             else:
                 outcome = await self._run_olympus_agent(
@@ -5042,6 +5231,7 @@ class DockerWorkflowEvaluator:
                     pi_bin=pi_bin,
                     agent_timeout=agent_timeout,
                     secrets=trial_secrets,
+                    base_sha=base_sha,
                 )
 
             envelope = outcome.envelope

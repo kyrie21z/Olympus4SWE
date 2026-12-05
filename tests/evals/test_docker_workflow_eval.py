@@ -3486,9 +3486,10 @@ def test_network_isolation_gateway_discovery_uds_relay_and_proxy_blocking(
     )
     assert targets == (
         LocalGatewayTarget("127.0.0.1", 8788),
-        LocalGatewayTarget("127.0.0.1", 8789),
         LocalGatewayTarget("127.0.0.1", 8790),
-        LocalGatewayTarget("127.0.0.1", 8791),
+        LocalGatewayTarget("::1", 8788),
+        LocalGatewayTarget("localhost", 8789),
+        LocalGatewayTarget("localhost", 8791),
     )
     assert remotes == ("https://api.openai.com:443",)
 
@@ -4001,3 +4002,367 @@ def test_stall_detection_end_to_end_olympus_and_pure_pi_scorecard_and_cli(
                 "70000",
             ]
         )
+
+
+def test_codex_r1_p1_regressions_detached_kill_workspace_db_pi_recovery_and_ipv6_relay(
+    tmp_path: Path,
+) -> None:
+    import os
+    import socket
+    import sqlite3
+    import sys
+    import time
+
+    # P1-1: build_terminate_pgid_command kills start_new_session=True detached children
+    # while leaving an excluded PID (e.g. gateway relay) untouched.
+    pgid_file = tmp_path / "agent.pgid"
+    child_pid_file = tmp_path / "detached_child.pid"
+    relay_pid_file = tmp_path / "relay.pid"
+    run_token = "olympus-test-token-p1-1"
+
+    protected_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    relay_pid_file.write_text(f"{protected_proc.pid}\n", encoding="utf-8")
+    launcher_script = (
+        "import os, subprocess, sys, time\n"
+        f"open({str(pgid_file)!r}, 'w').write(str(os.getpid()) + '\\n')\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "start_new_session=True)\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(child.pid) + '\\n')\n"
+        "time.sleep(60)\n"
+    )
+    agent_env = {**os.environ, "OLYMPUS_AGENT_RUN_TOKEN": run_token}
+    agent_proc = subprocess.Popen(
+        [sys.executable, "-c", launcher_script],
+        env=agent_env,
+        start_new_session=True,
+    )
+    detached_pid = 0
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not child_pid_file.is_file():
+            time.sleep(0.05)
+        assert child_pid_file.is_file()
+        detached_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        assert os.getpgid(detached_pid) != os.getpgid(agent_proc.pid)
+
+        term_cmd = build_terminate_pgid_command(
+            str(pgid_file),
+            run_token=run_token,
+            exclude_pid_file=str(relay_pid_file),
+        )
+        term_res = subprocess.run(
+            ["/bin/sh", "-c", term_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert term_res.returncode == 0
+        assert "TERMINATED" in term_res.stdout
+        agent_proc.wait(timeout=5)
+        with pytest.raises(ProcessLookupError):
+            os.kill(detached_pid, 0)
+        assert protected_proc.poll() is None
+    finally:
+        for proc in (agent_proc, protected_proc):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        if detached_pid > 1:
+            from contextlib import suppress
+
+            with suppress(ProcessLookupError):
+                os.kill(detached_pid, 9)
+
+    # P1-2: Stall probe tracks untracked subdirectory edits AND clean commits (HEAD changes).
+    repo = tmp_path / "ws_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Eval"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "e@x.com"], cwd=repo, check=True, capture_output=True
+    )
+    (repo / "base.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    sub = repo / "new_pkg"
+    sub.mkdir()
+    (sub / "mod.py").write_text("v = 1\n", encoding="utf-8")
+    s_dir1 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    (sub / "mod.py").write_text("v = 2\n", encoding="utf-8")
+    s_dir2 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_dir1 is not None and s_dir2 is not None
+    assert s_dir1["workspace_digest"] != s_dir2["workspace_digest"]
+
+    # Committing restores clean tree, yet head_sha & workspace_digest advance.
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "agent commit"], cwd=repo, check=True, capture_output=True
+    )
+    s_clean_commit = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_clean_commit is not None
+    assert s_clean_commit["workspace_dirty"] is False
+    assert s_clean_commit["head_sha"] != base_sha
+    mon_commit = StallMonitor(
+        StallDetectionConfig(check_interval_sec=600.0, idle_threshold_sec=600.0),
+        start_time=0.0,
+        baseline=StallProbeSnapshot(
+            workspace_digest="",
+            workspace_dirty=False,
+            output_bytes=0,
+            db_event_count=0,
+            head_sha=base_sha,
+        ),
+    )
+    dec_commit = mon_commit.observe(
+        StallProbeSnapshot(
+            workspace_digest=s_clean_commit["workspace_digest"],
+            workspace_dirty=False,
+            output_bytes=0,
+            db_event_count=0,
+            head_sha=s_clean_commit["head_sha"],
+        ),
+        now=600.0,
+    )
+    assert dec_commit.stalled is False
+
+    # P1-3: Olympus DB probe uses real events schema (PRIMARY KEY (run_id, event_seq), no id col)
+    # and reads only newly inserted rows after db_offset.
+    db_file = tmp_path / "olympus.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute(
+        "CREATE TABLE events ("
+        "run_id TEXT NOT NULL, event_seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE, "
+        "stage TEXT NOT NULL, event_type TEXT NOT NULL, actor TEXT NOT NULL, "
+        "payload_json TEXT NOT NULL, state_revision INTEGER NOT NULL, created_at TEXT NOT NULL, "
+        "PRIMARY KEY (run_id, event_seq))"
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "r1",
+            1,
+            "e1",
+            "orchestrate",
+            "node.failed",
+            "worker",
+            '{"error":"RateLimitError: 429"}',
+            1,
+            "2026-12-05T00:00:00Z",
+        ),
+    )
+    conn.commit()
+    db_p1 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(str(repo), db_path=str(db_file), db_offset=0),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert db_p1 is not None
+    assert db_p1["db_event_count"] == 1
+    assert db_p1["db_cursor"] == 1
+    assert "RateLimitError: 429" in db_p1["db_error_tail"]
+
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "r1",
+            2,
+            "e2",
+            "orchestrate",
+            "node.completed",
+            "worker",
+            '{"status":"ok"}',
+            2,
+            "2026-12-05T00:05:00Z",
+        ),
+    )
+    conn.commit()
+    conn.close()
+    db_p2 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo), db_path=str(db_file), db_offset=db_p1["db_cursor"]
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert db_p2 is not None
+    assert db_p2["db_event_count"] == 2
+    assert db_p2["db_cursor"] == 2
+    assert "RateLimitError" not in db_p2["db_error_tail"]
+    assert "node.completed" in db_p2["db_error_tail"]
+
+    # P1-4: Pi recovery after prior error reads strictly delta bytes and refreshes idle timer.
+    events_file = tmp_path / "pi-events.jsonl"
+    err_evt = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "HTTP 429 transient",
+            },
+        }
+    )
+    events_file.write_text(err_evt + "\n", encoding="utf-8")
+    ev_p1 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo), events_path=str(events_file), events_offset=0
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert ev_p1 is not None
+    sig1, sample1 = extract_error_signature(ev_p1["events_tail"])
+    assert sig1
+
+    ok_evt = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "Recovered and running tests."}],
+            },
+        }
+    )
+    with events_file.open("a", encoding="utf-8") as fh:
+        fh.write(ok_evt + "\n")
+    ev_p2 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo),
+                    events_path=str(events_file),
+                    events_offset=ev_p1["events_bytes"],
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert ev_p2 is not None
+    sig2, sample2 = extract_error_signature(ev_p2["events_tail"])
+    assert sig2 == ""
+
+    mon_pi = StallMonitor(
+        StallDetectionConfig(check_interval_sec=600.0, idle_threshold_sec=600.0),
+        start_time=0.0,
+        baseline=StallProbeSnapshot("", False, 0, 0, head_sha=s_clean_commit["head_sha"]),
+    )
+    d_err = mon_pi.observe(
+        StallProbeSnapshot(
+            ev_p1["workspace_digest"],
+            False,
+            ev_p1["events_bytes"],
+            0,
+            sig1,
+            sample1,
+            head_sha=ev_p1["head_sha"],
+        ),
+        now=600.0,
+    )
+    d_rec = mon_pi.observe(
+        StallProbeSnapshot(
+            ev_p2["workspace_digest"],
+            False,
+            ev_p2["events_bytes"],
+            0,
+            sig2,
+            sample2,
+            head_sha=ev_p2["head_sha"],
+        ),
+        now=1200.0,
+    )
+    assert d_err.stalled is False
+    assert d_rec.stalled is False
+    assert d_rec.idle_sec == 0.0
+
+    # P1-5: IPv6-only loopback gateway (::1) is relayed over UDS without rewriting to 127.0.0.1.
+    ipv6_supported = socket.has_ipv6
+    if ipv6_supported:
+        async def _exercise_ipv6_relay() -> None:
+            async def _echo6(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+                data = await r.read(1024)
+                w.write(b"GW6:" + data)
+                await w.drain()
+                w.close()
+                await w.wait_closed()
+
+            try:
+                srv6 = await asyncio.start_server(_echo6, "::1", 0)
+            except OSError:
+                return
+            port6 = int(srv6.sockets[0].getsockname()[1])
+            try:
+                async with LocalGatewayRelay([LocalGatewayTarget("::1", port6)]) as relay:
+                    r, w = await asyncio.open_unix_connection(str(relay.socket_path_for(port6)))
+                    w.write(b"ping6")
+                    await w.drain()
+                    if w.can_write_eof():
+                        w.write_eof()
+                    reply = await r.read(1024)
+                    w.close()
+                    await w.wait_closed()
+                    assert reply == b"GW6:ping6"
+            finally:
+                srv6.close()
+                await srv6.wait_closed()
+
+        asyncio.run(_exercise_ipv6_relay())

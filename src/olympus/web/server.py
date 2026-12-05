@@ -25,7 +25,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import olympus.web.acceptance as delivery_review
-from olympus.core.contracts import ApprovalTarget, new_id
+from olympus.core.contracts import ApprovalTarget, DissentDispositionRecord, new_id
 from olympus.core.control import RunControl, has_unfulfilled_revision
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.loader import load_workflow
@@ -1069,6 +1069,84 @@ class AriadneApp:
                 sync=sync_flag,
                 actor=actor,
             )
+        elif action in ("ask_and_repair", "dispose_dissent", "select_direction", "add_option"):
+            cmd_payload = {
+                key: value
+                for key, value in body.items()
+                if key not in ("operation_id", "actor", "expected_state_revision", "target_hash")
+                and not (key == "auto_advance" and auto_advance)
+                and not (key == "sync" and not sync_flag)
+            }
+            with self._retry_lock_for(operation_id):
+                replay = self.store.lookup_command(
+                    operation_id=operation_id,
+                    run_id=run_id,
+                    action=action,
+                    payload=cmd_payload,
+                )
+                if replay is not None:
+                    cmd_result = replay
+                else:
+                    if action == "ask_and_repair":
+                        raw_result = self.supervisor.execute_ask_and_repair(
+                            run_id,
+                            stage=str(body.get("stage") or "design_deliberation"),
+                            target_id=body.get("target_id"),
+                            message=str(body.get("message") or ""),
+                            actor=actor,
+                            expected_revision=expected_rev,
+                        )
+                    elif action == "dispose_dissent":
+                        raw_items = body.get("dispositions") or []
+                        cid = body.get("challenge_id") or body.get("note_id")
+                        if not raw_items and cid:
+                            raw_items = [
+                                {
+                                    "challenge_id": str(cid).strip(),
+                                    "disposition": body.get("disposition"),
+                                    "reason": str(body.get("reason") or "").strip(),
+                                }
+                            ]
+                        raw_disps = [
+                            DissentDispositionRecord.model_validate(item) for item in raw_items
+                        ]
+                        raw_result = self.supervisor.execute_dispose_dissent(
+                            run_id,
+                            dispositions=raw_disps,
+                            actor=actor,
+                            expected_revision=expected_rev,
+                        )
+                    elif action == "select_direction":
+                        raw_disps = [
+                            DissentDispositionRecord.model_validate(item)
+                            for item in (body.get("dissent_dispositions") or [])
+                        ]
+                        raw_result = self.supervisor.execute_select_direction(
+                            run_id,
+                            selected_option_id=str(body.get("selected_option_id") or ""),
+                            absorbed_points=list(body.get("absorbed_points") or []),
+                            instructions=str(body.get("instructions") or ""),
+                            dissent_dispositions=raw_disps,
+                            actor=actor,
+                            expected_revision=expected_rev,
+                        )
+                    else:
+                        raw_result = self.supervisor.execute_add_option(
+                            run_id,
+                            constraint_description=str(body.get("constraint_description") or ""),
+                            option_id=body.get("option_id"),
+                            actor=actor,
+                            expected_revision=expected_rev,
+                        )
+                    cmd_result = self.store.apply_idempotent_command(
+                        operation_id=operation_id,
+                        run_id=run_id,
+                        actor=actor,
+                        action=action,
+                        expected_state_revision=None,
+                        payload=cmd_payload,
+                        handler=lambda _conn, _rev: raw_result,
+                    )
         else:
             raise ValueError(f"Unsupported HITL action: {action}")
 
@@ -1079,6 +1157,7 @@ class AriadneApp:
                 "approve_spec",
                 "approve_design",
                 "approve_plan",
+                "select_direction",
                 "promote_to_execute",
                 "retry_task",
                 "resume",

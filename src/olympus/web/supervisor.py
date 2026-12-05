@@ -10,8 +10,15 @@ from pathlib import Path
 from typing import Any
 
 import olympus.harness.activity as activity
-from olympus.core.contracts import ApprovalTarget, GoalSpec, HillclimbConfig, RunStatus
-from olympus.core.control import has_unfulfilled_revision, latest_revision_event_seq
+from olympus.core.contracts import (
+    ApprovalTarget,
+    DissentDispositionRecord,
+    GoalSpec,
+    HillclimbConfig,
+    RunStatus,
+    new_id,
+)
+from olympus.core.control import RunControl, has_unfulfilled_revision, latest_revision_event_seq
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.graph import (
     GraphPaused,
@@ -39,6 +46,7 @@ from olympus.stages.align import (
     has_pending_resynthesis,
     unconsumed_clarification_notes,
 )
+from olympus.stages.deliberation import DeliberationStage
 
 ProviderBuilder = Callable[..., LLMProvider]
 
@@ -1088,13 +1096,248 @@ class RunSupervisor:
             sync=sync,
         )
 
+    def deliberation_stage(self, run_id: str) -> DeliberationStage:
+        """Construct a read-only Stage 2 DeliberationStage bound to this run's configuration."""
+        snap = self.store.get_run(run_id)
+        recorded = snap.get("execution_drivers")
+        driver_config = (
+            ExecutionDriversConfig.model_validate(recorded)
+            if recorded is not None
+            else ExecutionDriversConfig.resolve()
+        )
+        provider_config = snap.get("provider_config") or {"provider": "mock"}
+        return DeliberationStage(
+            store=self.store,
+            provider=self.resolve_provider(run_id),
+            workspace_root=self.resolve_workspace(run_id),
+            artifacts_root=self.artifacts_root,
+            execution_drivers=driver_config,
+            driver_registry=self.driver_registry,
+            model_provider=lambda model: self._builder({**provider_config, "model": model}),
+        )
+
+    def execute_ask_and_repair(
+        self,
+        run_id: str,
+        *,
+        stage: str,
+        target_id: str | None,
+        message: str,
+        actor: str,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
+        """Run targeted local repair in Stage 1 or Stage 2 without disturbing peer state."""
+        cleaned = message.strip()
+        if not cleaned:
+            raise ValueError("ask_and_repair requires a non-empty 'message'")
+        if stage == "align_deliberation":
+            snap = self.store.get_run(run_id, expected_revision=expected_revision)
+            spec: GoalSpec | None = snap["spec"]
+            if spec is None:
+                raise ValueError(f"Run {run_id} has no GoalSpec to repair.")
+            repair_round_id = new_id("rep")
+            self.store.append_event(
+                run_id=run_id,
+                stage="align_deliberation",
+                event_type="deliberation.human_interjected",
+                actor=actor,
+                payload={
+                    "stage": stage,
+                    "target_id": target_id,
+                    "message": cleaned,
+                    "repair_round_id": repair_round_id,
+                },
+                expected_state_revision=expected_revision,
+            )
+            recorded = snap.get("execution_drivers")
+            driver_cfg = (
+                ExecutionDriversConfig.model_validate(recorded)
+                if recorded is not None
+                else ExecutionDriversConfig.resolve()
+            )
+            provider = self.resolve_provider(run_id)
+            provider_cfg = snap.get("provider_config") or {"provider": "mock"}
+            align = AlignStage(
+                store=self.store,
+                provider=provider,
+                workspace_root=self.resolve_workspace(run_id),
+                trace_dir=self.artifacts_root,
+                execution_drivers=driver_cfg,
+                driver_registry=self.driver_registry,
+                model_provider=lambda model: self._builder({**provider_cfg, "model": model}),
+            )
+            definition = load_workflow(str(snap["workflow_name"]))
+            strict = definition.align_strict_canonical()
+            align.resynthesize_after_clarification(
+                run_id=run_id,
+                raw_goal=self._recorded_raw_input(run_id, str(snap["title"])),
+                constraints=self._recorded_constraints(run_id),
+                extra_feedback=cleaned,
+                strict_canonical=strict,
+            )
+            latest = self.store.get_run(run_id)
+            return {
+                "run_id": run_id,
+                "stage": stage,
+                "target_id": target_id,
+                "repair_round_id": repair_round_id,
+                "state_revision": int(latest["state_revision"]),
+                "status": latest["status"].value,
+            }
+        delib = self.deliberation_stage(run_id)
+        self.store.get_run(run_id, expected_revision=expected_revision)
+        delib.ask_and_repair(
+            run_id,
+            stage=stage,  # type: ignore[arg-type]
+            target_id=target_id,
+            message=cleaned,
+            actor=actor,
+            expected_revision=None,
+        )
+        latest = self.store.get_run(run_id)
+        rep_event = next(
+            (
+                ev for ev in reversed(self.store.list_events(run_id))
+                if ev.event_type == "deliberation.human_interjected"
+            ),
+            None,
+        )
+        return {
+            "run_id": run_id,
+            "stage": stage,
+            "target_id": target_id,
+            "repair_round_id": (rep_event.payload.get("repair_round_id") if rep_event else None),
+            "state_revision": int(latest["state_revision"]),
+            "status": latest["status"].value,
+        }
+
+    def execute_dispose_dissent(
+        self,
+        run_id: str,
+        *,
+        dispositions: list[DissentDispositionRecord],
+        actor: str,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
+        """Dispose Stage 2 challenge dissent or matching Stage 1 minority notes."""
+        snap = self.store.get_run(run_id, expected_revision=expected_revision)
+        delib = self.deliberation_stage(run_id)
+        state = delib.load_state(run_id)
+        stage2_ids = {c.challenge_id for c in state.review.challenges} if state else set()
+        if state is not None and all(rec.challenge_id in stage2_ids for rec in dispositions):
+            delib.dispose_dissent(
+                run_id, dispositions, actor=actor, expected_revision=expected_revision
+            )
+        else:
+            spec: GoalSpec | None = snap["spec"]
+            spec_note_ids = {n.id for n in spec.minority_notes} if spec is not None else set()
+            unknown = [r.challenge_id for r in dispositions if r.challenge_id not in spec_note_ids]
+            if unknown:
+                raise ValueError(f"Unknown challenge_id/note_id: {', '.join(unknown)}")
+            RunControl(self.store).clarify_spec(
+                run_id,
+                answers={},
+                resolutions={r.challenge_id: f"[{r.disposition}] {r.reason}" for r in dispositions},
+                actor=actor,
+                expected_revision=expected_revision,
+            )
+            self.store.append_event(
+                run_id=run_id,
+                stage="align_deliberation",
+                event_type="deliberation.dissent_disposed",
+                actor=actor,
+                payload={"dispositions": [r.model_dump(mode="json") for r in dispositions]},
+            )
+        latest = self.store.get_run(run_id)
+        return {
+            "run_id": run_id,
+            "state_revision": int(latest["state_revision"]),
+            "status": latest["status"].value,
+        }
+
+    def execute_select_direction(
+        self,
+        run_id: str,
+        *,
+        selected_option_id: str,
+        absorbed_points: list[str],
+        instructions: str,
+        dissent_dispositions: list[DissentDispositionRecord],
+        actor: str,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
+        """Validate and persist a Gate 2a DirectionDecision."""
+        decision = self.deliberation_stage(run_id).select_direction(
+            run_id,
+            selected_option_id=selected_option_id,
+            absorbed_points=absorbed_points,
+            instructions=instructions,
+            dissent_dispositions=dissent_dispositions,
+            actor=actor,
+            expected_revision=expected_revision,
+        )
+        latest = self.store.get_run(run_id)
+        return {
+            "run_id": run_id,
+            "decision_id": decision.decision_id,
+            "selected_option_id": decision.selected_option_id,
+            "state_revision": int(latest["state_revision"]),
+            "status": latest["status"].value,
+        }
+
+    def execute_add_option(
+        self,
+        run_id: str,
+        *,
+        constraint_description: str,
+        option_id: str | None,
+        actor: str,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
+        """Append one human-constrained custom option and run cold-start challenge."""
+        self.store.get_run(run_id, expected_revision=expected_revision)
+        updated = self.deliberation_stage(run_id).add_option(
+            run_id,
+            constraint_description=constraint_description,
+            option_id=option_id,
+            actor=actor,
+            expected_revision=None,
+        )
+        latest = self.store.get_run(run_id)
+        return {
+            "run_id": run_id,
+            "option_id": updated.options[-1].option_id,
+            "state_revision": int(latest["state_revision"]),
+            "status": latest["status"].value,
+        }
+
     def resume_node(
         self,
         definition: WorkflowDefinition,
         snap: dict[str, Any],
     ) -> str | None:
-        """Pick the graph entry point implied by the run's confirmed artifacts."""
-        return resolve_resume_node(definition, snap, store=self.store)
+        """Pick the graph entry point implied by confirmed artifacts and Stage 2 state."""
+        resolved = resolve_resume_node(definition, snap, store=self.store)
+        design_node = next((n.name for n in definition.nodes if n.type == "design_spec"), None)
+        delib_node = next(
+            (n.name for n in definition.nodes if n.type == "design_deliberate"), None
+        )
+        dir_gate = next((n.name for n in definition.nodes if n.type == "direction_gate"), None)
+        if (
+            resolved is not None
+            and resolved == design_node
+            and snap.get("spec") is not None
+            and snap.get("design") is None
+            and (delib_node is not None or dir_gate is not None)
+        ):
+            run_id = str(snap["run_id"])
+            state = self.deliberation_stage(run_id).load_state(run_id)
+            spec: GoalSpec = snap["spec"]
+            if state is None or state.spec_hash != spec.content_hash:
+                return delib_node or dir_gate
+            if state.decision is None and dir_gate is not None:
+                return dir_gate
+        return resolved
 
     def _recorded_raw_input_snapshot(self, run_id: str, fallback: str) -> tuple[str, int]:
         events = self.store.list_events(run_id, after_seq=0)

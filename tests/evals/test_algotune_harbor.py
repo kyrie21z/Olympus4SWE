@@ -930,5 +930,3 @@ def test_verifier_zero_pickle_rejects_reduce_payload_and_uses_symmetric_timing(
     rce_report = json.loads(report_path.read_text(encoding="utf-8"))
     assert rce_report["valid"] is False
     assert "Unsupported type for safe IPC serialization" in (rce_report["error"] or "")
-
-

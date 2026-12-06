@@ -64,6 +64,19 @@
   border: 0;
 }
 
+.ag-island[data-editable="true"] .ag-handle.react-flow__handle {
+  opacity: 1;
+  pointer-events: auto;
+  inline-size: var(--space-3);
+  block-size: var(--space-3);
+  border: 1px solid var(--accent);
+  background: var(--surface-raised);
+}
+
+.ag-island[data-editable="true"] .ag-task-card {
+  cursor: grab;
+}
+
 .ag-waves {
   position: absolute;
   inset: 0;

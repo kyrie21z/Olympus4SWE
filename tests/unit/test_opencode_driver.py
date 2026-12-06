@@ -208,8 +208,12 @@ def main() -> int:
         )
         return 0
 
-    if scenario == "multi_step_loop":
-        for idx in range(5):
+    if scenario in ("multi_step_loop", "capped_multi_step_loop"):
+        steps = 5
+        if scenario == "capped_multi_step_loop":
+            config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+            steps = config["agent"]["olympus_turn"]["steps"]
+        for idx in range(steps):
             _emit({"type": "step_start", "sessionID": "ses_3", "part": {"type": "step-start"}})
             _emit(
                 {
@@ -217,7 +221,8 @@ def main() -> int:
                     "sessionID": "ses_3",
                     "part": {
                         "type": "step-finish",
-                        "reason": "tool-calls",
+                        "reason": "stop" if scenario == "capped_multi_step_loop"
+                        and idx == steps - 1 else "tool-calls",
                         "tokens": {
                             "input": 500,
                             "output": 100,
@@ -227,7 +232,8 @@ def main() -> int:
                     },
                 }
             )
-            time.sleep(0.2)
+            if scenario == "multi_step_loop":
+                time.sleep(0.2)
         return 0
 
     if scenario == "single_step_stop":
@@ -845,11 +851,12 @@ def test_opencode_driver_enforces_budget_and_max_steps(
     assert race_ledger.llm_calls_used == 1
     assert race_ledger.llm_calls_reserved == 0
 
-    # Concurrent multi-step turns on max_llm_calls=2 never exceed 2 total calls
+    # Concurrent turns honoring agent.steps consume exactly the two reserved calls.
+    # The uncapped fake above exercises cancellation, which can race tail events.
     race2_dir = tmp_path / "racecap2"
     race2_dir.mkdir(exist_ok=True)
     race2_store, race2_run = _new_store_and_run(race2_dir, max_llm_calls=2)
-    monkeypatch.setenv("FAKE_OC_SCENARIO", "multi_step_loop")
+    monkeypatch.setenv("FAKE_OC_SCENARIO", "capped_multi_step_loop")
     barrier2 = Barrier(2)
     race2_outcomes: list[Any] = []
 
@@ -883,7 +890,8 @@ def test_opencode_driver_enforces_budget_and_max_steps(
     r2_t2.join(timeout=10.0)
     assert len(race2_outcomes) == 2
     race2_ledger = race2_store.get_run(race2_run)["budget_ledger"]
-    assert race2_ledger.llm_calls_used <= 2
+    assert sum(outcome.steps_taken for outcome in race2_outcomes) == 2
+    assert race2_ledger.llm_calls_used == 2
     assert race2_ledger.llm_calls_reserved == 0
 
     # Crashed turn releases its reserved slot cleanly

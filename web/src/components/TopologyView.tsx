@@ -443,7 +443,11 @@ function Swimlanes({ workbench, state, projection }: { workbench: Workbench; sta
   );
 }
 
-export function TopologyView({ workbench, state }: { workbench: Workbench; state: WorkbenchState }) {
+export function TopologyView({ workbench, state, onEditPlan }: {
+  workbench: Workbench;
+  state: WorkbenchState;
+  onEditPlan?: () => void;
+}) {
   const t = useT();
   const projection =
     state.projection && (!state.runId || state.projection.run_id === state.runId)
@@ -508,9 +512,16 @@ export function TopologyView({ workbench, state }: { workbench: Workbench; state
 
       <section className="task-dag-section" id="task-dag-section" aria-labelledby="topology-title" hidden={dagHidden}>
         <header className="view-head">
-          <h2 className="view-title" id="topology-title" tabIndex={-1}>
-            {t("任务依赖图")}
-          </h2>
+          <div className="view-head-meta task-dag-actions">
+            <h2 className="view-title" id="topology-title" tabIndex={-1}>
+              {t("任务依赖图")}
+            </h2>
+            {onEditPlan && (
+              <button className="btn btn-primary" type="button" onClick={onEditPlan}>
+                {t("编辑任务计划")}
+              </button>
+            )}
+          </div>
           <div className="dag-legend" aria-label={t("任务图例")}>
             <span className="legend-item">{t("✓ 已验收")}</span>
             <span className="legend-item">{t("▶ 运行中")}</span>

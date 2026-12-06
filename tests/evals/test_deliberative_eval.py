@@ -593,6 +593,22 @@ def test_adopted_dissent_missing_substantive_terms_cannot_score_full_accuracy(
     assert metrics.decision_bound_to_design is True
     assert metrics.dissent_disposition_accuracy < 1.0
 
+    # Also ensure JSON schema key names (e.g. "modules") never cause false adoption hits.
+    adopted_boundary = adopted.model_copy(
+        update={"summary": "Notify needs a module boundary."}
+    )
+    delib_boundary = delib_state.model_copy(
+        update={"review": DeliberationReview(challenges=[adopted_boundary])}
+    )
+    metrics_boundary = score_stage2(
+        case,
+        delib_state=delib_boundary,
+        design=design_without_outbox,
+        workspace_root=tmp_path,
+        pre_gate_challenge_ids=["CH-1"],
+    )
+    assert metrics_boundary.dissent_disposition_accuracy < 1.0
+
 
 def test_resume_rejects_mismatched_mode_records(tmp_path: Path) -> None:
     case = load_deliberative_cases()[0]

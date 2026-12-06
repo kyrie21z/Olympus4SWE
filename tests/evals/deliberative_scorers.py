@@ -252,13 +252,7 @@ _CHALLENGE_NOISE_WORDS = frozenset(
         "missing",
         "inline",
         "edit",
-        "guard",
-        "boundary",
         "unprotected",
-        "module",
-        "service",
-        "system",
-        "design",
         "route",
         "option",
     }
@@ -271,8 +265,23 @@ def _distinctive_challenge_tokens(summary: str, case: DeliberativeEvalCase) -> s
     case_boilerplate = _extract_tokens(case.title) | _CHALLENGE_NOISE_WORDS
     for fixture in case.repo_files:
         case_boilerplate |= _extract_tokens(fixture.path)
-    distinctive = raw_tokens - case_boilerplate
-    return distinctive if distinctive else raw_tokens
+    return raw_tokens - case_boilerplate
+
+
+def _design_value_tokens(design: DesignSpec) -> set[str]:
+    """Extract tokens strictly from DesignSpec prose/values (never JSON schema field names)."""
+    parts: list[str] = [design.architecture_summary, design.strategy_rationale]
+    for inv in design.shared_invariants:
+        parts.append(inv.rule)
+    for mod in design.modules:
+        parts.extend([mod.name, mod.responsibility, *mod.target_paths])
+    for iface in design.interfaces:
+        parts.extend([iface.signature, *iface.error_cases])
+    for dm in design.data_models:
+        parts.extend([dm.name, *dm.fields])
+    for tradeoff in design.design_tradeoffs:
+        parts.extend([tradeoff.choice, tradeoff.cost])
+    return _extract_tokens("\n".join(parts))
 
 
 def _actor_to_segment(actor: str) -> str:
@@ -407,14 +416,13 @@ def score_stage2(
         ch for ch in challenges if ch.disposition == "adopt"
     ]
     if adopted_challenges and design is not None:
-        design_lower = design.model_dump_json().lower()
+        design_tokens = _design_value_tokens(design)
         adopted_hits = 0
         for ch in adopted_challenges:
             tokens = _distinctive_challenge_tokens(ch.summary, case)
             if not tokens:
-                adopted_hits += 1
                 continue
-            matched = sum(1 for tok in tokens if tok in design_lower)
+            matched = len(tokens & design_tokens)
             if matched / len(tokens) >= 0.5:
                 adopted_hits += 1
         accuracy_checks.append(adopted_hits / len(adopted_challenges))

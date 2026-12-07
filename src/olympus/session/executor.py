@@ -23,7 +23,7 @@ from typing import Any, Literal
 
 from olympus.core.contracts import RunStatus, ZeusDispatchedRun
 from olympus.core.store import NotFoundError, RunStore
-from olympus.graph.loader import WorkflowDefinition
+from olympus.graph.loader import WorkflowDefinition, scope_entry_within_bounds
 from olympus.harness.driver import ActiveTurnHandle
 from olympus.session.contracts import GatePolicyName, SessionEnvelope, SessionStatus, StepMode
 from olympus.session.runner import SessionConfig, SessionRunner, resolve_state_dir
@@ -71,6 +71,25 @@ def _read_pid_file(state_dir: Path, run_id: str) -> int | None:
         return pid if pid > 0 else None
     except (OSError, ValueError):
         return None
+
+
+def _status_from_store(state_dir: Path | None, run_id: str) -> ExecutionStateName:
+    if state_dir is None:
+        return "failed"
+    db_path = state_dir / "olympus.db"
+    if not db_path.is_file():
+        return "failed"
+    try:
+        status = RunStore(db_path).get_run(run_id)["status"]
+    except (NotFoundError, OSError):
+        return "failed"
+    if status == RunStatus.COMPLETED:
+        return "completed"
+    if status == RunStatus.AWAITING_HUMAN:
+        return "awaiting_human"
+    if status == RunStatus.CANCELLED:
+        return "cancelled"
+    return "failed"
 
 
 @dataclass
@@ -169,17 +188,56 @@ class RunExecutionManager:
             if run_id_slot:
                 self._make_handle_registrar(run_id_slot[0])(handle)
 
-        merged_scope = list(dict.fromkeys([*base_config.scope_paths, *req.scope_paths]))
-        effective_hc = (
-            req.hillclimb_config
-            if req.hillclimb_config is not None
-            else base_config.hillclimb_config
-        )
         effective_enforcement: Literal["advisory", "strict"] = (
             "strict"
             if base_config.scope_enforcement == "strict" or req.scope_enforcement == "strict"
             else "advisory"
         )
+        caller_strict_scope = (
+            list(base_config.scope_paths)
+            if base_config.scope_enforcement == "strict" and base_config.scope_paths
+            else []
+        )
+        if caller_strict_scope:
+            if req.scope_paths:
+                escaped = [
+                    p
+                    for p in req.scope_paths
+                    if not scope_entry_within_bounds(p, caller_strict_scope)
+                ]
+                if escaped:
+                    raise ValueError(
+                        f"Dispatched scope_paths {escaped} escapes caller-locked strict "
+                        f"scope_paths {caller_strict_scope}"
+                    )
+                merged_scope = list(dict.fromkeys(req.scope_paths))
+            else:
+                merged_scope = list(caller_strict_scope)
+        else:
+            merged_scope = list(dict.fromkeys([*base_config.scope_paths, *req.scope_paths]))
+
+        effective_hc = (
+            req.hillclimb_config
+            if req.hillclimb_config is not None
+            else base_config.hillclimb_config
+        )
+        if (
+            caller_strict_scope
+            and isinstance(effective_hc, dict)
+            and isinstance(effective_hc.get("write_scope"), list)
+        ):
+            escaped_hc = [
+                str(p)
+                for p in effective_hc["write_scope"]
+                if not scope_entry_within_bounds(str(p), caller_strict_scope)
+            ]
+            if escaped_hc:
+                raise ValueError(
+                    f"Hillclimb write_scope {escaped_hc} escapes caller-locked strict "
+                    f"scope_paths {caller_strict_scope}"
+                )
+
+        merged_meta["scope_enforcement"] = effective_enforcement
         return replace(
             base_config,
             workflow=req.workflow_name,
@@ -287,6 +345,7 @@ class RunExecutionManager:
             argv.extend(["--worker-driver", config.worker_driver])
         if config.reviewer_driver:
             argv.extend(["--reviewer-driver", config.reviewer_driver])
+        argv.extend(["--scope-enforcement", config.scope_enforcement])
 
         if self._subprocess_launcher is not None:
             proc = self._subprocess_launcher(argv, log_path)
@@ -383,24 +442,88 @@ class RunExecutionManager:
             )
 
         if self._mode == "subprocess":
-            pid, log_path = self._spawn_subprocess(
-                run_id=run_id,
-                config=run_cfg,
-                resolved_state=resolved_state,
-            )
+            with self._lock:
+                if entry.cancel_requested:
+                    entry.state = "cancelled"
+                    return ZeusDispatchedRun(
+                        run_id=run_id,
+                        title=req.title,
+                        workflow_name=definition.name,
+                        workflow_family=req.workflow_family,
+                        dispatch_mode=req.dispatch_mode,
+                        status="cancelled",
+                        scope_paths=list(run_cfg.scope_paths),
+                        rationale=req.rationale,
+                    )
+            try:
+                pid, log_path = self._spawn_subprocess(
+                    run_id=run_id,
+                    config=run_cfg,
+                    resolved_state=resolved_state,
+                )
+            except Exception as exc:
+                with self._lock:
+                    entry.state = "failed"
+                    entry.error = str(exc)
+                with suppress(NotFoundError, OSError):
+                    runner.store.append_event(
+                        run_id=run_id,
+                        stage="session",
+                        event_type="session.failed",
+                        actor="zeus",
+                        payload={"error": f"Failed to launch background worker: {exc}"},
+                    )
+                    runner.store.set_run_status(run_id, RunStatus.FAILED)
+                raise
+            cancelled_during_spawn = False
             with self._lock:
                 entry.pid = pid
                 entry.log_path = str(log_path)
-                entry.state = "running"
+                if entry.cancel_requested:
+                    entry.state = "cancelled"
+                    cancelled_during_spawn = True
+                else:
+                    entry.state = "running"
+            if cancelled_during_spawn:
+                if _pid_alive(pid):
+                    with suppress(OSError):
+                        os.kill(pid, signal.SIGTERM)
+                with suppress(OSError):
+                    _pid_file(resolved_state, run_id).unlink(missing_ok=True)
+                return ZeusDispatchedRun(
+                    run_id=run_id,
+                    title=req.title,
+                    workflow_name=definition.name,
+                    workflow_family=req.workflow_family,
+                    dispatch_mode=req.dispatch_mode,
+                    status="cancelled",
+                    scope_paths=list(run_cfg.scope_paths),
+                    rationale=req.rationale,
+                )
         else:
-            pool = self._ensure_pool()
-            fut = pool.submit(
-                self._execute_in_thread,
-                run_id=run_id,
-                runner=runner,
-                definition=definition,
-                raw_input=clean_goal,
-            )
+            try:
+                pool = self._ensure_pool()
+                fut = pool.submit(
+                    self._execute_in_thread,
+                    run_id=run_id,
+                    runner=runner,
+                    definition=definition,
+                    raw_input=clean_goal,
+                )
+            except Exception as exc:
+                with self._lock:
+                    entry.state = "failed"
+                    entry.error = str(exc)
+                with suppress(NotFoundError, OSError):
+                    runner.store.append_event(
+                        run_id=run_id,
+                        stage="session",
+                        event_type="session.failed",
+                        actor="zeus",
+                        payload={"error": f"Failed to enqueue background worker: {exc}"},
+                    )
+                    runner.store.set_run_status(run_id, RunStatus.FAILED)
+                raise
             with self._lock:
                 entry.future = fut
 
@@ -459,7 +582,8 @@ class RunExecutionManager:
                     and state == "running"
                     and not _pid_alive(pid)
                 ):
-                    state = "completed"
+                    state = _status_from_store(entry.state_dir or self._state_dir, run_id)
+                    entry.state = state
                 return {
                     "run_id": entry.run_id,
                     "workflow_name": entry.workflow_name,
@@ -479,7 +603,7 @@ class RunExecutionManager:
                 return {
                     "run_id": run_id,
                     "mode": "subprocess",
-                    "state": "running" if alive else "completed",
+                    "state": "running" if alive else _status_from_store(self._state_dir, run_id),
                     "pid": pid,
                     "log_path": str(_log_file(self._state_dir, run_id)),
                 }
@@ -594,6 +718,11 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage-driver", default=None)
     parser.add_argument("--worker-driver", default=None)
     parser.add_argument("--reviewer-driver", default=None)
+    parser.add_argument(
+        "--scope-enforcement",
+        choices=("advisory", "strict"),
+        default="advisory",
+    )
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace).expanduser().resolve()
@@ -619,6 +748,9 @@ def _main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _on_sigterm)
 
     gate_policy = GatePolicyName(args.gate_policy) if args.gate_policy else None
+    scope_enforcement: Literal["advisory", "strict"] = (
+        "strict" if args.scope_enforcement == "strict" else "advisory"
+    )
     config = SessionConfig(
         workspace_root=workspace,
         state_dir=state_dir,
@@ -630,12 +762,16 @@ def _main(argv: list[str] | None = None) -> int:
         stage_driver=args.stage_driver,
         worker_driver=args.worker_driver,
         reviewer_driver=args.reviewer_driver,
+        scope_enforcement=scope_enforcement,
         on_driver_handle=_on_handle,
     )
     runner = SessionRunner(config)
     try:
-        runner.execute_created_run(args.run_id)
-        return 0
+        snap = runner.store.get_run(args.run_id)
+        if snap["status"] == RunStatus.CANCELLED:
+            return 0
+        env = runner.execute_created_run(args.run_id)
+        return 0 if env.status in (SessionStatus.COMPLETED, SessionStatus.NEEDS_INPUT) else 1
     finally:
         with suppress(OSError):
             pid_path.unlink()

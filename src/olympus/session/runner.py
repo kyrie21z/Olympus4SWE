@@ -42,6 +42,7 @@ from olympus.graph.loader import (
     WorkflowRuntime,
     build_graph,
     load_workflow,
+    scope_entry_within_bounds,
 )
 from olympus.graph.progress import GATE_SPECS, resolve_resume_node
 from olympus.harness.driver import (
@@ -431,19 +432,60 @@ class SessionRunner:
 
         def _dispatch_and_create(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
             merged_constraints = list(dict.fromkeys([*(constraints or []), *req.constraints]))
-            merged_scope = list(dict.fromkeys([*self.config.scope_paths, *req.scope_paths]))
-            merged_meta: dict[str, Any] = {
-                **dict(metadata or {}),
-                "dispatched_by": "zeus",
-                "zeus_thread_id": resolved_thread.thread_id,
-                "zeus_rationale": req.rationale,
-                "scope_enforcement": req.scope_enforcement,
-            }
+            effective_enforcement: Literal["advisory", "strict"] = (
+                "strict"
+                if self.config.scope_enforcement == "strict" or req.scope_enforcement == "strict"
+                else "advisory"
+            )
+            caller_strict_scope = (
+                list(self.config.scope_paths)
+                if self.config.scope_enforcement == "strict" and self.config.scope_paths
+                else []
+            )
+            if caller_strict_scope:
+                if req.scope_paths:
+                    escaped = [
+                        p
+                        for p in req.scope_paths
+                        if not scope_entry_within_bounds(p, caller_strict_scope)
+                    ]
+                    if escaped:
+                        raise ValueError(
+                            f"Dispatched scope_paths {escaped} escapes caller-locked strict "
+                            f"scope_paths {caller_strict_scope}"
+                        )
+                    merged_scope = list(dict.fromkeys(req.scope_paths))
+                else:
+                    merged_scope = list(caller_strict_scope)
+            else:
+                merged_scope = list(dict.fromkeys([*self.config.scope_paths, *req.scope_paths]))
             effective_hc = (
                 effective_caller_hc
                 if effective_caller_hc is not None
                 else req.hillclimb_config
             )
+            if (
+                caller_strict_scope
+                and isinstance(effective_hc, dict)
+                and isinstance(effective_hc.get("write_scope"), list)
+            ):
+                escaped_hc = [
+                    str(p)
+                    for p in effective_hc["write_scope"]
+                    if not scope_entry_within_bounds(str(p), caller_strict_scope)
+                ]
+                if escaped_hc:
+                    raise ValueError(
+                        f"Hillclimb write_scope {escaped_hc} escapes caller-locked strict "
+                        f"scope_paths {caller_strict_scope}"
+                    )
+            merged_meta: dict[str, Any] = {
+                **dict(metadata or {}),
+                "dispatched_by": "zeus",
+                "zeus_thread_id": resolved_thread.thread_id,
+                "zeus_rationale": req.rationale,
+                "scope_enforcement": effective_enforcement,
+            }
             run_id, definition, clean_goal = self._create_run_record(
                 workflow=req.workflow_name,
                 goal=req.raw_input,
@@ -477,6 +519,7 @@ class SessionRunner:
                 workspace_id=self.config.workspace_id,
                 default_workspace_mode=ws_mode,
                 default_base_ref=self.config.base_ref,
+                default_scope_paths=tuple(self.config.scope_paths),
                 default_scope_enforcement=(
                     "strict" if self.config.scope_enforcement == "strict" else None
                 ),

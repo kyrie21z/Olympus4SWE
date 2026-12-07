@@ -577,9 +577,21 @@ def _node_pm_decompose(state: dict[str, Any], params: Mapping[str, Any]) -> dict
 
 
 def _strict_scope_enabled(state: Mapping[str, Any], params: Mapping[str, Any]) -> bool:
-    if state.get("scope_enforcement") == "strict" and bool(state.get("scope_paths")):
+    if _strict_scope_locked(state):
         return True
     return bool(params.get("strict_scope", True))
+
+
+def _strict_scope_locked(state: Mapping[str, Any]) -> bool:
+    return state.get("scope_enforcement") == "strict" and bool(
+        [str(item).strip() for item in (state.get("scope_paths") or []) if str(item).strip()]
+    )
+
+
+def _authorized_strict_scope(state: Mapping[str, Any]) -> list[str]:
+    if state.get("scope_enforcement") != "strict":
+        return []
+    return [str(item).strip() for item in (state.get("scope_paths") or []) if str(item).strip()]
 
 
 def _normalize_rel_scope(raw: str) -> str:
@@ -589,7 +601,7 @@ def _normalize_rel_scope(raw: str) -> str:
     return clean.rstrip("/")
 
 
-def _scope_entry_within_bounds(candidate: str, allowed_scope: Sequence[str]) -> bool:
+def scope_entry_within_bounds(candidate: str, allowed_scope: Sequence[str]) -> bool:
     clean_cand = _normalize_rel_scope(candidate)
     if not clean_cand:
         return False
@@ -615,6 +627,47 @@ def _scope_entry_within_bounds(candidate: str, allowed_scope: Sequence[str]) -> 
     return False
 
 
+_scope_entry_within_bounds = scope_entry_within_bounds
+
+
+def _enforce_strict_write_scope(
+    node_name: str,
+    label: str,
+    write_scope: Sequence[str] | None,
+    state: Mapping[str, Any],
+) -> None:
+    allowed_scope = _authorized_strict_scope(state)
+    if not allowed_scope or not write_scope:
+        return
+    escaped = [
+        str(entry)
+        for entry in write_scope
+        if str(entry).strip() and not scope_entry_within_bounds(str(entry), allowed_scope)
+    ]
+    if escaped:
+        raise GraphPaused(
+            node_name,
+            f"{label} write_scope {escaped} escapes strict authorized scope_paths {allowed_scope}",
+            {"route": "blocked", "pause_kind": "blocked"},
+        )
+
+
+def _strict_state_for_execution(state: dict[str, Any]) -> dict[str, Any]:
+    allowed_scope = _authorized_strict_scope(state)
+    if not allowed_scope:
+        return state
+    cloned = dict(state)
+    brief = cloned.get("evidence_brief")
+    if isinstance(brief, Mapping) and isinstance(brief.get("candidate_files"), list):
+        filtered_candidates = [
+            str(item)
+            for item in brief["candidate_files"]
+            if scope_entry_within_bounds(str(item), allowed_scope)
+        ]
+        cloned["evidence_brief"] = {**dict(brief), "candidate_files": filtered_candidates}
+    return cloned
+
+
 def _node_validate_plan(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     runtime = _runtime(state)
     run_id = _run_id(state)
@@ -634,18 +687,15 @@ def _node_validate_plan(state: dict[str, Any], params: Mapping[str, Any]) -> dic
         workspace_root=runtime.workspace_root,
         topology=topology,
     )
-    if state.get("scope_enforcement") == "strict":
-        allowed_scope = [
-            str(item) for item in (state.get("scope_paths") or []) if str(item).strip()
-        ]
-        if allowed_scope:
-            for task in plan.tasks:
-                for entry in task.write_scope:
-                    if not _scope_entry_within_bounds(entry, allowed_scope):
-                        violations.append(
-                            f"Task '{task.task_id}' write_scope '{entry}' escapes strict "
-                            f"authorized scope_paths {allowed_scope}"
-                        )
+    allowed_scope = _authorized_strict_scope(state)
+    if allowed_scope:
+        for task in plan.tasks:
+            for entry in task.write_scope:
+                if not scope_entry_within_bounds(entry, allowed_scope):
+                    violations.append(
+                        f"Task '{task.task_id}' write_scope '{entry}' escapes strict "
+                        f"authorized scope_paths {allowed_scope}"
+                    )
     if violations:
         raise GraphPaused(
             "validate_plan",
@@ -815,6 +865,7 @@ def _node_execute(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str,
         run_id=run_id,
         apply_to_workspace=runtime.apply_to_workspace,
         worker_max_steps=runtime.worker_max_steps,
+        strict_scope=True if _strict_scope_locked(state) else None,
     )
     plan = snap["plan"]
     return {
@@ -909,31 +960,46 @@ def _node_architect_sketch(
 ) -> dict[str, Any]:
     runtime = _runtime(state)
     run_id = _run_id(state)
+    node_name = str(params.get("_node_name") or "architect")
     try:
-        return _craft_stage(runtime).architect_sketch(
+        result = _craft_stage(runtime).architect_sketch(
             run_id=run_id,
             raw_input=str(state.get("raw_input", "")),
-            state=state,
+            state=_strict_state_for_execution(state),
             constraints=list(state.get("constraints", [])),
             scope_paths=list(state.get("scope_paths", [])),
-            node_name=str(params.get("_node_name") or "architect"),
+            node_name=node_name,
             role=str(params.get("_node_role") or "architect"),
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
             max_steps=_craft_step_budget(params, runtime, 6),
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
+    sketch = result.get("sketch")
+    if isinstance(sketch, Mapping):
+        raw_ws = sketch.get("write_scope")
+        if isinstance(raw_ws, list):
+            _enforce_strict_write_scope(node_name, "ArchitectSketch", raw_ws, state)
+    return result
 
 
 def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     runtime = _runtime(state)
     run_id = _run_id(state)
+    node_name = str(params.get("_node_name") or "build")
+    existing_sketch = state.get("sketch")
+    if isinstance(existing_sketch, Mapping) and isinstance(
+        existing_sketch.get("write_scope"), list
+    ):
+        _enforce_strict_write_scope(
+            node_name, "ArchitectSketch", existing_sketch["write_scope"], state
+        )
     try:
-        return _craft_stage(runtime).build_direct(
+        result = _craft_stage(runtime).build_direct(
             run_id=run_id,
             raw_input=str(state.get("raw_input", "")),
-            state=state,
-            node_name=str(params.get("_node_name") or "build"),
+            state=_strict_state_for_execution(state),
+            node_name=node_name,
             role=str(params.get("_node_role") or "builder"),
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
             strict_scope=_strict_scope_enabled(state, params),
@@ -944,16 +1010,37 @@ def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
+    returned_sketch = result.get("sketch")
+    if isinstance(returned_sketch, Mapping) and isinstance(
+        returned_sketch.get("write_scope"), list
+    ):
+        _enforce_strict_write_scope(
+            node_name, "ArchitectSketch", returned_sketch["write_scope"], state
+        )
+    build_res = result.get("build_result")
+    if isinstance(build_res, Mapping) and isinstance(build_res.get("changed_paths"), list):
+        _enforce_strict_write_scope(
+            node_name, "BuildResult", build_res["changed_paths"], state
+        )
+    return result
 
 
 def _node_hygiene_pass(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     runtime = _runtime(state)
     run_id = _run_id(state)
+    node_name = str(params.get("_node_name") or "hygiene")
+    existing_sketch = state.get("sketch")
+    if isinstance(existing_sketch, Mapping) and isinstance(
+        existing_sketch.get("write_scope"), list
+    ):
+        _enforce_strict_write_scope(
+            node_name, "ArchitectSketch", existing_sketch["write_scope"], state
+        )
     try:
         return _craft_stage(runtime).hygiene_pass(
             run_id=run_id,
-            state=state,
-            node_name=str(params.get("_node_name") or "hygiene"),
+            state=_strict_state_for_execution(state),
+            node_name=node_name,
             role=str(params.get("_node_role") or "hygiene"),
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
             strict_scope=_strict_scope_enabled(state, params),
@@ -1027,18 +1114,28 @@ def _is_hillclimb_run(runtime: WorkflowRuntime, run_id: str, state: Mapping[str,
 def _node_hillclimb_loop(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     runtime = _runtime(state)
     run_id = _run_id(state)
+    node_name = str(params.get("_node_name") or "hillclimb")
     raw_cfg = params.get("hillclimb_config")
     if not isinstance(raw_cfg, Mapping):
         extra_cfg = runtime.extra.get("hillclimb_config")
         raw_cfg = extra_cfg if isinstance(extra_cfg, Mapping) else None
     explicit_cfg: Mapping[str, Any] | None = raw_cfg if isinstance(raw_cfg, Mapping) else None
+    effective_hc = explicit_cfg or (
+        state.get("hillclimb_config")
+        if isinstance(state.get("hillclimb_config"), Mapping)
+        else None
+    )
+    if isinstance(effective_hc, Mapping) and isinstance(effective_hc.get("write_scope"), list):
+        _enforce_strict_write_scope(
+            node_name, "HillclimbConfig", effective_hc["write_scope"], state
+        )
     try:
         return _hillclimb_stage(runtime).hillclimb_loop(
             run_id=run_id,
             raw_input=str(state.get("raw_input", "")),
             state=state,
             config=explicit_cfg,
-            node_name=str(params.get("_node_name") or "hillclimb"),
+            node_name=node_name,
             role=str(params.get("_node_role") or "builder"),
             skill_refs=tuple(params.get("_node_skill_refs") or ("pstack/hillclimb",)),
             max_steps=_optional_craft_step_budget(
@@ -1104,6 +1201,14 @@ def _arena_stage(runtime: WorkflowRuntime) -> ArenaStage:
 def _node_arena_race(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     runtime = _runtime(state)
     run_id = _run_id(state)
+    node_name = str(params.get("_node_name") or "arena_race")
+    existing_rubric = state.get("arena_rubric")
+    if isinstance(existing_rubric, Mapping) and isinstance(
+        existing_rubric.get("write_scope"), list
+    ):
+        _enforce_strict_write_scope(
+            node_name, "ArenaRubric", existing_rubric["write_scope"], state
+        )
     raw_roles = params.get("candidate_roles")
     candidate_roles = (
         [str(item) for item in raw_roles if str(item).strip()]
@@ -1113,13 +1218,13 @@ def _node_arena_race(state: dict[str, Any], params: Mapping[str, Any]) -> dict[s
     raw_base_ref = params.get("base_ref")
     base_ref = str(raw_base_ref) if isinstance(raw_base_ref, str) else None
     try:
-        return _arena_stage(runtime).arena_race(
+        result = _arena_stage(runtime).arena_race(
             run_id=run_id,
             raw_input=str(state.get("raw_input", "")),
-            state=state,
+            state=_strict_state_for_execution(state),
             constraints=list(state.get("constraints", [])),
             scope_paths=list(state.get("scope_paths", [])),
-            node_name=str(params.get("_node_name") or "arena_race"),
+            node_name=node_name,
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
             num_candidates=int(params.get("num_candidates", 2)),
             candidate_roles=candidate_roles,
@@ -1133,6 +1238,14 @@ def _node_arena_race(state: dict[str, Any], params: Mapping[str, Any]) -> dict[s
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
+    returned_rubric = result.get("arena_rubric")
+    if isinstance(returned_rubric, Mapping) and isinstance(
+        returned_rubric.get("write_scope"), list
+    ):
+        _enforce_strict_write_scope(
+            node_name, "ArenaRubric", returned_rubric["write_scope"], state
+        )
+    return result
 
 
 _HANDLERS: dict[str, Callable[[dict[str, Any], Mapping[str, Any]], dict[str, Any]]] = {

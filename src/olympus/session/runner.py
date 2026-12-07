@@ -16,7 +16,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from olympus.core.contracts import (
     ApprovalTarget,
@@ -45,6 +45,7 @@ from olympus.graph.loader import (
 )
 from olympus.graph.progress import GATE_SPECS, resolve_resume_node
 from olympus.harness.driver import (
+    ActiveTurnHandle,
     DriverRegistry,
     ExecutionDriversConfig,
     default_driver_factories,
@@ -152,6 +153,8 @@ class SessionConfig:
     task_type: str = "feature"
     base_ref: str | None = None
     scope_paths: list[str] = field(default_factory=list)
+    scope_enforcement: Literal["advisory", "strict"] = "advisory"
+    on_driver_handle: Callable[[ActiveTurnHandle], None] | None = None
     provider_builder: ProviderBuilder | None = None
     extra_provider_kwargs: dict[str, Any] = field(default_factory=dict)
     hillclimb_config: dict[str, Any] | None = None
@@ -434,6 +437,7 @@ class SessionRunner:
                 "dispatched_by": "zeus",
                 "zeus_thread_id": resolved_thread.thread_id,
                 "zeus_rationale": req.rationale,
+                "scope_enforcement": req.scope_enforcement,
             }
             effective_hc = (
                 effective_caller_hc
@@ -473,6 +477,12 @@ class SessionRunner:
                 workspace_id=self.config.workspace_id,
                 default_workspace_mode=ws_mode,
                 default_base_ref=self.config.base_ref,
+                default_scope_enforcement=(
+                    "strict" if self.config.scope_enforcement == "strict" else None
+                ),
+                stage_driver=self.config.stage_driver,
+                worker_driver=self.config.worker_driver,
+                reviewer_driver=self.config.reviewer_driver,
                 max_dispatches_per_turn=1,
             ),
             run_dispatcher=_dispatch_and_create,
@@ -578,6 +588,8 @@ class SessionRunner:
         )
         if effective_hillclimb_cfg is not None:
             merged_metadata["hillclimb_config"] = effective_hillclimb_cfg
+        if "scope_enforcement" not in merged_metadata:
+            merged_metadata["scope_enforcement"] = self.config.scope_enforcement
         drivers = self._drivers_config()
         provider_config = self._provider_config()
         effective_scope = (
@@ -624,6 +636,69 @@ class SessionRunner:
             payload=started_payload,
         )
         return run_id, definition, clean_goal
+
+    def create_run(
+        self,
+        *,
+        workflow: str | None = None,
+        goal: str,
+        title: str | None = None,
+        constraints: list[str] | None = None,
+        hillclimb_config: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        workspace_mode_override: str | None = None,
+        task_type_override: str | None = None,
+        base_ref_override: str | None = None,
+        scope_paths_override: list[str] | None = None,
+        zeus_turn_fence: tuple[str, int, int] | None = None,
+    ) -> tuple[str, WorkflowDefinition, str]:
+        """Persist a new run record and ``session.started`` event without blocking on execution."""
+        return self._create_run_record(
+            workflow=workflow or self.config.workflow,
+            goal=goal,
+            title=title,
+            constraints=constraints,
+            hillclimb_config=hillclimb_config,
+            metadata=metadata,
+            workspace_mode_override=workspace_mode_override,
+            task_type_override=task_type_override,
+            base_ref_override=base_ref_override,
+            scope_paths_override=scope_paths_override,
+            zeus_turn_fence=zeus_turn_fence,
+        )
+
+    def execute_created_run(
+        self,
+        run_id: str,
+        *,
+        definition: WorkflowDefinition | None = None,
+        raw_input: str | None = None,
+    ) -> SessionEnvelope:
+        """Drive a previously created run record from its persisted ``session.started`` payload."""
+        snap = self.store.get_run(run_id)
+        started_payload: dict[str, Any] = {}
+        for event in self.store.list_events(run_id):
+            if event.event_type == "session.started" and isinstance(event.payload, dict):
+                started_payload.update(event.payload)
+        resolved_input = (
+            raw_input
+            if raw_input is not None
+            else str(started_payload.get("raw_input") or "")
+        )
+        if definition is None:
+            workflow_ref = (
+                started_payload.get("workflow_path")
+                or started_payload.get("workflow")
+                or snap.get("workflow_name")
+                or self.config.workflow
+            )
+            definition = load_workflow(str(workflow_ref))
+        return self._drive(
+            run_id=run_id,
+            raw_input=resolved_input,
+            start_from=None,
+            definition=definition,
+        )
 
     def _start_with_workflow(
         self,
@@ -1086,6 +1161,7 @@ class SessionRunner:
                 )
             ),
             model_provider=self._model_provider,
+            on_driver_handle=self.config.on_driver_handle,
         )
 
     def _effective_definition(self, definition: WorkflowDefinition) -> WorkflowDefinition:
@@ -1139,6 +1215,12 @@ class SessionRunner:
                 )
             )
         )
+        raw_scope_enforcement = session_metadata.get("scope_enforcement")
+        effective_scope_enforcement: Literal["advisory", "strict"] = (
+            "strict"
+            if raw_scope_enforcement == "strict" or self.config.scope_enforcement == "strict"
+            else "advisory"
+        )
         state: dict[str, Any] = {
             "run_id": run_id,
             "raw_input": raw_input,
@@ -1150,6 +1232,7 @@ class SessionRunner:
             "task_type": snap.get("task_type") or self.config.task_type,
             "base_ref": snap.get("base_ref") or self.config.base_ref,
             "scope_paths": list(snap.get("scope_paths") or self.config.scope_paths),
+            "scope_enforcement": effective_scope_enforcement,
             "_runtime": runtime,
         }
         if session_metadata:

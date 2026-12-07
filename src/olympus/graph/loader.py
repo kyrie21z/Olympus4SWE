@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 import yaml
@@ -70,6 +70,7 @@ _NODE_TYPES: tuple[str, ...] = (
 WorkflowAutonomy = Literal["gated", "autonomous_hard_stops", "read_only"]
 WorkflowStopAfter = Literal["goal", "design", "plan", "execute", "verify", "report"]
 WorkflowGod = Literal["prometheus", "athena", "hephaestus", "momus", "argus"]
+WorkflowCostTier = Literal["low", "medium", "high", "very_high"]
 
 # Grandfathered builtin workflow hashes kept resumable across deliberate topology slimming.
 _LEGACY_COMPATIBLE_WORKFLOW_HASHES: dict[str, frozenset[str]] = {
@@ -124,7 +125,14 @@ class WorkflowRouterDef(StrictModel):
 
 
 _DESCRIPTIVE_MANIFEST_FIELDS: frozenset[str] = frozenset(
-    {"family", "autonomy", "applicable_scenarios", "anti_patterns"}
+    {
+        "family",
+        "autonomy",
+        "cost_tier",
+        "routing_cue",
+        "applicable_scenarios",
+        "anti_patterns",
+    }
 )
 _SDLC_WATERFALL_NODE_TYPES: frozenset[str] = frozenset(
     {
@@ -165,6 +173,8 @@ class WorkflowDefinition(StrictModel):
     description: str = ""
     family: str = Field(default="sdlc", exclude_if=_is_default_family)
     autonomy: WorkflowAutonomy = Field(default="gated", exclude_if=_is_default_autonomy)
+    cost_tier: WorkflowCostTier | None = Field(default=None, exclude_if=_is_none)
+    routing_cue: str = Field(default="", exclude_if=_is_empty_seq)
     applicable_scenarios: list[str] = Field(default_factory=list, exclude_if=_is_empty_seq)
     anti_patterns: list[str] = Field(default_factory=list, exclude_if=_is_empty_seq)
     stop_after: WorkflowStopAfter = "plan"
@@ -566,6 +576,45 @@ def _node_pm_decompose(state: dict[str, Any], params: Mapping[str, Any]) -> dict
     return {"plan": plan.model_dump(mode="json"), "route": "ready"}
 
 
+def _strict_scope_enabled(state: Mapping[str, Any], params: Mapping[str, Any]) -> bool:
+    if state.get("scope_enforcement") == "strict" and bool(state.get("scope_paths")):
+        return True
+    return bool(params.get("strict_scope", True))
+
+
+def _normalize_rel_scope(raw: str) -> str:
+    clean = raw.replace("\\", "/").strip()
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.rstrip("/")
+
+
+def _scope_entry_within_bounds(candidate: str, allowed_scope: Sequence[str]) -> bool:
+    clean_cand = _normalize_rel_scope(candidate)
+    if not clean_cand:
+        return False
+    cand_parts = PurePosixPath(clean_cand).parts
+    if ".." in cand_parts:
+        return False
+    for raw_allowed in allowed_scope:
+        clean_allowed = _normalize_rel_scope(str(raw_allowed))
+        if not clean_allowed:
+            continue
+        if clean_cand == clean_allowed:
+            return True
+        if clean_allowed.endswith("/**"):
+            prefix = clean_allowed[:-3].rstrip("/")
+            if not prefix or clean_cand == prefix or clean_cand.startswith(f"{prefix}/"):
+                return True
+        if clean_allowed.endswith("/*"):
+            prefix = clean_allowed[:-2].rstrip("/")
+            if not prefix or clean_cand.startswith(f"{prefix}/"):
+                return True
+        if clean_cand.startswith(f"{clean_allowed}/"):
+            return True
+    return False
+
+
 def _node_validate_plan(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     runtime = _runtime(state)
     run_id = _run_id(state)
@@ -585,6 +634,18 @@ def _node_validate_plan(state: dict[str, Any], params: Mapping[str, Any]) -> dic
         workspace_root=runtime.workspace_root,
         topology=topology,
     )
+    if state.get("scope_enforcement") == "strict":
+        allowed_scope = [
+            str(item) for item in (state.get("scope_paths") or []) if str(item).strip()
+        ]
+        if allowed_scope:
+            for task in plan.tasks:
+                for entry in task.write_scope:
+                    if not _scope_entry_within_bounds(entry, allowed_scope):
+                        violations.append(
+                            f"Task '{task.task_id}' write_scope '{entry}' escapes strict "
+                            f"authorized scope_paths {allowed_scope}"
+                        )
     if violations:
         raise GraphPaused(
             "validate_plan",
@@ -875,7 +936,7 @@ def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict
             node_name=str(params.get("_node_name") or "build"),
             role=str(params.get("_node_role") or "builder"),
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
-            strict_scope=bool(params.get("strict_scope", True)),
+            strict_scope=_strict_scope_enabled(state, params),
             failing_test_first=bool(params.get("failing_test_first", False)),
             require_sketch=bool(params.get("require_sketch", True)),
             max_diff_gate_retries=int(params.get("max_diff_gate_retries", 2)),
@@ -895,7 +956,7 @@ def _node_hygiene_pass(state: dict[str, Any], params: Mapping[str, Any]) -> dict
             node_name=str(params.get("_node_name") or "hygiene"),
             role=str(params.get("_node_role") or "hygiene"),
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
-            strict_scope=bool(params.get("strict_scope", True)),
+            strict_scope=_strict_scope_enabled(state, params),
             max_steps=_craft_step_budget(params, runtime, 4),
         )
     except CraftPause as paused:
@@ -1063,7 +1124,7 @@ def _node_arena_race(state: dict[str, Any], params: Mapping[str, Any]) -> dict[s
             num_candidates=int(params.get("num_candidates", 2)),
             candidate_roles=candidate_roles,
             base_ref=base_ref,
-            strict_scope=bool(params.get("strict_scope", True)),
+            strict_scope=_strict_scope_enabled(state, params),
             max_steps=int(
                 params.get("max_steps") or runtime.worker_max_steps or runtime.max_steps
             ),

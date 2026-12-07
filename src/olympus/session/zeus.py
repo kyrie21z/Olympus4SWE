@@ -994,8 +994,6 @@ class ZeusToolkit:
                 f"Allowed keys: {', '.join(sorted(allowed)) or '(none)'}."
             )
         for key, value in arguments.items():
-            if value is None:
-                continue
             prop_schema = props.get(key)
             if isinstance(prop_schema, Mapping):
                 type_err = self._check_json_schema_value(str(key), value, prop_schema)
@@ -1490,6 +1488,7 @@ class ZeusToolkit:
                 "total": sum(by_status.values()),
                 "total_matching": total_matching,
                 "returned": len(receipts),
+                "limit": receipt_limit,
                 "truncated": len(receipts) < sum(by_status.values()),
                 "by_status": by_status,
                 "active_run_ids": active_run_ids,
@@ -1725,12 +1724,16 @@ class ZeusService:
             catalog_summary=catalog_summary,
             constraints=constraints,
         )
-        # Group cleaned history into atomic turn units so Q&A pairs are never split across
-        # verbatim vs. folded boundaries, and enforce one unified history_char_budget across
-        # verbatim tail + dispatched run ledger + folded earlier summary.
+        # Group cleaned history into complete (user, assistant) turn pairs so Q&A pairs are
+        # never split or orphaned when sliced by history_limit, and enforce one unified
+        # history_char_budget across verbatim tail + dispatched run ledger + folded summary.
         turn_units: list[list[ZeusMessage]] = []
         idx = 0
-        raw_recent = list(history[-self.config.history_limit :])
+        raw_recent = (
+            list(history[-self.config.history_limit :])
+            if self.config.history_limit > 0
+            else []
+        )
         while idx < len(raw_recent):
             cur = raw_recent[idx]
             if cur.role == "user":
@@ -1742,8 +1745,7 @@ class ZeusService:
                     continue
                 idx += 1
                 continue
-            if not self._is_failed_empty_assistant_turn(cur):
-                turn_units.append([cur])
+            # Drop orphaned assistant messages whose user prompt was sliced off or missing.
             idx += 1
 
         def _render_msg(msg: ZeusMessage) -> ChatMessage:
@@ -1756,10 +1758,10 @@ class ZeusService:
             role: Literal["user", "assistant"] = "user" if msg.role == "user" else "assistant"
             return ChatMessage(role=role, content=content)
 
-        budget = max(256, self.config.history_char_budget)
+        budget = max(0, self.config.history_char_budget)
         recent_cap = max(2, self.config.history_recent_messages)
 
-        # 1) Build pinned dispatched-runs ledger first (capped cleanly within budget).
+        # 1) Build pinned dispatched-runs ledger strictly within budget.
         all_dispatched_lines: list[str] = []
         seen_runs: set[str] = set()
         for unit in turn_units:
@@ -1780,8 +1782,8 @@ class ZeusService:
         summary_header = "## Folded Earlier Conversation Summary\n"
         used_chars = 0
         dispatched_ledger: list[str] = []
-        if all_dispatched_lines:
-            ledger_cap = max(128, budget // 2)
+        if all_dispatched_lines and budget > len(ledger_header):
+            ledger_cap = min(budget, max(len(ledger_header), budget // 2))
             ledger_used = len(ledger_header)
             for line in reversed(all_dispatched_lines[-20:]):
                 cost = len(line) + (1 if dispatched_ledger else 0)
@@ -1824,7 +1826,7 @@ class ZeusService:
                 cost = len(line) + (1 if folded_lines else 0)
                 if folded_used + cost > remaining:
                     avail = remaining - folded_used - (1 if folded_lines else 0)
-                    if avail >= 20:
+                    if avail >= 16:
                         folded_lines.append(line[:avail])
                     break
                 folded_lines.append(line)

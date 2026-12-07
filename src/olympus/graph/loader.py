@@ -955,6 +955,25 @@ def _node_explore_reproduce(
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
 
 
+def _extract_sketch_scope(container: Mapping[str, Any]) -> list[str] | None:
+    for key in ("architect_sketch", "sketch"):
+        raw = container.get(key)
+        if isinstance(raw, Mapping) and isinstance(raw.get("write_scope"), list):
+            return [str(item) for item in raw["write_scope"]]
+    return None
+
+
+def _extract_changed_paths(container: Mapping[str, Any]) -> list[str] | None:
+    for key in ("craft_changed_paths", "changed_paths"):
+        raw = container.get(key)
+        if isinstance(raw, list):
+            return [str(item) for item in raw]
+    build_res = container.get("build_result")
+    if isinstance(build_res, Mapping) and isinstance(build_res.get("changed_paths"), list):
+        return [str(item) for item in build_res["changed_paths"]]
+    return None
+
+
 def _node_architect_sketch(
     state: dict[str, Any], params: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -975,11 +994,9 @@ def _node_architect_sketch(
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
-    sketch = result.get("sketch")
-    if isinstance(sketch, Mapping):
-        raw_ws = sketch.get("write_scope")
-        if isinstance(raw_ws, list):
-            _enforce_strict_write_scope(node_name, "ArchitectSketch", raw_ws, state)
+    sketch_scope = _extract_sketch_scope(result)
+    if sketch_scope is not None:
+        _enforce_strict_write_scope(node_name, "ArchitectSketch", sketch_scope, state)
     return result
 
 
@@ -987,13 +1004,9 @@ def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict
     runtime = _runtime(state)
     run_id = _run_id(state)
     node_name = str(params.get("_node_name") or "build")
-    existing_sketch = state.get("sketch")
-    if isinstance(existing_sketch, Mapping) and isinstance(
-        existing_sketch.get("write_scope"), list
-    ):
-        _enforce_strict_write_scope(
-            node_name, "ArchitectSketch", existing_sketch["write_scope"], state
-        )
+    existing_scope = _extract_sketch_scope(state)
+    if existing_scope is not None:
+        _enforce_strict_write_scope(node_name, "ArchitectSketch", existing_scope, state)
     try:
         result = _craft_stage(runtime).build_direct(
             run_id=run_id,
@@ -1010,18 +1023,12 @@ def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
-    returned_sketch = result.get("sketch")
-    if isinstance(returned_sketch, Mapping) and isinstance(
-        returned_sketch.get("write_scope"), list
-    ):
-        _enforce_strict_write_scope(
-            node_name, "ArchitectSketch", returned_sketch["write_scope"], state
-        )
-    build_res = result.get("build_result")
-    if isinstance(build_res, Mapping) and isinstance(build_res.get("changed_paths"), list):
-        _enforce_strict_write_scope(
-            node_name, "BuildResult", build_res["changed_paths"], state
-        )
+    returned_scope = _extract_sketch_scope(result)
+    if returned_scope is not None:
+        _enforce_strict_write_scope(node_name, "ArchitectSketch", returned_scope, state)
+    changed_paths = _extract_changed_paths(result)
+    if changed_paths is not None:
+        _enforce_strict_write_scope(node_name, "BuildResult", changed_paths, state)
     return result
 
 
@@ -1029,15 +1036,11 @@ def _node_hygiene_pass(state: dict[str, Any], params: Mapping[str, Any]) -> dict
     runtime = _runtime(state)
     run_id = _run_id(state)
     node_name = str(params.get("_node_name") or "hygiene")
-    existing_sketch = state.get("sketch")
-    if isinstance(existing_sketch, Mapping) and isinstance(
-        existing_sketch.get("write_scope"), list
-    ):
-        _enforce_strict_write_scope(
-            node_name, "ArchitectSketch", existing_sketch["write_scope"], state
-        )
+    existing_scope = _extract_sketch_scope(state)
+    if existing_scope is not None:
+        _enforce_strict_write_scope(node_name, "ArchitectSketch", existing_scope, state)
     try:
-        return _craft_stage(runtime).hygiene_pass(
+        result = _craft_stage(runtime).hygiene_pass(
             run_id=run_id,
             state=_strict_state_for_execution(state),
             node_name=node_name,
@@ -1048,6 +1051,10 @@ def _node_hygiene_pass(state: dict[str, Any], params: Mapping[str, Any]) -> dict
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
+    changed_paths = _extract_changed_paths(result)
+    if changed_paths is not None:
+        _enforce_strict_write_scope(node_name, "HygieneResult", changed_paths, state)
+    return result
 
 
 def _node_interrogate_review(

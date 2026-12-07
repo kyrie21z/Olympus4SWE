@@ -50,6 +50,16 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+    # On Linux, an exited un-reaped zombie still responds to kill(pid, 0); treat 'Z' as exited.
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        with suppress(OSError):
+            stat_text = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
     return True
 
 
@@ -73,23 +83,31 @@ def _read_pid_file(state_dir: Path, run_id: str) -> int | None:
         return None
 
 
-def _status_from_store(state_dir: Path | None, run_id: str) -> ExecutionStateName:
+def _terminal_or_paused_store_state(
+    state_dir: Path | None, run_id: str
+) -> ExecutionStateName | None:
     if state_dir is None:
-        return "failed"
+        return None
     db_path = state_dir / "olympus.db"
     if not db_path.is_file():
-        return "failed"
+        return None
     try:
         status = RunStore(db_path).get_run(run_id)["status"]
     except (NotFoundError, OSError):
-        return "failed"
+        return None
     if status == RunStatus.COMPLETED:
         return "completed"
     if status == RunStatus.AWAITING_HUMAN:
         return "awaiting_human"
     if status == RunStatus.CANCELLED:
         return "cancelled"
-    return "failed"
+    if status == RunStatus.FAILED:
+        return "failed"
+    return None
+
+
+def _status_from_store(state_dir: Path | None, run_id: str) -> ExecutionStateName:
+    return _terminal_or_paused_store_state(state_dir, run_id) or "failed"
 
 
 @dataclass
@@ -102,6 +120,7 @@ class _ManagedRun:
     zeus_thread_id: str | None = None
     state_dir: Path | None = None
     pid: int | None = None
+    proc: subprocess.Popen[Any] | None = None
     log_path: str | None = None
     error: str | None = None
     envelope: SessionEnvelope | None = None
@@ -315,7 +334,7 @@ class RunExecutionManager:
         run_id: str,
         config: SessionConfig,
         resolved_state: Path,
-    ) -> tuple[int, Path]:
+    ) -> tuple[int, Path, subprocess.Popen[Any]]:
         log_path = _log_file(resolved_state, run_id)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         argv: list[str] = [
@@ -362,7 +381,39 @@ class RunExecutionManager:
         poll_fn = getattr(proc, "poll", None)
         if not callable(poll_fn) or poll_fn() is None:
             pid_path.write_text(f"{proc.pid}\n", encoding="utf-8")
-        return proc.pid, log_path
+        return proc.pid, log_path, proc
+
+    def _record_launch_failure(
+        self,
+        *,
+        entry: _ManagedRun,
+        runner: SessionRunner,
+        run_id: str,
+        message: str,
+    ) -> None:
+        cancelled = False
+        with self._lock:
+            cancelled = entry.cancel_requested
+            if cancelled:
+                entry.state = "cancelled"
+            else:
+                entry.state = "failed"
+                entry.error = message
+        if cancelled:
+            return
+        with suppress(NotFoundError, OSError):
+            if runner.store.get_run(run_id)["status"] == RunStatus.CANCELLED:
+                with self._lock:
+                    entry.state = "cancelled"
+                return
+            runner.store.append_event(
+                run_id=run_id,
+                stage="session",
+                event_type="session.failed",
+                actor="zeus",
+                payload={"error": message},
+            )
+            runner.store.set_run_status(run_id, RunStatus.FAILED)
 
     def submit(
         self,
@@ -412,14 +463,23 @@ class RunExecutionManager:
 
         if wait:
             if timeout_s is not None:
-                pool = self._ensure_pool()
-                fut = pool.submit(
-                    self._execute_in_thread,
-                    run_id=run_id,
-                    runner=runner,
-                    definition=definition,
-                    raw_input=clean_goal,
-                )
+                try:
+                    pool = self._ensure_pool()
+                    fut = pool.submit(
+                        self._execute_in_thread,
+                        run_id=run_id,
+                        runner=runner,
+                        definition=definition,
+                        raw_input=clean_goal,
+                    )
+                except Exception as exc:
+                    self._record_launch_failure(
+                        entry=entry,
+                        runner=runner,
+                        run_id=run_id,
+                        message=f"Failed to submit waited worker: {exc}",
+                    )
+                    raise
                 with self._lock:
                     entry.future = fut
                 env = fut.result(timeout=timeout_s)
@@ -456,28 +516,23 @@ class RunExecutionManager:
                         rationale=req.rationale,
                     )
             try:
-                pid, log_path = self._spawn_subprocess(
+                pid, log_path, proc = self._spawn_subprocess(
                     run_id=run_id,
                     config=run_cfg,
                     resolved_state=resolved_state,
                 )
             except Exception as exc:
-                with self._lock:
-                    entry.state = "failed"
-                    entry.error = str(exc)
-                with suppress(NotFoundError, OSError):
-                    runner.store.append_event(
-                        run_id=run_id,
-                        stage="session",
-                        event_type="session.failed",
-                        actor="zeus",
-                        payload={"error": f"Failed to launch background worker: {exc}"},
-                    )
-                    runner.store.set_run_status(run_id, RunStatus.FAILED)
+                self._record_launch_failure(
+                    entry=entry,
+                    runner=runner,
+                    run_id=run_id,
+                    message=f"Failed to launch background worker: {exc}",
+                )
                 raise
             cancelled_during_spawn = False
             with self._lock:
                 entry.pid = pid
+                entry.proc = proc
                 entry.log_path = str(log_path)
                 if entry.cancel_requested:
                     entry.state = "cancelled"
@@ -511,18 +566,12 @@ class RunExecutionManager:
                     raw_input=clean_goal,
                 )
             except Exception as exc:
-                with self._lock:
-                    entry.state = "failed"
-                    entry.error = str(exc)
-                with suppress(NotFoundError, OSError):
-                    runner.store.append_event(
-                        run_id=run_id,
-                        stage="session",
-                        event_type="session.failed",
-                        actor="zeus",
-                        payload={"error": f"Failed to enqueue background worker: {exc}"},
-                    )
-                    runner.store.set_run_status(run_id, RunStatus.FAILED)
+                self._record_launch_failure(
+                    entry=entry,
+                    runner=runner,
+                    run_id=run_id,
+                    message=f"Failed to enqueue background worker: {exc}",
+                )
                 raise
             with self._lock:
                 entry.future = fut
@@ -576,14 +625,18 @@ class RunExecutionManager:
             if entry is not None:
                 state = entry.state
                 pid = entry.pid
-                if (
-                    entry.mode == "subprocess"
-                    and pid is not None
-                    and state == "running"
-                    and not _pid_alive(pid)
-                ):
-                    state = _status_from_store(entry.state_dir or self._state_dir, run_id)
-                    entry.state = state
+                if entry.mode == "subprocess" and state == "running":
+                    poll_fn = getattr(entry.proc, "poll", None) if entry.proc is not None else None
+                    reaped_exit = callable(poll_fn) and poll_fn() is not None
+                    store_state = _terminal_or_paused_store_state(
+                        entry.state_dir or self._state_dir, run_id
+                    )
+                    if store_state is not None:
+                        state = store_state
+                        entry.state = state
+                    elif reaped_exit or (pid is not None and not _pid_alive(pid)):
+                        state = _status_from_store(entry.state_dir or self._state_dir, run_id)
+                        entry.state = state
                 return {
                     "run_id": entry.run_id,
                     "workflow_name": entry.workflow_name,
@@ -599,11 +652,16 @@ class RunExecutionManager:
         if self._state_dir is not None:
             pid = _read_pid_file(self._state_dir, run_id)
             if pid is not None:
+                store_state = _terminal_or_paused_store_state(self._state_dir, run_id)
                 alive = _pid_alive(pid)
                 return {
                     "run_id": run_id,
                     "mode": "subprocess",
-                    "state": "running" if alive else _status_from_store(self._state_dir, run_id),
+                    "state": (
+                        store_state
+                        if store_state is not None
+                        else ("running" if alive else _status_from_store(self._state_dir, run_id))
+                    ),
                     "pid": pid,
                     "log_path": str(_log_file(self._state_dir, run_id)),
                 }

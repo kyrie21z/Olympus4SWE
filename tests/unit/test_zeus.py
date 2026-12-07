@@ -2010,7 +2010,11 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     assert seen_strict == [True]
     monkeypatch.setattr(OrchestrateStage, "run_execution", orig_run_exec)
 
-    # P0-3: _node_build_direct and _node_hillclimb_loop block out-of-bounds write_scope.
+    # P1-7: null passed for non-nullable integer limit is rejected.
+    bad_null = strict_tk.execute("list_runs", {"limit": None})
+    assert bad_null.startswith("Error:") and "must be an integer" in bad_null
+
+    # P0-3: _node_build_direct blocks architect_sketch (real Craft key) outside strict scope.
     with pytest.raises(GraphPaused, match="escapes strict authorized scope_paths"):
         _node_build_direct(
             {
@@ -2018,7 +2022,7 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
                 "raw_input": "x",
                 "scope_enforcement": "strict",
                 "scope_paths": ["locked.py"],
-                "sketch": {"write_scope": ["other.py"]},
+                "architect_sketch": {"write_scope": ["other.py"]},
                 "_runtime": fake_rt,
             },
             {},
@@ -2222,6 +2226,82 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     assert batch_out["summary"]["total"] == 21
     assert batch_out["summary"]["total_matching"] == 21
     assert batch_out["summary"]["returned"] == 5
+    # P1-1: wait=True with timeout persists FAILED if pool submission fails.
+    mgr_wait_fail = RunExecutionManager(mode="thread", state_dir=state_dir)
+    mgr_wait_fail.shutdown(wait=True)
+    with pytest.raises(RuntimeError, match="shut down"):
+        mgr_wait_fail.submit(
+            ZeusDispatchRequest(
+                workflow_name="investigate", title="WaitFail", raw_input="Inspect"
+            ),
+            base_config=SessionConfig(workspace_root=ws, state_dir=state_dir, provider="mock"),
+            wait=True,
+            timeout_s=1.0,
+        )
+    wf_rid = next(iter(mgr_wait_fail._runs))
+    assert store.get_run(wf_rid)["status"] == RunStatus.FAILED
+    assert mgr_wait_fail.get_state(wf_rid)["state"] == "failed"  # type: ignore[index]
+
+    # P1-2: cancel during paused subprocess spawn stays cancelled even if launcher later raises.
+    entered_err = threading.Event()
+    release_err = threading.Event()
+
+    def _paused_err_launcher(argv: list[str], log_path: Path) -> object:
+        del argv, log_path
+        entered_err.set()
+        release_err.wait(timeout=3.0)
+        raise OSError("late spawn error")
+
+    mgr_cancel_err = RunExecutionManager(
+        mode="subprocess",
+        state_dir=state_dir,
+        subprocess_launcher=_paused_err_launcher,  # type: ignore[arg-type]
+    )
+    err_holder: list[Exception] = []
+
+    def _submit_err_worker() -> None:
+        try:
+            mgr_cancel_err.submit(
+                ZeusDispatchRequest(
+                    workflow_name="investigate", title="CancelErr", raw_input="Inspect"
+                ),
+                base_config=SessionConfig(
+                    workspace_root=ws, state_dir=state_dir, provider="mock"
+                ),
+                wait=False,
+            )
+        except OSError as exc:
+            err_holder.append(exc)
+
+    t_err = threading.Thread(target=_submit_err_worker)
+    t_err.start()
+    assert entered_err.wait(timeout=3.0)
+    ce_rid = next(iter(mgr_cancel_err._runs))
+    assert mgr_cancel_err.cancel(ce_rid, reason="abort before err", store=store) is True
+    release_err.set()
+    t_err.join(timeout=3.0)
+    assert err_holder
+    assert store.get_run(ce_rid)["status"] == RunStatus.CANCELLED
+    assert mgr_cancel_err.get_state(ce_rid)["state"] == "cancelled"  # type: ignore[index]
+
+    # P1-4: tiny budget (32 chars) never overshoots and history_limit=1 emits no orphan assistant.
+    svc_tiny = ZeusService(
+        store=store,
+        provider=ScriptedProvider([]),
+        config=ZeusConfig(workspace_root=ws, history_limit=1, history_char_budget=32),
+    )
+    tiny_msgs = svc_tiny._build_turn_messages(
+        thread=t_hist,
+        history=store.list_zeus_messages(t_hist.thread_id),
+        user_message="Now",
+        catalog_summary=svc_tiny.build_workflow_catalog(),
+        constraints=(),
+    )
+    assert tiny_msgs[1:-1] == []
+    assert "## Thread Dispatched Runs Ledger" not in tiny_msgs[0].content
+    assert "## Folded Earlier Conversation Summary" not in tiny_msgs[0].content
+
+    assert batch_out["summary"]["limit"] == 5
     assert batch_out["summary"]["truncated"] is True
     newest_rec = batch_out["receipts"][0]
     assert newest_rec["run_id"] == created_many[-1]

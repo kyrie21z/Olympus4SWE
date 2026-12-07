@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -428,11 +429,34 @@ def _truncate_inline(text: str, limit: int) -> str:
     return cleaned[: max(1, limit - 1)].rstrip() + "…"
 
 
+def _load_challenge_targets(run_dir: Path) -> dict[str, str]:
+    """Read optional challenge_id -> target_option_id map from Stage 2 deliberation artifact."""
+    path = run_dir / "deliberation-design.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    challenges = (payload.get("review") or {}).get("challenges")
+    if not isinstance(challenges, list):
+        return {}
+    targets: dict[str, str] = {}
+    for item in challenges:
+        if isinstance(item, dict):
+            cid = item.get("challenge_id")
+            oid = item.get("target_option_id")
+            if isinstance(cid, str) and cid and isinstance(oid, str) and oid:
+                targets[cid] = oid
+    return targets
+
+
 def _format_direction_context(
     *,
     decision: DirectionDecision | None,
     selected_option: RouteOption | None,
     rejected_options: Sequence[RouteOption],
+    challenge_targets: Mapping[str, str] | None = None,
 ) -> str:
     if decision is None and selected_option is None:
         return ""
@@ -452,17 +476,35 @@ def _format_direction_context(
                 )
             lines.append(f"- absorbed_points: {json.dumps(trimmed_points, ensure_ascii=False)}")
         if decision.instructions:
-            compact_instr = _truncate_inline(decision.instructions, _MAX_DIRECTION_ITEM_CHARS)
-            lines.append(f"- human_instructions: {compact_instr}")
+            lines.append(f"- human_instructions: {decision.instructions.strip()}")
         if decision.dissent_dispositions:
-            adopted = [
-                {
-                    "challenge_id": rec.challenge_id,
-                    "reason": _truncate_inline(rec.reason, _MAX_DIRECTION_REASON_CHARS),
-                }
-                for rec in decision.dissent_dispositions
-                if rec.disposition == "adopt"
-            ]
+            target_map = challenge_targets or {}
+            absorbed_blob = "\n".join(decision.absorbed_points)
+            adopted: list[dict[str, str]] = []
+            other_route_adopted = 0
+            for rec in decision.dissent_dispositions:
+                if rec.disposition != "adopt":
+                    continue
+                target_opt = target_map.get(rec.challenge_id)
+                explicitly_absorbed = bool(
+                    re.search(
+                        rf"(?<![A-Za-z0-9_-]){re.escape(rec.challenge_id)}(?![A-Za-z0-9_-])",
+                        absorbed_blob,
+                    )
+                )
+                if (
+                    target_opt is not None
+                    and target_opt != decision.selected_option_id
+                    and not explicitly_absorbed
+                ):
+                    other_route_adopted += 1
+                    continue
+                adopted.append(
+                    {
+                        "challenge_id": rec.challenge_id,
+                        "reason": _truncate_inline(rec.reason, _MAX_DIRECTION_REASON_CHARS),
+                    }
+                )
             accept_risk_count = sum(
                 1 for rec in decision.dissent_dispositions if rec.disposition == "accept_risk"
             )
@@ -479,11 +521,17 @@ def _format_direction_context(
                         ensure_ascii=False,
                     )
                 )
-            if accept_risk_count or deferred_count:
+            if accept_risk_count or deferred_count or other_route_adopted:
+                summary_parts = [
+                    f"accept_risk={accept_risk_count}",
+                    f"defer_out_of_scope={deferred_count}",
+                ]
+                if other_route_adopted:
+                    summary_parts.append(f"non_selected_route_adopted={other_route_adopted}")
                 lines.append(
-                    f"- non_adopted_dissents_summary: accept_risk={accept_risk_count}, "
-                    f"defer_out_of_scope={deferred_count} "
-                    "(do NOT add modules or wrappers for accepted-risk or deferred items)"
+                    f"- non_adopted_dissents_summary: {', '.join(summary_parts)} "
+                    "(do NOT add modules or wrappers for non-selected, accepted-risk, or "
+                    "deferred items)"
                 )
     if selected_option is not None:
         compact_selected = {
@@ -692,6 +740,7 @@ class DesignStage:
             decision=decision,
             selected_option=selected_option,
             rejected_options=rejected_options,
+            challenge_targets=_load_challenge_targets(self._run_dir(run_id)),
         )
         base_prompt = (
             f"Workspace root: {self.workspace_root}\n"

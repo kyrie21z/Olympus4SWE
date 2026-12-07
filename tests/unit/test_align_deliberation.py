@@ -322,3 +322,39 @@ def test_stage1_engineering_critique_retries_until_evidence_refs_grounded(tmp_pa
         note.id == "E1" and note.evidence_refs == ["src/service.py:1"]
         for note in updated.minority_notes
     )
+
+
+def test_stage1_critique_rejects_out_of_bounds_line_number(tmp_path: Path) -> None:
+    src_file = tmp_path / "app.py"
+    src_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+    eng_attempts = 0
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        nonlocal eng_attempts
+        if _role(msgs) != "engineering":
+            return pb.LLMResponse(content='{"notes": [], "choices": [], "code_conflicts": []}')
+        eng_attempts += 1
+        ref = "app.py:999" if eng_attempts == 1 else "app.py:1"
+        return pb.LLMResponse(
+            content=_j(
+                notes=[
+                    {
+                        "id": "E-OOB",
+                        "perspective": "engineering",
+                        "severity": "warning",
+                        "summary": "Constant must stay immutable",
+                        "evidence_refs": [ref],
+                    }
+                ]
+            )
+        )
+
+    _, rid, stage = _setup(tmp_path, responder=responder)
+    updated = stage.critique_spec(run_id=rid, aggregate=True)
+
+    assert eng_attempts == 2
+    assert any(
+        note.id == "E-OOB" and note.evidence_refs == ["app.py:1"]
+        for note in updated.minority_notes
+    )

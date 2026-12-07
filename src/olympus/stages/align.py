@@ -273,6 +273,17 @@ def _validate_critique_evidence_ref(
         candidate = (root / rel_path).resolve()
         if not candidate.is_relative_to(root) or not candidate.is_file():
             return f"evidence_ref file not found in workspace: {ref!r}"
+        try:
+            line_count = len(candidate.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            return f"evidence_ref file unreadable in workspace: {ref!r}"
+        start_line = int(match.group("start"))
+        end_line = int(match.group("end")) if match.group("end") else start_line
+        if line_count == 0 or start_line > line_count or end_line > line_count:
+            return (
+                f"evidence_ref line range out of bounds for {rel_path!r} "
+                f"(file has {line_count} line(s)): {ref!r}"
+            )
     return None
 
 

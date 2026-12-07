@@ -615,6 +615,29 @@ def test_surgical_tier_runs_single_route_and_skips_r3_on_warning_only(tmp_path: 
     assert tier == "surgical"
     assert axes == ("minimal_diff",)
 
+    three_req_spec = surgical_spec.model_copy(
+        update={
+            "requirements": [
+                surgical_spec.requirements[0],
+                c.RequirementItem(
+                    id="R2",
+                    actor="caller",
+                    description="Preserve valid-range return values",
+                    ears_criteria=[crit],
+                ),
+                c.RequirementItem(
+                    id="R3",
+                    actor="caller",
+                    description="Expose unit tests covering boundaries",
+                    ears_criteria=[crit],
+                ),
+            ]
+        }
+    )
+    tier_three, axes_three, _ = classify_deliberation_tier(three_req_spec, brief)
+    assert tier_three == "full"
+    assert len(axes_three) == 3
+
     r3_called = False
     challenger_prompts: list[str] = []
 

@@ -309,11 +309,37 @@ def test_direction_context_compresses_non_adopted_dissents_and_omits_duplicate_m
         workspace_root=tmp_path,
         artifacts_root=tmp_path / "runs",
     )
+    delib_artifact = tmp_path / "runs" / run_id / "deliberation-design.json"
+    delib_artifact.parent.mkdir(parents=True, exist_ok=True)
+    delib_artifact.write_text(
+        json.dumps(
+            {
+                "review": {
+                    "challenges": [
+                        {"challenge_id": "CH-ADOPT-1", "target_option_id": "opt-1"},
+                        {"challenge_id": "CH-OTHER-2", "target_option_id": "opt-2"},
+                        {"challenge_id": "CH-ABSORB-2", "target_option_id": "opt-2"},
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     dispositions = [
         DissentDispositionRecord(
             challenge_id="CH-ADOPT-1",
             disposition="adopt",
             reason="Keep single transaction boundary for note writes",
+        ),
+        DissentDispositionRecord(
+            challenge_id="CH-OTHER-2",
+            disposition="adopt",
+            reason="Unrelated opt-2 adapter cleanup not absorbed into opt-1",
+        ),
+        DissentDispositionRecord(
+            challenge_id="CH-ABSORB-2",
+            disposition="adopt",
+            reason="Cross-route safety guard explicitly absorbed",
         ),
         *[
             DissentDispositionRecord(
@@ -332,11 +358,17 @@ def test_direction_context_compresses_non_adopted_dissents_and_omits_duplicate_m
             for idx in range(1, 4)
         ],
     ]
+    long_instructions = (
+        ("Keep a single deep module. " * 12) + "Explicitly rollback on commit error."
+    )
     decision = DirectionDecision(
         spec_hash=spec.content_hash,
         selected_option_id="opt-1",
-        absorbed_points=[f"Absorbed point #{idx}" for idx in range(1, 8)],
-        instructions="Keep a single deep module.",
+        absorbed_points=[
+            "[CH-ABSORB-2] Cross-route safety guard",
+            *[f"Absorbed point #{idx}" for idx in range(2, 8)],
+        ],
+        instructions=long_instructions,
         dissent_dispositions=dispositions,
     )
     selected = RouteOption(
@@ -369,8 +401,11 @@ def test_direction_context_compresses_non_adopted_dissents_and_omits_duplicate_m
     prompt = seen_prompts[0]
     assert "GoalSpec markdown:" not in prompt
     assert "CH-ADOPT-1" in prompt
+    assert "CH-ABSORB-2" in prompt
+    assert "CH-OTHER-2" not in prompt
     assert "CH-WARN-1" not in prompt
     assert "CH-DEF-1" not in prompt
-    assert "accept_risk=10, defer_out_of_scope=3" in prompt
+    assert "accept_risk=10, defer_out_of_scope=3, non_selected_route_adopted=1" in prompt
     assert "2 additional absorbed point(s) omitted" in prompt
+    assert "Explicitly rollback on commit error." in prompt
     assert "cohesion_guard" in prompt

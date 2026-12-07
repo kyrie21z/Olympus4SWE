@@ -127,6 +127,11 @@ _REVISER_PROMPT = (
 )
 
 
+def _is_metadata_path(path: str) -> bool:
+    normalized = path.strip().replace("\\", "/").lstrip("./")
+    return bool(_METADATA_PATH_RE.search(normalized))
+
+
 def _is_non_logic_path(path: str) -> bool:
     normalized = path.strip().replace("\\", "/").lstrip("./")
     return bool(_TEST_PATH_RE.search(normalized) or _METADATA_PATH_RE.search(normalized))
@@ -137,7 +142,15 @@ def classify_deliberation_tier(
     brief: RepoContextBrief,
 ) -> tuple[DeliberationTier, tuple[RouteAxis, ...], str]:
     """Deterministically classify Stage 2 deliberation breadth from frozen GoalSpec + R0 brief."""
-    core_code_paths = [p for p in brief.relevant_paths if p.strip() and not _is_non_logic_path(p)]
+    unique_paths = list(
+        dict.fromkeys(
+            p.strip().replace("\\", "/").lstrip("./")
+            for p in brief.relevant_paths
+            if p.strip()
+        )
+    )
+    non_meta_paths = [p for p in unique_paths if not _is_metadata_path(p)]
+    core_code_paths = [p for p in non_meta_paths if not _is_non_logic_path(p)]
     has_blocking_notes = any(
         note.severity == CritiqueSeverity.BLOCKING and not note.resolved
         for note in spec.minority_notes
@@ -160,7 +173,8 @@ def classify_deliberation_tier(
     narrow_kind = spec.deliverable_kind in {DeliverableKind.LIBRARY, DeliverableKind.CLI}
     narrow_surface = (
         len(core_code_paths) <= 1
-        and len(brief.relevant_paths) <= 5
+        and len(non_meta_paths) <= 2
+        and len(unique_paths) <= 4
         and len(unresolved_ambiguities) == 0
         and len(spec.open_ambiguities) <= 1
         and not has_blocking_notes
@@ -168,7 +182,7 @@ def classify_deliberation_tier(
     if (
         narrow_kind
         and narrow_surface
-        and len(spec.requirements) <= 3
+        and len(spec.requirements) <= 2
         and len(brief.key_seams) <= 2
         and len(spec.test_seams) <= 2
         and not _ARCH_COMPLEXITY_RE.search(corpus)

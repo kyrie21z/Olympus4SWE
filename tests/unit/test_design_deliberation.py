@@ -239,6 +239,7 @@ def _default_stage2_responder(
 
 def test_r0_r3_near_duplicate_and_role_drivers(tmp_path: Path) -> None:
     seen_models: dict[str, str | None] = {}
+    seen_disable_tools: dict[str, bool] = {}
 
     class RecordingDriver:
         name = "rec"
@@ -246,6 +247,7 @@ def test_r0_r3_near_duplicate_and_role_drivers(tmp_path: Path) -> None:
 
         def run_turn(self, request: hd.DriverTurnRequest, **_kw: object) -> hd.TurnOutcome:
             seen_models[request.actor] = request.model
+            seen_disable_tools[request.actor] = request.disable_tools
             resp = _default_stage2_responder(
                 [pb.ChatMessage(role="user", content=request.user_prompt)]
             )
@@ -279,6 +281,10 @@ def test_r0_r3_near_duplicate_and_role_drivers(tmp_path: Path) -> None:
     assert seen_models["deliberation:proposer:minimal_diff"] == "m-min"
     assert seen_models["deliberation:challenger"] == "m-chk"
     assert seen_models["deliberation:proposer:clean_seam"] == "base-model"
+    assert seen_disable_tools["deliberation:brief"] is False
+    assert seen_disable_tools["deliberation:challenger"] is False
+    assert seen_disable_tools["deliberation:proposer:minimal_diff"] is True
+    assert seen_disable_tools["deliberation:proposer:opt-1"] is True
     assert stage.state_path(rid).is_file()
     submitted = [
         ev.payload
@@ -614,6 +620,35 @@ def test_surgical_tier_runs_single_route_and_skips_r3_on_warning_only(tmp_path: 
     tier, axes, _reason = classify_deliberation_tier(surgical_spec, brief)
     assert tier == "surgical"
     assert axes == ("minimal_diff",)
+
+    answered_stage1_noise_spec = surgical_spec.model_copy(
+        update={
+            "open_ambiguities": [
+                c.AmbiguityItem(
+                    id=f"AMB-{idx}",
+                    question=f"Resolved clarification #{idx}?",
+                    impact="minor detail",
+                    options=["yes", "no"],
+                    answer="yes",
+                )
+                for idx in range(1, 4)
+            ],
+            "minority_notes": [
+                c.CritiqueNote(
+                    id="N-S1",
+                    perspective=c.CritiquePerspective.ENGINEERING,
+                    severity=c.CritiqueSeverity.BLOCKING,
+                    summary="Stage 1 note already accepted at spec freeze",
+                    evidence_refs=["src/pricing/discount.py:1"],
+                )
+            ],
+        }
+    )
+    tier_answered, axes_answered, _ = classify_deliberation_tier(
+        answered_stage1_noise_spec, brief
+    )
+    assert tier_answered == "surgical"
+    assert axes_answered == ("minimal_diff",)
 
     three_req_spec = surgical_spec.model_copy(
         update={

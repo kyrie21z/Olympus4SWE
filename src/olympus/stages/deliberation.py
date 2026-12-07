@@ -51,10 +51,10 @@ RouteAxis = Literal["minimal_diff", "clean_seam", "failure_first"]
 DeliberationTier = Literal["surgical", "focused", "full"]
 DEFAULT_ROUTE_AXES: tuple[RouteAxis, ...] = ("minimal_diff", "clean_seam", "failure_first")
 
-_BRIEF_STEP_CAP = 6
-_PROPOSER_STEP_CAP = 8
-_CHALLENGER_STEP_CAP = 8
-_REVISER_STEP_CAP = 6
+_BRIEF_STEP_CAP = 5
+_PROPOSER_STEP_CAP = 2
+_CHALLENGER_STEP_CAP = 6
+_REVISER_STEP_CAP = 2
 
 _MAX_CHALLENGES_PER_OPTION = 2
 _MAX_TOTAL_CHALLENGES = 6
@@ -90,20 +90,25 @@ _FOCUSED_EXCLUDE_RE = re.compile(
 _AXIS_DIRECTIVES: dict[str, str] = {
     "minimal_diff": "Minimize changed surface area and reuse existing interfaces/paths.",
     "clean_seam": "Establish clear module boundaries and contracts even if seams shift.",
-    "failure_first": "Prioritize failure recovery, idempotency, concurrency guards, and rollback.",
+    "failure_first": (
+        "Prioritize failure recovery, idempotency, concurrency guards, and rollback while keeping "
+        "transactional state transitions cohesive in minimal deep modules (avoid splitting a "
+        "single database/transaction core across unnecessary layers)."
+    ),
     "custom": "Follow the human-supplied custom constraint strictly without diluting it.",
 }
 _BRIEF_PROMPT = (
-    "Inspect the repository strictly read-only to produce a concise RepoContextBrief JSON "
-    "summarizing relevant paths, existing seams, and system constraints."
+    "Inspect the repository strictly read-only to produce a concise, high-signal RepoContextBrief "
+    "JSON summarizing relevant paths, exact public function/class seams, key line numbers, and "
+    "existing storage/concurrency/compatibility constraints so downstream proposers need no extra "
+    "repository scans."
 )
 _PROPOSER_PROMPT = (
     "You are an independent read-only architecture proposer in Stage 2 deliberation. "
-    "Design ONE distinct, cohesive RouteOption bound strictly to the assigned constraint_axis. "
-    "Rely primarily on the provided RepoContextBrief and do at most 1-2 targeted file reads "
-    "only when verifying an exact symbol or line. Prefer deep cohesive modules over speculative "
-    "splits. Do not reference other routes or invent champion recommendations. "
-    "Output RouteOption JSON."
+    "Design ONE distinct, cohesive RouteOption bound strictly to the assigned constraint_axis "
+    "directly from the provided RepoContextBrief and frozen GoalSpec (do NOT call tools). "
+    "Prefer 1-2 deep cohesive modules over speculative horizontal splits. "
+    "Do not reference other routes or invent champion recommendations. Output RouteOption JSON."
 )
 _CHALLENGER_PROMPT = (
     "You are a cold-start read-only challenger reviewing Stage 2 RouteOption proposals. "
@@ -151,7 +156,7 @@ def classify_deliberation_tier(
     )
     non_meta_paths = [p for p in unique_paths if not _is_metadata_path(p)]
     core_code_paths = [p for p in non_meta_paths if not _is_non_logic_path(p)]
-    has_blocking_notes = any(
+    has_blocking_notes = spec.status != SpecStatus.CONFIRMED and any(
         note.severity == CritiqueSeverity.BLOCKING and not note.resolved
         for note in spec.minority_notes
     )
@@ -176,7 +181,6 @@ def classify_deliberation_tier(
         and len(non_meta_paths) <= 2
         and len(unique_paths) <= 4
         and len(unresolved_ambiguities) == 0
-        and len(spec.open_ambiguities) <= 1
         and not has_blocking_notes
     )
     if (
@@ -521,7 +525,7 @@ class DeliberationStage:
             workspace_root=self.workspace_root, actor=f"deliberation:proposer:{axis}",
             system_prompt=_PROPOSER_PROMPT, user_prompt=prompt, model_cls=RouteOption,
             trace_path=self._trace(run_id, f"proposer_{assigned_id}"),
-            max_steps=max_steps, transform=normalize,
+            max_steps=max_steps, disable_tools=True, transform=normalize,
         )
         return proposed, label
 
@@ -719,7 +723,7 @@ class DeliberationStage:
             workspace_root=self.workspace_root, actor=f"deliberation:proposer:{option.option_id}",
             system_prompt=_REVISER_PROMPT, user_prompt=prompt, model_cls=OptionRevision,
             trace_path=self._trace(run_id, f"reviser_{option.option_id}_r{revision_index}"),
-            max_steps=max_steps, max_validation_retries=2,
+            max_steps=max_steps, disable_tools=not bool(human_message), max_validation_retries=2,
             validation_header="[ANTI-HANDWAVING REVISION VALIDATION FAILED]",
             validation_instruction=(
                 "Answer every challenge and apply real structural changes when claiming 'revised'."

@@ -202,24 +202,33 @@ Do NOT invent scores, vote, or rewrite the spec.
 If no issues exist, return {{"notes": [], "choices": [], "code_conflicts": []}}.
 Output ONLY valid JSON matching CritiqueOutput with no `$comment`, `$schema`, or extra keys."""
 
+_MAX_CRITIQUE_NOTES_PER_PERSPECTIVE = 2
+_MAX_CRITIQUE_CHOICES_PER_PERSPECTIVE = 2
+_MAX_CRITIQUE_CONFLICTS_PER_PERSPECTIVE = 2
+_DELIBERATION_CRITIQUE_MAX_STEPS = 4
+
 _CRITIQUE_DIRECTIVES: dict[CritiquePerspective, str] = {
     CritiquePerspective.PRODUCT: (
         "Scope directive: focus ONLY on scope boundaries, missing journeys, and scope cuts "
         "(minimal vs full); ignore internals. Surface genuine scope forks in `choices`. "
-        "Whenever a note references an existing repository file, include its workspace-relative "
-        "`path:line` in `evidence_refs`."
+        "Keep output concise (at most 2 notes and 2 choices); merge related points and return "
+        "empty lists for clear single-file changes. Whenever a note references an existing "
+        "repository file, include its workspace-relative `path:line` in `evidence_refs`."
     ),
     CritiquePerspective.QA: (
         "Testability directive: focus ONLY on ambiguous wording, unverifiable acceptance criteria, "
-        "and edge cases; ignore internals. Quote the exact criterion text. Whenever referencing "
-        "an existing test or source file in the workspace, cite workspace-relative `path:line` "
-        "in `evidence_refs`."
+        "and edge cases; ignore internals. Quote the exact criterion text. Keep output concise "
+        "(at most 2 notes); merge related edge cases and return empty lists if criteria are "
+        "already testable. Whenever referencing an existing test or source file in the workspace, "
+        "cite workspace-relative `path:line` in `evidence_refs`."
     ),
     CritiquePerspective.ENGINEERING: (
         "Constraint directive: inspect the workspace read-only for repo constraints and interface "
-        "conflicts; no module splits yet. When repository files exist, EVERY engineering note and "
-        "code_conflict MUST include at least one valid workspace-relative `path:line` (e.g., "
-        "`src/module.py:12`) in `evidence_refs`. Set `blocking` only if genuinely blocked."
+        "conflicts; no module splits yet. Keep output concise (at most 2 notes and 2 "
+        "code_conflicts); merge related points and return empty lists if no real constraint "
+        "conflict exists. When repository files exist, EVERY engineering note and code_conflict "
+        "MUST include at least one valid workspace-relative `path:line` (e.g., `src/module.py:12`) "
+        "in `evidence_refs`. Set `blocking` only if genuinely blocked."
     ),
 }
 
@@ -295,6 +304,21 @@ def _validate_critique_output(
     workspace_has_files: bool,
 ) -> list[str]:
     errors: list[str] = []
+    if len(output.notes) > _MAX_CRITIQUE_NOTES_PER_PERSPECTIVE:
+        errors.append(
+            f"too many notes ({len(output.notes)} > {_MAX_CRITIQUE_NOTES_PER_PERSPECTIVE}); "
+            "merge related issues into at most 2 concise high-signal notes"
+        )
+    if len(output.choices) > _MAX_CRITIQUE_CHOICES_PER_PERSPECTIVE:
+        errors.append(
+            f"too many choices ({len(output.choices)} > {_MAX_CRITIQUE_CHOICES_PER_PERSPECTIVE}); "
+            "keep only the most consequential scope forks"
+        )
+    if len(output.code_conflicts) > _MAX_CRITIQUE_CONFLICTS_PER_PERSPECTIVE:
+        errors.append(
+            f"too many code_conflicts ({len(output.code_conflicts)} > "
+            f"{_MAX_CRITIQUE_CONFLICTS_PER_PERSPECTIVE}); consolidate related conflicts"
+        )
     for note in output.notes:
         for ref in note.evidence_refs:
             if err := _validate_critique_evidence_ref(
@@ -1221,7 +1245,9 @@ class AlignStage:
                 user_prompt=user_prompt,
                 model_cls=CritiqueOutput,
                 trace_path=self._trace_file(run_id, f"align-critic-{perspective.value}"),
-                max_steps=10,
+                max_steps=(
+                    _DELIBERATION_CRITIQUE_MAX_STEPS if require_engineering_evidence else 10
+                ),
                 max_validation_retries=1 if require_engineering_evidence else 0,
                 validation_header="[CRITIQUE EVIDENCE VALIDATION FAILED]",
                 validation_instruction=(

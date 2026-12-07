@@ -358,3 +358,51 @@ def test_stage1_critique_rejects_out_of_bounds_line_number(tmp_path: Path) -> No
         note.id == "E-OOB" and note.evidence_refs == ["app.py:1"]
         for note in updated.minority_notes
     )
+
+
+def test_stage1_deliberation_caps_notes_and_routes_blocked_align_through_critic(
+    tmp_path: Path,
+) -> None:
+    wf = gl.load_workflow("deliberative_blueprint")
+    align_router = next(r for r in wf.routers if r.at == "align")
+    assert align_router.rules["blocked"] == "critic"
+
+    prod_attempts = 0
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        nonlocal prod_attempts
+        if _role(msgs) != "product":
+            return pb.LLMResponse(content='{"notes": [], "choices": [], "code_conflicts": []}')
+        prod_attempts += 1
+        if prod_attempts == 1:
+            return pb.LLMResponse(
+                content=_j(
+                    notes=[
+                        {
+                            "id": f"P{idx}",
+                            "perspective": "product",
+                            "severity": "warning",
+                            "summary": f"Redundant scope nit #{idx}",
+                        }
+                        for idx in range(1, 4)
+                    ]
+                )
+            )
+        return pb.LLMResponse(
+            content=_j(
+                notes=[
+                    {
+                        "id": "P1",
+                        "perspective": "product",
+                        "severity": "warning",
+                        "summary": "Consolidated scope boundary note",
+                    }
+                ]
+            )
+        )
+
+    _, rid, stage = _setup(tmp_path, responder=responder)
+    updated = stage.critique_spec(run_id=rid, aggregate=True)
+
+    assert prod_attempts == 2
+    assert len(updated.minority_notes) == 1

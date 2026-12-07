@@ -2308,5 +2308,3 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     assert newest_rec["pending_gates"] == ["spec"]
     assert newest_rec["latest_pause"]["event_type"] == "session.paused"
     assert newest_rec["token_usage"]["total_tokens"] == 21
-
-

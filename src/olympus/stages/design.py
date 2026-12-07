@@ -414,6 +414,20 @@ def _classify(
     )
 
 
+_MAX_DIRECTION_ABSORBED_POINTS = 5
+_MAX_DIRECTION_ADOPTED_DISPOSITIONS = 5
+_MAX_DIRECTION_REJECTED_TRADEOFFS = 3
+_MAX_DIRECTION_ITEM_CHARS = 220
+_MAX_DIRECTION_REASON_CHARS = 160
+
+
+def _truncate_inline(text: str, limit: int) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
 def _format_direction_context(
     *,
     decision: DirectionDecision | None,
@@ -427,22 +441,68 @@ def _format_direction_context(
         lines.append(f"- decision_id: {decision.decision_id}")
         lines.append(f"- selected_option_id: {decision.selected_option_id}")
         if decision.absorbed_points:
-            absorbed = json.dumps(decision.absorbed_points, ensure_ascii=False)
-            lines.append(f"- absorbed_points: {absorbed}")
-        if decision.instructions:
-            lines.append(f"- human_instructions: {decision.instructions}")
-        if decision.dissent_dispositions:
-            lines.append(
-                "- dissent_dispositions: "
-                + json.dumps(
-                    [rec.model_dump(mode="json") for rec in decision.dissent_dispositions],
-                    ensure_ascii=False,
+            trimmed_points = [
+                _truncate_inline(pt, _MAX_DIRECTION_ITEM_CHARS)
+                for pt in decision.absorbed_points[:_MAX_DIRECTION_ABSORBED_POINTS]
+            ]
+            if len(decision.absorbed_points) > _MAX_DIRECTION_ABSORBED_POINTS:
+                omitted = len(decision.absorbed_points) - _MAX_DIRECTION_ABSORBED_POINTS
+                trimmed_points.append(
+                    f"({omitted} additional absorbed point(s) omitted for brevity)"
                 )
+            lines.append(f"- absorbed_points: {json.dumps(trimmed_points, ensure_ascii=False)}")
+        if decision.instructions:
+            compact_instr = _truncate_inline(decision.instructions, _MAX_DIRECTION_ITEM_CHARS)
+            lines.append(f"- human_instructions: {compact_instr}")
+        if decision.dissent_dispositions:
+            adopted = [
+                {
+                    "challenge_id": rec.challenge_id,
+                    "reason": _truncate_inline(rec.reason, _MAX_DIRECTION_REASON_CHARS),
+                }
+                for rec in decision.dissent_dispositions
+                if rec.disposition == "adopt"
+            ]
+            accept_risk_count = sum(
+                1 for rec in decision.dissent_dispositions if rec.disposition == "accept_risk"
             )
+            deferred_count = sum(
+                1
+                for rec in decision.dissent_dispositions
+                if rec.disposition == "defer_out_of_scope"
+            )
+            if adopted:
+                lines.append(
+                    "- adopted_dissents: "
+                    + json.dumps(
+                        adopted[:_MAX_DIRECTION_ADOPTED_DISPOSITIONS],
+                        ensure_ascii=False,
+                    )
+                )
+            if accept_risk_count or deferred_count:
+                lines.append(
+                    f"- non_adopted_dissents_summary: accept_risk={accept_risk_count}, "
+                    f"defer_out_of_scope={deferred_count} "
+                    "(do NOT add modules or wrappers for accepted-risk or deferred items)"
+                )
     if selected_option is not None:
+        compact_selected = {
+            "option_id": selected_option.option_id,
+            "constraint_axis": selected_option.constraint_axis,
+            "summary": _truncate_inline(selected_option.summary, 280),
+            "target_paths": list(selected_option.target_paths),
+            "key_seams": list(selected_option.key_seams),
+            "assumptions": [
+                _truncate_inline(item, _MAX_DIRECTION_REASON_CHARS)
+                for item in selected_option.assumptions[:6]
+            ],
+            "tradeoffs": [
+                _truncate_inline(item, _MAX_DIRECTION_REASON_CHARS)
+                for item in selected_option.tradeoffs[:4]
+            ],
+        }
         lines.append(
-            "- selected_route: "
-            + json.dumps(selected_option.model_dump(mode="json"), ensure_ascii=False)
+            "- selected_route: " + json.dumps(compact_selected, ensure_ascii=False)
         )
     if rejected_options:
         lines.append(
@@ -452,8 +512,11 @@ def _format_direction_context(
                     {
                         "option_id": opt.option_id,
                         "constraint_axis": opt.constraint_axis,
-                        "summary": opt.summary,
-                        "tradeoffs": opt.tradeoffs,
+                        "summary": _truncate_inline(opt.summary, 180),
+                        "tradeoffs": [
+                            _truncate_inline(t, _MAX_DIRECTION_REASON_CHARS)
+                            for t in opt.tradeoffs[:_MAX_DIRECTION_REJECTED_TRADEOFFS]
+                        ],
                         "invalidated": opt.invalidated,
                     }
                     for opt in rejected_options
@@ -461,6 +524,11 @@ def _format_direction_context(
                 ensure_ascii=False,
             )
         )
+    lines.append(
+        "- cohesion_guard: Implement adopted points as internal invariants, state transitions, "
+        "or transaction guards inside deep cohesive modules; do NOT split a single-transaction "
+        "core into extra modules or pass-through wrappers just to mirror individual challenges."
+    )
     return "\n".join(lines) + "\n\n"
 
 
@@ -629,7 +697,6 @@ class DesignStage:
             f"Workspace root: {self.workspace_root}\n"
             f"{inventory}\n"
             f"Frozen GoalSpec:\n{spec.model_dump_json(indent=2)}\n\n"
-            f"GoalSpec markdown:\n{spec.to_markdown()}\n"
             f"{deliberation_block}"
             f"Set spec_id='{spec.spec_id}' and spec_hash='{spec.content_hash}'.\n"
             f"Return DesignSpec JSON matching schema:\n{schema_json}"

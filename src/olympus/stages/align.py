@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -204,17 +205,107 @@ Output ONLY valid JSON matching CritiqueOutput with no `$comment`, `$schema`, or
 _CRITIQUE_DIRECTIVES: dict[CritiquePerspective, str] = {
     CritiquePerspective.PRODUCT: (
         "Scope directive: focus ONLY on scope boundaries, missing journeys, and scope cuts "
-        "(minimal vs full); ignore internals. Surface genuine scope forks in `choices`."
+        "(minimal vs full); ignore internals. Surface genuine scope forks in `choices`. "
+        "Whenever a note references an existing repository file, include its workspace-relative "
+        "`path:line` in `evidence_refs`."
     ),
     CritiquePerspective.QA: (
         "Testability directive: focus ONLY on ambiguous wording, unverifiable acceptance criteria, "
-        "and edge cases; ignore internals. Quote the exact criterion text."
+        "and edge cases; ignore internals. Quote the exact criterion text. Whenever referencing "
+        "an existing test or source file in the workspace, cite workspace-relative `path:line` "
+        "in `evidence_refs`."
     ),
     CritiquePerspective.ENGINEERING: (
-        "Constraint directive: inspect read-only for repo constraints and interface conflicts; "
-        "no module splits yet. Cite `path:line` in `evidence_refs`; set `blocking` only if blocked."
+        "Constraint directive: inspect the workspace read-only for repo constraints and interface "
+        "conflicts; no module splits yet. When repository files exist, EVERY engineering note and "
+        "code_conflict MUST include at least one valid workspace-relative `path:line` (e.g., "
+        "`src/module.py:12`) in `evidence_refs`. Set `blocking` only if genuinely blocked."
     ),
 }
+
+_CRITIQUE_EVIDENCE_REF_RE = re.compile(
+    r"^(?P<path>[^\s:]+):(?P<start>[1-9]\d*)(?:-(?P<end>[1-9]\d*))?$"
+)
+_IGNORED_WORKSPACE_DIRS = frozenset(
+    {
+        ".git",
+        ".olympus",
+        ".venv",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "__pycache__",
+        "runs",
+        "node_modules",
+    }
+)
+
+
+def _workspace_has_inspectable_files(workspace_root: Path) -> bool:
+    """Return True if workspace_root contains real repo files beyond Olympus runtime artifacts."""
+    if not workspace_root.is_dir():
+        return False
+    for _dirpath, dirnames, filenames in os.walk(workspace_root):
+        dirnames[:] = [d for d in dirnames if d not in _IGNORED_WORKSPACE_DIRS]
+        for name in filenames:
+            if not name.startswith("olympus.db"):
+                return True
+    return False
+
+
+def _validate_critique_evidence_ref(
+    ref: str,
+    workspace_root: Path,
+    *,
+    check_exists: bool,
+) -> str | None:
+    raw = ref.strip()
+    match = _CRITIQUE_EVIDENCE_REF_RE.match(raw)
+    if match is None:
+        return f"invalid evidence_ref {ref!r} (expected workspace-relative 'path:line')"
+    rel_path = match.group("path").replace("\\", "/")
+    if rel_path.startswith("/") or ".." in Path(rel_path).parts:
+        return f"evidence_ref must stay workspace-relative: {ref!r}"
+    if match.group("end") and int(match.group("end")) < int(match.group("start")):
+        return f"evidence_ref line range is inverted: {ref!r}"
+    if check_exists:
+        root = workspace_root.resolve()
+        candidate = (root / rel_path).resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            return f"evidence_ref file not found in workspace: {ref!r}"
+    return None
+
+
+def _validate_critique_output(
+    output: CritiqueOutput,
+    *,
+    perspective: CritiquePerspective,
+    workspace_root: Path,
+    workspace_has_files: bool,
+) -> list[str]:
+    errors: list[str] = []
+    for note in output.notes:
+        for ref in note.evidence_refs:
+            if err := _validate_critique_evidence_ref(
+                ref, workspace_root, check_exists=workspace_has_files
+            ):
+                errors.append(f"note {note.id}: {err}")
+        if (
+            perspective == CritiquePerspective.ENGINEERING
+            and workspace_has_files
+            and not note.evidence_refs
+        ):
+            errors.append(
+                f"engineering note {note.id} must cite at least one workspace-relative "
+                "'path:line' in evidence_refs"
+            )
+    for conflict in output.code_conflicts:
+        for ref in conflict.evidence_refs:
+            if err := _validate_critique_evidence_ref(
+                ref, workspace_root, check_exists=workspace_has_files
+            ):
+                errors.append(f"code_conflict {conflict.conflict_id}: {err}")
+    return errors
 
 _MAX_BLOCKING_AMBIGUITIES = 3
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)、])\s*")
@@ -1056,7 +1147,11 @@ class AlignStage:
         return updated
 
     def _run_parallel_critique(
-        self, *, run_id: str, spec: GoalSpec
+        self,
+        *,
+        run_id: str,
+        spec: GoalSpec,
+        require_engineering_evidence: bool = False,
     ) -> list[tuple[CritiquePerspective, CritiqueOutput]]:
         """Run isolated cold-start read-only critique perspectives in parallel."""
         perspectives = (
@@ -1066,6 +1161,11 @@ class AlignStage:
         )
 
         critique_schema = json.dumps(CritiqueOutput.model_json_schema(), ensure_ascii=False)
+        workspace_has_files = (
+            _workspace_has_inspectable_files(self.workspace_root)
+            if require_engineering_evidence
+            else False
+        )
 
         def run_one(
             perspective: CritiquePerspective,
@@ -1087,6 +1187,18 @@ class AlignStage:
                 f"Set perspective='{perspective.value}' on every note.\n"
                 f"Return JSON matching schema:\n{critique_schema}"
             )
+            validator = (
+                (
+                    lambda candidate: _validate_critique_output(
+                        candidate,
+                        perspective=perspective,
+                        workspace_root=self.workspace_root,
+                        workspace_has_files=workspace_has_files,
+                    )
+                )
+                if require_engineering_evidence
+                else None
+            )
             out = run_structured_turn(
                 driver=driver,
                 driver_model=driver_model,
@@ -1099,6 +1211,13 @@ class AlignStage:
                 model_cls=CritiqueOutput,
                 trace_path=self._trace_file(run_id, f"align-critic-{perspective.value}"),
                 max_steps=10,
+                max_validation_retries=1 if require_engineering_evidence else 0,
+                validation_header="[CRITIQUE EVIDENCE VALIDATION FAILED]",
+                validation_instruction=(
+                    "Fix invalid or missing workspace-relative 'path:line' evidence_refs "
+                    "and return valid CritiqueOutput JSON."
+                ),
+                validator=validator,
             )
             return perspective, out
 
@@ -1134,7 +1253,11 @@ class AlignStage:
                 actor="align",
                 payload={"stage": "align_deliberation", "round_index": 0, "trigger": "initial"},
             )
-        outputs = self._run_parallel_critique(run_id=run_id, spec=spec)
+        outputs = self._run_parallel_critique(
+            run_id=run_id,
+            spec=spec,
+            require_engineering_evidence=aggregate,
+        )
         raw_notes = [note for _, out in outputs for note in out.notes]
         if not aggregate:
             return raw_notes, None

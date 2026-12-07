@@ -16,7 +16,11 @@ import olympus.providers.base as pb
 from olympus.core.dag import validate_design_spec
 from olympus.core.store import RunStore
 from olympus.graph.engine import run_graph
-from olympus.stages.deliberation import DeliberationStage, DirectionBlockedError
+from olympus.stages.deliberation import (
+    DeliberationStage,
+    DirectionBlockedError,
+    classify_deliberation_tier,
+)
 
 
 def _confirmed_spec() -> c.GoalSpec:
@@ -563,3 +567,176 @@ def test_design_expansion_repair_and_blueprint_graph_pause_resume(tmp_path: Path
     assert repaired_design.modules[0].name == "RepairedCatalog"
     assert repaired_design.selected_option_id == "opt-1"
     assert repaired_design.decision_ref == decision.decision_id
+
+
+def test_surgical_tier_runs_single_route_and_skips_r3_on_warning_only(tmp_path: Path) -> None:
+    (tmp_path / "src" / "pricing").mkdir(parents=True)
+    (tmp_path / "src" / "pricing" / "discount.py").write_text(
+        "def apply_discount(amount: float, rate: float) -> float:\n"
+        "    return amount * (1 - rate)\n",
+        encoding="utf-8",
+    )
+    crit = c.AcceptanceCriterion(
+        id="AC-1",
+        pattern=c.EarsPattern.UNWANTED_BEHAVIOR,
+        condition="rate < 0 or rate > 1",
+        outcome="apply_discount raises ValueError",
+    )
+    surgical_spec = c.GoalSpec(
+        spec_id="spec-surgical",
+        goal="Update apply_discount(amount, rate) to raise ValueError outside [0, 1]",
+        deliverable_kind=c.DeliverableKind.LIBRARY,
+        observable_surfaces=["Python function apply_discount"],
+        actors=["caller"],
+        test_seams=["pricing.discount.apply_discount"],
+        requirements=[
+            c.RequirementItem(
+                id="R1",
+                actor="caller",
+                description="Reject out-of-range rate values with ValueError",
+                ears_criteria=[crit],
+            )
+        ],
+        out_of_scope=["currency conversion"],
+        status=c.SpecStatus.CONFIRMED,
+    )
+    brief = c.RepoContextBrief(
+        summary="Single pricing helper module in src/pricing/discount.py",
+        relevant_paths=[
+            "src/pricing/discount.py",
+            "src/pricing/__init__.py",
+            "tests/test_discount.py",
+            "pyproject.toml",
+        ],
+        key_seams=["apply_discount(amount, rate)"],
+        existing_constraints=["preserve signature"],
+    )
+    tier, axes, _reason = classify_deliberation_tier(surgical_spec, brief)
+    assert tier == "surgical"
+    assert axes == ("minimal_diff",)
+
+    r3_called = False
+    challenger_prompts: list[str] = []
+
+    def responder(msgs: Sequence[pb.ChatMessage], *_args: Any, **_kw: Any) -> pb.LLMResponse:
+        nonlocal r3_called
+        text = "\n".join(m.content for m in msgs)
+        if "RepoContextBrief JSON" in text:
+            return pb.LLMResponse(content=brief.model_dump_json())
+        if "RouteOption JSON" in text:
+            return pb.LLMResponse(
+                content=json.dumps(
+                    _option_payload(
+                        "opt-1",
+                        "minimal_diff",
+                        ["src/pricing/discount.py", "tests/test_discount.py"],
+                        ["apply_discount"],
+                    )
+                )
+            )
+        if "DeliberationReview JSON" in text:
+            challenger_prompts.append(text)
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "challenges": [
+                            {
+                                "challenge_id": "CH-W1",
+                                "target_option_id": "opt-1",
+                                "kind": "risk",
+                                "severity": "warning",
+                                "summary": "NaN input could bypass simple inequality",
+                                "affected_premise": "Caller passes finite floats",
+                            }
+                        ],
+                        "divergences": [],
+                    }
+                )
+            )
+        if "OptionRevision JSON" in text:
+            r3_called = True
+        raise AssertionError(f"Unexpected call: {text[:120]}")
+
+    store = RunStore(tmp_path / "olympus.db")
+    rid = store.create_run(title="surgical", workflow_name="deliberative_blueprint")
+    store.save_spec(rid, surgical_spec, actor="align")
+    stage = DeliberationStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=responder),
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "runs",
+    )
+    state = stage.run_deliberation(rid)
+
+    assert [opt.option_id for opt in state.options] == ["opt-1"]
+    assert state.options[0].constraint_axis == "minimal_diff"
+    assert not r3_called
+    assert state.revisions == {}
+    assert state.round_index == 0
+    assert challenger_prompts and "divergences to []" in challenger_prompts[0]
+    completed = [
+        ev.payload
+        for ev in store.list_events(rid)
+        if ev.event_type == "deliberation.round_completed"
+    ]
+    assert completed[-1]["tier"] == "surgical"
+    assert completed[-1]["axes"] == ["minimal_diff"]
+
+
+def test_r2_challenger_enforces_deterministic_challenge_and_blocking_caps(tmp_path: Path) -> None:
+    attempts = 0
+
+    def responder(msgs: Sequence[pb.ChatMessage], *args: Any, **kw: Any) -> pb.LLMResponse:
+        nonlocal attempts
+        text = "\n".join(m.content for m in msgs)
+        if "DeliberationReview JSON" in text:
+            attempts += 1
+            if attempts == 1:
+                return pb.LLMResponse(
+                    content=json.dumps(
+                        {
+                            "challenges": [
+                                {
+                                    "challenge_id": f"CH-{idx}",
+                                    "target_option_id": "opt-1",
+                                    "kind": "risk",
+                                    "severity": "blocking",
+                                    "summary": f"Over-enumerated risk #{idx}",
+                                    "affected_premise": f"premise-{idx}",
+                                }
+                                for idx in range(1, 4)
+                            ],
+                            "divergences": [],
+                        }
+                    )
+                )
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "challenges": [
+                            {
+                                "challenge_id": "CH-1",
+                                "target_option_id": "opt-1",
+                                "kind": "fact_verification",
+                                "severity": "blocking",
+                                "summary": "list_items ignores query pagination",
+                                "evidence_refs": ["src/app.py:1"],
+                            }
+                        ],
+                        "divergences": [
+                            {
+                                "divergence_id": "DIV-1",
+                                "axis": "boundary",
+                                "option_ids": ["opt-1", "opt-3"],
+                                "statement": "Inline handler vs standalone resilience module",
+                            }
+                        ],
+                    }
+                )
+            )
+        return _default_stage2_responder(msgs, **kw)
+
+    _, rid, stage, _ = _setup(tmp_path, responder=responder)
+    state = stage.run_deliberation(rid)
+    assert attempts == 2
+    assert len(state.review.challenges) == 1

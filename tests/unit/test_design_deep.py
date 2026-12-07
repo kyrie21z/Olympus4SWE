@@ -9,10 +9,13 @@ from pathlib import Path
 from olympus.core.contracts import (
     AcceptanceCriterion,
     DesignSpec,
+    DirectionDecision,
+    DissentDispositionRecord,
     EarsPattern,
     ExecutionStrategy,
     GoalSpec,
     RequirementItem,
+    RouteOption,
     SpecStatus,
 )
 from olympus.core.dag import validate_design_spec
@@ -284,3 +287,90 @@ def test_validate_design_spec_keeps_contract_first_parallel_multimodule_designs_
         )
     )
     assert validate_design_spec(shared_ownership, spec, strict_v2=True) == []
+
+
+def test_direction_context_compresses_non_adopted_dissents_and_omits_duplicate_markdown(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "olympus.db")
+    run_id = store.create_run(title="compressed-direction")
+    spec = _goal_spec().model_copy(update={"status": SpecStatus.CONFIRMED})
+    store.save_spec(run_id, spec, actor="align")
+
+    seen_prompts: list[str] = []
+
+    def responder(messages: Sequence[ChatMessage], _tools: Sequence[ToolSpec]) -> LLMResponse:
+        seen_prompts.append(messages[-1].content)
+        return LLMResponse(content=json.dumps(_payload(spec)))
+
+    stage = DesignStage(
+        store=store,
+        provider=MockLLMProvider(responder=responder),
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "runs",
+    )
+    dispositions = [
+        DissentDispositionRecord(
+            challenge_id="CH-ADOPT-1",
+            disposition="adopt",
+            reason="Keep single transaction boundary for note writes",
+        ),
+        *[
+            DissentDispositionRecord(
+                challenge_id=f"CH-WARN-{idx}",
+                disposition="accept_risk",
+                reason=f"Verbose accepted warning rationale #{idx}",
+            )
+            for idx in range(1, 11)
+        ],
+        *[
+            DissentDispositionRecord(
+                challenge_id=f"CH-DEF-{idx}",
+                disposition="defer_out_of_scope",
+                reason=f"Deferred item #{idx}",
+            )
+            for idx in range(1, 4)
+        ],
+    ]
+    decision = DirectionDecision(
+        spec_hash=spec.content_hash,
+        selected_option_id="opt-1",
+        absorbed_points=[f"Absorbed point #{idx}" for idx in range(1, 8)],
+        instructions="Keep a single deep module.",
+        dissent_dispositions=dispositions,
+    )
+    selected = RouteOption(
+        option_id="opt-1",
+        constraint_axis="minimal_diff",
+        summary="Single cohesive notes core",
+        target_paths=["src/notes/"],
+        key_seams=["POST /notes"],
+        assumptions=["Single SQLite file"],
+        tradeoffs=["No async queue"],
+    )
+    rejected = RouteOption(
+        option_id="opt-2",
+        constraint_axis="clean_seam",
+        summary="Three-layer split with adapter wrappers",
+        target_paths=["src/routes/", "src/services/"],
+        key_seams=["NoteService"],
+        assumptions=["Multiple callers"],
+        tradeoffs=["Higher indirection", "Extra files", "Cross-module boilerplate", "Dropped 4th"],
+    )
+
+    stage.propose_design(
+        run_id,
+        decision=decision,
+        selected_option=selected,
+        rejected_options=[rejected],
+    )
+
+    assert len(seen_prompts) == 1
+    prompt = seen_prompts[0]
+    assert "GoalSpec markdown:" not in prompt
+    assert "CH-ADOPT-1" in prompt
+    assert "CH-WARN-1" not in prompt
+    assert "CH-DEF-1" not in prompt
+    assert "accept_risk=10, defer_out_of_scope=3" in prompt
+    assert "2 additional absorbed point(s) omitted" in prompt
+    assert "cohesion_guard" in prompt

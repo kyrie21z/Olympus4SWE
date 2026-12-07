@@ -271,3 +271,54 @@ def test_heterogeneous_role_drivers_and_read_only_hard_boundary(tmp_path: Path) 
     assert len(blocked) == 3 and all("BLOCKED:" in r and "read-only" in r for r in blocked)
     assert not (tmp_path / "p.py").exists() and not (tmp_path / "p.txt").exists()
     assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_stage1_engineering_critique_retries_until_evidence_refs_grounded(tmp_path: Path) -> None:
+    src_file = tmp_path / "src" / "service.py"
+    src_file.parent.mkdir(parents=True)
+    src_file.write_text("def handle_feed():\n    return []\n", encoding="utf-8")
+
+    eng_attempts = 0
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        nonlocal eng_attempts
+        role = _role(msgs)
+        if role != "engineering":
+            return pb.LLMResponse(content='{"notes": [], "choices": [], "code_conflicts": []}')
+        eng_attempts += 1
+        if eng_attempts == 1:
+            return pb.LLMResponse(
+                content=_j(
+                    notes=[
+                        {
+                            "id": "E1",
+                            "perspective": "engineering",
+                            "severity": "warning",
+                            "summary": "Feed handler returns empty list without pagination",
+                            "evidence_refs": [],
+                        }
+                    ]
+                )
+            )
+        return pb.LLMResponse(
+            content=_j(
+                notes=[
+                    {
+                        "id": "E1",
+                        "perspective": "engineering",
+                        "severity": "warning",
+                        "summary": "Feed handler returns empty list without pagination",
+                        "evidence_refs": ["src/service.py:1"],
+                    }
+                ]
+            )
+        )
+
+    _, rid, stage = _setup(tmp_path, responder=responder)
+    updated = stage.critique_spec(run_id=rid, aggregate=True)
+
+    assert eng_attempts == 2
+    assert any(
+        note.id == "E1" and note.evidence_refs == ["src/service.py:1"]
+        for note in updated.minority_notes
+    )

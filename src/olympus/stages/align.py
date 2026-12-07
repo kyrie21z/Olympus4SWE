@@ -210,25 +210,36 @@ _DELIBERATION_CRITIQUE_MAX_STEPS = 4
 _CRITIQUE_DIRECTIVES: dict[CritiquePerspective, str] = {
     CritiquePerspective.PRODUCT: (
         "Scope directive: focus ONLY on scope boundaries, missing journeys, and scope cuts "
-        "(minimal vs full); ignore internals. Surface genuine scope forks in `choices`. "
-        "Keep output concise (at most 2 notes and 2 choices); merge related points and return "
-        "empty lists for clear single-file changes. Whenever a note references an existing "
-        "repository file, include its workspace-relative `path:line` in `evidence_refs`."
+        "(minimal vs full); ignore internals. Surface genuine scope forks in `choices`."
     ),
     CritiquePerspective.QA: (
         "Testability directive: focus ONLY on ambiguous wording, unverifiable acceptance criteria, "
-        "and edge cases; ignore internals. Quote the exact criterion text. Keep output concise "
-        "(at most 2 notes); merge related edge cases and return empty lists if criteria are "
-        "already testable. Whenever referencing an existing test or source file in the workspace, "
-        "cite workspace-relative `path:line` in `evidence_refs`."
+        "and edge cases; ignore internals. Quote the exact criterion text."
     ),
     CritiquePerspective.ENGINEERING: (
-        "Constraint directive: inspect the workspace read-only for repo constraints and interface "
-        "conflicts; no module splits yet. Keep output concise (at most 2 notes and 2 "
-        "code_conflicts); merge related points and return empty lists if no real constraint "
-        "conflict exists. When repository files exist, EVERY engineering note and code_conflict "
-        "MUST include at least one valid workspace-relative `path:line` (e.g., `src/module.py:12`) "
-        "in `evidence_refs`. Set `blocking` only if genuinely blocked."
+        "Constraint directive: inspect read-only for repo constraints and interface conflicts; "
+        "no module splits yet. Cite `path:line` in `evidence_refs`; set `blocking` only if blocked."
+    ),
+}
+
+_DELIBERATION_CRITIQUE_ADDENDA: dict[CritiquePerspective, str] = {
+    CritiquePerspective.PRODUCT: (
+        "Deliberation budget: keep output concise (at most 2 notes and 2 choices); merge related "
+        "points and return empty lists for clear single-file changes. Whenever a note references "
+        "an existing repository file, include its workspace-relative `path:line` in "
+        "`evidence_refs`."
+    ),
+    CritiquePerspective.QA: (
+        "Deliberation budget: keep output concise (at most 2 notes); merge related edge cases "
+        "and return empty lists if criteria are already testable. Whenever referencing an "
+        "existing test or source file in the workspace, cite workspace-relative `path:line` in "
+        "`evidence_refs`."
+    ),
+    CritiquePerspective.ENGINEERING: (
+        "Deliberation budget: keep output concise (at most 2 notes and 2 code_conflicts); merge "
+        "related points and return empty lists if no real constraint conflict exists. When "
+        "repository files exist, EVERY engineering note and code_conflict MUST include at least "
+        "one valid workspace-relative `path:line` (e.g., `src/module.py:12`) in `evidence_refs`."
     ),
 }
 
@@ -341,6 +352,56 @@ def _validate_critique_output(
             ):
                 errors.append(f"code_conflict {conflict.conflict_id}: {err}")
     return errors
+
+
+def _degrade_critique_output(
+    output: CritiqueOutput,
+    *,
+    perspective: CritiquePerspective,
+    workspace_root: Path,
+    workspace_has_files: bool,
+) -> CritiqueOutput:
+    """Deterministically sanitize and cap critique items after validation retries exhaust."""
+    clean_notes: list[CritiqueNote] = []
+    for note in output.notes:
+        valid_refs = [
+            ref
+            for ref in note.evidence_refs
+            if _validate_critique_evidence_ref(
+                ref, workspace_root, check_exists=workspace_has_files
+            )
+            is None
+        ]
+        if (
+            perspective == CritiquePerspective.ENGINEERING
+            and workspace_has_files
+            and not valid_refs
+        ):
+            continue
+        clean_notes.append(note.model_copy(update={"evidence_refs": valid_refs}))
+    clean_notes.sort(key=lambda n: 0 if n.severity == CritiqueSeverity.BLOCKING else 1)
+
+    clean_choices = sorted(output.choices, key=lambda ch: 0 if ch.blocking else 1)
+
+    clean_conflicts: list[CodeConflictItem] = []
+    for conflict in output.code_conflicts:
+        valid_refs = [
+            ref
+            for ref in conflict.evidence_refs
+            if _validate_critique_evidence_ref(
+                ref, workspace_root, check_exists=workspace_has_files
+            )
+            is None
+        ]
+        if valid_refs:
+            clean_conflicts.append(conflict.model_copy(update={"evidence_refs": valid_refs}))
+    clean_conflicts.sort(key=lambda cf: 0 if cf.blocking else 1)
+
+    return CritiqueOutput(
+        notes=clean_notes[:_MAX_CRITIQUE_NOTES_PER_PERSPECTIVE],
+        choices=clean_choices[:_MAX_CRITIQUE_CHOICES_PER_PERSPECTIVE],
+        code_conflicts=clean_conflicts[:_MAX_CRITIQUE_CONFLICTS_PER_PERSPECTIVE],
+    )
 
 _MAX_BLOCKING_AMBIGUITIES = 3
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)、])\s*")
@@ -1214,6 +1275,8 @@ class AlignStage:
                 f"{_CRITIQUE_SYSTEM_TEMPLATE.format(perspective=perspective.value)}\n"
                 f"{_CRITIQUE_DIRECTIVES[perspective]}"
             )
+            if require_engineering_evidence:
+                sys_prompt = f"{sys_prompt}\n{_DELIBERATION_CRITIQUE_ADDENDA[perspective]}"
             user_prompt = (
                 f"Workspace root: {self.workspace_root}\n"
                 f"{inventory}\n"
@@ -1234,6 +1297,27 @@ class AlignStage:
                 if require_engineering_evidence
                 else None
             )
+
+            def degrade_exhausted(
+                candidate: CritiqueOutput, violations: list[str]
+            ) -> CritiqueOutput:
+                self.store.append_event(
+                    run_id=run_id,
+                    stage="align",
+                    event_type="align.critique_validation_degraded",
+                    actor=f"align:critic-{perspective.value}",
+                    payload={
+                        "perspective": perspective.value,
+                        "violations": list(violations),
+                    },
+                )
+                return _degrade_critique_output(
+                    candidate,
+                    perspective=perspective,
+                    workspace_root=self.workspace_root,
+                    workspace_has_files=workspace_has_files,
+                )
+
             out = run_structured_turn(
                 driver=driver,
                 driver_model=driver_model,
@@ -1252,9 +1336,12 @@ class AlignStage:
                 validation_header="[CRITIQUE EVIDENCE VALIDATION FAILED]",
                 validation_instruction=(
                     "Fix invalid or missing workspace-relative 'path:line' evidence_refs "
-                    "and return valid CritiqueOutput JSON."
+                    "and stay within per-perspective item limits."
                 ),
                 validator=validator,
+                on_validation_exhausted=(
+                    degrade_exhausted if require_engineering_evidence else None
+                ),
             )
             return perspective, out
 

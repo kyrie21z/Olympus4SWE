@@ -22,6 +22,13 @@ from olympus.core.contracts import (
     new_id,
     utc_now,
 )
+from olympus.core.global_contracts import (
+    EscalationPacket,
+    EscalationResolutionSource,
+    EscalationScope,
+    EscalationStatus,
+    SymmetricOption,
+)
 
 
 class GlobalStoreError(Exception):
@@ -34,6 +41,14 @@ class ProjectNotFoundError(GlobalStoreError):
 
 class ProjectConflictError(GlobalStoreError):
     """Raised when a project insert violates a uniqueness constraint."""
+
+
+class EscalationNotFoundError(GlobalStoreError):
+    """Raised when an escalation ticket cannot be found in GlobalStore."""
+
+
+class EscalationConflictError(GlobalStoreError):
+    """Raised when an escalation mutation violates an idempotency or state constraint."""
 
 
 def resolve_olympus_home(home: Path | str | None = None) -> Path:
@@ -110,6 +125,48 @@ ON delegations (zeus_thread_id, created_at);
 
 CREATE INDEX IF NOT EXISTS idx_delegations_project
 ON delegations (project_id);
+
+CREATE TABLE IF NOT EXISTS escalations (
+    escalation_id TEXT PRIMARY KEY,
+    delegation_id TEXT NOT NULL REFERENCES delegations(delegation_id) ON DELETE CASCADE,
+    zeus_thread_id TEXT NOT NULL REFERENCES zeus_threads(thread_id) ON DELETE CASCADE,
+    project_id TEXT REFERENCES projects(project_id) ON DELETE SET NULL,
+    hermes_thread_id TEXT,
+    run_id TEXT,
+    gate TEXT,
+    artifact_hash TEXT NOT NULL DEFAULT '',
+    pause_kind TEXT NOT NULL DEFAULT 'clarify',
+    category TEXT NOT NULL DEFAULT 'clarification',
+    risk_tier TEXT NOT NULL DEFAULT 'medium',
+    scope TEXT NOT NULL DEFAULT 'zeus_internal',
+    status TEXT NOT NULL DEFAULT 'open',
+    round_index INTEGER NOT NULL DEFAULT 0,
+    question_summary TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '[]',
+    hermes_evidence_json TEXT NOT NULL DEFAULT '[]',
+    known_limitations_json TEXT NOT NULL DEFAULT '[]',
+    residual_risk TEXT NOT NULL DEFAULT '',
+    ruling_request_id TEXT,
+    resolution_source TEXT,
+    grounding_refs_json TEXT NOT NULL DEFAULT '[]',
+    ruling_payload_json TEXT NOT NULL DEFAULT '{}',
+    profile_rule_suggestion TEXT,
+    ack_at TEXT,
+    stale_after_seconds INTEGER NOT NULL DEFAULT 14400,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    applied_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_escalations_thread_status
+ON escalations (zeus_thread_id, status, scope);
+
+CREATE INDEX IF NOT EXISTS idx_escalations_delegation
+ON escalations (delegation_id, created_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_escalations_ruling_request_id
+ON escalations (ruling_request_id)
+WHERE ruling_request_id IS NOT NULL;
 """
 
 
@@ -310,6 +367,8 @@ class GlobalStore:
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
+        if self.read_only:
+            raise GlobalStoreError("Cannot mutate GlobalStore opened in read_only mode.")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
@@ -983,3 +1042,388 @@ class GlobalStore:
             ).fetchone()
             assert updated is not None
             return self._delegation_from_row(updated)
+
+    @staticmethod
+    def _escalation_from_row(row: sqlite3.Row) -> EscalationPacket:
+        raw_options = json.loads(str(row["options_json"] or "[]"))
+        options = [SymmetricOption.model_validate(item) for item in raw_options]
+        return EscalationPacket(
+            escalation_id=str(row["escalation_id"]),
+            delegation_id=str(row["delegation_id"]),
+            zeus_thread_id=str(row["zeus_thread_id"]),
+            project_id=str(row["project_id"]) if row["project_id"] else None,
+            hermes_thread_id=str(row["hermes_thread_id"]) if row["hermes_thread_id"] else None,
+            run_id=str(row["run_id"]) if row["run_id"] else None,
+            gate=str(row["gate"]) if row["gate"] else None,
+            artifact_hash=str(row["artifact_hash"] or ""),
+            pause_kind=str(row["pause_kind"] or "clarify"),
+            category=row["category"],
+            risk_tier=row["risk_tier"],
+            scope=row["scope"],
+            status=row["status"],
+            round_index=int(row["round_index"] or 0),
+            question_summary=str(row["question_summary"]),
+            options=options,
+            hermes_evidence=list(json.loads(str(row["hermes_evidence_json"] or "[]"))),
+            known_limitations=list(json.loads(str(row["known_limitations_json"] or "[]"))),
+            residual_risk=str(row["residual_risk"] or ""),
+            ruling_request_id=str(row["ruling_request_id"]) if row["ruling_request_id"] else None,
+            resolution_source=row["resolution_source"],
+            grounding_refs=list(json.loads(str(row["grounding_refs_json"] or "[]"))),
+            ruling_payload=dict(json.loads(str(row["ruling_payload_json"] or "{}"))),
+            profile_rule_suggestion=(
+                str(row["profile_rule_suggestion"]) if row["profile_rule_suggestion"] else None
+            ),
+            ack_at=datetime.fromisoformat(str(row["ack_at"])) if row["ack_at"] else None,
+            stale_after_seconds=int(row["stale_after_seconds"] or 14400),
+            created_at=datetime.fromisoformat(str(row["created_at"])),
+            updated_at=datetime.fromisoformat(str(row["updated_at"])),
+            applied_at=(
+                datetime.fromisoformat(str(row["applied_at"])) if row["applied_at"] else None
+            ),
+        )
+
+    @staticmethod
+    def _has_escalations_table(conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'escalations'"
+        ).fetchone()
+        return row is not None
+
+    def create_escalation(self, packet: EscalationPacket) -> EscalationPacket:
+        """Persist a new Hermes -> Zeus -> User escalation ticket."""
+        try:
+            with self._tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO escalations (
+                        escalation_id, delegation_id, zeus_thread_id, project_id,
+                        hermes_thread_id, run_id, gate, artifact_hash, pause_kind,
+                        category, risk_tier, scope, status, round_index, question_summary,
+                        options_json, hermes_evidence_json, known_limitations_json,
+                        residual_risk, ruling_request_id, resolution_source,
+                        grounding_refs_json, ruling_payload_json, profile_rule_suggestion,
+                        ack_at, stale_after_seconds, created_at, updated_at, applied_at
+                    )
+                    VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        packet.escalation_id,
+                        packet.delegation_id,
+                        packet.zeus_thread_id,
+                        packet.project_id,
+                        packet.hermes_thread_id,
+                        packet.run_id,
+                        packet.gate,
+                        packet.artifact_hash,
+                        packet.pause_kind,
+                        packet.category,
+                        packet.risk_tier,
+                        packet.scope,
+                        packet.status,
+                        packet.round_index,
+                        packet.question_summary,
+                        json.dumps(
+                            [opt.model_dump(mode="json") for opt in packet.options],
+                            ensure_ascii=False,
+                        ),
+                        json.dumps(packet.hermes_evidence, ensure_ascii=False),
+                        json.dumps(packet.known_limitations, ensure_ascii=False),
+                        packet.residual_risk,
+                        packet.ruling_request_id,
+                        packet.resolution_source,
+                        json.dumps(packet.grounding_refs, ensure_ascii=False),
+                        json.dumps(packet.ruling_payload, ensure_ascii=False),
+                        packet.profile_rule_suggestion,
+                        packet.ack_at.isoformat() if packet.ack_at else None,
+                        packet.stale_after_seconds,
+                        packet.created_at.isoformat(),
+                        packet.updated_at.isoformat(),
+                        packet.applied_at.isoformat() if packet.applied_at else None,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise EscalationConflictError(
+                f"Failed to create escalation {packet.escalation_id!r}: {exc}"
+            ) from exc
+        return packet
+
+    def find_escalation(self, escalation_id: str) -> EscalationPacket | None:
+        """Fetch an escalation ticket by ID in read-only mode, or return None."""
+        if not self.db_path.is_file():
+            return None
+        conn = open_sqlite_readonly(self.db_path)
+        try:
+            if not self._has_escalations_table(conn):
+                return None
+            row = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ?",
+                (escalation_id,),
+            ).fetchone()
+            return self._escalation_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_escalation(self, escalation_id: str) -> EscalationPacket:
+        """Fetch an escalation ticket by ID or raise EscalationNotFoundError."""
+        packet = self.find_escalation(escalation_id)
+        if packet is None:
+            raise EscalationNotFoundError(f"Escalation {escalation_id!r} not found")
+        return packet
+
+    def find_escalation_by_request_id(self, ruling_request_id: str) -> EscalationPacket | None:
+        """Look up an escalation by its idempotent ruling_request_id."""
+        if not self.db_path.is_file() or not ruling_request_id.strip():
+            return None
+        conn = open_sqlite_readonly(self.db_path)
+        try:
+            if not self._has_escalations_table(conn):
+                return None
+            row = conn.execute(
+                "SELECT * FROM escalations WHERE ruling_request_id = ?",
+                (ruling_request_id.strip(),),
+            ).fetchone()
+            return self._escalation_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_escalations(
+        self,
+        *,
+        zeus_thread_id: str | None = None,
+        delegation_id: str | None = None,
+        project_id: str | None = None,
+        run_id: str | None = None,
+        status: EscalationStatus | Sequence[EscalationStatus] | None = None,
+        scope: EscalationScope | None = None,
+        stale_only: bool = False,
+        now: datetime | None = None,
+    ) -> list[EscalationPacket]:
+        """List escalation tickets filtered by thread, delegation, status, scope, or staleness."""
+        if not self.db_path.is_file():
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if zeus_thread_id is not None:
+            clauses.append("zeus_thread_id = ?")
+            params.append(zeus_thread_id)
+        if delegation_id is not None:
+            clauses.append("delegation_id = ?")
+            params.append(delegation_id)
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if status is not None:
+            if isinstance(status, str):
+                clauses.append("status = ?")
+                params.append(status)
+            else:
+                statuses = list(status)
+                if not statuses:
+                    return []
+                placeholders = ", ".join("?" for _ in statuses)
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(statuses)
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(scope)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = open_sqlite_readonly(self.db_path)
+        try:
+            if not self._has_escalations_table(conn):
+                return []
+            rows = conn.execute(
+                f"SELECT * FROM escalations{where_sql} ORDER BY created_at ASC, escalation_id ASC",
+                tuple(params),
+            ).fetchall()
+            items = [self._escalation_from_row(row) for row in rows]
+        finally:
+            conn.close()
+
+        if not stale_only:
+            return items
+        ref_now = now or utc_now()
+        stale_items: list[EscalationPacket] = []
+        for item in items:
+            if item.status not in ("open", "awaiting_user"):
+                continue
+            if item.ack_at is not None:
+                continue
+            age_seconds = (ref_now - item.updated_at).total_seconds()
+            if age_seconds >= item.stale_after_seconds:
+                stale_items.append(item)
+        return stale_items
+
+    def ack_escalation(
+        self,
+        escalation_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> EscalationPacket:
+        """Mark an escalation as acknowledged so stale detection does not re-escalate it."""
+        ts = (now or utc_now()).isoformat()
+        with self._tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ?",
+                (escalation_id,),
+            ).fetchone()
+            if existing is None:
+                raise EscalationNotFoundError(f"Escalation {escalation_id!r} not found")
+            conn.execute(
+                "UPDATE escalations SET ack_at = ?, updated_at = ? WHERE escalation_id = ?",
+                (ts, ts, escalation_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ?",
+                (escalation_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._escalation_from_row(updated)
+
+    def record_escalation_ruling(
+        self,
+        escalation_id: str,
+        *,
+        status: EscalationStatus,
+        scope: EscalationScope,
+        resolution_source: EscalationResolutionSource | None = None,
+        ruling_request_id: str | None = None,
+        grounding_refs: Sequence[str] | None = None,
+        ruling_payload: Mapping[str, Any] | None = None,
+        options: Sequence[SymmetricOption] | None = None,
+        profile_rule_suggestion: str | None = None,
+        increment_round: bool = False,
+    ) -> tuple[EscalationPacket, bool]:
+        """Atomically record a ruling with idempotency on ruling_request_id.
+
+        Returns ``(packet, is_idempotent_replay)``.
+        """
+        now_iso = utc_now().isoformat()
+        clean_req_id = ruling_request_id.strip() if ruling_request_id else None
+        with self._tx() as conn:
+            if clean_req_id:
+                existing_req = conn.execute(
+                    "SELECT * FROM escalations WHERE ruling_request_id = ?",
+                    (clean_req_id,),
+                ).fetchone()
+                if existing_req is not None:
+                    if str(existing_req["escalation_id"]) == escalation_id:
+                        return self._escalation_from_row(existing_req), True
+                    raise EscalationConflictError(
+                        f"ruling_request_id {clean_req_id!r} already used by escalation "
+                        f"{existing_req['escalation_id']!r}"
+                    )
+
+            existing = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ?",
+                (escalation_id,),
+            ).fetchone()
+            if existing is None:
+                raise EscalationNotFoundError(f"Escalation {escalation_id!r} not found")
+
+            new_round = int(existing["round_index"] or 0) + (1 if increment_round else 0)
+            new_source = (
+                resolution_source
+                if resolution_source is not None
+                else existing["resolution_source"]
+            )
+            new_req_id = clean_req_id if clean_req_id is not None else existing["ruling_request_id"]
+            new_refs_json = (
+                json.dumps(
+                    [str(r).strip() for r in grounding_refs if str(r).strip()],
+                    ensure_ascii=False,
+                )
+                if grounding_refs is not None
+                else str(existing["grounding_refs_json"] or "[]")
+            )
+            merged_payload = dict(json.loads(str(existing["ruling_payload_json"] or "{}")))
+            if ruling_payload:
+                merged_payload.update(dict(ruling_payload))
+            new_options_json = (
+                json.dumps(
+                    [opt.model_dump(mode="json") for opt in options],
+                    ensure_ascii=False,
+                )
+                if options is not None
+                else str(existing["options_json"] or "[]")
+            )
+            new_suggestion = (
+                profile_rule_suggestion
+                if profile_rule_suggestion is not None
+                else existing["profile_rule_suggestion"]
+            )
+            conn.execute(
+                """
+                UPDATE escalations
+                SET status = ?, scope = ?, round_index = ?, resolution_source = ?,
+                    ruling_request_id = ?, grounding_refs_json = ?, ruling_payload_json = ?,
+                    options_json = ?, profile_rule_suggestion = ?, updated_at = ?
+                WHERE escalation_id = ?
+                """,
+                (
+                    status,
+                    scope,
+                    new_round,
+                    new_source,
+                    new_req_id,
+                    new_refs_json,
+                    json.dumps(merged_payload, ensure_ascii=False),
+                    new_options_json,
+                    new_suggestion,
+                    now_iso,
+                    escalation_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ?",
+                (escalation_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._escalation_from_row(updated), False
+
+    def mark_escalation_applied(
+        self,
+        escalation_id: str,
+        *,
+        status: Literal["applied", "fenced", "superseded"] = "applied",
+        ruling_payload_patch: Mapping[str, Any] | None = None,
+    ) -> EscalationPacket:
+        """Record downstream pushback outcome (applied / fenced / superseded)."""
+        now_iso = utc_now().isoformat()
+        with self._tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ?",
+                (escalation_id,),
+            ).fetchone()
+            if existing is None:
+                raise EscalationNotFoundError(f"Escalation {escalation_id!r} not found")
+            merged_payload = dict(json.loads(str(existing["ruling_payload_json"] or "{}")))
+            if ruling_payload_patch:
+                merged_payload.update(dict(ruling_payload_patch))
+            applied_ts = now_iso if status == "applied" else existing["applied_at"]
+            conn.execute(
+                """
+                UPDATE escalations
+                SET status = ?, ruling_payload_json = ?, applied_at = ?, updated_at = ?
+                WHERE escalation_id = ?
+                """,
+                (
+                    status,
+                    json.dumps(merged_payload, ensure_ascii=False),
+                    applied_ts,
+                    now_iso,
+                    escalation_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ?",
+                (escalation_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._escalation_from_row(updated)

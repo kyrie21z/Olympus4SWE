@@ -27,9 +27,11 @@ from olympus.session.runner import (
 )
 from olympus.session.zeus import (
     ZEUS_TOOL_NAMES,
+    EscalationResumeBridge,
     ProjectHermesBridge,
     ScratchDirectRunner,
     ZeusConfig,
+    ZeusEscalationResumeResult,
     ZeusHandoffResult,
     ZeusProjectDelegationResult,
     ZeusScratchResult,
@@ -39,6 +41,7 @@ from olympus.session.zeus import (
 
 __all__ = [
     "ZEUS_TOOL_NAMES",
+    "EscalationResumeBridge",
     "GatePolicyName",
     "HermesConfig",
     "HermesDispatchRequest",
@@ -56,6 +59,7 @@ __all__ = [
     "SessionStatus",
     "StepMode",
     "ZeusConfig",
+    "ZeusEscalationResumeResult",
     "ZeusHandoffResult",
     "ZeusProjectDelegationResult",
     "ZeusScratchResult",

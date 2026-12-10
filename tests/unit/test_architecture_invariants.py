@@ -499,8 +499,8 @@ def test_zeus_module_never_imports_tools_or_presentation_layers() -> None:
     )
 
 
-def test_zeus_tool_surface_is_strictly_bounded_to_8_control_tools() -> None:
-    """Global Zeus must expose exactly the 8 control-plane tools and zero repo/workflow tools."""
+def test_zeus_tool_surface_is_strictly_bounded_to_9_control_tools() -> None:
+    """Global Zeus must expose exactly the 9 control-plane tools and zero repo/workflow tools."""
     from olympus.session.zeus import ZEUS_TOOL_NAMES
 
     expected = frozenset(
@@ -513,6 +513,7 @@ def test_zeus_tool_surface_is_strictly_bounded_to_8_control_tools() -> None:
             "get_delegation_receipt",
             "update_global_context",
             "run_general_task",
+            "resolve_escalation",
         }
     )
     forbidden = frozenset(
@@ -525,5 +526,5 @@ def test_zeus_tool_surface_is_strictly_bounded_to_8_control_tools() -> None:
         }
     )
     assert expected == ZEUS_TOOL_NAMES
-    assert len(ZEUS_TOOL_NAMES) == 8
+    assert len(ZEUS_TOOL_NAMES) == 9
     assert ZEUS_TOOL_NAMES.isdisjoint(forbidden)

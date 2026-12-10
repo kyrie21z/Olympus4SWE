@@ -187,6 +187,54 @@ export const EN: Record<string, string> = {
   // ── App.tsx shell ──────────────────────────────────────────────────────
   "调整检查器宽度": "Resize inspector",
   "{run} · 最近事件 #{seq}": "{run} · latest event #{seq}",
+
+  "编辑任务计划": "Edit task plan",
+  "关闭编辑器": "Close editor",
+  "计划版本或审批状态已变化。请重新打开最新计划后再提交修订。":
+    "The plan version or approval status has changed. Reopen the latest plan before requesting a revision.",
+  "计划版本或审批状态已变化。请重新打开最新计划。":
+    "The plan version or approval status has changed. Reopen the latest plan.",
+  "对蓝图的改动保存在当前草稿中，可复制修改配置。":
+    "Edits stay in this draft. Copy the configuration to keep your changes.",
+  "计划对照": "Compare plans",
+  "Agent 初稿": "Agent proposal",
+  "人工草稿": "Edited draft",
+  "初稿": "Proposal",
+  "草稿": "Draft",
+  "撤销": "Undo",
+  "重做": "Redo",
+  "计划波次": "Plan waves",
+  "单波最多任务（推算）": "Largest wave (estimated)",
+  "计划草稿画布": "Plan draft canvas",
+  "拖动任务块调整布局，拖动连接点添加依赖。移除依赖可在右侧操作。":
+    "Drag tasks to arrange them. Connect task handles to add dependencies. Remove dependencies in the inspector.",
+  "计划任务依赖图": "Plan dependency graph",
+  "选择任务": "Select task",
+  "最大修复循环次数": "Maximum repair cycles",
+  "写入范围与验收条件": "Write scope and acceptance checks",
+  "相对初稿的变更": "Changes from the proposal",
+  "草稿暂无任务变更。": "The draft has no task changes.",
+  "新增依赖": "Added dependency",
+  "移除依赖": "Removed dependency",
+  "无法添加 {source} → {target}，这会形成循环。": "Adding {source} → {target} would create a cycle.",
+  "任务依赖形成循环，需移除其中一条依赖。": "Remove a dependency to break the cycle.",
+  "{task} 引用了不存在的前置任务 {dependency}": "{task} requires an unknown task, {dependency}",
+  "{task} 的任务目标不能为空": "{task} requires an objective",
+  "{task} 的修复次数须为 1–5 的整数": "{task} requires a whole number from 1 to 5 for repair cycles",
+  "可并行任务 {first} 和 {second} 的写入范围重叠": "Tasks {first} and {second} can run concurrently and have overlapping write scopes",
+  "复制修改配置": "Copy changes as JSON",
+  "已复制计划修改配置": "Plan changes copied",
+  "无法写入剪贴板。": "Clipboard unavailable.",
+  "提交后的修订会由 Agent 重新生成，生成的计划需要重新审批。":
+    "The Agent will generate a revised plan for approval after you submit.",
+  "填入修订意见": "Add to revision feedback",
+  "校验并保存新版计划": "Validate and save plan",
+  "正在保存计划…": "Saving plan…",
+  "新版计划已保存，请重新核对并批准。": "New plan saved. Review and approve it to continue.",
+  "保存时校验依赖和写入范围。批准新版计划后，工作流按保存的依赖执行实现与测试。":
+    "Saving validates dependencies and write scopes. The workflow uses the saved dependencies for implementation and testing after approval.",
+  "请在保持已确认需求和设计约束的前提下，核对以下任务计划差异并重新生成计划。\n{changes}":
+    "Review the changes below and regenerate the plan within the approved requirements and design constraints.\n{changes}",
 };
 
 export const ZH: Record<string, string> = {

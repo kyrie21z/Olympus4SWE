@@ -52,6 +52,7 @@ export interface DagGraphProps {
   edges: DagEdgeView[];
   selectedId?: string | null;
   onSelect?: (id: string) => void;
+  onConnect?: (source: string, target: string) => void;
   emptyMessage?: string;
   ariaLabel?: string;
 }

@@ -1846,6 +1846,7 @@ def export_plan(workbench):
         tasks=[
             TaskNode(
                 task_id="EXPORT", title="开放导出入口", objective="向有权限成员开放导出",
+                requirement_refs=["EXPORT"],
                 depends_on=["AUTH"], write_scope=["export.py"], deliverables=["报表导出入口"],
                 acceptance_checks=[AcceptanceCheck(
                     id="member-preview", kind=CheckKind.HUMAN, description="人工试用成员导出入口",
@@ -1985,6 +1986,190 @@ def test_plan_approval_pairs_the_bound_criterion_with_its_delivery_command(workb
     expect(delivery).not_to_contain_text("替换后的需求内容")
     expect(delivery).not_to_contain_text(rules[3])
     assert not writes
+
+
+def test_plan_editor_validates_and_submits_a_draft_through_revision(export_plan, browser):
+    store, run_id, url, plan = export_plan
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    writes = []
+    page.on(
+        "request",
+        lambda request: writes.append(request)
+        if request.url.startswith(f"{url}/api/") and request.method != "GET" else None,
+    )
+    page.goto(f"{url}/?run={run_id}&lang=zh")
+    review = page.get_by_role("article", name="任务计划 · v1")
+    review.get_by_role("button", name="查看任务依赖图", exact=True).click()
+    graph = page.get_by_role("region", name="任务依赖图", exact=True)
+    graph.get_by_role("button", name="编辑任务计划").click()
+    editor = page.get_by_role("dialog", name="编辑任务计划")
+    canvas = editor.locator('[data-graph="dag"]')
+    expect = playwright.expect
+    expect(canvas).to_have_attribute("data-layout", "elk")
+    select = editor.get_by_label("选择任务")
+    select.select_option("EXPORT")
+    auth = editor.get_by_role("checkbox", name="AUTH · 校验成员权限")
+    expect(auth).to_be_checked()
+    auth.uncheck()
+    expect(editor.get_by_text("移除依赖", exact=True)).to_be_visible()
+    editor.get_by_role("button", name="撤销").click()
+    expect(auth).to_be_checked()
+    editor.get_by_role("button", name="重做").click()
+    expect(auth).not_to_be_checked()
+
+    export_card = canvas.locator('[data-task-id="EXPORT"]')
+    flow_node = export_card.locator("xpath=ancestor::div[contains(@class, 'react-flow__node')][1]")
+    transform = flow_node.evaluate("node => node.style.transform")
+    bounds = export_card.bounding_box()
+    assert bounds
+    x, y = bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 56, y + 36, steps=8)
+    page.mouse.up()
+    expect(flow_node).not_to_have_attribute("style", re.compile(re.escape(transform)))
+    expect(editor.get_by_text("移除依赖", exact=True)).to_be_visible()
+
+    source = canvas.locator('[data-task-id="NOTES"] .react-flow__handle.source')
+    target = export_card.locator(".react-flow__handle.target")
+    source.hover()
+    page.mouse.down()
+    try:
+        target.hover()
+        expect(target).to_have_class(re.compile(r"\bvalid\b"))
+    finally:
+        page.mouse.up()
+    expect(editor.get_by_role("checkbox", name="NOTES · 整理内部记录")).to_be_checked()
+    expect(editor.get_by_text("新增依赖", exact=True)).to_be_visible()
+
+    select.select_option("AUTH")
+    editor.get_by_role("checkbox", name="EXPORT · 开放导出入口").click()
+    expect(editor.get_by_role("alert")).to_contain_text("这会形成循环")
+    expect(editor.get_by_role("checkbox", name="EXPORT · 开放导出入口")).not_to_be_checked()
+
+    select.select_option("EXPORT")
+    objective = editor.get_by_label("任务目标")
+    cycles = editor.get_by_label("最大修复循环次数")
+    objective.fill("先检查成员权限，再写入导出审计记录")
+    cycles.fill("6")
+    prepare = editor.get_by_role("button", name="填入修订意见")
+    expect(prepare).to_be_disabled()
+    cycles.fill("2")
+    editor.get_by_role("button", name="Agent 初稿").click()
+    expect(auth).to_be_checked()
+    expect(objective).to_have_value(plan.tasks[0].objective)
+    expect(objective).not_to_be_editable()
+    editor.get_by_role("button", name="人工草稿").click()
+    expect(auth).not_to_be_checked()
+    prepare.click()
+    expect(editor).to_be_hidden()
+    feedback = page.locator("#revision-feedback-approve_plan")
+    expect(feedback).to_be_focused()
+    feedback_text = feedback.input_value()
+    patch = json.loads(feedback_text.split("\n", 1)[1])
+    assert patch["base_hash"] == plan.content_hash
+    assert patch["task_overrides"] == {
+        "EXPORT": {
+            "depends_on": ["NOTES"],
+            "objective": "先检查成员权限，再写入导出审计记录",
+            "max_cycles": 2,
+        },
+    }
+    assert not writes
+    assert store.get_run(run_id)["plan"].content_hash == plan.content_hash
+
+    with page.expect_response(lambda response: response.request.method == "POST"
+                              and response.url.endswith("/command")) as response:
+        page.get_by_role("button", name="提交修订意见").click()
+    assert response.value.ok
+    assert len(writes) == 1
+    assert writes[0].post_data_json["action"] == "request_revision"
+    assert writes[0].post_data_json["feedback"] == feedback_text
+    assert store.get_run(run_id)["plan"].content_hash == plan.content_hash
+
+
+def test_plan_editor_saves_exact_draft_for_a_new_approval(export_plan, browser):
+    store, run_id, url, plan = export_plan
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh")
+    page.get_by_role("article", name="任务计划 · v1").get_by_role(
+        "button", name="编辑任务计划",
+    ).click()
+    editor = page.get_by_role("dialog", name="编辑任务计划")
+    expect = playwright.expect
+    save = editor.get_by_role("button", name="校验并保存新版计划")
+    expect(save).to_be_disabled()
+    editor.get_by_label("选择任务").select_option("EXPORT")
+    editor.get_by_role("checkbox", name="NOTES · 整理内部记录").check()
+    expect(save).to_be_enabled()
+    with page.expect_response(lambda r: r.request.method == "POST"
+                              and r.url.endswith("/command")) as response:
+        save.click()
+    assert response.value.ok, response.value.text()
+    expect(editor).to_be_hidden()
+    expect(page.get_by_role("article", name="任务计划 · v2")).to_be_visible()
+    saved = store.get_run(run_id)["plan"]
+    assert saved.content_hash != plan.content_hash
+    assert saved.tasks[0].depends_on == ["AUTH", "NOTES"]
+    assert not store.is_approved(
+        run_id=run_id, target=ApprovalTarget.TASK_PLAN,
+        target_id=saved.plan_id, target_hash=saved.content_hash,
+    )
+    page.reload()
+    expect(page.get_by_role("article", name="任务计划 · v2")).to_be_visible()
+
+
+def test_plan_editor_marks_draft_stale_after_plan_changes(export_plan, browser):
+    store, run_id, url, plan = export_plan
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh")
+    page.get_by_role("article", name="任务计划 · v1").get_by_role(
+        "button", name="编辑任务计划",
+    ).click()
+    editor = page.get_by_role("dialog", name="编辑任务计划")
+    editor.get_by_label("任务目标").fill("保留待人工复制的改动")
+    prepare = editor.get_by_role("button", name="填入修订意见")
+    expect = playwright.expect
+    expect(prepare).to_be_enabled()
+    revised_plan = TaskPlan.model_validate({
+        **plan.model_dump(exclude={"content_hash"}), "version": 2,
+    })
+    store.save_plan(run_id, revised_plan)
+    expect(editor.get_by_text("计划版本或审批状态已变化。", exact=False)).to_be_visible()
+    expect(prepare).to_be_disabled()
+    expect(editor.get_by_label("任务目标")).to_have_value("保留待人工复制的改动")
+    expect(editor.get_by_role("button", name="复制修改配置")).to_be_enabled()
+
+
+def test_plan_editor_remains_available_on_completed_blueprint(export_plan, browser):
+    store, run_id, url, plan = export_plan
+    store.record_approval(ApprovalRecord(
+        run_id=run_id, target=ApprovalTarget.TASK_PLAN, target_id=plan.plan_id,
+        target_hash=plan.content_hash, approver="zeus", decision=ApprovalDecision.APPROVED,
+    ))
+    store.set_run_status(run_id, RunStatus.COMPLETED)
+    page = browser.new_page()
+    writes = []
+    page.on("request", lambda request: writes.append(request)
+            if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    graph = page.get_by_role("region", name="任务依赖图", exact=True)
+    open_editor = graph.get_by_role("button", name="编辑任务计划")
+    open_editor.click()
+    editor = page.get_by_role("dialog", name="编辑任务计划")
+    editor.get_by_label("任务目标").fill("补充导出审计记录")
+    expect = playwright.expect
+    expect(editor.get_by_text("相对初稿的变更")).to_be_visible()
+    expect(editor.get_by_role("button", name="复制修改配置")).to_be_enabled()
+    expect(editor.get_by_role("button", name="填入修订意见")).to_have_count(0)
+    editor.get_by_role("button", name="关闭编辑器").click()
+    expect(editor).to_be_hidden()
+    open_editor.click()
+    expect(editor.get_by_label("任务目标")).to_have_value(plan.tasks[0].objective)
+    assert not writes
+    assert store.get_run(run_id)["plan"].content_hash == plan.content_hash
 
 
 def test_plan_review_rejects_stale_approval_and_retains_approved_checks(export_plan, browser):
@@ -2136,8 +2321,6 @@ def test_reconnect_keeps_last_confirmation_and_rejects_late_snapshot(workbench, 
     expect(page.get_by_text("正在重连", exact=False)).to_be_hidden()
 
     held = []
-    store.save_plan(run_id, plan.model_copy(update={"version": 3}))
-    old_snapshot = httpx.get(snapshot_url).json()
 
     def delay_snapshot(route):
         if not held:
@@ -2147,6 +2330,8 @@ def test_reconnect_keeps_last_confirmation_and_rejects_late_snapshot(workbench, 
             route.continue_()
 
     page.route(snapshot_url, delay_snapshot)
+    store.save_plan(run_id, plan.model_copy(update={"version": 3}))
+    old_snapshot = httpx.get(snapshot_url).json()
     page.wait_for_function("window.snapshotHeld")
     assert held
     expect(page.locator("#run-output-summary")).to_contain_text("任务计划 v2")

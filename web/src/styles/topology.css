@@ -18,6 +18,10 @@
   flex-wrap: wrap;
 }
 
+.task-dag-actions {
+  align-items: center;
+}
+
 .dag-legend {
   display: flex;
   align-items: center;

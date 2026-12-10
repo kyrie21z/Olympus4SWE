@@ -9,6 +9,7 @@ export interface TaskCardData extends Record<string, unknown> {
   view: DagNodeView;
   height: number;
   selected: boolean;
+  editable?: boolean;
   lineage?: NodeLineage;
   select: (id: string) => void;
   hover: (id: string | null) => void;
@@ -18,7 +19,7 @@ export interface TaskCardData extends Record<string, unknown> {
 export type TaskCardNode = Node<TaskCardData, "task">;
 
 function TaskCardComponent({ data }: NodeProps<TaskCardNode>) {
-  const { view, height, selected, lineage, select, hover, focus } = data;
+  const { view, height, selected, editable, lineage, select, hover, focus } = data;
   const title = view.title?.trim();
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "Enter" && event.key !== " ") return;
@@ -50,7 +51,7 @@ function TaskCardComponent({ data }: NodeProps<TaskCardNode>) {
       onFocus={onFocus}
       onBlur={() => focus(null)}
     >
-      <Handle className="ag-handle" type="target" position={Position.Left} isConnectable={false} />
+      <Handle className="ag-handle" type="target" position={Position.Left} isConnectable={editable === true} />
       <div className="ag-card-head">
         <span className="ag-task-heading">
           <span className="ag-card-id">{view.id}</span>
@@ -69,7 +70,7 @@ function TaskCardComponent({ data }: NodeProps<TaskCardNode>) {
       </div>
       <span className="ag-card-meta">{view.meta}</span>
       <span className="ag-card-status">{view.statusText}</span>
-      <Handle className="ag-handle" type="source" position={Position.Right} isConnectable={false} />
+      <Handle className="ag-handle" type="source" position={Position.Right} isConnectable={editable === true} />
     </div>
   );
 }

@@ -1,9 +1,12 @@
-import { useCallback, useMemo } from "react";
-import { Position, ViewportPortal, type EdgeTypes, type NodeHandle, type NodeTypes } from "@xyflow/react";
+import { useCallback, useMemo, useState } from "react";
+import {
+  MarkerType, Position, ViewportPortal, type Edge, type EdgeTypes, type NodeHandle, type NodeTypes,
+  type OnNodesChange, type XYPosition,
+} from "@xyflow/react";
 
 import { GraphCanvas, frameHeight, useMarkerPrefix } from "../canvas/GraphCanvas";
 import { useGraphIsland } from "../canvas/useGraphIsland";
-import { OrthogonalEdge, edgeTone, type OrthogonalEdgeType } from "../edges/OrthogonalEdge";
+import { OrthogonalEdge, edgeTone } from "../edges/OrthogonalEdge";
 import type { IslandController } from "../island";
 import { edgeLineage, nodeLineage } from "../lineage";
 import type { DagGraphProps } from "../types";
@@ -27,14 +30,27 @@ const MIN_HEIGHT = 300;
 const MAX_HEIGHT = 540;
 
 const handlesFor = (height: number): NodeHandle[] => [
-  { type: "target", position: Position.Left, x: 0, y: height / 2, width: 1, height: 1 },
-  { type: "source", position: Position.Right, x: NODE_W - 1, y: height / 2, width: 1, height: 1 },
+  { id: null, type: "target", position: Position.Left, x: 0, y: height / 2, width: 1, height: 1 },
+  { id: null, type: "source", position: Position.Right, x: NODE_W - 1, y: height / 2, width: 1, height: 1 },
 ];
 
 export function DagGraph(props: DagGraphProps & { controller: IslandController }) {
   const t = useT();
-  const { runId, selectedId, onSelect, controller } = props;
+  const { runId, selectedId, onSelect, onConnect, controller } = props;
+  const editable = Boolean(onConnect);
   const markerPrefix = useMarkerPrefix();
+  const [positions, setPositions] = useState(new Map<string, XYPosition>());
+  const moveNodes: OnNodesChange<TaskCardNode> = useCallback((changes) => {
+    const moved = changes.getByType("position").filter(change => change.position);
+    if (!moved.length) return;
+    setPositions((previous) => {
+      const next = new Map(previous);
+      for (const change of moved) {
+        if (change.position) next.set(change.id, change.position);
+      }
+      return next;
+    });
+  }, []);
 
   const graph = useMemo(() => normalizeGraph(props.nodes, props.edges), [props.nodes, props.edges]);
   const signature = useMemo(
@@ -60,18 +76,19 @@ export function DagGraph(props: DagGraphProps & { controller: IslandController }
       return {
         id: view.id,
         type: "task" as const,
-        position: current.positions.get(view.id) || { x: 0, y: 0 },
+        position: positions.get(view.id) || current.positions.get(view.id) || { x: 0, y: 0 },
         width: NODE_W,
         height,
         handles: handlesFor(height),
-        draggable: false,
-        connectable: false,
+        draggable: editable,
+        connectable: editable,
         selectable: false,
         focusable: false,
         data: {
           view,
           height,
           selected: view.id === selectedId,
+          editable,
           lineage: nodeLineage(lineage, view.id),
           select,
           hover,
@@ -79,11 +96,19 @@ export function DagGraph(props: DagGraphProps & { controller: IslandController }
         },
       };
     });
-  }, [current, graph, lineage, selectedId, select, hover, focus]);
+  }, [current, graph, lineage, selectedId, select, hover, focus, editable, positions]);
 
-  const edges = useMemo<OrthogonalEdgeType[]>(() => {
+  const edges = useMemo<Edge[]>(() => {
     if (!current) return [];
     return graph.edges.map((edge) => {
+      if (editable) return {
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        type: "smoothstep",
+        markerEnd: { type: MarkerType.ArrowClosed, color: "var(--accent)" },
+        style: { stroke: "var(--accent)" },
+      };
       const tone = edgeTone(edge);
       const relation = edgeLineage(lineage, edge.source, edge.target);
       return {
@@ -102,7 +127,7 @@ export function DagGraph(props: DagGraphProps & { controller: IslandController }
         },
       };
     });
-  }, [current, graph, lineage, markerPrefix]);
+  }, [current, graph, lineage, markerPrefix, editable]);
 
   const contentHeight = useMemo(() => {
     if (current) return current.height;
@@ -131,6 +156,9 @@ export function DagGraph(props: DagGraphProps & { controller: IslandController }
       edgeTypes={EDGE_TYPES}
       markerPrefix={markerPrefix}
       controller={controller}
+      onConnect={onConnect ? ({ source, target }) => onConnect(source, target) : undefined}
+      onNodesChange={editable ? moveNodes : undefined}
+      minFitZoom={editable ? 0.45 : undefined}
     >
       {current ? (
         <ViewportPortal>

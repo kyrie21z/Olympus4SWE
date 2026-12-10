@@ -1375,7 +1375,36 @@ export class Workbench {
     return this.sendRecoveryCommand({ action: "retry_workflow" }, tr("已请求从断点继续执行"));
   }
 
-  requestRevision(feedback: string): Promise<void> {
+  async applyPlanEdits(
+    runId: string,
+    hash: string,
+    overrides: Extract<CommandBody, { action: "apply_plan_edits" }>["task_overrides"],
+  ): Promise<string | null> {
+    const projection = this.state.projection;
+    if (this.state.runId !== runId || projection?.run_id !== runId ||
+      projection.status !== "awaiting_human" ||
+      projection.plan_approved || projection.approval_reviews?.approve_plan?.target_hash !== hash) {
+      return tr("计划版本或审批状态已变化。请重新打开最新计划。");
+    }
+    const result = await executeRunCommand(runId, projection.state_revision, {
+      action: "apply_plan_edits", target_hash: hash,
+      expected_state_revision: projection.state_revision, task_overrides: overrides,
+    });
+    if (this.state.runId === runId && (result.kind === "ok" || result.kind === "conflict")) {
+      if (result.projection) this.applyProjection(result.projection);
+      this.refreshRuns().catch(() => undefined);
+      if (result.kind === "ok") this.toast(tr("新版计划已保存，请重新核对并批准。"));
+    }
+    return result.kind === "ok" ? null : result.message;
+  }
+
+  async requestRevision(feedback: string, plan?: { runId: string; planHash: string }): Promise<void> {
+    const projection = this.state.projection;
+    if (plan && (this.state.runId !== plan.runId || projection?.run_id !== plan.runId ||
+      projection.plan_approved || projection.approval_reviews?.approve_plan?.target_hash !== plan.planHash)) {
+      this.toast(tr("计划版本或审批状态已变化。请重新打开最新计划后再提交修订。"));
+      return;
+    }
     return this.sendCommand(
       { action: "request_revision", feedback: feedback.trim() },
       tr("已提交修订请求，工作流从需求对齐阶段重新启动"),

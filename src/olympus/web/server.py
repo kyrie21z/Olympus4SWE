@@ -38,6 +38,7 @@ from olympus.web.projection import (
     read_recorded_attempt,
 )
 from olympus.web.schemas import (
+    ApplyPlanEditsCommand,
     AttemptArtifactsResponse,
     BallHolder,
     CloneWorkspaceRequest,
@@ -878,6 +879,18 @@ class AriadneApp:
                 design_result
                 if isinstance(design_result, dict)
                 else design_result.model_dump(mode="json")
+            )
+        elif action == "apply_plan_edits":
+            edits = ApplyPlanEditsCommand.model_validate(body)
+            cmd_result = self.control.apply_plan_edits(
+                run_id,
+                task_overrides=edits.task_overrides,
+                expected_target_hash=edits.target_hash,
+                expected_revision=edits.expected_state_revision,
+                operation_id=operation_id,
+                actor=actor,
+                workspace_root=self._workspace_for(run_id),
+                topology=load_workflow(snap["workflow_name"]).topology,
             )
         elif action == "approve_plan":
             plan_result = self.control.approve_plan(

@@ -35,6 +35,10 @@ from olympus.core.control import (
     is_design_bound_to_spec,
     is_plan_bound_to_upstream,
 )
+from olympus.core.global_contracts import (
+    SymmetricOption,
+    classify_escalation_risk_and_category,
+)
 from olympus.core.global_store import GlobalStore, resolve_olympus_home
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.engine import END, run_graph
@@ -2541,9 +2545,148 @@ class SessionRunner:
         return sorted(dict.fromkeys(paths))
 
 
+    def apply_escalation_ruling(
+        self,
+        *,
+        run_id: str,
+        expected_artifact_hash: str = "",
+        ruling_message: str = "",
+        approve_gate: bool | None = None,
+    ) -> tuple[Literal["applied", "fenced"], SessionEnvelope | None]:
+        """Deterministically push a Zeus/User ruling into a paused run with hash fencing."""
+        snapshot = extract_run_pause_snapshot(self.store, run_id)
+        if snapshot is None:
+            return "fenced", None
+        current_hash = str(snapshot.get("artifact_hash") or "")
+        if expected_artifact_hash and current_hash and expected_artifact_hash != current_hash:
+            return "fenced", None
+        effective_message = ruling_message.strip()
+        if not effective_message and approve_gate is True:
+            effective_message = "approve"
+        if not effective_message:
+            return "fenced", None
+        envelope = self.reply(run_id=run_id, message=effective_message)
+        return "applied", envelope
+
+
+def extract_run_pause_snapshot(store: RunStore, run_id: str) -> dict[str, Any] | None:
+    """Read-only extraction of a paused workflow run's escalation metadata and artifact hash."""
+    try:
+        snap = store.get_run(run_id)
+        events = store.list_events(run_id)
+    except NotFoundError:
+        return None
+
+    raw_status = str(snap.get("status") or "").lower()
+    pause_event_payload: dict[str, Any] | None = None
+    for event in reversed(events):
+        if event.event_type == "session.paused":
+            if isinstance(event.payload, dict):
+                pause_event_payload = dict(event.payload)
+            break
+        if event.event_type in ("session.completed", "session.failed"):
+            break
+        if (
+            event.event_type in ("graph.paused", "run.awaiting_human")
+            and pause_event_payload is None
+            and isinstance(event.payload, dict)
+        ):
+            pause_event_payload = dict(event.payload)
+
+    if raw_status not in ("awaiting_human", "paused", "blocked") and pause_event_payload is None:
+        return None
+    if raw_status in ("completed", "cancelled", "failed"):
+        return None
+
+    payload = pause_event_payload or {}
+    pause_kind = str(payload.get("pause_kind") or "")
+    gate = str(payload.get("gate")) if payload.get("gate") else None
+    node = str(payload.get("node") or payload.get("paused_node") or "") or None
+    if not pause_kind:
+        pause_kind = "approval" if gate else ("blocked" if raw_status == "blocked" else "clarify")
+
+    spec: GoalSpec | None = snap.get("spec")
+    design: DesignSpec | None = snap.get("design")
+    plan: TaskPlan | None = snap.get("plan")
+    unresolved_blockers: list[str] = (
+        [str(b) for b in payload.get("unresolved_blockers", []) if str(b).strip()]
+        if isinstance(payload.get("unresolved_blockers"), list)
+        else []
+    )
+    if not unresolved_blockers and spec is not None:
+        unresolved_blockers = list(spec.unresolved_blockers())
+
+    message = str(payload.get("message") or payload.get("reason") or "").strip()
+    if not message:
+        if unresolved_blockers:
+            message = "; ".join(unresolved_blockers[:3])
+        elif gate:
+            message = f"Run {run_id} is paused at gate '{gate}' awaiting approval."
+        else:
+            message = f"Run {run_id} is paused ({pause_kind}) awaiting input."
+
+    artifact_hash = ""
+    if gate == "design" and design is not None:
+        artifact_hash = design.content_hash
+    elif gate == "plan" and plan is not None:
+        artifact_hash = plan.content_hash
+    elif spec is not None:
+        artifact_hash = spec.content_hash
+    if not artifact_hash:
+        digest_src = f"{run_id}:{gate or ''}:{pause_kind}:{message}".encode()
+        artifact_hash = hashlib.sha256(digest_src).hexdigest()[:16]
+
+    options: list[dict[str, Any]] = []
+    known_limitations: list[str] = []
+    if spec is not None and spec.open_ambiguities:
+        for amb in spec.open_ambiguities[:3]:
+            if amb.options:
+                for idx, opt_label in enumerate(amb.options[:3], start=1):
+                    options.append(
+                        SymmetricOption(
+                            option_id=f"{amb.id}-opt{idx}",
+                            label=str(opt_label),
+                            summary=f"{amb.question} -> {opt_label}",
+                            failure_cost=(
+                                amb.impact
+                                or "May diverge from unstated user preference; verify first."
+                            ),
+                        ).model_dump(mode="json")
+                    )
+            if amb.impact:
+                known_limitations.append(amb.impact)
+
+    category, risk_tier = classify_escalation_risk_and_category(
+        pause_kind=pause_kind,
+        gate=gate,
+        question_summary=message,
+    )
+    return {
+        "run_id": run_id,
+        "workflow_name": str(snap.get("workflow_name") or ""),
+        "status": raw_status,
+        "pause_kind": pause_kind,
+        "gate": gate,
+        "node": node,
+        "artifact_hash": artifact_hash,
+        "category": category,
+        "risk_tier": risk_tier,
+        "question_summary": message[:800],
+        "unresolved_blockers": unresolved_blockers,
+        "options": options,
+        "known_limitations": known_limitations[:4],
+        "residual_risk": (
+            f"Unresolved blockers ({len(unresolved_blockers)}) may invalidate downstream work."
+            if unresolved_blockers
+            else (f"Gate '{gate}' awaits confirmation before proceeding." if gate else "")
+        ),
+    }
+
+
 __all__ = [
     "SessionConfig",
     "SessionRunner",
+    "extract_run_pause_snapshot",
     "plan_only_definition",
     "resolve_state_dir",
     "resolve_workspace_binding",

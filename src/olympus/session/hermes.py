@@ -205,6 +205,7 @@ class HermesConfig:
     require_explicit_hillclimb_config: bool = False
     global_context_snippet: str = ""
     project_context_snippet: str = ""
+    caller_mode: Literal["standalone", "zeus_supervised"] = "standalone"
 
 
 def resolve_hermes_context_snippets(
@@ -1787,6 +1788,15 @@ class HermesService:
         if project_snippet:
             sections.append(f"## Project Context (Read-Only)\n{project_snippet}")
 
+        if self.config.caller_mode == "zeus_supervised":
+            sections.append(
+                "## Supervision Mode (Zeus-Supervised)\n"
+                "You are operating under Global Zeus supervision. Resolve repository-verifiable "
+                "facts locally using read-only repo tools. Do NOT address the end user directly "
+                "for product/scope ambiguity, gate approvals, or blockers — escalate them clearly "
+                "to Global Zeus with observed repo evidence and competing options."
+            )
+
         return "\n\n".join(sections)
 
     @staticmethod
@@ -2062,6 +2072,41 @@ class HermesService:
         )
         return turn_result, list(toolkit.dispatch_requests)
 
+    def apply_escalation_ruling(
+        self,
+        *,
+        thread_id: str,
+        expected_artifact_hash: str = "",
+        ruling_message: str,
+        constraints: Sequence[str] = (),
+        run_dispatcher: HermesRunDispatcher | None = None,
+    ) -> tuple[Literal["applied", "fenced"], HermesTurnResult | None]:
+        """Resume a paused Hermes thread with a Zeus/User ruling after artifact-hash fencing."""
+        import hashlib
+
+        existing = self.store.get_hermes_thread(thread_id)
+        if existing is None:
+            return "fenced", None
+        history = self.store.list_hermes_messages(thread_id)
+        last_assistant = next((msg for msg in reversed(history) if msg.role == "assistant"), None)
+        if last_assistant is None:
+            return "fenced", None
+        current_hash = hashlib.sha256(
+            f"{thread_id}:{last_assistant.message_id}".encode()
+        ).hexdigest()[:16]
+        if expected_artifact_hash and expected_artifact_hash != current_hash:
+            return "fenced", None
+        clean_ruling = ruling_message.strip()
+        if not clean_ruling:
+            return "fenced", None
+        turn, _ = self.send_message(
+            f"[Zeus Ruling] {clean_ruling}",
+            thread_id=thread_id,
+            constraints=constraints,
+            run_dispatcher=run_dispatcher,
+        )
+        return "applied", turn
+
 
 @dataclass(frozen=True)
 class _HermesRouterOutcome:
@@ -2197,6 +2242,160 @@ def _run_hermes_router_turn(
     )
 
 
+def _parse_structured_escalation_marker(text: str) -> dict[str, Any] | None:
+    """Parse an optional explicit [ESCALATION]{...}[/ESCALATION] marker emitted by Hermes."""
+    start_tag = "[ESCALATION]"
+    end_tag = "[/ESCALATION]"
+    start = text.find(start_tag)
+    if start < 0:
+        return None
+    end = text.find(end_tag, start + len(start_tag))
+    raw_json = (
+        text[start + len(start_tag) : end].strip()
+        if end > start
+        else text[start + len(start_tag) :].strip()
+    )
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def extract_hermes_escalation_draft(
+    store: RunStore,
+    turn: HermesTurnResult,
+    *,
+    caller_mode: Literal["standalone", "zeus_supervised"] = "zeus_supervised",
+) -> dict[str, Any] | None:
+    """Deterministically extract a structured escalation draft from a Hermes turn or child run."""
+    import hashlib
+
+    from olympus.core.global_contracts import classify_escalation_risk_and_category
+    from olympus.session.runner import extract_run_pause_snapshot
+
+    evidence: list[str] = []
+    for entry in turn.assistant_message.tool_trace:
+        tool_name = str(entry.get("tool") or "")
+        if tool_name in ("read_file", "glob_files", "grep_files", "get_run_receipt"):
+            summary = str(entry.get("summary") or "").strip()
+            if summary:
+                evidence.append(f"{tool_name}: {summary[:160]}")
+
+    for run in turn.dispatched_runs:
+        snapshot = extract_run_pause_snapshot(store, run.run_id)
+        if snapshot is not None:
+            snapshot["hermes_thread_id"] = turn.thread.thread_id
+            snapshot["hermes_evidence"] = evidence[:5]
+            return snapshot
+
+    if caller_mode != "zeus_supervised":
+        return None
+    if turn.dispatched_runs or turn.stop_reason.startswith("provider_error"):
+        return None
+
+    reply_text = turn.assistant_message.content.strip()
+    if not reply_text:
+        return None
+
+    marker = _parse_structured_escalation_marker(reply_text)
+    if marker is not None:
+        question = str(
+            marker.get("question") or marker.get("question_summary") or reply_text
+        ).strip()
+        explicit_cat = marker.get("category")
+        explicit_risk = marker.get("risk_tier")
+        valid_cats = {
+            "decision",
+            "clarification",
+            "approval",
+            "blocked",
+            "failed",
+            "gate_timeout",
+            "emergency",
+        }
+        valid_risks = {"low", "medium", "high"}
+        category, risk_tier = classify_escalation_risk_and_category(
+            pause_kind=str(marker.get("pause_kind") or "clarify"),
+            gate=str(marker["gate"]) if marker.get("gate") else None,
+            question_summary=question,
+            explicit_category=explicit_cat if explicit_cat in valid_cats else None,
+            explicit_risk_tier=explicit_risk if explicit_risk in valid_risks else None,
+        )
+        artifact_hash = hashlib.sha256(
+            f"{turn.thread.thread_id}:{turn.assistant_message.message_id}".encode()
+        ).hexdigest()[:16]
+        raw_evidence = marker.get("evidence") or marker.get("hermes_evidence") or []
+        merged_evidence = [
+            *[str(item).strip() for item in raw_evidence if str(item).strip()],
+            *evidence,
+        ][:5]
+        return {
+            "hermes_thread_id": turn.thread.thread_id,
+            "run_id": None,
+            "gate": str(marker["gate"]) if marker.get("gate") else None,
+            "artifact_hash": artifact_hash,
+            "pause_kind": str(marker.get("pause_kind") or "clarify"),
+            "category": category,
+            "risk_tier": risk_tier,
+            "question_summary": question[:800],
+            "options": (
+                list(marker.get("options") or [])
+                if isinstance(marker.get("options"), list)
+                else []
+            ),
+            "hermes_evidence": merged_evidence,
+            "known_limitations": (
+                [str(x) for x in marker.get("known_limitations", []) if str(x).strip()][:4]
+                if isinstance(marker.get("known_limitations"), list)
+                else []
+            ),
+            "residual_risk": str(marker.get("residual_risk") or ""),
+        }
+
+    # Explicit non-dispatch clarification turn under Zeus supervision (no repo-read-only answer)
+    lower = reply_text.lower()
+    clarify_cues = (
+        "please clarify",
+        "please confirm",
+        "which option",
+        "need confirmation",
+        "needs confirmation",
+        "blocked on",
+        "cannot proceed without",
+        "请确认",
+        "请明确",
+        "需要确认",
+        "无法继续",
+        "需要您决定",
+        "请指定",
+    )
+    if any(cue in lower or cue in reply_text for cue in clarify_cues):
+        category, risk_tier = classify_escalation_risk_and_category(
+            pause_kind="clarify",
+            gate=None,
+            question_summary=reply_text,
+        )
+        artifact_hash = hashlib.sha256(
+            f"{turn.thread.thread_id}:{turn.assistant_message.message_id}".encode()
+        ).hexdigest()[:16]
+        return {
+            "hermes_thread_id": turn.thread.thread_id,
+            "run_id": None,
+            "gate": None,
+            "artifact_hash": artifact_hash,
+            "pause_kind": "clarify",
+            "category": category,
+            "risk_tier": risk_tier,
+            "question_summary": reply_text[:800],
+            "options": [],
+            "hermes_evidence": evidence[:5],
+            "known_limitations": [],
+            "residual_risk": "",
+        }
+    return None
+
+
 __all__ = [
     "HermesConfig",
     "HermesDispatchRequest",
@@ -2205,6 +2404,7 @@ __all__ = [
     "HermesToolkit",
     "RunExecutionTracker",
     "ScopeEnforcement",
+    "extract_hermes_escalation_draft",
     "load_workflow_catalog",
     "resolve_hermes_context_snippets",
     "summarize_workflow_catalog",

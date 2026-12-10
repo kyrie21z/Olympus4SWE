@@ -39,7 +39,7 @@ from olympus.core.global_contracts import (
     SymmetricOption,
     classify_escalation_risk_and_category,
 )
-from olympus.core.global_store import GlobalStore, resolve_olympus_home
+from olympus.core.global_store import GlobalStore, open_sqlite_readonly, resolve_olympus_home
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.engine import END, run_graph
 from olympus.graph.loader import (
@@ -2552,6 +2552,7 @@ class SessionRunner:
         expected_artifact_hash: str = "",
         ruling_message: str = "",
         approve_gate: bool | None = None,
+        selected_option_id: str | None = None,
     ) -> tuple[Literal["applied", "fenced"], SessionEnvelope | None]:
         """Deterministically push a Zeus/User ruling into a paused run with hash fencing."""
         snapshot = extract_run_pause_snapshot(self.store, run_id)
@@ -2560,54 +2561,139 @@ class SessionRunner:
         current_hash = str(snapshot.get("artifact_hash") or "")
         if expected_artifact_hash and current_hash and expected_artifact_hash != current_hash:
             return "fenced", None
-        effective_message = ruling_message.strip()
-        if not effective_message and approve_gate is True:
+
+        is_clean_approval_gate = bool(
+            approve_gate is True
+            and snapshot.get("gate") is not None
+            and (
+                snapshot.get("pause_kind") == "approval"
+                or not snapshot.get("unresolved_blockers")
+            )
+        )
+        if is_clean_approval_gate:
             effective_message = "approve"
+        else:
+            effective_message = ruling_message.strip()
+            if not effective_message and selected_option_id:
+                raw_opts = snapshot.get("options") or []
+                matched = next(
+                    (
+                        opt
+                        for opt in raw_opts
+                        if isinstance(opt, dict) and opt.get("option_id") == selected_option_id
+                    ),
+                    None,
+                )
+                effective_message = (
+                    str(matched.get("label") or selected_option_id)
+                    if matched is not None
+                    else selected_option_id
+                )
+            if not effective_message and approve_gate is True:
+                effective_message = "approve"
         if not effective_message:
             return "fenced", None
         envelope = self.reply(run_id=run_id, message=effective_message)
         return "applied", envelope
 
 
-def extract_run_pause_snapshot(store: RunStore, run_id: str) -> dict[str, Any] | None:
-    """Read-only extraction of a paused workflow run's escalation metadata and artifact hash."""
+def extract_run_pause_snapshot_readonly(
+    db_path: Path,
+    run_id: str,
+) -> dict[str, Any] | None:
+    """Strictly read-only pause snapshot extraction using SQLite mode=ro without WAL writes."""
+    import json
+
+    resolved = db_path.expanduser().resolve()
+    if not resolved.is_file():
+        return None
     try:
-        snap = store.get_run(run_id)
-        events = store.list_events(run_id)
-    except NotFoundError:
+        conn = open_sqlite_readonly(resolved)
+    except sqlite3.OperationalError:
         return None
+    try:
+        run_row = conn.execute(
+            "SELECT run_id, workflow_name, status, spec_json, design_json, plan_json "
+            "FROM runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if run_row is None:
+            return None
+        raw_status = str(run_row["status"] or "").lower()
+        if raw_status in ("completed", "cancelled", "failed"):
+            return None
 
-    raw_status = str(snap.get("status") or "").lower()
-    pause_event_payload: dict[str, Any] | None = None
-    for event in reversed(events):
-        if event.event_type == "session.paused":
-            if isinstance(event.payload, dict):
-                pause_event_payload = dict(event.payload)
-            break
-        if event.event_type in ("session.completed", "session.failed"):
-            break
+        event_rows = conn.execute(
+            "SELECT event_type, payload_json FROM events WHERE run_id = ? ORDER BY event_seq DESC",
+            (run_id,),
+        ).fetchall()
+        pause_event_payload: dict[str, Any] | None = None
+        for ev in event_rows:
+            ev_type = str(ev["event_type"])
+            if ev_type == "session.paused":
+                loaded = json.loads(str(ev["payload_json"] or "{}"))
+                if isinstance(loaded, dict):
+                    pause_event_payload = dict(loaded)
+                break
+            if ev_type in ("session.completed", "session.failed"):
+                break
+            if ev_type in ("graph.paused", "run.awaiting_human") and pause_event_payload is None:
+                loaded = json.loads(str(ev["payload_json"] or "{}"))
+                if isinstance(loaded, dict):
+                    pause_event_payload = dict(loaded)
+
         if (
-            event.event_type in ("graph.paused", "run.awaiting_human")
+            raw_status not in ("awaiting_human", "paused", "blocked")
             and pause_event_payload is None
-            and isinstance(event.payload, dict)
         ):
-            pause_event_payload = dict(event.payload)
+            return None
 
-    if raw_status not in ("awaiting_human", "paused", "blocked") and pause_event_payload is None:
+        spec: GoalSpec | None = (
+            GoalSpec.model_validate_json(str(run_row["spec_json"]))
+            if run_row["spec_json"]
+            else None
+        )
+        design: DesignSpec | None = (
+            DesignSpec.model_validate_json(str(run_row["design_json"]))
+            if run_row["design_json"]
+            else None
+        )
+        plan: TaskPlan | None = (
+            TaskPlan.model_validate_json(str(run_row["plan_json"]))
+            if run_row["plan_json"]
+            else None
+        )
+        return _build_pause_snapshot_dict(
+            run_id=run_id,
+            workflow_name=str(run_row["workflow_name"] or ""),
+            raw_status=raw_status,
+            payload=pause_event_payload or {},
+            spec=spec,
+            design=design,
+            plan=plan,
+        )
+    except (sqlite3.Error, ValueError):
         return None
-    if raw_status in ("completed", "cancelled", "failed"):
-        return None
+    finally:
+        conn.close()
 
-    payload = pause_event_payload or {}
+
+def _build_pause_snapshot_dict(
+    *,
+    run_id: str,
+    workflow_name: str,
+    raw_status: str,
+    payload: dict[str, Any],
+    spec: GoalSpec | None,
+    design: DesignSpec | None,
+    plan: TaskPlan | None,
+) -> dict[str, Any]:
     pause_kind = str(payload.get("pause_kind") or "")
     gate = str(payload.get("gate")) if payload.get("gate") else None
     node = str(payload.get("node") or payload.get("paused_node") or "") or None
     if not pause_kind:
         pause_kind = "approval" if gate else ("blocked" if raw_status == "blocked" else "clarify")
 
-    spec: GoalSpec | None = snap.get("spec")
-    design: DesignSpec | None = snap.get("design")
-    plan: TaskPlan | None = snap.get("plan")
     unresolved_blockers: list[str] = (
         [str(b) for b in payload.get("unresolved_blockers", []) if str(b).strip()]
         if isinstance(payload.get("unresolved_blockers"), list)
@@ -2663,7 +2749,7 @@ def extract_run_pause_snapshot(store: RunStore, run_id: str) -> dict[str, Any] |
     )
     return {
         "run_id": run_id,
-        "workflow_name": str(snap.get("workflow_name") or ""),
+        "workflow_name": workflow_name,
         "status": raw_status,
         "pause_kind": pause_kind,
         "gate": gate,
@@ -2683,10 +2769,51 @@ def extract_run_pause_snapshot(store: RunStore, run_id: str) -> dict[str, Any] |
     }
 
 
+def extract_run_pause_snapshot(store: RunStore, run_id: str) -> dict[str, Any] | None:
+    """Read-only extraction of a paused workflow run's escalation metadata and artifact hash."""
+    try:
+        snap = store.get_run(run_id)
+        events = store.list_events(run_id)
+    except NotFoundError:
+        return None
+
+    raw_status = str(snap.get("status") or "").lower()
+    pause_event_payload: dict[str, Any] | None = None
+    for event in reversed(events):
+        if event.event_type == "session.paused":
+            if isinstance(event.payload, dict):
+                pause_event_payload = dict(event.payload)
+            break
+        if event.event_type in ("session.completed", "session.failed"):
+            break
+        if (
+            event.event_type in ("graph.paused", "run.awaiting_human")
+            and pause_event_payload is None
+            and isinstance(event.payload, dict)
+        ):
+            pause_event_payload = dict(event.payload)
+
+    if raw_status not in ("awaiting_human", "paused", "blocked") and pause_event_payload is None:
+        return None
+    if raw_status in ("completed", "cancelled", "failed"):
+        return None
+
+    return _build_pause_snapshot_dict(
+        run_id=run_id,
+        workflow_name=str(snap.get("workflow_name") or ""),
+        raw_status=raw_status,
+        payload=pause_event_payload or {},
+        spec=snap.get("spec"),
+        design=snap.get("design"),
+        plan=snap.get("plan"),
+    )
+
+
 __all__ = [
     "SessionConfig",
     "SessionRunner",
     "extract_run_pause_snapshot",
+    "extract_run_pause_snapshot_readonly",
     "plan_only_definition",
     "resolve_state_dir",
     "resolve_workspace_binding",

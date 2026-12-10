@@ -1793,8 +1793,11 @@ class HermesService:
                 "## Supervision Mode (Zeus-Supervised)\n"
                 "You are operating under Global Zeus supervision. Resolve repository-verifiable "
                 "facts locally using read-only repo tools. Do NOT address the end user directly "
-                "for product/scope ambiguity, gate approvals, or blockers — escalate them clearly "
-                "to Global Zeus with observed repo evidence and competing options."
+                "for product/scope ambiguity, gate approvals, or blockers. When you must escalate "
+                "to Global Zeus without dispatching, emit a structured block:\n"
+                '[ESCALATION]{"category":"decision|clarification|approval|blocked|emergency",'
+                '"risk_tier":"low|medium|high","question":"...","options":[...],'
+                '"evidence":["path:line ..."]}[/ESCALATION]'
             )
 
         return "\n\n".join(sections)
@@ -2077,7 +2080,10 @@ class HermesService:
         *,
         thread_id: str,
         expected_artifact_hash: str = "",
-        ruling_message: str,
+        ruling_message: str = "",
+        approve_gate: bool | None = None,
+        selected_option_id: str | None = None,
+        is_bounce: bool = False,
         constraints: Sequence[str] = (),
         run_dispatcher: HermesRunDispatcher | None = None,
     ) -> tuple[Literal["applied", "fenced"], HermesTurnResult | None]:
@@ -2089,18 +2095,27 @@ class HermesService:
             return "fenced", None
         history = self.store.list_hermes_messages(thread_id)
         last_assistant = next((msg for msg in reversed(history) if msg.role == "assistant"), None)
-        if last_assistant is None:
+        if last_assistant is None and expected_artifact_hash:
             return "fenced", None
-        current_hash = hashlib.sha256(
-            f"{thread_id}:{last_assistant.message_id}".encode()
-        ).hexdigest()[:16]
-        if expected_artifact_hash and expected_artifact_hash != current_hash:
-            return "fenced", None
-        clean_ruling = ruling_message.strip()
+        if expected_artifact_hash and last_assistant is not None:
+            current_hash = hashlib.sha256(
+                f"{thread_id}:{last_assistant.message_id}".encode()
+            ).hexdigest()[:16]
+            if expected_artifact_hash != current_hash:
+                return "fenced", None
+        parts: list[str] = []
+        if selected_option_id:
+            parts.append(f"Selected option: {selected_option_id}")
+        if ruling_message.strip():
+            parts.append(ruling_message.strip())
+        if not parts and approve_gate is True:
+            parts.append("Approved. Proceed with the proposed action.")
+        clean_ruling = " | ".join(parts).strip()
         if not clean_ruling:
             return "fenced", None
+        prefix = "[Zeus Repo Check Request]" if is_bounce else "[Zeus Ruling]"
         turn, _ = self.send_message(
-            f"[Zeus Ruling] {clean_ruling}",
+            f"{prefix} {clean_ruling}",
             thread_id=thread_id,
             constraints=constraints,
             run_dispatcher=run_dispatcher,
@@ -2242,6 +2257,69 @@ def _run_hermes_router_turn(
     )
 
 
+def _looks_like_decision_question(reply_text: str) -> bool:
+    """Distinguish genuine clarification/decision questions from self-answered factual prose."""
+    lower = reply_text.lower()
+    clarify_cues = (
+        "please clarify",
+        "please confirm",
+        "which option",
+        "need confirmation",
+        "needs confirmation",
+        "blocked on",
+        "cannot proceed without",
+        "请确认",
+        "请明确",
+        "需要确认",
+        "无法继续",
+        "需要您决定",
+        "请指定",
+    )
+    if any(cue in lower or cue in reply_text for cue in clarify_cues):
+        return True
+
+    self_answered_markers = (
+        "no action needed",
+        "no further action",
+        "无需操作",
+        "无需处理",
+    )
+    if any(marker in lower or marker in reply_text for marker in self_answered_markers):
+        return False
+
+    question_starters_or_cues = (
+        "should ",
+        "which ",
+        "would you",
+        "do you ",
+        "can you ",
+        "could you ",
+        " or ",
+        "whether ",
+        "是否",
+        "还是",
+        "选",
+        "哪",
+        "要不",
+        "能否",
+        "吗？",
+        "吗?",
+        "呢？",
+        "呢?",
+    )
+    segments = [seg.strip() for seg in re.split(r"(?<=[?？.!。\n])", reply_text) if seg.strip()]
+    for idx, seg in enumerate(segments):
+        if not seg.endswith(("?", "？")):
+            continue
+        next_seg = segments[idx + 1].lower() if idx + 1 < len(segments) else ""
+        if next_seg.startswith(("because ", "because,", "因为")):
+            continue
+        seg_lower = seg.lower()
+        if any(cue in seg_lower or cue in seg for cue in question_starters_or_cues):
+            return True
+    return False
+
+
 def _parse_structured_escalation_marker(text: str) -> dict[str, Any] | None:
     """Parse an optional explicit [ESCALATION]{...}[/ESCALATION] marker emitted by Hermes."""
     start_tag = "[ESCALATION]"
@@ -2353,24 +2431,7 @@ def extract_hermes_escalation_draft(
             "residual_risk": str(marker.get("residual_risk") or ""),
         }
 
-    # Explicit non-dispatch clarification turn under Zeus supervision (no repo-read-only answer)
-    lower = reply_text.lower()
-    clarify_cues = (
-        "please clarify",
-        "please confirm",
-        "which option",
-        "need confirmation",
-        "needs confirmation",
-        "blocked on",
-        "cannot proceed without",
-        "请确认",
-        "请明确",
-        "需要确认",
-        "无法继续",
-        "需要您决定",
-        "请指定",
-    )
-    if any(cue in lower or cue in reply_text for cue in clarify_cues):
+    if _looks_like_decision_question(reply_text):
         category, risk_tier = classify_escalation_risk_and_category(
             pause_kind="clarify",
             gate=None,

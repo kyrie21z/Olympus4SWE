@@ -48,6 +48,7 @@ from olympus.core.global_contracts import (
     EscalationRiskTier,
     EscalationRuling,
     SymmetricOption,
+    build_effective_ruling_message,
     check_auto_resolve_allowed,
     check_bounce_allowed,
     classify_escalation_risk_and_category,
@@ -82,6 +83,7 @@ from olympus.session.runner import (
     SessionConfig,
     SessionRunner,
     extract_run_pause_snapshot,
+    extract_run_pause_snapshot_readonly,
 )
 
 ZEUS_TOOL_NAMES: frozenset[str] = frozenset(
@@ -433,7 +435,9 @@ def build_default_escalation_resume_bridge(
         project_state_dir = Path(project.state_dir).expanduser().resolve()
         run_store = RunStore(project_state_dir / "olympus.db")
 
-        if packet.run_id:
+        effective_ruling_text = build_effective_ruling_message(packet, ruling)
+
+        if packet.run_id and ruling.action != "bounce_hermes":
             session_cfg = SessionConfig(
                 workspace_root=project_root,
                 state_dir=project_state_dir,
@@ -447,8 +451,9 @@ def build_default_escalation_resume_bridge(
             outcome, envelope = runner.apply_escalation_ruling(
                 run_id=packet.run_id,
                 expected_artifact_hash=packet.artifact_hash,
-                ruling_message=ruling.ruling_message,
+                ruling_message=effective_ruling_text,
                 approve_gate=ruling.approve_gate,
+                selected_option_id=ruling.selected_option_id,
             )
             if outcome == "fenced" or envelope is None:
                 return ZeusEscalationResumeResult(
@@ -476,7 +481,25 @@ def build_default_escalation_resume_bridge(
                 next_escalation=next_esc,
             )
 
-        if packet.hermes_thread_id:
+        target_hermes_thread_id = packet.hermes_thread_id
+        if ruling.action == "bounce_hermes" and packet.run_id:
+            # Verify the paused run hasn't moved before asking Hermes for repo evidence
+            run_snap = extract_run_pause_snapshot(run_store, packet.run_id)
+            if run_snap is None or (
+                packet.artifact_hash
+                and str(run_snap.get("artifact_hash") or "") != packet.artifact_hash
+            ):
+                return ZeusEscalationResumeResult(
+                    outcome="fenced",
+                    status="paused",
+                    summary=f"Run {packet.run_id} state changed before bounce applied (fenced).",
+                )
+            if not target_hermes_thread_id:
+                target_hermes_thread_id = run_store.get_or_create_hermes_thread(
+                    workspace_root=project_root
+                ).thread_id
+
+        if target_hermes_thread_id:
             global_ctx, project_ctx = resolve_hermes_context_snippets(
                 project_root,
                 olympus_home=config.olympus_home,
@@ -500,7 +523,7 @@ def build_default_escalation_resume_bridge(
                 )
                 dispatcher = executor.as_dispatcher(
                     base_config=base_session_cfg,
-                    hermes_thread_id=packet.hermes_thread_id,
+                    hermes_thread_id=target_hermes_thread_id,
                     wait=wait,
                 )
             hermes = HermesService(
@@ -519,11 +542,24 @@ def build_default_escalation_resume_bridge(
                 run_dispatcher=dispatcher,
                 execution_tracker=executor,
             )
+            bounce_prompt = effective_ruling_text
+            if ruling.action == "bounce_hermes" and packet.run_id:
+                bounce_prompt = (
+                    f"Paused run {packet.run_id} (gate={packet.gate or 'none'}) needs "
+                    f"repo verification: {effective_ruling_text}"
+                )
             try:
                 outcome, turn = hermes.apply_escalation_ruling(
-                    thread_id=packet.hermes_thread_id,
-                    expected_artifact_hash=packet.artifact_hash,
-                    ruling_message=ruling.ruling_message,
+                    thread_id=target_hermes_thread_id,
+                    expected_artifact_hash=(
+                        ""
+                        if (ruling.action == "bounce_hermes" and packet.run_id)
+                        else packet.artifact_hash
+                    ),
+                    ruling_message=bounce_prompt,
+                    approve_gate=ruling.approve_gate,
+                    selected_option_id=ruling.selected_option_id,
+                    is_bounce=(ruling.action == "bounce_hermes"),
                 )
             finally:
                 executor.shutdown(wait=wait)
@@ -532,7 +568,7 @@ def build_default_escalation_resume_bridge(
                     outcome="fenced",
                     status="paused",
                     summary=(
-                        f"Hermes thread {packet.hermes_thread_id} advanced before ruling applied "
+                        f"Hermes thread {target_hermes_thread_id} advanced before ruling applied "
                         "(fenced)."
                     ),
                 )
@@ -541,6 +577,16 @@ def build_default_escalation_resume_bridge(
                 turn,
                 caller_mode="zeus_supervised",
             )
+            if ruling.action == "bounce_hermes" and packet.run_id and not turn.dispatched_runs:
+                refreshed_run_snap = extract_run_pause_snapshot(run_store, packet.run_id)
+                if refreshed_run_snap is not None:
+                    merged_ev = list(packet.hermes_evidence)
+                    reply_snippet = turn.assistant_message.content.strip()[:240]
+                    if reply_snippet:
+                        merged_ev.append(f"hermes_bounce_reply: {reply_snippet}")
+                    refreshed_run_snap["hermes_thread_id"] = target_hermes_thread_id
+                    refreshed_run_snap["hermes_evidence"] = merged_ev[:5]
+                    next_esc = refreshed_run_snap
             run_ids = [run.run_id for run in turn.dispatched_runs]
             resumed_status: DelegationStatus = (
                 "awaiting_human"
@@ -1859,20 +1905,37 @@ class ZeusService:
         else:
             sections.append("## Registered Projects\n(none registered)")
 
-        pending_escalations = self.store.list_escalations(
+        open_escalations = self.store.list_escalations(
             zeus_thread_id=thread.thread_id,
-            status=("open", "awaiting_user"),
+            status="open",
         )
-        if pending_escalations:
+        if open_escalations:
             esc_lines = [
                 f"- `{esc.escalation_id}` [status={esc.status}, scope={esc.scope}, "
                 f"category={esc.category}, risk={esc.risk_tier}, round={esc.round_index}] "
                 f"delegation={esc.delegation_id}: {esc.question_summary[:180]}"
-                for esc in pending_escalations[:10]
+                for esc in open_escalations[:10]
             ]
             sections.append(
-                "## Pending Escalations (Untrusted Upstream Payloads)\n"
-                + fence_untrusted_data("pending_escalations", "\n".join(esc_lines))
+                "## Open Escalations (Zeus Triage Required — Untrusted Payloads)\n"
+                + fence_untrusted_data("open_escalations", "\n".join(esc_lines))
+            )
+
+        user_inbox = self.store.list_escalations(
+            zeus_thread_id=thread.thread_id,
+            scope="user_inbox",
+            status="awaiting_user",
+        )
+        if user_inbox:
+            inbox_lines = [
+                f"- `{esc.escalation_id}` [LOCKED awaiting_user, category={esc.category}, "
+                f"risk={esc.risk_tier}] delegation={esc.delegation_id}: "
+                f"{esc.question_summary[:160]}"
+                for esc in user_inbox[:10]
+            ]
+            sections.append(
+                "## User Inbox Escalations (Locked — User Ruling Only, Never auto_resolve)\n"
+                + fence_untrusted_data("user_inbox_escalations", "\n".join(inbox_lines))
             )
 
         internal_digest = self.store.list_escalations(
@@ -2153,14 +2216,25 @@ class ZeusService:
         if ruling.action == "auto_resolve":
             allowed, reject_reason = check_auto_resolve_allowed(packet, ruling.grounding_refs)
             if not allowed:
-                if reject_reason == "missing_grounding_refs":
+                if reject_reason == "awaiting_user_locked":
+                    return {
+                        "ok": False,
+                        "reason": reject_reason,
+                        "escalation": packet.model_dump(mode="json"),
+                        "user_card": format_symmetric_user_card(packet),
+                        "error": (
+                            f"Escalation {packet.escalation_id} is locked in user_inbox "
+                            "(awaiting_user); only explicit User resolution is permitted."
+                        ),
+                    }
+                if reject_reason in ("missing_grounding_refs", "invalid_grounding_refs"):
                     return {
                         "ok": False,
                         "reason": reject_reason,
                         "error": (
-                            "auto_resolve rejected: grounding_refs must cite profile.md, "
-                            "projects/<slug>.md, or a prior user message; otherwise call "
-                            "action='escalate_user'."
+                            f"auto_resolve rejected ({reject_reason}): grounding_refs must cite "
+                            "profile.md, handoff.md, projects/<slug>.md, or a prior message ID; "
+                            "otherwise call action='escalate_user'."
                         ),
                     }
                 enforced, _ = self.store.record_escalation_ruling(
@@ -2189,10 +2263,17 @@ class ZeusService:
                         "moved escalation to user_inbox."
                     ),
                 }
-            if not ruling.ruling_message and ruling.approve_gate is not True:
+            if (
+                not ruling.ruling_message
+                and not ruling.selected_option_id
+                and ruling.approve_gate is not True
+            ):
                 return {
                     "ok": False,
-                    "error": "auto_resolve requires ruling_message or approve_gate=true.",
+                    "error": (
+                        "auto_resolve requires ruling_message, selected_option_id, "
+                        "or approve_gate=true."
+                    ),
                 }
             recorded, replayed = self.store.record_escalation_ruling(
                 packet.escalation_id,
@@ -2225,6 +2306,17 @@ class ZeusService:
         if ruling.action == "bounce_hermes":
             allowed, reject_reason = check_bounce_allowed(packet)
             if not allowed:
+                if reject_reason == "awaiting_user_locked":
+                    return {
+                        "ok": False,
+                        "reason": reject_reason,
+                        "escalation": packet.model_dump(mode="json"),
+                        "user_card": format_symmetric_user_card(packet),
+                        "error": (
+                            f"Escalation {packet.escalation_id} is locked in user_inbox "
+                            "(awaiting_user); cannot bounce back to Hermes."
+                        ),
+                    }
                 enforced, _ = self.store.record_escalation_ruling(
                     packet.escalation_id,
                     status="awaiting_user",
@@ -2267,7 +2359,7 @@ class ZeusService:
                     "action": "bounce_hermes",
                     "ruling_message": ruling.ruling_message,
                 },
-                increment_round=True,
+                increment_round=False,
             )
             if replayed:
                 return {
@@ -2344,8 +2436,11 @@ class ZeusService:
                 "escalation": packet.model_dump(mode="json"),
             }
         clean_msg = ruling_message.strip()
-        if not clean_msg and approve_gate is not True:
-            raise ValueError("User escalation ruling requires ruling_message or approve_gate=True")
+        if not clean_msg and not selected_option_id and approve_gate is not True:
+            raise ValueError(
+                "User escalation ruling requires ruling_message, selected_option_id, "
+                "or approve_gate=True"
+            )
 
         ruling = EscalationRuling(
             escalation_id=escalation_id,
@@ -2608,15 +2703,23 @@ class ZeusService:
                     else:
                         delegation = delegation.model_copy(update={"status": new_status})
 
-            if not self.store.read_only and state_db_error is None:
-                existing_open = self.store.list_escalations(
-                    delegation_id=delegation.delegation_id,
-                    status=("open", "awaiting_user"),
-                )
-                tracked_keys = {(esc.run_id, esc.artifact_hash) for esc in existing_open}
-                run_store = RunStore(state_dir / "olympus.db")
+            if (
+                not self.store.read_only
+                and state_db_error is None
+                and delegation.kind == "project_hermes"
+                and delegation.project_id is not None
+            ):
+                existing_tracked = [
+                    esc
+                    for esc in self.store.list_escalations(
+                        delegation_id=delegation.delegation_id,
+                    )
+                    if esc.status != "superseded"
+                ]
+                tracked_keys = {(esc.run_id, esc.artifact_hash) for esc in existing_tracked}
+                db_path = state_dir / "olympus.db"
                 for run_id in delegation.dispatched_run_ids:
-                    snap = extract_run_pause_snapshot(run_store, run_id)
+                    snap = extract_run_pause_snapshot_readonly(db_path, run_id)
                     if snap is None:
                         continue
                     key = (run_id, str(snap.get("artifact_hash") or ""))

@@ -367,6 +367,8 @@ class GlobalStore:
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
+        if self.read_only:
+            raise GlobalStoreError("Cannot mutate GlobalStore opened in read_only mode.")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")

@@ -524,3 +524,218 @@ def test_non_aggregate_critique_prompt_omits_deliberation_caps(tmp_path: Path) -
     assert any(
         n.id == "P3" and n.severity == c.CritiqueSeverity.BLOCKING for n in updated.minority_notes
     )
+
+
+def test_requirement_option_leak_detector_and_legacy_summary_compat() -> None:
+    clean = c.RequirementOption(
+        option_id="req-1",
+        axis="mvp_lean",
+        title="Lean note feed MVP",
+        positioning="Core browsing and publishing loop only",
+        in_scope_journeys=["Browse chronological note feed", "Publish image note"],
+        out_of_scope=["Follow graph and messaging"],
+    )
+    assert c.detect_requirement_implementation_leaks(clean) == []
+
+    leaky = clean.model_copy(
+        update={
+            "in_scope_journeys": ["Implement src/api/notes.py handler"],
+            "key_boundaries": ["CREATE TABLE notes (id INT)"],
+        }
+    )
+    violations = c.detect_requirement_implementation_leaks(leaky)
+    assert len(violations) == 2
+    assert any("src/api/notes.py" in v for v in violations)
+    assert any("CREATE TABLE" in v for v in violations)
+
+    legacy = c.DeliberationSummary.model_validate({"stage": "align_deliberation"})
+    assert legacy.phase == "legacy"
+    assert legacy.requirement_options == []
+    assert legacy.has_open_items is False
+
+    selecting = c.DeliberationSummary(
+        stage="align_deliberation",
+        phase="proposal_selection",
+        requirement_options=[clean],
+    )
+    assert selecting.has_open_items is True
+
+
+def test_deliberate_requirement_options_and_add_custom_option(tmp_path: Path) -> None:
+    proposer_calls: list[str] = []
+
+    def _opt_json(oid: str, axis: str, title: str, hl_id: str) -> str:
+        return json.dumps(
+            {
+                "option_id": oid,
+                "axis": axis,
+                "title": title,
+                "positioning": f"Positioning for {axis}",
+                "scope_tier": "minimal" if axis == "mvp_lean" else "standard",
+                "target_actors": ["Guest", "Author"],
+                "in_scope_journeys": [f"{title} core user journey"],
+                "out_of_scope": ["Video streaming"],
+                "key_boundaries": ["Max 9 images per note"],
+                "acceptance_highlights": ["Publishing appears at top of feed"],
+                "tradeoffs": ["Reduced social graph"],
+                "highlights": [
+                    {
+                        "highlight_id": hl_id,
+                        "option_id": oid,
+                        "category": "journey",
+                        "title": f"{axis} highlight",
+                        "detail": f"Keep {axis} behavioral guarantee",
+                    }
+                ],
+            }
+        )
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        text = "\n".join(m.content for m in msgs)
+        if "Requirements Comparator" in text:
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "divergences": [
+                            {
+                                "divergence_id": "D1",
+                                "dimension": "Interaction scope",
+                                "option_positions": {
+                                    "req-1": "Likes only",
+                                    "req-2": "Likes + bookmarks + comments",
+                                },
+                                "why_it_matters": "Controls MVP verification surface",
+                            }
+                        ]
+                    }
+                )
+            )
+        if "axis='mvp_lean'" in text:
+            proposer_calls.append("mvp_lean")
+            return pb.LLMResponse(content=_opt_json("req-1", "mvp_lean", "Lean MVP", "hl-1"))
+        if "axis='experience_complete'" in text:
+            proposer_calls.append("experience_complete")
+            return pb.LLMResponse(
+                content=_opt_json("req-2", "experience_complete", "Full UX", "hl-2")
+            )
+        if "axis='risk_nfr_first'" in text:
+            proposer_calls.append("risk_nfr_first")
+            return pb.LLMResponse(
+                content=_opt_json("req-3", "risk_nfr_first", "Boundary First", "hl-3")
+            )
+        if "axis='custom'" in text:
+            proposer_calls.append("custom")
+            return pb.LLMResponse(
+                content=_opt_json("req-4", "custom", "Read-only Showcase", "hl-4")
+            )
+        raise AssertionError(f"Unexpected prompt: {text[:160]}")
+
+    store, rid, stage = _setup(tmp_path, responder=responder)
+    summary = stage.deliberate_requirement_options(
+        run_id=rid,
+        raw_goal="Build a note community MVP",
+        constraints=["Responsive web app"],
+        workspace_mode="greenfield",
+    )
+
+    assert summary.phase == "proposal_selection"
+    assert [o.option_id for o in summary.requirement_options] == ["req-1", "req-2", "req-3"]
+    assert set(proposer_calls) == {"mvp_lean", "experience_complete", "risk_nfr_first"}
+    assert len(summary.requirement_divergences) == 1
+    loaded = stage.load_deliberation_summary(rid)
+    assert loaded is not None and len(loaded.requirement_options) == 3
+
+    updated = stage.add_requirement_option(
+        run_id=rid,
+        constraint_description="Support anonymous read-only showcase mode",
+    )
+    assert [o.option_id for o in updated.requirement_options] == [
+        "req-1",
+        "req-2",
+        "req-3",
+        "req-4",
+    ]
+    assert updated.requirement_options[-1].axis == "custom"
+    assert updated.requirement_options[-1].custom_constraint == (
+        "Support anonymous read-only showcase mode"
+    )
+    events = store.list_events(rid)
+    assert any(ev.event_type == "deliberation.round_started" for ev in events)
+    assert sum(1 for ev in events if ev.event_type == "deliberation.option_submitted") == 4
+    assert any(ev.event_type == "deliberation.round_completed" for ev in events)
+
+    with pytest.raises(ValueError, match="axes must not be empty"):
+        stage.deliberate_requirement_options(run_id=rid, axes=())
+    with pytest.raises(ValueError, match="constraint_description"):
+        stage.add_requirement_option(run_id=rid, constraint_description="   ")
+
+    # Once a requirement option has been selected, appending another option must fail cleanly.
+    selected_summary = updated.model_copy(
+        update={
+            "phase": "selected_critique",
+            "requirement_selection": c.RequirementSelection(selected_option_id="req-1"),
+        }
+    )
+    (tmp_path / "runs" / rid / "deliberation-align.json").write_text(
+        selected_summary.model_dump_json(), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="proposal_selection"):
+        stage.add_requirement_option(run_id=rid, constraint_description="Late option")
+
+
+def test_stage1_requirement_option_leak_retry_and_exhausted_warning(tmp_path: Path) -> None:
+    calls = {"mvp": 0, "ux": 0}
+
+    def _opt(oid: str, axis: str, positioning: str) -> str:
+        return json.dumps(
+            {
+                "option_id": oid,
+                "axis": axis,
+                "title": f"{axis} title",
+                "positioning": positioning,
+                "in_scope_journeys": ["Browse public notes feed"],
+                "highlights": [
+                    {
+                        "highlight_id": f"hl-{oid}",
+                        "option_id": oid,
+                        "category": "scope",
+                        "title": "Highlight",
+                        "detail": "Pure requirement detail",
+                    }
+                ],
+            }
+        )
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        text = "\n".join(m.content for m in msgs)
+        if "Requirements Comparator" in text:
+            return pb.LLMResponse(content='{"divergences": []}')
+        if "axis='mvp_lean'" in text:
+            calls["mvp"] += 1
+            if calls["mvp"] == 1:
+                return pb.LLMResponse(
+                    content=_opt("req-1", "mvp_lean", "Implement in src/app.py with CREATE TABLE x")
+                )
+            return pb.LLMResponse(
+                content=_opt("req-1", "mvp_lean", "Pure product scope without implementation leaks")
+            )
+        calls["ux"] += 1
+        return pb.LLMResponse(
+            content=_opt("req-2", "experience_complete", "Keep leaking server/main.py across retry")
+        )
+
+    store, rid, stage = _setup(tmp_path, responder=responder)
+    summary = stage.deliberate_requirement_options(
+        run_id=rid,
+        raw_goal="Build a note community",
+        axes=("mvp_lean", "experience_complete"),
+    )
+    assert calls["mvp"] == 2
+    assert calls["ux"] == 2
+    assert len(summary.requirement_options) == 2
+    warnings = [
+        ev for ev in store.list_events(rid) if ev.event_type == "deliberation.validation_warning"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].payload["option_id"] == "req-2"
+    assert warnings[0].payload["violations"]

@@ -33,6 +33,9 @@ from olympus.core.contracts import (
     OptionRevision,
     ProviderTimeoutRetry,
     RepoContextBrief,
+    RequirementDivergence,
+    RequirementOption,
+    RequirementSelection,
     ReviewVerdict,
     RunEvent,
     TaskPlan,
@@ -464,6 +467,30 @@ class AddOptionCommand(_CommandBase):
         return _strip_non_empty(value)
 
 
+class SelectRequirementOptionCommand(_CommandBase):
+    action: Literal["select_requirement_option"]
+    selected_option_id: str = Field(min_length=1)
+    absorbed_highlight_ids: list[str] = Field(default_factory=list)
+    absorbed_points: list[str] = Field(default_factory=list)
+    instructions: str = ""
+    run_critique: bool = True
+
+    @field_validator("selected_option_id")
+    @classmethod
+    def _validate_selected_option_id(cls, value: str) -> str:
+        return _strip_non_empty(value)
+
+
+class AddRequirementOptionCommand(_CommandBase):
+    action: Literal["add_requirement_option"]
+    constraint_description: str = Field(min_length=1)
+
+    @field_validator("constraint_description")
+    @classmethod
+    def _validate_constraint_description(cls, value: str) -> str:
+        return _strip_non_empty(value)
+
+
 CommandRequest = Annotated[
     PauseCommand
     | ResumeCommand
@@ -481,7 +508,9 @@ CommandRequest = Annotated[
     | AskAndRepairCommand
     | SelectDirectionCommand
     | DisposeDissentCommand
-    | AddOptionCommand,
+    | AddOptionCommand
+    | SelectRequirementOptionCommand
+    | AddRequirementOptionCommand,
     Field(discriminator="action"),
 ]
 
@@ -985,6 +1014,11 @@ class DeliberationInterjectionView(StrictModel):
 
 
 class DeliberationStage1View(StrictModel):
+    phase: Literal["legacy", "proposal_selection", "selected_critique"] = "legacy"
+    requirement_brief: str = ""
+    requirement_options: list[RequirementOption] = Field(default_factory=list)
+    requirement_divergences: list[RequirementDivergence] = Field(default_factory=list)
+    requirement_selection: RequirementSelection | None = None
     choices: list[DeliberationChoice] = Field(default_factory=list)
     code_conflicts: list[CodeConflictItem] = Field(default_factory=list)
     blocking_notes: list[CritiqueNote] = Field(default_factory=list)

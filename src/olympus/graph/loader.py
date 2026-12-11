@@ -420,7 +420,26 @@ def _node_critique(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str
     deliberate = bool(params.get("deliberation", False))
     if not (runtime.enable_critique or bool(params.get("enabled", False)) or deliberate):
         return {"route": "ready"}
-    spec = _align_stage(runtime).critique_spec(run_id=run_id, aggregate=deliberate)
+    stage = _align_stage(runtime)
+    if deliberate and bool(params.get("requirement_proposals", False)):
+        existing = stage.load_deliberation_summary(run_id)
+        if existing is None:
+            stage.deliberate_requirement_options(
+                run_id=run_id,
+                raw_goal=str(state.get("raw_input", "")),
+                constraints=list(state.get("constraints") or []),
+                workspace_mode=state.get("workspace_mode"),
+                max_steps=runtime.max_steps,
+            )
+            return {"route": "blocked"}
+        if existing.phase == "proposal_selection" and existing.requirement_selection is None:
+            return {"route": "blocked"}
+        if existing.phase == "selected_critique":
+            snap_spec = runtime.store.get_run(run_id).get("spec")
+            return {
+                "route": "blocked" if snap_spec and snap_spec.unresolved_blockers() else "ready"
+            }
+    spec = stage.critique_spec(run_id=run_id, aggregate=deliberate)
     return {
         "spec": spec.model_dump(mode="json"),
         "route": "blocked" if spec.unresolved_blockers() else "ready",

@@ -30,6 +30,8 @@ EXPECTED_COMMANDS = {
     "select_direction",
     "dispose_dissent",
     "add_option",
+    "select_requirement_option",
+    "add_requirement_option",
 }
 
 

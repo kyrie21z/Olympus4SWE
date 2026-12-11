@@ -29,7 +29,7 @@ from olympus.core.contracts import ApprovalTarget, DissentDispositionRecord, new
 from olympus.core.control import RunControl, has_unfulfilled_revision
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.loader import load_workflow
-from olympus.stages.align import has_pending_resynthesis
+from olympus.stages.align import has_pending_resynthesis, stage1_approval_block_reason
 from olympus.web.demos import list_benchmark_presets, materialize_benchmark_demo, seed_demo_runs
 from olympus.web.projection import (
     build_board_payload,
@@ -828,11 +828,17 @@ class AriadneApp:
                     target_hash=pending_spec.content_hash,
                 )
                 try:
-                    strict = load_workflow(
-                        str(current["workflow_name"])
-                    ).align_strict_canonical()
+                    wf_def = load_workflow(str(current["workflow_name"]))
+                    strict = wf_def.align_strict_canonical()
+                    wf_requires_s1_delib = any(
+                        n.type == "critic_parallel"
+                        and bool(n.params.get("deliberation", False))
+                        and bool(n.params.get("requirement_proposals", False))
+                        for n in wf_def.nodes
+                    )
                 except Exception:  # noqa: BLE001 - fallback for legacy workflows
                     strict = True
+                    wf_requires_s1_delib = False
                 if has_pending_resynthesis(
                     events,
                     pending_spec,
@@ -842,6 +848,14 @@ class AriadneApp:
                     raise ValueError(
                         "GoalSpec is awaiting clarification resynthesis before approval"
                     )
+                s1_summary = self.supervisor.align_stage(run_id).load_deliberation_summary(run_id)
+                s1_block = stage1_approval_block_reason(
+                    pending_spec,
+                    s1_summary,
+                    workflow_requires_deliberation=wf_requires_s1_delib,
+                )
+                if s1_block is not None:
+                    raise ValueError(s1_block)
 
             spec_result = self.control.confirm_spec(
                 run_id=run_id,
@@ -1074,7 +1088,14 @@ class AriadneApp:
                 sync=sync_flag,
                 actor=actor,
             )
-        elif action in ("ask_and_repair", "dispose_dissent", "select_direction", "add_option"):
+        elif action in (
+            "ask_and_repair",
+            "dispose_dissent",
+            "select_direction",
+            "add_option",
+            "select_requirement_option",
+            "add_requirement_option",
+        ):
             cmd_payload = {
                 key: value
                 for key, value in body.items()
@@ -1149,6 +1170,24 @@ class AriadneApp:
                             absorbed_points=list(body.get("absorbed_points") or []),
                             instructions=str(body.get("instructions") or ""),
                             dissent_dispositions=raw_disps,
+                            actor=actor,
+                            expected_revision=effective_expected_rev,
+                        )
+                    elif action == "select_requirement_option":
+                        raw_result = self.supervisor.execute_select_requirement_option(
+                            run_id,
+                            selected_option_id=str(body.get("selected_option_id") or ""),
+                            absorbed_highlight_ids=list(body.get("absorbed_highlight_ids") or []),
+                            absorbed_points=list(body.get("absorbed_points") or []),
+                            instructions=str(body.get("instructions") or ""),
+                            run_critique=bool(body.get("run_critique", True)),
+                            actor=actor,
+                            expected_revision=effective_expected_rev,
+                        )
+                    elif action == "add_requirement_option":
+                        raw_result = self.supervisor.execute_add_requirement_option(
+                            run_id,
+                            constraint_description=str(body.get("constraint_description") or ""),
                             actor=actor,
                             expected_revision=effective_expected_rev,
                         )

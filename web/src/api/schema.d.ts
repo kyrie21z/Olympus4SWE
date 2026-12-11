@@ -409,6 +409,34 @@ export interface components {
             /** Target Hash */
             target_hash?: string | null;
         };
+        /** AddRequirementOptionCommand */
+        AddRequirementOptionCommand: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "add_requirement_option";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Constraint Description */
+            constraint_description: string;
+            /** Expected State Revision */
+            expected_state_revision?: number | null;
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash?: string | null;
+        };
         /** AmbiguityItem */
         AmbiguityItem: {
             /** Answer */
@@ -1171,6 +1199,22 @@ export interface components {
             interjections?: components["schemas"]["DeliberationInterjectionView"][];
             /** Merged Notes */
             merged_notes?: components["schemas"]["CritiqueNote"][];
+            /**
+             * Phase
+             * @default legacy
+             * @enum {string}
+             */
+            phase: "legacy" | "proposal_selection" | "selected_critique";
+            /**
+             * Requirement Brief
+             * @default
+             */
+            requirement_brief: string;
+            /** Requirement Divergences */
+            requirement_divergences?: components["schemas"]["RequirementDivergence"][];
+            /** Requirement Options */
+            requirement_options?: components["schemas"]["RequirementOption"][];
+            requirement_selection?: components["schemas"]["RequirementSelection"] | null;
             /**
              * Suppressed Duplicates
              * @default 0
@@ -2201,6 +2245,48 @@ export interface components {
             /** Target Hash */
             target_hash?: string | null;
         };
+        /**
+         * RequirementDivergence
+         * @description Dimension-level comparison across competing Stage 1 requirement proposals.
+         */
+        RequirementDivergence: {
+            /** Dimension */
+            dimension: string;
+            /** Divergence Id */
+            divergence_id: string;
+            /** Option Positions */
+            option_positions?: {
+                [key: string]: string;
+            };
+            /**
+             * Why It Matters
+             * @default
+             */
+            why_it_matters: string;
+        };
+        /**
+         * RequirementHighlight
+         * @description One structured, clickable requirement point absorbable from a candidate proposal.
+         */
+        RequirementHighlight: {
+            /**
+             * Category
+             * @default scope
+             * @enum {string}
+             */
+            category: "scope" | "journey" | "nfr" | "acceptance" | "boundary";
+            /** Detail */
+            detail: string;
+            /** Highlight Id */
+            highlight_id: string;
+            /**
+             * Option Id
+             * @default
+             */
+            option_id: string;
+            /** Title */
+            title: string;
+        };
         /** RequirementItem */
         RequirementItem: {
             /** Acceptance Criteria */
@@ -2215,6 +2301,71 @@ export interface components {
             id: string;
             /** Source Ref */
             source_ref?: string | null;
+        };
+        /**
+         * RequirementOption
+         * @description Pure requirements-level candidate proposal (zero implementation file trees or DDL).
+         */
+        RequirementOption: {
+            /** Acceptance Highlights */
+            acceptance_highlights?: string[];
+            /**
+             * Axis
+             * @enum {string}
+             */
+            axis: "mvp_lean" | "experience_complete" | "risk_nfr_first" | "custom";
+            /** Custom Constraint */
+            custom_constraint?: string | null;
+            /** Highlights */
+            highlights?: components["schemas"]["RequirementHighlight"][];
+            /** In Scope Journeys */
+            in_scope_journeys: string[];
+            /** Key Boundaries */
+            key_boundaries?: string[];
+            /** Model */
+            model?: string | null;
+            /** Option Id */
+            option_id: string;
+            /** Out Of Scope */
+            out_of_scope?: string[];
+            /** Positioning */
+            positioning: string;
+            /**
+             * Scope Tier
+             * @default standard
+             * @enum {string}
+             */
+            scope_tier: "minimal" | "standard" | "comprehensive";
+            /** Target Actors */
+            target_actors?: string[];
+            /** Title */
+            title: string;
+            /** Tradeoffs */
+            tradeoffs?: string[];
+        };
+        /**
+         * RequirementSelection
+         * @description Human selection of one primary requirement proposal plus clicked peer highlights.
+         */
+        RequirementSelection: {
+            /** Absorbed Highlight Ids */
+            absorbed_highlight_ids?: string[];
+            /** Absorbed Points */
+            absorbed_points?: string[];
+            /**
+             * Decided At
+             * Format: date-time
+             */
+            decided_at?: string;
+            /**
+             * Instructions
+             * @default
+             */
+            instructions: string;
+            /** Selected Option Id */
+            selected_option_id: string;
+            /** Selection Id */
+            selection_id?: string;
         };
         /** ResumeCommand */
         ResumeCommand: {
@@ -2653,6 +2804,48 @@ export interface components {
             instructions: string;
             /** Operation Id */
             operation_id?: string | null;
+            /** Selected Option Id */
+            selected_option_id: string;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash?: string | null;
+        };
+        /** SelectRequirementOptionCommand */
+        SelectRequirementOptionCommand: {
+            /** Absorbed Highlight Ids */
+            absorbed_highlight_ids?: string[];
+            /** Absorbed Points */
+            absorbed_points?: string[];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "select_requirement_option";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Expected State Revision */
+            expected_state_revision?: number | null;
+            /**
+             * Instructions
+             * @default
+             */
+            instructions: string;
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * Run Critique
+             * @default true
+             */
+            run_critique: boolean;
             /** Selected Option Id */
             selected_option_id: string;
             /**
@@ -3431,7 +3624,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PauseCommand"] | components["schemas"]["ResumeCommand"] | components["schemas"]["ApproveSpecCommand"] | components["schemas"]["ApproveDesignCommand"] | components["schemas"]["ApprovePlanCommand"] | components["schemas"]["ClarifyCommand"] | components["schemas"]["RetryTaskCommand"] | components["schemas"]["AcceptRiskCommand"] | components["schemas"]["ReassignHumanCommand"] | components["schemas"]["RetryWorkflowCommand"] | components["schemas"]["PromoteToExecuteCommand"] | components["schemas"]["RequestRevisionCommand"] | components["schemas"]["ReopenRunCommand"] | components["schemas"]["AskAndRepairCommand"] | components["schemas"]["SelectDirectionCommand"] | components["schemas"]["DisposeDissentCommand"] | components["schemas"]["AddOptionCommand"];
+                "application/json": components["schemas"]["PauseCommand"] | components["schemas"]["ResumeCommand"] | components["schemas"]["ApproveSpecCommand"] | components["schemas"]["ApproveDesignCommand"] | components["schemas"]["ApprovePlanCommand"] | components["schemas"]["ClarifyCommand"] | components["schemas"]["RetryTaskCommand"] | components["schemas"]["AcceptRiskCommand"] | components["schemas"]["ReassignHumanCommand"] | components["schemas"]["RetryWorkflowCommand"] | components["schemas"]["PromoteToExecuteCommand"] | components["schemas"]["RequestRevisionCommand"] | components["schemas"]["ReopenRunCommand"] | components["schemas"]["AskAndRepairCommand"] | components["schemas"]["SelectDirectionCommand"] | components["schemas"]["DisposeDissentCommand"] | components["schemas"]["AddOptionCommand"] | components["schemas"]["SelectRequirementOptionCommand"] | components["schemas"]["AddRequirementOptionCommand"];
             };
         };
         responses: {

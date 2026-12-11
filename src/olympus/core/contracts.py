@@ -302,6 +302,97 @@ class DirectionDecision(FingerprintedModel):
         return self.model_dump(exclude={"content_hash"}, mode="python")
 
 
+RequirementOptionAxis = Literal[
+    "mvp_lean",
+    "experience_complete",
+    "risk_nfr_first",
+    "custom",
+]
+
+_REQ_IMPL_LEAK_RE = re.compile(
+    r"(?:"
+    r"\b(?:CREATE|ALTER|DROP)\s+TABLE\b"
+    r"|(?:^|[\s`('\"])(?:src|server|client|web|public|lib|contracts|migrations)/"
+    r"[A-Za-z0-9_./-]+\.[A-Za-z]{1,5}\b"
+    r"|\b[A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|sql|yaml|yml|toml)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+class RequirementHighlight(StrictModel):
+    """One structured, clickable requirement point absorbable from a candidate proposal."""
+
+    highlight_id: str = Field(min_length=1)
+    option_id: str = ""
+    category: Literal["scope", "journey", "nfr", "acceptance", "boundary"] = "scope"
+    title: str = Field(min_length=1)
+    detail: str = Field(min_length=1)
+
+
+class RequirementOption(StrictModel):
+    """Pure requirements-level candidate proposal (zero implementation file trees or DDL)."""
+
+    option_id: str = Field(min_length=1)
+    axis: RequirementOptionAxis
+    custom_constraint: str | None = None
+    title: str = Field(min_length=1)
+    positioning: str = Field(min_length=1)
+    scope_tier: Literal["minimal", "standard", "comprehensive"] = "standard"
+    target_actors: list[str] = Field(default_factory=list)
+    in_scope_journeys: list[str] = Field(min_length=1)
+    out_of_scope: list[str] = Field(default_factory=list)
+    key_boundaries: list[str] = Field(default_factory=list)
+    acceptance_highlights: list[str] = Field(default_factory=list)
+    tradeoffs: list[str] = Field(default_factory=list)
+    highlights: list[RequirementHighlight] = Field(default_factory=list)
+    model: str | None = None
+
+
+class RequirementDivergence(StrictModel):
+    """Dimension-level comparison across competing Stage 1 requirement proposals."""
+
+    divergence_id: str = Field(min_length=1)
+    dimension: str = Field(min_length=1)
+    option_positions: dict[str, str] = Field(default_factory=dict)
+    why_it_matters: str = ""
+
+
+class RequirementSelection(StrictModel):
+    """Human selection of one primary requirement proposal plus clicked peer highlights."""
+
+    selection_id: str = Field(default_factory=lambda: new_id("reqsel"))
+    selected_option_id: str = Field(min_length=1)
+    absorbed_highlight_ids: list[str] = Field(default_factory=list)
+    absorbed_points: list[str] = Field(default_factory=list)
+    instructions: str = ""
+    decided_at: datetime = Field(default_factory=utc_now)
+
+
+def detect_requirement_implementation_leaks(option: RequirementOption) -> list[str]:
+    """Return violations when a Stage 1 requirement proposal leaks code paths or SQL DDL."""
+    texts: list[tuple[str, str]] = [
+        ("title", option.title),
+        ("positioning", option.positioning),
+        *(("in_scope_journeys", item) for item in option.in_scope_journeys),
+        *(("out_of_scope", item) for item in option.out_of_scope),
+        *(("key_boundaries", item) for item in option.key_boundaries),
+        *(("acceptance_highlights", item) for item in option.acceptance_highlights),
+        *(("tradeoffs", item) for item in option.tradeoffs),
+        *(("highlights.title", hl.title) for hl in option.highlights),
+        *(("highlights.detail", hl.detail) for hl in option.highlights),
+    ]
+    violations: list[str] = []
+    for field_name, text in texts:
+        match = _REQ_IMPL_LEAK_RE.search(text)
+        if match:
+            violations.append(
+                f"{option.option_id}.{field_name} leaks implementation detail "
+                f"{match.group(0).strip()!r}; keep Stage 1 proposals strictly at requirements level"
+            )
+    return violations
+
+
 class DeliberationChoice(StrictModel):
     choice_id: str = Field(min_length=1)
     question: str = Field(min_length=1)
@@ -325,6 +416,11 @@ class CodeConflictItem(StrictModel):
 
 class DeliberationSummary(StrictModel):
     stage: Literal["align_deliberation", "design_deliberation", "design_spec"]
+    phase: Literal["proposal_selection", "selected_critique", "legacy"] = "legacy"
+    requirement_brief: str = ""
+    requirement_options: list[RequirementOption] = Field(default_factory=list)
+    requirement_divergences: list[RequirementDivergence] = Field(default_factory=list)
+    requirement_selection: RequirementSelection | None = None
     choices: list[DeliberationChoice] = Field(default_factory=list)
     code_conflicts: list[CodeConflictItem] = Field(default_factory=list)
     blocking_notes: list[CritiqueNote] = Field(default_factory=list)
@@ -344,7 +440,8 @@ class DeliberationSummary(StrictModel):
     @property
     def has_open_items(self) -> bool:
         return bool(
-            self.choices
+            (self.phase == "proposal_selection" and self.requirement_selection is None)
+            or self.choices
             or self.code_conflicts
             or any(not note.resolved for note in self.merged_notes)
         )

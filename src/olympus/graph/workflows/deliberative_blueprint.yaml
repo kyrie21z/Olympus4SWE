@@ -36,6 +36,7 @@ nodes:
     type: critic_parallel
     params:
       deliberation: true
+      requirement_proposals: true
   - name: gate_spec
     type: human_gate
     params:
@@ -97,7 +98,7 @@ routers:
     key: route
     default: critic
     rules:
-      blocked: critic
+      blocked: gate_spec
       ready: critic
   - at: critic
     key: route

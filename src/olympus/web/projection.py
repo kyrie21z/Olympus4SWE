@@ -44,7 +44,11 @@ from olympus.graph.progress import (
 )
 from olympus.harness.activity import tool_output_status
 from olympus.harness.receipt import build_turn_receipt
-from olympus.stages.align import clarification_note_states, has_pending_resynthesis
+from olympus.stages.align import (
+    clarification_note_states,
+    has_pending_resynthesis,
+    stage1_approval_block_reason,
+)
 from olympus.stages.common import default_artifacts_root
 from olympus.stages.deliberation import DesignDeliberationState
 from olympus.web.approval_review import (
@@ -1487,6 +1491,17 @@ def _build_stage1_deliberation(
             bid for bid in synced.unresolved_blocking_ids if bid not in resolved_ids
         ]
         return {
+            "phase": synced.phase,
+            "requirement_brief": synced.requirement_brief,
+            "requirement_options": [o.model_dump(mode="json") for o in synced.requirement_options],
+            "requirement_divergences": [
+                d.model_dump(mode="json") for d in synced.requirement_divergences
+            ],
+            "requirement_selection": (
+                synced.requirement_selection.model_dump(mode="json")
+                if synced.requirement_selection is not None
+                else None
+            ),
             "choices": [c.model_dump(mode="json") for c in synced.choices],
             "code_conflicts": [c.model_dump(mode="json") for c in synced.code_conflicts],
             "blocking_notes": [n.model_dump(mode="json") for n in synced.blocking_notes],
@@ -1498,6 +1513,11 @@ def _build_stage1_deliberation(
     notes = list(spec.minority_notes) if spec is not None else []
     blocking = [n for n in notes if n.severity == CritiqueSeverity.BLOCKING]
     return {
+        "phase": "legacy",
+        "requirement_brief": "",
+        "requirement_options": [],
+        "requirement_divergences": [],
+        "requirement_selection": None,
         "choices": [],
         "code_conflicts": [],
         "blocking_notes": [n.model_dump(mode="json") for n in blocking],
@@ -1873,6 +1893,11 @@ def build_run_projection(
     deliberation = _build_deliberation_view(
         events, spec, run_dir=run_dir, fallback_dir=fallback_run_dir
     )
+    stage1_view = deliberation["stage1"] if deliberation is not None else None
+    stage1_raw = _read_deliberation_json(run_dir, fallback_run_dir, "deliberation-align.json")
+    stage1_summary = (
+        DeliberationSummary.model_validate_json(stage1_raw) if stage1_raw is not None else None
+    )
     stage2_view = deliberation["stage2"] if deliberation is not None else None
     stage2_persisted = (
         _read_deliberation_json(run_dir, fallback_run_dir, "deliberation-design.json") is not None
@@ -1924,15 +1949,42 @@ def build_run_projection(
         any(ev.stage == "graph" for ev in events) if supervised is None else supervised
     )
     try:
-        strict_canonical = load_workflow(workflow_name).align_strict_canonical()
+        wf_def = load_workflow(workflow_name)
+        strict_canonical = wf_def.align_strict_canonical()
+        wf_requires_s1_delib = any(
+            n.type == "critic_parallel"
+            and bool(n.params.get("deliberation", False))
+            and bool(n.params.get("requirement_proposals", False))
+            for n in wf_def.nodes
+        )
     except Exception:  # noqa: BLE001 - fallback for legacy/unknown workflows
         strict_canonical = True
+        wf_requires_s1_delib = False
     pending_resynthesis = is_supervised and has_pending_resynthesis(
         events,
         spec,
         spec_approved=spec_approved,
         strict_canonical=strict_canonical,
     )
+    critic_running = (
+        workflow_view.get("current_node") == "critic" and snap["status"] == RunStatus.RUNNING
+    )
+    s1_approval_block = (
+        stage1_approval_block_reason(
+            spec,
+            stage1_summary,
+            workflow_requires_deliberation=is_supervised and wf_requires_s1_delib,
+        )
+        if spec is not None and not spec_approved
+        else None
+    )
+    stage1_gate_blocked = bool(
+        spec is not None
+        and not spec_approved
+        and (s1_approval_block is not None or critic_running)
+    )
+    if stage1_gate_blocked:
+        approval_reviews.pop("approve_spec", None)
     clarification_notes: list[dict[str, Any]] = []
     resynthesis_error: str | None = None
     if spec is not None:
@@ -2160,6 +2212,34 @@ def build_run_projection(
             "detail": "融合完成后将生成新版本供您确认，期间暂不可批准旧版规格。",
             "actions": [],
         }
+    elif spec is not None and not spec_approved and stage1_gate_blocked:
+        if critic_running:
+            hitl_banner = {
+                "kind": "stage1_deliberation",
+                "tone": "info",
+                "task_id": None,
+                "headline": "Stage 1 多维评审正在并发运行中…",
+                "detail": "多视角需求提案与分歧提炼完成后进入方案选型，期间暂不开放最终批准关口。",
+                "actions": [],
+            }
+        elif stage1_view is not None and stage1_view["phase"] == "proposal_selection":
+            hitl_banner = {
+                "kind": "stage1_deliberation",
+                "tone": "warn",
+                "task_id": None,
+                "headline": "Stage 1 待选定需求方案：请先对比方案并融合生成唯一 GoalSpec",
+                "detail": s1_approval_block or spec.goal,
+                "actions": ["select_requirement_option", "add_requirement_option"],
+            }
+        else:
+            hitl_banner = {
+                "kind": "stage1_deliberation",
+                "tone": "warn",
+                "task_id": None,
+                "headline": "Stage 1 需求评审尚未就绪，暂不可批准冻结 GoalSpec",
+                "detail": s1_approval_block or spec.goal,
+                "actions": [],
+            }
     elif spec is not None and not spec_approved:
         blockers = spec.unresolved_blockers()
         hitl_banner = {

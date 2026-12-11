@@ -21,10 +21,16 @@ from olympus.core.contracts import (
     DeliberationChoice,
     DeliberationSummary,
     GoalSpec,
+    RequirementDivergence,
+    RequirementHighlight,
+    RequirementOption,
+    RequirementOptionAxis,
+    RequirementSelection,
     RunEvent,
     RunStatus,
     SpecStatus,
     StrictModel,
+    detect_requirement_implementation_leaks,
     merge_critique_notes,
     norm_alnum,
 )
@@ -47,7 +53,11 @@ from olympus.harness.driver import (
 )
 from olympus.harness.structured import run_structured_turn
 from olympus.providers.base import LLMProvider
-from olympus.stages.common import format_workspace_inventory, resolve_stage_driver
+from olympus.stages.common import (
+    default_artifacts_root,
+    format_workspace_inventory,
+    resolve_stage_driver,
+)
 from olympus.tools.aci import WorkspaceToolkit
 
 
@@ -55,6 +65,127 @@ class CritiqueOutput(StrictModel):
     notes: list[CritiqueNote] = Field(default_factory=list)
     choices: list[DeliberationChoice] = Field(default_factory=list)
     code_conflicts: list[CodeConflictItem] = Field(default_factory=list)
+
+
+class RequirementDivergenceOutput(StrictModel):
+    divergences: list[RequirementDivergence] = Field(default_factory=list)
+
+
+_SOLUTION_FIRST_RE = re.compile(
+    r"(?:实现|搭建|采用|使用|用[^\s，。,]{1,20}(?:做|实现|搭建)|"
+    r"\b(?:implement|build|add|create|rewrite|migrate)\b.{0,40}\b(?:with|using|via|in)\b)",
+    re.IGNORECASE,
+)
+
+_REQ_SYNTHESIZE_SYSTEM_PROMPT = """You are the Stage 1 Requirements Synthesis Architect.
+The human has selected ONE primary `RequirementOption` plus optional absorbed peer highlights,
+divergence overrides, and extra instructions. Synthesize ONE crisp, contradiction-free,
+canonical `GoalSpec` JSON object.
+Rules:
+1. Authoritative Fusion: Use the selected primary option as the backbone and cleanly fuse every
+   absorbed highlight, divergence override, and extra instruction into `goal`, `requirements`,
+   `ears_criteria`, `constraints`, `assumptions`, and `out_of_scope` (no contradictions).
+2. Hard Invariants for Risk/NFR Selections: Whenever the selected primary option or any absorbed
+   highlight originates from `risk_nfr_first` (reliability, concurrency, idempotency, consistency,
+   auth guards, or failure rollback), encode those requirements as explicit hard entries in
+   `constraints` AND measurable `ears_criteria` — NEVER relegate them to optional notes only.
+3. Pure Requirements & Language Mirroring: Never leak source paths or SQL DDL; write all human
+   text in the exact natural language of the primary proposal (ASCII IDs/enums only).
+4. Output ONLY valid JSON matching GoalSpec with no extra keys."""
+
+
+def stage1_approval_block_reason(
+    spec: GoalSpec | None,
+    summary: DeliberationSummary | None,
+    *,
+    workflow_requires_deliberation: bool,
+) -> str | None:
+    """Deterministic headless pre-approval gate shared by server, projection, and callers."""
+    if spec is None:
+        return None
+    if workflow_requires_deliberation and summary is None:
+        return "Stage 1 multi-perspective deliberation has not completed yet."
+    if summary is not None:
+        if summary.phase == "proposal_selection" or (
+            summary.requirement_options and summary.requirement_selection is None
+        ):
+            return (
+                "Stage 1 requirement proposal selection is pending; run "
+                "`select_requirement_option` before approving GoalSpec."
+            )
+        if summary.requirement_selection is not None:
+            opt_axis = {opt.option_id: opt.axis for opt in summary.requirement_options}
+            hl_axis = {
+                hl.highlight_id: opt.axis
+                for opt in summary.requirement_options
+                for hl in opt.highlights
+            }
+            sel = summary.requirement_selection
+            used_risk = opt_axis.get(sel.selected_option_id) == "risk_nfr_first" or any(
+                hl_axis.get(hid) == "risk_nfr_first" for hid in sel.absorbed_highlight_ids
+            )
+            if used_risk and not [c.strip() for c in spec.constraints if c.strip()]:
+                return (
+                    "GoalSpec absorbed risk_nfr_first invariants but `constraints` is empty; "
+                    "encode hard reliability/NFR constraints before approval."
+                )
+    return None
+
+
+DEFAULT_REQ_AXES: tuple[RequirementOptionAxis, ...] = (
+    "mvp_lean",
+    "experience_complete",
+    "risk_nfr_first",
+)
+
+_REQ_AXIS_DIRECTIVES: dict[str, str] = {
+    "mvp_lean": (
+        "Minimal Viable Product (最小闭环 / MVP 精简): focus strictly on the leanest end-to-end "
+        "user value loop; cut secondary journeys aggressively into `out_of_scope` so delivery "
+        "risk and ambiguity stay minimal."
+    ),
+    "experience_complete": (
+        "Complete User Experience (完整用户体验): prioritize cohesive end-to-end user journeys, "
+        "interactive state consistency (e.g., toggle/undo/navigation flows), and clear "
+        "user-facing feedback without adding unrelated subsystems."
+    ),
+    "risk_nfr_first": (
+        "Boundary, Risk & Testability First (边界与可靠性优先): make auth/permission guards, "
+        "validation limits, error semantics, persistence/consistency guarantees, and measurable "
+        "EARS acceptance criteria first-class citizens."
+    ),
+    "custom": (
+        "Follow the human-supplied custom requirement constraint strictly without diluting it."
+    ),
+}
+
+_REQ_PROPOSER_SYSTEM_PROMPT = """You are an independent Stage 1 Requirements Strategist.
+Your job is to propose ONE pure Requirements Proposal (`RequirementOption` JSON) bound strictly to
+your assigned `axis` — focusing 100% on WHAT to build, WHO uses it, WHERE scope starts/ends, and
+HOW success is verified, NOT how to structure code files.
+
+Strict Rules:
+1. Pure Requirements Only (NO Architecture/Code Design): NEVER propose source file paths, module
+   directories, frameworks, libraries, or SQL DDL (`src/*.py`, `server.js`, `CREATE TABLE`, etc.).
+   Talk strictly in terms of user journeys, product boundaries, behavioral rules, NFRs, and
+   observable acceptance criteria.
+2. Independent Perspective: Do not mention peer options or vote for a winner.
+3. Clickable Absorbable Highlights: Populate `highlights` with 2-4 crisp, modular requirement
+   strengths unique to your proposal (each with a short 6-14 char `title` suitable for a UI chip
+   and a concrete `detail` clause) so a human choosing another primary proposal can 1-click absorb
+   your strongest ideas.
+4. Language Mirroring: Write ALL human-facing text in the exact same natural language as `Raw user
+   goal` (keep IDs and enum values in ASCII).
+5. Output ONLY valid JSON matching `RequirementOption` with no extra keys."""
+
+_REQ_DIVERGENCE_SYSTEM_PROMPT = """You are a Stage 1 Requirements Comparator.
+Compare the candidate `RequirementOption` proposals and extract 3-6 real, user-facing requirement
+divergences (`dimension`, each option's stance in `option_positions`, and `why_it_matters`).
+Rules:
+1. Stay strictly at the requirements level (scope, user journey, NFR/error policy, acceptance).
+   NEVER score, rank, vote for a winner, or leak code/file-path implementation details.
+2. Mirror the natural language of the proposals (ASCII IDs).
+3. Output ONLY valid JSON matching `RequirementDivergenceOutput` with no extra keys."""
 
 
 def _scope_directive(
@@ -1386,8 +1517,20 @@ class AlignStage:
         if not aggregate:
             return raw_notes, None
         merged_notes, suppressed_notes = merge_critique_notes(raw_notes)
+        raw_choices: list[DeliberationChoice] = []
+        used_choice_ids: set[str] = set()
+        for _, out in outputs:
+            for choice in out.choices:
+                cid = choice.choice_id
+                if cid in used_choice_ids:
+                    suffix = 2
+                    while f"{cid}-{suffix}" in used_choice_ids:
+                        suffix += 1
+                    choice = choice.model_copy(update={"choice_id": f"{cid}-{suffix}"})
+                used_choice_ids.add(choice.choice_id)
+                raw_choices.append(choice)
         choices, dup_choices = _merge_deliberation_items(
-            [choice for _, out in outputs for choice in out.choices],
+            raw_choices,
             "options",
             lambda left, right: (norm_alnum(left.question) or left.choice_id)
             == (norm_alnum(right.question) or right.choice_id),
@@ -1409,14 +1552,572 @@ class AlignStage:
         )
 
     def _write_deliberation_artifact(self, *, run_id: str, summary: DeliberationSummary) -> None:
-        if self.trace_dir is None:
+        target = self.deliberation_artifact_path(run_id)
+        if target is None:
             return
-        target = self.trace_dir / run_id / "deliberation-align.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
             json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+
+    def deliberation_artifact_path(self, run_id: str) -> Path | None:
+        base = (
+            self.trace_dir
+            if self.trace_dir is not None
+            else default_artifacts_root(self.store, self.workspace_root)
+        )
+        return base / run_id / "deliberation-align.json"
+
+    def load_deliberation_summary(self, run_id: str) -> DeliberationSummary | None:
+        path = self.deliberation_artifact_path(run_id)
+        if path is None or not path.is_file():
+            return None
+        return DeliberationSummary.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def _build_requirement_brief(
+        self,
+        *,
+        raw_goal: str,
+        spec: GoalSpec | None,
+        constraints: Sequence[str],
+        workspace_mode: str | None = None,
+    ) -> str:
+        toolkit = WorkspaceToolkit(self.workspace_root, read_only=True)
+        inventory = format_workspace_inventory(toolkit)
+        is_empty = "(empty workspace)" in inventory.lower() or workspace_mode == "greenfield"
+        lines: list[str] = [
+            f"原始目标：{raw_goal.strip() or (spec.goal if spec else '')}",
+            (
+                "项目背景：绿地空目录，从零定义需求范围与验收边界，不依赖既有代码框架。"
+                if is_empty
+                else (
+                    f"项目背景：存量代码工作区（{self.workspace_root.name}），"
+                    "需兼顾既有接口与行为约束。"
+                )
+            ),
+        ]
+        if constraints:
+            lines.append("显式约束：" + "；".join(c.strip() for c in constraints if c.strip()))
+        if spec is not None and spec.requirements:
+            lines.append(
+                "初稿核心能力参考："
+                + "；".join(r.description.strip() for r in spec.requirements[:5] if r.description)
+            )
+        goal_text = raw_goal.strip() or (spec.goal if spec else "")
+        if _SOLUTION_FIRST_RE.search(goal_text):
+            lines.append(
+                "问题空间锚定提示：原始目标偏方案导向，请先反推其背后的核心用户问题、"
+                "不做该变更的基线代价，以及 2-3 个主要风险/范围膨胀点后再给出方案切法。"
+            )
+        return "\n".join(lines)
+
+    def _propose_single_requirement_option(
+        self,
+        *,
+        run_id: str,
+        raw_goal: str,
+        requirement_brief: str,
+        draft_spec: GoalSpec | None,
+        axis: RequirementOptionAxis,
+        slot_index: int,
+        option_id: str | None = None,
+        custom_constraint: str | None = None,
+        max_steps: int = 8,
+    ) -> RequirementOption:
+        assigned_id = option_id or f"req-{slot_index}"
+        driver, driver_model = self._resolve_critique_driver(
+            run_id=run_id,
+            perspective=(
+                CritiquePerspective.PRODUCT
+                if axis in ("mvp_lean", "experience_complete")
+                else CritiquePerspective.QA
+            ),
+        )
+        schema_json = json.dumps(RequirementOption.model_json_schema(), ensure_ascii=False)
+        custom_line = (
+            f"Human custom requirement constraint: {custom_constraint}\n"
+            if custom_constraint
+            else ""
+        )
+        draft_block = (
+            f"Initial draft GoalSpec (reference only; propose your own scope cut):\n"
+            f"{draft_spec.model_dump_json(indent=2)}\n\n"
+            if draft_spec is not None
+            else ""
+        )
+        user_prompt = (
+            f"Assigned option_id={assigned_id!r}, axis={axis!r}\n"
+            f"Axis directive: {_REQ_AXIS_DIRECTIVES.get(axis, _REQ_AXIS_DIRECTIVES['custom'])}\n"
+            f"{custom_line}"
+            f"Raw user goal:\n{raw_goal}\n\n"
+            f"Requirement Brief (R0):\n{requirement_brief}\n\n"
+            f"{draft_block}"
+            f"Return RequirementOption JSON matching schema:\n{schema_json}"
+        )
+        tier_map: dict[str, str] = {
+            "mvp_lean": "minimal",
+            "experience_complete": "standard",
+            "risk_nfr_first": "comprehensive",
+        }
+
+        def normalize(opt: RequirementOption) -> RequirementOption:
+            norm_highlights: list[RequirementHighlight] = []
+            for idx, hl in enumerate(opt.highlights, start=1):
+                norm_highlights.append(
+                    hl.model_copy(
+                        update={
+                            "highlight_id": hl.highlight_id or f"hl-{assigned_id}-{idx:02d}",
+                            "option_id": assigned_id,
+                        }
+                    )
+                )
+            if not norm_highlights:
+                fallback_src = opt.key_boundaries[:2] or opt.in_scope_journeys[:2]
+                for idx, item in enumerate(fallback_src, 1):
+                    norm_highlights.append(
+                        RequirementHighlight(
+                            highlight_id=f"hl-{assigned_id}-{idx:02d}",
+                            option_id=assigned_id,
+                            category="boundary" if opt.key_boundaries else "journey",
+                            title=item[:18].strip(),
+                            detail=item,
+                        )
+                    )
+            return opt.model_copy(
+                update={
+                    "option_id": assigned_id,
+                    "axis": axis,
+                    "custom_constraint": (
+                        custom_constraint if axis == "custom" else opt.custom_constraint
+                    ),
+                    "scope_tier": opt.scope_tier or tier_map.get(axis, "standard"),
+                    "highlights": norm_highlights,
+                    "model": driver_model or str(getattr(self.provider, "model", "") or ""),
+                }
+            )
+
+        def record_leak_exhausted(
+            candidate: RequirementOption, violations: list[str]
+        ) -> RequirementOption:
+            self.store.append_event(
+                run_id=run_id,
+                stage="align_deliberation",
+                event_type="deliberation.validation_warning",
+                actor=f"align:req-proposer:{axis}",
+                payload={
+                    "stage": "align_deliberation",
+                    "option_id": assigned_id,
+                    "axis": axis,
+                    "violations": list(violations),
+                },
+            )
+            return candidate
+
+        return run_structured_turn(
+            driver=driver,
+            driver_model=driver_model,
+            store=self.store,
+            run_id=run_id,
+            workspace_root=self.workspace_root,
+            actor=f"align:req-proposer:{axis}",
+            system_prompt=_REQ_PROPOSER_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            model_cls=RequirementOption,
+            trace_path=self._trace_file(run_id, f"align-req-proposer-{assigned_id}"),
+            max_steps=max_steps,
+            max_validation_retries=1,
+            validation_header="[REQUIREMENT PROPOSAL VALIDATION FAILED]",
+            validation_instruction=(
+                "Remove all internal file paths, framework names, or SQL DDL and keep the "
+                "proposal strictly at the requirements, user journey, and acceptance level."
+            ),
+            transform=normalize,
+            validator=detect_requirement_implementation_leaks,
+            on_validation_exhausted=record_leak_exhausted,
+            disable_tools=True,
+        )
+
+    def _extract_requirement_divergences(
+        self,
+        *,
+        run_id: str,
+        raw_goal: str,
+        options: Sequence[RequirementOption],
+        max_steps: int = 6,
+    ) -> list[RequirementDivergence]:
+        if len(options) < 2:
+            return []
+        driver, driver_model = self._resolve_critique_driver(
+            run_id=run_id, perspective=CritiquePerspective.PRODUCT
+        )
+        schema_json = json.dumps(
+            RequirementDivergenceOutput.model_json_schema(), ensure_ascii=False
+        )
+        opts_json = json.dumps(
+            [opt.model_dump(mode="json") for opt in options], ensure_ascii=False, indent=2
+        )
+        user_prompt = (
+            f"Raw user goal:\n{raw_goal}\n\n"
+            f"Candidate RequirementOptions:\n{opts_json}\n\n"
+            f"Return RequirementDivergenceOutput JSON matching schema:\n{schema_json}"
+        )
+        out = run_structured_turn(
+            driver=driver,
+            driver_model=driver_model,
+            store=self.store,
+            run_id=run_id,
+            workspace_root=self.workspace_root,
+            actor="align:req-comparator",
+            system_prompt=_REQ_DIVERGENCE_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            model_cls=RequirementDivergenceOutput,
+            trace_path=self._trace_file(run_id, "align-req-divergences"),
+            max_steps=max_steps,
+            disable_tools=True,
+        )
+        return list(out.divergences)
+
+    def deliberate_requirement_options(
+        self,
+        *,
+        run_id: str,
+        raw_goal: str = "",
+        constraints: Sequence[str] | None = None,
+        axes: Sequence[RequirementOptionAxis] = DEFAULT_REQ_AXES,
+        workspace_mode: str | None = None,
+        max_steps: int = 8,
+    ) -> DeliberationSummary:
+        """Stage 1 R0-R1: generate competing pure-requirements proposals BEFORE critique."""
+        if not axes:
+            raise ValueError("axes must not be empty.")
+        snap = self.store.get_run(run_id)
+        spec: GoalSpec | None = snap["spec"]
+        effective_goal = (
+            raw_goal.strip()
+            or (spec.goal if spec else "")
+            or str(snap.get("title") or "")
+        )
+        effective_constraints = list(constraints or [])
+        brief = self._build_requirement_brief(
+            raw_goal=effective_goal,
+            spec=spec,
+            constraints=effective_constraints,
+            workspace_mode=workspace_mode,
+        )
+        self.store.append_event(
+            run_id=run_id,
+            stage="align_deliberation",
+            event_type="deliberation.round_started",
+            actor="align",
+            payload={
+                "stage": "align_deliberation",
+                "round_index": 0,
+                "trigger": "requirement_proposals",
+            },
+        )
+
+        def run_one(item: tuple[int, RequirementOptionAxis]) -> RequirementOption:
+            idx, axis = item
+            return self._propose_single_requirement_option(
+                run_id=run_id,
+                raw_goal=effective_goal,
+                requirement_brief=brief,
+                draft_spec=spec,
+                axis=axis,
+                slot_index=idx,
+                option_id=f"req-{idx}",
+                max_steps=max_steps,
+            )
+
+        with ThreadPoolExecutor(max_workers=len(axes)) as pool:
+            options = list(pool.map(run_one, enumerate(axes, start=1)))
+
+        for opt in options:
+            self.store.append_event(
+                run_id=run_id,
+                stage="align_deliberation",
+                event_type="deliberation.option_submitted",
+                actor=f"align:req-proposer:{opt.axis}",
+                payload={
+                    "stage": "align_deliberation",
+                    "option_id": opt.option_id,
+                    "axis": opt.axis,
+                    "title": opt.title,
+                    "option": opt.model_dump(mode="json"),
+                },
+            )
+
+        divergences = self._extract_requirement_divergences(
+            run_id=run_id,
+            raw_goal=effective_goal,
+            options=options,
+            max_steps=max_steps,
+        )
+        summary = DeliberationSummary(
+            stage="align_deliberation",
+            phase="proposal_selection",
+            requirement_brief=brief,
+            requirement_options=options,
+            requirement_divergences=divergences,
+            requirement_selection=None,
+        )
+        self._write_deliberation_artifact(run_id=run_id, summary=summary)
+        self.store.append_event(
+            run_id=run_id,
+            stage="align_deliberation",
+            event_type="deliberation.round_completed",
+            actor="align",
+            payload={
+                "stage": "align_deliberation",
+                "round_index": 0,
+                "trigger": "requirement_proposals",
+                "phase": summary.phase,
+                "option_count": len(options),
+            },
+        )
+        return summary
+
+    def add_requirement_option(
+        self,
+        *,
+        run_id: str,
+        constraint_description: str,
+        actor: str = "human",
+        max_steps: int = 8,
+    ) -> DeliberationSummary:
+        """Append one human-constrained Stage 1 RequirementOption and refresh divergences."""
+        cleaned = constraint_description.strip()
+        if not cleaned:
+            raise ValueError("constraint_description must not be empty.")
+        summary = self.load_deliberation_summary(run_id)
+        if summary is None:
+            raise ValueError(f"Run {run_id} has no Stage 1 requirement deliberation state.")
+        if summary.phase != "proposal_selection" or summary.requirement_selection is not None:
+            raise ValueError(
+                f"Run {run_id} is no longer in Stage 1 proposal_selection phase "
+                f"(current phase={summary.phase!r})."
+            )
+        snap = self.store.get_run(run_id)
+        spec: GoalSpec | None = snap["spec"]
+        raw_goal = (spec.goal if spec else "") or str(snap.get("title") or "")
+        existing_ids = {opt.option_id for opt in summary.requirement_options}
+        next_idx = len(summary.requirement_options) + 1
+        while f"req-{next_idx}" in existing_ids:
+            next_idx += 1
+        new_opt = self._propose_single_requirement_option(
+            run_id=run_id,
+            raw_goal=raw_goal,
+            requirement_brief=summary.requirement_brief,
+            draft_spec=spec,
+            axis="custom",
+            slot_index=next_idx,
+            option_id=f"req-{next_idx}",
+            custom_constraint=cleaned,
+            max_steps=max_steps,
+        )
+        all_options = [*summary.requirement_options, new_opt]
+        divergences = self._extract_requirement_divergences(
+            run_id=run_id, raw_goal=raw_goal, options=all_options, max_steps=max_steps
+        )
+        updated = summary.model_copy(
+            update={
+                "requirement_options": all_options,
+                "requirement_divergences": divergences,
+            }
+        )
+        self._write_deliberation_artifact(run_id=run_id, summary=updated)
+        self.store.append_event(
+            run_id=run_id,
+            stage="align_deliberation",
+            event_type="deliberation.option_submitted",
+            actor=actor,
+            payload={
+                "stage": "align_deliberation",
+                "option_id": new_opt.option_id,
+                "axis": "custom",
+                "custom_constraint": cleaned,
+                "option": new_opt.model_dump(mode="json"),
+            },
+        )
+        return updated
+
+    def select_and_synthesize_requirements(
+        self,
+        *,
+        run_id: str,
+        selected_option_id: str,
+        absorbed_highlight_ids: Sequence[str] = (),
+        absorbed_points: Sequence[str] = (),
+        instructions: str = "",
+        actor: str = "human",
+        run_critique: bool = True,
+        max_steps: int = 8,
+    ) -> tuple[GoalSpec, DeliberationSummary]:
+        """Headless Stage 1 fusion: merge chosen proposal + highlights into GoalSpec, then audit."""
+        summary = self.load_deliberation_summary(run_id)
+        if summary is None or not summary.requirement_options:
+            raise ValueError(f"Run {run_id} has no Stage 1 requirement options to select from.")
+        primary = next(
+            (opt for opt in summary.requirement_options if opt.option_id == selected_option_id),
+            None,
+        )
+        if primary is None:
+            raise ValueError(f"Unknown Stage 1 requirement option_id: {selected_option_id!r}")
+        hl_index: dict[str, tuple[RequirementHighlight, RequirementOptionAxis]] = {
+            hl.highlight_id: (hl, opt.axis)
+            for opt in summary.requirement_options
+            for hl in opt.highlights
+        }
+        unknown_hl = [hid for hid in absorbed_highlight_ids if hid not in hl_index]
+        if unknown_hl:
+            raise ValueError(f"Unknown requirement highlight_id(s): {', '.join(unknown_hl)}")
+        chosen_pairs = [hl_index[hid] for hid in dict.fromkeys(absorbed_highlight_ids)]
+        chosen_highlights = [pair[0] for pair in chosen_pairs]
+        requires_risk_constraints = primary.axis == "risk_nfr_first" or any(
+            axis == "risk_nfr_first" for _, axis in chosen_pairs
+        )
+        extra_points = [pt.strip() for pt in absorbed_points if pt.strip()]
+
+        snap = self.store.get_run(run_id)
+        current: GoalSpec | None = snap["spec"]
+        raw_goal = (current.goal if current else "") or str(snap.get("title") or "")
+        driver, driver_model = resolve_stage_driver(
+            settings=self.execution_drivers,
+            registry=self.driver_registry,
+            provider=self.provider,
+            store=self.store,
+            run_id=run_id,
+        )
+        schema_json = json.dumps(GoalSpec.model_json_schema(), ensure_ascii=False)
+        absorbed_payload = [
+            {
+                "from_option": hl.option_id,
+                "from_axis": axis,
+                "category": hl.category,
+                "title": hl.title,
+                "detail": hl.detail,
+            }
+            for hl, axis in chosen_pairs
+        ]
+        risk_directive = (
+            "MANDATORY: risk_nfr_first invariants are active — you MUST populate non-empty "
+            "`constraints` and measurable `ears_criteria` encoding every reliability, concurrency, "
+            "idempotency, consistency, or failure-mode rule.\n\n"
+            if requires_risk_constraints
+            else ""
+        )
+        absorbed_json = json.dumps(absorbed_payload, ensure_ascii=False, indent=2)
+        user_prompt = (
+            f"Raw user goal:\n{raw_goal}\n\n"
+            f"Requirement Brief (R0):\n{summary.requirement_brief}\n\n"
+            f"Selected Primary RequirementOption:\n{primary.model_dump_json(indent=2)}\n\n"
+            f"Absorbed peer highlights:\n{absorbed_json}\n\n"
+            f"Additional absorbed points:\n{json.dumps(extra_points, ensure_ascii=False)}\n\n"
+            f"Additional human instructions:\n{instructions.strip() or '(none)'}\n\n"
+            f"{risk_directive}"
+            f"Return unified canonical GoalSpec JSON matching schema:\n{schema_json}"
+        )
+        next_version = (current.version + 1) if current is not None else 1
+        preserved_spec_id = current.spec_id if current is not None else None
+
+        def lock_fields(candidate: GoalSpec) -> GoalSpec:
+            updates: dict[str, Any] = {
+                "version": next_version,
+                "status": SpecStatus.AWAITING_HUMAN,
+            }
+            if preserved_spec_id:
+                updates["spec_id"] = preserved_spec_id
+            return candidate.model_copy(update=updates)
+
+        def validate_fused(candidate: GoalSpec) -> list[str]:
+            violations = list(validate_goal_spec(candidate))
+            if requires_risk_constraints and not [
+                c.strip() for c in candidate.constraints if c.strip()
+            ]:
+                violations.append(
+                    "risk_nfr_first invariants must be encoded in non-empty `constraints`."
+                )
+            return violations
+
+        synthesized = run_structured_turn(
+            driver=driver,
+            driver_model=driver_model,
+            store=self.store,
+            run_id=run_id,
+            workspace_root=self.workspace_root,
+            actor="align:req-synthesizer",
+            system_prompt=_REQ_SYNTHESIZE_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            model_cls=GoalSpec,
+            trace_path=self._trace_file(run_id, "align-req-synthesizer"),
+            max_steps=max_steps,
+            max_validation_retries=1,
+            validation_header="[REQUIREMENT SYNTHESIS VALIDATION FAILED]",
+            validation_instruction=(
+                "Fix the validation issues while preserving the primary option, absorbed "
+                "highlights, and hard risk_nfr_first constraints."
+            ),
+            transform=lock_fields,
+            validator=validate_fused,
+            on_validation_exhausted=lambda candidate, _v: candidate,
+            disable_tools=True,
+        )
+        selection = RequirementSelection(
+            selected_option_id=primary.option_id,
+            absorbed_highlight_ids=[hl.highlight_id for hl in chosen_highlights],
+            absorbed_points=[
+                *(f"[{hl.option_id}] {hl.title}: {hl.detail}" for hl in chosen_highlights),
+                *extra_points,
+            ],
+            instructions=instructions.strip(),
+        )
+        self.store.save_spec(
+            run_id,
+            synthesized,
+            actor=actor,
+            extra_events=[
+                (
+                    "align_deliberation",
+                    "deliberation.requirement_selected",
+                    {
+                        "stage": "align_deliberation",
+                        "selection": selection.model_dump(mode="json"),
+                        "spec_id": synthesized.spec_id,
+                        "spec_hash": synthesized.content_hash,
+                    },
+                )
+            ],
+        )
+        if run_critique:
+            _raw_notes, critique_summary = self._collect_critique(
+                run_id=run_id, spec=synthesized, aggregate=True
+            )
+            assert critique_summary is not None
+            fused_spec = _fuse_deliberation_into_spec(synthesized, critique_summary)
+            final_summary = critique_summary.model_copy(
+                update={
+                    "phase": "selected_critique",
+                    "requirement_brief": summary.requirement_brief,
+                    "requirement_options": list(summary.requirement_options),
+                    "requirement_divergences": list(summary.requirement_divergences),
+                    "requirement_selection": selection,
+                }
+            )
+            self.store.save_spec(
+                run_id,
+                fused_spec,
+                actor="align",
+                extra_events=[_round_completed_event(final_summary)],
+            )
+            self._write_deliberation_artifact(run_id=run_id, summary=final_summary)
+            return fused_spec, final_summary
+
+        final_summary = summary.model_copy(
+            update={"phase": "selected_critique", "requirement_selection": selection}
+        )
+        self._write_deliberation_artifact(run_id=run_id, summary=final_summary)
+        return synthesized, final_summary
 
     def resynthesize_after_clarification(
         self,

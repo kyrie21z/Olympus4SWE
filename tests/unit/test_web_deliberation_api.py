@@ -105,9 +105,104 @@ def _option_payload(
     }
 
 
-def _scripted_responder(spec_seed: c.GoalSpec) -> pb.MockResponder:
+def _req_opt_payload(
+    oid: str, axis: str, title: str, hl_id: str, hl_title: str
+) -> dict[str, Any]:
+    return {
+        "option_id": oid,
+        "axis": axis,
+        "title": title,
+        "positioning": f"{title} pure requirements positioning",
+        "scope_tier": "minimal" if axis == "mvp_lean" else "standard",
+        "in_scope_journeys": [f"Core catalog journey for {oid}"],
+        "out_of_scope": ["Analytics"],
+        "key_boundaries": ["Reject invalid page cursors with 400"],
+        "highlights": [
+            {
+                "highlight_id": hl_id,
+                "option_id": oid,
+                "category": "boundary" if axis == "risk_nfr_first" else "scope",
+                "title": hl_title,
+                "detail": f"Enforce {hl_title} deterministically",
+            }
+        ],
+    }
+
+
+def _scripted_responder(
+    spec_seed: c.GoalSpec, *, stage2_prompts: list[str] | None = None
+) -> pb.MockResponder:
     def _respond(msgs: Sequence[pb.ChatMessage], *_args: Any, **_kw: Any) -> pb.LLMResponse:
         text = "\n".join(m.content for m in msgs)
+        if "Requirements Strategist" in text:
+            if "axis='mvp_lean'" in text:
+                return pb.LLMResponse(
+                    content=json.dumps(
+                        _req_opt_payload(
+                            "req-1", "mvp_lean", "LeanCatalogMVP", "hl-req-1-01", "Lean"
+                        )
+                    )
+                )
+            if "axis='experience_complete'" in text:
+                return pb.LLMResponse(
+                    content=json.dumps(
+                        _req_opt_payload(
+                            "req-2",
+                            "experience_complete",
+                            "UnselectedFullUXDraftTitle",
+                            "hl-req-2-01",
+                            "FullUX",
+                        )
+                    )
+                )
+            if "axis='risk_nfr_first'" in text:
+                return pb.LLMResponse(
+                    content=json.dumps(
+                        _req_opt_payload(
+                            "req-3",
+                            "risk_nfr_first",
+                            "RiskHardenedCatalog",
+                            "hl-req-3-01",
+                            "IdempotentReadGuard",
+                        )
+                    )
+                )
+            return pb.LLMResponse(
+                content=json.dumps(
+                    _req_opt_payload("req-4", "custom", "CustomAuditScope", "hl-req-4-01", "Audit")
+                )
+            )
+        if "Requirements Comparator" in text:
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "divergences": [
+                            {
+                                "divergence_id": "DIV-REQ-1",
+                                "dimension": "Stage1DivergenceSecretMarker",
+                                "option_positions": {
+                                    "req-1": "Minimal list",
+                                    "req-2": "Full UX",
+                                    "req-3": "Idempotent strict",
+                                },
+                                "why_it_matters": "Controls v1 scope",
+                            }
+                        ]
+                    }
+                )
+            )
+        if "Requirements Synthesis Architect" in text:
+            fused = spec_seed.model_copy(
+                update={
+                    "goal": "Modular item catalog service (fused with IdempotentReadGuard)",
+                    "minority_notes": [],
+                    "constraints": [
+                        *spec_seed.constraints,
+                        "IdempotentReadGuard: reject invalid cursor with 400",
+                    ],
+                }
+            )
+            return pb.LLMResponse(content=fused.model_dump_json())
         if "Requirements Alignment Architect" in text:
             updated = spec_seed.model_copy(
                 update={
@@ -128,6 +223,8 @@ def _scripted_responder(spec_seed: c.GoalSpec) -> pb.MockResponder:
         if "DesignSpec JSON" in text:
             return pb.LLMResponse(content=json.dumps(_design_payload(spec_seed)))
         if "RepoContextBrief JSON" in text:
+            if stage2_prompts is not None:
+                stage2_prompts.append(text)
             return pb.LLMResponse(
                 content=json.dumps(
                     {
@@ -156,6 +253,8 @@ def _scripted_responder(spec_seed: c.GoalSpec) -> pb.MockResponder:
             ("opt-3", "failure_first", ["src/resilience.py"], ["RetryPolicy"]),
         ):
             if f"option_id='{oid}'" in text:
+                if stage2_prompts is not None:
+                    stage2_prompts.append(text)
                 return pb.LLMResponse(content=json.dumps(_option_payload(oid, axis, paths, seams)))
         if "DeliberationReview JSON" in text:
             if "target_option_id='opt-4'" in text:
@@ -492,12 +591,16 @@ def test_stage2_blocking_dissent_repair_add_option_and_sse_full_loop(tmp_path: P
 
 def test_supervisor_approve_spec_routes_into_stage2_deliberation(tmp_path: Path) -> None:
     seed = _confirmed_spec()
-    with _make_client(tmp_path, _scripted_responder(seed)) as (_, client):
+    stage2_prompts: list[str] = []
+    with _make_client(tmp_path, _scripted_responder(seed, stage2_prompts=stage2_prompts)) as (
+        _,
+        client,
+    ):
         started = client.post(
             "/api/runs",
             json={
                 "title": "auto-s2",
-                "raw_input": "Build a modular item catalog service",
+                "raw_input": "使用 SQLite 实现一个模块化商品目录服务",
                 "workflow_name": "deliberative_blueprint",
                 "sync": True,
             },
@@ -506,6 +609,49 @@ def test_supervisor_approve_spec_routes_into_stage2_deliberation(tmp_path: Path)
         rid = started.json()["run_id"]
         paused_at_spec = client.get(f"/api/runs/{rid}").json()["projection"]
         assert paused_at_spec["workflow"]["paused"]["node"] == "gate_spec"
+        s1_initial = paused_at_spec["deliberation"]["stage1"]
+        assert s1_initial["phase"] == "proposal_selection"
+        assert "问题空间锚定提示" in s1_initial["requirement_brief"]
+        assert [o["option_id"] for o in s1_initial["requirement_options"]] == [
+            "req-1",
+            "req-2",
+            "req-3",
+        ]
+        assert "approve_spec" not in paused_at_spec["approval_reviews"]
+        assert paused_at_spec["hitl_banner"]["kind"] == "stage1_deliberation"
+
+        # Premature approve_spec before selecting a Stage 1 proposal is rejected (400).
+        premature = client.post(
+            f"/api/runs/{rid}/command",
+            json={"action": "approve_spec", "sync": True},
+        )
+        assert premature.status_code == 400
+
+        # Append a custom proposal and fuse req-1 + risk_nfr_first highlight hl-req-3-01.
+        added = client.post(
+            f"/api/runs/{rid}/command",
+            json={
+                "action": "add_requirement_option",
+                "constraint_description": "Include read audit log requirement",
+            },
+        )
+        assert added.status_code == 200
+        assert added.json()["command_result"]["option_id"] == "req-4"
+
+        selected = client.post(
+            f"/api/runs/{rid}/command",
+            json={
+                "action": "select_requirement_option",
+                "selected_option_id": "req-1",
+                "absorbed_highlight_ids": ["hl-req-3-01"],
+                "instructions": "Keep v1 minimal with strict cursor validation",
+            },
+        )
+        assert selected.status_code == 200
+        s1_after = selected.json()["projection"]["deliberation"]["stage1"]
+        assert s1_after["phase"] == "selected_critique"
+        assert s1_after["requirement_selection"]["selected_option_id"] == "req-1"
+        assert "approve_spec" in selected.json()["projection"]["approval_reviews"]
 
         approved = client.post(
             f"/api/runs/{rid}/command",
@@ -516,6 +662,51 @@ def test_supervisor_approve_spec_routes_into_stage2_deliberation(tmp_path: Path)
         assert proj["workflow"]["paused"]["node"] == "gate_direction"
         assert proj["hitl_banner"]["kind"] == "direction_gate"
         assert len(proj["deliberation"]["stage2"]["options"]) == 3
+
+        # Clean Stage 1 -> Stage 2 canonical handoff: zero unselected drafts or divergence history.
+        assert stage2_prompts
+        joined_s2 = "\n".join(stage2_prompts)
+        assert "IdempotentReadGuard" in joined_s2
+        assert "UnselectedFullUXDraftTitle" not in joined_s2
+        assert "Stage1DivergenceSecretMarker" not in joined_s2
+
+
+def test_approve_spec_blocks_risk_nfr_selection_with_empty_constraints(tmp_path: Path) -> None:
+    seed = _confirmed_spec().model_copy(update={"constraints": []})
+    with _make_client(tmp_path, _scripted_responder(seed)) as (store, client):
+        rid = store.create_run(title="risk-guard", workflow_name="deliberative_blueprint")
+        store.save_spec(rid, seed, actor="align")
+        store.append_event(
+            run_id=rid,
+            stage="graph",
+            event_type="graph.started",
+            actor="supervisor",
+            payload={"workflow": "deliberative_blueprint"},
+        )
+        (tmp_path / "runs" / rid).mkdir(parents=True, exist_ok=True)
+        summary = c.DeliberationSummary(
+            stage="align_deliberation",
+            phase="selected_critique",
+            requirement_options=[
+                c.RequirementOption.model_validate(
+                    _req_opt_payload(
+                        "req-3", "risk_nfr_first", "RiskFirst", "hl-req-3-01", "Idempotent"
+                    )
+                )
+            ],
+            requirement_selection=c.RequirementSelection(selected_option_id="req-3"),
+        )
+        (tmp_path / "runs" / rid / "deliberation-align.json").write_text(
+            summary.model_dump_json(), encoding="utf-8"
+        )
+        proj = client.get(f"/api/runs/{rid}").json()["projection"]
+        assert "approve_spec" not in proj["approval_reviews"]
+        blocked = client.post(
+            f"/api/runs/{rid}/command",
+            json={"action": "approve_spec", "sync": True},
+        )
+        assert blocked.status_code == 400
+        assert "risk_nfr_first" in blocked.json()["error"]
 
 
 def test_stage1_code_conflict_clears_and_failed_repair_leaves_zero_events(

@@ -409,6 +409,34 @@ export interface components {
             /** Target Hash */
             target_hash?: string | null;
         };
+        /** AddRequirementOptionCommand */
+        AddRequirementOptionCommand: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "add_requirement_option";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Constraint Description */
+            constraint_description: string;
+            /** Expected State Revision */
+            expected_state_revision?: number | null;
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash?: string | null;
+        };
         /** AmbiguityItem */
         AmbiguityItem: {
             /** Answer */
@@ -763,6 +791,25 @@ export interface components {
              */
             ok: false;
             projection?: components["schemas"]["RunProjection"] | null;
+        };
+        /**
+         * ConsensusPoint
+         * @description One requirement rule automatically converged after the 1-round bounded rebuttal.
+         */
+        ConsensusPoint: {
+            /** Agreed Rule */
+            agreed_rule: string;
+            /** Consensus Id */
+            consensus_id: string;
+            /** Converged From */
+            converged_from?: string[];
+            /**
+             * Rationale
+             * @default
+             */
+            rationale: string;
+            /** Topic */
+            topic: string;
         };
         /** CreateRunRequest */
         CreateRunRequest: {
@@ -1161,16 +1208,47 @@ export interface components {
         };
         /** DeliberationStage1View */
         DeliberationStage1View: {
+            /** Adaptive Mode */
+            adaptive_mode?: ("full_deliberation" | "fast_track") | null;
+            /**
+             * Adaptive Reason
+             * @default
+             */
+            adaptive_reason: string;
             /** Blocking Notes */
             blocking_notes?: components["schemas"]["CritiqueNote"][];
             /** Choices */
             choices?: components["schemas"]["DeliberationChoice"][];
             /** Code Conflicts */
             code_conflicts?: components["schemas"]["CodeConflictItem"][];
+            /** Consensus Points */
+            consensus_points?: components["schemas"]["ConsensusPoint"][];
             /** Interjections */
             interjections?: components["schemas"]["DeliberationInterjectionView"][];
             /** Merged Notes */
             merged_notes?: components["schemas"]["CritiqueNote"][];
+            /**
+             * Phase
+             * @default legacy
+             * @enum {string}
+             */
+            phase: "legacy" | "proposal_selection" | "selected_critique";
+            /** Rebuttal Exchanges */
+            rebuttal_exchanges?: components["schemas"]["RebuttalExchange"][];
+            /**
+             * Requirement Brief
+             * @default
+             */
+            requirement_brief: string;
+            /** Requirement Divergences */
+            requirement_divergences?: components["schemas"]["RequirementDivergence"][];
+            /** Requirement Options */
+            requirement_options?: components["schemas"]["RequirementOption"][];
+            requirement_selection?: components["schemas"]["RequirementSelection"] | null;
+            /** Reverify Results */
+            reverify_results?: components["schemas"]["ReverifyItem"][];
+            /** Spec Change Summary */
+            spec_change_summary?: string[];
             /**
              * Suppressed Duplicates
              * @default 0
@@ -2061,6 +2139,28 @@ export interface components {
             /** Task Id */
             task_id: string;
         };
+        /**
+         * RebuttalExchange
+         * @description One bounded cross-examination turn between two Stage 1 requirement roles.
+         */
+        RebuttalExchange: {
+            /** Challenger Option Id */
+            challenger_option_id: string;
+            /** Critique */
+            critique: string;
+            /**
+             * Outcome
+             * @default irreducible_tradeoff
+             * @enum {string}
+             */
+            outcome: "converged" | "irreducible_tradeoff";
+            /** Response */
+            response: string;
+            /** Target Option Id */
+            target_option_id: string;
+            /** Topic */
+            topic: string;
+        };
         /** ReceiptArtifacts */
         ReceiptArtifacts: {
             /** Checks Passed */
@@ -2201,6 +2301,48 @@ export interface components {
             /** Target Hash */
             target_hash?: string | null;
         };
+        /**
+         * RequirementDivergence
+         * @description Dimension-level comparison across competing Stage 1 requirement proposals.
+         */
+        RequirementDivergence: {
+            /** Dimension */
+            dimension: string;
+            /** Divergence Id */
+            divergence_id: string;
+            /** Option Positions */
+            option_positions?: {
+                [key: string]: string;
+            };
+            /**
+             * Why It Matters
+             * @default
+             */
+            why_it_matters: string;
+        };
+        /**
+         * RequirementHighlight
+         * @description One structured, clickable requirement point absorbable from a candidate proposal.
+         */
+        RequirementHighlight: {
+            /**
+             * Category
+             * @default scope
+             * @enum {string}
+             */
+            category: "scope" | "journey" | "nfr" | "acceptance" | "boundary";
+            /** Detail */
+            detail: string;
+            /** Highlight Id */
+            highlight_id: string;
+            /**
+             * Option Id
+             * @default
+             */
+            option_id: string;
+            /** Title */
+            title: string;
+        };
         /** RequirementItem */
         RequirementItem: {
             /** Acceptance Criteria */
@@ -2215,6 +2357,71 @@ export interface components {
             id: string;
             /** Source Ref */
             source_ref?: string | null;
+        };
+        /**
+         * RequirementOption
+         * @description Pure requirements-level candidate proposal (zero implementation file trees or DDL).
+         */
+        RequirementOption: {
+            /** Acceptance Highlights */
+            acceptance_highlights?: string[];
+            /**
+             * Axis
+             * @enum {string}
+             */
+            axis: "mvp_lean" | "experience_complete" | "risk_nfr_first" | "custom";
+            /** Custom Constraint */
+            custom_constraint?: string | null;
+            /** Highlights */
+            highlights?: components["schemas"]["RequirementHighlight"][];
+            /** In Scope Journeys */
+            in_scope_journeys: string[];
+            /** Key Boundaries */
+            key_boundaries?: string[];
+            /** Model */
+            model?: string | null;
+            /** Option Id */
+            option_id: string;
+            /** Out Of Scope */
+            out_of_scope?: string[];
+            /** Positioning */
+            positioning: string;
+            /**
+             * Scope Tier
+             * @default standard
+             * @enum {string}
+             */
+            scope_tier: "minimal" | "standard" | "comprehensive";
+            /** Target Actors */
+            target_actors?: string[];
+            /** Title */
+            title: string;
+            /** Tradeoffs */
+            tradeoffs?: string[];
+        };
+        /**
+         * RequirementSelection
+         * @description Human selection of one primary requirement proposal plus clicked peer highlights.
+         */
+        RequirementSelection: {
+            /** Absorbed Highlight Ids */
+            absorbed_highlight_ids?: string[];
+            /** Absorbed Points */
+            absorbed_points?: string[];
+            /**
+             * Decided At
+             * Format: date-time
+             */
+            decided_at?: string;
+            /**
+             * Instructions
+             * @default
+             */
+            instructions: string;
+            /** Selected Option Id */
+            selected_option_id: string;
+            /** Selection Id */
+            selection_id?: string;
         };
         /** ResumeCommand */
         ResumeCommand: {
@@ -2300,6 +2507,24 @@ export interface components {
             sync: boolean;
             /** Target Hash */
             target_hash?: string | null;
+        };
+        /**
+         * ReverifyItem
+         * @description Closed-loop targeted re-check verdict after adopted critiques are resynthesized.
+         */
+        ReverifyItem: {
+            /** Affected Refs */
+            affected_refs?: string[];
+            /** Explanation */
+            explanation: string;
+            /** Note Id */
+            note_id: string;
+            perspective: components["schemas"]["CritiquePerspective"];
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "resolved" | "still_open";
         };
         /**
          * ReviewAxis
@@ -2653,6 +2878,48 @@ export interface components {
             instructions: string;
             /** Operation Id */
             operation_id?: string | null;
+            /** Selected Option Id */
+            selected_option_id: string;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash?: string | null;
+        };
+        /** SelectRequirementOptionCommand */
+        SelectRequirementOptionCommand: {
+            /** Absorbed Highlight Ids */
+            absorbed_highlight_ids?: string[];
+            /** Absorbed Points */
+            absorbed_points?: string[];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "select_requirement_option";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Expected State Revision */
+            expected_state_revision?: number | null;
+            /**
+             * Instructions
+             * @default
+             */
+            instructions: string;
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * Run Critique
+             * @default true
+             */
+            run_critique: boolean;
             /** Selected Option Id */
             selected_option_id: string;
             /**
@@ -3431,7 +3698,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PauseCommand"] | components["schemas"]["ResumeCommand"] | components["schemas"]["ApproveSpecCommand"] | components["schemas"]["ApproveDesignCommand"] | components["schemas"]["ApprovePlanCommand"] | components["schemas"]["ClarifyCommand"] | components["schemas"]["RetryTaskCommand"] | components["schemas"]["AcceptRiskCommand"] | components["schemas"]["ReassignHumanCommand"] | components["schemas"]["RetryWorkflowCommand"] | components["schemas"]["PromoteToExecuteCommand"] | components["schemas"]["RequestRevisionCommand"] | components["schemas"]["ReopenRunCommand"] | components["schemas"]["AskAndRepairCommand"] | components["schemas"]["SelectDirectionCommand"] | components["schemas"]["DisposeDissentCommand"] | components["schemas"]["AddOptionCommand"];
+                "application/json": components["schemas"]["PauseCommand"] | components["schemas"]["ResumeCommand"] | components["schemas"]["ApproveSpecCommand"] | components["schemas"]["ApproveDesignCommand"] | components["schemas"]["ApprovePlanCommand"] | components["schemas"]["ClarifyCommand"] | components["schemas"]["RetryTaskCommand"] | components["schemas"]["AcceptRiskCommand"] | components["schemas"]["ReassignHumanCommand"] | components["schemas"]["RetryWorkflowCommand"] | components["schemas"]["PromoteToExecuteCommand"] | components["schemas"]["RequestRevisionCommand"] | components["schemas"]["ReopenRunCommand"] | components["schemas"]["AskAndRepairCommand"] | components["schemas"]["SelectDirectionCommand"] | components["schemas"]["DisposeDissentCommand"] | components["schemas"]["AddOptionCommand"] | components["schemas"]["SelectRequirementOptionCommand"] | components["schemas"]["AddRequirementOptionCommand"];
             };
         };
         responses: {

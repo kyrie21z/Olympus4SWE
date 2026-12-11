@@ -1445,6 +1445,34 @@ export class Workbench {
     );
   }
 
+  async selectRequirementOption(
+    selectedOptionId: string,
+    absorbedHighlightIds: string[],
+    absorbedPoints: string[],
+    instructions: string,
+  ): Promise<void> {
+    await this.sendCommand(
+      {
+        action: "select_requirement_option",
+        selected_option_id: selectedOptionId,
+        absorbed_highlight_ids: absorbedHighlightIds,
+        absorbed_points: absorbedPoints,
+        instructions: instructions.trim(),
+        run_critique: true,
+      },
+      tr("已融合需求方案 {id}，并完成目标需求三视角排雷", { id: selectedOptionId }),
+    );
+  }
+
+  async addRequirementOption(constraintDescription: string): Promise<void> {
+    const cleaned = constraintDescription.trim();
+    if (!cleaned) return;
+    await this.sendCommand(
+      { action: "add_requirement_option", constraint_description: cleaned },
+      tr("已按新需求约束生成备选需求方案"),
+    );
+  }
+
   openReopenRun(): void {
     const projection = this.state.projection;
     if (!projection) return;

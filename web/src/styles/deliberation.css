@@ -91,3 +91,4 @@
   font-weight: var(--font-weight-medium);
   color: var(--text-secondary);
 }
+.delib-preline { white-space: pre-line; }

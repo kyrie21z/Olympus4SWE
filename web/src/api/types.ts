@@ -34,6 +34,13 @@ export type ClarificationNoteView = Schemas["ClarificationNoteView"];
 export type CritiqueNote = Schemas["CritiqueNote"];
 export type CodeConflictItem = Schemas["CodeConflictItem"];
 export type DeliberationChoice = Schemas["DeliberationChoice"];
+export type RequirementOption = Schemas["RequirementOption"];
+export type RequirementHighlight = Schemas["RequirementHighlight"];
+export type RequirementDivergence = Schemas["RequirementDivergence"];
+export type RequirementSelection = Schemas["RequirementSelection"];
+export type ConsensusPoint = Schemas["ConsensusPoint"];
+export type RebuttalExchange = Schemas["RebuttalExchange"];
+export type ReverifyItem = Schemas["ReverifyItem"];
 export type DeliberationStage1View = Schemas["DeliberationStage1View"];
 export type DeliberationOptionView = Schemas["DeliberationOptionView"];
 export type DeliberationChallengeView = Schemas["DeliberationChallengeView"];
@@ -100,7 +107,9 @@ export type CommandBody =
   | Loose<Schemas["AskAndRepairCommand"], Defaults | "stage">
   | Loose<Schemas["DisposeDissentCommand"], Defaults | "reason">
   | Loose<Schemas["SelectDirectionCommand"], Defaults | "instructions">
-  | Loose<Schemas["AddOptionCommand"], Defaults>;
+  | Loose<Schemas["AddOptionCommand"], Defaults>
+  | Loose<Schemas["SelectRequirementOptionCommand"], Defaults | "instructions" | "run_critique">
+  | Loose<Schemas["AddRequirementOptionCommand"], Defaults>;
 
 export type ApprovalAction = "approve_spec" | "approve_design" | "approve_plan";
 

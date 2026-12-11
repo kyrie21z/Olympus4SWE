@@ -1101,6 +1101,26 @@ class RunSupervisor:
             sync=sync,
         )
 
+    def align_stage(self, run_id: str) -> AlignStage:
+        """Construct a read-only Stage 1 AlignStage bound to this run's configuration."""
+        snap = self.store.get_run(run_id)
+        recorded = snap.get("execution_drivers")
+        driver_config = (
+            ExecutionDriversConfig.model_validate(recorded)
+            if recorded is not None
+            else ExecutionDriversConfig.resolve()
+        )
+        provider_config = snap.get("provider_config") or {"provider": "mock"}
+        return AlignStage(
+            store=self.store,
+            provider=self.resolve_provider(run_id),
+            workspace_root=self.resolve_workspace(run_id),
+            trace_dir=self.artifacts_root,
+            execution_drivers=driver_config,
+            driver_registry=self.driver_registry,
+            model_provider=lambda model: self._builder({**provider_config, "model": model}),
+        )
+
     def deliberation_stage(self, run_id: str) -> DeliberationStage:
         """Construct a read-only Stage 2 DeliberationStage bound to this run's configuration."""
         snap = self.store.get_run(run_id)
@@ -1399,13 +1419,103 @@ class RunSupervisor:
             "status": latest["status"].value,
         }
 
+    def execute_select_requirement_option(
+        self,
+        run_id: str,
+        *,
+        selected_option_id: str,
+        absorbed_highlight_ids: list[str],
+        absorbed_points: list[str],
+        instructions: str,
+        run_critique: bool,
+        actor: str,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
+        """Thin wrapper over AlignStage.select_and_synthesize_requirements (headless core)."""
+        self._preflight_deliberation_write(run_id, expected_revision=expected_revision)
+        spec, summary = self.align_stage(run_id).select_and_synthesize_requirements(
+            run_id=run_id,
+            selected_option_id=selected_option_id,
+            absorbed_highlight_ids=absorbed_highlight_ids,
+            absorbed_points=absorbed_points,
+            instructions=instructions,
+            actor=actor,
+            run_critique=run_critique,
+        )
+        latest = self.store.get_run(run_id)
+        return {
+            "run_id": run_id,
+            "selected_option_id": selected_option_id,
+            "spec_id": spec.spec_id,
+            "spec_hash": spec.content_hash,
+            "version": spec.version,
+            "stage": summary.stage,
+            "state_revision": int(latest["state_revision"]),
+            "status": latest["status"].value,
+        }
+
+    def execute_add_requirement_option(
+        self,
+        run_id: str,
+        *,
+        constraint_description: str,
+        actor: str,
+        expected_revision: int | None,
+    ) -> dict[str, Any]:
+        """Thin wrapper over AlignStage.add_requirement_option (headless core)."""
+        self._preflight_deliberation_write(run_id, expected_revision=expected_revision)
+        updated = self.align_stage(run_id).add_requirement_option(
+            run_id=run_id,
+            constraint_description=constraint_description,
+            actor=actor,
+        )
+        latest = self.store.get_run(run_id)
+        return {
+            "run_id": run_id,
+            "option_id": updated.requirement_options[-1].option_id,
+            "stage": updated.stage,
+            "state_revision": int(latest["state_revision"]),
+            "status": latest["status"].value,
+        }
+
     def resume_node(
         self,
         definition: WorkflowDefinition,
         snap: dict[str, Any],
     ) -> str | None:
-        """Pick the graph entry point implied by confirmed artifacts and Stage 2 state."""
+        """Pick the graph entry point implied by confirmed artifacts and Stage 1/2 state."""
         resolved = resolve_resume_node(definition, snap, store=self.store)
+        spec: GoalSpec | None = snap.get("spec")
+        spec_approved = bool(snap.get("artifact_approved", {}).get(ApprovalTarget.GOAL_SPEC))
+        critic_node = next(
+            (
+                n.name
+                for n in definition.nodes
+                if n.type == "critic_parallel"
+                and bool(n.params.get("deliberation", False))
+                and bool(n.params.get("requirement_proposals", False))
+            ),
+            None,
+        )
+        spec_gate = next(
+            (
+                n.name
+                for n in definition.nodes
+                if n.type == "human_gate" and n.params.get("gate") == "spec"
+            ),
+            None,
+        )
+        if (
+            resolved is not None
+            and resolved == spec_gate
+            and critic_node is not None
+            and spec is not None
+            and not spec_approved
+            and not spec.unresolved_blockers()
+        ):
+            run_id = str(snap["run_id"])
+            if self.align_stage(run_id).load_deliberation_summary(run_id) is None:
+                return critic_node
         design_node = next((n.name for n in definition.nodes if n.type == "design_spec"), None)
         delib_node = next(
             (n.name for n in definition.nodes if n.type == "design_deliberate"), None
@@ -1414,13 +1524,12 @@ class RunSupervisor:
         if (
             resolved is not None
             and resolved == design_node
-            and snap.get("spec") is not None
+            and spec is not None
             and snap.get("design") is None
             and (delib_node is not None or dir_gate is not None)
         ):
             run_id = str(snap["run_id"])
             state = self.deliberation_stage(run_id).load_state(run_id)
-            spec: GoalSpec = snap["spec"]
             if state is None or state.spec_hash != spec.content_hash:
                 return delib_node or dir_gate
             if state.decision is None and dir_gate is not None:

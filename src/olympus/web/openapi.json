@@ -250,6 +250,81 @@
         "title": "AddOptionCommand",
         "type": "object"
       },
+      "AddRequirementOptionCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "add_requirement_option",
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "auto_advance": {
+            "default": true,
+            "title": "Auto Advance",
+            "type": "boolean"
+          },
+          "constraint_description": {
+            "minLength": 1,
+            "title": "Constraint Description",
+            "type": "string"
+          },
+          "expected_state_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected State Revision"
+          },
+          "operation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation Id"
+          },
+          "sync": {
+            "default": false,
+            "title": "Sync",
+            "type": "boolean"
+          },
+          "target_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Hash"
+          }
+        },
+        "required": [
+          "action",
+          "constraint_description"
+        ],
+        "title": "AddRequirementOptionCommand",
+        "type": "object"
+      },
       "AmbiguityItem": {
         "additionalProperties": false,
         "properties": {
@@ -1111,6 +1186,46 @@
           "error"
         ],
         "title": "ConflictResponse",
+        "type": "object"
+      },
+      "ConsensusPoint": {
+        "additionalProperties": false,
+        "description": "One requirement rule automatically converged after the 1-round bounded rebuttal.",
+        "properties": {
+          "agreed_rule": {
+            "minLength": 1,
+            "title": "Agreed Rule",
+            "type": "string"
+          },
+          "consensus_id": {
+            "minLength": 1,
+            "title": "Consensus Id",
+            "type": "string"
+          },
+          "converged_from": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Converged From",
+            "type": "array"
+          },
+          "rationale": {
+            "default": "",
+            "title": "Rationale",
+            "type": "string"
+          },
+          "topic": {
+            "minLength": 1,
+            "title": "Topic",
+            "type": "string"
+          }
+        },
+        "required": [
+          "consensus_id",
+          "topic",
+          "agreed_rule"
+        ],
+        "title": "ConsensusPoint",
         "type": "object"
       },
       "CreateRunRequest": {
@@ -2315,6 +2430,26 @@
       "DeliberationStage1View": {
         "additionalProperties": false,
         "properties": {
+          "adaptive_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "full_deliberation",
+                  "fast_track"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adaptive Mode"
+          },
+          "adaptive_reason": {
+            "default": "",
+            "title": "Adaptive Reason",
+            "type": "string"
+          },
           "blocking_notes": {
             "items": {
               "$ref": "#/components/schemas/CritiqueNote"
@@ -2336,6 +2471,13 @@
             "title": "Code Conflicts",
             "type": "array"
           },
+          "consensus_points": {
+            "items": {
+              "$ref": "#/components/schemas/ConsensusPoint"
+            },
+            "title": "Consensus Points",
+            "type": "array"
+          },
           "interjections": {
             "items": {
               "$ref": "#/components/schemas/DeliberationInterjectionView"
@@ -2348,6 +2490,66 @@
               "$ref": "#/components/schemas/CritiqueNote"
             },
             "title": "Merged Notes",
+            "type": "array"
+          },
+          "phase": {
+            "default": "legacy",
+            "enum": [
+              "legacy",
+              "proposal_selection",
+              "selected_critique"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "rebuttal_exchanges": {
+            "items": {
+              "$ref": "#/components/schemas/RebuttalExchange"
+            },
+            "title": "Rebuttal Exchanges",
+            "type": "array"
+          },
+          "requirement_brief": {
+            "default": "",
+            "title": "Requirement Brief",
+            "type": "string"
+          },
+          "requirement_divergences": {
+            "items": {
+              "$ref": "#/components/schemas/RequirementDivergence"
+            },
+            "title": "Requirement Divergences",
+            "type": "array"
+          },
+          "requirement_options": {
+            "items": {
+              "$ref": "#/components/schemas/RequirementOption"
+            },
+            "title": "Requirement Options",
+            "type": "array"
+          },
+          "requirement_selection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequirementSelection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reverify_results": {
+            "items": {
+              "$ref": "#/components/schemas/ReverifyItem"
+            },
+            "title": "Reverify Results",
+            "type": "array"
+          },
+          "spec_change_summary": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Spec Change Summary",
             "type": "array"
           },
           "suppressed_duplicates": {
@@ -4813,6 +5015,55 @@
         "title": "ReassignHumanCommand",
         "type": "object"
       },
+      "RebuttalExchange": {
+        "additionalProperties": false,
+        "description": "One bounded cross-examination turn between two Stage 1 requirement roles.",
+        "properties": {
+          "challenger_option_id": {
+            "minLength": 1,
+            "title": "Challenger Option Id",
+            "type": "string"
+          },
+          "critique": {
+            "minLength": 1,
+            "title": "Critique",
+            "type": "string"
+          },
+          "outcome": {
+            "default": "irreducible_tradeoff",
+            "enum": [
+              "converged",
+              "irreducible_tradeoff"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "response": {
+            "minLength": 1,
+            "title": "Response",
+            "type": "string"
+          },
+          "target_option_id": {
+            "minLength": 1,
+            "title": "Target Option Id",
+            "type": "string"
+          },
+          "topic": {
+            "minLength": 1,
+            "title": "Topic",
+            "type": "string"
+          }
+        },
+        "required": [
+          "topic",
+          "challenger_option_id",
+          "target_option_id",
+          "critique",
+          "response"
+        ],
+        "title": "RebuttalExchange",
+        "type": "object"
+      },
       "ReceiptArtifacts": {
         "additionalProperties": false,
         "properties": {
@@ -5160,6 +5411,85 @@
         "title": "RequestRevisionCommand",
         "type": "object"
       },
+      "RequirementDivergence": {
+        "additionalProperties": false,
+        "description": "Dimension-level comparison across competing Stage 1 requirement proposals.",
+        "properties": {
+          "dimension": {
+            "minLength": 1,
+            "title": "Dimension",
+            "type": "string"
+          },
+          "divergence_id": {
+            "minLength": 1,
+            "title": "Divergence Id",
+            "type": "string"
+          },
+          "option_positions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Option Positions",
+            "type": "object"
+          },
+          "why_it_matters": {
+            "default": "",
+            "title": "Why It Matters",
+            "type": "string"
+          }
+        },
+        "required": [
+          "divergence_id",
+          "dimension"
+        ],
+        "title": "RequirementDivergence",
+        "type": "object"
+      },
+      "RequirementHighlight": {
+        "additionalProperties": false,
+        "description": "One structured, clickable requirement point absorbable from a candidate proposal.",
+        "properties": {
+          "category": {
+            "default": "scope",
+            "enum": [
+              "scope",
+              "journey",
+              "nfr",
+              "acceptance",
+              "boundary"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "detail": {
+            "minLength": 1,
+            "title": "Detail",
+            "type": "string"
+          },
+          "highlight_id": {
+            "minLength": 1,
+            "title": "Highlight Id",
+            "type": "string"
+          },
+          "option_id": {
+            "default": "",
+            "title": "Option Id",
+            "type": "string"
+          },
+          "title": {
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "highlight_id",
+          "title",
+          "detail"
+        ],
+        "title": "RequirementHighlight",
+        "type": "object"
+      },
       "RequirementItem": {
         "additionalProperties": false,
         "properties": {
@@ -5213,6 +5543,172 @@
           "description"
         ],
         "title": "RequirementItem",
+        "type": "object"
+      },
+      "RequirementOption": {
+        "additionalProperties": false,
+        "description": "Pure requirements-level candidate proposal (zero implementation file trees or DDL).",
+        "properties": {
+          "acceptance_highlights": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Acceptance Highlights",
+            "type": "array"
+          },
+          "axis": {
+            "enum": [
+              "mvp_lean",
+              "experience_complete",
+              "risk_nfr_first",
+              "custom"
+            ],
+            "title": "Axis",
+            "type": "string"
+          },
+          "custom_constraint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Constraint"
+          },
+          "highlights": {
+            "items": {
+              "$ref": "#/components/schemas/RequirementHighlight"
+            },
+            "title": "Highlights",
+            "type": "array"
+          },
+          "in_scope_journeys": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "In Scope Journeys",
+            "type": "array"
+          },
+          "key_boundaries": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Key Boundaries",
+            "type": "array"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "option_id": {
+            "minLength": 1,
+            "title": "Option Id",
+            "type": "string"
+          },
+          "out_of_scope": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Out Of Scope",
+            "type": "array"
+          },
+          "positioning": {
+            "minLength": 1,
+            "title": "Positioning",
+            "type": "string"
+          },
+          "scope_tier": {
+            "default": "standard",
+            "enum": [
+              "minimal",
+              "standard",
+              "comprehensive"
+            ],
+            "title": "Scope Tier",
+            "type": "string"
+          },
+          "target_actors": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Actors",
+            "type": "array"
+          },
+          "title": {
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "tradeoffs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tradeoffs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "option_id",
+          "axis",
+          "title",
+          "positioning",
+          "in_scope_journeys"
+        ],
+        "title": "RequirementOption",
+        "type": "object"
+      },
+      "RequirementSelection": {
+        "additionalProperties": false,
+        "description": "Human selection of one primary requirement proposal plus clicked peer highlights.",
+        "properties": {
+          "absorbed_highlight_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Absorbed Highlight Ids",
+            "type": "array"
+          },
+          "absorbed_points": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Absorbed Points",
+            "type": "array"
+          },
+          "decided_at": {
+            "format": "date-time",
+            "title": "Decided At",
+            "type": "string"
+          },
+          "instructions": {
+            "default": "",
+            "title": "Instructions",
+            "type": "string"
+          },
+          "selected_option_id": {
+            "minLength": 1,
+            "title": "Selected Option Id",
+            "type": "string"
+          },
+          "selection_id": {
+            "title": "Selection Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "selected_option_id"
+        ],
+        "title": "RequirementSelection",
         "type": "object"
       },
       "ResumeCommand": {
@@ -5431,6 +5927,48 @@
           "action"
         ],
         "title": "RetryWorkflowCommand",
+        "type": "object"
+      },
+      "ReverifyItem": {
+        "additionalProperties": false,
+        "description": "Closed-loop targeted re-check verdict after adopted critiques are resynthesized.",
+        "properties": {
+          "affected_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Refs",
+            "type": "array"
+          },
+          "explanation": {
+            "minLength": 1,
+            "title": "Explanation",
+            "type": "string"
+          },
+          "note_id": {
+            "minLength": 1,
+            "title": "Note Id",
+            "type": "string"
+          },
+          "perspective": {
+            "$ref": "#/components/schemas/CritiquePerspective"
+          },
+          "verdict": {
+            "enum": [
+              "resolved",
+              "still_open"
+            ],
+            "title": "Verdict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "note_id",
+          "perspective",
+          "verdict",
+          "explanation"
+        ],
+        "title": "ReverifyItem",
         "type": "object"
       },
       "ReviewAxis": {
@@ -6559,6 +7097,105 @@
           "selected_option_id"
         ],
         "title": "SelectDirectionCommand",
+        "type": "object"
+      },
+      "SelectRequirementOptionCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "absorbed_highlight_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Absorbed Highlight Ids",
+            "type": "array"
+          },
+          "absorbed_points": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Absorbed Points",
+            "type": "array"
+          },
+          "action": {
+            "const": "select_requirement_option",
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "auto_advance": {
+            "default": true,
+            "title": "Auto Advance",
+            "type": "boolean"
+          },
+          "expected_state_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected State Revision"
+          },
+          "instructions": {
+            "default": "",
+            "title": "Instructions",
+            "type": "string"
+          },
+          "operation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation Id"
+          },
+          "run_critique": {
+            "default": true,
+            "title": "Run Critique",
+            "type": "boolean"
+          },
+          "selected_option_id": {
+            "minLength": 1,
+            "title": "Selected Option Id",
+            "type": "string"
+          },
+          "sync": {
+            "default": false,
+            "title": "Sync",
+            "type": "boolean"
+          },
+          "target_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Hash"
+          }
+        },
+        "required": [
+          "action",
+          "selected_option_id"
+        ],
+        "title": "SelectRequirementOptionCommand",
         "type": "object"
       },
       "SpecStatus": {
@@ -8454,6 +9091,7 @@
                   "mapping": {
                     "accept_risk": "#/components/schemas/AcceptRiskCommand",
                     "add_option": "#/components/schemas/AddOptionCommand",
+                    "add_requirement_option": "#/components/schemas/AddRequirementOptionCommand",
                     "approve_design": "#/components/schemas/ApproveDesignCommand",
                     "approve_plan": "#/components/schemas/ApprovePlanCommand",
                     "approve_spec": "#/components/schemas/ApproveSpecCommand",
@@ -8468,7 +9106,8 @@
                     "resume": "#/components/schemas/ResumeCommand",
                     "retry_task": "#/components/schemas/RetryTaskCommand",
                     "retry_workflow": "#/components/schemas/RetryWorkflowCommand",
-                    "select_direction": "#/components/schemas/SelectDirectionCommand"
+                    "select_direction": "#/components/schemas/SelectDirectionCommand",
+                    "select_requirement_option": "#/components/schemas/SelectRequirementOptionCommand"
                   },
                   "propertyName": "action"
                 },
@@ -8523,6 +9162,12 @@
                   },
                   {
                     "$ref": "#/components/schemas/AddOptionCommand"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SelectRequirementOptionCommand"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AddRequirementOptionCommand"
                   }
                 ],
                 "title": "Payload"

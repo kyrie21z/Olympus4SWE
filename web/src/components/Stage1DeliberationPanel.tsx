@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type {
   AmbiguityItem, CritiqueNote, DeliberationChoice,
@@ -7,6 +7,7 @@ import type {
 import { useT } from "../i18n";
 import type { Workbench } from "../state/workbench";
 import { CompactItemActions } from "./DeliberationActions";
+import { Stage1RequirementsBoard } from "./Stage1RequirementsBoard";
 import { Badge } from "./ui";
 
 const PERSPECTIVE_META: Record<string, { label: string; cls: string }> = {
@@ -91,6 +92,11 @@ function Stage1ChoiceCard({ choice, ambiguity, targetLabel, disabled, onConfirm 
   const t = useT();
   const opts = (choice.options || []).length ? choice.options || [] : ambiguity?.options || [];
   const [value, setValue] = useState(ambiguity?.answer || choice.recommended_default || "");
+  useEffect(() => {
+    if (ambiguity?.answer !== undefined && ambiguity.answer !== null) {
+      setValue(ambiguity.answer);
+    }
+  }, [ambiguity?.answer]);
   const answered = Boolean(ambiguity?.answer?.trim());
   const meta = inferChoiceMeta(choice.choice_id);
 
@@ -142,10 +148,34 @@ export function Stage1DeliberationPanel({ stage1, spec, hasStage2, busy, runActi
     }));
   const choices = [...rawChoices, ...extraChoices];
   const conflicts = stage1.code_conflicts || [];
+  const reqOptions = stage1.requirement_options || [];
+  const hasReqProposals = reqOptions.length > 0;
+  const reqPhase = stage1.phase || "legacy";
+  const adaptiveMode = stage1.adaptive_mode || "";
+  const adaptiveReason = stage1.adaptive_reason || "";
+  const reverifyResults = stage1.reverify_results || [];
+  const specChangeSummary = stage1.spec_change_summary || [];
   const unresolvedCount = (stage1.unresolved_blocking_ids || []).length;
   const targetLabel = spec ? t("需求规格 GoalSpec v{ver}", { ver: spec.version }) : t("当前需求规格 GoalSpec");
 
-  const [tab, setTab] = useState<"choices" | "notes" | "conflicts">(choices.length ? "choices" : notes.length ? "notes" : "conflicts");
+  const [tab, setTab] = useState<"proposals" | "choices" | "notes" | "conflicts">(
+    reqPhase === "proposal_selection" && hasReqProposals
+      ? "proposals"
+      : choices.length
+        ? "choices"
+        : notes.length
+          ? "notes"
+          : hasReqProposals
+            ? "proposals"
+            : "conflicts",
+  );
+  useEffect(() => {
+    if (reqPhase === "proposal_selection" && hasReqProposals) {
+      setTab("proposals");
+    } else if (reqPhase === "selected_critique" && tab === "proposals") {
+      setTab(choices.length ? "choices" : "notes");
+    }
+  }, [reqPhase, hasReqProposals, choices.length]);
   const [choiceFilter, setChoiceFilter] = useState<"all" | "pending" | "answered">("all");
   const [noteFilter, setNoteFilter] = useState("blocking");
 
@@ -179,9 +209,76 @@ export function Stage1DeliberationPanel({ stage1, spec, hasStage2, busy, runActi
     void runAction(() => workbench.disposeDissent(unresolvedBlocking.map((n) => ({ note_id: n.id, disposition, reason: "" }))));
   };
 
+  const renderNoteCard = (note: CritiqueNote) => {
+    const meta = PERSPECTIVE_META[note.perspective] || { label: note.perspective, cls: "delib-role-product" };
+    const refHint = (note.evidence_refs || []).slice(0, 3).join(" · ");
+    return (
+      <article className={`delib-card delib-attributed ${meta.cls}`} key={note.id} data-note-id={note.id}>
+        <div className="delib-attr-bar">
+          <Badge variant="live">{t(meta.label)}</Badge>
+          <span className="delib-attr-verb">{t("挑刺 →")}</span>
+          <span className="delib-attr-target">{targetLabel}{refHint ? `（${refHint}）` : ""}</span>
+        </div>
+        <div className="delib-row">
+          <Badge variant={note.severity === "blocking" ? "bad" : "warn"}>
+            {note.severity === "blocking" ? t("阻断") : t("提示")}
+          </Badge>
+          <span className="delib-mono">{note.id}</span>
+        </div>
+        <p className="delib-body">{note.summary}</p>
+        <EvidenceClauseRefs refs={note.evidence_refs} spec={spec} />
+        <CompactItemActions resolved={note.resolved} resolutionNote={note.resolution_note}
+          repairLabel={t("追问修订")} repairPlaceholder={t("输入要融合到 GoalSpec 的补充约束…")} disabled={busy}
+          onDispose={(disposition, reason) => runAction(() => workbench.disposeDissent([{ note_id: note.id, disposition, reason }]))}
+          onRepair={(msg) => runAction(() => workbench.askAndRepair("align_deliberation", note.id, msg))} />
+      </article>
+    );
+  };
+
+  const stillOpenReverify = reverifyResults.filter((r) => r.verdict === "still_open").length;
   const body = (
     <div className="delib-col">
+      {reverifyResults.length || specChangeSummary.length ? (
+        <section className="delib-decision-panel delib-col" id="delib-stage1-reverify">
+          <div className="delib-row-between">
+            <strong className="delib-subhead">
+              {spec
+                ? t("闭环复验与改写成效（GoalSpec v{ver}）", { ver: spec.version })
+                : t("闭环复验与改写成效")}
+            </strong>
+            <Badge variant={stillOpenReverify > 0 ? "warn" : "ok"}>
+              {stillOpenReverify > 0
+                ? t("⚠ {count} 项复核仍需关注", { count: stillOpenReverify })
+                : t("✓ 采纳阻断项均已复核闭合")}
+            </Badge>
+          </div>
+          {reverifyResults.length ? (
+            <ul className="delib-list">
+              {reverifyResults.map((rv) => (
+                <li key={rv.note_id}>
+                  <span className="delib-mono">{rv.note_id}</span> [
+                  {rv.verdict === "resolved" ? t("已消除") : t("仍需关注")}] {rv.explanation}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {specChangeSummary.length ? (
+            <ul className="delib-list">
+              {specChangeSummary.map((line, i) => (
+                <li key={i}>{line}</li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+      ) : null}
+
       <div className="delib-row" role="tablist" aria-label={t("Stage 1 分区")}>
+        {hasReqProposals ? (
+          <button type="button" role="tab" aria-selected={tab === "proposals"} className="lane-chip"
+            aria-pressed={tab === "proposals"} onClick={() => setTab("proposals")}>
+            {t("需求方案对照与融合 ({count})", { count: reqOptions.length })}
+          </button>
+        ) : null}
         {choices.length ? (
           <button type="button" role="tab" aria-selected={tab === "choices"} className="lane-chip"
             aria-pressed={tab === "choices"} onClick={() => setTab("choices")}>
@@ -199,6 +296,22 @@ export function Stage1DeliberationPanel({ stage1, spec, hasStage2, busy, runActi
           </button>
         ) : null}
       </div>
+
+      {tab === "proposals" && hasReqProposals ? (
+        <Stage1RequirementsBoard
+          brief={stage1.requirement_brief || ""}
+          options={reqOptions}
+          divergences={stage1.requirement_divergences || []}
+          consensusPoints={stage1.consensus_points || []}
+          rebuttalExchanges={stage1.rebuttal_exchanges || []}
+          selection={stage1.requirement_selection || null}
+          busy={busy}
+          onSelectAndSynthesize={(oid, hlIds, extraPts, instr) =>
+            runAction(() => workbench.selectRequirementOption(oid, hlIds, extraPts, instr))
+          }
+          onAddRequirementOption={(c) => runAction(() => workbench.addRequirementOption(c))}
+        />
+      ) : null}
 
       {tab === "choices" && choices.length ? (
         <div className="delib-col" id="delib-stage1-choices">
@@ -263,33 +376,27 @@ export function Stage1DeliberationPanel({ stage1, spec, hasStage2, busy, runActi
                 </div>
               </div>
             ) : null}
-            <div className="delib-grid">
-              {filteredNotes.map((note) => {
-                const meta = PERSPECTIVE_META[note.perspective] || { label: note.perspective, cls: "delib-role-product" };
-                const refHint = (note.evidence_refs || []).slice(0, 3).join(" · ");
-                return (
-                  <article className={`delib-card delib-attributed ${meta.cls}`} key={note.id} data-note-id={note.id}>
-                    <div className="delib-attr-bar">
-                      <Badge variant="live">{t(meta.label)}</Badge>
-                      <span className="delib-attr-verb">{t("挑刺 →")}</span>
-                      <span className="delib-attr-target">{targetLabel}{refHint ? `（${refHint}）` : ""}</span>
-                    </div>
-                    <div className="delib-row">
-                      <Badge variant={note.severity === "blocking" ? "bad" : "warn"}>
-                        {note.severity === "blocking" ? t("阻断") : t("提示")}
-                      </Badge>
-                      <span className="delib-mono">{note.id}</span>
-                    </div>
-                    <p className="delib-body">{note.summary}</p>
-                    <EvidenceClauseRefs refs={note.evidence_refs} spec={spec} />
-                    <CompactItemActions resolved={note.resolved} resolutionNote={note.resolution_note}
-                      repairLabel={t("追问修订")} repairPlaceholder={t("输入要融合到 GoalSpec 的补充约束…")} disabled={busy}
-                      onDispose={(disposition, reason) => runAction(() => workbench.disposeDissent([{ note_id: note.id, disposition, reason }]))}
-                      onRepair={(msg) => runAction(() => workbench.askAndRepair("align_deliberation", note.id, msg))} />
-                  </article>
-                );
-              })}
-            </div>
+            {activeNoteFilter === "all" && filteredNotes.some((n) => n.severity !== "blocking") ? (
+              <div className="delib-col">
+                {filteredNotes.some((n) => n.severity === "blocking") ? (
+                  <div className="delib-grid">
+                    {filteredNotes.filter((n) => n.severity === "blocking").map(renderNoteCard)}
+                  </div>
+                ) : null}
+                <details className="delib-details" id="delib-stage1-advisory-fold">
+                  <summary>
+                    {t("次要优化建议 ({count}) · 默认折叠，不阻塞推进", {
+                      count: filteredNotes.filter((n) => n.severity !== "blocking").length,
+                    })}
+                  </summary>
+                  <div className="delib-grid">
+                    {filteredNotes.filter((n) => n.severity !== "blocking").map(renderNoteCard)}
+                  </div>
+                </details>
+              </div>
+            ) : (
+              <div className="delib-grid">{filteredNotes.map(renderNoteCard)}</div>
+            )}
           </div>
         ) : <p className="card-note">{t("三视角评审未提出额外异议或代码冲突。")}</p>
       ) : null}
@@ -332,6 +439,11 @@ export function Stage1DeliberationPanel({ stage1, spec, hasStage2, busy, runActi
           <span className="card-note">{t("产品 / 工程 / QA 冷启动只读评审 · 去重 {count} 项", { count: stage1.suppressed_duplicates || 0 })}</span>
         </div>
         <div className="stage-pills">
+          {adaptiveMode === "fast_track" ? (
+            <span title={adaptiveReason}><Badge variant="ok">{t("⚡ 自适应快速通道")}</Badge></span>
+          ) : adaptiveMode === "full_deliberation" ? (
+            <span title={adaptiveReason}><Badge variant="muted">{t("⚖ 完整三路交锋")}</Badge></span>
+          ) : null}
           <Badge variant={unresolvedCount ? "warn" : "ok"}>
             {unresolvedCount ? t("⚠ {count} 项阻断未处置", { count: unresolvedCount }) : t("✓ Stage 1 无未决阻断项")}
           </Badge>

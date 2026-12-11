@@ -252,6 +252,48 @@ def _build_mock_responder(case: DeliberativeEvalCase) -> Any:
         sys_text = messages[0].content if messages else ""
         full_text = "\n".join(m.content for m in messages)
 
+        # 0. Stage 1 Requirement Proposals & Comparator / Rebuttal
+        if "Requirements Strategist" in sys_text:
+            oid_m = re.search(r"option_id='([^']+)'", full_text)
+            axis_m = re.search(r"axis='([^']+)'", full_text)
+            oid = oid_m.group(1) if oid_m else "req-1"
+            axis = axis_m.group(1) if axis_m else "mvp_lean"
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "option_id": oid,
+                        "axis": axis,
+                        "title": f"{case.title} ({axis})",
+                        "positioning": f"Pure requirements scope for {case.title} ({axis}).",
+                        "in_scope_journeys": [f"Core journey for {case.title}"],
+                        "highlights": [
+                            {
+                                "highlight_id": f"hl-{oid}-01",
+                                "option_id": oid,
+                                "category": "scope",
+                                "title": f"{axis} core",
+                                "detail": f"Core requirement boundary for {axis}",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=UsageStats(input_tokens=260, output_tokens=140),
+                raw_model="mock-olympus-v1",
+            )
+        if "RequirementRebuttalOutput" in full_text:
+            return LLMResponse(
+                content='{"rebuttal_exchanges": [], "consensus_points": [], "divergences": []}',
+                usage=UsageStats(input_tokens=180, output_tokens=60),
+                raw_model="mock-olympus-v1",
+            )
+        if "Requirements Comparator" in sys_text:
+            return LLMResponse(
+                content='{"divergences": []}',
+                usage=UsageStats(input_tokens=180, output_tokens=50),
+                raw_model="mock-olympus-v1",
+            )
+
         # 1. Stage 1 Align GoalSpec
         is_align = (
             "Requirements Alignment Architect" in sys_text
@@ -1287,6 +1329,27 @@ class DeliberativeEvalRunner:
         if spec is None:
             raise ValueError("gate_spec paused without a persisted GoalSpec")
 
+        align_stage = AlignStage(
+            store=runtime.store,
+            provider=runtime.provider,
+            workspace_root=runtime.workspace_root,
+            trace_dir=runtime.artifacts_root,
+            execution_drivers=runtime.execution_drivers,
+            driver_registry=runtime.driver_registry,
+        )
+        s1_summary = align_stage.load_deliberation_summary(run_id)
+        if (
+            s1_summary is not None
+            and s1_summary.phase == "proposal_selection"
+            and s1_summary.requirement_options
+        ):
+            spec, _ = align_stage.select_and_synthesize_requirements(
+                run_id=run_id,
+                selected_option_id=s1_summary.requirement_options[0].option_id,
+                actor="eval-gate-controller",
+                run_critique=True,
+            )
+
         answers: dict[str, str] = {}
         resolutions: dict[str, str] = {}
         for amb in spec.open_ambiguities:
@@ -1298,14 +1361,6 @@ class DeliberativeEvalRunner:
 
         applied = 0
         if answers or resolutions:
-            align_stage = AlignStage(
-                store=runtime.store,
-                provider=runtime.provider,
-                workspace_root=runtime.workspace_root,
-                trace_dir=runtime.artifacts_root,
-                execution_drivers=runtime.execution_drivers,
-                driver_registry=runtime.driver_registry,
-            )
             spec = align_stage.apply_clarifications(
                 run_id=run_id,
                 answers=answers,

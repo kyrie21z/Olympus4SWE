@@ -6,6 +6,7 @@ import hashlib
 import re
 from datetime import UTC, datetime
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import Field, field_validator, model_validator
 
@@ -19,6 +20,22 @@ LessonStatus = Literal["active", "retired"]
 LessonScope = Literal["global", "project"]
 LessonSource = Literal["user_feedback", "zeus_hotpath", "hermes_signal", "cli", "nyx_dream"]
 MemoryDocumentKind = Literal["profile", "project", "lesson"]
+OverrideStatus = Literal["pending", "processed"]
+DreamSignalKind = Literal[
+    "zeus_override",
+    "escalation_profile_suggestion",
+    "escalation_user_ruling",
+    "approval_rejection",
+    "user_feedback",
+]
+FeedbackTriageDisposition = Literal[
+    "memory_update",
+    "already_resolved",
+    "engineering_proposal",
+    "false_positive",
+]
+VerificationSeverity = Literal["error", "warning"]
+DreamRunStatus = Literal["applied", "dry_run", "rolled_back", "no_changes"]
 
 PROFILE_RECOMMENDED_MAX_CHARS = 2_000
 LESSON_MAX_CHARS = 4_000
@@ -313,3 +330,192 @@ class VaultStatus(StrictModel):
     index_exists: bool
     index_backend: str = "unknown"
     indexed_docs: int = 0
+
+
+def utcnow_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(UTC).isoformat()
+
+
+class ZeusRulingOverride(StrictModel):
+    """Durable user override of a Zeus ruling, feeding Nyx Dream's FB-xx root-cause loop."""
+
+    override_id: str = Field(default_factory=lambda: f"ovr-{uuid4().hex[:12]}")
+    escalation_id: str = Field(..., min_length=1, max_length=120)
+    project_slug: str | None = None
+    original_resolution_source: str | None = None
+    original_ruling: str = ""
+    original_grounding_refs: list[str] = Field(default_factory=list)
+    user_reason: str = Field(..., min_length=1, max_length=1_000)
+    preferred_rule: str = Field(default="", max_length=600)
+    status: OverrideStatus = "pending"
+    created_at: str = Field(default_factory=utcnow_iso)
+    processed_at: str | None = None
+    processed_dream_id: str | None = None
+
+    @field_validator("escalation_id", "user_reason")
+    @classmethod
+    def _strip_required_override_fields(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field must be non-empty.")
+        return cleaned
+
+    @field_validator("project_slug")
+    @classmethod
+    def _validate_override_project_slug(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        try:
+            return validate_project_slug(value)
+        except ProvisioningValidationError as exc:
+            raise ValueError(str(exc)) from exc
+
+
+class DreamSignal(StrictModel):
+    """Normalized read-only signal harvested from Olympus SQLite stores and overrides.jsonl."""
+
+    signal_id: str = Field(..., min_length=1)
+    kind: DreamSignalKind
+    priority: int = Field(default=2, ge=0, le=5)
+    requires_fb_triage: bool = False
+    project_slug: str | None = None
+    source_ref: str = Field(..., min_length=1)
+    summary: str = Field(..., min_length=1, max_length=600)
+    grounding_refs: list[str] = Field(default_factory=list)
+    preferred_rule: str = ""
+    override_id: str | None = None
+    created_at: str = Field(default_factory=utcnow_iso)
+
+
+class FeedbackTriageRecord(StrictModel):
+    """Mandatory 3-step FB-xx root-cause triage record produced by Nyx Dream."""
+
+    signal_id: str = Field(..., min_length=1)
+    root_cause: str = Field(..., min_length=1, max_length=500)
+    executable_solution: str = Field(..., min_length=1, max_length=600)
+    triage: FeedbackTriageDisposition
+    target_refs: list[str] = Field(default_factory=list)
+
+
+class ProjectContextUpdate(StrictModel):
+    """Bounded update to context/projects/<slug>.md emitted by Nyx Dream."""
+
+    project_slug: str = Field(..., min_length=1)
+    content: str = Field(..., min_length=1)
+    mode: Literal["append", "replace"] = "append"
+
+    @field_validator("project_slug")
+    @classmethod
+    def _validate_update_slug(cls, value: str) -> str:
+        try:
+            return validate_project_slug(value)
+        except ProvisioningValidationError as exc:
+            raise ValueError(str(exc)) from exc
+
+
+class LessonUpsertOp(StrictModel):
+    """Structured lesson create/update operation emitted by Nyx Dream."""
+
+    lesson_id: str | None = None
+    title: str = Field(..., min_length=1, max_length=140)
+    trigger: str = Field(..., min_length=1, max_length=300)
+    rule: str = Field(..., min_length=1, max_length=600)
+    project_slug: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    grounding_refs: list[str] = Field(default_factory=list)
+    body: str = ""
+
+    @field_validator("lesson_id")
+    @classmethod
+    def _validate_optional_lesson_id(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return validate_lesson_id(value)
+
+    @field_validator("project_slug")
+    @classmethod
+    def _validate_optional_slug(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        try:
+            return validate_project_slug(value)
+        except ProvisioningValidationError as exc:
+            raise ValueError(str(exc)) from exc
+
+
+class LessonRetireOp(StrictModel):
+    """Structured non-destructive lesson retirement operation emitted by Nyx Dream."""
+
+    lesson_id: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1, max_length=500)
+    superseded_by: str | None = None
+
+    @field_validator("lesson_id")
+    @classmethod
+    def _validate_retire_id(cls, value: str) -> str:
+        return validate_lesson_id(value)
+
+    @field_validator("superseded_by")
+    @classmethod
+    def _validate_retire_supersede(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return validate_lesson_id(value)
+
+
+class DreamPlan(StrictModel):
+    """Structured consolidation plan produced deterministically or by an LLM provider."""
+
+    summary: str = ""
+    feedback_triage: list[FeedbackTriageRecord] = Field(default_factory=list)
+    profile_update: str | None = None
+    project_updates: list[ProjectContextUpdate] = Field(default_factory=list)
+    lesson_upserts: list[LessonUpsertOp] = Field(default_factory=list)
+    lesson_retirements: list[LessonRetireOp] = Field(default_factory=list)
+    engineering_proposals: list[str] = Field(default_factory=list)
+
+
+class VerificationIssue(StrictModel):
+    """Single deterministic check finding emitted by verify_vault."""
+
+    severity: VerificationSeverity
+    code: str = Field(..., min_length=1)
+    path: str = ""
+    message: str = Field(..., min_length=1)
+
+
+class MemoryVerificationReport(StrictModel):
+    """Deterministic verification gate report for Nyx Vault."""
+
+    passed: bool
+    checked_files: int = 0
+    active_lessons: int = 0
+    retired_lessons: int = 0
+    profile_chars: int = 0
+    errors: list[VerificationIssue] = Field(default_factory=list)
+    warnings: list[VerificationIssue] = Field(default_factory=list)
+
+
+class DreamReport(StrictModel):
+    """Audit receipt persisted for each Nyx Dream consolidation run."""
+
+    dream_id: str = Field(default_factory=lambda: f"dream-{uuid4().hex[:12]}")
+    status: DreamRunStatus
+    mode: Literal["deterministic", "llm_assisted"]
+    dry_run: bool = False
+    started_at: str = Field(default_factory=utcnow_iso)
+    finished_at: str = Field(default_factory=utcnow_iso)
+    signals_harvested: int = 0
+    fb_signals_count: int = 0
+    overrides_processed: list[str] = Field(default_factory=list)
+    upserted_lesson_ids: list[str] = Field(default_factory=list)
+    retired_lesson_ids: list[str] = Field(default_factory=list)
+    updated_projects: list[str] = Field(default_factory=list)
+    profile_updated: bool = False
+    feedback_triage: list[FeedbackTriageRecord] = Field(default_factory=list)
+    engineering_proposals: list[str] = Field(default_factory=list)
+    verification: MemoryVerificationReport
+    rollback_reason: str | None = None
+    summary: str = ""
+    report_path: str | None = None

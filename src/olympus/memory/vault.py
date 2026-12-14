@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -35,9 +36,12 @@ from olympus.memory.contracts import (
     LessonSource,
     LessonStatus,
     NyxMemoryError,
+    OverrideStatus,
+    ZeusRulingOverride,
     assert_no_secrets,
     build_lesson_id,
     today_iso_date,
+    utcnow_iso,
     validate_lesson_id,
 )
 
@@ -203,6 +207,7 @@ class NyxVault:
         self.projects_dir = self.context_store.projects_dir
         self.lessons_dir = self.context_dir / "lessons"
         self.index_dir = self.context_dir / ".index"
+        self.dream_dir = self.context_dir / ".dream"
         self.locks_dir = self.context_store.locks_dir
         self.lesson_max_chars = lesson_max_chars
 
@@ -221,6 +226,18 @@ class NyxVault:
     @property
     def index_db_path(self) -> Path:
         return self.index_dir / "nyx_fts.sqlite"
+
+    @property
+    def overrides_path(self) -> Path:
+        return self.context_dir / "overrides.jsonl"
+
+    @property
+    def dream_state_path(self) -> Path:
+        return self.dream_dir / "state.json"
+
+    @property
+    def dream_runs_dir(self) -> Path:
+        return self.dream_dir / "runs"
 
     def lesson_path(self, lesson_id: str) -> Path:
         validated = validate_lesson_id(lesson_id)
@@ -242,6 +259,8 @@ class NyxVault:
             self.locks_dir,
             self.lessons_dir,
             self.index_dir,
+            self.dream_dir,
+            self.dream_runs_dir,
         ]
         for directory in dirs_to_check:
             if directory.is_symlink():
@@ -637,3 +656,116 @@ class NyxVault:
     def profile_over_recommended_budget(self) -> bool:
         """Return True when profile.md exceeds the recommended hot-path budget (2,000 chars)."""
         return len(self.read_profile()) > PROFILE_RECOMMENDED_MAX_CHARS
+
+    # ---- Ruling Override Log (Zeus Digest -> Nyx Dream FB-xx loop) --------
+
+    def list_ruling_overrides(
+        self,
+        *,
+        status: OverrideStatus | None = None,
+    ) -> list[ZeusRulingOverride]:
+        """Read recorded Zeus ruling overrides from overrides.jsonl without mutating disk."""
+        self._assert_no_symlinks(self.overrides_path)
+        if not self.overrides_path.exists():
+            return []
+        if not self.overrides_path.is_file():
+            raise NyxMemoryError(
+                f"Overrides log {self.overrides_path} is not a regular file."
+            )
+
+        records: list[ZeusRulingOverride] = []
+        for raw_line in self.overrides_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line)
+                item = ZeusRulingOverride.model_validate(payload)
+            except Exception as exc:
+                raise NyxMemoryError(
+                    f"Corrupted entry in {self.overrides_path.name}: {exc}"
+                ) from exc
+            if status is not None and item.status != status:
+                continue
+            records.append(item)
+        return records
+
+    def record_ruling_override(
+        self,
+        *,
+        escalation_id: str,
+        user_reason: str,
+        preferred_rule: str = "",
+        project_slug: str | None = None,
+        original_resolution_source: str | None = None,
+        original_ruling: str = "",
+        original_grounding_refs: Sequence[str] = (),
+    ) -> tuple[ZeusRulingOverride, Path]:
+        """Atomically persist a user override of a Zeus ruling to overrides.jsonl."""
+        for text in (user_reason, preferred_rule, original_ruling):
+            if text:
+                assert_no_secrets(text, context_label="overrides.jsonl")
+
+        cleaned_refs = [str(ref).strip() for ref in original_grounding_refs if str(ref).strip()]
+        try:
+            record = ZeusRulingOverride(
+                escalation_id=escalation_id,
+                project_slug=project_slug,
+                original_resolution_source=original_resolution_source,
+                original_ruling=original_ruling.strip()[:600],
+                original_grounding_refs=cleaned_refs[:16],
+                user_reason=user_reason,
+                preferred_rule=preferred_rule.strip(),
+            )
+        except Exception as exc:
+            raise NyxMemoryError(f"Invalid ruling override fields: {exc}") from exc
+
+        with self._document_lock(self.overrides_path):
+            self._assert_no_symlinks(self.overrides_path)
+            self.context_dir.mkdir(parents=True, exist_ok=True)
+            existing = self.list_ruling_overrides(status=None)
+            existing.append(record)
+            serialized = (
+                "\n".join(item.model_dump_json() for item in existing) + "\n"
+            )
+            self._atomic_write_text(self.overrides_path, serialized)
+        return record, self.overrides_path
+
+    def mark_overrides_processed(
+        self,
+        override_ids: Sequence[str],
+        *,
+        dream_id: str,
+    ) -> int:
+        """Atomically transition processed override IDs from 'pending' to 'processed'."""
+        target_ids = {str(oid).strip() for oid in override_ids if str(oid).strip()}
+        if not target_ids:
+            return 0
+        with self._document_lock(self.overrides_path):
+            self._assert_no_symlinks(self.overrides_path)
+            if not self.overrides_path.exists():
+                return 0
+            existing = self.list_ruling_overrides(status=None)
+            now = utcnow_iso()
+            updated_count = 0
+            rewritten: list[ZeusRulingOverride] = []
+            for item in existing:
+                if item.override_id in target_ids and item.status != "processed":
+                    rewritten.append(
+                        item.model_copy(
+                            update={
+                                "status": "processed",
+                                "processed_at": now,
+                                "processed_dream_id": dream_id,
+                            }
+                        )
+                    )
+                    updated_count += 1
+                else:
+                    rewritten.append(item)
+            if updated_count > 0:
+                serialized = (
+                    "\n".join(item.model_dump_json() for item in rewritten) + "\n"
+                )
+                self._atomic_write_text(self.overrides_path, serialized)
+            return updated_count

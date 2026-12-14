@@ -69,6 +69,7 @@ from olympus.memory import (
     NyxIndex,
     NyxMemoryError,
     NyxVault,
+    ZeusRulingOverride,
     build_recall_bundle,
 )
 from olympus.providers.base import LLMProvider, ToolSpec, canonical_tool_specs
@@ -2745,6 +2746,35 @@ class ZeusService:
             zeus_thread_id=thread_id,
             scope="zeus_internal",
             status=("zeus_resolved", "applied", "bounced_hermes"),
+        )
+
+    def record_ruling_override(
+        self,
+        escalation_id: str,
+        *,
+        reason: str,
+        preferred_rule: str = "",
+    ) -> tuple[ZeusRulingOverride, Path]:
+        """Record a user override of a Zeus ruling so Nyx Dream traces and corrects its source."""
+        packet = self.store.find_escalation(escalation_id)
+        if packet is None:
+            raise NyxMemoryError(f"Escalation {escalation_id!r} not found in GlobalStore.")
+        project_slug: str | None = None
+        if packet.project_id:
+            project = self.store.find_project(packet.project_id)
+            if project is not None:
+                project_slug = project.slug
+        original_ruling = str(
+            packet.ruling_payload.get("ruling_message") or packet.question_summary
+        ).strip()
+        return self.memory_vault.record_ruling_override(
+            escalation_id=packet.escalation_id,
+            user_reason=reason,
+            preferred_rule=preferred_rule,
+            project_slug=project_slug,
+            original_resolution_source=packet.resolution_source,
+            original_ruling=original_ruling,
+            original_grounding_refs=packet.grounding_refs,
         )
 
     def ack_escalation(self, escalation_id: str) -> EscalationPacket:

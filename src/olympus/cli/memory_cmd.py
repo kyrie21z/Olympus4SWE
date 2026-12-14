@@ -3,22 +3,28 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Annotated, Literal, NoReturn, cast
 
 import typer
 
 from olympus.core.global_context import GlobalContextError
-from olympus.core.global_store import resolve_olympus_home
+from olympus.core.global_store import GlobalStore, GlobalStoreError, resolve_olympus_home
 from olympus.memory import (
     RECALL_DEFAULT_MAX_CHARS,
     LessonStatus,
     MemoryDocumentKind,
+    NyxDreamer,
     NyxIndex,
     NyxMemoryError,
     NyxVault,
     build_recall_bundle,
+    list_dream_reports,
+    verify_vault,
 )
+from olympus.providers.base import ProviderError
+from olympus.providers.factory import build_provider
 
 memory_app = typer.Typer(
     name="memory",
@@ -35,7 +41,15 @@ JsonOpt = Annotated[
     typer.Option("--json", help="Emit machine-readable JSON output."),
 ]
 
-_CLI_ERRORS = (NyxMemoryError, GlobalContextError, ValueError, OSError)
+_CLI_ERRORS = (
+    NyxMemoryError,
+    GlobalContextError,
+    GlobalStoreError,
+    ProviderError,
+    sqlite3.Error,
+    ValueError,
+    OSError,
+)
 
 
 def _fail(exc: Exception) -> NoReturn:
@@ -339,3 +353,209 @@ def cmd_reindex(
         f"Rebuilt Nyx index (backend={receipt['backend']}, docs={receipt['indexed_docs']}) "
         f"at {receipt['index_path']}"
     )
+
+
+@memory_app.command("verify")
+def cmd_verify(
+    strict_budget: Annotated[
+        bool,
+        typer.Option(
+            "--strict-budget",
+            help="Fail verification if profile.md exceeds recommended 2,000-char hot-path budget.",
+        ),
+    ] = False,
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """Run deterministic verify_memory integrity, secret-leak, and budget checks."""
+    try:
+        vault, _ = _open_vault(home)
+        report = verify_vault(vault, strict_profile_budget=strict_budget)
+    except _CLI_ERRORS as exc:
+        _fail(exc)
+
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    else:
+        status = "PASS" if report.passed else "FAIL"
+        typer.echo(
+            f"Nyx Verify: {status} (files={report.checked_files}, "
+            f"active={report.active_lessons}, retired={report.retired_lessons}, "
+            f"profile_chars={report.profile_chars})"
+        )
+        for err in report.errors:
+            typer.echo(f"  [ERROR] {err.code} ({err.path}): {err.message}")
+        for warn in report.warnings:
+            typer.echo(f"  [WARN]  {warn.code} ({warn.path}): {warn.message}")
+
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
+@memory_app.command("override")
+def cmd_override(
+    escalation_id: Annotated[str, typer.Argument(help="Escalation ID whose Zeus ruling to flag.")],
+    reason: Annotated[str, typer.Option("--reason", help="Why Zeus's ruling was wrong.")],
+    preferred_rule: Annotated[
+        str,
+        typer.Option(
+            "--preferred-rule",
+            help="Optional replacement Do/Never rule for Nyx Dream to codify.",
+        ),
+    ] = "",
+    project: Annotated[
+        str | None,
+        typer.Option("--project", "-p", help="Optional fallback project slug if not in global.db."),
+    ] = None,
+    grounding_ref: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--grounding-ref",
+            help="Optional fallback grounding ref(s) if escalation is not in global.db.",
+        ),
+    ] = None,
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """Record a user override of a Zeus ruling so Nyx Dream fixes or retires the source rule."""
+    try:
+        vault, _ = _open_vault(home)
+        resolved_project = project
+        resolved_source: str | None = None
+        original_ruling = ""
+        resolved_refs: list[str] = list(grounding_ref or [])
+
+        global_db = vault.olympus_home / "global.db"
+        if global_db.is_file() and not global_db.is_symlink():
+            gstore = GlobalStore(global_db, read_only=True)
+            packet = gstore.find_escalation(escalation_id)
+            if packet is not None:
+                resolved_source = packet.resolution_source
+                original_ruling = str(
+                    packet.ruling_payload.get("ruling_message") or packet.question_summary
+                ).strip()
+                if not resolved_refs:
+                    resolved_refs = list(packet.grounding_refs)
+                if resolved_project is None and packet.project_id:
+                    proj = gstore.find_project(packet.project_id)
+                    if proj is not None:
+                        resolved_project = proj.slug
+
+        record, path = vault.record_ruling_override(
+            escalation_id=escalation_id,
+            user_reason=reason,
+            preferred_rule=preferred_rule,
+            project_slug=resolved_project,
+            original_resolution_source=resolved_source,
+            original_ruling=original_ruling,
+            original_grounding_refs=resolved_refs,
+        )
+    except _CLI_ERRORS as exc:
+        _fail(exc)
+
+    if as_json:
+        payload = record.model_dump(mode="json")
+        payload["path"] = str(path)
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    typer.echo(
+        f"Recorded override {record.override_id} for {record.escalation_id} -> {path}"
+    )
+
+
+@memory_app.command("dream")
+def cmd_dream(
+    lookback_days: Annotated[int, typer.Option("--lookback-days", min=1, max=365)] = 7,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate plan without modifying Markdown files."),
+    ] = False,
+    no_llm: Annotated[
+        bool,
+        typer.Option(
+            "--no-llm",
+            help="Run strictly deterministic consolidation without calling any LLM provider.",
+        ),
+    ] = False,
+    ignore_watermark: Annotated[
+        bool,
+        typer.Option("--ignore-watermark", help="Ignore prior dream watermark cursor."),
+    ] = False,
+    max_signals: Annotated[int, typer.Option("--max-signals", min=1, max=200)] = 40,
+    provider: Annotated[
+        str,
+        typer.Option("--provider", help="Provider ID or 'auto' (ignored when --no-llm is set)."),
+    ] = "auto",
+    model: Annotated[str | None, typer.Option("--model", help="Override LLM model name.")] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override OpenAI-compatible/Anthropic base URL."),
+    ] = None,
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """Run offline Nyx Dream consolidation with mandatory FB-xx triage and rollback gate."""
+    try:
+        vault, index = _open_vault(home)
+        llm = None if no_llm else build_provider(provider=provider, model=model, base_url=base_url)
+        dreamer = NyxDreamer(vault, provider=llm, index=index)
+        report = dreamer.run(
+            lookback_days=lookback_days,
+            ignore_watermark=ignore_watermark,
+            max_signals=max_signals,
+            dry_run=dry_run,
+        )
+    except _CLI_ERRORS as exc:
+        _fail(exc)
+
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    else:
+        typer.echo(
+            f"Nyx Dream [{report.status}] ({report.mode}, signals={report.signals_harvested}, "
+            f"fb={report.fb_signals_count}, upserts={len(report.upserted_lesson_ids)}, "
+            f"retires={len(report.retired_lesson_ids)})"
+        )
+        if report.summary:
+            typer.echo(f"  {report.summary}")
+        if report.rollback_reason:
+            typer.echo(f"  Rollback reason: {report.rollback_reason}", err=True)
+
+    if report.status == "rolled_back":
+        raise typer.Exit(code=1)
+
+
+@memory_app.command("dream-history")
+def cmd_dream_history(
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=100)] = 10,
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """List recent Nyx Dream consolidation audit reports."""
+    try:
+        vault, _ = _open_vault(home)
+        reports = list_dream_reports(vault, limit=limit)
+    except _CLI_ERRORS as exc:
+        _fail(exc)
+
+    if as_json:
+        typer.echo(
+            json.dumps(
+                [r.model_dump(mode="json") for r in reports],
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    if not reports:
+        typer.echo("No Nyx Dream runs recorded yet.")
+        return
+
+    for item in reports:
+        typer.echo(
+            f"- {item.dream_id} [{item.status}, {item.mode}] {item.started_at} "
+            f"signals={item.signals_harvested} fb={item.fb_signals_count} "
+            f"upserts={len(item.upserted_lesson_ids)} retires={len(item.retired_lesson_ids)}"
+        )

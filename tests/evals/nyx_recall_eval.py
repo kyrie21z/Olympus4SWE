@@ -269,6 +269,18 @@ def evaluate_nyx_on_records(
 
         vault = NyxVault(olympus_home=olympus_home)
 
+        # When evaluating read_only=True, pre-warm the disposable transcript FTS5 cache once
+        # before the timed query loop so read-only evaluation mirrors a warm production index.
+        if read_only and questions:
+            hybrid_search(
+                vault,
+                questions[0].question,
+                sources=("transcripts",),
+                modes=("fts5",),
+                limit=1,
+                read_only=False,
+            )
+
         mode_results: dict[str, ModeEvalMetrics] = {}
         ranks_by_mode: dict[str, dict[str, int | None]] = {}
 

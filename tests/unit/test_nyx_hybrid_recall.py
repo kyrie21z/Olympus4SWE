@@ -806,3 +806,144 @@ def test_retrospective_cue_does_not_false_trigger_on_bare_before(tmp_path: Path)
     assert bundle.gate_decision.should_retrieve is True
     assert bundle.gate_decision.reason == "high_relevance_hit"
     assert bundle.gate_decision.triggered_sources == ["memory"]
+
+
+def test_carbon_r1_fixes_atomic_rebuild_project_quota_regex_vector_and_zh_grep(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for Carbon Round-1 P1 #1/#2 and P2 #1/#2/#3."""
+    import threading
+
+    from olympus.memory.index import tokenize_for_index
+    from olympus.memory.retrieval import _TranscriptIndex
+
+    # P2 #2: acronym+digit camel splitting & Chinese short question grep without pseudo-bigrams
+    assert {"http", "server"}.issubset(set(tokenize_for_index("HTTP2Server")))
+    assert "bucket" in tokenize_for_index("S3Bucket")
+    assert {"sha", "256", "hash"}.issubset(set(tokenize_for_index("SHA256Hash")))
+
+    # P2 #3: Symmetric EN/ZH retrospective cue tightening
+    assert has_retrospective_cue("部署之前跑测试") is False
+    assert has_retrospective_cue("Use squash for linear git history") is False
+    assert has_retrospective_cue("之前定的部署方案是什么？") is True
+    assert has_retrospective_cue("Check conversation history for that ruling.") is True
+
+    home, vault, _ = _seed_transcripts_and_memory(tmp_path)
+    gstore = GlobalStore(home / "global.db")
+    zthread = gstore.get_or_create_zeus_thread()
+
+    # Seed 280 global zeus_messages (> 240 candidate cap) so project hermes_messages would be
+    # starved without balanced project/global quotas (P1 #2)
+    conn = sqlite3.connect(home / "global.db")
+    try:
+        conn.executemany(
+            "INSERT INTO zeus_messages(message_id, thread_id, seq, role, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"gnoise_{i:04d}",
+                    zthread.thread_id,
+                    i + 100,
+                    "user",
+                    f"Global status message #{i} about routine deployment.",
+                    f"2026-12-03T00:{i // 60:02d}:{i % 60:02d}Z",
+                )
+                for i in range(280)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Add a project-scoped semantic transcript in alpha's actual registered olympus.db
+    p_alpha = gstore.get_project("alpha")
+    rstore = RunStore(Path(p_alpha.state_dir) / "olympus.db")
+    hthread = rstore.get_or_create_hermes_thread(workspace_root=Path(p_alpha.root_path))
+    rstore.append_hermes_message(
+        thread_id=hthread.thread_id,
+        role="assistant",
+        content="项目 alpha 决定的核心原则：禁用外置向量服务端，保留本地零运维文件。",
+    )
+
+    # Pre-warm transcript FTS5 index
+    tr_idx = _TranscriptIndex(vault)
+    assert tr_idx.ensure_fresh(read_only=False) is True
+
+    # P1 #2: Zero-lexical-overlap semantic query ("OpenViking") must still recall alpha's
+    # project-scoped transcript despite 280 global zeus_messages!
+    embedder = _FakeSemanticEmbedder()
+    sem_hits = hybrid_search(
+        vault,
+        "OpenViking",
+        sources=("transcripts",),
+        modes=("fts5", "grep", "vector"),
+        project_slug="alpha",
+        include_global=True,
+        embedder=embedder,
+    )
+    assert any(h.project_slug == "alpha" and "vector" in h.matched_by for h in sem_hits)
+
+    # P2 #1: regex=True + embedder must keep vector embedding batch bounded (never 200k dump)
+    embedder_rx = _FakeSemanticEmbedder()
+    hybrid_search(
+        vault,
+        "Global status message #0",
+        sources=("transcripts",),
+        modes=("grep", "vector"),
+        regex=True,
+        limit=4,
+        embedder=embedder_rx,
+    )
+    assert len(embedder_rx.calls) == 1
+    assert len(embedder_rx.calls[0]) <= 245  # query + bounded candidate cap (<= 240)
+
+    # P2 #2: Short Chinese questions ("怎么回滚？", "如何回滚？", "为什么回滚？") match in grep-only
+    vault.upsert_lesson(
+        lesson_id="L-20261214-zh-short-grep",
+        title="回滚指南",
+        trigger="发布异常",
+        rule="执行回滚脚本恢复上一个镜像版本。",
+        tags=["回滚"],
+    )
+    for q in ("怎么回滚？", "如何回滚？", "为什么回滚？"):
+        hits = hybrid_search(vault, q, sources=("memory",), modes=("grep",), regex=False)
+        assert hits and hits[0].doc_id == "lesson:L-20261214-zh-short-grep", q
+
+    # P1 #1: Concurrent _rebuild must swap atomically (zero empty reads from read_only readers)
+    empty_reads = 0
+    errors: list[Exception] = []
+    stop = threading.Event()
+
+    def _reader() -> None:
+        nonlocal empty_reads
+        while not stop.is_set():
+            try:
+                res = tr_idx.search_fts5(
+                    "外置向量服务端",
+                    project_slug="alpha",
+                    include_global=True,
+                    global_only=False,
+                    limit=5,
+                )
+                if not res:
+                    empty_reads += 1
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+    reader_thread = threading.Thread(target=_reader)
+    reader_thread.start()
+    try:
+        for _ in range(5):
+            # Force fresh rebuild by appending a tiny message and rebuilding
+            gstore.append_zeus_message(
+                thread_id=zthread.thread_id,
+                role="user",
+                content="Trigger concurrent atomic rebuild check.",
+            )
+            assert tr_idx.ensure_fresh(read_only=False) is True
+    finally:
+        stop.set()
+        reader_thread.join(timeout=5.0)
+
+    assert not errors
+    assert empty_reads == 0

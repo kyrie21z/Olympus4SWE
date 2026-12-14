@@ -85,6 +85,8 @@ class NyxMemoryV1Summary(BaseModel):
 class _DummyProvider(LLMProvider):
     """Minimal offline provider used to exercise ZeusService control-plane helpers."""
 
+    model_name: str = "dummy-offline"
+
     def complete(
         self,
         messages: Sequence[ChatMessage],
@@ -415,6 +417,8 @@ def _run_security_cases() -> list[NyxEvalCaseResult]:
         captured_tool_outputs: list[str] = []
 
         class _RecallToolProvider(LLMProvider):
+            model_name: str = "recall-tool-offline"
+
             def complete(
                 self,
                 messages: Sequence[ChatMessage],
@@ -519,9 +523,11 @@ def _run_l1_gating_cases() -> tuple[list[NyxEvalCaseResult], float]:
 
         # Case 1: Trivial ack skipped (saves 100% of active lesson body chars)
         b_ack = build_gated_recall_bundle(vault, query="都同意", project_slug=alpha.slug)
+        g_ack = b_ack.gate_decision
         ack_ok = (
-            not b_ack.gate_decision.should_retrieve
-            and b_ack.gate_decision.reason == "skipped_low_signal"
+            g_ack is not None
+            and not g_ack.should_retrieve
+            and g_ack.reason == "skipped_low_signal"
             and len(b_ack.lessons) == 0
         )
         results.append(
@@ -529,7 +535,9 @@ def _run_l1_gating_cases() -> tuple[list[NyxEvalCaseResult], float]:
                 case_id="gate_skips_trivial_ack_zh",
                 category="l1_gating",
                 passed=ack_ok,
-                detail=f"reason={b_ack.gate_decision.reason}, total_chars={b_ack.total_chars}",
+                detail=(
+                    f"reason={g_ack.reason if g_ack else None}, total_chars={b_ack.total_chars}"
+                ),
             )
         )
 
@@ -539,15 +547,16 @@ def _run_l1_gating_cases() -> tuple[list[NyxEvalCaseResult], float]:
             query="What is the weather forecast for tomorrow?",
             project_slug=alpha.slug,
         )
-        unrel_ok = not b_unrel.gate_decision.should_retrieve
+        g_unrel = b_unrel.gate_decision
+        unrel_ok = g_unrel is not None and not g_unrel.should_retrieve
         results.append(
             NyxEvalCaseResult(
                 case_id="gate_skips_unrelated_stopword_query",
                 category="l1_gating",
                 passed=unrel_ok,
                 detail=(
-                    f"reason={b_unrel.gate_decision.reason}, "
-                    f"top_score={b_unrel.gate_decision.top_score}"
+                    f"reason={g_unrel.reason if g_unrel else None}, "
+                    f"top_score={g_unrel.top_score if g_unrel else None}"
                 ),
             )
         )
@@ -558,9 +567,11 @@ def _run_l1_gating_cases() -> tuple[list[NyxEvalCaseResult], float]:
             query="上次我们定的 SQLite 只读模式是什么？",
             project_slug=alpha.slug,
         )
+        g_retro = b_retro.gate_decision
         retro_ok = (
-            b_retro.gate_decision.should_retrieve
-            and b_retro.gate_decision.reason == "retrospective_cue"
+            g_retro is not None
+            and g_retro.should_retrieve
+            and g_retro.reason == "retrospective_cue"
             and len(b_retro.transcript_hits) >= 1
         )
         results.append(
@@ -569,7 +580,7 @@ def _run_l1_gating_cases() -> tuple[list[NyxEvalCaseResult], float]:
                 category="l1_gating",
                 passed=retro_ok,
                 detail=(
-                    f"reason={b_retro.gate_decision.reason}, "
+                    f"reason={g_retro.reason if g_retro else None}, "
                     f"transcripts={len(b_retro.transcript_hits)}"
                 ),
             )
@@ -581,9 +592,11 @@ def _run_l1_gating_cases() -> tuple[list[NyxEvalCaseResult], float]:
             query="Before deploy, how does the pytest rollback gate check work?",
             project_slug=alpha.slug,
         )
+        g_rel = b_rel.gate_decision
         rel_ok = (
-            b_rel.gate_decision.should_retrieve
-            and b_rel.gate_decision.reason == "high_relevance_hit"
+            g_rel is not None
+            and g_rel.should_retrieve
+            and g_rel.reason == "high_relevance_hit"
             and len(b_rel.lessons) >= 1
         )
         results.append(
@@ -591,7 +604,9 @@ def _run_l1_gating_cases() -> tuple[list[NyxEvalCaseResult], float]:
                 case_id="gate_triggers_high_relevance_engineering",
                 category="l1_gating",
                 passed=rel_ok,
-                detail=f"reason={b_rel.gate_decision.reason}, lessons={len(b_rel.lessons)}",
+                detail=(
+                    f"reason={g_rel.reason if g_rel else None}, lessons={len(b_rel.lessons)}"
+                ),
             )
         )
 
@@ -624,11 +639,20 @@ def _run_integrity_cases() -> list[NyxEvalCaseResult]:
             content="Read-only check WAL sidecar verification.",
         )
 
-        # Case 1: read_only=True on chmod 0o555 directories produces zero -wal/-shm sidecars
+        # Pre-warm both NyxIndex and _TranscriptIndex, then lock directories read-only (0o555)
+        hybrid_search(
+            vault,
+            "WAL sidecar",
+            sources=("memory", "transcripts"),
+            modes=("fts5",),
+            read_only=False,
+        )
         index_dir = vault.index_dir
+        ro_mode = stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP
         ro_ok = False
         try:
-            os.chmod(index_dir, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP)
+            os.chmod(index_dir, ro_mode)
+            os.chmod(olympus_home, ro_mode)
             hits = hybrid_search(
                 vault,
                 "WAL sidecar readonly",
@@ -641,8 +665,13 @@ def _run_integrity_cases() -> list[NyxEvalCaseResult]:
                 for p in list(index_dir.iterdir()) + list(olympus_home.iterdir())
                 if p.name.endswith(("-wal", "-shm"))
             ]
-            ro_ok = len(hits) >= 1 and not sidecars
+            ro_ok = (
+                any(h.source == "memory" for h in hits)
+                and any(h.source == "transcripts" for h in hits)
+                and not sidecars
+            )
         finally:
+            os.chmod(olympus_home, 0o755)
             os.chmod(index_dir, 0o755)
 
         results.append(

@@ -6,11 +6,14 @@ import hashlib
 import importlib
 import json
 import math
+import os
 import re
 import sqlite3
 import struct
+import uuid
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -64,6 +67,11 @@ _STOPWORDS: frozenset[str] = STOPWORDS
 
 _GREP_ASCII_TERM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,47}")
 _GREP_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ZH_STOP_PHRASE_RE = re.compile(
+    r"为什么|怎么样|怎么|如何|请问|哪些|是否|一个|一下|一些|可以|需要|"
+    r"帮我|给我|这个|那个|这些|那些|我们|你们|他们|以及|关于|已经|没有|"
+    r"不是|还是|或者|如果|因为|所以|时候|应该|怎样|什么"
+)
 
 _TRIVIAL_ACK_RE = re.compile(
     r"^(?:"
@@ -75,9 +83,12 @@ _TRIVIAL_ACK_RE = re.compile(
 
 _RETROSPECTIVE_CUE_RE = re.compile(
     r"(?:"
-    r"上次|之前|以前|当初|记得|原话|历史|曾经|早些时候|前面说过|上回|为什么当时|为什么当初|"
+    r"上次|以前|当初|记得|原话|曾经|早些时候|前面说过|上回|为什么当时|为什么当初|"
+    r"之前说过|之前定的|之前决定|之前讨论|之前提到|之前提过|之前怎么|之前为什么|之前为啥|之前用过|"
+    r"历史记录|历史消息|历史对话|聊天记录|对话历史|"
     r"\b(?:last time|earlier|previously|before this|mentioned before|said before|"
-    r"discussed before|as before|remember|history|transcript|original message|"
+    r"discussed before|as before|remember|conversation history|chat history|"
+    r"past history|decision history|transcript|original message|"
     r"why did we|what did we|when did we)\b"
     r")",
     re.IGNORECASE,
@@ -700,11 +711,17 @@ def _extract_grep_terms(query: str) -> list[str]:
             raw_terms.append(cleaned_term)
     for match in _GREP_CJK_RUN_RE.finditer(query):
         run = match.group(0)
-        if len(run) == 1:
-            raw_terms.append(run)
-        else:
-            for idx in range(len(run) - 1):
-                raw_terms.append(run[idx : idx + 2])
+        # Strip Chinese interrogative/function phrases before bigram slicing so
+        # short queries like "怎么回滚？" do not create cross-boundary pseudo-bigrams ("么回").
+        segments = [seg for seg in _ZH_STOP_PHRASE_RE.split(run) if seg]
+        if not segments:
+            segments = [run]
+        for seg in segments:
+            if len(seg) == 1:
+                raw_terms.append(seg)
+            else:
+                for idx in range(len(seg) - 1):
+                    raw_terms.append(seg[idx : idx + 2])
 
     filtered = [t for t in raw_terms if t not in _STOPWORDS]
     chosen = filtered if filtered else raw_terms
@@ -1165,24 +1182,33 @@ class _TranscriptIndex:
         return self._rebuild(fingerprint)
 
     def _rebuild(self, fingerprint: str) -> bool:
-        docs = collect_transcript_documents(
-            self.vault,
-            project_slug=None,
-            include_global=True,
-            global_only=False,
-            max_records=_TRANSCRIPT_INDEX_MAX_RECORDS,
-        )
+        del fingerprint
         self.vault.index_dir.mkdir(parents=True, exist_ok=True)
         with self.vault._document_lock(self.db_path):
             self._check_symlinks()
-            conn = sqlite3.connect(self.db_path, timeout=5.0)
-            conn.row_factory = sqlite3.Row
+            live_fp = _compute_transcript_fingerprint(self.vault)
+            if not live_fp:
+                return False
+            if self._is_fresh(live_fp):
+                return True
+
+            docs = collect_transcript_documents(
+                self.vault,
+                project_slug=None,
+                include_global=True,
+                global_only=False,
+                max_records=_TRANSCRIPT_INDEX_MAX_RECORDS,
+            )
+            tmp_path = (
+                self.vault.index_dir
+                / f".nyx_transcripts_fts.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
+            conn: sqlite3.Connection | None = None
             try:
+                conn = sqlite3.connect(tmp_path, timeout=5.0)
+                conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA journal_mode = DELETE")
                 conn.execute("PRAGMA synchronous = NORMAL")
-                conn.execute("DROP TABLE IF EXISTS nyx_tr_meta")
-                conn.execute("DROP TABLE IF EXISTS nyx_tr_docs")
-                conn.execute("DROP TABLE IF EXISTS nyx_tr_fts")
                 conn.execute(
                     "CREATE TABLE nyx_tr_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 )
@@ -1212,7 +1238,6 @@ class _TranscriptIndex:
                         """
                     )
                 except sqlite3.OperationalError:
-                    conn.rollback()
                     return False
 
                 doc_rows = []
@@ -1252,16 +1277,23 @@ class _TranscriptIndex:
                     [
                         ("schema_version", _TRANSCRIPT_INDEX_SCHEMA_VERSION),
                         ("backend", "fts5"),
-                        ("fingerprint", fingerprint),
+                        ("fingerprint", live_fp),
                         ("indexed_docs", str(len(docs))),
                     ],
                 )
                 conn.commit()
+                conn.close()
+                conn = None
+                os.replace(tmp_path, self.db_path)
                 return True
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):
                 return False
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
+                if tmp_path.exists() and not tmp_path.is_symlink():
+                    with suppress(OSError):
+                        tmp_path.unlink()
 
     def search_fts5(
         self,
@@ -1377,6 +1409,53 @@ class _TranscriptIndex:
         conn: sqlite3.Connection | None = None
         seen_ids: set[str] = set()
         docs: list[_SearchableDoc] = []
+
+        def _append_balanced_rows(
+            active_conn: sqlite3.Connection,
+            extra_where: str,
+            extra_params: list[object],
+            quota: int,
+        ) -> None:
+            """Query scoped rows with balanced project vs global quotas so global chatter never
+            starves project-scoped transcripts (hermes_messages / approvals / escalations)."""
+            if quota <= 0:
+                return
+            where_suffix = f" AND ({extra_where})" if extra_where else ""
+            base_select = (
+                "SELECT doc_id, title, path, project_slug, tags_csv, citation, "
+                "body, content_hash FROM nyx_tr_docs d WHERE "
+            )
+
+            def _pull_bucket(b_sql: str, b_params: list[object], b_quota: int) -> int:
+                if b_quota <= 0:
+                    return 0
+                fetch_cap = b_quota + len(seen_ids)
+                added = 0
+                for row in active_conn.execute(
+                    f"{base_select}{b_sql}{where_suffix} ORDER BY d.rowid ASC LIMIT ?",
+                    [*b_params, *extra_params, fetch_cap],
+                ).fetchall():
+                    doc_id = str(row["doc_id"])
+                    if doc_id in seen_ids:
+                        continue
+                    seen_ids.add(doc_id)
+                    docs.append(_row_to_doc(row))
+                    added += 1
+                    if added >= b_quota:
+                        break
+                return added
+
+            if project_slug is not None and include_global and not global_only:
+                proj_quota = max(1, (quota + 1) // 2)
+                proj_added = _pull_bucket("d.project_slug = ?", [project_slug], proj_quota)
+                glob_quota = max(0, quota - proj_added)
+                glob_added = _pull_bucket("d.project_slug IS NULL", [], glob_quota)
+                leftover = quota - proj_added - glob_added
+                if leftover > 0:
+                    _pull_bucket("d.project_slug = ?", [project_slug], leftover)
+            else:
+                _pull_bucket(scope_sql, list(scope_params), quota)
+
         try:
             conn = open_sqlite_readonly(self.db_path)
             if regex:
@@ -1390,22 +1469,15 @@ class _TranscriptIndex:
                     docs.append(_row_to_doc(row))
                 return docs
 
-            # 1. Exact substring candidates via SQL INSTR (catches exact punctuation/symbols)
+            # 1. Exact substring candidates via SQL INSTR (balanced project/global quotas)
             lowered = query.strip().lower()
             if lowered:
-                exact_sql = (
-                    "SELECT doc_id, title, path, project_slug, tags_csv, citation, "
-                    f"body, content_hash FROM nyx_tr_docs d WHERE {scope_sql} "
-                    "AND (INSTR(lower(d.body), ?) > 0 OR INSTR(lower(d.title), ?) > 0) "
-                    "LIMIT ?"
+                _append_balanced_rows(
+                    conn,
+                    "INSTR(lower(d.body), ?) > 0 OR INSTR(lower(d.title), ?) > 0",
+                    [lowered, lowered],
+                    max(40, limit // 2),
                 )
-                for row in conn.execute(
-                    exact_sql, [*scope_params, lowered, lowered, max(40, limit // 2)]
-                ).fetchall():
-                    doc_id = str(row["doc_id"])
-                    if doc_id not in seen_ids:
-                        seen_ids.add(doc_id)
-                        docs.append(_row_to_doc(row))
 
             # 2. Top FTS5 candidates for fast multi-term grep / vector scoring over full history
             query_tokens = _unique_query_tokens(query)
@@ -1427,19 +1499,10 @@ class _TranscriptIndex:
                         seen_ids.add(doc_id)
                         docs.append(_row_to_doc(row))
 
-            # 3. When semantic vector search is active, also include recent scoped docs so
-            # zero-lexical-overlap semantic queries (e.g. "OpenViking" -> "外置向量服务端") match.
+            # 3. When semantic vector search is active, also include balanced recent scoped docs
+            # so zero-lexical-overlap semantic queries match both project and global transcripts.
             if include_recent_for_vector and len(docs) < limit:
-                rem = max(1, limit - len(docs))
-                recent_sql = (
-                    "SELECT doc_id, title, path, project_slug, tags_csv, citation, "
-                    f"body, content_hash FROM nyx_tr_docs d WHERE {scope_sql} LIMIT ?"
-                )
-                for row in conn.execute(recent_sql, [*scope_params, rem]).fetchall():
-                    doc_id = str(row["doc_id"])
-                    if doc_id not in seen_ids:
-                        seen_ids.add(doc_id)
-                        docs.append(_row_to_doc(row))
+                _append_balanced_rows(conn, "", [], max(1, limit - len(docs)))
         except sqlite3.Error:
             return docs
         finally:
@@ -1575,30 +1638,52 @@ def hybrid_search(
         if fts_hits:
             ranked_lists.append(("fts5", fts_hits[:per_path_limit]))
 
-    # Lazily fetch scoped transcript candidates when grep or vector needs document bodies
-    candidate_transcript_docs: list[_SearchableDoc] = transcript_docs
-    if (
-        want_transcripts
-        and tr_index is not None
-        and tr_index_ready
-        and ("grep" in modes or ("vector" in modes and embedder is not None))
-    ):
-        candidate_transcript_docs = tr_index.fetch_candidates(
-            cleaned,
-            regex=regex,
-            project_slug=normalized_slug,
-            include_global=include_global,
-            global_only=global_only,
-            limit=max(240, per_path_limit * 10),
-            include_recent_for_vector=("vector" in modes and embedder is not None),
-        )
+    # Lazily fetch scoped transcript candidates; keep regex full-scan decoupled from vector batch
+    grep_transcript_docs: list[_SearchableDoc] = transcript_docs
+    vector_transcript_docs: list[_SearchableDoc] = transcript_docs
+    want_grep = "grep" in modes
+    want_vector = "vector" in modes and embedder is not None
+    if want_transcripts and tr_index is not None and tr_index_ready:
+        candidate_cap = max(240, per_path_limit * 10)
+        if want_grep and regex:
+            grep_transcript_docs = tr_index.fetch_candidates(
+                cleaned,
+                regex=True,
+                project_slug=normalized_slug,
+                include_global=include_global,
+                global_only=global_only,
+                limit=candidate_cap,
+            )
+            if want_vector:
+                vector_transcript_docs = tr_index.fetch_candidates(
+                    cleaned,
+                    regex=False,
+                    project_slug=normalized_slug,
+                    include_global=include_global,
+                    global_only=global_only,
+                    limit=candidate_cap,
+                    include_recent_for_vector=True,
+                )
+        elif want_grep or want_vector:
+            shared_candidates = tr_index.fetch_candidates(
+                cleaned,
+                regex=False,
+                project_slug=normalized_slug,
+                include_global=include_global,
+                global_only=global_only,
+                limit=candidate_cap,
+                include_recent_for_vector=want_vector,
+            )
+            grep_transcript_docs = shared_candidates
+            vector_transcript_docs = shared_candidates
 
-    scan_docs = [*memory_docs, *candidate_transcript_docs]
+    grep_docs = [*memory_docs, *grep_transcript_docs]
+    vector_docs = [*memory_docs, *vector_transcript_docs]
 
     # Path B: Direct Grep / Regex
-    if "grep" in modes and scan_docs:
+    if want_grep and grep_docs:
         grep_hits = _grep_search_docs(
-            scan_docs,
+            grep_docs,
             cleaned,
             regex=regex,
             limit=per_path_limit,
@@ -1608,10 +1693,10 @@ def hybrid_search(
             ranked_lists.append(("grep", grep_hits))
 
     # Path C: Optional Local SQLite Float32 Vector RAG
-    if "vector" in modes and embedder is not None and scan_docs:
+    if want_vector and embedder is not None and vector_docs:
         vec_hits = _vector_search_docs(
             vault,
-            scan_docs,
+            vector_docs,
             cleaned,
             embedder=embedder,
             read_only=read_only,

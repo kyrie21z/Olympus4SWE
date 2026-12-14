@@ -28,10 +28,10 @@ from olympus.memory.vault import NyxVault
 
 _ASCII_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_/-]{0,47}")
 _ASCII_SUBTOKEN_SPLIT_RE = re.compile(r"[_/-]+")
-_CAMEL_SPLIT_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|[0-9]+")
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[0-9]|\b)|[A-Z]?[a-z]+|[0-9]+")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
 
 STOPWORDS: frozenset[str] = frozenset(
     {
@@ -139,6 +139,7 @@ STOPWORDS: frozenset[str] = frozenset(
         "你们",
         "他们",
         "什么",
+        "为什",
         "怎么",
         "如何",
         "为什么",
@@ -207,12 +208,14 @@ def tokenize_for_index(text: str) -> list[str]:
         parts = [p for p in _ASCII_SUBTOKEN_SPLIT_RE.split(raw) if len(p) >= 2]
         if len(parts) > 1:
             tokens.extend(parts)
-        # Split camelCase / PascalCase code identifiers
-        # (e.g. WalletController -> wallet, controller)
-        camel_parts = [p.lower() for p in _CAMEL_SPLIT_RE.findall(raw_orig) if len(p) >= 2]
-        if len(camel_parts) > 1:
-            for cp in camel_parts:
-                if cp != safe_full and cp not in parts:
+        # Split camelCase / PascalCase / acronym+digit identifiers
+        # (e.g. WalletController -> wallet, controller; HTTP2Server -> http, server;
+        # S3Bucket -> bucket; SHA256Hash -> sha, 256, hash)
+        raw_camel = _CAMEL_SPLIT_RE.findall(raw_orig)
+        if len(raw_camel) > 1:
+            for part in raw_camel:
+                cp = part.lower()
+                if len(cp) >= 2 and cp != safe_full and cp not in parts:
                     tokens.append(cp)
 
     for match in _CJK_RUN_RE.finditer(text):

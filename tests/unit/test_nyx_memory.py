@@ -559,3 +559,181 @@ def test_memory_cli_end_to_end(tmp_path: Path) -> None:
         ],
     )
     assert res_secret.exit_code == 1
+
+
+# ---- 6. Round-1 Review Regression Tests (P1 #1-#4 & P2) -------------------
+
+
+def test_hermes_unregistered_workspace_never_leaks_other_project_lessons(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    ws_alpha = tmp_path / "unregistered-alpha"
+    ws_alpha.mkdir()
+
+    vault = NyxVault(home)
+    global_rec, _ = vault.upsert_lesson(
+        title="Global pytest preference",
+        trigger="When running pytest",
+        rule="Always use uv run pytest -q.",
+        date_str="2026-12-13",
+    )
+    beta_rec, _ = vault.upsert_lesson(
+        title="Beta private deployment key rule",
+        trigger="When deploying beta pytest runner",
+        rule="Private beta rule must never leak to other repos.",
+        project_slug="beta",
+        date_str="2026-12-14",
+    )
+
+    # Both keyword query and empty fallback must exclude beta project lesson.
+    for query in ("beta pytest runner", ""):
+        snippet = resolve_hermes_memory_lessons(ws_alpha, query=query, olympus_home=home)
+        assert beta_rec.lesson_id not in snippet
+        assert "Private beta rule" not in snippet
+        assert global_rec.lesson_id in snippet
+
+
+def test_fts5_retired_and_other_project_docs_never_starve_active_recall(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    vault = NyxVault(home)
+
+    active_rec, _ = vault.upsert_lesson(
+        title="Alpha pytest convention",
+        trigger="When testing alpha",
+        rule="Run pytest with -q.",
+        project_slug="alpha",
+        date_str="2026-12-13",
+    )
+    for idx in range(25):
+        rec, _ = vault.upsert_lesson(
+            lesson_id=f"L-20261212-retired-pytest-{idx:02d}",
+            title=f"Retired pytest rule {idx}",
+            trigger="Old pytest pytest pytest trigger",
+            rule="Old pytest pytest pytest rule.",
+            date_str="2026-12-12",
+        )
+        vault.retire_lesson(rec.lesson_id, reason="Obsolete")
+
+    for force_lexical in (False, True):
+        index = NyxIndex(vault, force_lexical=force_lexical)
+        hits = index.search("pytest", kinds=("lesson",), project_slug="alpha", limit=4)
+        assert [h.doc_id for h in hits] == [f"lesson:{active_rec.lesson_id}"]
+
+
+def test_parent_context_dir_symlink_blocked_on_all_read_paths(tmp_path: Path) -> None:
+    outside = tmp_path / "outside-context"
+    (outside / "lessons").mkdir(parents=True)
+    (outside / "projects").mkdir(parents=True)
+    (outside / "projects" / "secret.md").write_text("Secret project info", encoding="utf-8")
+
+    # Populate a valid lesson inside outside/lessons using a throwaway vault
+    outside_home = tmp_path / "outside-home"
+    outside_vault = NyxVault(outside_home)
+    rec, src_path = outside_vault.upsert_lesson(
+        title="Escaped lesson",
+        trigger="Always",
+        rule="Must not be read through symlinked context dir.",
+        date_str="2026-12-13",
+    )
+    (outside / "lessons" / src_path.name).write_text(
+        src_path.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
+    home = tmp_path / "olympus-home"
+    home.mkdir()
+    (home / "context").symlink_to(outside)
+
+    vault = NyxVault(home)
+    with pytest.raises(NyxMemoryError, match="symbolic link"):
+        vault.list_lessons()
+    with pytest.raises(NyxMemoryError, match="symbolic link"):
+        vault.list_project_slugs()
+    with pytest.raises(NyxMemoryError, match="symbolic link"):
+        NyxIndex(vault).status()
+    with pytest.raises(NyxMemoryError, match="symbolic link"):
+        NyxIndex(vault, force_lexical=True).search("Escaped")
+    with pytest.raises(NyxMemoryError, match="symbolic link"):
+        build_recall_bundle(vault, query="")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    assert resolve_hermes_memory_lessons(ws, query="", olympus_home=home) == ""
+    escaped_recall = resolve_hermes_memory_lessons(ws, query="Escaped", olympus_home=home)
+    assert rec.lesson_id not in escaped_recall
+
+
+def test_multiline_yaml_dashes_unquoted_date_and_zeus_partial_update(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    vault = NyxVault(home)
+
+    # P1 #4: Multi-line rule containing standalone '---' round-trips cleanly
+    rec, path = vault.upsert_lesson(
+        title="Prompt delimiter discipline",
+        trigger="When formatting templates",
+        rule="Do not emit:\n---\nin prompt headers.",
+        project_slug="alpha-repo",
+        tags=["prompt"],
+        date_str="2026-12-13",
+    )
+    loaded = vault.get_lesson(rec.lesson_id)
+    assert loaded is not None
+    assert "\n---\n" in loaded.rule
+    assert [item.lesson_id for item in vault.list_lessons(status="active")] == [rec.lesson_id]
+
+    # P2 #1: Hand-edited unquoted retired_at date and scalar tags string parse cleanly
+    hand_edited = (
+        "---\n"
+        f"id: {rec.lesson_id}\n"
+        "title: Hand edited\n"
+        "status: retired\n"
+        "scope: global\n"
+        "project_slug: null\n"
+        "trigger: When editing manually\n"
+        "rule: Stay compatible with unquoted YAML dates.\n"
+        "tags: ci\n"
+        "source: cli\n"
+        "grounding_refs: profile.md\n"
+        "created_at: 2026-12-13\n"
+        "updated_at: 2026-12-13\n"
+        "retired_at: 2026-12-14\n"
+        "retired_reason: Superseded\n"
+        "---\n\n# Hand edited\n"
+    )
+    parsed = parse_lesson_markdown(hand_edited, expected_id=rec.lesson_id)
+    assert parsed.retired_at == "2026-12-14"
+    assert parsed.tags == ["ci"]
+    assert parsed.grounding_refs == ["profile.md"]
+
+    # P2 #2: Zeus partial lesson update preserves title, trigger, project_slug, and tags
+    provider = MockLLMProvider(
+        responses=[
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc-partial",
+                        name="update_global_context",
+                        arguments={
+                            "target": "lesson",
+                            "lesson_id": rec.lesson_id,
+                            "rule": "Never emit raw triple-dash lines in headers.",
+                        },
+                    ),
+                )
+            ),
+            _resp("Partially updated."),
+        ]
+    )
+    service = ZeusService(provider=provider, config=ZeusConfig(olympus_home=home))
+    thread = service.get_or_create_thread()
+    turn = service.send_message("update rule only", thread_id=thread.thread_id)
+    assert "Partially updated." in turn.assistant_message.content
+
+    after = service.memory_vault.get_lesson(rec.lesson_id)
+    assert after is not None
+    assert after.title == "Prompt delimiter discipline"
+    assert after.trigger == "When formatting templates"
+    assert after.scope == "project"
+    assert after.project_slug == "alpha-repo"
+    assert after.tags == ["prompt"]
+    assert after.rule == "Never emit raw triple-dash lines in headers."
+    assert path.is_file()
+

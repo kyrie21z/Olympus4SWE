@@ -1697,25 +1697,47 @@ class ZeusToolkit:
                     "summary": f"Retired Nyx lesson {retired.lesson_id}",
                 }
 
-            rule = str(args.get("rule") or "").strip() or content.strip()
+            existing_lesson = (
+                self._service.memory_vault.get_lesson(lesson_id_raw)
+                if lesson_id_raw is not None
+                else None
+            )
+            rule = (
+                str(args.get("rule") or "").strip()
+                or content.strip()
+                or (existing_lesson.rule if existing_lesson is not None else "")
+            )
             if not rule:
                 return {
                     "ok": False,
                     "error": "Provide 'rule' (or 'content') when adding/updating a lesson.",
                 }
-            title = str(args.get("title") or "").strip() or rule.splitlines()[0][:100]
+            title = (
+                str(args.get("title") or "").strip()
+                or (existing_lesson.title if existing_lesson is not None else "")
+                or rule.splitlines()[0][:100]
+            )
             trigger = (
                 str(args.get("trigger") or "").strip()
+                or (existing_lesson.trigger if existing_lesson is not None else "")
                 or "When handling matching tasks or rulings"
             )
+            has_proj_arg = "project_slug" in args
             raw_proj = str(args.get("project_slug") or "").strip()
             resolved_proj: str | None = None
-            if raw_proj:
-                existing_proj = self._service.store.find_project(raw_proj)
-                resolved_proj = existing_proj.slug if existing_proj is not None else raw_proj
+            if has_proj_arg:
+                if raw_proj:
+                    existing_proj = self._service.store.find_project(raw_proj)
+                    resolved_proj = existing_proj.slug if existing_proj is not None else raw_proj
+            elif existing_lesson is not None:
+                resolved_proj = existing_lesson.project_slug
 
             raw_tags = args.get("tags")
-            tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+            tags = (
+                [str(t) for t in raw_tags]
+                if isinstance(raw_tags, list)
+                else (list(existing_lesson.tags) if existing_lesson is not None else [])
+            )
             raw_refs = args.get("grounding_refs")
             refs = [str(r) for r in raw_refs] if isinstance(raw_refs, list) else []
             body = content.strip() if (args.get("rule") and content.strip()) else ""
@@ -2132,7 +2154,8 @@ class ZeusService:
             )
 
         if (
-            self.memory_vault.lessons_dir.is_dir()
+            not self.memory_vault.context_dir.is_symlink()
+            and self.memory_vault.lessons_dir.is_dir()
             and not self.memory_vault.lessons_dir.is_symlink()
         ):
             recall_parts = [recall_query.strip()] if recall_query.strip() else []
@@ -2442,8 +2465,8 @@ class ZeusService:
                         "reason": reject_reason,
                         "error": (
                             f"auto_resolve rejected ({reject_reason}): grounding_refs must cite "
-                            "profile.md, handoff.md, projects/<slug>.md, or a prior message ID; "
-                            "otherwise call action='escalate_user'."
+                            "profile.md, handoff.md, projects/<slug>.md, lesson:L-YYYYMMDD-<slug>, "
+                            "or a prior message ID; otherwise call action='escalate_user'."
                         ),
                     }
                 enforced, _ = self.store.record_escalation_ruling(

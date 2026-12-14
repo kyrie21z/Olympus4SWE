@@ -262,7 +262,11 @@ def resolve_hermes_memory_lessons(
     """Read-only Nyx lesson recall scoped to (project_slug, global); never writes to disk."""
     home = resolve_olympus_home(olympus_home)
     vault = NyxVault(home)
-    if vault.lessons_dir.is_symlink() or not vault.lessons_dir.is_dir():
+    if (
+        vault.context_dir.is_symlink()
+        or vault.lessons_dir.is_symlink()
+        or not vault.lessons_dir.is_dir()
+    ):
         return ""
 
     project_slug: str | None = None
@@ -287,6 +291,7 @@ def resolve_hermes_memory_lessons(
             include_project=False,
             fallback_recent_lessons=True,
             read_only=True,
+            global_only=(project_slug is None),
         )
         return bundle.rendered_lessons_markdown(max_chars=max(1, max_chars)).strip()
     except (NyxMemoryError, sqlite3.Error, OSError):

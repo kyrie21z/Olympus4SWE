@@ -117,7 +117,7 @@ def parse_lesson_markdown(text: str, *, expected_id: str | None = None) -> Lesso
     lines = stripped.splitlines()
     end_idx: int | None = None
     for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
+        if lines[idx].rstrip("\r") == "---":
             end_idx = idx
             break
     if end_idx is None:
@@ -143,6 +143,25 @@ def parse_lesson_markdown(text: str, *, expected_id: str | None = None) -> Lesso
     if notes_marker in body_text:
         notes_body = body_text.split(notes_marker, 1)[1].strip()
 
+    raw_tags = meta.get("tags")
+    if isinstance(raw_tags, str):
+        parsed_tags = [raw_tags]
+    elif isinstance(raw_tags, list):
+        parsed_tags = [str(item) for item in raw_tags]
+    else:
+        parsed_tags = []
+
+    raw_refs = meta.get("grounding_refs")
+    if isinstance(raw_refs, str):
+        parsed_refs = [raw_refs]
+    elif isinstance(raw_refs, list):
+        parsed_refs = [str(item) for item in raw_refs]
+    else:
+        parsed_refs = []
+
+    raw_retired_at = meta.get("retired_at")
+    parsed_retired_at = str(raw_retired_at) if raw_retired_at is not None else None
+
     try:
         return LessonRecord(
             lesson_id=lesson_id,
@@ -152,12 +171,12 @@ def parse_lesson_markdown(text: str, *, expected_id: str | None = None) -> Lesso
             project_slug=meta.get("project_slug"),
             trigger=str(meta.get("trigger") or ""),
             rule=str(meta.get("rule") or ""),
-            tags=list(meta.get("tags") or []),
+            tags=parsed_tags,
             source=meta.get("source", "cli"),
-            grounding_refs=list(meta.get("grounding_refs") or []),
+            grounding_refs=parsed_refs,
             created_at=str(meta.get("created_at") or today_iso_date()),
             updated_at=str(meta.get("updated_at") or today_iso_date()),
-            retired_at=meta.get("retired_at"),
+            retired_at=parsed_retired_at,
             retired_reason=meta.get("retired_reason"),
             superseded_by=meta.get("superseded_by"),
             body=notes_body,
@@ -217,7 +236,13 @@ class NyxVault:
             raise NyxMemoryError(str(exc)) from exc
 
     def _assert_no_symlinks(self, path: Path) -> None:
-        dirs_to_check = [self.context_dir, self.locks_dir, self.lessons_dir, self.index_dir]
+        dirs_to_check = [
+            self.context_dir,
+            self.projects_dir,
+            self.locks_dir,
+            self.lessons_dir,
+            self.index_dir,
+        ]
         for directory in dirs_to_check:
             if directory.is_symlink():
                 raise NyxMemoryError(
@@ -334,8 +359,7 @@ class NyxVault:
             raise NyxMemoryError(str(exc)) from exc
 
     def list_project_slugs(self) -> list[str]:
-        if self.projects_dir.is_symlink():
-            raise NyxMemoryError(f"Projects directory {self.projects_dir} must not be a symlink.")
+        self._assert_no_symlinks(self.projects_dir)
         if not self.projects_dir.exists():
             return []
         slugs: list[str] = []
@@ -370,9 +394,9 @@ class NyxVault:
         status: LessonStatus | None = "active",
         project_slug: str | None = None,
         include_global: bool = True,
+        global_only: bool = False,
     ) -> list[LessonRecord]:
-        if self.lessons_dir.is_symlink():
-            raise NyxMemoryError(f"Lessons directory {self.lessons_dir} must not be a symlink.")
+        self._assert_no_symlinks(self.lessons_dir)
         if not self.lessons_dir.exists():
             return []
 
@@ -401,7 +425,10 @@ class NyxVault:
                 continue
             if status is not None and record.status != status:
                 continue
-            if normalized_slug is not None:
+            if global_only:
+                if record.scope != "global":
+                    continue
+            elif normalized_slug is not None:
                 if record.scope == "project" and record.project_slug != normalized_slug:
                     continue
                 if record.scope == "global" and not include_global:
@@ -503,6 +530,7 @@ class NyxVault:
                     f"Lesson content length ({len(rendered)} chars) exceeds limit "
                     f"({self.lesson_max_chars} chars) for {resolved_id}."
                 )
+            parse_lesson_markdown(rendered, expected_id=resolved_id)
 
             if existing_raw:
                 prev_path = path.with_name(f"{path.name}.prev")
@@ -562,6 +590,7 @@ class NyxVault:
                 raise NyxMemoryError(f"Cannot retire lesson {resolved_id!r}: {exc}") from exc
 
             rendered = render_lesson_markdown(retired)
+            parse_lesson_markdown(rendered, expected_id=resolved_id)
             prev_path = path.with_name(f"{path.name}.prev")
             if prev_path.is_symlink():
                 raise NyxMemoryError(f"Backup file {prev_path} must not be a symbolic link.")

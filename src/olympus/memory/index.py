@@ -14,6 +14,7 @@ from olympus.core.provisioning_rules import (
     validate_project_slug,
 )
 from olympus.memory.contracts import (
+    INDEX_MAX_LESSONS,
     PROFILE_RECOMMENDED_MAX_CHARS,
     RECALL_DEFAULT_MAX_CHARS,
     MemoryDocumentKind,
@@ -96,6 +97,7 @@ def _unique_query_tokens(query: str, *, max_tokens: int = 24) -> list[str]:
 
 def _collect_vault_documents(vault: NyxVault) -> tuple[list[_IndexedDoc], str]:
     """Read Markdown truth files from NyxVault and compute a deterministic staleness fingerprint."""
+    vault._assert_no_symlinks(vault.context_dir)
     docs: list[_IndexedDoc] = []
     fp_parts: list[str] = []
 
@@ -152,8 +154,8 @@ def _collect_vault_documents(vault: NyxVault) -> tuple[list[_IndexedDoc], str]:
                 )
             )
 
-    # Tier 3: lessons/L-*.md (active & retired; filtering happens at query time)
-    for lesson in vault.list_lessons(status=None):
+    # Tier 3: lessons/L-*.md (active & retired, bounded by INDEX_MAX_LESSONS).
+    for lesson in vault.list_lessons(status=None)[:INDEX_MAX_LESSONS]:
         lpath = vault.lesson_path(lesson.lesson_id)
         if lpath.exists() and lpath.is_file() and not lpath.is_symlink():
             st = lpath.stat()
@@ -212,11 +214,14 @@ def _passes_filters(
     target_project_slug: str | None,
     include_global: bool,
     include_retired: bool,
+    global_only: bool = False,
 ) -> bool:
     if allowed_kinds is not None and kind not in allowed_kinds:
         return False
     if not include_retired and status != "active":
         return False
+    if global_only:
+        return doc_project_slug is None
     if target_project_slug is not None:
         if doc_project_slug is not None and doc_project_slug != target_project_slug:
             return False
@@ -234,6 +239,7 @@ def _lexical_search(
     include_global: bool,
     include_retired: bool,
     limit: int,
+    global_only: bool = False,
 ) -> list[MemorySearchHit]:
     """Deterministic BM25-like pure-Python fallback search (zero disk writes)."""
     query_tokens = _unique_query_tokens(query)
@@ -251,6 +257,7 @@ def _lexical_search(
             target_project_slug=target_project_slug,
             include_global=include_global,
             include_retired=include_retired,
+            global_only=global_only,
         )
     ]
     if not filtered:
@@ -457,26 +464,46 @@ class NyxIndex:
         include_global: bool,
         include_retired: bool,
         limit: int,
+        global_only: bool = False,
     ) -> list[MemorySearchHit]:
         query_tokens = _unique_query_tokens(query)
         if not query_tokens:
             return []
+        if allowed_kinds is not None and not allowed_kinds:
+            return []
         fts_expr = " OR ".join(f'"{tok}"' for tok in query_tokens)
+        where_clauses = ["nyx_fts MATCH ?"]
+        params: list[object] = [fts_expr]
+        if not include_retired:
+            where_clauses.append("d.status = 'active'")
+        if allowed_kinds is not None:
+            sorted_kinds = sorted(allowed_kinds)
+            placeholders = ", ".join("?" for _ in sorted_kinds)
+            where_clauses.append(f"d.kind IN ({placeholders})")
+            params.extend(sorted_kinds)
+        if global_only:
+            where_clauses.append("d.project_slug IS NULL")
+        elif target_project_slug is not None:
+            if include_global:
+                where_clauses.append("(d.project_slug = ? OR d.project_slug IS NULL)")
+            else:
+                where_clauses.append("d.project_slug = ?")
+            params.append(target_project_slug)
+
+        sql = (
+            "SELECT "
+            "d.doc_id, d.kind, d.title, d.path, d.project_slug, d.status, "
+            "d.trigger_text, d.rule_text, d.tags_csv, d.citation, d.snippet, "
+            "bm25(nyx_fts) AS rank_score "
+            "FROM nyx_fts "
+            "JOIN nyx_docs d ON d.doc_id = nyx_fts.doc_id "
+            f"WHERE {' AND '.join(where_clauses)} "
+            "ORDER BY rank_score ASC "
+            "LIMIT ?"
+        )
+        params.append(max(20, limit * 5))
         try:
-            rows = conn.execute(
-                """
-                SELECT
-                    d.doc_id, d.kind, d.title, d.path, d.project_slug, d.status,
-                    d.trigger_text, d.rule_text, d.tags_csv, d.citation, d.snippet,
-                    bm25(nyx_fts) AS rank_score
-                FROM nyx_fts
-                JOIN nyx_docs d ON d.doc_id = nyx_fts.doc_id
-                WHERE nyx_fts MATCH ?
-                ORDER BY rank_score ASC
-                LIMIT ?
-                """,
-                (fts_expr, max(20, limit * 5)),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         except sqlite3.Error:
             return []
 
@@ -494,6 +521,7 @@ class NyxIndex:
                 target_project_slug=target_project_slug,
                 include_global=include_global,
                 include_retired=include_retired,
+                global_only=global_only,
             ):
                 continue
             # SQLite bm25() returns smaller (more negative) values for better matches.
@@ -533,6 +561,7 @@ class NyxIndex:
         include_retired: bool = False,
         limit: int = 5,
         read_only: bool = False,
+        global_only: bool = False,
     ) -> list[MemorySearchHit]:
         """Search Nyx Vault documents with automatic staleness sync and lexical fallback."""
         normalized_slug: str | None = None
@@ -556,6 +585,7 @@ class NyxIndex:
                 include_global=include_global,
                 include_retired=include_retired,
                 limit=limit,
+                global_only=global_only,
             )
 
         # Check whether existing index is fresh.
@@ -578,6 +608,7 @@ class NyxIndex:
                         include_global=include_global,
                         include_retired=include_retired,
                         limit=limit,
+                        global_only=global_only,
                     )
                 finally:
                     conn.close()
@@ -593,6 +624,7 @@ class NyxIndex:
                 include_global=include_global,
                 include_retired=include_retired,
                 limit=limit,
+                global_only=global_only,
             )
 
         rebuilt = self.rebuild()
@@ -608,6 +640,7 @@ class NyxIndex:
                         include_global=include_global,
                         include_retired=include_retired,
                         limit=limit,
+                        global_only=global_only,
                     )
                 finally:
                     conn.close()
@@ -620,10 +653,12 @@ class NyxIndex:
             include_global=include_global,
             include_retired=include_retired,
             limit=limit,
+            global_only=global_only,
         )
 
     def status(self) -> VaultStatus:
         """Return deterministic telemetry about NyxVault storage and local index health."""
+        self.vault._assert_no_symlinks(self.db_path)
         profile_exists = (
             self.vault.profile_path.is_file() and not self.vault.profile_path.is_symlink()
         )
@@ -685,11 +720,13 @@ def build_recall_bundle(
     include_project: bool = True,
     fallback_recent_lessons: bool = True,
     read_only: bool = False,
+    global_only: bool = False,
     index: NyxIndex | None = None,
 ) -> RecallBundle:
     """Assemble a strictly budget-capped Nyx context recall bundle for Zeus/Hermes prompts."""
     if max_chars < 1:
         raise NyxMemoryError("max_chars must be >= 1.")
+    vault._assert_no_symlinks(vault.context_dir)
 
     normalized_slug: str | None = None
     if project_slug is not None and project_slug.strip():
@@ -726,6 +763,7 @@ def build_recall_bundle(
             include_retired=False,
             limit=max(1, max_lessons),
             read_only=read_only,
+            global_only=global_only,
         )
 
     if not hits and fallback_recent_lessons:
@@ -733,6 +771,7 @@ def build_recall_bundle(
             status="active",
             project_slug=normalized_slug,
             include_global=True,
+            global_only=global_only,
         )
         # Prefer project-scoped lessons first (newest-first preserved from list_lessons).
         if normalized_slug is not None:

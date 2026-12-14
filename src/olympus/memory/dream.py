@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from olympus.core.global_contracts import fence_untrusted_data
 from olympus.memory.contracts import (
+    DREAM_ID_RE,
     PROFILE_RECOMMENDED_MAX_CHARS,
     DreamPlan,
     DreamReport,
@@ -19,6 +20,7 @@ from olympus.memory.contracts import (
     NyxMemoryError,
     assert_no_secrets,
     build_lesson_id,
+    redact_secrets,
     today_iso_date,
     utcnow_iso,
 )
@@ -70,7 +72,9 @@ _DREAM_SYSTEM_PROMPT = (
     "(never relative words like today/yesterday/tomorrow).\n"
     "3. Never include secrets, tokens, or private keys.\n"
     "4. Never ask to delete lessons; retire outdated/overturned lessons via lesson_retirements.\n"
-    "5. If rewriting profile_update, keep it strictly <= 2000 characters."
+    "5. If rewriting profile_update, keep it strictly <= 2000 characters.\n"
+    "6. For project_updates, prefer mode='append' unless you were provided the full existing "
+    "project context above."
 )
 
 
@@ -280,8 +284,14 @@ def _extract_json_object(raw_text: str) -> str:
     return cleaned
 
 
-def _validate_dream_plan(plan: DreamPlan, signals: list[DreamSignal]) -> None:
-    """Deterministically enforce FB-xx completeness, budget bounds, and secret-free outputs."""
+def _validate_dream_plan(
+    plan: DreamPlan,
+    signals: list[DreamSignal],
+    *,
+    vault: NyxVault | None = None,
+    date_str: str | None = None,
+) -> None:
+    """Deterministically enforce FB-xx completeness, target validity, budgets, and secret safety."""
     required_fb = {sig.signal_id for sig in signals if sig.requires_fb_triage}
     triaged_fb = {rec.signal_id for rec in plan.feedback_triage}
     missing_fb = sorted(required_fb - triaged_fb)
@@ -289,6 +299,14 @@ def _validate_dream_plan(plan: DreamPlan, signals: list[DreamSignal]) -> None:
         raise NyxMemoryError(
             f"DreamPlan omitted mandatory FB-xx root-cause triage for: {', '.join(missing_fb)}."
         )
+
+    assert_no_secrets(plan.summary, context_label="dream.summary")
+    for rec in plan.feedback_triage:
+        for text in (rec.root_cause, rec.executable_solution, *rec.target_refs):
+            if text:
+                assert_no_secrets(text, context_label=f"dream.feedback_triage[{rec.signal_id}]")
+    for prop in plan.engineering_proposals:
+        assert_no_secrets(prop, context_label="dream.engineering_proposals")
 
     if plan.profile_update is not None:
         assert_no_secrets(plan.profile_update, context_label="dream.profile_update")
@@ -300,14 +318,42 @@ def _validate_dream_plan(plan: DreamPlan, signals: list[DreamSignal]) -> None:
 
     for upd in plan.project_updates:
         assert_no_secrets(upd.content, context_label=f"dream.project_updates[{upd.project_slug}]")
+        if vault is not None:
+            existing_proj = vault.read_project(upd.project_slug)
+            if upd.mode == "append" and existing_proj.strip():
+                projected_len = len(existing_proj.rstrip("\n")) + 2 + len(upd.content.lstrip("\n"))
+            else:
+                projected_len = len(upd.content)
+            if projected_len > vault.context_store.project_max_chars:
+                raise NyxMemoryError(
+                    f"DreamPlan project_updates[{upd.project_slug}] ({projected_len} chars) "
+                    f"exceeds project limit ({vault.context_store.project_max_chars} chars)."
+                )
 
+    today = date_str or today_iso_date()
+    planned_upsert_ids: set[str] = set()
     for op in plan.lesson_upserts:
         for text in (op.title, op.trigger, op.rule, op.body):
             if text:
                 assert_no_secrets(text, context_label="dream.lesson_upserts")
+        planned_upsert_ids.add(op.lesson_id or build_lesson_id(op.title, date_str=today))
+
+    existing_lesson_ids: set[str] | None = None
+    if vault is not None:
+        existing_lesson_ids = {item.lesson_id for item in vault.list_lessons(status=None)}
 
     for ret in plan.lesson_retirements:
         assert_no_secrets(ret.reason, context_label=f"dream.lesson_retirements[{ret.lesson_id}]")
+        if existing_lesson_ids is not None:
+            known_ids = existing_lesson_ids | planned_upsert_ids
+            if ret.lesson_id not in known_ids:
+                raise NyxMemoryError(
+                    f"DreamPlan attempts to retire nonexistent lesson {ret.lesson_id!r}."
+                )
+            if ret.superseded_by and ret.superseded_by not in known_ids:
+                raise NyxMemoryError(
+                    f"DreamPlan references missing superseded_by lesson {ret.superseded_by!r}."
+                )
 
 
 def _build_llm_dream_plan(
@@ -332,12 +378,30 @@ def _build_llm_dream_plan(
         for item in active_lessons
     ]
     signals_payload = [sig.model_dump(mode="json") for sig in signals]
+    referenced_projects = sorted(
+        {sig.project_slug for sig in signals if sig.project_slug}
+    )
+    project_contexts: dict[str, str] = {}
+    for slug in referenced_projects[:10]:
+        proj_text = vault.read_project(slug, max_chars=2_000).strip()
+        if proj_text:
+            project_contexts[slug] = proj_text
 
-    user_prompt = "\n\n".join(
+    prompt_sections = [
+        f"Today UTC date: {today_iso_date()}",
+        "## Current profile.md\n"
+        + fence_untrusted_data("profile.md", profile_text or "(empty)"),
+    ]
+    if project_contexts:
+        prompt_sections.append(
+            "## Referenced Project Contexts\n"
+            + fence_untrusted_data(
+                "project_contexts",
+                json.dumps(project_contexts, ensure_ascii=False, indent=2),
+            )
+        )
+    prompt_sections.extend(
         [
-            f"Today UTC date: {today_iso_date()}",
-            "## Current profile.md\n"
-            + fence_untrusted_data("profile.md", profile_text or "(empty)"),
             "## Active Nyx Lessons\n"
             + fence_untrusted_data(
                 "active_lessons",
@@ -350,6 +414,7 @@ def _build_llm_dream_plan(
             ),
         ]
     )
+    user_prompt = "\n\n".join(prompt_sections)
     response = provider.complete(
         messages=[
             ChatMessage(role="system", content=_DREAM_SYSTEM_PROMPT),
@@ -366,18 +431,50 @@ def _build_llm_dream_plan(
         raise NyxMemoryError(f"LLM returned invalid DreamPlan JSON: {exc}") from exc
 
 
+def _sanitize_report_for_disk(report: DreamReport) -> DreamReport:
+    """Ensure persisted DreamReport audit files never write raw secret credentials to disk."""
+    safe_triage = [
+        rec.model_copy(
+            update={
+                "root_cause": redact_secrets(rec.root_cause),
+                "executable_solution": redact_secrets(rec.executable_solution),
+                "target_refs": [redact_secrets(r) for r in rec.target_refs],
+            }
+        )
+        for rec in report.feedback_triage
+    ]
+    safe_proposals = [redact_secrets(p) for p in report.engineering_proposals]
+    return report.model_copy(
+        update={
+            "feedback_triage": safe_triage,
+            "engineering_proposals": safe_proposals,
+            "rollback_reason": (
+                redact_secrets(report.rollback_reason)
+                if report.rollback_reason is not None
+                else None
+            ),
+            "summary": redact_secrets(report.summary),
+        }
+    )
+
+
 def persist_dream_report(vault: NyxVault, report: DreamReport) -> Path:
-    """Atomically save a DreamReport audit file under .dream/runs/<dream_id>.json."""
+    """Atomically save a sanitized DreamReport audit file under .dream/runs/<dream_id>.json."""
+    if not DREAM_ID_RE.match(report.dream_id):
+        raise NyxMemoryError(f"Invalid dream_id {report.dream_id!r}.")
     target = vault.dream_runs_dir / f"{report.dream_id}.json"
+    if target.parent != vault.dream_runs_dir:
+        raise NyxMemoryError(f"Invalid dream report path for {report.dream_id!r}.")
     with vault._document_lock(target):
         vault._assert_no_symlinks(target)
         vault.dream_runs_dir.mkdir(parents=True, exist_ok=True)
         vault._assert_no_symlinks(target)
-        final_report = report.model_copy(update={"report_path": str(target)})
-        vault._atomic_write_text(
-            target,
-            json.dumps(final_report.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+        sanitized = _sanitize_report_for_disk(report).model_copy(
+            update={"report_path": str(target)}
         )
+        rendered = json.dumps(sanitized.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        assert_no_secrets(rendered, context_label=f".dream/runs/{report.dream_id}.json")
+        vault._atomic_write_text(target, rendered + "\n")
         return target
 
 
@@ -423,13 +520,36 @@ class NyxDreamer:
         dry_run: bool = False,
         date_str: str | None = None,
     ) -> DreamReport:
-        """Execute one transactional Nyx Dream consolidation run."""
+        """Execute one mutex-serialized, transactional Nyx Dream consolidation run."""
+        lock_target = self.vault.dream_dir / "dream.lock"
+        with self.vault._document_lock(lock_target):
+            return self._run_locked(
+                lookback_days=lookback_days,
+                since_iso=since_iso,
+                ignore_watermark=ignore_watermark,
+                max_signals=max_signals,
+                dry_run=dry_run,
+                date_str=date_str,
+            )
+
+    def _run_locked(
+        self,
+        *,
+        lookback_days: int,
+        since_iso: str | None,
+        ignore_watermark: bool,
+        max_signals: int,
+        dry_run: bool,
+        date_str: str | None,
+    ) -> DreamReport:
         dream_id = f"dream-{uuid4().hex[:12]}"
         started_at = utcnow_iso()
         today = date_str or today_iso_date()
         mode: str = "llm_assisted" if self.provider is not None else "deterministic"
 
-        snapshot = capture_vault_snapshot(self.vault)
+        # Capture harvest watermark BEFORE reading SQLite so signals arriving during
+        # LLM inference or apply are never skipped on the next run.
+        harvest_started_at = utcnow_iso()
         signals = harvest_dream_signals(
             self.vault,
             lookback_days=lookback_days,
@@ -439,18 +559,19 @@ class NyxDreamer:
         )
         fb_count = sum(1 for sig in signals if sig.requires_fb_triage)
         override_ids = [sig.override_id for sig in signals if sig.override_id]
+        has_deferred_sqlite_signals = mode == "deterministic" and any(
+            sig.kind in ("user_feedback", "approval_rejection", "escalation_user_ruling")
+            for sig in signals
+        )
 
         try:
             if self.provider is not None and signals:
                 plan = _build_llm_dream_plan(self.vault, signals, self.provider)
             else:
                 plan = build_deterministic_dream_plan(self.vault, signals, date_str=today)
-            _validate_dream_plan(plan, signals)
+            _validate_dream_plan(plan, signals, vault=self.vault, date_str=today)
         except NyxMemoryError as exc:
-            current_check = verify_vault(
-                self.vault,
-                baseline_lesson_ids=snapshot.lesson_ids,
-            )
+            current_check = verify_vault(self.vault)
             report = DreamReport(
                 dream_id=dream_id,
                 status="rolled_back",
@@ -461,8 +582,8 @@ class NyxDreamer:
                 signals_harvested=len(signals),
                 fb_signals_count=fb_count,
                 verification=current_check,
-                rollback_reason=str(exc),
-                summary=f"Dream plan rejected before write: {exc}",
+                rollback_reason=redact_secrets(str(exc)),
+                summary=redact_secrets(f"Dream plan rejected before write: {exc}"),
             )
             if not dry_run:
                 saved = persist_dream_report(self.vault, report)
@@ -470,7 +591,7 @@ class NyxDreamer:
             return report
 
         if dry_run:
-            check = verify_vault(self.vault, baseline_lesson_ids=snapshot.lesson_ids)
+            check = verify_vault(self.vault)
             return DreamReport(
                 dream_id=dream_id,
                 status="dry_run",
@@ -494,6 +615,8 @@ class NyxDreamer:
                 summary=plan.summary or "Dry-run dream plan validated with zero disk writes.",
             )
 
+        # Capture Vault snapshot AFTER slow LLM synthesis, immediately before local apply.
+        snapshot = capture_vault_snapshot(self.vault)
         upserted_ids: list[str] = []
         retired_ids: list[str] = []
         updated_projects: list[str] = []
@@ -559,8 +682,10 @@ class NyxDreamer:
                     feedback_triage=plan.feedback_triage,
                     engineering_proposals=plan.engineering_proposals,
                     verification=verification,
-                    rollback_reason=reason,
-                    summary=f"Verification failed and vault was rolled back: {reason}",
+                    rollback_reason=redact_secrets(reason),
+                    summary=redact_secrets(
+                        f"Verification failed and vault was rolled back: {reason}"
+                    ),
                 )
                 saved = persist_dream_report(self.vault, report)
                 return report.model_copy(update={"report_path": str(saved)})
@@ -581,8 +706,8 @@ class NyxDreamer:
                 feedback_triage=plan.feedback_triage,
                 engineering_proposals=plan.engineering_proposals,
                 verification=post_restore,
-                rollback_reason=str(exc),
-                summary=f"Exception during dream apply; vault rolled back: {exc}",
+                rollback_reason=redact_secrets(str(exc)),
+                summary=redact_secrets(f"Exception during dream apply; vault rolled back: {exc}"),
             )
             saved = persist_dream_report(self.vault, report)
             return report.model_copy(update={"report_path": str(saved)})
@@ -594,13 +719,16 @@ class NyxDreamer:
         )
         finished_at = utcnow_iso()
         prev_state = load_dream_state(self.vault)
-        prev_state.update(
-            {
-                "last_dream_id": dream_id,
-                "last_harvest_at": finished_at,
-                "last_status": "applied" if has_changes else "no_changes",
-            }
-        )
+        state_updates: dict[str, object] = {
+            "last_dream_id": dream_id,
+            "last_status": "applied" if has_changes else "no_changes",
+        }
+        # Only advance SQLite harvest watermark when non-override signals were actually
+        # consolidated (never advance past deferred --no-llm FB-xx signals), and always
+        # anchor to harvest_started_at (never finished_at) to avoid losing in-flight events.
+        if not has_deferred_sqlite_signals:
+            state_updates["last_harvest_at"] = harvest_started_at
+        prev_state.update(state_updates)
         save_dream_state(self.vault, prev_state)
         self.index.rebuild()
 

@@ -1,6 +1,7 @@
 """Nyx: Olympus4SWE local-first Context & Memory subsystem."""
 
 from olympus.memory.contracts import (
+    DREAM_ID_RE,
     INDEX_MAX_LESSONS,
     ISO_DATE_RE,
     LESSON_ID_RE,
@@ -34,6 +35,7 @@ from olympus.memory.contracts import (
     ZeusRulingOverride,
     assert_no_secrets,
     build_lesson_id,
+    redact_secrets,
     slugify_lesson_topic,
     today_iso_date,
     utcnow_iso,
@@ -65,6 +67,7 @@ from olympus.memory.verify import (
 )
 
 __all__ = [
+    "DREAM_ID_RE",
     "DreamPlan",
     "DreamReport",
     "DreamRunStatus",
@@ -111,6 +114,7 @@ __all__ = [
     "load_dream_state",
     "parse_lesson_markdown",
     "persist_dream_report",
+    "redact_secrets",
     "render_lesson_markdown",
     "restore_vault_snapshot",
     "save_dream_state",

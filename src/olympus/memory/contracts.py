@@ -43,6 +43,7 @@ RECALL_DEFAULT_MAX_CHARS = 1_800
 INDEX_MAX_LESSONS = 500
 
 LESSON_ID_RE = re.compile(r"^L-\d{8}-[a-z0-9][a-z0-9-]{1,62}$")
+DREAM_ID_RE = re.compile(r"^dream-[a-z0-9][a-z0-9-]{1,62}$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 
@@ -97,6 +98,16 @@ def assert_no_secrets(text: str, *, context_label: str = "memory") -> None:
                 f"Blocked write to {context_label}: detected potential secret ({rule_name}). "
                 "Remove credentials or tokens before persisting to Nyx context."
             )
+
+
+def redact_secrets(text: str) -> str:
+    """Deterministically redact high-confidence secret credentials from untrusted/log text."""
+    if not text:
+        return text
+    sanitized = text
+    for _, pattern in _SECRET_PATTERNS:
+        sanitized = pattern.sub("[REDACTED_SECRET]", sanitized)
+    return sanitized
 
 
 def validate_lesson_id(lesson_id: str) -> str:
@@ -519,3 +530,13 @@ class DreamReport(StrictModel):
     rollback_reason: str | None = None
     summary: str = ""
     report_path: str | None = None
+
+    @field_validator("dream_id")
+    @classmethod
+    def _validate_dream_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not DREAM_ID_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid dream_id {value!r}; expected format 'dream-<alnum-slug>'."
+            )
+        return cleaned

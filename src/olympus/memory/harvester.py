@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from olympus.core.global_store import open_sqlite_readonly
-from olympus.memory.contracts import DreamSignal, NyxMemoryError, utcnow_iso
+from olympus.memory.contracts import (
+    DreamSignal,
+    NyxMemoryError,
+    redact_secrets,
+    utcnow_iso,
+)
 from olympus.memory.vault import NyxVault
 
 _USER_FEEDBACK_CUE_RE = re.compile(
@@ -90,7 +95,8 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
 
 
 def _compact_text(text: str, *, max_chars: int = 420) -> str:
-    compact = " ".join(line.strip() for line in text.splitlines() if line.strip())
+    sanitized = redact_secrets(text)
+    compact = " ".join(line.strip() for line in sanitized.splitlines() if line.strip())
     if len(compact) > max_chars:
         return compact[: max_chars - 3].rstrip() + "..."
     return compact
@@ -180,7 +186,7 @@ def _harvest_global_db(
                                 f"Escalation {esc_id} ({question}) suggested rule: {suggestion}"
                             ),
                             "grounding_refs": refs,
-                            "preferred_rule": suggestion[:600],
+                            "preferred_rule": redact_secrets(suggestion)[:600],
                             "created_at": updated_at or utcnow_iso(),
                         }
                     )
@@ -374,7 +380,7 @@ def harvest_dream_signals(
                 "source_ref": f"override:{ovr.override_id}",
                 "summary": _compact_text(detail, max_chars=450),
                 "grounding_refs": list(ovr.original_grounding_refs),
-                "preferred_rule": ovr.preferred_rule,
+                "preferred_rule": redact_secrets(ovr.preferred_rule),
                 "override_id": ovr.override_id,
                 "created_at": ovr.created_at,
             }

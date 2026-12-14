@@ -506,3 +506,238 @@ def test_memory_phase2_cli_end_to_end(tmp_path: Path) -> None:
     )
     assert res_strict.exit_code == 1
     assert json.loads(res_strict.output)["passed"] is False
+
+
+# ---- 6. Round-1 Review Regression Tests (P1 #1-#4 & P2) -------------------
+
+
+def test_rollback_preserves_non_lesson_md_handoff_and_restores_prev_backups(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    home = tmp_path / "olympus-home"
+    vault = NyxVault(home)
+    vault.write_profile("Profile v1")
+    vault.write_profile("Profile v2")
+    vault.write_handoff("Live Zeus handoff v1")
+    rec, lesson_path = vault.upsert_lesson(
+        title="Existing lesson",
+        trigger="When reviewing",
+        rule="Rule v1.",
+        date_str="2026-12-12",
+    )
+    readme_path = vault.lessons_dir / "README.md"
+    readme_path.write_text("# Custom user notes\n", encoding="utf-8")
+
+    profile_prev_path = vault.profile_path.with_name("profile.md.prev")
+    assert profile_prev_path.read_text(encoding="utf-8") == "Profile v1"
+
+    vault.record_ruling_override(
+        escalation_id="esc-rb-1",
+        user_reason="Trigger apply then fail mid-transaction.",
+        original_grounding_refs=[rec.citation],
+    )
+
+    # Simulate an exception AFTER profile + new lesson + .prev were mutated during apply.
+    orig_retire = vault.retire_lesson
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        # Also simulate concurrent Zeus update to handoff.md during Dream run
+        vault.write_handoff("Live Zeus handoff v2")
+        raise OSError("Simulated mid-apply disk error")
+
+    monkeypatch.setattr(vault, "retire_lesson", _boom)
+
+    provider = MockLLMProvider(
+        responses=[
+            _llm_json(
+                {
+                    "summary": "Mutate profile, upsert lesson, then fail on retire.",
+                    "feedback_triage": [
+                        {
+                            "signal_id": "FB-01",
+                            "root_cause": "Rule v1 outdated.",
+                            "executable_solution": "When reviewing -> Apply Rule v2.",
+                            "triage": "memory_update",
+                            "target_refs": ["profile.md", rec.citation],
+                        }
+                    ],
+                    "profile_update": "Profile v3 dirty",
+                    "lesson_upserts": [
+                        {
+                            "lesson_id": rec.lesson_id,
+                            "title": "Existing lesson",
+                            "trigger": "When reviewing",
+                            "rule": "Rule v2 dirty.",
+                        }
+                    ],
+                    "lesson_retirements": [
+                        {
+                            "lesson_id": rec.lesson_id,
+                            "reason": "Triggers simulated failure.",
+                        }
+                    ],
+                }
+            )
+        ]
+    )
+    res = NyxDreamer(vault, provider=provider).run(date_str="2026-12-13")
+    monkeypatch.setattr(vault, "retire_lesson", orig_retire)
+
+    assert res.status == "rolled_back"
+    # Non-L-* user file and concurrent handoff.md update must survive rollback intact
+    assert readme_path.is_file()
+    assert readme_path.read_text(encoding="utf-8") == "# Custom user notes\n"
+    assert vault.read_handoff() == "Live Zeus handoff v2"
+    # Profile, its original .prev backup, and lesson + absence of dirty .prev are restored
+    assert vault.read_profile() == "Profile v2"
+    assert profile_prev_path.read_text(encoding="utf-8") == "Profile v1"
+    restored_lesson = vault.get_lesson(rec.lesson_id)
+    assert restored_lesson is not None and restored_lesson.rule == "Rule v1."
+    assert not lesson_path.with_name(f"{lesson_path.name}.prev").exists()
+
+
+def test_verify_vault_catches_dangling_symlinks_index_symlink_and_bidirectional_drift(
+    tmp_path: Path,
+) -> None:
+    # 1. Dangling symlink on profile.md must be flagged as symlink_violation
+    vault_dangling = NyxVault(tmp_path / "home-dangling")
+    vault_dangling.context_dir.mkdir(parents=True, exist_ok=True)
+    vault_dangling.profile_path.symlink_to(tmp_path / "does-not-exist.md")
+    rep_dangling = verify_vault(vault_dangling)
+    assert rep_dangling.passed is False
+    assert any(e.code == "symlink_violation" for e in rep_dangling.errors)
+
+    # 2. Symlinked INDEX.md pointing to binary/unreadable external file must not crash or follow
+    vault_idx = NyxVault(tmp_path / "home-idx-sym")
+    vault_idx.upsert_lesson(
+        title="Foo",
+        trigger="When A",
+        rule="Do A.",
+        lesson_id="L-20261213-foo",
+        date_str="2026-12-13",
+    )
+    bad_bin = tmp_path / "binary.dat"
+    bad_bin.write_bytes(b"\xff\xfe\x00\x01")
+    vault_idx.lessons_index_path.unlink()
+    vault_idx.lessons_index_path.symlink_to(bad_bin)
+    rep_idx_sym = verify_vault(vault_idx)
+    assert rep_idx_sym.passed is False
+    assert any(e.code == "symlink_violation" for e in rep_idx_sym.errors)
+
+    # 3. Exact bidirectional INDEX.md check catches prefix collision & stale retired entry
+    vault_drift = NyxVault(tmp_path / "home-drift")
+    vault_drift.upsert_lesson(
+        title="Foo",
+        trigger="When A",
+        rule="Do A.",
+        lesson_id="L-20261213-foo",
+        date_str="2026-12-13",
+    )
+    vault_drift.upsert_lesson(
+        title="Foobar",
+        trigger="When B",
+        rule="Do B.",
+        lesson_id="L-20261213-foobar",
+        date_str="2026-12-13",
+    )
+    vault_drift.upsert_lesson(
+        title="Retired item",
+        trigger="When C",
+        rule="Do C.",
+        lesson_id="L-20261213-retired-item",
+        date_str="2026-12-13",
+    )
+    vault_drift.retire_lesson("L-20261213-retired-item", reason="Old rule")
+    # Hand-craft stale INDEX.md listing foobar + retired-item, omitting foo
+    vault_drift.lessons_index_path.write_text(
+        "# Nyx Lessons Index\n\n## Active Lessons\n\n"
+        "- [`L-20261213-foobar`](L-20261213-foobar.md) (global) **Foobar**\n"
+        "- [`L-20261213-retired-item`](L-20261213-retired-item.md) (global) **Retired**\n",
+        encoding="utf-8",
+    )
+    rep_drift = verify_vault(vault_drift)
+    assert rep_drift.passed is False
+    stale_msgs = [e.message for e in rep_drift.errors if e.code == "stale_lessons_index"]
+    assert any("L-20261213-foo" in m for m in stale_msgs)
+    assert any("L-20261213-retired-item" in m for m in stale_msgs)
+
+
+def test_dream_sanitizes_secrets_in_reports_and_blocks_override_ref_secrets(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "olympus-home"
+    gstore = GlobalStore(home / "global.db")
+    thread = gstore.get_or_create_zeus_thread()
+    raw_secret = "sk-proj-AAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    gstore.append_zeus_message(
+        thread_id=thread.thread_id,
+        role="user",
+        content=f"以后不要硬编码 {raw_secret} 在代码里。",
+    )
+
+    vault = NyxVault(home)
+    report = NyxDreamer(vault, provider=None).run(date_str="2026-12-13")
+    assert report.report_path is not None
+    saved_text = Path(report.report_path).read_text(encoding="utf-8")
+    assert raw_secret not in saved_text
+    assert "[REDACTED_SECRET]" in saved_text
+
+    # record_ruling_override must reject secret in grounding_refs
+    import pytest
+
+    from olympus.memory import MemorySecretLeakError
+
+    with pytest.raises(MemorySecretLeakError):
+        vault.record_ruling_override(
+            escalation_id="esc-sec-1",
+            user_reason="Bad ruling",
+            original_grounding_refs=[f"user_message:{raw_secret}"],
+        )
+
+
+def test_deterministic_dream_does_not_advance_watermark_past_deferred_fb_signals(
+    tmp_path: Path,
+) -> None:
+    from olympus.memory import load_dream_state
+
+    home = tmp_path / "olympus-home"
+    gstore = GlobalStore(home / "global.db")
+    thread = gstore.get_or_create_zeus_thread()
+    gstore.append_zeus_message(
+        thread_id=thread.thread_id,
+        role="user",
+        content="以后回复请保持简短，不要长篇大论。",
+    )
+
+    vault = NyxVault(home)
+    # Deterministic run defers user_feedback to LLM and must NOT advance last_harvest_at
+    det = NyxDreamer(vault, provider=None).run(date_str="2026-12-13")
+    assert det.fb_signals_count == 1
+    assert "last_harvest_at" not in load_dream_state(vault)
+
+    # Subsequent LLM-assisted run still harvests FB-01 and advances watermark
+    llm = MockLLMProvider(
+        responses=[
+            _llm_json(
+                {
+                    "summary": "Captured conciseness preference.",
+                    "feedback_triage": [
+                        {
+                            "signal_id": "FB-01",
+                            "root_cause": "Replies were too verbose.",
+                            "executable_solution": "When replying -> Keep responses concise.",
+                            "triage": "memory_update",
+                            "target_refs": ["profile.md"],
+                        }
+                    ],
+                    "profile_update": "- Keep responses concise (2026-12-13).",
+                }
+            )
+        ]
+    )
+    applied = NyxDreamer(vault, provider=llm).run(date_str="2026-12-13")
+    assert applied.status == "applied"
+    assert applied.fb_signals_count == 1
+    state = load_dream_state(vault)
+    assert "last_harvest_at" in state
+    assert str(state["last_harvest_at"]) <= applied.finished_at

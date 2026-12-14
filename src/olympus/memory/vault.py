@@ -702,7 +702,14 @@ class NyxVault:
         original_grounding_refs: Sequence[str] = (),
     ) -> tuple[ZeusRulingOverride, Path]:
         """Atomically persist a user override of a Zeus ruling to overrides.jsonl."""
-        for text in (user_reason, preferred_rule, original_ruling):
+        for text in (
+            escalation_id,
+            user_reason,
+            preferred_rule,
+            original_resolution_source or "",
+            original_ruling,
+            *(str(ref) for ref in original_grounding_refs),
+        ):
             if text:
                 assert_no_secrets(text, context_label="overrides.jsonl")
 

@@ -507,7 +507,17 @@ def test_grep_regex_blocks_redos_nested_quantifiers_and_backreferences(tmp_path:
     _, vault, _ = _seed_transcripts_and_memory(tmp_path)
     vault.write_project("alpha", "a" * 45 + "!")
 
-    for unsafe in (r"(a+)+b", r"(\S+\s*)+ERROR", r"(a|aa)+b", r"(foo)\1", r"(?=abc)foo"):
+    for unsafe in (
+        r"(a+)+b",
+        r"(\S+\s*)+ERROR",
+        r"(a|aa)+b",
+        r"(foo)\1",
+        r"(?=abc)foo",
+        r"(?>(a+)+b)",
+        r"(?>(a|aa)+b)",
+        r"(foo)(?>\1)",
+        r"(?>(?=abc)foo)",
+    ):
         with pytest.raises(NyxMemoryError, match="Unsafe regex rejected"):
             hybrid_search(vault, unsafe, sources=("memory",), modes=("grep",), regex=True)
 

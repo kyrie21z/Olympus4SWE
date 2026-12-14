@@ -666,18 +666,38 @@ def _assert_safe_regex_ast(
     *,
     in_repeat: bool = False,
 ) -> None:
-    """Reject ReDoS-prone regex constructs (nested quantifiers, backreferences, lookarounds)."""
+    """Fail-closed regex AST validator blocking ReDoS, backreferences, and unknown opcodes."""
     repeat_ops = {sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT}
     if hasattr(sre_parse, "POSSESSIVE_REPEAT"):
         repeat_ops.add(sre_parse.POSSESSIVE_REPEAT)
     forbidden_ops = {sre_parse.GROUPREF, sre_parse.GROUPREF_EXISTS}
     assert_ops = {sre_parse.ASSERT, sre_parse.ASSERT_NOT}
+    atomic_op = getattr(sre_parse, "ATOMIC_GROUP", None)
+    safe_leaf_ops = {
+        getattr(sre_parse, name)
+        for name in (
+            "LITERAL",
+            "NOT_LITERAL",
+            "ANY",
+            "ANY_ALL",
+            "IN",
+            "AT",
+            "CATEGORY",
+            "RANGE",
+            "NEGATE",
+            "FAILURE",
+            "SUCCESS",
+        )
+        if hasattr(sre_parse, name)
+    }
 
     for op, av in nodes:
         if op in forbidden_ops:
             raise NyxMemoryError("Unsafe regex rejected: backreferences are not permitted.")
         if op in assert_ops:
             raise NyxMemoryError("Unsafe regex rejected: lookahead/lookbehind assertions disabled.")
+        if atomic_op is not None and op == atomic_op:
+            raise NyxMemoryError("Unsafe regex rejected: atomic groups are not permitted.")
         if op in repeat_ops:
             _min_c, max_c, sub = av
             is_variable = max_c == sre_parse.MAXREPEAT or max_c > 1
@@ -696,6 +716,8 @@ def _assert_safe_regex_ast(
                 )
             for branch in branches:
                 _assert_safe_regex_ast(branch, sre_parse, in_repeat=in_repeat)
+        elif op not in safe_leaf_ops:
+            raise NyxMemoryError(f"Unsafe regex rejected: unsupported regex construct ({op}).")
 
 
 def _compile_safe_regex(pattern: str) -> re.Pattern[str]:

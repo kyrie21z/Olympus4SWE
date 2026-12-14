@@ -26,11 +26,151 @@ from olympus.memory.contracts import (
 )
 from olympus.memory.vault import NyxVault
 
-_ASCII_WORD_RE = re.compile(r"[a-z0-9][a-z0-9_/-]{0,47}")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_/-]{0,47}")
 _ASCII_SUBTOKEN_SPLIT_RE = re.compile(r"[_/-]+")
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|[0-9]+")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
+
+STOPWORDS: frozenset[str] = frozenset(
+    {
+        # English function / question words
+        "a",
+        "about",
+        "after",
+        "all",
+        "am",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "being",
+        "but",
+        "by",
+        "can",
+        "check",
+        "could",
+        "create",
+        "did",
+        "do",
+        "does",
+        "doing",
+        "done",
+        "for",
+        "from",
+        "get",
+        "had",
+        "has",
+        "have",
+        "help",
+        "here",
+        "how",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "just",
+        "make",
+        "me",
+        "more",
+        "my",
+        "new",
+        "not",
+        "now",
+        "of",
+        "on",
+        "or",
+        "our",
+        "out",
+        "page",
+        "please",
+        "run",
+        "should",
+        "so",
+        "some",
+        "still",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "today",
+        "up",
+        "use",
+        "used",
+        "using",
+        "was",
+        "way",
+        "ways",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+        # Chinese function / question words
+        "一个",
+        "一下",
+        "一些",
+        "以及",
+        "可以",
+        "我们",
+        "你们",
+        "他们",
+        "什么",
+        "怎么",
+        "如何",
+        "为什么",
+        "需要",
+        "这个",
+        "那个",
+        "这些",
+        "那些",
+        "帮我",
+        "给我",
+        "今天",
+        "现在",
+        "进行",
+        "通过",
+        "使用",
+        "关于",
+        "已经",
+        "没有",
+        "不是",
+        "还是",
+        "或者",
+        "如果",
+        "因为",
+        "所以",
+        "时候",
+        "哪些",
+        "是否",
+        "应该",
+        "怎样",
+        "请问",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -53,13 +193,13 @@ def tokenize_for_index(text: str) -> list[str]:
     """Tokenize mixed English + CJK text into FTS5-safe lowercase terms."""
     if not text:
         return []
-    lowered = text.lower()
     tokens: list[str] = []
 
-    for match in _ASCII_WORD_RE.finditer(lowered):
-        raw = match.group(0).strip("_-/")
-        if not raw:
+    for match in _ASCII_WORD_RE.finditer(text):
+        raw_orig = match.group(0).strip("_-/")
+        if not raw_orig:
             continue
+        raw = raw_orig.lower()
         # Keep pure alphanumeric/underscore token for FTS5 safety.
         safe_full = re.sub(r"[^a-z0-9_]", "_", raw).strip("_")
         if safe_full:
@@ -67,27 +207,34 @@ def tokenize_for_index(text: str) -> list[str]:
         parts = [p for p in _ASCII_SUBTOKEN_SPLIT_RE.split(raw) if len(p) >= 2]
         if len(parts) > 1:
             tokens.extend(parts)
+        # Split camelCase / PascalCase code identifiers
+        # (e.g. WalletController -> wallet, controller)
+        camel_parts = [p.lower() for p in _CAMEL_SPLIT_RE.findall(raw_orig) if len(p) >= 2]
+        if len(camel_parts) > 1:
+            for cp in camel_parts:
+                if cp != safe_full and cp not in parts:
+                    tokens.append(cp)
 
-    for match in _CJK_RUN_RE.finditer(lowered):
+    for match in _CJK_RUN_RE.finditer(text):
         run = match.group(0)
         if len(run) == 1:
             tokens.append(run)
             continue
         for idx in range(len(run) - 1):
             tokens.append(run[idx : idx + 2])
-        for ch in run:
-            tokens.append(ch)
 
     return tokens
 
 
-def _unique_query_tokens(query: str, *, max_tokens: int = 24) -> list[str]:
+def _unique_query_tokens(query: str, *, max_tokens: int = 64) -> list[str]:
+    raw_tokens = tokenize_for_index(query)
+    filtered = [tok for tok in raw_tokens if tok not in STOPWORDS]
+    candidates = filtered if filtered else raw_tokens
     seen: set[str] = set()
     ordered: list[str] = []
-    # Prefer longer tokens (bigrams and multi-char ASCII words) ahead of single CJK chars.
-    raw_tokens = tokenize_for_index(query)
-    raw_tokens.sort(key=lambda t: (-len(t), t))
-    for tok in raw_tokens:
+    # Prefer longer tokens (multi-char ASCII identifiers and CJK bigrams) ahead of 1-char terms.
+    candidates.sort(key=lambda t: (-len(t), t))
+    for tok in candidates:
         if tok not in seen:
             seen.add(tok)
             ordered.append(tok)

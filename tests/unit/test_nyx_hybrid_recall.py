@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from olympus.memory import (
     NyxMemoryError,
     NyxVault,
     build_gated_recall_bundle,
+    has_retrospective_cue,
     hybrid_search,
 )
 from olympus.providers.types import LLMResponse, MockLLMProvider, ToolCall, UsageStats
@@ -668,3 +670,139 @@ def test_zeus_recall_memory_fences_untrusted_hits_and_l1_ignores_stopwords(
     assert fenced.startswith('<untrusted_data source="nyx_recall:transcripts:')
     assert "<\\/untrusted_data>" in fenced
     assert "</untrusted_data>" in fenced.splitlines()[-1]
+
+
+def test_transcript_fts5_index_recalls_beyond_300_rows_and_invalidates_on_append(
+    tmp_path: Path,
+) -> None:
+    """Eval-exposed Bug #1/#2: historical transcripts beyond 300 rows must remain searchable."""
+    home = tmp_path / ".olympus"
+    home.mkdir()
+    vault = NyxVault(home)
+    gstore = GlobalStore(home / "global.db")
+    zthread = gstore.get_or_create_zeus_thread()
+
+    # Insert an early needle followed by 420 newer noise messages (> old 150-row cap)
+    gstore.append_zeus_message(
+        thread_id=zthread.thread_id,
+        role="assistant",
+        content="Historical anchor: WalletController uses Promise.allSettled for batch retries.",
+    )
+    conn = sqlite3.connect(home / "global.db")
+    try:
+        conn.executemany(
+            "INSERT INTO zeus_messages(message_id, thread_id, seq, role, content, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"noise_{i:04d}",
+                    zthread.thread_id,
+                    i + 10,
+                    "user",
+                    f"Routine telemetry ping #{i} with no anchor.",
+                    f"2026-12-02T00:{i // 60:02d}:{i % 60:02d}Z",
+                )
+                for i in range(420)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    fts_hits = hybrid_search(
+        vault,
+        "How does WalletController handle Promise.allSettled?",
+        sources=("transcripts",),
+        modes=("fts5",),
+        limit=5,
+    )
+    assert fts_hits
+    assert "WalletController" in fts_hits[0].snippet
+
+    grep_hits = hybrid_search(
+        vault,
+        "WalletController Promise.allSettled?",
+        sources=("transcripts",),
+        modes=("grep",),
+        limit=5,
+    )
+    assert grep_hits
+    assert "WalletController" in grep_hits[0].snippet
+
+    # Appending a fresh message must invalidate the disposable transcript cache automatically
+    gstore.append_zeus_message(
+        thread_id=zthread.thread_id,
+        role="user",
+        content="Freshly appended rule: ZINC_FRESH_NEEDLE_7788 uses immutable mode.",
+    )
+    fresh_hits = hybrid_search(
+        vault,
+        "ZINC_FRESH_NEEDLE_7788",
+        sources=("transcripts",),
+        modes=("fts5", "grep"),
+        limit=5,
+    )
+    assert fresh_hits
+    assert "ZINC_FRESH_NEEDLE_7788" in fresh_hits[0].snippet
+
+
+def test_chinese_non_regex_grep_and_empty_vault_regex_fail_closed(tmp_path: Path) -> None:
+    """Eval-exposed Bug #3/#7: ZH grep works without spaces; unsafe regex fails on empty vault."""
+    empty_vault = NyxVault(tmp_path / ".empty_olympus")
+    with pytest.raises(NyxMemoryError, match="Unsafe regex rejected"):
+        hybrid_search(
+            empty_vault,
+            "(a+)+$",
+            sources=("memory",),
+            modes=("grep",),
+            regex=True,
+        )
+
+    home = tmp_path / ".zh_olympus"
+    home.mkdir()
+    vault = NyxVault(home)
+    vault.upsert_lesson(
+        lesson_id="L-20261214-zh-rollback",
+        title="数据库迁移回滚门禁",
+        trigger="执行数据库迁移前",
+        rule="必须先验证快照备份并执行回滚演练。",
+        tags=["迁移", "回滚"],
+    )
+    zh_grep_hits = hybrid_search(
+        vault,
+        "数据库迁移失败怎么回滚演练？",
+        sources=("memory",),
+        modes=("grep",),
+        regex=False,
+    )
+    assert zh_grep_hits
+    assert zh_grep_hits[0].doc_id == "lesson:L-20261214-zh-rollback"
+
+
+def test_retrospective_cue_does_not_false_trigger_on_bare_before(tmp_path: Path) -> None:
+    """Eval-exposed Bug #6: routine 'before deploy' prompts do not trigger retrospective_cue."""
+    assert (
+        has_retrospective_cue("Before deploy, how does the pytest rollback gate check work?")
+        is False
+    )
+    assert has_retrospective_cue("Before merging PRs, run ruff and mypy.") is False
+    assert has_retrospective_cue("What did we decide earlier about SQLite WAL?") is True
+    assert has_retrospective_cue("As discussed before, keep transcripts read-only.") is True
+    assert has_retrospective_cue("上次我们定的合并策略是什么？") is True
+
+    vault = NyxVault(tmp_path / ".gate_olympus")
+    vault.upsert_lesson(
+        lesson_id="L-20261214-deploy-gate",
+        title="Pytest rollback gate",
+        trigger="Before deploy",
+        rule="Run pytest rollback check before shipping.",
+        tags=["pytest", "rollback", "deploy"],
+    )
+    bundle = build_gated_recall_bundle(
+        vault,
+        query="Before deploy, how does the pytest rollback gate check work?",
+    )
+    assert bundle.gate_decision is not None
+    assert bundle.gate_decision.should_retrieve is True
+    assert bundle.gate_decision.reason == "high_relevance_hit"
+    assert bundle.gate_decision.triggered_sources == ["memory"]

@@ -9,6 +9,7 @@ import math
 import re
 import sqlite3
 import struct
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,11 +34,13 @@ from olympus.memory.contracts import (
     redact_secrets,
 )
 from olympus.memory.index import (
+    STOPWORDS,
     NyxIndex,
     _collect_vault_documents,
     _IndexedDoc,
     _lexical_search,
     _passes_filters,
+    _unique_query_tokens,
     tokenize_for_index,
 )
 from olympus.memory.vault import NyxVault
@@ -45,73 +48,22 @@ from olympus.memory.vault import NyxVault
 RRF_K = 60.0
 _MODE_WEIGHTS: dict[RetrievalMode, float] = {
     "fts5": 1.0,
-    "grep": 1.15,
+    "grep": 0.35,
     "vector": 1.0,
 }
+_GREP_EXACT_RRF_WEIGHT = 1.15
 _VECTOR_SIMILARITY_FLOOR = 0.15
 _L1_VECTOR_GATE_FLOOR = 0.60
 _MAX_REGEX_LEN = 256
-_MAX_SCAN_TEXT_CHARS = 4_000
+_MAX_SCAN_TEXT_CHARS = 12_000
+_TRANSCRIPT_INDEX_MAX_RECORDS = 200_000
+_TRANSCRIPT_INDEX_SCHEMA_VERSION = "1"
 DEFAULT_LESSONS_MAP_MAX_CHARS = 900
 
-_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "for",
-        "the",
-        "and",
-        "with",
-        "from",
-        "when",
-        "that",
-        "this",
-        "what",
-        "how",
-        "can",
-        "you",
-        "new",
-        "page",
-        "me",
-        "to",
-        "in",
-        "on",
-        "of",
-        "is",
-        "are",
-        "be",
-        "do",
-        "we",
-        "it",
-        "at",
-        "by",
-        "or",
-        "as",
-        "an",
-        "my",
-        "our",
-        "your",
-        "please",
-        "help",
-        "run",
-        "use",
-        "check",
-        "create",
-        "make",
-        "一个",
-        "一下",
-        "我们",
-        "你们",
-        "什么",
-        "怎么",
-        "可以",
-        "需要",
-        "这个",
-        "那个",
-        "帮我",
-        "给我",
-        "今天",
-        "现在",
-    }
-)
+_STOPWORDS: frozenset[str] = STOPWORDS
+
+_GREP_ASCII_TERM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,47}")
+_GREP_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
 _TRIVIAL_ACK_RE = re.compile(
     r"^(?:"
@@ -124,7 +76,8 @@ _TRIVIAL_ACK_RE = re.compile(
 _RETROSPECTIVE_CUE_RE = re.compile(
     r"(?:"
     r"上次|之前|以前|当初|记得|原话|历史|曾经|早些时候|前面说过|上回|为什么当时|为什么当初|"
-    r"\b(?:last time|earlier|previously|before|remember|history|transcript|original message|"
+    r"\b(?:last time|earlier|previously|before this|mentioned before|said before|"
+    r"discussed before|as before|remember|history|transcript|original message|"
     r"why did we|what did we|when did we)\b"
     r")",
     re.IGNORECASE,
@@ -738,53 +691,130 @@ def _compile_safe_regex(pattern: str) -> re.Pattern[str]:
         raise NyxMemoryError(f"Invalid grep regex pattern: {exc}") from exc
 
 
+def _extract_grep_terms(query: str) -> list[str]:
+    """Extract punctuation-stripped, stopword-filtered bilingual terms for non-regex grep."""
+    raw_terms: list[str] = []
+    for match in _GREP_ASCII_TERM_RE.finditer(query):
+        cleaned_term = match.group(0).strip("._-").lower()
+        if len(cleaned_term) >= 2:
+            raw_terms.append(cleaned_term)
+    for match in _GREP_CJK_RUN_RE.finditer(query):
+        run = match.group(0)
+        if len(run) == 1:
+            raw_terms.append(run)
+        else:
+            for idx in range(len(run) - 1):
+                raw_terms.append(run[idx : idx + 2])
+
+    filtered = [t for t in raw_terms if t not in _STOPWORDS]
+    chosen = filtered if filtered else raw_terms
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for tok in chosen:
+        if tok not in seen:
+            seen.add(tok)
+            ordered.append(tok)
+    return ordered[:24]
+
+
 def _grep_search_docs(
     docs: Sequence[_SearchableDoc],
     query: str,
     *,
     regex: bool,
     limit: int,
+    compiled_regex: re.Pattern[str] | None = None,
 ) -> list[MemorySearchHit]:
     cleaned = query.strip()
     if not cleaned or not docs:
         return []
 
-    compiled: re.Pattern[str] | None = _compile_safe_regex(cleaned) if regex else None
+    compiled: re.Pattern[str] | None = (
+        compiled_regex
+        if compiled_regex is not None
+        else (_compile_safe_regex(cleaned) if regex else None)
+    )
 
     lowered_query = cleaned.lower()
-    terms = [t for t in re.split(r"\s+", lowered_query) if len(t) >= 2]
+    terms = [] if compiled is not None else _extract_grep_terms(cleaned)
     scored: list[MemorySearchHit] = []
 
-    for doc in docs:
-        haystack = f"{doc.title}\n{doc.body}"
-        if compiled is not None:
+    if compiled is not None:
+        for doc in docs:
+            haystack = f"{doc.title}\n{doc.body}"
             match = compiled.search(haystack)
             if match is None:
                 continue
-            snippet = _centered_window(haystack, match.start(), match.end())
-            score = 2.0
-        else:
-            lower_hay = haystack.lower()
-            pos = lower_hay.find(lowered_query)
-            if pos != -1:
-                snippet = _centered_window(haystack, pos, pos + len(lowered_query))
-                score = 2.0
-            elif len(terms) >= 2:
-                matched_positions: list[tuple[int, int]] = []
-                for term in terms:
-                    tpos = lower_hay.find(term)
-                    if tpos != -1:
-                        matched_positions.append((tpos, tpos + len(term)))
-                if not matched_positions:
+            scored.append(
+                MemorySearchHit(
+                    doc_id=doc.doc_id,
+                    kind=doc.kind,
+                    source=doc.source,
+                    title=doc.title,
+                    path=doc.path,
+                    project_slug=doc.project_slug,
+                    status=doc.status,
+                    score=3.0,
+                    snippet=_centered_window(haystack, match.start(), match.end()),
+                    trigger=doc.trigger,
+                    rule=doc.rule,
+                    tags=list(doc.tags),
+                    citation=doc.citation,
+                    matched_by=["grep"],
+                )
+            )
+        scored.sort(key=lambda h: (-h.score, h.doc_id))
+        return scored[: max(1, limit)]
+
+    # Pre-scan document frequencies for IDF-weighted multi-term grep scoring so rare symbols
+    # (e.g. Promise.allSettled / 蓝绿灰度) dominate over generic terms.
+    haystacks: list[tuple[_SearchableDoc, str, str]] = []
+    df: Counter[str] = Counter()
+    for doc in docs:
+        haystack = f"{doc.title}\n{doc.body}"
+        lower_hay = haystack.lower()
+        haystacks.append((doc, haystack, lower_hay))
+        for term in terms:
+            if term in lower_hay:
+                df[term] += 1
+
+    n_docs = max(1, len(haystacks))
+    min_required = (
+        len(terms)
+        if len(terms) <= 2
+        else min(3, max(2, math.ceil(len(terms) * 0.45)))
+    )
+
+    for doc, haystack, lower_hay in haystacks:
+        pos = lower_hay.find(lowered_query)
+        if pos != -1:
+            snippet = _centered_window(haystack, pos, pos + len(lowered_query))
+            score = 3.0
+        elif terms:
+            best_pos: tuple[int, int] | None = None
+            best_term_idf = -1.0
+            idf_sum = 0.0
+            matched_count = 0
+            for term in terms:
+                tpos = lower_hay.find(term)
+                if tpos == -1:
                     continue
-                ratio = len(matched_positions) / len(terms)
-                if ratio < 0.5:
-                    continue
-                first_start, first_end = matched_positions[0]
-                snippet = _centered_window(haystack, first_start, first_end)
-                score = round(0.8 + ratio, 4)
-            else:
+                matched_count += 1
+                term_idf = math.log(1.0 + (n_docs - df[term] + 0.5) / (df[term] + 0.5))
+                if "." in term or "_" in term or len(term) >= 6:
+                    term_idf *= 1.25
+                idf_sum += term_idf
+                if term_idf > best_term_idf:
+                    best_term_idf = term_idf
+                    best_pos = (tpos, tpos + len(term))
+            if matched_count < min_required or best_pos is None:
                 continue
+            snippet = _centered_window(haystack, best_pos[0], best_pos[1])
+            coverage = matched_count / len(terms)
+            len_norm = 1.0 / (1.0 + 0.35 * math.log1p(len(lower_hay) / 300.0))
+            score = round(min(2.4, (0.35 + 0.4 * coverage + 0.22 * idf_sum) * len_norm), 4)
+        else:
+            continue
 
         scored.append(
             MemorySearchHit(
@@ -1021,6 +1051,403 @@ def _bm25_search_transcripts(
     ]
 
 
+# ---- Disposable SQLite FTS5 Transcript Cache ------------------------------
+
+
+def _stat_file_token(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        return "missing"
+    try:
+        st = path.stat()
+    except OSError:
+        return "unreadable"
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def _compute_transcript_fingerprint(vault: NyxVault) -> str:
+    """Compute a read-only staleness fingerprint over global.db + active project DBs."""
+    global_db = vault.olympus_home / "global.db"
+    if global_db.is_symlink() or not global_db.is_file():
+        return ""
+    parts: list[str] = [
+        f"v:{_TRANSCRIPT_INDEX_SCHEMA_VERSION}",
+        f"global:{_stat_file_token(global_db)}",
+        f"global_wal:{_stat_file_token(Path(f'{global_db}-wal'))}",
+    ]
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_sqlite_readonly(global_db)
+        if _table_exists(conn, "projects"):
+            rows = conn.execute(
+                "SELECT project_id, slug, state_dir, status FROM projects ORDER BY slug ASC"
+            ).fetchall()
+            for row in rows:
+                slug = str(row["slug"])
+                status = str(row["status"])
+                state_dir_raw = str(row["state_dir"] or "")
+                parts.append(f"p:{slug}:{status}:{state_dir_raw}")
+                if status == "active" and state_dir_raw:
+                    state_dir = Path(state_dir_raw).expanduser()
+                    proj_db = state_dir / "olympus.db"
+                    if not state_dir.is_symlink():
+                        parts.append(f"pdb:{slug}:{_stat_file_token(proj_db)}")
+                        parts.append(
+                            f"pwal:{slug}:{_stat_file_token(Path(f'{proj_db}-wal'))}"
+                        )
+    except (sqlite3.Error, OSError):
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def _transcript_scope_where(
+    *,
+    project_slug: str | None,
+    include_global: bool,
+    global_only: bool,
+) -> tuple[str, list[object]] | None:
+    """Return SQL (clause, params) for transcript project_slug/global isolation."""
+    if global_only:
+        return "d.project_slug IS NULL", []
+    if project_slug is not None:
+        if include_global:
+            return "(d.project_slug = ? OR d.project_slug IS NULL)", [project_slug]
+        return "d.project_slug = ?", [project_slug]
+    if not include_global:
+        return "d.project_slug IS NOT NULL", []
+    return "1 = 1", []
+
+
+class _TranscriptIndex:
+    """Disposable local SQLite FTS5 cache over raw transcripts (never mutates source DBs)."""
+
+    def __init__(self, vault: NyxVault) -> None:
+        self.vault = vault
+        self.db_path = vault.index_dir / "nyx_transcripts_fts.sqlite"
+
+    def _check_symlinks(self) -> None:
+        self.vault._assert_no_symlinks(self.vault.context_dir)
+        self.vault._assert_no_symlinks(self.vault.index_dir)
+        if self.db_path.is_symlink():
+            raise NyxMemoryError(f"Symlink transcript index path is not allowed: {self.db_path}")
+
+    def _is_fresh(self, fingerprint: str) -> bool:
+        if not self.db_path.is_file():
+            return False
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = open_sqlite_readonly(self.db_path)
+            rows = conn.execute("SELECT key, value FROM nyx_tr_meta").fetchall()
+            meta = {str(r["key"]): str(r["value"]) for r in rows}
+            return (
+                meta.get("schema_version") == _TRANSCRIPT_INDEX_SCHEMA_VERSION
+                and meta.get("backend") == "fts5"
+                and meta.get("fingerprint") == fingerprint
+            )
+        except sqlite3.Error:
+            return False
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def ensure_fresh(self, *, read_only: bool) -> bool:
+        """Ensure disposable transcript FTS5 cache is fresh; never writes on read_only=True."""
+        self._check_symlinks()
+        fingerprint = _compute_transcript_fingerprint(self.vault)
+        if not fingerprint:
+            return False
+        if self._is_fresh(fingerprint):
+            return True
+        if read_only:
+            return False
+        return self._rebuild(fingerprint)
+
+    def _rebuild(self, fingerprint: str) -> bool:
+        docs = collect_transcript_documents(
+            self.vault,
+            project_slug=None,
+            include_global=True,
+            global_only=False,
+            max_records=_TRANSCRIPT_INDEX_MAX_RECORDS,
+        )
+        self.vault.index_dir.mkdir(parents=True, exist_ok=True)
+        with self.vault._document_lock(self.db_path):
+            self._check_symlinks()
+            conn = sqlite3.connect(self.db_path, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA journal_mode = DELETE")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                conn.execute("DROP TABLE IF EXISTS nyx_tr_meta")
+                conn.execute("DROP TABLE IF EXISTS nyx_tr_docs")
+                conn.execute("DROP TABLE IF EXISTS nyx_tr_fts")
+                conn.execute(
+                    "CREATE TABLE nyx_tr_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE nyx_tr_docs (
+                        doc_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        project_slug TEXT,
+                        tags_csv TEXT NOT NULL,
+                        citation TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        snippet TEXT NOT NULL,
+                        content_hash TEXT NOT NULL
+                    )
+                    """
+                )
+                try:
+                    conn.execute(
+                        """
+                        CREATE VIRTUAL TABLE nyx_tr_fts USING fts5(
+                            doc_id UNINDEXED,
+                            search_terms,
+                            tokenize='unicode61'
+                        )
+                        """
+                    )
+                except sqlite3.OperationalError:
+                    conn.rollback()
+                    return False
+
+                doc_rows = []
+                fts_rows = []
+                for doc in docs:
+                    terms = " ".join(tokenize_for_index(f"{doc.title}\n{doc.body}"))
+                    doc_rows.append(
+                        (
+                            doc.doc_id,
+                            doc.title,
+                            doc.path,
+                            doc.project_slug,
+                            ",".join(doc.tags),
+                            doc.citation,
+                            doc.body,
+                            _compact_snippet(doc.body),
+                            doc.content_hash,
+                        )
+                    )
+                    fts_rows.append((doc.doc_id, terms))
+
+                conn.executemany(
+                    """
+                    INSERT INTO nyx_tr_docs (
+                        doc_id, title, path, project_slug, tags_csv,
+                        citation, body, snippet, content_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    doc_rows,
+                )
+                conn.executemany(
+                    "INSERT INTO nyx_tr_fts (doc_id, search_terms) VALUES (?, ?)",
+                    fts_rows,
+                )
+                conn.executemany(
+                    "INSERT INTO nyx_tr_meta (key, value) VALUES (?, ?)",
+                    [
+                        ("schema_version", _TRANSCRIPT_INDEX_SCHEMA_VERSION),
+                        ("backend", "fts5"),
+                        ("fingerprint", fingerprint),
+                        ("indexed_docs", str(len(docs))),
+                    ],
+                )
+                conn.commit()
+                return True
+            except sqlite3.Error:
+                return False
+            finally:
+                conn.close()
+
+    def search_fts5(
+        self,
+        query: str,
+        *,
+        project_slug: str | None,
+        include_global: bool,
+        global_only: bool,
+        limit: int,
+    ) -> list[MemorySearchHit]:
+        query_tokens = _unique_query_tokens(query)
+        if not query_tokens or not self.db_path.is_file():
+            return []
+        scope = _transcript_scope_where(
+            project_slug=project_slug,
+            include_global=include_global,
+            global_only=global_only,
+        )
+        if scope is None:
+            return []
+        scope_sql, scope_params = scope
+        fts_expr = " OR ".join(f'"{tok}"' for tok in query_tokens)
+        sql = (
+            "SELECT "
+            "d.doc_id, d.title, d.path, d.project_slug, d.tags_csv, d.citation, d.snippet, "
+            "bm25(nyx_tr_fts) AS rank_score "
+            "FROM nyx_tr_fts "
+            "JOIN nyx_tr_docs d ON d.doc_id = nyx_tr_fts.doc_id "
+            f"WHERE nyx_tr_fts MATCH ? AND {scope_sql} "
+            "ORDER BY rank_score ASC "
+            "LIMIT ?"
+        )
+        params: list[object] = [fts_expr, *scope_params, max(20, limit * 3)]
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = open_sqlite_readonly(self.db_path)
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
+
+        hits: list[MemorySearchHit] = []
+        for row in rows:
+            raw_bm25 = float(row["rank_score"])
+            score = max(0.01, -raw_bm25) if raw_bm25 < 0 else 1.0 / (1.0 + raw_bm25)
+            proj_slug = str(row["project_slug"]) if row["project_slug"] is not None else None
+            if project_slug is not None and proj_slug == project_slug:
+                score += 0.35
+            tags = [t for t in str(row["tags_csv"] or "").split(",") if t]
+            hits.append(
+                MemorySearchHit(
+                    doc_id=str(row["doc_id"]),
+                    kind="transcript",
+                    source="transcripts",
+                    title=str(row["title"]),
+                    path=str(row["path"]),
+                    project_slug=proj_slug,
+                    status="active",
+                    score=round(score, 4),
+                    snippet=str(row["snippet"]),
+                    tags=tags,
+                    citation=str(row["citation"]),
+                    matched_by=["fts5"],
+                )
+            )
+        hits.sort(key=lambda h: (-h.score, h.doc_id))
+        return hits[: max(1, limit)]
+
+    def fetch_candidates(
+        self,
+        query: str,
+        *,
+        regex: bool,
+        project_slug: str | None,
+        include_global: bool,
+        global_only: bool,
+        limit: int = 240,
+        include_recent_for_vector: bool = False,
+    ) -> list[_SearchableDoc]:
+        """Fetch scoped transcript documents from the disposable SQLite cache strictly read-only."""
+        if not self.db_path.is_file():
+            return []
+        scope = _transcript_scope_where(
+            project_slug=project_slug,
+            include_global=include_global,
+            global_only=global_only,
+        )
+        if scope is None:
+            return []
+        scope_sql, scope_params = scope
+
+        def _row_to_doc(row: sqlite3.Row) -> _SearchableDoc:
+            proj_slug = str(row["project_slug"]) if row["project_slug"] is not None else None
+            tags = tuple(t for t in str(row["tags_csv"] or "").split(",") if t)
+            return _SearchableDoc(
+                doc_id=str(row["doc_id"]),
+                kind="transcript",
+                source="transcripts",
+                title=str(row["title"]),
+                path=str(row["path"]),
+                project_slug=proj_slug,
+                status="active",
+                trigger="",
+                rule="",
+                tags=tags,
+                citation=str(row["citation"]),
+                body=str(row["body"]),
+                content_hash=str(row["content_hash"]),
+            )
+
+        conn: sqlite3.Connection | None = None
+        seen_ids: set[str] = set()
+        docs: list[_SearchableDoc] = []
+        try:
+            conn = open_sqlite_readonly(self.db_path)
+            if regex:
+                sql = (
+                    "SELECT doc_id, title, path, project_slug, tags_csv, citation, "
+                    f"body, content_hash FROM nyx_tr_docs d WHERE {scope_sql} LIMIT ?"
+                )
+                for row in conn.execute(
+                    sql, [*scope_params, _TRANSCRIPT_INDEX_MAX_RECORDS]
+                ).fetchall():
+                    docs.append(_row_to_doc(row))
+                return docs
+
+            # 1. Exact substring candidates via SQL INSTR (catches exact punctuation/symbols)
+            lowered = query.strip().lower()
+            if lowered:
+                exact_sql = (
+                    "SELECT doc_id, title, path, project_slug, tags_csv, citation, "
+                    f"body, content_hash FROM nyx_tr_docs d WHERE {scope_sql} "
+                    "AND (INSTR(lower(d.body), ?) > 0 OR INSTR(lower(d.title), ?) > 0) "
+                    "LIMIT ?"
+                )
+                for row in conn.execute(
+                    exact_sql, [*scope_params, lowered, lowered, max(40, limit // 2)]
+                ).fetchall():
+                    doc_id = str(row["doc_id"])
+                    if doc_id not in seen_ids:
+                        seen_ids.add(doc_id)
+                        docs.append(_row_to_doc(row))
+
+            # 2. Top FTS5 candidates for fast multi-term grep / vector scoring over full history
+            query_tokens = _unique_query_tokens(query)
+            if query_tokens:
+                fts_expr = " OR ".join(f'"{tok}"' for tok in query_tokens)
+                fts_sql = (
+                    "SELECT d.doc_id, d.title, d.path, d.project_slug, d.tags_csv, "
+                    "d.citation, d.body, d.content_hash "
+                    "FROM nyx_tr_fts "
+                    "JOIN nyx_tr_docs d ON d.doc_id = nyx_tr_fts.doc_id "
+                    f"WHERE nyx_tr_fts MATCH ? AND {scope_sql} "
+                    "ORDER BY bm25(nyx_tr_fts) ASC LIMIT ?"
+                )
+                for row in conn.execute(
+                    fts_sql, [fts_expr, *scope_params, max(60, limit)]
+                ).fetchall():
+                    doc_id = str(row["doc_id"])
+                    if doc_id not in seen_ids:
+                        seen_ids.add(doc_id)
+                        docs.append(_row_to_doc(row))
+
+            # 3. When semantic vector search is active, also include recent scoped docs so
+            # zero-lexical-overlap semantic queries (e.g. "OpenViking" -> "外置向量服务端") match.
+            if include_recent_for_vector and len(docs) < limit:
+                rem = max(1, limit - len(docs))
+                recent_sql = (
+                    "SELECT doc_id, title, path, project_slug, tags_csv, citation, "
+                    f"body, content_hash FROM nyx_tr_docs d WHERE {scope_sql} LIMIT ?"
+                )
+                for row in conn.execute(recent_sql, [*scope_params, rem]).fetchall():
+                    doc_id = str(row["doc_id"])
+                    if doc_id not in seen_ids:
+                        seen_ids.add(doc_id)
+                        docs.append(_row_to_doc(row))
+        except sqlite3.Error:
+            return docs
+        finally:
+            if conn is not None:
+                conn.close()
+        return docs
+
+
 # ---- Deterministic 3-Way Hybrid RRF Fusion --------------------------------
 
 
@@ -1046,6 +1473,11 @@ def hybrid_search(
     if not cleaned or not sources or not modes:
         return []
 
+    # Fail-closed regex AST validation upfront even if the vault is currently empty.
+    compiled_regex: re.Pattern[str] | None = (
+        _compile_safe_regex(cleaned) if (regex and "grep" in modes) else None
+    )
+
     normalized_slug: str | None = None
     if project_slug is not None and project_slug.strip():
         try:
@@ -1058,7 +1490,6 @@ def hybrid_search(
     per_path_limit = max(12, limit * 3)
 
     memory_docs: list[_SearchableDoc] = []
-    transcript_docs: list[_SearchableDoc] = []
     if "memory" in sources:
         memory_kinds: frozenset[str] | None = (
             allowed_kinds - {"transcript"} if allowed_kinds is not None else None
@@ -1072,16 +1503,25 @@ def hybrid_search(
                 global_only=global_only,
                 include_retired=include_retired,
             )
-    if "transcripts" in sources and (allowed_kinds is None or "transcript" in allowed_kinds):
-        transcript_docs = collect_transcript_documents(
-            vault,
-            project_slug=normalized_slug,
-            include_global=include_global,
-            global_only=global_only,
-        )
 
-    all_docs = [*memory_docs, *transcript_docs]
-    if not all_docs:
+    want_transcripts = "transcripts" in sources and (
+        allowed_kinds is None or "transcript" in allowed_kinds
+    )
+    tr_index: _TranscriptIndex | None = None
+    tr_index_ready = False
+    transcript_docs: list[_SearchableDoc] = []
+    if want_transcripts:
+        tr_index = _TranscriptIndex(vault)
+        tr_index_ready = tr_index.ensure_fresh(read_only=read_only)
+        if not tr_index_ready:
+            transcript_docs = collect_transcript_documents(
+                vault,
+                project_slug=normalized_slug,
+                include_global=include_global,
+                global_only=global_only,
+            )
+
+    if not memory_docs and not transcript_docs and not tr_index_ready:
         return []
 
     ranked_lists: list[tuple[RetrievalMode, list[MemorySearchHit]]] = []
@@ -1109,32 +1549,69 @@ def hybrid_search(
                     h.model_copy(update={"source": "memory", "matched_by": ["fts5"]})
                     for h in raw_mem_hits
                 )
-        if transcript_docs:
-            fts_hits.extend(
-                _bm25_search_transcripts(
-                    transcript_docs,
-                    cleaned,
-                    project_slug=normalized_slug,
-                    include_global=include_global,
-                    global_only=global_only,
-                    limit=per_path_limit,
+        if want_transcripts:
+            if tr_index is not None and tr_index_ready:
+                fts_hits.extend(
+                    tr_index.search_fts5(
+                        cleaned,
+                        project_slug=normalized_slug,
+                        include_global=include_global,
+                        global_only=global_only,
+                        limit=per_path_limit,
+                    )
                 )
-            )
+            elif transcript_docs:
+                fts_hits.extend(
+                    _bm25_search_transcripts(
+                        transcript_docs,
+                        cleaned,
+                        project_slug=normalized_slug,
+                        include_global=include_global,
+                        global_only=global_only,
+                        limit=per_path_limit,
+                    )
+                )
         fts_hits.sort(key=lambda h: (-h.score, h.doc_id))
         if fts_hits:
             ranked_lists.append(("fts5", fts_hits[:per_path_limit]))
 
+    # Lazily fetch scoped transcript candidates when grep or vector needs document bodies
+    candidate_transcript_docs: list[_SearchableDoc] = transcript_docs
+    if (
+        want_transcripts
+        and tr_index is not None
+        and tr_index_ready
+        and ("grep" in modes or ("vector" in modes and embedder is not None))
+    ):
+        candidate_transcript_docs = tr_index.fetch_candidates(
+            cleaned,
+            regex=regex,
+            project_slug=normalized_slug,
+            include_global=include_global,
+            global_only=global_only,
+            limit=max(240, per_path_limit * 10),
+            include_recent_for_vector=("vector" in modes and embedder is not None),
+        )
+
+    scan_docs = [*memory_docs, *candidate_transcript_docs]
+
     # Path B: Direct Grep / Regex
-    if "grep" in modes:
-        grep_hits = _grep_search_docs(all_docs, cleaned, regex=regex, limit=per_path_limit)
+    if "grep" in modes and scan_docs:
+        grep_hits = _grep_search_docs(
+            scan_docs,
+            cleaned,
+            regex=regex,
+            limit=per_path_limit,
+            compiled_regex=compiled_regex,
+        )
         if grep_hits:
             ranked_lists.append(("grep", grep_hits))
 
     # Path C: Optional Local SQLite Float32 Vector RAG
-    if "vector" in modes and embedder is not None:
+    if "vector" in modes and embedder is not None and scan_docs:
         vec_hits = _vector_search_docs(
             vault,
-            all_docs,
+            scan_docs,
             cleaned,
             embedder=embedder,
             read_only=read_only,
@@ -1152,8 +1629,11 @@ def hybrid_search(
     matched_modes: dict[str, list[RetrievalMode]] = {}
 
     for mode, hits in ranked_lists:
-        weight = _MODE_WEIGHTS.get(mode, 1.0)
         for rank, hit in enumerate(hits, start=1):
+            if mode == "grep" and hit.score >= 2.5:
+                weight = _GREP_EXACT_RRF_WEIGHT
+            else:
+                weight = _MODE_WEIGHTS.get(mode, 1.0)
             rrf_scores[hit.doc_id] = rrf_scores.get(hit.doc_id, 0.0) + weight / (RRF_K + rank)
             modes_for_doc = matched_modes.setdefault(hit.doc_id, [])
             if mode not in modes_for_doc:

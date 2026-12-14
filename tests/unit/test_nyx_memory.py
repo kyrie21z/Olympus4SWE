@@ -736,4 +736,3 @@ def test_multiline_yaml_dashes_unquoted_date_and_zeus_partial_update(tmp_path: P
     assert after.tags == ["prompt"]
     assert after.rule == "Never emit raw triple-dash lines in headers."
     assert path.is_file()
-

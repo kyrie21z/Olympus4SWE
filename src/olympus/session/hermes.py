@@ -45,7 +45,12 @@ from olympus.graph.loader import (
     load_workflow,
     scope_entry_within_bounds,
 )
-from olympus.memory import NyxMemoryError, NyxVault, build_recall_bundle
+from olympus.memory import (
+    NyxMemoryError,
+    NyxVault,
+    build_gated_recall_bundle,
+    build_recall_bundle,
+)
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
 from olympus.tools.aci import WorkspaceToolkit
@@ -281,9 +286,25 @@ def resolve_hermes_memory_lessons(
             project_slug = project.slug
 
     try:
+        if query.strip():
+            gated = build_gated_recall_bundle(
+                vault,
+                query=query,
+                has_open_escalations=False,
+                project_slug=project_slug,
+                global_only=(project_slug is None),
+                max_lessons=max(1, max_lessons),
+                max_chars=max(1, max_chars),
+                lessons_map_max_chars=min(600, max(1, max_chars)),
+                read_only=True,
+            )
+            recalled = gated.rendered_lessons_markdown(max_chars=max(1, max_chars)).strip()
+            if recalled:
+                return recalled
+            return gated.lessons_map_snippet.strip()[: max(1, max_chars)]
         bundle = build_recall_bundle(
             vault,
-            query=query,
+            query="",
             project_slug=project_slug,
             max_lessons=max(1, max_lessons),
             max_chars=max(1, max_chars),

@@ -19,7 +19,11 @@ from olympus.memory import (
     NyxIndex,
     NyxMemoryError,
     NyxVault,
+    RetrievalMode,
+    RetrievalSource,
+    build_gated_recall_bundle,
     build_recall_bundle,
+    hybrid_search,
     list_dream_reports,
     verify_vault,
 )
@@ -99,16 +103,36 @@ def cmd_status(
 
 @memory_app.command("search")
 def cmd_search(
-    query: Annotated[str, typer.Argument(help="Search query (English and/or CJK).")],
+    query: Annotated[str, typer.Argument(help="Search query (English, CJK, or regex).")],
     project: Annotated[
         str | None,
         typer.Option("--project", "-p", help="Filter to global + matching project slug."),
     ] = None,
+    source: Annotated[
+        Literal["memory", "transcripts", "all"],
+        typer.Option(
+            "--source",
+            "-s",
+            help="Search summarized Markdown 'memory', raw 'transcripts', or 'all'.",
+        ),
+    ] = "memory",
+    mode: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--mode",
+            "-m",
+            help="Retrieval mode(s) to fuse via RRF: fts5, grep, vector (repeatable).",
+        ),
+    ] = None,
+    regex: Annotated[
+        bool,
+        typer.Option("--regex", help="Interpret query as a regex for the grep path."),
+    ] = False,
     kind: Annotated[
         list[str] | None,
-        typer.Option("--kind", "-k", help="Filter kinds: profile, project, lesson."),
+        typer.Option("--kind", "-k", help="Filter kinds: profile, project, lesson, transcript."),
     ] = None,
-    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=50)] = 5,
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=50)] = 8,
     include_retired: Annotated[
         bool,
         typer.Option("--include-retired", help="Include retired lessons in results."),
@@ -116,24 +140,50 @@ def cmd_search(
     home: HomeOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
-    """Search Nyx local Markdown truth via SQLite FTS5 / CJK tokenizer."""
-    valid_kinds = {"profile", "project", "lesson"}
+    """Search Nyx memory and/or raw transcripts via 3-way hybrid RRF (FTS5 + grep + vector)."""
+    valid_kinds = {"profile", "project", "lesson", "transcript"}
     parsed_kinds: tuple[MemoryDocumentKind, ...] | None = None
     if kind:
         cleaned = [k.strip().lower() for k in kind if k.strip()]
         invalid = [k for k in cleaned if k not in valid_kinds]
         if invalid:
-            _fail(ValueError(f"Unsupported --kind values: {invalid}; use profile/project/lesson."))
+            _fail(
+                ValueError(
+                    f"Unsupported --kind values: {invalid}; use profile/project/lesson/transcript."
+                )
+            )
         parsed_kinds = tuple(cast(MemoryDocumentKind, k) for k in cleaned)
 
+    valid_modes = {"fts5", "grep", "vector"}
+    parsed_modes: tuple[RetrievalMode, ...] = ("fts5", "grep", "vector")
+    if mode:
+        cleaned_modes = [m.strip().lower() for m in mode if m.strip()]
+        invalid_modes = [m for m in cleaned_modes if m not in valid_modes]
+        if invalid_modes:
+            _fail(
+                ValueError(
+                    f"Unsupported --mode values: {invalid_modes}; use fts5/grep/vector."
+                )
+            )
+        parsed_modes = tuple(cast(RetrievalMode, m) for m in cleaned_modes)
+
+    parsed_sources: tuple[RetrievalSource, ...] = (
+        ("memory", "transcripts") if source == "all" else (source,)
+    )
+
     try:
-        _, index = _open_vault(home)
-        hits = index.search(
+        vault, index = _open_vault(home)
+        hits = hybrid_search(
+            vault,
             query,
+            sources=parsed_sources,
+            modes=parsed_modes,
             kinds=parsed_kinds,
             project_slug=project,
             include_retired=include_retired,
+            regex=regex,
             limit=limit,
+            index=index,
         )
     except _CLI_ERRORS as exc:
         _fail(exc)
@@ -149,25 +199,37 @@ def cmd_search(
         return
 
     if not hits:
-        typer.echo("No matching Nyx memory entries found.")
+        typer.echo("No matching Nyx memory or transcript entries found.")
         return
 
     for hit in hits:
         scope_tag = f"project:{hit.project_slug}" if hit.project_slug else "global"
+        via = "+".join(hit.matched_by) if hit.matched_by else "fts5"
         typer.echo(
-            f"- [{hit.citation or hit.doc_id}] ({hit.kind}, {scope_tag}, "
-            f"status={hit.status}, score={hit.score:.3f}) {hit.title}"
+            f"- [{hit.citation or hit.doc_id}] ({hit.source}/{hit.kind}, {scope_tag}, "
+            f"via={via}, score={hit.score:.4f}) {hit.title}"
         )
         typer.echo(f"  {hit.snippet}")
 
 
 @memory_app.command("recall")
 def cmd_recall(
-    query: Annotated[str, typer.Argument(help="Optional query to rank lessons.")] = "",
+    query: Annotated[str, typer.Argument(help="Optional query to test L0/L1 gated recall.")] = "",
     project: Annotated[
         str | None,
         typer.Option("--project", "-p", help="Active project slug for scoped recall."),
     ] = None,
+    gated: Annotated[
+        bool,
+        typer.Option(
+            "--gated/--no-gate",
+            help="Use L0/L1 retrieval gate (default) or raw ungated recall bundle.",
+        ),
+    ] = True,
+    has_open_escalations: Annotated[
+        bool,
+        typer.Option("--open-escalations", help="Simulate pending escalations for L1 gating."),
+    ] = False,
     max_lessons: Annotated[int, typer.Option("--max-lessons", min=1, max=20)] = 5,
     max_chars: Annotated[
         int, typer.Option("--max-chars", min=100, max=16_000)
@@ -175,34 +237,73 @@ def cmd_recall(
     home: HomeOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
-    """Preview the bounded Nyx recall bundle injected into Zeus/Hermes prompts."""
+    """Preview the bounded Nyx recall bundle (L0 map + L1 gate) injected into prompts."""
     try:
         vault, index = _open_vault(home)
-        bundle = build_recall_bundle(
-            vault,
-            query=query,
-            project_slug=project,
-            max_lessons=max_lessons,
-            max_chars=max_chars,
-            index=index,
-        )
+        if gated:
+            bundle = build_gated_recall_bundle(
+                vault,
+                query=query,
+                has_open_escalations=has_open_escalations,
+                project_slug=project,
+                max_lessons=max_lessons,
+                max_chars=max_chars,
+                index=index,
+            )
+            bundle = bundle.model_copy(
+                update={
+                    "profile_snippet": vault.read_profile(max_chars=2_000).strip(),
+                    "project_snippet": (
+                        vault.read_project(project, max_chars=2_000).strip()
+                        if project
+                        else ""
+                    ),
+                }
+            )
+        else:
+            bundle = build_recall_bundle(
+                vault,
+                query=query,
+                project_slug=project,
+                max_lessons=max_lessons,
+                max_chars=max_chars,
+                index=index,
+            )
         rendered = bundle.rendered_lessons_markdown(max_chars=max_chars)
+        rendered_tx = bundle.rendered_transcripts_markdown(max_chars=max_chars)
     except _CLI_ERRORS as exc:
         _fail(exc)
 
     if as_json:
         payload = bundle.model_dump(mode="json")
         payload["rendered_lessons"] = rendered
+        payload["rendered_transcripts"] = rendered_tx
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
+    if bundle.gate_decision is not None:
+        gd = bundle.gate_decision
+        typer.echo(
+            f"L1 Gate: should_retrieve={gd.should_retrieve} (reason={gd.reason}, "
+            f"top_score={gd.top_score:.4f})\n"
+        )
     if bundle.profile_snippet:
         typer.echo("## Profile\n" + bundle.profile_snippet + "\n")
     if bundle.project_snippet:
         typer.echo(f"## Project ({bundle.project_slug})\n" + bundle.project_snippet + "\n")
+    if bundle.lessons_map_snippet:
+        typer.echo("## L0 Lessons Map\n" + bundle.lessons_map_snippet + "\n")
     if rendered:
-        typer.echo("## Recalled Nyx Lessons\n" + rendered)
-    elif not bundle.profile_snippet and not bundle.project_snippet:
+        typer.echo("## Recalled Nyx Lessons\n" + rendered + "\n")
+    if rendered_tx:
+        typer.echo("## Recalled Raw Transcripts\n" + rendered_tx)
+    if not (
+        bundle.profile_snippet
+        or bundle.project_snippet
+        or bundle.lessons_map_snippet
+        or rendered
+        or rendered_tx
+    ):
         typer.echo("(Nyx Vault is empty)")
 
 

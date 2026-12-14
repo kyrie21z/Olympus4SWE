@@ -19,7 +19,17 @@ from olympus.core.provisioning_rules import (
 LessonStatus = Literal["active", "retired"]
 LessonScope = Literal["global", "project"]
 LessonSource = Literal["user_feedback", "zeus_hotpath", "hermes_signal", "cli", "nyx_dream"]
-MemoryDocumentKind = Literal["profile", "project", "lesson"]
+MemoryDocumentKind = Literal["profile", "project", "lesson", "transcript"]
+RetrievalSource = Literal["memory", "transcripts"]
+RetrievalMode = Literal["fts5", "grep", "vector"]
+RetrievalGateReason = Literal[
+    "open_escalations",
+    "retrospective_cue",
+    "high_relevance_hit",
+    "explicit_query",
+    "skipped_low_signal",
+    "empty_vault",
+]
 OverrideStatus = Literal["pending", "processed"]
 DreamSignalKind = Literal[
     "zeus_override",
@@ -272,6 +282,7 @@ class MemorySearchHit(StrictModel):
 
     doc_id: str
     kind: MemoryDocumentKind
+    source: RetrievalSource = "memory"
     title: str
     path: str
     project_slug: str | None = None
@@ -282,6 +293,17 @@ class MemorySearchHit(StrictModel):
     rule: str = ""
     tags: list[str] = Field(default_factory=list)
     citation: str = ""
+    matched_by: list[RetrievalMode] = Field(default_factory=list)
+
+
+class RetrievalGateDecision(StrictModel):
+    """Deterministic L1 decision explaining whether and why passive retrieval fired."""
+
+    should_retrieve: bool
+    reason: RetrievalGateReason
+    triggered_sources: list[RetrievalSource] = Field(default_factory=list)
+    triggered_modes: list[RetrievalMode] = Field(default_factory=list)
+    top_score: float = 0.0
 
 
 class RecallBundle(StrictModel):
@@ -291,7 +313,10 @@ class RecallBundle(StrictModel):
     project_slug: str | None = None
     profile_snippet: str = ""
     project_snippet: str = ""
+    lessons_map_snippet: str = ""
     lessons: list[MemorySearchHit] = Field(default_factory=list)
+    transcript_hits: list[MemorySearchHit] = Field(default_factory=list)
+    gate_decision: RetrievalGateDecision | None = None
     total_chars: int = 0
     truncated: bool = False
 
@@ -311,6 +336,29 @@ class RecallBundle(StrictModel):
                 )
             else:
                 entry = f"- `[{cite}]` ({scope_tag}) **{hit.title}**: {hit.snippet}"
+            sep = 1 if lines else 0
+            if used + sep + len(entry) > max_chars:
+                remaining = max_chars - used - sep
+                if remaining >= 48:
+                    lines.append(entry[: remaining - 3].rstrip() + "...")
+                break
+            lines.append(entry)
+            used += sep + len(entry)
+        return "\n".join(lines)
+
+    def rendered_transcripts_markdown(
+        self, *, max_chars: int = RECALL_DEFAULT_MAX_CHARS
+    ) -> str:
+        """Render recalled raw transcript excerpts as compact citation-tagged Markdown."""
+        if not self.transcript_hits or max_chars < 1:
+            return ""
+        lines: list[str] = []
+        used = 0
+        for hit in self.transcript_hits:
+            cite = hit.citation or hit.doc_id
+            scope_tag = f"project:{hit.project_slug}" if hit.project_slug else "global"
+            modes_tag = ",".join(hit.matched_by) if hit.matched_by else "fts5"
+            entry = f"- `[{cite}]` ({scope_tag}, {modes_tag}) **{hit.title}**: {hit.snippet}"
             sep = 1 if lines else 0
             if used + sep + len(entry) > max_chars:
                 remaining = max_chars - used - sep

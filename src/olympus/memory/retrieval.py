@@ -1,0 +1,1252 @@
+"""Nyx Phase 3: Raw transcript search, 3-way hybrid RRF (FTS5+grep+vector) & L0/L1/L2 gating."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import sqlite3
+import struct
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+import httpx
+
+from olympus.core.global_store import open_sqlite_readonly
+from olympus.core.provisioning_rules import (
+    ProvisioningValidationError,
+    validate_project_slug,
+)
+from olympus.memory.contracts import (
+    RECALL_DEFAULT_MAX_CHARS,
+    MemoryDocumentKind,
+    MemorySearchHit,
+    NyxMemoryError,
+    RecallBundle,
+    RetrievalGateDecision,
+    RetrievalMode,
+    RetrievalSource,
+    redact_secrets,
+)
+from olympus.memory.index import (
+    NyxIndex,
+    _collect_vault_documents,
+    _IndexedDoc,
+    _lexical_search,
+    _passes_filters,
+    tokenize_for_index,
+)
+from olympus.memory.vault import NyxVault
+
+RRF_K = 60.0
+_MODE_WEIGHTS: dict[RetrievalMode, float] = {
+    "fts5": 1.0,
+    "grep": 1.15,
+    "vector": 1.0,
+}
+_VECTOR_SIMILARITY_FLOOR = 0.15
+_MAX_REGEX_LEN = 256
+_MAX_SCAN_TEXT_CHARS = 4_000
+DEFAULT_LESSONS_MAP_MAX_CHARS = 900
+
+_TRIVIAL_ACK_RE = re.compile(
+    r"^(?:"
+    r"ok|okay|yes|yep|yeah|sure|agree|agreed|lgtm|go|continue|proceed|thanks|thank you|thx|"
+    r"好的|好|行|可以|同意|继续|收到|明白|了解|谢谢|没问题|开始|开始吧|都同意|嗯|是的"
+    r")[\s!！。.，,~～?？]*$",
+    re.IGNORECASE,
+)
+
+_RETROSPECTIVE_CUE_RE = re.compile(
+    r"(?:"
+    r"上次|之前|以前|当初|记得|原话|历史|曾经|早些时候|前面说过|上回|为什么当时|为什么当初|"
+    r"\b(?:last time|earlier|previously|before|remember|history|transcript|original message|"
+    r"why did we|what did we|when did we)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+@runtime_checkable
+class EmbeddingProvider(Protocol):
+    """Pluggable embedding provider interface (vendor-SDK-free, local-first)."""
+
+    @property
+    def model_name(self) -> str: ...
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]: ...
+
+
+class HttpEmbeddingProvider:
+    """Lightweight OpenAI-compatible HTTP `/embeddings` client using httpx (zero vendor SDKs)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        timeout: float = 15.0,
+    ) -> None:
+        cleaned_url = base_url.strip().rstrip("/")
+        if not cleaned_url:
+            raise NyxMemoryError("base_url must be non-empty for HttpEmbeddingProvider.")
+        if not model.strip():
+            raise NyxMemoryError("model must be non-empty for HttpEmbeddingProvider.")
+        self._endpoint = (
+            cleaned_url
+            if cleaned_url.endswith("/embeddings")
+            else f"{cleaned_url}/embeddings"
+        )
+        self._model = model.strip()
+        self._api_key = api_key.strip()
+        self._timeout = timeout
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        try:
+            resp = httpx.post(
+                self._endpoint,
+                headers=headers,
+                json={"model": self._model, "input": list(texts)},
+                timeout=self._timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            data = payload.get("data")
+            if not isinstance(data, list) or len(data) != len(texts):
+                raise NyxMemoryError("Embedding endpoint returned unexpected payload shape.")
+            ordered = sorted(data, key=lambda item: int(item.get("index", 0)))
+            vectors: list[list[float]] = []
+            for item in ordered:
+                vec = item.get("embedding")
+                if not isinstance(vec, list) or not vec:
+                    raise NyxMemoryError("Embedding item missing non-empty vector.")
+                vectors.append([float(v) for v in vec])
+            return vectors
+        except NyxMemoryError:
+            raise
+        except Exception as exc:
+            raise NyxMemoryError(f"Embedding request failed: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class _SearchableDoc:
+    doc_id: str
+    kind: MemoryDocumentKind
+    source: RetrievalSource
+    title: str
+    path: str
+    project_slug: str | None
+    status: str
+    trigger: str
+    rule: str
+    tags: tuple[str, ...]
+    citation: str
+    body: str
+    content_hash: str
+
+
+def _hash_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+
+
+def _compact_snippet(text: str, *, max_len: int = 240) -> str:
+    clean = " ".join(line.strip() for line in redact_secrets(text).splitlines() if line.strip())
+    if len(clean) > max_len:
+        return clean[: max_len - 3].rstrip() + "..."
+    return clean
+
+
+def _centered_window(text: str, start: int, end: int, *, max_len: int = 240) -> str:
+    sanitized = redact_secrets(text)
+    if len(sanitized) <= max_len:
+        return " ".join(line.strip() for line in sanitized.splitlines() if line.strip())
+    half = max(20, (max_len - (end - start)) // 2)
+    lo = max(0, start - half)
+    hi = min(len(sanitized), max(end + half, lo + max_len))
+    window = " ".join(
+        line.strip() for line in sanitized[lo:hi].splitlines() if line.strip()
+    )
+    prefix = "..." if lo > 0 else ""
+    suffix = "..." if hi < len(sanitized) else ""
+    out = f"{prefix}{window}{suffix}"
+    if len(out) > max_len:
+        return out[: max_len - 3].rstrip() + "..."
+    return out
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _collect_memory_searchable_docs(
+    vault: NyxVault,
+    *,
+    allowed_kinds: frozenset[str] | None,
+    project_slug: str | None,
+    include_global: bool,
+    global_only: bool,
+    include_retired: bool,
+) -> list[_SearchableDoc]:
+    raw_docs, _ = _collect_vault_documents(vault)
+    out: list[_SearchableDoc] = []
+    for doc in raw_docs:
+        if not _passes_filters(
+            kind=doc.kind,
+            status=doc.status,
+            doc_project_slug=doc.project_slug,
+            allowed_kinds=allowed_kinds,
+            target_project_slug=project_slug,
+            include_global=include_global,
+            include_retired=include_retired,
+            global_only=global_only,
+        ):
+            continue
+        bounded_body = doc.body[:_MAX_SCAN_TEXT_CHARS]
+        out.append(
+            _SearchableDoc(
+                doc_id=doc.doc_id,
+                kind=doc.kind,
+                source="memory",
+                title=doc.title,
+                path=doc.path,
+                project_slug=doc.project_slug,
+                status=doc.status,
+                trigger=doc.trigger,
+                rule=doc.rule,
+                tags=doc.tags,
+                citation=doc.citation,
+                body=bounded_body,
+                content_hash=_hash_text(bounded_body),
+            )
+        )
+    return out
+
+
+def collect_transcript_documents(
+    vault: NyxVault,
+    *,
+    project_slug: str | None = None,
+    include_global: bool = True,
+    global_only: bool = False,
+    max_records: int = 300,
+) -> list[_SearchableDoc]:
+    """Read raw conversation & decision records from Olympus SQLite DBs strictly read-only."""
+    vault._assert_no_symlinks(vault.context_dir)
+    normalized_slug: str | None = None
+    if project_slug is not None and project_slug.strip():
+        try:
+            normalized_slug = validate_project_slug(project_slug)
+        except ProvisioningValidationError as exc:
+            raise NyxMemoryError(str(exc)) from exc
+
+    global_db = vault.olympus_home / "global.db"
+    if global_db.is_symlink() or not global_db.is_file():
+        return []
+
+    docs: list[_SearchableDoc] = []
+    project_slug_by_id: dict[str, str] = {}
+    project_dbs: list[tuple[str, Path]] = []
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_sqlite_readonly(global_db)
+
+        if _table_exists(conn, "projects"):
+            for row in conn.execute(
+                "SELECT project_id, slug, state_dir, status FROM projects"
+            ).fetchall():
+                pid = str(row["project_id"])
+                slug = str(row["slug"])
+                project_slug_by_id[pid] = slug
+                if str(row["status"]) != "active" or not row["state_dir"]:
+                    continue
+                if global_only:
+                    continue
+                if normalized_slug is not None and slug != normalized_slug:
+                    continue
+                state_dir = Path(str(row["state_dir"])).expanduser()
+                db_candidate = state_dir / "olympus.db"
+                if not state_dir.is_symlink() and not db_candidate.is_symlink():
+                    project_dbs.append((slug, db_candidate))
+
+        # 1. Global zeus_messages (global scope)
+        if include_global and _table_exists(conn, "zeus_messages"):
+            rows = conn.execute(
+                """
+                SELECT message_id, role, content, created_at
+                FROM zeus_messages
+                ORDER BY created_at DESC, seq DESC
+                LIMIT ?
+                """,
+                (max(40, max_records // 2),),
+            ).fetchall()
+            for row in rows:
+                content = redact_secrets(str(row["content"] or "")).strip()
+                if not content:
+                    continue
+                msg_id = str(row["message_id"])
+                role = str(row["role"] or "user")
+                created = str(row["created_at"] or "")[:10]
+                citation = f"user_message:{msg_id}" if role == "user" else f"zeus_msg-{msg_id}"
+                bounded = content[:_MAX_SCAN_TEXT_CHARS]
+                docs.append(
+                    _SearchableDoc(
+                        doc_id=f"transcript:zeus_msg:{msg_id}",
+                        kind="transcript",
+                        source="transcripts",
+                        title=f"Zeus {role} message ({created or 'recent'})",
+                        path=str(global_db),
+                        project_slug=None,
+                        status="active",
+                        trigger="",
+                        rule="",
+                        tags=("zeus", role),
+                        citation=citation,
+                        body=bounded,
+                        content_hash=_hash_text(bounded),
+                    )
+                )
+
+        # 2. Global escalations (scoped to project_slug if linked, else global)
+        if _table_exists(conn, "escalations"):
+            rows = conn.execute(
+                """
+                SELECT
+                    escalation_id, project_id, category, status,
+                    question_summary, ruling_payload_json, profile_rule_suggestion, updated_at
+                FROM escalations
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (max(30, max_records // 4),),
+            ).fetchall()
+            for row in rows:
+                esc_pid = str(row["project_id"]) if row["project_id"] is not None else None
+                esc_slug = project_slug_by_id.get(esc_pid) if esc_pid else None
+                if global_only and esc_slug is not None:
+                    continue
+                if normalized_slug is not None:
+                    if esc_slug is not None and esc_slug != normalized_slug:
+                        continue
+                    if esc_slug is None and not include_global:
+                        continue
+                esc_id = str(row["escalation_id"])
+                q_text = str(row["question_summary"] or "").strip()
+                ruling_msg = ""
+                try:
+                    payload = json.loads(str(row["ruling_payload_json"] or "{}"))
+                    if isinstance(payload, dict):
+                        ruling_msg = str(payload.get("ruling_message") or "").strip()
+                except json.JSONDecodeError:
+                    ruling_msg = ""
+                suggestion = str(row["profile_rule_suggestion"] or "").strip()
+                parts = [p for p in (q_text, ruling_msg, suggestion) if p]
+                if not parts:
+                    continue
+                combined = redact_secrets(" | ".join(parts))[:_MAX_SCAN_TEXT_CHARS]
+                docs.append(
+                    _SearchableDoc(
+                        doc_id=f"transcript:escalation:{esc_id}",
+                        kind="transcript",
+                        source="transcripts",
+                        title=f"Escalation {esc_id} ({row['category']}/{row['status']})",
+                        path=str(global_db),
+                        project_slug=esc_slug,
+                        status="active",
+                        trigger="",
+                        rule="",
+                        tags=("escalation", str(row["category"] or "")),
+                        citation=f"escalation:{esc_id}",
+                        body=combined,
+                        content_hash=_hash_text(combined),
+                    )
+                )
+
+        # 3. Global delegations
+        if _table_exists(conn, "delegations"):
+            rows = conn.execute(
+                """
+                SELECT delegation_id, project_id, objective, summary, updated_at
+                FROM delegations
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (max(20, max_records // 6),),
+            ).fetchall()
+            for row in rows:
+                del_pid = str(row["project_id"]) if row["project_id"] is not None else None
+                del_slug = project_slug_by_id.get(del_pid) if del_pid else None
+                if global_only and del_slug is not None:
+                    continue
+                if normalized_slug is not None:
+                    if del_slug is not None and del_slug != normalized_slug:
+                        continue
+                    if del_slug is None and not include_global:
+                        continue
+                del_id = str(row["delegation_id"])
+                combined = redact_secrets(
+                    " | ".join(
+                        p
+                        for p in (
+                            str(row["objective"] or "").strip(),
+                            str(row["summary"] or "").strip(),
+                        )
+                        if p
+                    )
+                )[:_MAX_SCAN_TEXT_CHARS]
+                if not combined:
+                    continue
+                docs.append(
+                    _SearchableDoc(
+                        doc_id=f"transcript:delegation:{del_id}",
+                        kind="transcript",
+                        source="transcripts",
+                        title=f"Delegation {del_id}",
+                        path=str(global_db),
+                        project_slug=del_slug,
+                        status="active",
+                        trigger="",
+                        rule="",
+                        tags=("delegation",),
+                        citation=f"delegation:{del_id}",
+                        body=combined,
+                        content_hash=_hash_text(combined),
+                    )
+                )
+    except (sqlite3.Error, OSError):
+        return docs
+    finally:
+        if conn is not None:
+            conn.close()
+
+    # 4. Scoped project olympus.db (hermes_messages + approvals)
+    for slug, db_path in project_dbs:
+        if db_path.is_symlink() or not db_path.is_file():
+            continue
+        pconn: sqlite3.Connection | None = None
+        try:
+            pconn = open_sqlite_readonly(db_path)
+            if _table_exists(pconn, "hermes_messages"):
+                rows = pconn.execute(
+                    """
+                    SELECT message_id, role, content, created_at
+                    FROM hermes_messages
+                    ORDER BY created_at DESC, seq DESC
+                    LIMIT ?
+                    """,
+                    (max(30, max_records // 4),),
+                ).fetchall()
+                for row in rows:
+                    content = redact_secrets(str(row["content"] or "")).strip()
+                    if not content:
+                        continue
+                    msg_id = str(row["message_id"])
+                    role = str(row["role"] or "user")
+                    created = str(row["created_at"] or "")[:10]
+                    bounded = content[:_MAX_SCAN_TEXT_CHARS]
+                    docs.append(
+                        _SearchableDoc(
+                            doc_id=f"transcript:hermes_msg:{slug}:{msg_id}",
+                            kind="transcript",
+                            source="transcripts",
+                            title=f"Hermes[{slug}] {role} message ({created or 'recent'})",
+                            path=str(db_path),
+                            project_slug=slug,
+                            status="active",
+                            trigger="",
+                            rule="",
+                            tags=("hermes", slug, role),
+                            citation=f"hermes_msg:{slug}:{msg_id}",
+                            body=bounded,
+                            content_hash=_hash_text(bounded),
+                        )
+                    )
+            if _table_exists(pconn, "approvals"):
+                rows = pconn.execute(
+                    """
+                    SELECT approval_id, run_id, target, decision, reason, created_at
+                    FROM approvals
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (max(20, max_records // 6),),
+                ).fetchall()
+                for row in rows:
+                    reason = redact_secrets(str(row["reason"] or "")).strip()
+                    if not reason:
+                        continue
+                    app_id = str(row["approval_id"])
+                    target = str(row["target"] or "")
+                    decision = str(row["decision"] or "")
+                    combined = f"{target} {decision}: {reason}"[:_MAX_SCAN_TEXT_CHARS]
+                    docs.append(
+                        _SearchableDoc(
+                            doc_id=f"transcript:approval:{slug}:{app_id}",
+                            kind="transcript",
+                            source="transcripts",
+                            title=f"Approval[{slug}] {target} ({decision})",
+                            path=str(db_path),
+                            project_slug=slug,
+                            status="active",
+                            trigger="",
+                            rule="",
+                            tags=("approval", slug, decision.lower()),
+                            citation=f"approval:{slug}:{app_id}",
+                            body=combined,
+                            content_hash=_hash_text(combined),
+                        )
+                    )
+        except (sqlite3.Error, OSError):
+            continue
+        finally:
+            if pconn is not None:
+                pconn.close()
+
+    return docs[: max(1, max_records)]
+
+
+# ---- Path B: Direct Grep / Regex Search -----------------------------------
+
+
+def _grep_search_docs(
+    docs: Sequence[_SearchableDoc],
+    query: str,
+    *,
+    regex: bool,
+    limit: int,
+) -> list[MemorySearchHit]:
+    cleaned = query.strip()
+    if not cleaned or not docs:
+        return []
+
+    compiled: re.Pattern[str] | None = None
+    if regex:
+        if len(cleaned) > _MAX_REGEX_LEN:
+            raise NyxMemoryError(
+                f"Regex query length ({len(cleaned)}) exceeds max ({_MAX_REGEX_LEN} chars)."
+            )
+        try:
+            compiled = re.compile(cleaned, re.IGNORECASE)
+        except re.error as exc:
+            raise NyxMemoryError(f"Invalid grep regex pattern: {exc}") from exc
+
+    lowered_query = cleaned.lower()
+    terms = [t for t in re.split(r"\s+", lowered_query) if len(t) >= 2]
+    scored: list[MemorySearchHit] = []
+
+    for doc in docs:
+        haystack = f"{doc.title}\n{doc.body}"
+        if compiled is not None:
+            match = compiled.search(haystack)
+            if match is None:
+                continue
+            snippet = _centered_window(haystack, match.start(), match.end())
+            score = 2.0
+        else:
+            lower_hay = haystack.lower()
+            pos = lower_hay.find(lowered_query)
+            if pos != -1:
+                snippet = _centered_window(haystack, pos, pos + len(lowered_query))
+                score = 2.0
+            elif len(terms) >= 2:
+                matched_positions: list[tuple[int, int]] = []
+                for term in terms:
+                    tpos = lower_hay.find(term)
+                    if tpos != -1:
+                        matched_positions.append((tpos, tpos + len(term)))
+                if not matched_positions:
+                    continue
+                ratio = len(matched_positions) / len(terms)
+                if ratio < 0.5:
+                    continue
+                first_start, first_end = matched_positions[0]
+                snippet = _centered_window(haystack, first_start, first_end)
+                score = round(0.8 + ratio, 4)
+            else:
+                continue
+
+        scored.append(
+            MemorySearchHit(
+                doc_id=doc.doc_id,
+                kind=doc.kind,
+                source=doc.source,
+                title=doc.title,
+                path=doc.path,
+                project_slug=doc.project_slug,
+                status=doc.status,
+                score=score,
+                snippet=snippet,
+                trigger=doc.trigger,
+                rule=doc.rule,
+                tags=list(doc.tags),
+                citation=doc.citation,
+                matched_by=["grep"],
+            )
+        )
+
+    scored.sort(key=lambda h: (-h.score, h.doc_id))
+    return scored[: max(1, limit)]
+
+
+# ---- Path C: Optional Local SQLite Float32 Vector Search ------------------
+
+
+def _pack_vector(vec: Sequence[float]) -> bytes:
+    return struct.pack(f"<{len(vec)}f", *(float(x) for x in vec))
+
+
+def _unpack_vector(blob: bytes, dim: int) -> tuple[float, ...]:
+    return struct.unpack(f"<{dim}f", blob)
+
+
+def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    if len(a) != len(b) or not a:
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for av, bv in zip(a, b, strict=True):
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(na) * math.sqrt(nb))
+
+
+def _ensure_vector_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS nyx_vectors (
+            doc_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            vec_blob BLOB NOT NULL,
+            PRIMARY KEY (doc_id, model)
+        )
+        """
+    )
+
+
+def _vector_search_docs(
+    vault: NyxVault,
+    docs: Sequence[_SearchableDoc],
+    query: str,
+    *,
+    embedder: EmbeddingProvider | None,
+    read_only: bool,
+    limit: int,
+) -> list[MemorySearchHit]:
+    if embedder is None or not query.strip() or not docs:
+        return []
+
+    model_name = embedder.model_name
+    cached: dict[str, tuple[str, tuple[float, ...]]] = {}
+    db_path = vault.index_db_path
+    vault._assert_no_symlinks(db_path)
+
+    # Load any existing cached vectors read-only first
+    if db_path.is_file():
+        ro_conn: sqlite3.Connection | None = None
+        try:
+            ro_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            ro_conn.row_factory = sqlite3.Row
+            if _table_exists(ro_conn, "nyx_vectors"):
+                rows = ro_conn.execute(
+                    "SELECT doc_id, content_hash, dim, vec_blob FROM nyx_vectors WHERE model = ?",
+                    (model_name,),
+                ).fetchall()
+                for row in rows:
+                    dim = int(row["dim"])
+                    blob = bytes(row["vec_blob"])
+                    if dim > 0 and len(blob) == dim * 4:
+                        cached[str(row["doc_id"])] = (
+                            str(row["content_hash"]),
+                            _unpack_vector(blob, dim),
+                        )
+        except sqlite3.Error:
+            cached = {}
+        finally:
+            if ro_conn is not None:
+                ro_conn.close()
+
+    doc_vectors: dict[str, tuple[float, ...]] = {}
+    missing_docs: list[_SearchableDoc] = []
+    for doc in docs:
+        entry = cached.get(doc.doc_id)
+        if entry is not None and entry[0] == doc.content_hash:
+            doc_vectors[doc.doc_id] = entry[1]
+        else:
+            missing_docs.append(doc)
+
+    # Embed query + any uncached docs in a single batch call
+    batch_texts = [query.strip(), *[f"{d.title}\n{d.body[:1_500]}" for d in missing_docs]]
+    try:
+        embedded = embedder.embed(batch_texts)
+    except NyxMemoryError:
+        return []
+    if len(embedded) != len(batch_texts) or not embedded[0]:
+        return []
+
+    query_vec = tuple(float(x) for x in embedded[0])
+    newly_computed: list[tuple[_SearchableDoc, tuple[float, ...]]] = []
+    for doc, raw_vec in zip(missing_docs, embedded[1:], strict=True):
+        if raw_vec:
+            tvec = tuple(float(x) for x in raw_vec)
+            doc_vectors[doc.doc_id] = tvec
+            newly_computed.append((doc, tvec))
+
+    # Persist newly computed vectors into disposable local SQLite cache (when read_only=False)
+    if newly_computed and not read_only:
+        with vault._document_lock(db_path):
+            vault._assert_no_symlinks(db_path)
+            vault.index_dir.mkdir(parents=True, exist_ok=True)
+            rw_conn = sqlite3.connect(str(db_path), timeout=5.0)
+            try:
+                rw_conn.execute("PRAGMA journal_mode=WAL;")
+                _ensure_vector_table(rw_conn)
+                rw_conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO nyx_vectors (doc_id, model, content_hash, dim, vec_blob)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (d.doc_id, model_name, d.content_hash, len(v), _pack_vector(v))
+                        for d, v in newly_computed
+                    ],
+                )
+                rw_conn.commit()
+            finally:
+                rw_conn.close()
+
+    scored: list[MemorySearchHit] = []
+    for doc in docs:
+        vec = doc_vectors.get(doc.doc_id)
+        if vec is None:
+            continue
+        sim = _cosine_similarity(query_vec, vec)
+        if sim < _VECTOR_SIMILARITY_FLOOR:
+            continue
+        scored.append(
+            MemorySearchHit(
+                doc_id=doc.doc_id,
+                kind=doc.kind,
+                source=doc.source,
+                title=doc.title,
+                path=doc.path,
+                project_slug=doc.project_slug,
+                status=doc.status,
+                score=round(sim, 4),
+                snippet=(
+                    f"When: {doc.trigger} -> {doc.rule}"
+                    if doc.kind == "lesson" and doc.trigger and doc.rule
+                    else _compact_snippet(doc.body)
+                ),
+                trigger=doc.trigger,
+                rule=doc.rule,
+                tags=list(doc.tags),
+                citation=doc.citation,
+                matched_by=["vector"],
+            )
+        )
+
+    scored.sort(key=lambda h: (-h.score, h.doc_id))
+    return scored[: max(1, limit)]
+
+
+# ---- Path A for Transcripts (in-memory BM25 over CJK/English tokens) ------
+
+
+def _bm25_search_transcripts(
+    transcript_docs: Sequence[_SearchableDoc],
+    query: str,
+    *,
+    project_slug: str | None,
+    include_global: bool,
+    global_only: bool,
+    limit: int,
+) -> list[MemorySearchHit]:
+    if not transcript_docs or not query.strip():
+        return []
+    indexed = [
+        _IndexedDoc(
+            doc_id=d.doc_id,
+            kind=d.kind,
+            title=d.title,
+            path=d.path,
+            project_slug=d.project_slug,
+            status=d.status,
+            trigger=d.trigger,
+            rule=d.rule,
+            tags=d.tags,
+            citation=d.citation,
+            body=d.body,
+            search_terms=" ".join(tokenize_for_index(f"{d.title}\n{d.body}")),
+        )
+        for d in transcript_docs
+    ]
+    hits = _lexical_search(
+        indexed,
+        query,
+        allowed_kinds=frozenset({"transcript"}),
+        target_project_slug=project_slug,
+        include_global=include_global,
+        include_retired=False,
+        limit=limit,
+        global_only=global_only,
+    )
+    return [
+        h.model_copy(update={"source": "transcripts", "matched_by": ["fts5"]}) for h in hits
+    ]
+
+
+# ---- Deterministic 3-Way Hybrid RRF Fusion --------------------------------
+
+
+def hybrid_search(
+    vault: NyxVault,
+    query: str,
+    *,
+    sources: tuple[RetrievalSource, ...] = ("memory",),
+    modes: tuple[RetrievalMode, ...] = ("fts5", "grep", "vector"),
+    kinds: tuple[MemoryDocumentKind, ...] | None = None,
+    project_slug: str | None = None,
+    include_global: bool = True,
+    global_only: bool = False,
+    include_retired: bool = False,
+    regex: bool = False,
+    limit: int = 8,
+    read_only: bool = False,
+    embedder: EmbeddingProvider | None = None,
+    index: NyxIndex | None = None,
+) -> list[MemorySearchHit]:
+    """Run 3-way hybrid retrieval (FTS5 + grep + optional vector) fused via deterministic RRF."""
+    cleaned = query.strip()
+    if not cleaned or not sources or not modes:
+        return []
+
+    normalized_slug: str | None = None
+    if project_slug is not None and project_slug.strip():
+        try:
+            normalized_slug = validate_project_slug(project_slug)
+        except ProvisioningValidationError as exc:
+            raise NyxMemoryError(str(exc)) from exc
+
+    vault._assert_no_symlinks(vault.context_dir)
+    allowed_kinds: frozenset[str] | None = frozenset(kinds) if kinds is not None else None
+    per_path_limit = max(12, limit * 3)
+
+    memory_docs: list[_SearchableDoc] = []
+    transcript_docs: list[_SearchableDoc] = []
+    if "memory" in sources:
+        memory_kinds: frozenset[str] | None = (
+            allowed_kinds - {"transcript"} if allowed_kinds is not None else None
+        )
+        if memory_kinds is None or memory_kinds:
+            memory_docs = _collect_memory_searchable_docs(
+                vault,
+                allowed_kinds=memory_kinds,
+                project_slug=normalized_slug,
+                include_global=include_global,
+                global_only=global_only,
+                include_retired=include_retired,
+            )
+    if "transcripts" in sources and (allowed_kinds is None or "transcript" in allowed_kinds):
+        transcript_docs = collect_transcript_documents(
+            vault,
+            project_slug=normalized_slug,
+            include_global=include_global,
+            global_only=global_only,
+        )
+
+    all_docs = [*memory_docs, *transcript_docs]
+    if not all_docs:
+        return []
+
+    ranked_lists: list[tuple[RetrievalMode, list[MemorySearchHit]]] = []
+
+    # Path A: Keyword FTS5 / BM25
+    if "fts5" in modes:
+        fts_hits: list[MemorySearchHit] = []
+        if memory_docs:
+            nyx_index = index or NyxIndex(vault)
+            mem_kind_tuple = (
+                tuple(k for k in kinds if k != "transcript") if kinds is not None else None
+            )
+            if mem_kind_tuple is None or mem_kind_tuple:
+                raw_mem_hits = nyx_index.search(
+                    cleaned,
+                    kinds=mem_kind_tuple,
+                    project_slug=normalized_slug,
+                    include_global=include_global,
+                    include_retired=include_retired,
+                    limit=per_path_limit,
+                    read_only=read_only,
+                    global_only=global_only,
+                )
+                fts_hits.extend(
+                    h.model_copy(update={"source": "memory", "matched_by": ["fts5"]})
+                    for h in raw_mem_hits
+                )
+        if transcript_docs:
+            fts_hits.extend(
+                _bm25_search_transcripts(
+                    transcript_docs,
+                    cleaned,
+                    project_slug=normalized_slug,
+                    include_global=include_global,
+                    global_only=global_only,
+                    limit=per_path_limit,
+                )
+            )
+        fts_hits.sort(key=lambda h: (-h.score, h.doc_id))
+        if fts_hits:
+            ranked_lists.append(("fts5", fts_hits[:per_path_limit]))
+
+    # Path B: Direct Grep / Regex
+    if "grep" in modes:
+        grep_hits = _grep_search_docs(all_docs, cleaned, regex=regex, limit=per_path_limit)
+        if grep_hits:
+            ranked_lists.append(("grep", grep_hits))
+
+    # Path C: Optional Local SQLite Float32 Vector RAG
+    if "vector" in modes and embedder is not None:
+        vec_hits = _vector_search_docs(
+            vault,
+            all_docs,
+            cleaned,
+            embedder=embedder,
+            read_only=read_only,
+            limit=per_path_limit,
+        )
+        if vec_hits:
+            ranked_lists.append(("vector", vec_hits))
+
+    if not ranked_lists:
+        return []
+
+    # Reciprocal Rank Fusion
+    rrf_scores: dict[str, float] = {}
+    best_hit: dict[str, MemorySearchHit] = {}
+    matched_modes: dict[str, list[RetrievalMode]] = {}
+
+    for mode, hits in ranked_lists:
+        weight = _MODE_WEIGHTS.get(mode, 1.0)
+        for rank, hit in enumerate(hits, start=1):
+            rrf_scores[hit.doc_id] = rrf_scores.get(hit.doc_id, 0.0) + weight / (RRF_K + rank)
+            modes_for_doc = matched_modes.setdefault(hit.doc_id, [])
+            if mode not in modes_for_doc:
+                modes_for_doc.append(mode)
+            # Prefer grep's centered match snippet when grep matched; else keep first seen
+            if hit.doc_id not in best_hit or mode == "grep":
+                best_hit[hit.doc_id] = hit
+
+    fused: list[MemorySearchHit] = []
+    for doc_id, base_score in rrf_scores.items():
+        hit = best_hit[doc_id]
+        total_score = base_score
+        if normalized_slug is not None and hit.project_slug == normalized_slug:
+            total_score += 0.004
+        fused.append(
+            hit.model_copy(
+                update={
+                    "score": round(total_score, 6),
+                    "matched_by": list(matched_modes[doc_id]),
+                }
+            )
+        )
+
+    fused.sort(key=lambda h: (-h.score, h.doc_id))
+    return fused[: max(1, limit)]
+
+
+# ---- L0 / L1 / L2 Retrieval Gating ("When to Retrieve?") ------------------
+
+
+def build_lessons_map_snippet(
+    vault: NyxVault,
+    *,
+    project_slug: str | None = None,
+    global_only: bool = False,
+    max_entries: int = 25,
+    max_chars: int = DEFAULT_LESSONS_MAP_MAX_CHARS,
+) -> str:
+    """L0 always-on compact index map of active lessons (titles + triggers, never full bodies)."""
+    if vault.context_dir.is_symlink() or vault.lessons_dir.is_symlink():
+        return ""
+    if not vault.lessons_dir.is_dir() or max_chars < 1:
+        return ""
+
+    records = vault.list_lessons(
+        status="active",
+        project_slug=project_slug,
+        include_global=True,
+        global_only=global_only,
+    )
+    if not records:
+        return ""
+
+    if project_slug is not None and not global_only:
+        proj_first = [r for r in records if r.project_slug == project_slug]
+        global_rest = [r for r in records if r.project_slug is None]
+        records = proj_first + global_rest
+
+    lines: list[str] = []
+    used = 0
+    for item in records[: max(1, max_entries)]:
+        scope_tag = f"project:{item.project_slug}" if item.project_slug else "global"
+        trigger_brief = item.trigger[:68].rstrip()
+        if len(item.trigger) > 68:
+            trigger_brief += "..."
+        entry = f"- `[{item.citation}]` ({scope_tag}) {item.title} — When: {trigger_brief}"
+        sep = 1 if lines else 0
+        if used + sep + len(entry) > max_chars:
+            break
+        lines.append(entry)
+        used += sep + len(entry)
+    return "\n".join(lines)
+
+
+def has_retrospective_cue(query: str) -> bool:
+    """Return True when the user explicitly asks about past history, decisions, or quotes."""
+    return bool(query and _RETROSPECTIVE_CUE_RE.search(query))
+
+
+def is_trivial_acknowledgement(query: str) -> bool:
+    """Return True for short chit-chat/continuation turns where passive recall adds only noise."""
+    cleaned = query.strip()
+    if not cleaned:
+        return True
+    return bool(_TRIVIAL_ACK_RE.match(cleaned))
+
+
+def _has_substantive_token_overlap(query: str, hit: MemorySearchHit) -> bool:
+    """Require at least one multi-char ASCII or CJK bigram overlap for FTS5-only L1 gating."""
+    q_tokens = {tok for tok in tokenize_for_index(query) if len(tok) >= 2}
+    if not q_tokens:
+        return False
+    doc_text = f"{hit.title}\n{hit.trigger}\n{hit.rule}\n{hit.snippet}\n{' '.join(hit.tags)}"
+    d_tokens = {tok for tok in tokenize_for_index(doc_text) if len(tok) >= 2}
+    return bool(q_tokens.intersection(d_tokens))
+
+
+def build_gated_recall_bundle(
+    vault: NyxVault,
+    *,
+    query: str = "",
+    has_open_escalations: bool = False,
+    project_slug: str | None = None,
+    global_only: bool = False,
+    max_lessons: int = 5,
+    max_transcripts: int = 4,
+    max_chars: int = RECALL_DEFAULT_MAX_CHARS,
+    lessons_map_max_chars: int = DEFAULT_LESSONS_MAP_MAX_CHARS,
+    min_rrf_score: float = 0.014,
+    read_only: bool = False,
+    embedder: EmbeddingProvider | None = None,
+    index: NyxIndex | None = None,
+) -> RecallBundle:
+    """Execute L0 map + L1 deterministic pre-turn retrieval gate for Zeus/Hermes prompts."""
+    vault._assert_no_symlinks(vault.context_dir)
+    normalized_slug: str | None = None
+    if project_slug is not None and project_slug.strip():
+        try:
+            normalized_slug = validate_project_slug(project_slug)
+        except ProvisioningValidationError as exc:
+            raise NyxMemoryError(str(exc)) from exc
+
+    lessons_map = build_lessons_map_snippet(
+        vault,
+        project_slug=normalized_slug,
+        global_only=global_only,
+        max_chars=lessons_map_max_chars,
+    )
+
+    active_modes: tuple[RetrievalMode, ...] = (
+        ("fts5", "grep", "vector") if embedder is not None else ("fts5", "grep")
+    )
+    cleaned_query = query.strip()
+    retrospective = has_retrospective_cue(cleaned_query)
+
+    # Gate check 1: Short-circuit trivial acks / empty turns when no escalation is pending
+    if not has_open_escalations and not retrospective and is_trivial_acknowledgement(cleaned_query):
+        return RecallBundle(
+            query=cleaned_query,
+            project_slug=normalized_slug,
+            lessons_map_snippet=lessons_map,
+            gate_decision=RetrievalGateDecision(
+                should_retrieve=False,
+                reason="skipped_low_signal",
+                triggered_sources=[],
+                triggered_modes=[],
+                top_score=0.0,
+            ),
+        )
+
+    # Gate check 2: Determine sources & run hybrid retrieval
+    target_sources: tuple[RetrievalSource, ...] = (
+        ("memory", "transcripts") if retrospective else ("memory",)
+    )
+    lesson_hits: list[MemorySearchHit] = []
+    transcript_hits: list[MemorySearchHit] = []
+
+    if cleaned_query:
+        if "memory" in target_sources:
+            lesson_hits = hybrid_search(
+                vault,
+                cleaned_query,
+                sources=("memory",),
+                modes=active_modes,
+                kinds=("lesson",),
+                project_slug=normalized_slug,
+                include_global=True,
+                global_only=global_only,
+                include_retired=False,
+                limit=max(1, max_lessons),
+                read_only=read_only,
+                embedder=embedder,
+                index=index,
+            )
+        if "transcripts" in target_sources:
+            transcript_hits = hybrid_search(
+                vault,
+                cleaned_query,
+                sources=("transcripts",),
+                modes=active_modes,
+                kinds=("transcript",),
+                project_slug=normalized_slug,
+                include_global=True,
+                global_only=global_only,
+                limit=max(1, max_transcripts),
+                read_only=read_only,
+                embedder=embedder,
+                index=index,
+            )
+
+    # When escalations are pending and keyword/grep returned 0 hits, fall back to top-3 recent
+    if has_open_escalations and not lesson_hits:
+        recent = vault.list_lessons(
+            status="active",
+            project_slug=normalized_slug,
+            include_global=True,
+            global_only=global_only,
+        )
+        for item in recent[: min(3, max(1, max_lessons))]:
+            lesson_hits.append(
+                MemorySearchHit(
+                    doc_id=f"lesson:{item.lesson_id}",
+                    kind="lesson",
+                    source="memory",
+                    title=item.title,
+                    path=str(vault.lesson_path(item.lesson_id)),
+                    project_slug=item.project_slug,
+                    status=item.status,
+                    score=0.015,
+                    snippet=f"When: {item.trigger} -> {item.rule}",
+                    trigger=item.trigger,
+                    rule=item.rule,
+                    tags=list(item.tags),
+                    citation=item.citation,
+                    matched_by=["fts5"],
+                )
+            )
+
+    top_score = max(
+        [h.score for h in (*lesson_hits, *transcript_hits)],
+        default=0.0,
+    )
+    has_grep_match = any("grep" in h.matched_by for h in (*lesson_hits, *transcript_hits))
+    has_vector_match = any("vector" in h.matched_by for h in (*lesson_hits, *transcript_hits))
+
+    if has_open_escalations:
+        should_retrieve = bool(lesson_hits or transcript_hits)
+        reason: str = "open_escalations" if should_retrieve else "empty_vault"
+    elif retrospective:
+        should_retrieve = bool(lesson_hits or transcript_hits)
+        reason = "retrospective_cue" if should_retrieve else "empty_vault"
+    elif lesson_hits and (
+        has_grep_match
+        or has_vector_match
+        or (
+            top_score >= min_rrf_score
+            and _has_substantive_token_overlap(cleaned_query, lesson_hits[0])
+        )
+    ):
+        should_retrieve = True
+        reason = "high_relevance_hit"
+    else:
+        should_retrieve = False
+        reason = "skipped_low_signal"
+
+    if not should_retrieve:
+        return RecallBundle(
+            query=cleaned_query,
+            project_slug=normalized_slug,
+            lessons_map_snippet=lessons_map,
+            gate_decision=RetrievalGateDecision(
+                should_retrieve=False,
+                reason=reason,  # type: ignore[arg-type]
+                triggered_sources=[],
+                triggered_modes=[],
+                top_score=round(top_score, 6),
+            ),
+        )
+
+    # Enforce strict max_chars on kept lesson hits
+    kept_lessons: list[MemorySearchHit] = []
+    used_chars = 0
+    truncated = False
+    for hit in lesson_hits:
+        probe = RecallBundle(lessons=[*kept_lessons, hit]).rendered_lessons_markdown(
+            max_chars=max_chars + 10_000
+        )
+        if len(probe) > max_chars:
+            truncated = True
+            break
+        kept_lessons.append(hit)
+        used_chars = len(probe)
+
+    kept_transcripts: list[MemorySearchHit] = []
+    for hit in transcript_hits:
+        probe = RecallBundle(
+            transcript_hits=[*kept_transcripts, hit]
+        ).rendered_transcripts_markdown(max_chars=max_chars + 10_000)
+        if len(probe) > max_chars:
+            truncated = True
+            break
+        kept_transcripts.append(hit)
+
+    return RecallBundle(
+        query=cleaned_query,
+        project_slug=normalized_slug,
+        lessons_map_snippet=lessons_map,
+        lessons=kept_lessons,
+        transcript_hits=kept_transcripts,
+        gate_decision=RetrievalGateDecision(
+            should_retrieve=True,
+            reason=reason,  # type: ignore[arg-type]
+            triggered_sources=list(target_sources),
+            triggered_modes=list(active_modes),
+            top_score=round(top_score, 6),
+        ),
+        total_chars=used_chars,
+        truncated=truncated,
+    )

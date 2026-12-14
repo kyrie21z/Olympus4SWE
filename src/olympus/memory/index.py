@@ -9,6 +9,7 @@ import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 
+from olympus.core.global_store import open_sqlite_readonly
 from olympus.core.provisioning_rules import (
     ProvisioningValidationError,
     validate_project_slug,
@@ -343,10 +344,8 @@ class NyxIndex:
         if not self.db_path.is_file():
             return None
         try:
-            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
-            conn.row_factory = sqlite3.Row
-            return conn
-        except sqlite3.Error:
+            return open_sqlite_readonly(self.db_path, timeout=2.0)
+        except (sqlite3.Error, OSError):
             return None
 
     def _read_meta(self, conn: sqlite3.Connection) -> dict[str, str]:

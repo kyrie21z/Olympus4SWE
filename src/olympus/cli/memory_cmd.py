@@ -254,8 +254,8 @@ def cmd_recall(
                 update={
                     "profile_snippet": vault.read_profile(max_chars=2_000).strip(),
                     "project_snippet": (
-                        vault.read_project(project, max_chars=2_000).strip()
-                        if project
+                        vault.read_project(bundle.project_slug, max_chars=2_000).strip()
+                        if bundle.project_slug
                         else ""
                     ),
                 }

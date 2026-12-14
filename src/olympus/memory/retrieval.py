@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 import re
@@ -11,7 +12,7 @@ import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
@@ -48,9 +49,69 @@ _MODE_WEIGHTS: dict[RetrievalMode, float] = {
     "vector": 1.0,
 }
 _VECTOR_SIMILARITY_FLOOR = 0.15
+_L1_VECTOR_GATE_FLOOR = 0.60
 _MAX_REGEX_LEN = 256
 _MAX_SCAN_TEXT_CHARS = 4_000
 DEFAULT_LESSONS_MAP_MAX_CHARS = 900
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "for",
+        "the",
+        "and",
+        "with",
+        "from",
+        "when",
+        "that",
+        "this",
+        "what",
+        "how",
+        "can",
+        "you",
+        "new",
+        "page",
+        "me",
+        "to",
+        "in",
+        "on",
+        "of",
+        "is",
+        "are",
+        "be",
+        "do",
+        "we",
+        "it",
+        "at",
+        "by",
+        "or",
+        "as",
+        "an",
+        "my",
+        "our",
+        "your",
+        "please",
+        "help",
+        "run",
+        "use",
+        "check",
+        "create",
+        "make",
+        "一个",
+        "一下",
+        "我们",
+        "你们",
+        "什么",
+        "怎么",
+        "可以",
+        "需要",
+        "这个",
+        "那个",
+        "帮我",
+        "给我",
+        "今天",
+        "现在",
+    }
+)
 
 _TRIVIAL_ACK_RE = re.compile(
     r"^(?:"
@@ -233,7 +294,7 @@ def _collect_memory_searchable_docs(
                 tags=doc.tags,
                 citation=doc.citation,
                 body=bounded_body,
-                content_hash=_hash_text(bounded_body),
+                content_hash=_hash_text(f"{doc.title}\n{bounded_body}"),
             )
         )
     return out
@@ -262,6 +323,7 @@ def collect_transcript_documents(
 
     docs: list[_SearchableDoc] = []
     project_slug_by_id: dict[str, str] = {}
+    project_id_by_slug: dict[str, str] = {}
     project_dbs: list[tuple[str, Path]] = []
 
     conn: sqlite3.Connection | None = None
@@ -275,6 +337,7 @@ def collect_transcript_documents(
                 pid = str(row["project_id"])
                 slug = str(row["slug"])
                 project_slug_by_id[pid] = slug
+                project_id_by_slug[slug] = pid
                 if str(row["status"]) != "active" or not row["state_dir"]:
                     continue
                 if global_only:
@@ -283,11 +346,64 @@ def collect_transcript_documents(
                     continue
                 state_dir = Path(str(row["state_dir"])).expanduser()
                 db_candidate = state_dir / "olympus.db"
-                if not state_dir.is_symlink() and not db_candidate.is_symlink():
+                if (
+                    not state_dir.is_symlink()
+                    and not db_candidate.is_symlink()
+                    and db_candidate.is_file()
+                ):
                     project_dbs.append((slug, db_candidate))
 
+        # Allocate balanced budgets across global.db vs active project olympus.db files
+        # so global chatter never starves project hermes_messages/approvals.
+        effective_max = max(12, max_records)
+        if project_dbs:
+            project_budget = max(4, effective_max // 2)
+            global_budget = max(4, effective_max - project_budget)
+        else:
+            project_budget = 0
+            global_budget = effective_max
+
+        zeus_limit = max(2, global_budget // 2) if include_global else 0
+        rem_global = max(2, global_budget - zeus_limit)
+        esc_limit = max(1, (rem_global + 1) // 2)
+        del_limit = max(1, rem_global - esc_limit)
+
+        # Build SQL WHERE clause for project-scoped global tables (escalations / delegations).
+        target_pid: str | None = (
+            project_id_by_slug.get(normalized_slug) if normalized_slug is not None else None
+        )
+        known_pids = sorted(project_slug_by_id.keys())
+        scoped_where = ""
+        scoped_params: list[object] = []
+        skip_scoped_tables = False
+        if global_only:
+            scoped_where = "WHERE project_id IS NULL"
+        elif normalized_slug is not None:
+            if target_pid is not None and include_global:
+                scoped_where = "WHERE (project_id = ? OR project_id IS NULL)"
+                scoped_params = [target_pid]
+            elif target_pid is not None:
+                scoped_where = "WHERE project_id = ?"
+                scoped_params = [target_pid]
+            elif include_global:
+                scoped_where = "WHERE project_id IS NULL"
+            else:
+                skip_scoped_tables = True
+        elif known_pids:
+            # Exclude orphan non-null project_ids directly in SQL (fail-closed).
+            placeholders = ", ".join("?" for _ in known_pids)
+            if include_global:
+                scoped_where = f"WHERE (project_id IS NULL OR project_id IN ({placeholders}))"
+            else:
+                scoped_where = f"WHERE project_id IN ({placeholders})"
+            scoped_params = list(known_pids)
+        elif include_global:
+            scoped_where = "WHERE project_id IS NULL"
+        else:
+            skip_scoped_tables = True
+
         # 1. Global zeus_messages (global scope)
-        if include_global and _table_exists(conn, "zeus_messages"):
+        if include_global and zeus_limit > 0 and _table_exists(conn, "zeus_messages"):
             rows = conn.execute(
                 """
                 SELECT message_id, role, content, created_at
@@ -295,7 +411,7 @@ def collect_transcript_documents(
                 ORDER BY created_at DESC, seq DESC
                 LIMIT ?
                 """,
-                (max(40, max_records // 2),),
+                (zeus_limit,),
             ).fetchall()
             for row in rows:
                 content = redact_secrets(str(row["content"] or "")).strip()
@@ -305,13 +421,14 @@ def collect_transcript_documents(
                 role = str(row["role"] or "user")
                 created = str(row["created_at"] or "")[:10]
                 citation = f"user_message:{msg_id}" if role == "user" else f"zeus_msg-{msg_id}"
+                title = f"Zeus {role} message ({created or 'recent'})"
                 bounded = content[:_MAX_SCAN_TEXT_CHARS]
                 docs.append(
                     _SearchableDoc(
                         doc_id=f"transcript:zeus_msg:{msg_id}",
                         kind="transcript",
                         source="transcripts",
-                        title=f"Zeus {role} message ({created or 'recent'})",
+                        title=title,
                         path=str(global_db),
                         project_slug=None,
                         status="active",
@@ -320,26 +437,31 @@ def collect_transcript_documents(
                         tags=("zeus", role),
                         citation=citation,
                         body=bounded,
-                        content_hash=_hash_text(bounded),
+                        content_hash=_hash_text(f"{title}\n{bounded}"),
                     )
                 )
 
-        # 2. Global escalations (scoped to project_slug if linked, else global)
-        if _table_exists(conn, "escalations"):
+        # 2. Global escalations (SQL WHERE pushdown + fail-closed on orphan project_id)
+        if not skip_scoped_tables and _table_exists(conn, "escalations"):
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     escalation_id, project_id, category, status,
                     question_summary, ruling_payload_json, profile_rule_suggestion, updated_at
                 FROM escalations
+                {scoped_where}
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
-                (max(30, max_records // 4),),
+                [*scoped_params, esc_limit],
             ).fetchall()
             for row in rows:
                 esc_pid = str(row["project_id"]) if row["project_id"] is not None else None
-                esc_slug = project_slug_by_id.get(esc_pid) if esc_pid else None
+                esc_slug: str | None = None
+                if esc_pid is not None:
+                    esc_slug = project_slug_by_id.get(esc_pid)
+                    if esc_slug is None:
+                        continue  # Fail-closed: never downgrade orphan project_id to global
                 if global_only and esc_slug is not None:
                     continue
                 if normalized_slug is not None:
@@ -360,13 +482,14 @@ def collect_transcript_documents(
                 parts = [p for p in (q_text, ruling_msg, suggestion) if p]
                 if not parts:
                     continue
+                title = f"Escalation {esc_id} ({row['category']}/{row['status']})"
                 combined = redact_secrets(" | ".join(parts))[:_MAX_SCAN_TEXT_CHARS]
                 docs.append(
                     _SearchableDoc(
                         doc_id=f"transcript:escalation:{esc_id}",
                         kind="transcript",
                         source="transcripts",
-                        title=f"Escalation {esc_id} ({row['category']}/{row['status']})",
+                        title=title,
                         path=str(global_db),
                         project_slug=esc_slug,
                         status="active",
@@ -375,24 +498,29 @@ def collect_transcript_documents(
                         tags=("escalation", str(row["category"] or "")),
                         citation=f"escalation:{esc_id}",
                         body=combined,
-                        content_hash=_hash_text(combined),
+                        content_hash=_hash_text(f"{title}\n{combined}"),
                     )
                 )
 
-        # 3. Global delegations
-        if _table_exists(conn, "delegations"):
+        # 3. Global delegations (SQL WHERE pushdown + fail-closed on orphan project_id)
+        if not skip_scoped_tables and _table_exists(conn, "delegations"):
             rows = conn.execute(
-                """
+                f"""
                 SELECT delegation_id, project_id, objective, summary, updated_at
                 FROM delegations
+                {scoped_where}
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
-                (max(20, max_records // 6),),
+                [*scoped_params, del_limit],
             ).fetchall()
             for row in rows:
                 del_pid = str(row["project_id"]) if row["project_id"] is not None else None
-                del_slug = project_slug_by_id.get(del_pid) if del_pid else None
+                del_slug: str | None = None
+                if del_pid is not None:
+                    del_slug = project_slug_by_id.get(del_pid)
+                    if del_slug is None:
+                        continue  # Fail-closed: never downgrade orphan project_id to global
                 if global_only and del_slug is not None:
                     continue
                 if normalized_slug is not None:
@@ -413,12 +541,13 @@ def collect_transcript_documents(
                 )[:_MAX_SCAN_TEXT_CHARS]
                 if not combined:
                     continue
+                title = f"Delegation {del_id}"
                 docs.append(
                     _SearchableDoc(
                         doc_id=f"transcript:delegation:{del_id}",
                         kind="transcript",
                         source="transcripts",
-                        title=f"Delegation {del_id}",
+                        title=title,
                         path=str(global_db),
                         project_slug=del_slug,
                         status="active",
@@ -427,7 +556,7 @@ def collect_transcript_documents(
                         tags=("delegation",),
                         citation=f"delegation:{del_id}",
                         body=combined,
-                        content_hash=_hash_text(combined),
+                        content_hash=_hash_text(f"{title}\n{combined}"),
                     )
                 )
     except (sqlite3.Error, OSError):
@@ -436,93 +565,155 @@ def collect_transcript_documents(
         if conn is not None:
             conn.close()
 
-    # 4. Scoped project olympus.db (hermes_messages + approvals)
-    for slug, db_path in project_dbs:
-        if db_path.is_symlink() or not db_path.is_file():
-            continue
-        pconn: sqlite3.Connection | None = None
-        try:
-            pconn = open_sqlite_readonly(db_path)
-            if _table_exists(pconn, "hermes_messages"):
-                rows = pconn.execute(
-                    """
-                    SELECT message_id, role, content, created_at
-                    FROM hermes_messages
-                    ORDER BY created_at DESC, seq DESC
-                    LIMIT ?
-                    """,
-                    (max(30, max_records // 4),),
-                ).fetchall()
-                for row in rows:
-                    content = redact_secrets(str(row["content"] or "")).strip()
-                    if not content:
-                        continue
-                    msg_id = str(row["message_id"])
-                    role = str(row["role"] or "user")
-                    created = str(row["created_at"] or "")[:10]
-                    bounded = content[:_MAX_SCAN_TEXT_CHARS]
-                    docs.append(
-                        _SearchableDoc(
-                            doc_id=f"transcript:hermes_msg:{slug}:{msg_id}",
-                            kind="transcript",
-                            source="transcripts",
-                            title=f"Hermes[{slug}] {role} message ({created or 'recent'})",
-                            path=str(db_path),
-                            project_slug=slug,
-                            status="active",
-                            trigger="",
-                            rule="",
-                            tags=("hermes", slug, role),
-                            citation=f"hermes_msg:{slug}:{msg_id}",
-                            body=bounded,
-                            content_hash=_hash_text(bounded),
+    # 4. Scoped project olympus.db (fair per-project quota split between messages & approvals)
+    if project_dbs and project_budget > 0:
+        per_project = max(2, project_budget // len(project_dbs))
+        msg_quota = max(1, (per_project + 1) // 2)
+        app_quota = max(1, per_project - msg_quota)
+        for slug, db_path in project_dbs:
+            if db_path.is_symlink() or not db_path.is_file():
+                continue
+            pconn: sqlite3.Connection | None = None
+            try:
+                pconn = open_sqlite_readonly(db_path)
+                if _table_exists(pconn, "hermes_messages"):
+                    rows = pconn.execute(
+                        """
+                        SELECT message_id, role, content, created_at
+                        FROM hermes_messages
+                        ORDER BY created_at DESC, seq DESC
+                        LIMIT ?
+                        """,
+                        (msg_quota,),
+                    ).fetchall()
+                    for row in rows:
+                        content = redact_secrets(str(row["content"] or "")).strip()
+                        if not content:
+                            continue
+                        msg_id = str(row["message_id"])
+                        role = str(row["role"] or "user")
+                        created = str(row["created_at"] or "")[:10]
+                        title = f"Hermes[{slug}] {role} message ({created or 'recent'})"
+                        bounded = content[:_MAX_SCAN_TEXT_CHARS]
+                        docs.append(
+                            _SearchableDoc(
+                                doc_id=f"transcript:hermes_msg:{slug}:{msg_id}",
+                                kind="transcript",
+                                source="transcripts",
+                                title=title,
+                                path=str(db_path),
+                                project_slug=slug,
+                                status="active",
+                                trigger="",
+                                rule="",
+                                tags=("hermes", slug, role),
+                                citation=f"hermes_msg:{slug}:{msg_id}",
+                                body=bounded,
+                                content_hash=_hash_text(f"{title}\n{bounded}"),
+                            )
                         )
-                    )
-            if _table_exists(pconn, "approvals"):
-                rows = pconn.execute(
-                    """
-                    SELECT approval_id, run_id, target, decision, reason, created_at
-                    FROM approvals
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (max(20, max_records // 6),),
-                ).fetchall()
-                for row in rows:
-                    reason = redact_secrets(str(row["reason"] or "")).strip()
-                    if not reason:
-                        continue
-                    app_id = str(row["approval_id"])
-                    target = str(row["target"] or "")
-                    decision = str(row["decision"] or "")
-                    combined = f"{target} {decision}: {reason}"[:_MAX_SCAN_TEXT_CHARS]
-                    docs.append(
-                        _SearchableDoc(
-                            doc_id=f"transcript:approval:{slug}:{app_id}",
-                            kind="transcript",
-                            source="transcripts",
-                            title=f"Approval[{slug}] {target} ({decision})",
-                            path=str(db_path),
-                            project_slug=slug,
-                            status="active",
-                            trigger="",
-                            rule="",
-                            tags=("approval", slug, decision.lower()),
-                            citation=f"approval:{slug}:{app_id}",
-                            body=combined,
-                            content_hash=_hash_text(combined),
+                if _table_exists(pconn, "approvals"):
+                    rows = pconn.execute(
+                        """
+                        SELECT approval_id, run_id, target, decision, reason, created_at
+                        FROM approvals
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                        """,
+                        (app_quota,),
+                    ).fetchall()
+                    for row in rows:
+                        reason = redact_secrets(str(row["reason"] or "")).strip()
+                        if not reason:
+                            continue
+                        app_id = str(row["approval_id"])
+                        target = str(row["target"] or "")
+                        decision = str(row["decision"] or "")
+                        title = f"Approval[{slug}] {target} ({decision})"
+                        combined = f"{target} {decision}: {reason}"[:_MAX_SCAN_TEXT_CHARS]
+                        docs.append(
+                            _SearchableDoc(
+                                doc_id=f"transcript:approval:{slug}:{app_id}",
+                                kind="transcript",
+                                source="transcripts",
+                                title=title,
+                                path=str(db_path),
+                                project_slug=slug,
+                                status="active",
+                                trigger="",
+                                rule="",
+                                tags=("approval", slug, decision.lower()),
+                                citation=f"approval:{slug}:{app_id}",
+                                body=combined,
+                                content_hash=_hash_text(f"{title}\n{combined}"),
+                            )
                         )
-                    )
-        except (sqlite3.Error, OSError):
-            continue
-        finally:
-            if pconn is not None:
-                pconn.close()
+            except (sqlite3.Error, OSError):
+                continue
+            finally:
+                if pconn is not None:
+                    pconn.close()
 
-    return docs[: max(1, max_records)]
+    return docs
 
 
 # ---- Path B: Direct Grep / Regex Search -----------------------------------
+
+
+def _assert_safe_regex_ast(
+    nodes: Any,
+    sre_parse: Any,
+    *,
+    in_repeat: bool = False,
+) -> None:
+    """Reject ReDoS-prone regex constructs (nested quantifiers, backreferences, lookarounds)."""
+    repeat_ops = {sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT}
+    if hasattr(sre_parse, "POSSESSIVE_REPEAT"):
+        repeat_ops.add(sre_parse.POSSESSIVE_REPEAT)
+    forbidden_ops = {sre_parse.GROUPREF, sre_parse.GROUPREF_EXISTS}
+    assert_ops = {sre_parse.ASSERT, sre_parse.ASSERT_NOT}
+
+    for op, av in nodes:
+        if op in forbidden_ops:
+            raise NyxMemoryError("Unsafe regex rejected: backreferences are not permitted.")
+        if op in assert_ops:
+            raise NyxMemoryError("Unsafe regex rejected: lookahead/lookbehind assertions disabled.")
+        if op in repeat_ops:
+            _min_c, max_c, sub = av
+            is_variable = max_c == sre_parse.MAXREPEAT or max_c > 1
+            if in_repeat and is_variable:
+                raise NyxMemoryError(
+                    "Unsafe regex rejected: nested quantifiers risk catastrophic backtracking."
+                )
+            _assert_safe_regex_ast(sub, sre_parse, in_repeat=in_repeat or is_variable)
+        elif op == sre_parse.SUBPATTERN:
+            _assert_safe_regex_ast(av[3], sre_parse, in_repeat=in_repeat)
+        elif op == sre_parse.BRANCH:
+            branches = av[1]
+            if in_repeat and len(branches) > 1:
+                raise NyxMemoryError(
+                    "Unsafe regex rejected: alternation inside a repeated group is not permitted."
+                )
+            for branch in branches:
+                _assert_safe_regex_ast(branch, sre_parse, in_repeat=in_repeat)
+
+
+def _compile_safe_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a ReDoS-checked regex pattern with strict length and AST safety bounds."""
+    if len(pattern) > _MAX_REGEX_LEN:
+        raise NyxMemoryError(
+            f"Regex query length ({len(pattern)}) exceeds max ({_MAX_REGEX_LEN} chars)."
+        )
+    sre_parse = importlib.import_module("re._parser")
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error as exc:
+        raise NyxMemoryError(f"Invalid grep regex pattern: {exc}") from exc
+    _assert_safe_regex_ast(parsed, sre_parse)
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise NyxMemoryError(f"Invalid grep regex pattern: {exc}") from exc
 
 
 def _grep_search_docs(
@@ -536,16 +727,7 @@ def _grep_search_docs(
     if not cleaned or not docs:
         return []
 
-    compiled: re.Pattern[str] | None = None
-    if regex:
-        if len(cleaned) > _MAX_REGEX_LEN:
-            raise NyxMemoryError(
-                f"Regex query length ({len(cleaned)}) exceeds max ({_MAX_REGEX_LEN} chars)."
-            )
-        try:
-            compiled = re.compile(cleaned, re.IGNORECASE)
-        except re.error as exc:
-            raise NyxMemoryError(f"Invalid grep regex pattern: {exc}") from exc
+    compiled: re.Pattern[str] | None = _compile_safe_regex(cleaned) if regex else None
 
     lowered_query = cleaned.lower()
     terms = [t for t in re.split(r"\s+", lowered_query) if len(t) >= 2]
@@ -663,12 +845,11 @@ def _vector_search_docs(
     db_path = vault.index_db_path
     vault._assert_no_symlinks(db_path)
 
-    # Load any existing cached vectors read-only first
+    # Load any existing cached vectors strictly read-only (zero -wal/-shm sidecars)
     if db_path.is_file():
         ro_conn: sqlite3.Connection | None = None
         try:
-            ro_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
-            ro_conn.row_factory = sqlite3.Row
+            ro_conn = open_sqlite_readonly(db_path, timeout=2.0)
             if _table_exists(ro_conn, "nyx_vectors"):
                 rows = ro_conn.execute(
                     "SELECT doc_id, content_hash, dim, vec_blob FROM nyx_vectors WHERE model = ?",
@@ -682,7 +863,7 @@ def _vector_search_docs(
                             str(row["content_hash"]),
                             _unpack_vector(blob, dim),
                         )
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             cached = {}
         finally:
             if ro_conn is not None:
@@ -1039,12 +1220,16 @@ def is_trivial_acknowledgement(query: str) -> bool:
 
 
 def _has_substantive_token_overlap(query: str, hit: MemorySearchHit) -> bool:
-    """Require at least one multi-char ASCII or CJK bigram overlap for FTS5-only L1 gating."""
-    q_tokens = {tok for tok in tokenize_for_index(query) if len(tok) >= 2}
+    """Require at least one non-stopword multi-char ASCII or CJK bigram overlap for FTS5 gating."""
+    q_tokens = {
+        tok for tok in tokenize_for_index(query) if len(tok) >= 2 and tok not in _STOPWORDS
+    }
     if not q_tokens:
         return False
     doc_text = f"{hit.title}\n{hit.trigger}\n{hit.rule}\n{hit.snippet}\n{' '.join(hit.tags)}"
-    d_tokens = {tok for tok in tokenize_for_index(doc_text) if len(tok) >= 2}
+    d_tokens = {
+        tok for tok in tokenize_for_index(doc_text) if len(tok) >= 2 and tok not in _STOPWORDS
+    }
     return bool(q_tokens.intersection(d_tokens))
 
 
@@ -1174,7 +1359,34 @@ def build_gated_recall_bundle(
         default=0.0,
     )
     has_grep_match = any("grep" in h.matched_by for h in (*lesson_hits, *transcript_hits))
-    has_vector_match = any("vector" in h.matched_by for h in (*lesson_hits, *transcript_hits))
+    has_strong_vector_match = False
+    if (
+        embedder is not None
+        and not has_grep_match
+        and not has_open_escalations
+        and not retrospective
+        and any("vector" in h.matched_by for h in lesson_hits)
+    ):
+        # Verify raw cosine similarity clears the higher L1 auto-trigger floor (0.60)
+        # so dense embedding models' typical 0.25-0.55 background similarity doesn't auto-fire.
+        top_vec_hits = _vector_search_docs(
+            vault,
+            _collect_memory_searchable_docs(
+                vault,
+                allowed_kinds=frozenset({"lesson"}),
+                project_slug=normalized_slug,
+                include_global=True,
+                global_only=global_only,
+                include_retired=False,
+            ),
+            cleaned_query,
+            embedder=embedder,
+            read_only=True,
+            limit=1,
+        )
+        has_strong_vector_match = bool(
+            top_vec_hits and top_vec_hits[0].score >= _L1_VECTOR_GATE_FLOOR
+        )
 
     if has_open_escalations:
         should_retrieve = bool(lesson_hits or transcript_hits)
@@ -1184,7 +1396,7 @@ def build_gated_recall_bundle(
         reason = "retrospective_cue" if should_retrieve else "empty_vault"
     elif lesson_hits and (
         has_grep_match
-        or has_vector_match
+        or has_strong_vector_match
         or (
             top_score >= min_rrf_score
             and _has_substantive_token_overlap(cleaned_query, lesson_hits[0])

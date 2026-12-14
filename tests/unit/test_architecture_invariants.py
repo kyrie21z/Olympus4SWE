@@ -23,6 +23,7 @@ OLYMPUS_SUBPACKAGES = frozenset(
     {
         "core",
         "providers",
+        "memory",
         "tools",
         "harness",
         "stages",
@@ -200,7 +201,16 @@ def test_vendor_llm_sdks_confined_to_providers() -> None:
 
 def test_domain_and_runtime_layers_do_not_import_web_or_cli() -> None:
     """Core and runtime packages must remain decoupled from Web/CLI presentation layers."""
-    isolated_packages = ("core", "providers", "tools", "harness", "stages", "graph", "session")
+    isolated_packages = (
+        "core",
+        "providers",
+        "memory",
+        "tools",
+        "harness",
+        "stages",
+        "graph",
+        "session",
+    )
     violations: list[ImportEdge] = []
     for pkg in isolated_packages:
         for edge in _iter_package_imports(OLYMPUS_SRC / pkg):
@@ -250,6 +260,21 @@ def test_providers_and_tools_respect_bottom_layer_boundaries() -> None:
     assert not tools_violations, _format_violations(
         tools_violations,
         "Keep olympus.tools below harness/stages orchestration layers.",
+    )
+
+
+def test_memory_layer_respects_boundaries() -> None:
+    """``olympus.memory`` (Nyx) may depend only on ``core``/``providers``, never upper layers."""
+    memory_forbidden = OLYMPUS_SUBPACKAGES - {"core", "providers", "memory"}
+    forbidden_roots = VENDOR_LLM_SDKS | WEB_AND_CLI_FRAMEWORKS | {"tests"}
+    violations = [
+        edge
+        for edge in _iter_package_imports(OLYMPUS_SRC / "memory")
+        if edge.olympus_subpackage in memory_forbidden or edge.top_level in forbidden_roots
+    ]
+    assert not violations, _format_violations(
+        violations,
+        "Keep olympus.memory decoupled from upper orchestration, presentation, and SDK layers.",
     )
 
 

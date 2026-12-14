@@ -180,6 +180,8 @@ _GROUNDING_REF_RE = re.compile(
     r"(?:context/)?profile\.md(?:#[^\s]+)?|"
     r"(?:context/)?handoff\.md(?:#[^\s]+)?|"
     r"(?:context/)?projects/[a-zA-Z0-9._-]+\.md(?:#[^\s]+)?|"
+    r"(?:context/)?lessons/L-\d{8}-[a-z0-9][a-z0-9-]{1,62}\.md(?:#[^\s]+)?|"
+    r"lesson:L-\d{8}-[a-z0-9][a-z0-9-]{1,62}|"
     r"(?:zeus_msg|zmsg|msg)-[a-zA-Z0-9._-]+|"
     r"user_message:[a-zA-Z0-9._-]+"
     r")$"
@@ -187,7 +189,7 @@ _GROUNDING_REF_RE = re.compile(
 
 
 def is_valid_grounding_ref(ref: str) -> bool:
-    """Verify a grounding citation points to a real Zeus context document or prior message ID."""
+    """Verify a grounding citation points to a real context doc, Nyx lesson, or prior message."""
     return bool(_GROUNDING_REF_RE.match(ref.strip()))
 
 

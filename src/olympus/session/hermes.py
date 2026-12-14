@@ -45,6 +45,7 @@ from olympus.graph.loader import (
     load_workflow,
     scope_entry_within_bounds,
 )
+from olympus.memory import NyxMemoryError, NyxVault, build_recall_bundle
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
 from olympus.tools.aci import WorkspaceToolkit
@@ -205,6 +206,7 @@ class HermesConfig:
     require_explicit_hillclimb_config: bool = False
     global_context_snippet: str = ""
     project_context_snippet: str = ""
+    memory_lessons_snippet: str = ""
     caller_mode: Literal["standalone", "zeus_supervised"] = "standalone"
 
 
@@ -247,6 +249,48 @@ def resolve_hermes_context_snippets(
                 project_snippet = ""
 
     return profile_snippet, project_snippet
+
+
+def resolve_hermes_memory_lessons(
+    workspace_root: Path | str | None,
+    *,
+    query: str = "",
+    olympus_home: Path | str | None = None,
+    max_lessons: int = 4,
+    max_chars: int = 1_200,
+) -> str:
+    """Read-only Nyx lesson recall scoped to (project_slug, global); never writes to disk."""
+    home = resolve_olympus_home(olympus_home)
+    vault = NyxVault(home)
+    if vault.lessons_dir.is_symlink() or not vault.lessons_dir.is_dir():
+        return ""
+
+    project_slug: str | None = None
+    global_db = home / "global.db"
+    if workspace_root is not None and global_db.is_file():
+        try:
+            global_store = GlobalStore(global_db, read_only=True)
+            project = global_store.get_project_by_root(workspace_root)
+        except (GlobalStoreError, sqlite3.Error, OSError):
+            project = None
+        if project is not None and project.status == "active":
+            project_slug = project.slug
+
+    try:
+        bundle = build_recall_bundle(
+            vault,
+            query=query,
+            project_slug=project_slug,
+            max_lessons=max(1, max_lessons),
+            max_chars=max(1, max_chars),
+            include_profile=False,
+            include_project=False,
+            fallback_recent_lessons=True,
+            read_only=True,
+        )
+        return bundle.rendered_lessons_markdown(max_chars=max(1, max_chars)).strip()
+    except (NyxMemoryError, sqlite3.Error, OSError):
+        return ""
 
 
 def _reachable_nodes(definition: WorkflowDefinition) -> list[Any]:
@@ -1788,6 +1832,10 @@ class HermesService:
         if project_snippet:
             sections.append(f"## Project Context (Read-Only)\n{project_snippet}")
 
+        lessons_snippet = self.config.memory_lessons_snippet.strip()[:1_500]
+        if lessons_snippet:
+            sections.append(f"## Recalled Nyx Lessons (Read-Only)\n{lessons_snippet}")
+
         if self.config.caller_mode == "zeus_supervised":
             sections.append(
                 "## Supervision Mode (Zeus-Supervised)\n"
@@ -2468,5 +2516,6 @@ __all__ = [
     "extract_hermes_escalation_draft",
     "load_workflow_catalog",
     "resolve_hermes_context_snippets",
+    "resolve_hermes_memory_lessons",
     "summarize_workflow_catalog",
 ]

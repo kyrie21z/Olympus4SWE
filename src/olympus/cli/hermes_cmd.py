@@ -32,6 +32,7 @@ from olympus.session.hermes import (
     HermesService,
     ScopeEnforcement,
     resolve_hermes_context_snippets,
+    resolve_hermes_memory_lessons,
 )
 from olympus.session.runner import SessionConfig, resolve_state_dir
 
@@ -349,6 +350,7 @@ def cmd_ask(
         raise typer.Exit(code=1) from exc
 
     global_ctx, project_ctx = resolve_hermes_context_snippets(root, olympus_home=home)
+    lessons_ctx = resolve_hermes_memory_lessons(root, query=text, olympus_home=home)
 
     resolved_thread = (
         store.get_hermes_thread(thread_id)
@@ -399,6 +401,7 @@ def cmd_ask(
             max_dispatches_per_turn=max_dispatches,
             global_context_snippet=global_ctx,
             project_context_snippet=project_ctx,
+            memory_lessons_snippet=lessons_ctx,
         ),
         run_dispatcher=dispatcher,
         execution_tracker=executor,

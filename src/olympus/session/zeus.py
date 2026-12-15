@@ -2099,10 +2099,22 @@ class ZeusToolkit:
             ruling_kwargs["ruling_request_id"] = str(req_id_raw).strip()
 
         ruling = EscalationRuling.model_validate(ruling_kwargs)
-        return self._service.apply_zeus_escalation_ruling(
+        res = self._service.apply_zeus_escalation_ruling(
             ruling,
             zeus_thread_id=self._thread_id,
         )
+        for key in ("escalation", "next_escalation"):
+            esc_obj = res.get(key)
+            if (
+                isinstance(esc_obj, Mapping)
+                and esc_obj.get("status") == "awaiting_user"
+                and esc_obj.get("project_id")
+                and esc_obj.get("escalation_id")
+            ):
+                self._awaiting_user_by_project[str(esc_obj["project_id"])] = str(
+                    esc_obj["escalation_id"]
+                )
+        return res
 
 
 @dataclass(frozen=True)
@@ -2714,39 +2726,80 @@ class ZeusService:
                         "moved escalation to user_inbox."
                     ),
                 }
-            # Verify cited Nyx lessons actually exist and are active (never retired/superseded)
+            # Verify cited Nyx lessons (both `lesson:L-...` and `[context/]lessons/L-*.md`)
+            # exist, are active, and stay strictly within (target_project_slug, global) scope.
+            # Also verify `projects/<slug>.md` refs do not cross project boundaries.
+            target_project_slug: str | None = None
+            if packet.project_id:
+                bound_proj = self.store.find_project(packet.project_id)
+                if bound_proj is not None:
+                    target_project_slug = bound_proj.slug
+
             missing_lessons: list[str] = []
             retired_lessons: list[str] = []
+            cross_project_refs: list[str] = []
             for raw_ref in ruling.grounding_refs:
                 ref = raw_ref.strip()
-                if not ref.startswith("lesson:"):
+                base_ref = ref.split("#", 1)[0]
+                if base_ref.startswith("projects/") and base_ref.endswith(".md"):
+                    cited_slug = base_ref.removeprefix("projects/").removesuffix(".md")
+                    if target_project_slug is None or cited_slug != target_project_slug:
+                        cross_project_refs.append(ref)
                     continue
-                lesson_id = ref.removeprefix("lesson:").split("#", 1)[0]
+
+                lesson_id: str | None = None
+                if base_ref.startswith("lesson:"):
+                    lesson_id = base_ref.removeprefix("lesson:")
+                elif base_ref.startswith(("lessons/", "context/lessons/")) and base_ref.endswith(
+                    ".md"
+                ):
+                    lesson_id = base_ref.rsplit("/", 1)[-1].removesuffix(".md")
+                if lesson_id is None:
+                    continue
+
                 try:
                     lesson_rec = self.memory_vault.get_lesson(lesson_id)
                 except NyxMemoryError:
                     lesson_rec = None
                 if lesson_rec is None:
                     missing_lessons.append(ref)
+                elif lesson_rec.scope == "project" and (
+                    target_project_slug is None or lesson_rec.project_slug != target_project_slug
+                ):
+                    cross_project_refs.append(ref)
                 elif lesson_rec.status != "active":
                     retired_lessons.append(ref)
-            if retired_lessons or missing_lessons:
-                reason_code = "retired_lesson_ref" if retired_lessons else "missing_lesson_ref"
-                active_ids = [
-                    f"lesson:{item.lesson_id}"
-                    for item in self.memory_vault.list_lessons(status="active")[:5]
-                ]
+
+            if cross_project_refs or retired_lessons or missing_lessons:
+                if cross_project_refs:
+                    reason_code = "cross_project_grounding_ref"
+                elif retired_lessons:
+                    reason_code = "retired_lesson_ref"
+                else:
+                    reason_code = "missing_lesson_ref"
+                scoped_active = (
+                    self.memory_vault.list_lessons(
+                        status="active",
+                        project_slug=target_project_slug,
+                        include_global=True,
+                    )
+                    if target_project_slug is not None
+                    else self.memory_vault.list_lessons(status="active", global_only=True)
+                )
+                active_ids = [f"lesson:{item.lesson_id}" for item in scoped_active[:5]]
                 return {
                     "ok": False,
                     "reason": reason_code,
+                    "cross_project_refs": cross_project_refs,
                     "retired_refs": retired_lessons,
                     "missing_refs": missing_lessons,
                     "active_lesson_refs": active_ids,
                     "error": (
-                        f"auto_resolve rejected ({reason_code}): retired={retired_lessons!r}, "
-                        f"missing={missing_lessons!r}. Only ACTIVE lessons may ground rulings; "
-                        f"active lessons: {active_ids!r}. Cite an active lesson/profile ref or "
-                        "call action='escalate_user'."
+                        f"auto_resolve rejected ({reason_code}): "
+                        f"cross_project={cross_project_refs!r}, retired={retired_lessons!r}, "
+                        f"missing={missing_lessons!r}. Only in-scope ACTIVE lessons or project "
+                        f"context may ground rulings; in-scope active lessons: {active_ids!r}. "
+                        "Cite a valid in-scope ref or call action='escalate_user'."
                     ),
                 }
             if (
@@ -3149,27 +3202,28 @@ class ZeusService:
                 reply_text = f"Zeus stopped ({outcome.stop_reason}) without a response."
 
         # Fail-closed orphan guard: if Zeus exited its turn leaving a turn-created escalation
-        # unresolved in open/zeus_internal, deterministically promote it to user_inbox so it
-        # never gets silently orphaned when the LLM writes prose without calling resolve_escalation.
+        # unresolved in open/zeus_internal, atomically promote it to user_inbox so it never gets
+        # silently orphaned when the LLM writes prose without calling resolve_escalation.
         post_turn_escalations = self.store.list_escalations(zeus_thread_id=thread.thread_id)
-        promoted_cards: list[str] = []
+        cards_to_append: list[str] = []
         for pkt in post_turn_escalations:
             if pkt.escalation_id in pre_turn_escalation_ids:
                 continue
             if pkt.status == "open" and pkt.scope == "zeus_internal":
-                promoted, _ = self.store.record_escalation_ruling(
+                promoted = self.store.promote_open_escalation_to_user_inbox(
                     pkt.escalation_id,
-                    status="awaiting_user",
-                    scope="user_inbox",
-                    resolution_source=None,
                     ruling_payload={
                         "enforced_action": "escalate_user",
                         "reason": "turn_ended_without_ruling",
                     },
                 )
-                promoted_cards.append(format_symmetric_user_card(promoted))
-        if promoted_cards and "do-nothing baseline" not in reply_text:
-            reply_text = f"{reply_text}\n\n" + "\n\n".join(promoted_cards)
+                if (
+                    promoted is not None
+                    and f"[Escalation {promoted.escalation_id}]" not in reply_text
+                ):
+                    cards_to_append.append(format_symmetric_user_card(promoted))
+        if cards_to_append:
+            reply_text = f"{reply_text}\n\n" + "\n\n".join(cards_to_append)
 
         usage = {
             "input_tokens": outcome.total_input_tokens,

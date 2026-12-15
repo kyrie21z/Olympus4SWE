@@ -1427,3 +1427,46 @@ class GlobalStore:
             ).fetchone()
             assert updated is not None
             return self._escalation_from_row(updated)
+
+    def promote_open_escalation_to_user_inbox(
+        self,
+        escalation_id: str,
+        *,
+        ruling_payload: Mapping[str, Any] | None = None,
+    ) -> EscalationPacket | None:
+        """Atomically promote an open/zeus_internal escalation to awaiting_user/user_inbox.
+
+        Returns the promoted packet, or None if another writer already transitioned it.
+        """
+        now_iso = utc_now().isoformat()
+        with self._tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ? "
+                "AND status = 'open' AND scope = 'zeus_internal'",
+                (escalation_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+            merged_payload = dict(json.loads(str(existing["ruling_payload_json"] or "{}")))
+            if ruling_payload:
+                merged_payload.update(dict(ruling_payload))
+            cur = conn.execute(
+                """
+                UPDATE escalations
+                SET status = 'awaiting_user', scope = 'user_inbox',
+                    ruling_payload_json = ?, updated_at = ?
+                WHERE escalation_id = ? AND status = 'open' AND scope = 'zeus_internal'
+                """,
+                (
+                    json.dumps(merged_payload, ensure_ascii=False),
+                    now_iso,
+                    escalation_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            updated = conn.execute(
+                "SELECT * FROM escalations WHERE escalation_id = ?",
+                (escalation_id,),
+            ).fetchone()
+            return self._escalation_from_row(updated) if updated is not None else None

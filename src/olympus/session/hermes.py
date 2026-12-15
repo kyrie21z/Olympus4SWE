@@ -2393,21 +2393,22 @@ def _looks_like_decision_question(reply_text: str) -> bool:
         "呢？",
         "呢?",
     )
-    polite_offer_cues = (
+    # Only suppress unmistakable polite closing offers with benign catch-all objects;
+    # never suppress questions containing competing options ("or"/"还是"/"vs") or high-risk cues.
+    polite_offer_objects = (
         "anything else",
         "something else",
         "other files",
-        "would you like me to",
-        "do you want me to",
-        "want me to check",
-        "want me to inspect",
-        "let me know if",
         "need anything else",
-        "还需要",
         "还有其他",
-        "是否需要我进一步",
-        "要不要我再",
+        "查看其他",
+        "看其他文件",
+        "进一步检查",
+        "更多细节",
     )
+    option_branch_cues = (" or ", " vs ", "还是")
+    from olympus.core.global_contracts import classify_escalation_risk_and_category
+
     segments = [seg.strip() for seg in re.split(r"(?<=[?？.!。\n])", reply_text) if seg.strip()]
     for idx, seg in enumerate(segments):
         if not seg.endswith(("?", "？")):
@@ -2416,7 +2417,18 @@ def _looks_like_decision_question(reply_text: str) -> bool:
         if next_seg.startswith(("because ", "because,", "因为")):
             continue
         seg_lower = seg.lower()
-        if any(offer in seg_lower or offer in seg for offer in polite_offer_cues):
+        has_options = any(opt in seg_lower or opt in seg for opt in option_branch_cues)
+        seg_cat, seg_risk = classify_escalation_risk_and_category(
+            pause_kind="clarify",
+            gate=None,
+            question_summary=seg,
+        )
+        is_high_stakes = seg_cat == "emergency" or seg_risk == "high"
+        if (
+            not has_options
+            and not is_high_stakes
+            and any(offer in seg_lower or offer in seg for offer in polite_offer_objects)
+        ):
             continue
         if any(cue in seg_lower or cue in seg for cue in question_starters_or_cues):
             return True

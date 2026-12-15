@@ -2741,8 +2741,10 @@ class ZeusService:
             for raw_ref in ruling.grounding_refs:
                 ref = raw_ref.strip()
                 base_ref = ref.split("#", 1)[0]
-                if base_ref.startswith("projects/") and base_ref.endswith(".md"):
-                    cited_slug = base_ref.removeprefix("projects/").removesuffix(".md")
+                if base_ref.startswith(("projects/", "context/projects/")) and base_ref.endswith(
+                    ".md"
+                ):
+                    cited_slug = base_ref.rsplit("/", 1)[-1].removesuffix(".md")
                     if target_project_slug is None or cited_slug != target_project_slug:
                         cross_project_refs.append(ref)
                     continue

@@ -1238,16 +1238,17 @@ def test_live_eval_fixes_orphan_guard_retired_lesson_and_duplicate_delegation(
     assert "lesson:L-20261215-beta-private" not in cross_lesson["active_lesson_refs"]
     assert "lesson:L-20261215-new-pytest" in cross_lesson["active_lesson_refs"]
 
-    cross_proj_md = zeus.apply_zeus_escalation_ruling(
-        EscalationRuling(
-            escalation_id=open_pkt.escalation_id,
-            action="auto_resolve",
-            ruling_message="Use beta project context",
-            grounding_refs=["projects/beta-svc.md"],
+    for cross_ref in ("projects/beta-svc.md", "context/projects/beta-svc.md"):
+        cross_proj_md = zeus.apply_zeus_escalation_ruling(
+            EscalationRuling(
+                escalation_id=open_pkt.escalation_id,
+                action="auto_resolve",
+                ruling_message="Use beta project context",
+                grounding_refs=[cross_ref],
+            )
         )
-    )
-    assert cross_proj_md["ok"] is False
-    assert cross_proj_md["reason"] == "cross_project_grounding_ref"
+        assert cross_proj_md["ok"] is False
+        assert cross_proj_md["reason"] == "cross_project_grounding_ref"
 
     retired_path_bypass = zeus.apply_zeus_escalation_ruling(
         EscalationRuling(

@@ -620,17 +620,34 @@ def test_failed_turn_shows_alert_preserves_draft_and_grounding_refs_open_nyx(
     tmp_path: Path, browser
 ) -> None:
     """Regression: P1 #2 (failed turn alert + draft recovery) & P1 #3 (canonical grounding_refs)."""
-    fail_once = {"should_fail": True}
+    call_state = {"calls": 0}
+    seen_prompts: list[str] = []
 
     def _flaky_factory(**kwargs: Any) -> ZeusService:
-        if not kwargs.get("control_plane") and fail_once["should_fail"]:
-            fail_once["should_fail"] = False
-            raise RuntimeError("Missing provider API key")
+        if not kwargs.get("control_plane"):
+            call_state["calls"] += 1
+            # Turn 1 fails once (empty thread); Turn 3 fails once (non-empty thread turn 2).
+            if call_state["calls"] in (1, 3):
+                raise RuntimeError("Missing provider API key")
+
+        class _RecordingMockProvider(MockLLMProvider):
+            def complete(self, *, messages: Any, **complete_kw: Any) -> LLMResponse:
+                for msg in reversed(messages):
+                    if getattr(msg, "role", None) == "user":
+                        seen_prompts.append(str(getattr(msg, "content", "")))
+                        break
+                return super().complete(messages=messages, **complete_kw)
+
+        reply = (
+            "Recovered reply after retry."
+            if call_state["calls"] <= 2
+            else "Second turn recovered."
+        )
         return ZeusService(
-            provider=MockLLMProvider(
+            provider=_RecordingMockProvider(
                 responses=[
                     LLMResponse(
-                        content="Recovered reply after retry.",
+                        content=reply,
                         usage=UsageStats(input_tokens=5, output_tokens=5),
                     )
                 ]
@@ -715,6 +732,18 @@ def test_failed_turn_shows_alert_preserves_draft_and_grounding_refs_open_nyx(
         expect(page.locator(".zeus-assistant-text").last).to_contain_text(
             "Recovered reply after retry.", timeout=10_000
         )
+
+        # 1b. On a non-empty thread, Turn 2 failing before persist restores Turn 2 draft and
+        #     clicking Retry sends Turn 2 (never re-sending Turn 1).
+        page.locator("#zeus-composer-input").fill("Second turn prompt")
+        page.locator("#zeus-composer-send").click()
+        expect(alert).to_be_visible(timeout=10_000)
+        expect(page.locator("#zeus-composer-input")).to_have_value("Second turn prompt")
+        alert.get_by_role("button", name="Retry").click()
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "Second turn recovered.", timeout=10_000
+        )
+        assert seen_prompts[-1] == "Second turn prompt"
 
         # 2. Resolved receipt renders clickable canonical grounding_refs without 404 in Nyx drawer.
         page.goto(f"{url}/threads/{thread.thread_id}")

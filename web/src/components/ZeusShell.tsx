@@ -133,10 +133,10 @@ export function ZeusShell({
     (id: string, messages: ZeusMessageView[]) => {
       const submitted = lastSubmittedRef.current;
       if (!submitted || submitted.threadId !== id) return;
-      const persisted = messages.some(
-        (m) => m.role === "user" && m.content.trim() === submitted.text.trim(),
-      );
-      if (!persisted) {
+      const tail = messages[messages.length - 1];
+      const persistedAtTail =
+        tail?.role === "user" && tail.content.trim() === submitted.text.trim();
+      if (!persistedAtTail) {
         setDraft((prev) => (prev.trim() ? prev : submitted.text));
       }
     },
@@ -415,12 +415,14 @@ export function ZeusShell({
   }
 
   function handleRetryFailedTurn() {
-    const lastUser = [...(detail?.messages ?? [])].reverse().find((m) => m.role === "user");
-    const retryText =
-      lastUser?.content ||
-      (lastSubmittedRef.current?.threadId === activeThreadId
-        ? lastSubmittedRef.current.text
-        : draft.trim());
+    const submittedForThread =
+      lastSubmittedRef.current?.threadId === activeThreadId
+        ? lastSubmittedRef.current.text.trim()
+        : "";
+    const msgs = detail?.messages ?? [];
+    const tailMsg = msgs[msgs.length - 1];
+    const unansweredTailUser = tailMsg?.role === "user" ? tailMsg.content.trim() : "";
+    const retryText = draft.trim() || submittedForThread || unansweredTailUser;
     if (retryText) {
       setTrackedTurn(null);
       void submitMessage(retryText);

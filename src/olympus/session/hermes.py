@@ -2393,6 +2393,21 @@ def _looks_like_decision_question(reply_text: str) -> bool:
         "呢？",
         "呢?",
     )
+    polite_offer_cues = (
+        "anything else",
+        "something else",
+        "other files",
+        "would you like me to",
+        "do you want me to",
+        "want me to check",
+        "want me to inspect",
+        "let me know if",
+        "need anything else",
+        "还需要",
+        "还有其他",
+        "是否需要我进一步",
+        "要不要我再",
+    )
     segments = [seg.strip() for seg in re.split(r"(?<=[?？.!。\n])", reply_text) if seg.strip()]
     for idx, seg in enumerate(segments):
         if not seg.endswith(("?", "？")):
@@ -2401,6 +2416,8 @@ def _looks_like_decision_question(reply_text: str) -> bool:
         if next_seg.startswith(("because ", "because,", "因为")):
             continue
         seg_lower = seg.lower()
+        if any(offer in seg_lower or offer in seg for offer in polite_offer_cues):
+            continue
         if any(cue in seg_lower or cue in seg for cue in question_starters_or_cues):
             return True
     return False

@@ -1173,3 +1173,24 @@ def test_live_eval_fixes_orphan_guard_retired_lesson_and_duplicate_delegation(
         entry.get("tool") == "delegate_to_project" and entry.get("ok") is False
         for entry in t_dup.assistant_message.tool_trace
     )
+
+    # 4. Polite closing offers on completed read-only reports must NOT trigger false escalations
+    from olympus.session.hermes import _looks_like_decision_question
+
+    assert (
+        _looks_like_decision_question(
+            "pyproject.toml declares typer>=0.12 and requires-python>=3.13. "
+            "Would you like me to check anything else?"
+        )
+        is False
+    )
+    assert (
+        _looks_like_decision_question(
+            "已检查 pyproject.toml：依赖 typer>=0.12，Python >=3.13。还需要查看其他文件吗？"
+        )
+        is False
+    )
+    assert (
+        _looks_like_decision_question("Should we use Click or Typer for the new CLI?")
+        is True
+    )

@@ -1,0 +1,426 @@
+"""Strict Pydantic v2 request/response contracts for Zeus, Escalations, and Nyx Context APIs.
+
+All models inherit :class:`olympus.core.contracts.StrictModel` (``extra="forbid"``) so
+the exported OpenAPI schema and generated TypeScript bindings remain concrete and
+drift-free.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import Field
+
+from olympus.core.contracts import (
+    DelegationKind,
+    DelegationStatus,
+    StrictModel,
+    WorkspaceModeName,
+)
+from olympus.core.global_contracts import (
+    EscalationCategory,
+    EscalationResolutionSource,
+    EscalationRiskTier,
+    EscalationScope,
+    EscalationStatus,
+)
+
+ZeusThreadState = Literal["idle", "running", "awaiting_user"]
+ZeusTurnState = Literal["running", "completed", "failed"]
+NyxDocKind = Literal["profile", "handoff", "project", "lesson"]
+NyxSearchSource = Literal["memory", "transcripts"]
+NyxSearchMode = Literal["fts5", "grep", "vector"]
+NyxProfileWriteMode = Literal["replace", "append"]
+
+
+# ---- Escalations ------------------------------------------------------------
+
+
+class SymmetricOptionView(StrictModel):
+    """Balanced option presented on an escalation card."""
+
+    option_id: str
+    label: str
+    summary: str
+    failure_cost: str
+    is_do_nothing_baseline: bool = False
+
+
+class EscalationView(StrictModel):
+    """Typed HTTP projection of :class:`olympus.core.global_contracts.EscalationPacket`."""
+
+    escalation_id: str
+    delegation_id: str
+    zeus_thread_id: str
+    project_id: str | None = None
+    project_slug: str | None = None
+    hermes_thread_id: str | None = None
+    run_id: str | None = None
+    gate: str | None = None
+    artifact_hash: str = ""
+    pause_kind: str = "clarify"
+    category: EscalationCategory
+    risk_tier: EscalationRiskTier
+    scope: EscalationScope
+    status: EscalationStatus
+    round_index: int
+    question_summary: str
+    options: list[SymmetricOptionView] = Field(default_factory=list)
+    hermes_evidence: list[str] = Field(default_factory=list)
+    known_limitations: list[str] = Field(default_factory=list)
+    residual_risk: str = ""
+    ruling_request_id: str | None = None
+    resolution_source: EscalationResolutionSource | None = None
+    grounding_refs: list[str] = Field(default_factory=list)
+    ruling_payload: dict[str, Any] = Field(default_factory=dict)
+    profile_rule_suggestion: str | None = None
+    ack_at: str | None = None
+    stale_after_seconds: int
+    created_at: str
+    updated_at: str
+    applied_at: str | None = None
+
+
+class EscalationListResponse(StrictModel):
+    ok: Literal[True] = True
+    escalations: list[EscalationView]
+    pending_user_count: int
+
+
+class EscalationResponse(StrictModel):
+    ok: Literal[True] = True
+    escalation: EscalationView
+
+
+class ResolveEscalationRequest(StrictModel):
+    ruling_request_id: str = Field(..., min_length=1)
+    selected_option_id: str | None = None
+    ruling_message: str = ""
+    approve_gate: bool | None = None
+    save_profile_rule: bool = False
+    profile_rule_text: str | None = None
+
+
+class EscalationResolveResponse(StrictModel):
+    ok: Literal[True] = True
+    escalation: EscalationView
+    idempotent_replay: bool
+    profile_updated: bool
+    downstream_applied: bool
+
+
+class OverrideEscalationRequest(StrictModel):
+    ruling_message: str
+    override_reason: str = ""
+    selected_option_id: str | None = None
+
+
+class EscalationOverrideResponse(StrictModel):
+    ok: Literal[True] = True
+    escalation: EscalationView
+    override_id: str
+
+
+# ---- Zeus -------------------------------------------------------------------
+
+
+class ZeusThreadSummary(StrictModel):
+    thread_id: str
+    title: str
+    status: ZeusThreadState
+    generation: int
+    message_count: int
+    created_at: str
+    updated_at: str
+    active_turn_id: str | None = None
+    pending_escalation_count: int = 0
+
+
+class ZeusMessageView(StrictModel):
+    message_id: str
+    thread_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class ZeusDelegationView(StrictModel):
+    delegation_id: str
+    zeus_thread_id: str
+    project_id: str | None = None
+    project_slug: str | None = None
+    kind: DelegationKind
+    objective: str
+    status: DelegationStatus
+    hermes_thread_id: str | None = None
+    dispatched_run_ids: list[str] = Field(default_factory=list)
+    summary: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class ZeusTurnStatus(StrictModel):
+    turn_id: str
+    thread_id: str
+    status: ZeusTurnState
+    created_at: str
+    updated_at: str
+    error: str | None = None
+    assistant_message_id: str | None = None
+    delegation_ids: list[str] = Field(default_factory=list)
+    escalation_ids: list[str] = Field(default_factory=list)
+
+
+class ZeusProjectView(StrictModel):
+    project_id: str
+    slug: str
+    name: str
+    root_path: str
+    description: str = ""
+    default_workspace_mode: WorkspaceModeName
+    is_archived: bool
+    updated_at: str
+    active_delegation_count: int = 0
+    pending_escalation_count: int = 0
+    latest_run_id: str | None = None
+
+
+class ZeusDriverStatus(StrictModel):
+    name: str
+    available: bool
+    detail: str | None = None
+
+
+class ZeusBudgetSummary(StrictModel):
+    total_runs: int
+    active_runs: int
+    total_cost_usd: float
+    total_tokens: int
+    total_cache_read_tokens: int
+
+
+class ZeusEngineStatusResponse(StrictModel):
+    ok: Literal[True] = True
+    olympus_home: str
+    drivers: list[ZeusDriverStatus]
+    providers: list[dict[str, Any]]
+    budget: ZeusBudgetSummary
+
+
+class ZeusThreadListResponse(StrictModel):
+    ok: Literal[True] = True
+    threads: list[ZeusThreadSummary]
+
+
+class CreateZeusThreadRequest(StrictModel):
+    title: str | None = None
+
+
+class ZeusThreadResponse(StrictModel):
+    ok: Literal[True] = True
+    thread: ZeusThreadSummary
+
+
+class ZeusThreadDetailResponse(StrictModel):
+    ok: Literal[True] = True
+    thread: ZeusThreadSummary
+    messages: list[ZeusMessageView]
+    delegations: list[ZeusDelegationView]
+    escalations: list[EscalationView]
+    active_turn: ZeusTurnStatus | None = None
+
+
+class SendZeusMessageRequest(StrictModel):
+    message: str
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    record_only: bool = False
+
+
+class ZeusTurnAcceptedResponse(StrictModel):
+    ok: Literal[True] = True
+    turn: ZeusTurnStatus
+
+
+class ZeusTurnStatusResponse(StrictModel):
+    ok: Literal[True] = True
+    turn: ZeusTurnStatus
+
+
+class ZeusProjectListResponse(StrictModel):
+    ok: Literal[True] = True
+    projects: list[ZeusProjectView]
+
+
+class ZeusStreamSnapshot(StrictModel):
+    ok: Literal[True] = True
+    threads: list[ZeusThreadSummary]
+    projects: list[ZeusProjectView]
+    active_turns: list[ZeusTurnStatus]
+    pending_escalations: list[EscalationView]
+    pending_escalation_count: int
+    running_delegation_count: int
+
+
+# ---- Nyx Context ------------------------------------------------------------
+
+
+class NyxDocSummary(StrictModel):
+    kind: NyxDocKind
+    slug: str
+    title: str
+    rel_path: str
+    exists: bool
+    updated_at: str | None = None
+    status: str | None = None
+    tags: list[str] = Field(default_factory=list)
+
+
+class NyxDocResponse(StrictModel):
+    ok: Literal[True] = True
+    doc: NyxDocSummary
+    content: str
+    vault_root: str
+
+
+class NyxDocListResponse(StrictModel):
+    ok: Literal[True] = True
+    vault_root: str
+    docs: list[NyxDocSummary]
+
+
+class UpdateProfileRequest(StrictModel):
+    content: str
+    mode: NyxProfileWriteMode = "replace"
+
+
+def _default_search_sources() -> list[NyxSearchSource]:
+    return ["memory"]
+
+
+def _default_search_modes() -> list[NyxSearchMode]:
+    return ["fts5", "grep"]
+
+
+class NyxSearchRequest(StrictModel):
+    query: str
+    sources: list[NyxSearchSource] = Field(default_factory=_default_search_sources)
+    modes: list[NyxSearchMode] = Field(default_factory=_default_search_modes)
+    project_slug: str | None = None
+    include_retired: bool = False
+    limit: int = Field(default=12, ge=1, le=50)
+
+
+class NyxSearchHitView(StrictModel):
+    source: str
+    doc_id: str
+    title: str
+    rel_path: str
+    snippet: str
+    score: float
+    matched_modes: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class NyxSearchResponse(StrictModel):
+    ok: Literal[True] = True
+    query: str
+    hits: list[NyxSearchHitView]
+    total: int
+
+
+class NyxDreamReportSummary(StrictModel):
+    dream_id: str
+    status: str
+    created_at: str
+    summary: str
+    lessons_created: int
+    lessons_updated: int
+    overrides_processed: int
+
+
+class NyxVerifySummary(StrictModel):
+    ok: bool
+    issue_count: int
+    warning_count: int
+    issues: list[str] = Field(default_factory=list)
+
+
+class NyxContextStatusResponse(StrictModel):
+    ok: Literal[True] = True
+    vault_root: str
+    profile_exists: bool
+    handoff_exists: bool
+    project_count: int
+    active_lesson_count: int
+    retired_lesson_count: int
+    override_count: int
+    unprocessed_override_count: int
+    verify: NyxVerifySummary
+    recent_dreams: list[NyxDreamReportSummary]
+
+
+class NyxOverrideEntryView(StrictModel):
+    override_id: str
+    escalation_id: str
+    project_slug: str | None = None
+    original_ruling: str
+    user_override: str
+    reason: str
+    processed: bool
+    created_at: str
+
+
+class NyxOverridesResponse(StrictModel):
+    ok: Literal[True] = True
+    overrides: list[NyxOverrideEntryView]
+
+
+__all__ = [
+    "CreateZeusThreadRequest",
+    "EscalationListResponse",
+    "EscalationOverrideResponse",
+    "EscalationResolveResponse",
+    "EscalationResponse",
+    "EscalationView",
+    "NyxContextStatusResponse",
+    "NyxDocKind",
+    "NyxDocListResponse",
+    "NyxDocResponse",
+    "NyxDocSummary",
+    "NyxDreamReportSummary",
+    "NyxOverrideEntryView",
+    "NyxOverridesResponse",
+    "NyxProfileWriteMode",
+    "NyxSearchHitView",
+    "NyxSearchMode",
+    "NyxSearchRequest",
+    "NyxSearchResponse",
+    "NyxSearchSource",
+    "NyxVerifySummary",
+    "OverrideEscalationRequest",
+    "ResolveEscalationRequest",
+    "SendZeusMessageRequest",
+    "SymmetricOptionView",
+    "UpdateProfileRequest",
+    "ZeusBudgetSummary",
+    "ZeusDelegationView",
+    "ZeusDriverStatus",
+    "ZeusEngineStatusResponse",
+    "ZeusMessageView",
+    "ZeusProjectListResponse",
+    "ZeusProjectView",
+    "ZeusStreamSnapshot",
+    "ZeusThreadDetailResponse",
+    "ZeusThreadListResponse",
+    "ZeusThreadResponse",
+    "ZeusThreadState",
+    "ZeusThreadSummary",
+    "ZeusTurnAcceptedResponse",
+    "ZeusTurnState",
+    "ZeusTurnStatus",
+    "ZeusTurnStatusResponse",
+]

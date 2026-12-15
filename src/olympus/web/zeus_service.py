@@ -1,0 +1,1162 @@
+"""Web bridge projecting Global Zeus, Escalations, and Nyx Context into strict HTTP contracts.
+
+All read operations tolerate an empty or uninitialized ``olympus_home`` without mutating
+disk. Control-plane mutations (thread creation, escalation ack/resolve/override, profile
+updates) operate cleanly even when no live LLM API key is configured.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import threading
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from olympus.core.contracts import (
+    DelegationRecord,
+    ProjectRecord,
+    RunStatus,
+    ZeusMessage,
+    ZeusThread,
+    new_id,
+    utc_now,
+)
+from olympus.core.global_context import GlobalContextError
+from olympus.core.global_contracts import (
+    EscalationPacket,
+    EscalationScope,
+    EscalationStatus,
+)
+from olympus.core.global_store import (
+    EscalationConflictError,
+    EscalationNotFoundError,
+    GlobalStore,
+    GlobalStoreError,
+    ProjectNotFoundError,
+)
+from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
+from olympus.memory.contracts import (
+    DreamReport,
+    LessonRecord,
+    MemorySearchHit,
+    NyxMemoryError,
+    ZeusRulingOverride,
+)
+from olympus.memory.dream import list_dream_reports
+from olympus.memory.retrieval import hybrid_search
+from olympus.memory.vault import NyxVault
+from olympus.memory.verify import verify_vault
+from olympus.providers.factory import build_provider
+from olympus.providers.types import LLMProvider, MockLLMProvider
+from olympus.session.zeus import ZeusConfig, ZeusService
+from olympus.web.supervisor import RunSupervisor
+from olympus.web.zeus_schemas import (
+    CreateZeusThreadRequest,
+    EscalationListResponse,
+    EscalationOverrideResponse,
+    EscalationResolveResponse,
+    EscalationResponse,
+    EscalationView,
+    NyxContextStatusResponse,
+    NyxDocListResponse,
+    NyxDocResponse,
+    NyxDocSummary,
+    NyxDreamReportSummary,
+    NyxOverrideEntryView,
+    NyxOverridesResponse,
+    NyxSearchHitView,
+    NyxSearchRequest,
+    NyxSearchResponse,
+    NyxVerifySummary,
+    OverrideEscalationRequest,
+    ResolveEscalationRequest,
+    SendZeusMessageRequest,
+    SymmetricOptionView,
+    UpdateProfileRequest,
+    ZeusBudgetSummary,
+    ZeusDelegationView,
+    ZeusDriverStatus,
+    ZeusEngineStatusResponse,
+    ZeusMessageView,
+    ZeusProjectListResponse,
+    ZeusProjectView,
+    ZeusStreamSnapshot,
+    ZeusThreadDetailResponse,
+    ZeusThreadListResponse,
+    ZeusThreadResponse,
+    ZeusThreadState,
+    ZeusThreadSummary,
+    ZeusTurnAcceptedResponse,
+    ZeusTurnStatus,
+    ZeusTurnStatusResponse,
+)
+
+_ACTIVE_DELEGATION_STATUSES: frozenset[str] = frozenset(
+    {"dispatched", "running", "awaiting_human", "paused"}
+)
+_ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
+    {
+        RunStatus.CREATED.value,
+        RunStatus.ALIGNING.value,
+        RunStatus.DESIGNING.value,
+        RunStatus.PLANNING.value,
+        RunStatus.AWAITING_HUMAN.value,
+        RunStatus.RUNNING.value,
+        RunStatus.PAUSED.value,
+    }
+)
+
+
+def _iso(value: datetime | str | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def _mtime_iso(path: Path) -> str | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat()
+
+
+def _extract_project_description(vault: NyxVault, slug: str) -> str:
+    try:
+        path = vault.project_path(slug)
+        if not path.is_file():
+            return ""
+        text = vault.read_project(slug, max_chars=600)
+    except (NyxMemoryError, GlobalContextError, OSError):
+        return ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("---"):
+            continue
+        return line[:240]
+    return ""
+
+
+def _rel_path_from_home(path_str: str, olympus_home: Path) -> str:
+    try:
+        candidate = Path(path_str).resolve()
+        if candidate.is_relative_to(olympus_home):
+            return candidate.relative_to(olympus_home).as_posix()
+    except (OSError, ValueError):
+        pass
+    return path_str
+
+
+def _probe_drivers() -> list[ZeusDriverStatus]:
+    """Probe built-in external coding agent drivers without raising on missing binaries."""
+    from olympus.harness.codebuddy import codebuddy_available
+    from olympus.harness.codex import codex_available
+    from olympus.harness.opencode import opencode_available
+    from olympus.harness.pi import pi_available
+
+    probes: tuple[tuple[str, Callable[[], bool]], ...] = (
+        ("pi", pi_available),
+        ("opencode", opencode_available),
+        ("codebuddy", codebuddy_available),
+        ("codex", codex_available),
+    )
+    results: list[ZeusDriverStatus] = []
+    for name, fn in probes:
+        try:
+            avail = bool(fn())
+            detail = "available" if avail else "not found on PATH"
+        except Exception as exc:  # noqa: BLE001 - defensive probe
+            avail = False
+            detail = str(exc) or exc.__class__.__name__
+        results.append(ZeusDriverStatus(name=name, available=avail, detail=detail))
+    return results
+
+
+class ZeusWebBridge:
+    """Thread-safe service adapter bridging Zeus, Escalations, and Nyx Vault to HTTP/SSE."""
+
+    def __init__(
+        self,
+        *,
+        olympus_home: Path | str,
+        workspace_root: Path | str,
+        store: RunStore,
+        supervisor: RunSupervisor,
+        zeus_service_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.olympus_home = Path(olympus_home).expanduser().resolve()
+        self.workspace_root = Path(workspace_root).expanduser().resolve()
+        self.run_store = store
+        self.supervisor = supervisor
+        self._zeus_service_factory = zeus_service_factory
+        self._lock = threading.Lock()
+        self._turns: dict[str, ZeusTurnStatus] = {}
+        self._active_turn_by_thread: dict[str, str] = {}
+        self._version = 0
+        self._worker_threads: set[threading.Thread] = set()
+
+    # ---- Store / Vault / Factory helpers ------------------------------------
+
+    @property
+    def global_db_path(self) -> Path:
+        return self.olympus_home / "global.db"
+
+    def _readonly_store(self) -> GlobalStore:
+        return GlobalStore(self.global_db_path, read_only=True)
+
+    def _writable_store(self) -> GlobalStore:
+        return GlobalStore(self.global_db_path, read_only=False)
+
+    def _vault(self) -> NyxVault:
+        return NyxVault(self.olympus_home)
+
+    def _bump_version(self) -> None:
+        with self._lock:
+            self._version += 1
+
+    def _invoke_service_factory(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        record_only: bool = False,
+        control_plane: bool = False,
+    ) -> ZeusService:
+        assert self._zeus_service_factory is not None
+        available_kwargs: dict[str, Any] = {
+            "olympus_home": self.olympus_home,
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "record_only": record_only,
+            "control_plane": control_plane,
+        }
+        sig = inspect.signature(self._zeus_service_factory)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            svc = self._zeus_service_factory(**available_kwargs)
+        else:
+            filtered = {k: v for k, v in available_kwargs.items() if k in params}
+            svc = self._zeus_service_factory(**filtered)
+        return svc  # type: ignore[no-any-return]
+
+    def _resolve_live_provider(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+    ) -> LLMProvider:
+        requested = (provider or "").strip().lower()
+        if requested == "mock":
+            return MockLLMProvider(model_name=model or "mock-model")
+        kwargs: dict[str, Any] = {
+            "provider": provider or "auto",
+            "project_providers_path": self.workspace_root / ".olympus" / "providers.json",
+        }
+        if model:
+            kwargs["model"] = model
+        if base_url:
+            kwargs["base_url"] = base_url
+        return build_provider(**kwargs)
+
+    def _build_zeus_service(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        record_only: bool = False,
+        control_plane: bool = False,
+    ) -> ZeusService:
+        if self._zeus_service_factory is not None:
+            return self._invoke_service_factory(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                record_only=record_only,
+                control_plane=control_plane,
+            )
+        llm_provider: LLMProvider
+        if control_plane:
+            # Control-plane operations (ack, resolve, override) must succeed even when
+            # no live LLM API key is configured. Try live provider for downstream resume,
+            # falling back cleanly to MockLLMProvider when unconfigured.
+            try:
+                llm_provider = self._resolve_live_provider()
+            except Exception:  # noqa: BLE001 - unconfigured provider is expected in offline mode
+                llm_provider = MockLLMProvider()
+        else:
+            llm_provider = self._resolve_live_provider(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+            )
+        return ZeusService(
+            provider=llm_provider,
+            config=ZeusConfig(
+                olympus_home=self.olympus_home,
+                record_only=record_only,
+            ),
+        )
+
+    # ---- Projections --------------------------------------------------------
+
+    def _project_slug_map(self, store: GlobalStore) -> dict[str, str]:
+        return {p.project_id: p.slug for p in store.list_projects(include_archived=True)}
+
+    def _project_escalation(
+        self,
+        packet: EscalationPacket,
+        slug_map: dict[str, str],
+    ) -> EscalationView:
+        return EscalationView(
+            escalation_id=packet.escalation_id,
+            delegation_id=packet.delegation_id,
+            zeus_thread_id=packet.zeus_thread_id,
+            project_id=packet.project_id,
+            project_slug=slug_map.get(packet.project_id) if packet.project_id else None,
+            hermes_thread_id=packet.hermes_thread_id,
+            run_id=packet.run_id,
+            gate=packet.gate,
+            artifact_hash=packet.artifact_hash,
+            pause_kind=packet.pause_kind,
+            category=packet.category,
+            risk_tier=packet.risk_tier,
+            scope=packet.scope,
+            status=packet.status,
+            round_index=packet.round_index,
+            question_summary=packet.question_summary,
+            options=[
+                SymmetricOptionView(
+                    option_id=opt.option_id,
+                    label=opt.label,
+                    summary=opt.summary,
+                    failure_cost=opt.failure_cost,
+                    is_do_nothing_baseline=opt.is_do_nothing_baseline,
+                )
+                for opt in packet.options
+            ],
+            hermes_evidence=list(packet.hermes_evidence),
+            known_limitations=list(packet.known_limitations),
+            residual_risk=packet.residual_risk,
+            ruling_request_id=packet.ruling_request_id,
+            resolution_source=packet.resolution_source,
+            grounding_refs=list(packet.grounding_refs),
+            ruling_payload=dict(packet.ruling_payload),
+            profile_rule_suggestion=packet.profile_rule_suggestion,
+            ack_at=_iso(packet.ack_at),
+            stale_after_seconds=packet.stale_after_seconds,
+            created_at=_iso(packet.created_at) or "",
+            updated_at=_iso(packet.updated_at) or "",
+            applied_at=_iso(packet.applied_at),
+        )
+
+    def _project_delegation(
+        self,
+        record: DelegationRecord,
+        slug_map: dict[str, str],
+    ) -> ZeusDelegationView:
+        return ZeusDelegationView(
+            delegation_id=record.delegation_id,
+            zeus_thread_id=record.zeus_thread_id,
+            project_id=record.project_id,
+            project_slug=slug_map.get(record.project_id) if record.project_id else None,
+            kind=record.kind,
+            objective=record.objective,
+            status=record.status,
+            hermes_thread_id=record.target_hermes_thread_id,
+            dispatched_run_ids=list(record.dispatched_run_ids),
+            summary=record.summary or None,
+            created_at=_iso(record.created_at) or "",
+            updated_at=_iso(record.updated_at) or "",
+        )
+
+    def _project_message(self, msg: ZeusMessage) -> ZeusMessageView:
+        metadata: dict[str, Any] = {
+            "seq": msg.seq,
+            "token_usage": dict(msg.token_usage),
+            "delegation_ids": [d.delegation_id for d in msg.delegations],
+        }
+        return ZeusMessageView(
+            message_id=msg.message_id,
+            thread_id=msg.thread_id,
+            role=msg.role,
+            content=msg.content,
+            tool_calls=[dict(item) for item in msg.tool_trace],
+            metadata=metadata,
+            created_at=_iso(msg.created_at) or "",
+        )
+
+    def _active_turn_for_thread(self, thread_id: str) -> ZeusTurnStatus | None:
+        with self._lock:
+            turn_id = self._active_turn_by_thread.get(thread_id)
+            if turn_id is None:
+                return None
+            turn = self._turns.get(turn_id)
+            if turn is None or turn.status != "running":
+                return None
+            return turn.model_copy(deep=True)
+
+    def _project_thread_summary(
+        self,
+        thread: ZeusThread,
+        *,
+        pending_escalation_count: int,
+    ) -> ZeusThreadSummary:
+        active_turn = self._active_turn_for_thread(thread.thread_id)
+        status: ZeusThreadState
+        if active_turn is not None:
+            status = "running"
+        elif pending_escalation_count > 0:
+            status = "awaiting_user"
+        else:
+            status = "idle"
+        return ZeusThreadSummary(
+            thread_id=thread.thread_id,
+            title=thread.title,
+            status=status,
+            generation=thread.generation,
+            message_count=thread.message_count,
+            created_at=_iso(thread.created_at) or "",
+            updated_at=_iso(thread.updated_at) or "",
+            active_turn_id=active_turn.turn_id if active_turn is not None else None,
+            pending_escalation_count=pending_escalation_count,
+        )
+
+    def _project_project_view(
+        self,
+        project: ProjectRecord,
+        *,
+        vault: NyxVault,
+        delegations: list[DelegationRecord],
+        escalations: list[EscalationPacket],
+    ) -> ZeusProjectView:
+        active_del_count = sum(
+            1
+            for d in delegations
+            if d.project_id == project.project_id and d.status in _ACTIVE_DELEGATION_STATUSES
+        )
+        pending_esc_count = sum(
+            1
+            for e in escalations
+            if e.project_id == project.project_id
+            and e.scope == "user_inbox"
+            and e.status == "awaiting_user"
+        )
+        latest_run_id: str | None = None
+        proj_delegations = sorted(
+            (d for d in delegations if d.project_id == project.project_id and d.dispatched_run_ids),
+            key=lambda d: (d.updated_at, d.delegation_id),
+            reverse=True,
+        )
+        if proj_delegations:
+            latest_run_id = proj_delegations[0].dispatched_run_ids[-1]
+        if latest_run_id is None:
+            with contextlib.suppress(Exception):
+                runs = self.run_store.list_runs(
+                    workspace_root=project.root_path,
+                    limit=1,
+                    include_archived=True,
+                )
+                if runs:
+                    latest_run_id = str(runs[0]["run_id"])
+        return ZeusProjectView(
+            project_id=project.project_id,
+            slug=project.slug,
+            name=project.name,
+            root_path=project.root_path,
+            description=_extract_project_description(vault, project.slug),
+            default_workspace_mode=project.default_workspace_mode,
+            is_archived=(project.status == "archived"),
+            updated_at=_iso(project.updated_at) or "",
+            active_delegation_count=active_del_count,
+            pending_escalation_count=pending_esc_count,
+            latest_run_id=latest_run_id,
+        )
+
+    # ---- Zeus APIs ----------------------------------------------------------
+
+    def list_threads(self) -> ZeusThreadListResponse:
+        store = self._readonly_store()
+        threads = store.list_zeus_threads()
+        pending_escs = store.list_escalations(scope="user_inbox", status="awaiting_user")
+        pending_by_thread: dict[str, int] = {}
+        for esc in pending_escs:
+            pending_by_thread[esc.zeus_thread_id] = pending_by_thread.get(esc.zeus_thread_id, 0) + 1
+        return ZeusThreadListResponse(
+            threads=[
+                self._project_thread_summary(
+                    t,
+                    pending_escalation_count=pending_by_thread.get(t.thread_id, 0),
+                )
+                for t in threads
+            ]
+        )
+
+    def create_thread(self, req: CreateZeusThreadRequest) -> ZeusThreadResponse:
+        store = self._writable_store()
+        existing = store.list_zeus_threads()
+        title = (req.title or "").strip() or "Zeus"
+        created = store.get_or_create_zeus_thread(
+            thread_id=new_id("zeus"),
+            title=title,
+            pinned=not existing,
+        )
+        self._bump_version()
+        return ZeusThreadResponse(
+            thread=self._project_thread_summary(created, pending_escalation_count=0)
+        )
+
+    def get_thread_detail(self, thread_id: str) -> ZeusThreadDetailResponse:
+        store = self._readonly_store()
+        thread = store.find_zeus_thread(thread_id)
+        if thread is None:
+            raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+        slug_map = self._project_slug_map(store)
+        messages = store.list_zeus_messages(thread_id)
+        delegations = store.list_delegations(zeus_thread_id=thread_id)
+        escalations = store.list_escalations(zeus_thread_id=thread_id)
+        pending_count = sum(
+            1 for e in escalations if e.scope == "user_inbox" and e.status == "awaiting_user"
+        )
+        return ZeusThreadDetailResponse(
+            thread=self._project_thread_summary(thread, pending_escalation_count=pending_count),
+            messages=[self._project_message(m) for m in messages],
+            delegations=[self._project_delegation(d, slug_map) for d in delegations],
+            escalations=[self._project_escalation(e, slug_map) for e in escalations],
+            active_turn=self._active_turn_for_thread(thread_id),
+        )
+
+    def send_message(
+        self,
+        thread_id: str,
+        req: SendZeusMessageRequest,
+    ) -> ZeusTurnAcceptedResponse:
+        clean_message = req.message.strip()
+        if not clean_message:
+            raise ValueError("Zeus message must be non-empty")
+        store = self._readonly_store()
+        if store.find_zeus_thread(thread_id) is None:
+            raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+
+        now_iso = utc_now().isoformat()
+        turn_id = new_id("zturn")
+        turn = ZeusTurnStatus(
+            turn_id=turn_id,
+            thread_id=thread_id,
+            status="running",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        with self._lock:
+            existing_turn_id = self._active_turn_by_thread.get(thread_id)
+            if existing_turn_id is not None:
+                existing_turn = self._turns.get(existing_turn_id)
+                if existing_turn is not None and existing_turn.status == "running":
+                    raise ConcurrencyConflictError(
+                        f"Zeus thread '{thread_id}' already has an active turn "
+                        f"({existing_turn_id})"
+                    )
+            self._turns[turn_id] = turn
+            self._active_turn_by_thread[thread_id] = turn_id
+            self._version += 1
+
+        worker = threading.Thread(
+            target=self._run_turn_worker,
+            kwargs={
+                "turn_id": turn_id,
+                "thread_id": thread_id,
+                "message": clean_message,
+                "provider": req.provider,
+                "model": req.model,
+                "base_url": req.base_url,
+                "record_only": req.record_only,
+            },
+            name=f"zeus-turn-{turn_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._worker_threads.add(worker)
+        worker.start()
+        return ZeusTurnAcceptedResponse(turn=turn.model_copy(deep=True))
+
+    def _run_turn_worker(
+        self,
+        *,
+        turn_id: str,
+        thread_id: str,
+        message: str,
+        provider: str | None,
+        model: str | None,
+        base_url: str | None,
+        record_only: bool,
+    ) -> None:
+        before_esc_ids = {
+            e.escalation_id
+            for e in self._readonly_store().list_escalations(zeus_thread_id=thread_id)
+        }
+        try:
+            zeus = self._build_zeus_service(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                record_only=record_only,
+                control_plane=False,
+            )
+            result = zeus.send_message(message, thread_id=thread_id)
+            delegation_ids = [d.delegation_id for d in result.delegations]
+            delegation_id_set = set(delegation_ids)
+            after_escs = self._readonly_store().list_escalations(zeus_thread_id=thread_id)
+            escalation_ids = [
+                e.escalation_id
+                for e in after_escs
+                if e.escalation_id not in before_esc_ids or e.delegation_id in delegation_id_set
+            ]
+            finished_at = utc_now().isoformat()
+            with self._lock:
+                cur = self._turns[turn_id]
+                self._turns[turn_id] = cur.model_copy(
+                    update={
+                        "status": "completed",
+                        "updated_at": finished_at,
+                        "assistant_message_id": result.assistant_message.message_id,
+                        "delegation_ids": delegation_ids,
+                        "escalation_ids": escalation_ids,
+                    }
+                )
+                if self._active_turn_by_thread.get(thread_id) == turn_id:
+                    self._active_turn_by_thread.pop(thread_id, None)
+                self._version += 1
+        except Exception as exc:  # noqa: BLE001 - never crash background server thread
+            failed_at = utc_now().isoformat()
+            err_msg = str(exc).strip() or exc.__class__.__name__
+            with self._lock:
+                cur = self._turns[turn_id]
+                self._turns[turn_id] = cur.model_copy(
+                    update={
+                        "status": "failed",
+                        "updated_at": failed_at,
+                        "error": err_msg,
+                    }
+                )
+                if self._active_turn_by_thread.get(thread_id) == turn_id:
+                    self._active_turn_by_thread.pop(thread_id, None)
+                self._version += 1
+        finally:
+            with self._lock:
+                self._worker_threads.discard(threading.current_thread())
+
+    def get_turn_status(self, turn_id: str) -> ZeusTurnStatusResponse:
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            if turn is None:
+                raise NotFoundError(f"Zeus turn '{turn_id}' not found")
+            snapshot = turn.model_copy(deep=True)
+        return ZeusTurnStatusResponse(turn=snapshot)
+
+    def list_projects(self) -> ZeusProjectListResponse:
+        store = self._readonly_store()
+        vault = self._vault()
+        projects = store.list_projects(include_archived=True)
+        delegations = store.list_delegations()
+        escalations = store.list_escalations()
+        return ZeusProjectListResponse(
+            projects=[
+                self._project_project_view(
+                    p,
+                    vault=vault,
+                    delegations=delegations,
+                    escalations=escalations,
+                )
+                for p in projects
+            ]
+        )
+
+    def get_engine_status(self) -> ZeusEngineStatusResponse:
+        runs = self.run_store.list_runs(limit=None, include_archived=True)
+        total_runs = len(runs)
+        active_runs = sum(1 for r in runs if str(r.get("status") or "") in _ACTIVE_RUN_STATUSES)
+        total_tokens = 0
+        total_cache_read_tokens = 0
+        for row in runs:
+            with contextlib.suppress(Exception):
+                snap = self.run_store.get_run(str(row["run_id"]))
+                ledger = snap.get("budget_ledger")
+                if ledger is not None:
+                    total_tokens += int(ledger.total_tokens)
+                    total_cache_read_tokens += int(ledger.cache_read_tokens)
+        return ZeusEngineStatusResponse(
+            olympus_home=str(self.olympus_home),
+            drivers=_probe_drivers(),
+            providers=self.supervisor.list_providers_status(),
+            budget=ZeusBudgetSummary(
+                total_runs=total_runs,
+                active_runs=active_runs,
+                total_cost_usd=0.0,
+                total_tokens=total_tokens,
+                total_cache_read_tokens=total_cache_read_tokens,
+            ),
+        )
+
+    def build_stream_snapshot(self) -> ZeusStreamSnapshot:
+        store = self._readonly_store()
+        vault = self._vault()
+        threads = store.list_zeus_threads()
+        projects = store.list_projects(include_archived=True)
+        delegations = store.list_delegations()
+        escalations = store.list_escalations()
+        slug_map = {p.project_id: p.slug for p in projects}
+
+        pending_escs = [
+            e for e in escalations if e.scope == "user_inbox" and e.status == "awaiting_user"
+        ]
+        pending_by_thread: dict[str, int] = {}
+        for esc in pending_escs:
+            pending_by_thread[esc.zeus_thread_id] = pending_by_thread.get(esc.zeus_thread_id, 0) + 1
+
+        with self._lock:
+            active_turns = [
+                t.model_copy(deep=True)
+                for t in self._turns.values()
+                if t.status == "running"
+            ]
+
+        running_delegation_count = sum(
+            1 for d in delegations if d.status in _ACTIVE_DELEGATION_STATUSES
+        )
+        return ZeusStreamSnapshot(
+            threads=[
+                self._project_thread_summary(
+                    t,
+                    pending_escalation_count=pending_by_thread.get(t.thread_id, 0),
+                )
+                for t in threads
+            ],
+            projects=[
+                self._project_project_view(
+                    p,
+                    vault=vault,
+                    delegations=delegations,
+                    escalations=escalations,
+                )
+                for p in projects
+            ],
+            active_turns=active_turns,
+            pending_escalations=[self._project_escalation(e, slug_map) for e in pending_escs],
+            pending_escalation_count=len(pending_escs),
+            running_delegation_count=running_delegation_count,
+        )
+
+    def change_token(self) -> tuple[int, tuple[int, int] | None, tuple[int, int] | None]:
+        """Lightweight change marker for SSE polling."""
+        with self._lock:
+            ver = self._version
+
+        def _stat_pair(path: Path) -> tuple[int, int] | None:
+            try:
+                st = path.stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+
+        return (ver, _stat_pair(self.global_db_path), _stat_pair(self._vault().overrides_path))
+
+    # ---- Escalations APIs ---------------------------------------------------
+
+    def list_escalations(
+        self,
+        *,
+        scope: EscalationScope | None = None,
+        status: EscalationStatus | None = None,
+        project_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> EscalationListResponse:
+        store = self._readonly_store()
+        slug_map = self._project_slug_map(store)
+        items = store.list_escalations(
+            zeus_thread_id=thread_id,
+            project_id=project_id,
+            status=status,
+            scope=scope,
+        )
+        pending_user = store.list_escalations(
+            zeus_thread_id=thread_id,
+            project_id=project_id,
+            scope="user_inbox",
+            status="awaiting_user",
+        )
+        return EscalationListResponse(
+            escalations=[self._project_escalation(e, slug_map) for e in items],
+            pending_user_count=len(pending_user),
+        )
+
+    def ack_escalation(self, escalation_id: str) -> EscalationResponse:
+        try:
+            zeus = self._build_zeus_service(control_plane=True)
+            acked = zeus.ack_escalation(escalation_id)
+        except EscalationNotFoundError as exc:
+            raise NotFoundError(str(exc)) from exc
+        except EscalationConflictError as exc:
+            raise ConcurrencyConflictError(str(exc)) from exc
+        except GlobalStoreError as exc:
+            if "not found" in str(exc).lower():
+                raise NotFoundError(str(exc)) from exc
+            raise ValueError(str(exc)) from exc
+        self._bump_version()
+        slug_map = self._project_slug_map(self._readonly_store())
+        return EscalationResponse(escalation=self._project_escalation(acked, slug_map))
+
+    def resolve_escalation(
+        self,
+        escalation_id: str,
+        req: ResolveEscalationRequest,
+    ) -> EscalationResolveResponse:
+        req_id = req.ruling_request_id.strip()
+        if not req_id:
+            raise ValueError("ruling_request_id must be non-empty")
+
+        persist_profile_rule = (
+            req.profile_rule_text.strip()
+            if req.save_profile_rule and req.profile_rule_text and req.profile_rule_text.strip()
+            else None
+        )
+        apply_suggested_rule = bool(req.save_profile_rule and persist_profile_rule is None)
+
+        try:
+            zeus = self._build_zeus_service(control_plane=True)
+            res = zeus.resolve_user_escalation(
+                escalation_id,
+                ruling_message=req.ruling_message,
+                ruling_request_id=req_id,
+                selected_option_id=req.selected_option_id,
+                approve_gate=req.approve_gate,
+                persist_profile_rule=persist_profile_rule,
+                apply_suggested_rule=apply_suggested_rule,
+            )
+        except (EscalationNotFoundError, ProjectNotFoundError) as exc:
+            raise NotFoundError(str(exc)) from exc
+        except EscalationConflictError as exc:
+            raise ConcurrencyConflictError(str(exc)) from exc
+        except (GlobalContextError, NyxMemoryError) as exc:
+            raise ValueError(str(exc)) from exc
+        except GlobalStoreError as exc:
+            if "not found" in str(exc).lower():
+                raise NotFoundError(str(exc)) from exc
+            raise ValueError(str(exc)) from exc
+
+        if not res.get("ok") and not res.get("fenced") and res.get("error"):
+            raise ConcurrencyConflictError(str(res["error"]))
+
+        self._bump_version()
+        store = self._readonly_store()
+        slug_map = self._project_slug_map(store)
+        packet = store.find_escalation(escalation_id)
+        if packet is None:
+            raw_esc = res.get("escalation")
+            if isinstance(raw_esc, dict):
+                packet = EscalationPacket.model_validate(raw_esc)
+            else:
+                raise NotFoundError(f"Escalation '{escalation_id}' not found")
+
+        idempotent_replay = bool(res.get("idempotent_replay", False))
+        profile_updated = bool(res.get("persisted_profile_rule"))
+        downstream_applied = packet.status == "applied"
+        return EscalationResolveResponse(
+            escalation=self._project_escalation(packet, slug_map),
+            idempotent_replay=idempotent_replay,
+            profile_updated=profile_updated,
+            downstream_applied=downstream_applied,
+        )
+
+    def override_escalation(
+        self,
+        escalation_id: str,
+        req: OverrideEscalationRequest,
+    ) -> EscalationOverrideResponse:
+        clean_ruling = req.ruling_message.strip()
+        clean_reason = req.override_reason.strip()
+        effective_reason = clean_reason or clean_ruling
+        if not effective_reason:
+            raise ValueError("Override requires a non-empty ruling_message or override_reason")
+
+        if req.selected_option_id and clean_ruling:
+            preferred_rule = f"[{req.selected_option_id}] {clean_ruling}"
+        elif req.selected_option_id:
+            preferred_rule = f"[{req.selected_option_id}]"
+        else:
+            preferred_rule = clean_ruling
+
+        store = self._readonly_store()
+        if store.find_escalation(escalation_id) is None:
+            raise NotFoundError(f"Escalation '{escalation_id}' not found")
+
+        try:
+            zeus = self._build_zeus_service(control_plane=True)
+            override_rec, _path = zeus.record_ruling_override(
+                escalation_id,
+                reason=effective_reason,
+                preferred_rule=preferred_rule,
+            )
+        except EscalationNotFoundError as exc:
+            raise NotFoundError(str(exc)) from exc
+        except NyxMemoryError as exc:
+            if "not found" in str(exc).lower():
+                raise NotFoundError(str(exc)) from exc
+            raise ValueError(str(exc)) from exc
+
+        self._bump_version()
+        fresh_store = self._readonly_store()
+        packet = fresh_store.find_escalation(escalation_id)
+        if packet is None:
+            raise NotFoundError(f"Escalation '{escalation_id}' not found")
+        slug_map = self._project_slug_map(fresh_store)
+        return EscalationOverrideResponse(
+            escalation=self._project_escalation(packet, slug_map),
+            override_id=override_rec.override_id,
+        )
+
+    # ---- Nyx Context APIs ---------------------------------------------------
+
+    def _dream_summary(self, report: DreamReport) -> NyxDreamReportSummary:
+        return NyxDreamReportSummary(
+            dream_id=report.dream_id,
+            status=report.status,
+            created_at=report.finished_at or report.started_at,
+            summary=report.summary,
+            lessons_created=len(report.upserted_lesson_ids),
+            lessons_updated=0,
+            overrides_processed=len(report.overrides_processed),
+        )
+
+    def _override_view(self, rec: ZeusRulingOverride) -> NyxOverrideEntryView:
+        return NyxOverrideEntryView(
+            override_id=rec.override_id,
+            escalation_id=rec.escalation_id,
+            project_slug=rec.project_slug,
+            original_ruling=rec.original_ruling,
+            user_override=rec.preferred_rule or rec.user_reason,
+            reason=rec.user_reason,
+            processed=(rec.status == "processed"),
+            created_at=rec.created_at,
+        )
+
+    def _lesson_summary(self, lesson: LessonRecord) -> NyxDocSummary:
+        return NyxDocSummary(
+            kind="lesson",
+            slug=lesson.lesson_id,
+            title=lesson.title,
+            rel_path=f"context/lessons/{lesson.lesson_id}.md",
+            exists=True,
+            updated_at=lesson.updated_at,
+            status=lesson.status,
+            tags=list(lesson.tags),
+        )
+
+    def get_context_status(self) -> NyxContextStatusResponse:
+        vault = self._vault()
+        profile_exists = vault.profile_path.is_file()
+        handoff_exists = vault.handoff_path.is_file()
+        project_slugs = vault.list_project_slugs()
+        active_lessons = vault.list_lessons(status="active")
+        retired_lessons = vault.list_lessons(status="retired")
+        overrides = vault.list_ruling_overrides(status=None)
+        unprocessed = sum(1 for item in overrides if item.status != "processed")
+        report = verify_vault(vault)
+        issues = [
+            f"[{issue.code}] {issue.message}"
+            for issue in (*report.errors, *report.warnings)
+        ]
+        recent_dreams = [self._dream_summary(d) for d in list_dream_reports(vault, limit=10)]
+        return NyxContextStatusResponse(
+            vault_root=str(vault.context_dir),
+            profile_exists=profile_exists,
+            handoff_exists=handoff_exists,
+            project_count=len(project_slugs),
+            active_lesson_count=len(active_lessons),
+            retired_lesson_count=len(retired_lessons),
+            override_count=len(overrides),
+            unprocessed_override_count=unprocessed,
+            verify=NyxVerifySummary(
+                ok=report.passed,
+                issue_count=len(report.errors),
+                warning_count=len(report.warnings),
+                issues=issues,
+            ),
+            recent_dreams=recent_dreams,
+        )
+
+    def list_context_docs(self) -> NyxDocListResponse:
+        vault = self._vault()
+        project_names = {
+            p.slug: p.name for p in self._readonly_store().list_projects(include_archived=True)
+        }
+        docs: list[NyxDocSummary] = [
+            NyxDocSummary(
+                kind="profile",
+                slug="profile",
+                title="Profile",
+                rel_path="context/profile.md",
+                exists=vault.profile_path.is_file(),
+                updated_at=_mtime_iso(vault.profile_path),
+            ),
+            NyxDocSummary(
+                kind="handoff",
+                slug="handoff",
+                title="Handoff",
+                rel_path="context/handoff.md",
+                exists=vault.handoff_path.is_file(),
+                updated_at=_mtime_iso(vault.handoff_path),
+            ),
+        ]
+        for slug in vault.list_project_slugs():
+            path = vault.project_path(slug)
+            docs.append(
+                NyxDocSummary(
+                    kind="project",
+                    slug=slug,
+                    title=project_names.get(slug, slug),
+                    rel_path=f"context/projects/{slug}.md",
+                    exists=path.is_file(),
+                    updated_at=_mtime_iso(path),
+                )
+            )
+        for lesson in vault.list_lessons(status=None):
+            docs.append(self._lesson_summary(lesson))
+        return NyxDocListResponse(vault_root=str(vault.context_dir), docs=docs)
+
+    def get_singleton_doc(self, kind: str) -> NyxDocResponse:
+        vault = self._vault()
+        if kind == "profile":
+            exists = vault.profile_path.is_file()
+            content = vault.read_profile() if exists else ""
+            doc = NyxDocSummary(
+                kind="profile",
+                slug="profile",
+                title="Profile",
+                rel_path="context/profile.md",
+                exists=exists,
+                updated_at=_mtime_iso(vault.profile_path),
+            )
+            return NyxDocResponse(doc=doc, content=content, vault_root=str(vault.context_dir))
+        if kind == "handoff":
+            exists = vault.handoff_path.is_file()
+            content = vault.read_handoff() if exists else ""
+            doc = NyxDocSummary(
+                kind="handoff",
+                slug="handoff",
+                title="Handoff",
+                rel_path="context/handoff.md",
+                exists=exists,
+                updated_at=_mtime_iso(vault.handoff_path),
+            )
+            return NyxDocResponse(doc=doc, content=content, vault_root=str(vault.context_dir))
+        raise NotFoundError(f"Unknown context document kind '{kind}'")
+
+    def get_slugged_doc(self, kind: str, slug: str) -> NyxDocResponse:
+        vault = self._vault()
+        if kind == "project":
+            try:
+                path = vault.project_path(slug)
+            except NyxMemoryError as exc:
+                raise NotFoundError(f"Project context '{slug}' not found") from exc
+            if not path.is_file():
+                raise NotFoundError(f"Project context '{slug}' not found")
+            content = vault.read_project(slug)
+            project_names = {
+                p.slug: p.name for p in self._readonly_store().list_projects(include_archived=True)
+            }
+            doc = NyxDocSummary(
+                kind="project",
+                slug=slug,
+                title=project_names.get(slug, slug),
+                rel_path=f"context/projects/{slug}.md",
+                exists=True,
+                updated_at=_mtime_iso(path),
+            )
+            return NyxDocResponse(doc=doc, content=content, vault_root=str(vault.context_dir))
+
+        if kind == "lesson":
+            try:
+                lesson = vault.get_lesson(slug)
+            except NyxMemoryError as exc:
+                if "symlink" in str(exc).lower():
+                    raise ValueError(str(exc)) from exc
+                raise NotFoundError(f"Lesson '{slug}' not found") from exc
+            if lesson is None:
+                raise NotFoundError(f"Lesson '{slug}' not found")
+            path = vault.lesson_path(lesson.lesson_id)
+            content = path.read_text(encoding="utf-8")
+            return NyxDocResponse(
+                doc=self._lesson_summary(lesson),
+                content=content,
+                vault_root=str(vault.context_dir),
+            )
+
+        raise NotFoundError(f"Unknown context document kind '{kind}'")
+
+    def update_profile(self, req: UpdateProfileRequest) -> NyxDocResponse:
+        vault = self._vault()
+        try:
+            vault.write_profile(req.content, mode=req.mode)
+        except (NyxMemoryError, GlobalContextError) as exc:
+            raise ValueError(str(exc)) from exc
+        self._bump_version()
+        return self.get_singleton_doc("profile")
+
+    def search_context(self, req: NyxSearchRequest) -> NyxSearchResponse:
+        vault = self._vault()
+        cleaned = req.query.strip()
+        if not cleaned:
+            return NyxSearchResponse(query="", hits=[], total=0)
+        try:
+            raw_hits: list[MemorySearchHit] = hybrid_search(
+                vault,
+                cleaned,
+                sources=tuple(req.sources),
+                modes=tuple(req.modes),
+                project_slug=req.project_slug,
+                include_retired=req.include_retired,
+                limit=req.limit,
+                read_only=True,
+            )
+        except (NyxMemoryError, GlobalContextError) as exc:
+            raise ValueError(str(exc)) from exc
+
+        hits = [
+            NyxSearchHitView(
+                source=h.source,
+                doc_id=h.doc_id,
+                title=h.title,
+                rel_path=_rel_path_from_home(h.path, vault.olympus_home),
+                snippet=h.snippet,
+                score=float(h.score),
+                matched_modes=list(h.matched_by),
+                metadata={
+                    "kind": h.kind,
+                    "project_slug": h.project_slug,
+                    "status": h.status,
+                    "tags": list(h.tags),
+                    "citation": h.citation,
+                },
+            )
+            for h in raw_hits
+        ]
+        return NyxSearchResponse(query=cleaned, hits=hits, total=len(hits))
+
+    def list_overrides(self) -> NyxOverridesResponse:
+        vault = self._vault()
+        try:
+            records = vault.list_ruling_overrides(status=None)
+        except NyxMemoryError as exc:
+            raise ValueError(str(exc)) from exc
+        return NyxOverridesResponse(overrides=[self._override_view(r) for r in records])
+
+
+__all__ = ["ZeusWebBridge"]

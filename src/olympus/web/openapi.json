@@ -1475,6 +1475,24 @@
         "title": "CreateWorkspaceRequest",
         "type": "object"
       },
+      "CreateZeusThreadRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "CreateZeusThreadRequest",
+        "type": "object"
+      },
       "CritiqueNote": {
         "additionalProperties": false,
         "properties": {
@@ -3257,6 +3275,371 @@
         "title": "ErrorResponse",
         "type": "object"
       },
+      "EscalationListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "escalations": {
+            "items": {
+              "$ref": "#/components/schemas/EscalationView"
+            },
+            "title": "Escalations",
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "pending_user_count": {
+            "title": "Pending User Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "escalations",
+          "pending_user_count"
+        ],
+        "title": "EscalationListResponse",
+        "type": "object"
+      },
+      "EscalationOverrideResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "escalation": {
+            "$ref": "#/components/schemas/EscalationView"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "override_id": {
+            "title": "Override Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "escalation",
+          "override_id"
+        ],
+        "title": "EscalationOverrideResponse",
+        "type": "object"
+      },
+      "EscalationResolveResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "downstream_applied": {
+            "title": "Downstream Applied",
+            "type": "boolean"
+          },
+          "escalation": {
+            "$ref": "#/components/schemas/EscalationView"
+          },
+          "idempotent_replay": {
+            "title": "Idempotent Replay",
+            "type": "boolean"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "profile_updated": {
+            "title": "Profile Updated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "escalation",
+          "idempotent_replay",
+          "profile_updated",
+          "downstream_applied"
+        ],
+        "title": "EscalationResolveResponse",
+        "type": "object"
+      },
+      "EscalationResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "escalation": {
+            "$ref": "#/components/schemas/EscalationView"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "escalation"
+        ],
+        "title": "EscalationResponse",
+        "type": "object"
+      },
+      "EscalationView": {
+        "additionalProperties": false,
+        "description": "Typed HTTP projection of :class:`olympus.core.global_contracts.EscalationPacket`.",
+        "properties": {
+          "ack_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ack At"
+          },
+          "applied_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applied At"
+          },
+          "artifact_hash": {
+            "default": "",
+            "title": "Artifact Hash",
+            "type": "string"
+          },
+          "category": {
+            "enum": [
+              "decision",
+              "clarification",
+              "approval",
+              "blocked",
+              "failed",
+              "gate_timeout",
+              "emergency"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "delegation_id": {
+            "title": "Delegation Id",
+            "type": "string"
+          },
+          "escalation_id": {
+            "title": "Escalation Id",
+            "type": "string"
+          },
+          "gate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gate"
+          },
+          "grounding_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Grounding Refs",
+            "type": "array"
+          },
+          "hermes_evidence": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Hermes Evidence",
+            "type": "array"
+          },
+          "hermes_thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hermes Thread Id"
+          },
+          "known_limitations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Known Limitations",
+            "type": "array"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/SymmetricOptionView"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "pause_kind": {
+            "default": "clarify",
+            "title": "Pause Kind",
+            "type": "string"
+          },
+          "profile_rule_suggestion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile Rule Suggestion"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Slug"
+          },
+          "question_summary": {
+            "title": "Question Summary",
+            "type": "string"
+          },
+          "residual_risk": {
+            "default": "",
+            "title": "Residual Risk",
+            "type": "string"
+          },
+          "resolution_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zeus_auto",
+                  "user"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Source"
+          },
+          "risk_tier": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "title": "Risk Tier",
+            "type": "string"
+          },
+          "round_index": {
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "ruling_payload": {
+            "additionalProperties": true,
+            "title": "Ruling Payload",
+            "type": "object"
+          },
+          "ruling_request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ruling Request Id"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "scope": {
+            "enum": [
+              "zeus_internal",
+              "user_inbox"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "stale_after_seconds": {
+            "title": "Stale After Seconds",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "open",
+              "zeus_resolved",
+              "awaiting_user",
+              "user_resolved",
+              "bounced_hermes",
+              "applied",
+              "fenced",
+              "superseded"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "zeus_thread_id": {
+            "title": "Zeus Thread Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "escalation_id",
+          "delegation_id",
+          "zeus_thread_id",
+          "category",
+          "risk_tier",
+          "scope",
+          "status",
+          "round_index",
+          "question_summary",
+          "stale_after_seconds",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "EscalationView",
+        "type": "object"
+      },
       "EventsResponse": {
         "additionalProperties": false,
         "properties": {
@@ -3914,6 +4297,496 @@
         "title": "LiveProgress",
         "type": "object"
       },
+      "NyxContextStatusResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "active_lesson_count": {
+            "title": "Active Lesson Count",
+            "type": "integer"
+          },
+          "handoff_exists": {
+            "title": "Handoff Exists",
+            "type": "boolean"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "override_count": {
+            "title": "Override Count",
+            "type": "integer"
+          },
+          "profile_exists": {
+            "title": "Profile Exists",
+            "type": "boolean"
+          },
+          "project_count": {
+            "title": "Project Count",
+            "type": "integer"
+          },
+          "recent_dreams": {
+            "items": {
+              "$ref": "#/components/schemas/NyxDreamReportSummary"
+            },
+            "title": "Recent Dreams",
+            "type": "array"
+          },
+          "retired_lesson_count": {
+            "title": "Retired Lesson Count",
+            "type": "integer"
+          },
+          "unprocessed_override_count": {
+            "title": "Unprocessed Override Count",
+            "type": "integer"
+          },
+          "vault_root": {
+            "title": "Vault Root",
+            "type": "string"
+          },
+          "verify": {
+            "$ref": "#/components/schemas/NyxVerifySummary"
+          }
+        },
+        "required": [
+          "vault_root",
+          "profile_exists",
+          "handoff_exists",
+          "project_count",
+          "active_lesson_count",
+          "retired_lesson_count",
+          "override_count",
+          "unprocessed_override_count",
+          "verify",
+          "recent_dreams"
+        ],
+        "title": "NyxContextStatusResponse",
+        "type": "object"
+      },
+      "NyxDocListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "docs": {
+            "items": {
+              "$ref": "#/components/schemas/NyxDocSummary"
+            },
+            "title": "Docs",
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "vault_root": {
+            "title": "Vault Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault_root",
+          "docs"
+        ],
+        "title": "NyxDocListResponse",
+        "type": "object"
+      },
+      "NyxDocResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "doc": {
+            "$ref": "#/components/schemas/NyxDocSummary"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "vault_root": {
+            "title": "Vault Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc",
+          "content",
+          "vault_root"
+        ],
+        "title": "NyxDocResponse",
+        "type": "object"
+      },
+      "NyxDocSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "exists": {
+            "title": "Exists",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "profile",
+              "handoff",
+              "project",
+              "lesson"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "rel_path": {
+            "title": "Rel Path",
+            "type": "string"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "kind",
+          "slug",
+          "title",
+          "rel_path",
+          "exists"
+        ],
+        "title": "NyxDocSummary",
+        "type": "object"
+      },
+      "NyxDreamReportSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "dream_id": {
+            "title": "Dream Id",
+            "type": "string"
+          },
+          "lessons_created": {
+            "title": "Lessons Created",
+            "type": "integer"
+          },
+          "lessons_updated": {
+            "title": "Lessons Updated",
+            "type": "integer"
+          },
+          "overrides_processed": {
+            "title": "Overrides Processed",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dream_id",
+          "status",
+          "created_at",
+          "summary",
+          "lessons_created",
+          "lessons_updated",
+          "overrides_processed"
+        ],
+        "title": "NyxDreamReportSummary",
+        "type": "object"
+      },
+      "NyxOverrideEntryView": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "escalation_id": {
+            "title": "Escalation Id",
+            "type": "string"
+          },
+          "original_ruling": {
+            "title": "Original Ruling",
+            "type": "string"
+          },
+          "override_id": {
+            "title": "Override Id",
+            "type": "string"
+          },
+          "processed": {
+            "title": "Processed",
+            "type": "boolean"
+          },
+          "project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Slug"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "user_override": {
+            "title": "User Override",
+            "type": "string"
+          }
+        },
+        "required": [
+          "override_id",
+          "escalation_id",
+          "original_ruling",
+          "user_override",
+          "reason",
+          "processed",
+          "created_at"
+        ],
+        "title": "NyxOverrideEntryView",
+        "type": "object"
+      },
+      "NyxOverridesResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "overrides": {
+            "items": {
+              "$ref": "#/components/schemas/NyxOverrideEntryView"
+            },
+            "title": "Overrides",
+            "type": "array"
+          }
+        },
+        "required": [
+          "overrides"
+        ],
+        "title": "NyxOverridesResponse",
+        "type": "object"
+      },
+      "NyxSearchHitView": {
+        "additionalProperties": false,
+        "properties": {
+          "doc_id": {
+            "title": "Doc Id",
+            "type": "string"
+          },
+          "matched_modes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Matched Modes",
+            "type": "array"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "rel_path": {
+            "title": "Rel Path",
+            "type": "string"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "snippet": {
+            "title": "Snippet",
+            "type": "string"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "doc_id",
+          "title",
+          "rel_path",
+          "snippet",
+          "score"
+        ],
+        "title": "NyxSearchHitView",
+        "type": "object"
+      },
+      "NyxSearchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "include_retired": {
+            "default": false,
+            "title": "Include Retired",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 12,
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "modes": {
+            "items": {
+              "enum": [
+                "fts5",
+                "grep",
+                "vector"
+              ],
+              "type": "string"
+            },
+            "title": "Modes",
+            "type": "array"
+          },
+          "project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Slug"
+          },
+          "query": {
+            "title": "Query",
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "enum": [
+                "memory",
+                "transcripts"
+              ],
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "NyxSearchRequest",
+        "type": "object"
+      },
+      "NyxSearchResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "hits": {
+            "items": {
+              "$ref": "#/components/schemas/NyxSearchHitView"
+            },
+            "title": "Hits",
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "query": {
+            "title": "Query",
+            "type": "string"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query",
+          "hits",
+          "total"
+        ],
+        "title": "NyxSearchResponse",
+        "type": "object"
+      },
+      "NyxVerifySummary": {
+        "additionalProperties": false,
+        "properties": {
+          "issue_count": {
+            "title": "Issue Count",
+            "type": "integer"
+          },
+          "issues": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Issues",
+            "type": "array"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "warning_count": {
+            "title": "Warning Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "issue_count",
+          "warning_count"
+        ],
+        "title": "NyxVerifySummary",
+        "type": "object"
+      },
       "OptionRevision": {
         "additionalProperties": false,
         "properties": {
@@ -3991,6 +4864,36 @@
           "target_paths"
         ],
         "title": "OptionRevision",
+        "type": "object"
+      },
+      "OverrideEscalationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "override_reason": {
+            "default": "",
+            "title": "Override Reason",
+            "type": "string"
+          },
+          "ruling_message": {
+            "title": "Ruling Message",
+            "type": "string"
+          },
+          "selected_option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Option Id"
+          }
+        },
+        "required": [
+          "ruling_message"
+        ],
+        "title": "OverrideEscalationRequest",
         "type": "object"
       },
       "PantheonSeatSummary": {
@@ -5213,6 +6116,64 @@
           "description"
         ],
         "title": "RequirementItem",
+        "type": "object"
+      },
+      "ResolveEscalationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "approve_gate": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approve Gate"
+          },
+          "profile_rule_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile Rule Text"
+          },
+          "ruling_message": {
+            "default": "",
+            "title": "Ruling Message",
+            "type": "string"
+          },
+          "ruling_request_id": {
+            "minLength": 1,
+            "title": "Ruling Request Id",
+            "type": "string"
+          },
+          "save_profile_rule": {
+            "default": false,
+            "title": "Save Profile Rule",
+            "type": "boolean"
+          },
+          "selected_option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Option Id"
+          }
+        },
+        "required": [
+          "ruling_request_id"
+        ],
+        "title": "ResolveEscalationRequest",
         "type": "object"
       },
       "ResumeCommand": {
@@ -6561,6 +7522,58 @@
         "title": "SelectDirectionCommand",
         "type": "object"
       },
+      "SendZeusMessageRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "record_only": {
+            "default": false,
+            "title": "Record Only",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "SendZeusMessageRequest",
+        "type": "object"
+      },
       "SpecStatus": {
         "enum": [
           "draft",
@@ -6694,6 +7707,41 @@
           "items"
         ],
         "title": "SwimlaneRow",
+        "type": "object"
+      },
+      "SymmetricOptionView": {
+        "additionalProperties": false,
+        "description": "Balanced option presented on an escalation card.",
+        "properties": {
+          "failure_cost": {
+            "title": "Failure Cost",
+            "type": "string"
+          },
+          "is_do_nothing_baseline": {
+            "default": false,
+            "title": "Is Do Nothing Baseline",
+            "type": "boolean"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "option_id": {
+            "title": "Option Id",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "option_id",
+          "label",
+          "summary",
+          "failure_cost"
+        ],
+        "title": "SymmetricOptionView",
         "type": "object"
       },
       "TaskArtifacts": {
@@ -7289,6 +8337,29 @@
           "one_line"
         ],
         "title": "TurnReceipt",
+        "type": "object"
+      },
+      "UpdateProfileRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "mode": {
+            "default": "replace",
+            "enum": [
+              "replace",
+              "append"
+            ],
+            "title": "Mode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "title": "UpdateProfileRequest",
         "type": "object"
       },
       "WaterfallTurn": {
@@ -8020,6 +9091,698 @@
         ],
         "title": "WorkspaceSummary",
         "type": "object"
+      },
+      "ZeusBudgetSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "active_runs": {
+            "title": "Active Runs",
+            "type": "integer"
+          },
+          "total_cache_read_tokens": {
+            "title": "Total Cache Read Tokens",
+            "type": "integer"
+          },
+          "total_cost_usd": {
+            "title": "Total Cost Usd",
+            "type": "number"
+          },
+          "total_runs": {
+            "title": "Total Runs",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_runs",
+          "active_runs",
+          "total_cost_usd",
+          "total_tokens",
+          "total_cache_read_tokens"
+        ],
+        "title": "ZeusBudgetSummary",
+        "type": "object"
+      },
+      "ZeusDelegationView": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "delegation_id": {
+            "title": "Delegation Id",
+            "type": "string"
+          },
+          "dispatched_run_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Dispatched Run Ids",
+            "type": "array"
+          },
+          "hermes_thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hermes Thread Id"
+          },
+          "kind": {
+            "enum": [
+              "project_hermes",
+              "general_scratch"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "objective": {
+            "title": "Objective",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Slug"
+          },
+          "status": {
+            "enum": [
+              "dispatched",
+              "running",
+              "awaiting_human",
+              "paused",
+              "completed",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "zeus_thread_id": {
+            "title": "Zeus Thread Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "delegation_id",
+          "zeus_thread_id",
+          "kind",
+          "objective",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ZeusDelegationView",
+        "type": "object"
+      },
+      "ZeusDriverStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "available"
+        ],
+        "title": "ZeusDriverStatus",
+        "type": "object"
+      },
+      "ZeusEngineStatusResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/ZeusBudgetSummary"
+          },
+          "drivers": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusDriverStatus"
+            },
+            "title": "Drivers",
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "olympus_home": {
+            "title": "Olympus Home",
+            "type": "string"
+          },
+          "providers": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Providers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "olympus_home",
+          "drivers",
+          "providers",
+          "budget"
+        ],
+        "title": "ZeusEngineStatusResponse",
+        "type": "object"
+      },
+      "ZeusMessageView": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "message_id": {
+            "title": "Message Id",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "role": {
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "tool_calls": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Tool Calls",
+            "type": "array"
+          }
+        },
+        "required": [
+          "message_id",
+          "thread_id",
+          "role",
+          "content",
+          "created_at"
+        ],
+        "title": "ZeusMessageView",
+        "type": "object"
+      },
+      "ZeusProjectListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusProjectView"
+            },
+            "title": "Projects",
+            "type": "array"
+          }
+        },
+        "required": [
+          "projects"
+        ],
+        "title": "ZeusProjectListResponse",
+        "type": "object"
+      },
+      "ZeusProjectView": {
+        "additionalProperties": false,
+        "properties": {
+          "active_delegation_count": {
+            "default": 0,
+            "title": "Active Delegation Count",
+            "type": "integer"
+          },
+          "default_workspace_mode": {
+            "enum": [
+              "brownfield",
+              "greenfield",
+              "spec_only"
+            ],
+            "title": "Default Workspace Mode",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "is_archived": {
+            "title": "Is Archived",
+            "type": "boolean"
+          },
+          "latest_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Run Id"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "pending_escalation_count": {
+            "default": 0,
+            "title": "Pending Escalation Count",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "root_path": {
+            "title": "Root Path",
+            "type": "string"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "slug",
+          "name",
+          "root_path",
+          "default_workspace_mode",
+          "is_archived",
+          "updated_at"
+        ],
+        "title": "ZeusProjectView",
+        "type": "object"
+      },
+      "ZeusStreamSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "active_turns": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusTurnStatus"
+            },
+            "title": "Active Turns",
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "pending_escalation_count": {
+            "title": "Pending Escalation Count",
+            "type": "integer"
+          },
+          "pending_escalations": {
+            "items": {
+              "$ref": "#/components/schemas/EscalationView"
+            },
+            "title": "Pending Escalations",
+            "type": "array"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusProjectView"
+            },
+            "title": "Projects",
+            "type": "array"
+          },
+          "running_delegation_count": {
+            "title": "Running Delegation Count",
+            "type": "integer"
+          },
+          "threads": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusThreadSummary"
+            },
+            "title": "Threads",
+            "type": "array"
+          }
+        },
+        "required": [
+          "threads",
+          "projects",
+          "active_turns",
+          "pending_escalations",
+          "pending_escalation_count",
+          "running_delegation_count"
+        ],
+        "title": "ZeusStreamSnapshot",
+        "type": "object"
+      },
+      "ZeusThreadDetailResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "active_turn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZeusTurnStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delegations": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusDelegationView"
+            },
+            "title": "Delegations",
+            "type": "array"
+          },
+          "escalations": {
+            "items": {
+              "$ref": "#/components/schemas/EscalationView"
+            },
+            "title": "Escalations",
+            "type": "array"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusMessageView"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ZeusThreadSummary"
+          }
+        },
+        "required": [
+          "thread",
+          "messages",
+          "delegations",
+          "escalations"
+        ],
+        "title": "ZeusThreadDetailResponse",
+        "type": "object"
+      },
+      "ZeusThreadListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "threads": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusThreadSummary"
+            },
+            "title": "Threads",
+            "type": "array"
+          }
+        },
+        "required": [
+          "threads"
+        ],
+        "title": "ZeusThreadListResponse",
+        "type": "object"
+      },
+      "ZeusThreadResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ZeusThreadSummary"
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "title": "ZeusThreadResponse",
+        "type": "object"
+      },
+      "ZeusThreadSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "active_turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Turn Id"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "message_count": {
+            "title": "Message Count",
+            "type": "integer"
+          },
+          "pending_escalation_count": {
+            "default": 0,
+            "title": "Pending Escalation Count",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "idle",
+              "running",
+              "awaiting_user"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id",
+          "title",
+          "status",
+          "generation",
+          "message_count",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ZeusThreadSummary",
+        "type": "object"
+      },
+      "ZeusTurnAcceptedResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "turn": {
+            "$ref": "#/components/schemas/ZeusTurnStatus"
+          }
+        },
+        "required": [
+          "turn"
+        ],
+        "title": "ZeusTurnAcceptedResponse",
+        "type": "object"
+      },
+      "ZeusTurnStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "assistant_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assistant Message Id"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "delegation_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Delegation Ids",
+            "type": "array"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "escalation_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Escalation Ids",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turn_id",
+          "thread_id",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ZeusTurnStatus",
+        "type": "object"
+      },
+      "ZeusTurnStatusResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "turn": {
+            "$ref": "#/components/schemas/ZeusTurnStatus"
+          }
+        },
+        "required": [
+          "turn"
+        ],
+        "title": "ZeusTurnStatusResponse",
+        "type": "object"
       }
     }
   },
@@ -8085,6 +9848,273 @@
         "summary": "Stream Board"
       }
     },
+    "/api/context/docs": {
+      "get": {
+        "operationId": "list_context_docs_api_context_docs_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NyxDocListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "List Context Docs"
+      }
+    },
+    "/api/context/docs/profile": {
+      "put": {
+        "operationId": "update_context_profile_api_context_docs_profile_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProfileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NyxDocResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "Update Context Profile"
+      }
+    },
+    "/api/context/docs/{kind}": {
+      "get": {
+        "operationId": "get_context_doc_api_context_docs__kind__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "title": "Kind",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NyxDocResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Context Doc"
+      }
+    },
+    "/api/context/docs/{kind}/{slug}": {
+      "get": {
+        "operationId": "get_context_doc_by_slug_api_context_docs__kind___slug__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "title": "Kind",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NyxDocResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Context Doc By Slug"
+      }
+    },
+    "/api/context/overrides": {
+      "get": {
+        "operationId": "list_context_overrides_api_context_overrides_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NyxOverridesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "List Context Overrides"
+      }
+    },
+    "/api/context/search": {
+      "post": {
+        "operationId": "search_context_api_context_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NyxSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NyxSearchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "Search Context"
+      }
+    },
+    "/api/context/status": {
+      "get": {
+        "operationId": "get_context_status_api_context_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NyxContextStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "Get Context Status"
+      }
+    },
     "/api/demos": {
       "get": {
         "operationId": "list_demos_api_demos_get",
@@ -8111,6 +10141,311 @@
           }
         },
         "summary": "List Demos"
+      }
+    },
+    "/api/escalations": {
+      "get": {
+        "operationId": "list_escalations_api_escalations_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "zeus_internal",
+                    "user_inbox"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scope"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "open",
+                    "zeus_resolved",
+                    "awaiting_user",
+                    "user_resolved",
+                    "bounced_hermes",
+                    "applied",
+                    "fenced",
+                    "superseded"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "thread_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Thread Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EscalationListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "List Escalations"
+      }
+    },
+    "/api/escalations/{escalation_id}/ack": {
+      "post": {
+        "operationId": "ack_escalation_api_escalations__escalation_id__ack_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "escalation_id",
+            "required": true,
+            "schema": {
+              "title": "Escalation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EscalationResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Ack Escalation"
+      }
+    },
+    "/api/escalations/{escalation_id}/override": {
+      "post": {
+        "operationId": "override_escalation_api_escalations__escalation_id__override_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "escalation_id",
+            "required": true,
+            "schema": {
+              "title": "Escalation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OverrideEscalationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EscalationOverrideResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Override Escalation"
+      }
+    },
+    "/api/escalations/{escalation_id}/resolve": {
+      "post": {
+        "operationId": "resolve_escalation_api_escalations__escalation_id__resolve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "escalation_id",
+            "required": true,
+            "schema": {
+              "title": "Escalation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveEscalationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EscalationResolveResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Resolve Escalation"
       }
     },
     "/api/filesystem/browse": {
@@ -9170,6 +11505,332 @@
           }
         },
         "summary": "Delete Workspace"
+      }
+    },
+    "/api/zeus/engine": {
+      "get": {
+        "operationId": "get_zeus_engine_api_zeus_engine_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusEngineStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "Get Zeus Engine"
+      }
+    },
+    "/api/zeus/projects": {
+      "get": {
+        "operationId": "list_zeus_projects_api_zeus_projects_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "List Zeus Projects"
+      }
+    },
+    "/api/zeus/stream": {
+      "get": {
+        "operationId": "stream_zeus_api_zeus_stream_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "once",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "title": "Once",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Server-Sent Events Zeus snapshot stream"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "Stream Zeus"
+      }
+    },
+    "/api/zeus/threads": {
+      "get": {
+        "operationId": "list_zeus_threads_api_zeus_threads_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusThreadListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "List Zeus Threads"
+      },
+      "post": {
+        "operationId": "create_zeus_thread_api_zeus_threads_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateZeusThreadRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusThreadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "Create Zeus Thread"
+      }
+    },
+    "/api/zeus/threads/{thread_id}": {
+      "get": {
+        "operationId": "get_zeus_thread_api_zeus_threads__thread_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusThreadDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Zeus Thread"
+      }
+    },
+    "/api/zeus/threads/{thread_id}/messages": {
+      "post": {
+        "operationId": "send_zeus_message_api_zeus_threads__thread_id__messages_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendZeusMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusTurnAcceptedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Send Zeus Message"
+      }
+    },
+    "/api/zeus/turns/{turn_id}": {
+      "get": {
+        "operationId": "get_zeus_turn_api_zeus_turns__turn_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "title": "Turn Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusTurnStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Zeus Turn"
       }
     },
     "/healthz": {

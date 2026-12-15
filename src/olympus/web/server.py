@@ -11,14 +11,14 @@ import shutil
 import sqlite3
 import subprocess
 import threading
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import Body, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import ValidationError
@@ -27,6 +27,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import olympus.web.acceptance as delivery_review
 from olympus.core.contracts import ApprovalTarget, DissentDispositionRecord, new_id, utc_now
 from olympus.core.control import RunControl, has_unfulfilled_revision
+from olympus.core.global_contracts import EscalationScope, EscalationStatus
+from olympus.core.global_store import resolve_olympus_home
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.loader import load_workflow
 from olympus.stages.align import has_pending_resynthesis
@@ -66,6 +68,32 @@ from olympus.web.schemas import (
     WorkspaceResponse,
 )
 from olympus.web.supervisor import RunSupervisor
+from olympus.web.zeus_schemas import (
+    CreateZeusThreadRequest,
+    EscalationListResponse,
+    EscalationOverrideResponse,
+    EscalationResolveResponse,
+    EscalationResponse,
+    NyxContextStatusResponse,
+    NyxDocListResponse,
+    NyxDocResponse,
+    NyxOverridesResponse,
+    NyxSearchRequest,
+    NyxSearchResponse,
+    OverrideEscalationRequest,
+    ResolveEscalationRequest,
+    SendZeusMessageRequest,
+    UpdateProfileRequest,
+    ZeusEngineStatusResponse,
+    ZeusProjectListResponse,
+    ZeusStreamSnapshot,
+    ZeusThreadDetailResponse,
+    ZeusThreadListResponse,
+    ZeusThreadResponse,
+    ZeusTurnAcceptedResponse,
+    ZeusTurnStatusResponse,
+)
+from olympus.web.zeus_service import ZeusWebBridge
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -279,6 +307,8 @@ class AriadneApp:
         workspace_root: Path | str,
         artifacts_root: Path | None = None,
         supervisor: RunSupervisor | None = None,
+        olympus_home: Path | str | None = None,
+        zeus_service_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.store = store
         self.control = RunControl(self.store)
@@ -288,6 +318,11 @@ class AriadneApp:
             if artifacts_root is not None
             else self.workspace_root / ".olympus" / "runs"
         )
+        self.olympus_home = (
+            Path(olympus_home).expanduser().resolve()
+            if olympus_home is not None
+            else (self.workspace_root / ".olympus" / "home").resolve()
+        )
         self.supervisor = (
             supervisor
             if supervisor is not None
@@ -296,6 +331,13 @@ class AriadneApp:
                 workspace_root=self.workspace_root,
                 artifacts_root=self.artifacts_root,
             )
+        )
+        self.zeus_bridge = ZeusWebBridge(
+            olympus_home=self.olympus_home,
+            workspace_root=self.workspace_root,
+            store=self.store,
+            supervisor=self.supervisor,
+            zeus_service_factory=zeus_service_factory,
         )
         self._retry_guard = threading.Lock()
         self._retry_locks: dict[str, threading.Lock] = {}
@@ -1326,6 +1368,15 @@ class _AriadneFastAPI(FastAPI):
         if isinstance(components, dict):
             components.pop("HTTPValidationError", None)
             components.pop("ValidationError", None)
+            if "ZeusStreamSnapshot" not in components:
+                snap_schema = ZeusStreamSnapshot.model_json_schema(
+                    ref_template="#/components/schemas/{model}"
+                )
+                defs = snap_schema.pop("$defs", None)
+                if isinstance(defs, dict):
+                    for def_name, def_schema in defs.items():
+                        components.setdefault(def_name, def_schema)
+                components["ZeusStreamSnapshot"] = snap_schema
         self.openapi_schema = schema
         return schema
 
@@ -1785,13 +1836,215 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
             },
         )
 
+    @api.get(
+        "/api/zeus/threads",
+        response_model=ZeusThreadListResponse,
+        responses=error_responses,
+    )
+    def list_zeus_threads() -> ZeusThreadListResponse:
+        return service.zeus_bridge.list_threads()
+
+    create_thread_body = Body(default_factory=CreateZeusThreadRequest)
+
+    @api.post(
+        "/api/zeus/threads",
+        response_model=ZeusThreadResponse,
+        responses=error_responses,
+    )
+    def create_zeus_thread(
+        payload: CreateZeusThreadRequest = create_thread_body,
+    ) -> ZeusThreadResponse:
+        return service.zeus_bridge.create_thread(payload)
+
+    @api.get(
+        "/api/zeus/threads/{thread_id}",
+        response_model=ZeusThreadDetailResponse,
+        responses=read_responses,
+    )
+    def get_zeus_thread(thread_id: str) -> ZeusThreadDetailResponse:
+        return service.zeus_bridge.get_thread_detail(thread_id)
+
+    @api.post(
+        "/api/zeus/threads/{thread_id}/messages",
+        response_model=ZeusTurnAcceptedResponse,
+        responses=write_responses,
+    )
+    def send_zeus_message(
+        thread_id: str,
+        payload: SendZeusMessageRequest,
+    ) -> ZeusTurnAcceptedResponse:
+        return service.zeus_bridge.send_message(thread_id, payload)
+
+    @api.get(
+        "/api/zeus/turns/{turn_id}",
+        response_model=ZeusTurnStatusResponse,
+        responses=read_responses,
+    )
+    def get_zeus_turn(turn_id: str) -> ZeusTurnStatusResponse:
+        return service.zeus_bridge.get_turn_status(turn_id)
+
+    @api.get(
+        "/api/zeus/projects",
+        response_model=ZeusProjectListResponse,
+        responses=error_responses,
+    )
+    def list_zeus_projects() -> ZeusProjectListResponse:
+        return service.zeus_bridge.list_projects()
+
+    @api.get(
+        "/api/zeus/engine",
+        response_model=ZeusEngineStatusResponse,
+        responses=error_responses,
+    )
+    def get_zeus_engine() -> ZeusEngineStatusResponse:
+        return service.zeus_bridge.get_engine_status()
+
+    @api.get(
+        "/api/zeus/stream",
+        response_class=_EventStreamResponse,
+        responses={
+            200: {
+                "description": "Server-Sent Events Zeus snapshot stream",
+                "content": {"text/event-stream": {"schema": {"type": "string"}}},
+            },
+            **error_responses,
+        },
+    )
+    async def stream_zeus(request: Request, once: int = 0) -> _EventStreamResponse:
+        return _EventStreamResponse(
+            _zeus_sse_stream(
+                service,
+                request,
+                once=once == 1,
+            ),
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache",
+                "Connection": "close",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @api.get(
+        "/api/escalations",
+        response_model=EscalationListResponse,
+        responses=error_responses,
+    )
+    def list_escalations(
+        scope: EscalationScope | None = None,
+        status: EscalationStatus | None = None,
+        project_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> EscalationListResponse:
+        return service.zeus_bridge.list_escalations(
+            scope=scope,
+            status=status,
+            project_id=project_id,
+            thread_id=thread_id,
+        )
+
+    @api.post(
+        "/api/escalations/{escalation_id}/ack",
+        response_model=EscalationResponse,
+        responses=write_responses,
+    )
+    def ack_escalation(escalation_id: str) -> EscalationResponse:
+        return service.zeus_bridge.ack_escalation(escalation_id)
+
+    @api.post(
+        "/api/escalations/{escalation_id}/resolve",
+        response_model=EscalationResolveResponse,
+        responses=write_responses,
+    )
+    def resolve_escalation(
+        escalation_id: str,
+        payload: ResolveEscalationRequest,
+    ) -> EscalationResolveResponse:
+        return service.zeus_bridge.resolve_escalation(escalation_id, payload)
+
+    @api.post(
+        "/api/escalations/{escalation_id}/override",
+        response_model=EscalationOverrideResponse,
+        responses=write_responses,
+    )
+    def override_escalation(
+        escalation_id: str,
+        payload: OverrideEscalationRequest,
+    ) -> EscalationOverrideResponse:
+        return service.zeus_bridge.override_escalation(escalation_id, payload)
+
+    @api.get(
+        "/api/context/status",
+        response_model=NyxContextStatusResponse,
+        responses=error_responses,
+    )
+    def get_context_status() -> NyxContextStatusResponse:
+        return service.zeus_bridge.get_context_status()
+
+    @api.get(
+        "/api/context/docs",
+        response_model=NyxDocListResponse,
+        responses=error_responses,
+    )
+    def list_context_docs() -> NyxDocListResponse:
+        return service.zeus_bridge.list_context_docs()
+
+    @api.put(
+        "/api/context/docs/profile",
+        response_model=NyxDocResponse,
+        responses=error_responses,
+    )
+    def update_context_profile(payload: UpdateProfileRequest) -> NyxDocResponse:
+        return service.zeus_bridge.update_profile(payload)
+
+    @api.get(
+        "/api/context/docs/{kind}",
+        response_model=NyxDocResponse,
+        responses=read_responses,
+    )
+    def get_context_doc(kind: str) -> NyxDocResponse:
+        return service.zeus_bridge.get_singleton_doc(kind)
+
+    @api.get(
+        "/api/context/docs/{kind}/{slug}",
+        response_model=NyxDocResponse,
+        responses=read_responses,
+    )
+    def get_context_doc_by_slug(kind: str, slug: str) -> NyxDocResponse:
+        return service.zeus_bridge.get_slugged_doc(kind, slug)
+
+    @api.post(
+        "/api/context/search",
+        response_model=NyxSearchResponse,
+        responses=error_responses,
+    )
+    def search_context(payload: NyxSearchRequest) -> NyxSearchResponse:
+        return service.zeus_bridge.search_context(payload)
+
+    @api.get(
+        "/api/context/overrides",
+        response_model=NyxOverridesResponse,
+        responses=error_responses,
+    )
+    def list_context_overrides() -> NyxOverridesResponse:
+        return service.zeus_bridge.list_overrides()
+
     @api.get("/static/{relpath:path}", include_in_schema=False)
     def static_asset(relpath: str) -> Response:
         return _serve_static(relpath)
 
     @api.get("/", include_in_schema=False)
     @api.get("/index.html", include_in_schema=False)
-    def index() -> Response:
+    @api.get("/threads/{thread_id:path}", include_in_schema=False)
+    @api.get("/runs", include_in_schema=False)
+    @api.get("/runs/{run_id:path}", include_in_schema=False)
+    @api.get("/projects/{slug:path}", include_in_schema=False)
+    def index(
+        thread_id: str | None = None,
+        run_id: str | None = None,
+        slug: str | None = None,
+    ) -> Response:
+        del thread_id, run_id, slug
         return _index_response()
 
     @api.get("/favicon.ico", include_in_schema=False)
@@ -1890,6 +2143,45 @@ async def _board_sse_stream(
             yield ": heartbeat\n\n"
 
 
+async def _zeus_sse_stream(
+    service: AriadneApp,
+    request: Request,
+    *,
+    once: bool,
+) -> AsyncIterator[str]:
+    """Zeus snapshot stream: 0.5s token checks, change-only emissions, 5s heartbeats."""
+    last_token = await asyncio.to_thread(service.zeus_bridge.change_token)
+    initial = (await asyncio.to_thread(service.zeus_bridge.build_stream_snapshot)).model_dump(
+        mode="json"
+    )
+    yield _sse_frame("zeus", initial)
+    if once:
+        return
+
+    last_signature = json.dumps(initial, ensure_ascii=False, sort_keys=True)
+    ticks = 0
+    while True:
+        await asyncio.sleep(0.5)
+        if await request.is_disconnected():
+            return
+        ticks += 1
+        token = await asyncio.to_thread(service.zeus_bridge.change_token)
+        if token == last_token:
+            if ticks % 10 == 0:
+                yield ": heartbeat\n\n"
+            continue
+        last_token = token
+        nxt = (await asyncio.to_thread(service.zeus_bridge.build_stream_snapshot)).model_dump(
+            mode="json"
+        )
+        signature = json.dumps(nxt, ensure_ascii=False, sort_keys=True)
+        if signature != last_signature:
+            last_signature = signature
+            yield _sse_frame("zeus", nxt)
+        elif ticks % 10 == 0:
+            yield ": heartbeat\n\n"
+
+
 def serve_ariadne(
     *,
     store: RunStore,
@@ -1897,12 +2189,17 @@ def serve_ariadne(
     host: str = "127.0.0.1",
     port: int = 8765,
     seed_demo: bool = False,
+    olympus_home: Path | str | None = None,
 ) -> None:
     """Run the Ariadne console uvicorn server in the foreground."""
     ws = Path(workspace_root).resolve()
     if seed_demo:
         seed_demo_runs(store, ws)
-    app = AriadneApp(store=store, workspace_root=ws)
+    app = AriadneApp(
+        store=store,
+        workspace_root=ws,
+        olympus_home=resolve_olympus_home(olympus_home),
+    )
     app.supervisor.recover_orphaned_runs()
     uvicorn.run(create_fastapi_app(app), host=host, port=port)
 

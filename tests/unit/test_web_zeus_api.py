@@ -1,0 +1,643 @@
+"""Unit and HTTP/SSE tests for Zeus, Escalations, and Nyx Context Web APIs (Issue #377)."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from olympus.core.contracts import DelegationRecord, ProjectRecord
+from olympus.core.global_contracts import EscalationPacket, SymmetricOption
+from olympus.core.global_store import GlobalStore
+from olympus.core.store import RunStore
+from olympus.memory.contracts import DreamReport, MemoryVerificationReport
+from olympus.memory.dream import persist_dream_report
+from olympus.memory.vault import NyxVault
+from olympus.providers.types import LLMResponse, MockLLMProvider, UsageStats
+from olympus.session.zeus import ZeusConfig, ZeusEscalationResumeResult, ZeusService
+from olympus.web.server import AriadneApp, create_fastapi_app
+
+
+def _make_client(
+    tmp_path: Path,
+    *,
+    olympus_home: Path | None = None,
+    zeus_service_factory: Callable[..., Any] | None = None,
+) -> tuple[AriadneApp, TestClient]:
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    store = RunStore(ws / ".olympus" / "state.db")
+    app = AriadneApp(
+        store=store,
+        workspace_root=ws,
+        olympus_home=olympus_home,
+        zeus_service_factory=zeus_service_factory,
+    )
+    client = TestClient(create_fastapi_app(app))
+    return app, client
+
+
+def _wait_turn_terminal(
+    client: TestClient,
+    turn_id: str,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/zeus/turns/{turn_id}")
+        assert resp.status_code == 200
+        turn = resp.json()["turn"]
+        if turn["status"] in ("completed", "failed"):
+            return turn
+        time.sleep(0.02)
+    raise AssertionError(f"Turn {turn_id} did not finish within {timeout}s")
+
+
+def test_olympus_home_isolation_and_empty_home_read_safety(tmp_path: Path) -> None:
+    app, client = _make_client(tmp_path)
+    expected_home = (tmp_path / "workspace" / ".olympus" / "home").resolve()
+    assert app.olympus_home == expected_home
+    assert not expected_home.exists()
+
+    assert client.get("/api/zeus/threads").json() == {"ok": True, "threads": []}
+    assert client.get("/api/zeus/projects").json() == {"ok": True, "projects": []}
+
+    engine = client.get("/api/zeus/engine")
+    assert engine.status_code == 200
+    engine_body = engine.json()
+    assert engine_body["ok"] is True
+    assert engine_body["olympus_home"] == str(expected_home)
+    assert {d["name"] for d in engine_body["drivers"]} >= {"pi", "opencode", "codebuddy", "codex"}
+    assert engine_body["budget"] == {
+        "total_runs": 0,
+        "active_runs": 0,
+        "total_cost_usd": 0.0,
+        "total_tokens": 0,
+        "total_cache_read_tokens": 0,
+    }
+
+    escs = client.get("/api/escalations")
+    assert escs.status_code == 200
+    assert escs.json() == {"ok": True, "escalations": [], "pending_user_count": 0}
+
+    ctx_status = client.get("/api/context/status")
+    assert ctx_status.status_code == 200
+    ctx_body = ctx_status.json()
+    assert ctx_body["ok"] is True
+    assert ctx_body["profile_exists"] is False
+    assert ctx_body["handoff_exists"] is False
+    assert ctx_body["project_count"] == 0
+    assert ctx_body["active_lesson_count"] == 0
+    assert ctx_body["retired_lesson_count"] == 0
+    assert ctx_body["override_count"] == 0
+    assert ctx_body["unprocessed_override_count"] == 0
+    assert ctx_body["verify"]["ok"] is True
+    assert ctx_body["recent_dreams"] == []
+
+    profile = client.get("/api/context/docs/profile")
+    assert profile.status_code == 200
+    profile_body = profile.json()
+    assert profile_body["doc"]["exists"] is False
+    assert profile_body["content"] == ""
+
+    handoff = client.get("/api/context/docs/handoff")
+    assert handoff.status_code == 200
+    assert handoff.json()["doc"]["exists"] is False
+    assert handoff.json()["content"] == ""
+
+    docs = client.get("/api/context/docs")
+    assert docs.status_code == 200
+    assert [d["kind"] for d in docs.json()["docs"]] == ["profile", "handoff"]
+
+    overrides = client.get("/api/context/overrides")
+    assert overrides.status_code == 200
+    assert overrides.json() == {"ok": True, "overrides": []}
+
+    search = client.post("/api/context/search", json={"query": "anything"})
+    assert search.status_code == 200
+    assert search.json() == {"ok": True, "query": "anything", "hits": [], "total": 0}
+
+    stream = client.get("/api/zeus/stream?once=1")
+    assert stream.status_code == 200
+    assert stream.headers["content-type"].startswith("text/event-stream")
+    assert "event: zeus\n" in stream.text
+    data_line = next(line for line in stream.text.splitlines() if line.startswith("data: "))
+    snap = json.loads(data_line.removeprefix("data: "))
+    assert snap["ok"] is True
+    assert snap["threads"] == []
+    assert snap["projects"] == []
+    assert snap["active_turns"] == []
+    assert snap["pending_escalation_count"] == 0
+    assert snap["running_delegation_count"] == 0
+
+    # Read endpoints must not materialize global.db or context files on an empty home.
+    assert not expected_home.exists()
+
+
+def test_zeus_threads_and_async_turn_lifecycle(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+
+    def _factory(*, olympus_home: Path, record_only: bool = False, **_kw: Any) -> ZeusService:
+        provider = MockLLMProvider(
+            responses=[
+                LLMResponse(
+                    content="Acknowledged by Zeus.",
+                    usage=UsageStats(input_tokens=12, output_tokens=8),
+                )
+            ]
+        )
+        return ZeusService(
+            provider=provider,
+            config=ZeusConfig(olympus_home=olympus_home, record_only=record_only),
+        )
+
+    _app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+
+    # Create two distinct threads (one with explicit title, one with default body).
+    r1 = client.post("/api/zeus/threads", json={"title": "Release Plan"})
+    assert r1.status_code == 200
+    t1 = r1.json()["thread"]
+    assert t1["title"] == "Release Plan"
+    assert t1["status"] == "idle"
+    assert t1["message_count"] == 0
+
+    r2 = client.post("/api/zeus/threads")
+    assert r2.status_code == 200
+    t2 = r2.json()["thread"]
+    assert t2["thread_id"] != t1["thread_id"]
+    assert t2["title"] == "Zeus"
+
+    listed = client.get("/api/zeus/threads").json()["threads"]
+    assert {t["thread_id"] for t in listed} == {t1["thread_id"], t2["thread_id"]}
+
+    # Validation and 404 checks.
+    assert client.get("/api/zeus/threads/zeus-missing").status_code == 404
+    assert client.get("/api/zeus/turns/zturn-missing").status_code == 404
+    assert (
+        client.post(
+            "/api/zeus/threads/zeus-missing/messages",
+            json={"message": "hello"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"/api/zeus/threads/{t1['thread_id']}/messages",
+            json={"message": "   "},
+        ).status_code
+        == 400
+    )
+
+    # Send message -> immediate running turn -> completes cleanly with persisted messages.
+    accepted = client.post(
+        f"/api/zeus/threads/{t1['thread_id']}/messages",
+        json={"message": "Summarize current release readiness."},
+    )
+    assert accepted.status_code == 200
+    turn = accepted.json()["turn"]
+    assert turn["thread_id"] == t1["thread_id"]
+    assert turn["status"] == "running"
+
+    done = _wait_turn_terminal(client, turn["turn_id"])
+    assert done["status"] == "completed"
+    assert done["error"] is None
+    assert done["assistant_message_id"] is not None
+
+    detail = client.get(f"/api/zeus/threads/{t1['thread_id']}")
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["thread"]["message_count"] == 2
+    assert body["active_turn"] is None
+    assert [m["role"] for m in body["messages"]] == ["user", "assistant"]
+    assert body["messages"][0]["content"] == "Summarize current release readiness."
+    assert body["messages"][1]["content"] == "Acknowledged by Zeus."
+
+
+def test_zeus_turn_failure_surfaces_error_and_concurrent_send_conflicts(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    gate = threading.Event()
+    started = threading.Event()
+
+    class _BlockingThenFailingService:
+        def send_message(self, message: str, *, thread_id: str | None = None) -> Any:
+            del message, thread_id
+            started.set()
+            gate.wait(timeout=3.0)
+            raise RuntimeError("Missing API key for provider 'openai'")
+
+    _app, client = _make_client(
+        tmp_path,
+        olympus_home=home,
+        zeus_service_factory=lambda **_kw: _BlockingThenFailingService(),
+    )
+    tid = client.post("/api/zeus/threads", json={"title": "Err Test"}).json()["thread"][
+        "thread_id"
+    ]
+
+    first = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "ping"})
+    assert first.status_code == 200
+    turn_id = first.json()["turn"]["turn_id"]
+    assert started.wait(timeout=2.0)
+
+    # While turn is active, thread summary shows running + active_turn_id and SSE lists active_turn.
+    detail = client.get(f"/api/zeus/threads/{tid}").json()
+    assert detail["thread"]["status"] == "running"
+    assert detail["thread"]["active_turn_id"] == turn_id
+    assert detail["active_turn"]["turn_id"] == turn_id
+
+    # A second concurrent message on the same thread is rejected with 409 Conflict.
+    second = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "second"})
+    assert second.status_code == 409
+
+    gate.set()
+    failed = _wait_turn_terminal(client, turn_id)
+    assert failed["status"] == "failed"
+    assert "Missing API key" in (failed["error"] or "")
+
+    # Thread recovers to idle after failure.
+    after = client.get(f"/api/zeus/threads/{tid}").json()
+    assert after["thread"]["status"] == "idle"
+    assert after["active_turn"] is None
+
+
+def test_escalations_ack_resolve_idempotency_conflict_and_override(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    proj_root = tmp_path / "demo-repo"
+    proj_root.mkdir()
+    proj_state = proj_root / ".olympus"
+    proj_state.mkdir()
+
+    # Seed GlobalStore directly with project, thread, delegation, and two escalations.
+    gstore = GlobalStore(home / "global.db")
+    vault = NyxVault(home)
+    vault.write_project("demo-repo", "# Demo Repo\nPrimary billing service for tests.\n")
+
+    project = gstore.create_project(
+        ProjectRecord(
+            slug="demo-repo",
+            name="Demo Repo",
+            root_path=str(proj_root),
+            state_dir=str(proj_state),
+            context_path=str(vault.project_path("demo-repo")),
+        )
+    )
+    thread = gstore.get_or_create_zeus_thread(title="Escalation Thread")
+    delegation = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Migrate billing schema",
+            status="awaiting_human",
+            dispatched_run_ids=["run-billing-01"],
+            summary="Waiting on user ruling",
+        )
+    )
+    esc1 = gstore.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            run_id="run-billing-01",
+            scope="user_inbox",
+            status="awaiting_user",
+            category="decision",
+            risk_tier="high",
+            question_summary="Should billing migration run online or offline?",
+            options=[
+                SymmetricOption(
+                    option_id="opt_online",
+                    label="Online dual-write",
+                    summary="Zero downtime migration",
+                    failure_cost="Extra dual-write complexity",
+                ),
+                SymmetricOption(
+                    option_id="opt_noop",
+                    label="Defer migration",
+                    summary="Keep current schema",
+                    failure_cost="Blocks v2 billing launch",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+            profile_rule_suggestion="Prefer zero-downtime migrations for billing tables.",
+        )
+    )
+    esc2 = gstore.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            scope="zeus_internal",
+            status="zeus_resolved",
+            category="clarification",
+            risk_tier="low",
+            question_summary="Which formatter config to use?",
+            ruling_payload={"ruling_message": "Use ruff default settings."},
+        )
+    )
+
+    # Factory injects deterministic downstream resume bridge (no live LLM needed).
+    def _factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=lambda _proj, _pkt, _ruling: ZeusEscalationResumeResult(
+                outcome="applied",
+                status="running",
+                summary="Downstream run resumed with user ruling.",
+                dispatched_run_ids=["run-billing-01"],
+            ),
+        )
+
+    app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+
+    # Seed one run in RunStore to verify engine budget aggregation.
+    run_id = app.store.create_run(title="Budget Test Run", workflow_name="full_sdlc_tdd")
+    app.store.reserve_llm_call(run_id, actor="test", purpose="unit")
+    app.store.settle_llm_call(
+        run_id,
+        actor="test",
+        input_tokens=100,
+        output_tokens=50,
+        cache_read_tokens=40,
+    )
+    budget = client.get("/api/zeus/engine").json()["budget"]
+    assert budget["total_runs"] == 1
+    assert budget["active_runs"] == 1
+    assert budget["total_tokens"] == 190
+    assert budget["total_cache_read_tokens"] == 40
+
+    # Projects endpoint reflects project description, active delegation, pending escalation, run_id.
+    projects = client.get("/api/zeus/projects").json()["projects"]
+    assert len(projects) == 1
+    assert projects[0]["slug"] == "demo-repo"
+    assert projects[0]["description"] == "Primary billing service for tests."
+    assert projects[0]["active_delegation_count"] == 1
+    assert projects[0]["pending_escalation_count"] == 1
+    assert projects[0]["latest_run_id"] == "run-billing-01"
+
+    # List escalations with filters.
+    all_escs = client.get("/api/escalations").json()
+    assert len(all_escs["escalations"]) == 2
+    assert all_escs["pending_user_count"] == 1
+    inbox_only = client.get(
+        f"/api/escalations?scope=user_inbox&project_id={project.project_id}&thread_id={thread.thread_id}"
+    ).json()
+    assert [e["escalation_id"] for e in inbox_only["escalations"]] == [esc1.escalation_id]
+    assert inbox_only["escalations"][0]["project_slug"] == "demo-repo"
+
+    # Ack escalation.
+    assert client.post("/api/escalations/esc-missing/ack").status_code == 404
+    acked = client.post(f"/api/escalations/{esc1.escalation_id}/ack")
+    assert acked.status_code == 200
+    assert acked.json()["escalation"]["ack_at"] is not None
+
+    # Invalid empty resolve payload -> 400.
+    bad_resolve = client.post(
+        f"/api/escalations/{esc1.escalation_id}/resolve",
+        json={"ruling_request_id": "req-bad-1", "ruling_message": "   "},
+    )
+    assert bad_resolve.status_code == 400
+
+    # Resolve with profile rule persistence.
+    resolved = client.post(
+        f"/api/escalations/{esc1.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-billing-001",
+            "selected_option_id": "opt_online",
+            "ruling_message": "Use online dual-write.",
+            "save_profile_rule": True,
+        },
+    )
+    assert resolved.status_code == 200
+    res_body = resolved.json()
+    assert res_body["ok"] is True
+    assert res_body["idempotent_replay"] is False
+    assert res_body["profile_updated"] is True
+    assert res_body["downstream_applied"] is True
+    assert res_body["escalation"]["status"] == "applied"
+    assert "zero-downtime" in vault.read_profile()
+
+    # Idempotent replay with same ruling_request_id.
+    replay = client.post(
+        f"/api/escalations/{esc1.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-billing-001",
+            "selected_option_id": "opt_online",
+            "ruling_message": "Use online dual-write.",
+        },
+    )
+    assert replay.status_code == 200
+    assert replay.json()["idempotent_replay"] is True
+    assert replay.json()["profile_updated"] is False
+
+    # Conflicting ruling_request_id on another escalation -> 409 Conflict.
+    conflict_req = client.post(
+        f"/api/escalations/{esc2.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-billing-001",
+            "ruling_message": "Reuse request id on another ticket",
+        },
+    )
+    assert conflict_req.status_code == 409
+
+    # Re-resolving already-applied escalation with a brand new ruling_request_id -> 409 Conflict.
+    terminal_conflict = client.post(
+        f"/api/escalations/{esc1.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-billing-002",
+            "ruling_message": "Change mind after applied",
+        },
+    )
+    assert terminal_conflict.status_code == 409
+
+    # Override Zeus internal ruling and verify it appears in /api/context/overrides.
+    assert (
+        client.post(
+            "/api/escalations/esc-missing/override",
+            json={"ruling_message": "nope"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"/api/escalations/{esc2.escalation_id}/override",
+            json={"ruling_message": "  ", "override_reason": ""},
+        ).status_code
+        == 400
+    )
+    ovr = client.post(
+        f"/api/escalations/{esc2.escalation_id}/override",
+        json={
+            "ruling_message": "Always enforce line-length 100.",
+            "override_reason": "Project style guide requires 100 chars.",
+        },
+    )
+    assert ovr.status_code == 200
+    ovr_body = ovr.json()
+    assert ovr_body["ok"] is True
+    assert ovr_body["override_id"].startswith("ovr-")
+
+    ovr_list = client.get("/api/context/overrides").json()["overrides"]
+    assert len(ovr_list) == 1
+    assert ovr_list[0]["override_id"] == ovr_body["override_id"]
+    assert ovr_list[0]["escalation_id"] == esc2.escalation_id
+    assert ovr_list[0]["project_slug"] == "demo-repo"
+    assert ovr_list[0]["processed"] is False
+
+
+def test_control_plane_works_without_factory_or_api_key(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Control-plane endpoints must not require a live LLM API key."""
+    for env_key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    home = tmp_path / "offline-home"
+    gstore = GlobalStore(home / "global.db")
+    thread = gstore.get_or_create_zeus_thread(title="Offline Thread")
+    delegation = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=None,
+            kind="general_scratch",
+            objective="Offline check",
+            status="awaiting_human",
+        )
+    )
+    esc = gstore.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=None,
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Confirm offline control plane",
+        )
+    )
+
+    _app, client = _make_client(tmp_path, olympus_home=home)
+    assert client.post(f"/api/escalations/{esc.escalation_id}/ack").status_code == 200
+
+    # Resolving an unbound escalation fences cleanly without needing any LLM key.
+    res = client.post(
+        f"/api/escalations/{esc.escalation_id}/resolve",
+        json={"ruling_request_id": "req-offline-1", "ruling_message": "Proceed"},
+    )
+    assert res.status_code == 200
+    assert res.json()["escalation"]["status"] == "fenced"
+    assert res.json()["downstream_applied"] is False
+
+    # Override also succeeds offline.
+    ovr = client.post(
+        f"/api/escalations/{esc.escalation_id}/override",
+        json={"ruling_message": "Use strict check", "override_reason": "Offline override"},
+    )
+    assert ovr.status_code == 200
+    assert ovr.json()["override_id"].startswith("ovr-")
+
+
+def test_nyx_context_docs_profile_search_status_and_spa_fallbacks(tmp_path: Path) -> None:
+    home = tmp_path / "nyx-home"
+    vault = NyxVault(home)
+    vault.write_handoff("# Handoff\nCurrent focus: Phase 1 Zeus API.\n")
+    vault.write_project("alpha-app", "# Alpha App\nFastAPI backend with strict OpenAPI.\n")
+    lesson, _lesson_path = vault.upsert_lesson(
+        title="Always isolate olympus_home in web tests",
+        trigger="When instantiating AriadneApp in tests",
+        rule="Default olympus_home under workspace_root/.olympus/home.",
+        project_slug="alpha-app",
+        tags=["testing", "isolation"],
+        date_str="2026-12-15",
+    )
+    persist_dream_report(
+        vault,
+        DreamReport(
+            dream_id="dream-20261215a",
+            status="applied",
+            mode="deterministic",
+            summary="Consolidated 1 lesson.",
+            upserted_lesson_ids=[lesson.lesson_id],
+            verification=MemoryVerificationReport(passed=True),
+        ),
+    )
+
+    _app, client = _make_client(tmp_path, olympus_home=home)
+
+    # PUT profile replace & append, plus secret leak rejection.
+    put1 = client.put(
+        "/api/context/docs/profile",
+        json={"content": "# Profile\n- Prefer concise diffs.", "mode": "replace"},
+    )
+    assert put1.status_code == 200
+    assert put1.json()["doc"]["exists"] is True
+    assert "concise diffs" in put1.json()["content"]
+
+    put2 = client.put(
+        "/api/context/docs/profile",
+        json={"content": "- Never skip mypy.", "mode": "append"},
+    )
+    assert put2.status_code == 200
+    assert "Never skip mypy." in put2.json()["content"]
+
+    leak = client.put(
+        "/api/context/docs/profile",
+        json={"content": "api_key = sk-1234567890abcdefghijklmnop", "mode": "replace"},
+    )
+    assert leak.status_code == 400
+
+    # List & read docs across all kinds.
+    docs = client.get("/api/context/docs").json()["docs"]
+    kinds_slugs = {(d["kind"], d["slug"]) for d in docs}
+    assert ("profile", "profile") in kinds_slugs
+    assert ("handoff", "handoff") in kinds_slugs
+    assert ("project", "alpha-app") in kinds_slugs
+    assert ("lesson", lesson.lesson_id) in kinds_slugs
+
+    proj_doc = client.get("/api/context/docs/project/alpha-app")
+    assert proj_doc.status_code == 200
+    assert "strict OpenAPI" in proj_doc.json()["content"]
+
+    lesson_doc = client.get(f"/api/context/docs/lesson/{lesson.lesson_id}")
+    assert lesson_doc.status_code == 200
+    assert lesson_doc.json()["doc"]["tags"] == ["testing", "isolation"]
+    assert "olympus_home" in lesson_doc.json()["content"]
+
+    # Unknown kind or missing slug -> 404.
+    assert client.get("/api/context/docs/unknown").status_code == 404
+    assert client.get("/api/context/docs/project/missing-proj").status_code == 404
+    assert client.get("/api/context/docs/lesson/missing-lesson").status_code == 404
+    assert client.get("/api/context/docs/unknown/foo").status_code == 404
+
+    # Context status reflects vault counts + dream report.
+    status = client.get("/api/context/status").json()
+    assert status["profile_exists"] is True
+    assert status["handoff_exists"] is True
+    assert status["project_count"] == 1
+    assert status["active_lesson_count"] == 1
+    assert status["verify"]["ok"] is True
+    assert len(status["recent_dreams"]) == 1
+    assert status["recent_dreams"][0]["dream_id"] == "dream-20261215a"
+    assert status["recent_dreams"][0]["lessons_created"] == 1
+
+    # Hybrid search finds lesson and project docs.
+    search = client.post(
+        "/api/context/search",
+        json={"query": "olympus_home", "sources": ["memory"], "modes": ["fts5", "grep"]},
+    )
+    assert search.status_code == 200
+    search_body = search.json()
+    assert search_body["total"] >= 1
+    assert any(h["doc_id"] == f"lesson:{lesson.lesson_id}" for h in search_body["hits"])
+
+    # SPA history fallback routes serve HTML index.
+    for spa_path in ("/threads/zeus-123", "/runs", "/runs/run-abc", "/projects/alpha-app"):
+        resp = client.get(spa_path)
+        assert resp.status_code == 200, f"Expected 200 for SPA route {spa_path}"
+        assert resp.headers["content-type"].startswith("text/html")

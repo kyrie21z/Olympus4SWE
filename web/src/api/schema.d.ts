@@ -21,6 +21,125 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/context/docs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Context Docs */
+        get: operations["list_context_docs_api_context_docs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/context/docs/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Context Profile */
+        put: operations["update_context_profile_api_context_docs_profile_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/context/docs/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Context Doc */
+        get: operations["get_context_doc_api_context_docs__kind__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/context/docs/{kind}/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Context Doc By Slug */
+        get: operations["get_context_doc_by_slug_api_context_docs__kind___slug__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/context/overrides": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Context Overrides */
+        get: operations["list_context_overrides_api_context_overrides_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/context/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Search Context */
+        post: operations["search_context_api_context_search_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/context/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Context Status */
+        get: operations["get_context_status_api_context_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/demos": {
         parameters: {
             query?: never;
@@ -32,6 +151,74 @@ export interface paths {
         get: operations["list_demos_api_demos_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/escalations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Escalations */
+        get: operations["list_escalations_api_escalations_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/escalations/{escalation_id}/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ack Escalation */
+        post: operations["ack_escalation_api_escalations__escalation_id__ack_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/escalations/{escalation_id}/override": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Override Escalation */
+        post: operations["override_escalation_api_escalations__escalation_id__override_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/escalations/{escalation_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve Escalation */
+        post: operations["resolve_escalation_api_escalations__escalation_id__resolve_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -290,6 +477,126 @@ export interface paths {
         post?: never;
         /** Delete Workspace */
         delete: operations["delete_workspace_api_workspaces__workspace_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/engine": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Zeus Engine */
+        get: operations["get_zeus_engine_api_zeus_engine_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Zeus Projects */
+        get: operations["list_zeus_projects_api_zeus_projects_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Stream Zeus */
+        get: operations["stream_zeus_api_zeus_stream_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/threads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Zeus Threads */
+        get: operations["list_zeus_threads_api_zeus_threads_get"];
+        put?: never;
+        /** Create Zeus Thread */
+        post: operations["create_zeus_thread_api_zeus_threads_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/threads/{thread_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Zeus Thread */
+        get: operations["get_zeus_thread_api_zeus_threads__thread_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/threads/{thread_id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send Zeus Message */
+        post: operations["send_zeus_message_api_zeus_threads__thread_id__messages_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/turns/{turn_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Zeus Turn */
+        get: operations["get_zeus_turn_api_zeus_turns__turn_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -859,6 +1166,11 @@ export interface components {
             name?: string | null;
             /** Root Path */
             root_path: string;
+        };
+        /** CreateZeusThreadRequest */
+        CreateZeusThreadRequest: {
+            /** Title */
+            title?: string | null;
         };
         /** CritiqueNote */
         CritiqueNote: {
@@ -1497,6 +1809,146 @@ export interface components {
              */
             ok: false;
         };
+        /** EscalationListResponse */
+        EscalationListResponse: {
+            /** Escalations */
+            escalations: components["schemas"]["EscalationView"][];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Pending User Count */
+            pending_user_count: number;
+        };
+        /** EscalationOverrideResponse */
+        EscalationOverrideResponse: {
+            escalation: components["schemas"]["EscalationView"];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Override Id */
+            override_id: string;
+        };
+        /** EscalationResolveResponse */
+        EscalationResolveResponse: {
+            /** Downstream Applied */
+            downstream_applied: boolean;
+            escalation: components["schemas"]["EscalationView"];
+            /** Idempotent Replay */
+            idempotent_replay: boolean;
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Profile Updated */
+            profile_updated: boolean;
+        };
+        /** EscalationResponse */
+        EscalationResponse: {
+            escalation: components["schemas"]["EscalationView"];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+        };
+        /**
+         * EscalationView
+         * @description Typed HTTP projection of :class:`olympus.core.global_contracts.EscalationPacket`.
+         */
+        EscalationView: {
+            /** Ack At */
+            ack_at?: string | null;
+            /** Applied At */
+            applied_at?: string | null;
+            /**
+             * Artifact Hash
+             * @default
+             */
+            artifact_hash: string;
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "decision" | "clarification" | "approval" | "blocked" | "failed" | "gate_timeout" | "emergency";
+            /** Created At */
+            created_at: string;
+            /** Delegation Id */
+            delegation_id: string;
+            /** Escalation Id */
+            escalation_id: string;
+            /** Gate */
+            gate?: string | null;
+            /** Grounding Refs */
+            grounding_refs?: string[];
+            /** Hermes Evidence */
+            hermes_evidence?: string[];
+            /** Hermes Thread Id */
+            hermes_thread_id?: string | null;
+            /** Known Limitations */
+            known_limitations?: string[];
+            /** Options */
+            options?: components["schemas"]["SymmetricOptionView"][];
+            /**
+             * Pause Kind
+             * @default clarify
+             */
+            pause_kind: string;
+            /** Profile Rule Suggestion */
+            profile_rule_suggestion?: string | null;
+            /** Project Id */
+            project_id?: string | null;
+            /** Project Slug */
+            project_slug?: string | null;
+            /** Question Summary */
+            question_summary: string;
+            /**
+             * Residual Risk
+             * @default
+             */
+            residual_risk: string;
+            /** Resolution Source */
+            resolution_source?: ("zeus_auto" | "user") | null;
+            /**
+             * Risk Tier
+             * @enum {string}
+             */
+            risk_tier: "low" | "medium" | "high";
+            /** Round Index */
+            round_index: number;
+            /** Ruling Payload */
+            ruling_payload?: {
+                [key: string]: unknown;
+            };
+            /** Ruling Request Id */
+            ruling_request_id?: string | null;
+            /** Run Id */
+            run_id?: string | null;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "zeus_internal" | "user_inbox";
+            /** Stale After Seconds */
+            stale_after_seconds: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "open" | "zeus_resolved" | "awaiting_user" | "user_resolved" | "bounced_hermes" | "applied" | "fenced" | "superseded";
+            /** Updated At */
+            updated_at: string;
+            /** Zeus Thread Id */
+            zeus_thread_id: string;
+        };
         /** EventsResponse */
         EventsResponse: {
             /** Events */
@@ -1735,6 +2187,198 @@ export interface components {
             /** Steer Count */
             steer_count: number;
         };
+        /** NyxContextStatusResponse */
+        NyxContextStatusResponse: {
+            /** Active Lesson Count */
+            active_lesson_count: number;
+            /** Handoff Exists */
+            handoff_exists: boolean;
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Override Count */
+            override_count: number;
+            /** Profile Exists */
+            profile_exists: boolean;
+            /** Project Count */
+            project_count: number;
+            /** Recent Dreams */
+            recent_dreams: components["schemas"]["NyxDreamReportSummary"][];
+            /** Retired Lesson Count */
+            retired_lesson_count: number;
+            /** Unprocessed Override Count */
+            unprocessed_override_count: number;
+            /** Vault Root */
+            vault_root: string;
+            verify: components["schemas"]["NyxVerifySummary"];
+        };
+        /** NyxDocListResponse */
+        NyxDocListResponse: {
+            /** Docs */
+            docs: components["schemas"]["NyxDocSummary"][];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Vault Root */
+            vault_root: string;
+        };
+        /** NyxDocResponse */
+        NyxDocResponse: {
+            /** Content */
+            content: string;
+            doc: components["schemas"]["NyxDocSummary"];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Vault Root */
+            vault_root: string;
+        };
+        /** NyxDocSummary */
+        NyxDocSummary: {
+            /** Exists */
+            exists: boolean;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "profile" | "handoff" | "project" | "lesson";
+            /** Rel Path */
+            rel_path: string;
+            /** Slug */
+            slug: string;
+            /** Status */
+            status?: string | null;
+            /** Tags */
+            tags?: string[];
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at?: string | null;
+        };
+        /** NyxDreamReportSummary */
+        NyxDreamReportSummary: {
+            /** Created At */
+            created_at: string;
+            /** Dream Id */
+            dream_id: string;
+            /** Lessons Created */
+            lessons_created: number;
+            /** Lessons Updated */
+            lessons_updated: number;
+            /** Overrides Processed */
+            overrides_processed: number;
+            /** Status */
+            status: string;
+            /** Summary */
+            summary: string;
+        };
+        /** NyxOverrideEntryView */
+        NyxOverrideEntryView: {
+            /** Created At */
+            created_at: string;
+            /** Escalation Id */
+            escalation_id: string;
+            /** Original Ruling */
+            original_ruling: string;
+            /** Override Id */
+            override_id: string;
+            /** Processed */
+            processed: boolean;
+            /** Project Slug */
+            project_slug?: string | null;
+            /** Reason */
+            reason: string;
+            /** User Override */
+            user_override: string;
+        };
+        /** NyxOverridesResponse */
+        NyxOverridesResponse: {
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Overrides */
+            overrides: components["schemas"]["NyxOverrideEntryView"][];
+        };
+        /** NyxSearchHitView */
+        NyxSearchHitView: {
+            /** Doc Id */
+            doc_id: string;
+            /** Matched Modes */
+            matched_modes?: string[];
+            /** Metadata */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /** Rel Path */
+            rel_path: string;
+            /** Score */
+            score: number;
+            /** Snippet */
+            snippet: string;
+            /** Source */
+            source: string;
+            /** Title */
+            title: string;
+        };
+        /** NyxSearchRequest */
+        NyxSearchRequest: {
+            /**
+             * Include Retired
+             * @default false
+             */
+            include_retired: boolean;
+            /**
+             * Limit
+             * @default 12
+             */
+            limit: number;
+            /** Modes */
+            modes?: ("fts5" | "grep" | "vector")[];
+            /** Project Slug */
+            project_slug?: string | null;
+            /** Query */
+            query: string;
+            /** Sources */
+            sources?: ("memory" | "transcripts")[];
+        };
+        /** NyxSearchResponse */
+        NyxSearchResponse: {
+            /** Hits */
+            hits: components["schemas"]["NyxSearchHitView"][];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Query */
+            query: string;
+            /** Total */
+            total: number;
+        };
+        /** NyxVerifySummary */
+        NyxVerifySummary: {
+            /** Issue Count */
+            issue_count: number;
+            /** Issues */
+            issues?: string[];
+            /** Ok */
+            ok: boolean;
+            /** Warning Count */
+            warning_count: number;
+        };
         /** OptionRevision */
         OptionRevision: {
             /** Assumptions */
@@ -1766,6 +2410,18 @@ export interface components {
             target_paths: string[];
             /** Tradeoffs */
             tradeoffs?: string[];
+        };
+        /** OverrideEscalationRequest */
+        OverrideEscalationRequest: {
+            /**
+             * Override Reason
+             * @default
+             */
+            override_reason: string;
+            /** Ruling Message */
+            ruling_message: string;
+            /** Selected Option Id */
+            selected_option_id?: string | null;
         };
         /** PantheonSeatSummary */
         PantheonSeatSummary: {
@@ -2216,6 +2872,27 @@ export interface components {
             /** Source Ref */
             source_ref?: string | null;
         };
+        /** ResolveEscalationRequest */
+        ResolveEscalationRequest: {
+            /** Approve Gate */
+            approve_gate?: boolean | null;
+            /** Profile Rule Text */
+            profile_rule_text?: string | null;
+            /**
+             * Ruling Message
+             * @default
+             */
+            ruling_message: string;
+            /** Ruling Request Id */
+            ruling_request_id: string;
+            /**
+             * Save Profile Rule
+             * @default false
+             */
+            save_profile_rule: boolean;
+            /** Selected Option Id */
+            selected_option_id?: string | null;
+        };
         /** ResumeCommand */
         ResumeCommand: {
             /**
@@ -2663,6 +3340,22 @@ export interface components {
             /** Target Hash */
             target_hash?: string | null;
         };
+        /** SendZeusMessageRequest */
+        SendZeusMessageRequest: {
+            /** Base Url */
+            base_url?: string | null;
+            /** Message */
+            message: string;
+            /** Model */
+            model?: string | null;
+            /** Provider */
+            provider?: string | null;
+            /**
+             * Record Only
+             * @default false
+             */
+            record_only: boolean;
+        };
         /**
          * SpecStatus
          * @enum {string}
@@ -2711,6 +3404,25 @@ export interface components {
             actor: string;
             /** Items */
             items: components["schemas"]["SwimlaneItem"][];
+        };
+        /**
+         * SymmetricOptionView
+         * @description Balanced option presented on an escalation card.
+         */
+        SymmetricOptionView: {
+            /** Failure Cost */
+            failure_cost: string;
+            /**
+             * Is Do Nothing Baseline
+             * @default false
+             */
+            is_do_nothing_baseline: boolean;
+            /** Label */
+            label: string;
+            /** Option Id */
+            option_id: string;
+            /** Summary */
+            summary: string;
         };
         /** TaskArtifacts */
         TaskArtifacts: {
@@ -2924,6 +3636,17 @@ export interface components {
             tools: components["schemas"]["ReceiptTool"][];
             /** Turn Id */
             turn_id: string;
+        };
+        /** UpdateProfileRequest */
+        UpdateProfileRequest: {
+            /** Content */
+            content: string;
+            /**
+             * Mode
+             * @default replace
+             * @enum {string}
+             */
+            mode: "replace" | "append";
         };
         /** WaterfallTurn */
         WaterfallTurn: {
@@ -3162,6 +3885,281 @@ export interface components {
             /** Workspace Id */
             workspace_id: string;
         };
+        /** ZeusBudgetSummary */
+        ZeusBudgetSummary: {
+            /** Active Runs */
+            active_runs: number;
+            /** Total Cache Read Tokens */
+            total_cache_read_tokens: number;
+            /** Total Cost Usd */
+            total_cost_usd: number;
+            /** Total Runs */
+            total_runs: number;
+            /** Total Tokens */
+            total_tokens: number;
+        };
+        /** ZeusDelegationView */
+        ZeusDelegationView: {
+            /** Created At */
+            created_at: string;
+            /** Delegation Id */
+            delegation_id: string;
+            /** Dispatched Run Ids */
+            dispatched_run_ids?: string[];
+            /** Hermes Thread Id */
+            hermes_thread_id?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "project_hermes" | "general_scratch";
+            /** Objective */
+            objective: string;
+            /** Project Id */
+            project_id?: string | null;
+            /** Project Slug */
+            project_slug?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "dispatched" | "running" | "awaiting_human" | "paused" | "completed" | "failed" | "cancelled";
+            /** Summary */
+            summary?: string | null;
+            /** Updated At */
+            updated_at: string;
+            /** Zeus Thread Id */
+            zeus_thread_id: string;
+        };
+        /** ZeusDriverStatus */
+        ZeusDriverStatus: {
+            /** Available */
+            available: boolean;
+            /** Detail */
+            detail?: string | null;
+            /** Name */
+            name: string;
+        };
+        /** ZeusEngineStatusResponse */
+        ZeusEngineStatusResponse: {
+            budget: components["schemas"]["ZeusBudgetSummary"];
+            /** Drivers */
+            drivers: components["schemas"]["ZeusDriverStatus"][];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Olympus Home */
+            olympus_home: string;
+            /** Providers */
+            providers: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** ZeusMessageView */
+        ZeusMessageView: {
+            /** Content */
+            content: string;
+            /** Created At */
+            created_at: string;
+            /** Message Id */
+            message_id: string;
+            /** Metadata */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "user" | "assistant";
+            /** Thread Id */
+            thread_id: string;
+            /** Tool Calls */
+            tool_calls?: {
+                [key: string]: unknown;
+            }[];
+        };
+        /** ZeusProjectListResponse */
+        ZeusProjectListResponse: {
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Projects */
+            projects: components["schemas"]["ZeusProjectView"][];
+        };
+        /** ZeusProjectView */
+        ZeusProjectView: {
+            /**
+             * Active Delegation Count
+             * @default 0
+             */
+            active_delegation_count: number;
+            /**
+             * Default Workspace Mode
+             * @enum {string}
+             */
+            default_workspace_mode: "brownfield" | "greenfield" | "spec_only";
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Is Archived */
+            is_archived: boolean;
+            /** Latest Run Id */
+            latest_run_id?: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Pending Escalation Count
+             * @default 0
+             */
+            pending_escalation_count: number;
+            /** Project Id */
+            project_id: string;
+            /** Root Path */
+            root_path: string;
+            /** Slug */
+            slug: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** ZeusStreamSnapshot */
+        ZeusStreamSnapshot: {
+            /** Active Turns */
+            active_turns: components["schemas"]["ZeusTurnStatus"][];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Pending Escalation Count */
+            pending_escalation_count: number;
+            /** Pending Escalations */
+            pending_escalations: components["schemas"]["EscalationView"][];
+            /** Projects */
+            projects: components["schemas"]["ZeusProjectView"][];
+            /** Running Delegation Count */
+            running_delegation_count: number;
+            /** Threads */
+            threads: components["schemas"]["ZeusThreadSummary"][];
+        };
+        /** ZeusThreadDetailResponse */
+        ZeusThreadDetailResponse: {
+            active_turn?: components["schemas"]["ZeusTurnStatus"] | null;
+            /** Delegations */
+            delegations: components["schemas"]["ZeusDelegationView"][];
+            /** Escalations */
+            escalations: components["schemas"]["EscalationView"][];
+            /** Messages */
+            messages: components["schemas"]["ZeusMessageView"][];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            thread: components["schemas"]["ZeusThreadSummary"];
+        };
+        /** ZeusThreadListResponse */
+        ZeusThreadListResponse: {
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Threads */
+            threads: components["schemas"]["ZeusThreadSummary"][];
+        };
+        /** ZeusThreadResponse */
+        ZeusThreadResponse: {
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            thread: components["schemas"]["ZeusThreadSummary"];
+        };
+        /** ZeusThreadSummary */
+        ZeusThreadSummary: {
+            /** Active Turn Id */
+            active_turn_id?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Generation */
+            generation: number;
+            /** Message Count */
+            message_count: number;
+            /**
+             * Pending Escalation Count
+             * @default 0
+             */
+            pending_escalation_count: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "idle" | "running" | "awaiting_user";
+            /** Thread Id */
+            thread_id: string;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** ZeusTurnAcceptedResponse */
+        ZeusTurnAcceptedResponse: {
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            turn: components["schemas"]["ZeusTurnStatus"];
+        };
+        /** ZeusTurnStatus */
+        ZeusTurnStatus: {
+            /** Assistant Message Id */
+            assistant_message_id?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Delegation Ids */
+            delegation_ids?: string[];
+            /** Error */
+            error?: string | null;
+            /** Escalation Ids */
+            escalation_ids?: string[];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "completed" | "failed";
+            /** Thread Id */
+            thread_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** ZeusTurnStatusResponse */
+        ZeusTurnStatusResponse: {
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            turn: components["schemas"]["ZeusTurnStatus"];
+        };
     };
     responses: never;
     parameters: never;
@@ -3203,6 +4201,240 @@ export interface operations {
             };
         };
     };
+    list_context_docs_api_context_docs_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NyxDocListResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_context_profile_api_context_docs_profile_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProfileRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NyxDocResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_context_doc_api_context_docs__kind__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NyxDocResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_context_doc_by_slug_api_context_docs__kind___slug__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: string;
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NyxDocResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_context_overrides_api_context_overrides_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NyxOverridesResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    search_context_api_context_search_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NyxSearchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NyxSearchResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_context_status_api_context_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NyxContextStatusResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_demos_api_demos_get: {
         parameters: {
             query?: never;
@@ -3228,6 +4460,195 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_escalations_api_escalations_get: {
+        parameters: {
+            query?: {
+                scope?: ("zeus_internal" | "user_inbox") | null;
+                status?: ("open" | "zeus_resolved" | "awaiting_user" | "user_resolved" | "bounced_hermes" | "applied" | "fenced" | "superseded") | null;
+                project_id?: string | null;
+                thread_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EscalationListResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ack_escalation_api_escalations__escalation_id__ack_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                escalation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EscalationResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    override_escalation_api_escalations__escalation_id__override_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                escalation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OverrideEscalationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EscalationOverrideResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    resolve_escalation_api_escalations__escalation_id__resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                escalation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveEscalationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EscalationResolveResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
                 };
             };
         };
@@ -3879,6 +5300,290 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeleteWorkspaceResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_zeus_engine_api_zeus_engine_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusEngineStatusResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_zeus_projects_api_zeus_projects_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectListResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    stream_zeus_api_zeus_stream_get: {
+        parameters: {
+            query?: {
+                once?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-Sent Events Zeus snapshot stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_zeus_threads_api_zeus_threads_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusThreadListResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_zeus_thread_api_zeus_threads_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CreateZeusThreadRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusThreadResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_zeus_thread_api_zeus_threads__thread_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusThreadDetailResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    send_zeus_message_api_zeus_threads__thread_id__messages_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SendZeusMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusTurnAcceptedResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    get_zeus_turn_api_zeus_turns__turn_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusTurnStatusResponse"];
                 };
             };
             /** @description Bad Request */

@@ -354,3 +354,89 @@ def test_budget_summary_accepts_legacy_wire_payload_without_cache_fields() -> No
     )
     assert summary.cache_read_tokens == 0
     assert summary.cache_write_tokens == 0
+
+
+def test_openapi_covers_zeus_escalations_and_nyx_context_routes() -> None:
+    schema = build_openapi_schema()
+    paths = schema["paths"]
+    components = schema["components"]["schemas"]
+
+    expected_paths = {
+        "/api/zeus/threads",
+        "/api/zeus/threads/{thread_id}",
+        "/api/zeus/threads/{thread_id}/messages",
+        "/api/zeus/turns/{turn_id}",
+        "/api/zeus/projects",
+        "/api/zeus/engine",
+        "/api/zeus/stream",
+        "/api/escalations",
+        "/api/escalations/{escalation_id}/ack",
+        "/api/escalations/{escalation_id}/resolve",
+        "/api/escalations/{escalation_id}/override",
+        "/api/context/status",
+        "/api/context/docs",
+        "/api/context/docs/{kind}",
+        "/api/context/docs/{kind}/{slug}",
+        "/api/context/docs/profile",
+        "/api/context/search",
+        "/api/context/overrides",
+    }
+    assert expected_paths <= set(paths)
+
+    zeus_stream = paths["/api/zeus/stream"]["get"]
+    assert set(zeus_stream["responses"]) == {"200", "400"}
+    assert set(zeus_stream["responses"]["200"]["content"]) == {"text/event-stream"}
+    assert {p["name"] for p in zeus_stream["parameters"]} == {"once"}
+
+    esc_list = paths["/api/escalations"]["get"]
+    assert {p["name"] for p in esc_list["parameters"]} == {
+        "scope",
+        "status",
+        "project_id",
+        "thread_id",
+    }
+
+    expected_models = {
+        "ZeusThreadSummary",
+        "ZeusMessageView",
+        "ZeusDelegationView",
+        "ZeusTurnStatus",
+        "ZeusProjectView",
+        "ZeusDriverStatus",
+        "ZeusBudgetSummary",
+        "ZeusEngineStatusResponse",
+        "ZeusThreadListResponse",
+        "CreateZeusThreadRequest",
+        "ZeusThreadResponse",
+        "ZeusThreadDetailResponse",
+        "SendZeusMessageRequest",
+        "ZeusTurnAcceptedResponse",
+        "ZeusTurnStatusResponse",
+        "ZeusProjectListResponse",
+        "ZeusStreamSnapshot",
+        "SymmetricOptionView",
+        "EscalationView",
+        "EscalationListResponse",
+        "EscalationResponse",
+        "ResolveEscalationRequest",
+        "EscalationResolveResponse",
+        "OverrideEscalationRequest",
+        "EscalationOverrideResponse",
+        "NyxDocSummary",
+        "NyxDocResponse",
+        "NyxDocListResponse",
+        "UpdateProfileRequest",
+        "NyxSearchRequest",
+        "NyxSearchHitView",
+        "NyxSearchResponse",
+        "NyxDreamReportSummary",
+        "NyxVerifySummary",
+        "NyxContextStatusResponse",
+        "NyxOverrideEntryView",
+        "NyxOverridesResponse",
+    }
+    assert expected_models <= set(components)
+    for model_name in expected_models:
+        assert components[model_name]["additionalProperties"] is False, (
+            f"{model_name} must forbid extra fields"
+        )

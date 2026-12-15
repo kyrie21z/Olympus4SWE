@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ApiError } from "../api/client";
 import {
@@ -50,13 +50,17 @@ function parseRunRef(ref: string): { runId: string; view: View } | null {
 }
 
 function isContextRef(ref: string): boolean {
-  const trimmed = ref.trim();
+  const base = ref.trim().split("#", 1)[0].trim();
+  if (!base) return false;
+  if (/^(lesson|project):.+$/i.test(base)) return true;
+  const normalized = base.replace(/^context\//, "");
   return (
-    trimmed.startsWith("context/") ||
-    trimmed === "profile.md" ||
-    trimmed === "handoff.md" ||
-    trimmed.startsWith("projects/") ||
-    trimmed.startsWith("lessons/")
+    normalized === "profile.md" ||
+    normalized === "profile" ||
+    normalized === "handoff.md" ||
+    normalized === "handoff" ||
+    normalized.startsWith("projects/") ||
+    normalized.startsWith("lessons/")
   );
 }
 
@@ -97,7 +101,8 @@ export function EscalationRulingCard({
 }: EscalationRulingCardProps) {
   const t = useT();
   const options: SymmetricOptionView[] = escalation.options || [];
-  const isActionable = escalation.status === "awaiting_user" || escalation.status === "open";
+  const isActionable =
+    escalation.scope === "user_inbox" && escalation.status === "awaiting_user";
 
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [rulingMessage, setRulingMessage] = useState("");
@@ -105,6 +110,7 @@ export function EscalationRulingCard({
   const [profileRuleText, setProfileRuleText] = useState(
     escalation.profile_rule_suggestion || "",
   );
+  const requestIdRef = useRef<{ draftKey: string; requestId: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fencedNotice, setFencedNotice] = useState(escalation.status === "fenced");
@@ -141,15 +147,28 @@ export function EscalationRulingCard({
     if (!canSubmit) return;
     setSubmitting(true);
     setError(null);
+    const effectiveMessage =
+      rulingMessage.trim() ||
+      (selectedOption ? `${selectedOption.option_id}: ${selectedOption.label}` : "");
+    const effectiveRuleText = saveProfileRule ? profileRuleText.trim() || null : null;
+    const draftKey = JSON.stringify([
+      escalation.escalation_id,
+      selectedOptionId ?? "",
+      effectiveMessage,
+      saveProfileRule,
+      effectiveRuleText ?? "",
+    ]);
+    if (!requestIdRef.current || requestIdRef.current.draftKey !== draftKey) {
+      requestIdRef.current = { draftKey, requestId: generateRequestId() };
+    }
+    const rulingRequestId = requestIdRef.current.requestId;
     try {
       const result = await resolveEscalation(escalation.escalation_id, {
-        ruling_request_id: generateRequestId(),
+        ruling_request_id: rulingRequestId,
         selected_option_id: selectedOptionId,
-        ruling_message:
-          rulingMessage.trim() ||
-          (selectedOption ? `${selectedOption.option_id}: ${selectedOption.label}` : ""),
+        ruling_message: effectiveMessage,
         save_profile_rule: saveProfileRule,
-        profile_rule_text: saveProfileRule ? profileRuleText.trim() || null : null,
+        profile_rule_text: effectiveRuleText,
       });
       if (result.escalation.status === "fenced" || !result.downstream_applied) {
         setFencedNotice(true);
@@ -245,6 +264,22 @@ export function EscalationRulingCard({
             {overrideOpen ? t("取消") : t("覆盖裁决")}
           </button>
         </div>
+
+        {(groundingRefs.length > 0 || escalation.run_id) && (
+          <div className="esc-grounding">
+            <span className="esc-grounding-label">{t("证据链：")}</span>
+            {escalation.run_id && (
+              <button
+                type="button"
+                className="esc-ref-pill esc-ref-link"
+                onClick={() => onNavigateRun(escalation.run_id!, "design")}
+              >
+                {escalation.run_id}#design ↗
+              </button>
+            )}
+            {groundingRefs.map((ref) => renderRefPill(ref))}
+          </div>
+        )}
 
         {(fencedNotice || escalation.status === "fenced") && (
           <p className="esc-fenced-note" role="status">

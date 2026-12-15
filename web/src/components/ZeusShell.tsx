@@ -118,33 +118,95 @@ export function ZeusShell({
   const peekWrapRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const lastFingerprintRef = useRef<string>("");
+  const loadSeqRef = useRef<number>(0);
+  const trackedTurnRef = useRef<ZeusTurnStatus | null>(null);
+  const lastSubmittedRef = useRef<{ threadId: string; text: string } | null>(null);
 
   const activeThreadId = threadId ?? null;
 
+  const setTrackedTurn = useCallback((turn: ZeusTurnStatus | null) => {
+    trackedTurnRef.current = turn;
+    setLocalTurn(turn);
+  }, []);
+
+  const restoreDraftIfUnpersisted = useCallback(
+    (id: string, messages: ZeusMessageView[]) => {
+      const submitted = lastSubmittedRef.current;
+      if (!submitted || submitted.threadId !== id) return;
+      const persisted = messages.some(
+        (m) => m.role === "user" && m.content.trim() === submitted.text.trim(),
+      );
+      if (!persisted) {
+        setDraft((prev) => (prev.trim() ? prev : submitted.text));
+      }
+    },
+    [],
+  );
+
   const loadThread = useCallback(async (id: string) => {
+    const seq = ++loadSeqRef.current;
     setDetailLoading(true);
     setDetailError(null);
     try {
       const next = await getZeusThread(id);
+      if (seq !== loadSeqRef.current) return;
       setDetail(next);
-      setLocalTurn(next.active_turn ?? null);
+      if (next.active_turn) {
+        setTrackedTurn(next.active_turn);
+        return;
+      }
+      const prevTurn = trackedTurnRef.current;
+      if (prevTurn && prevTurn.thread_id === id) {
+        if (prevTurn.status === "failed") {
+          restoreDraftIfUnpersisted(id, next.messages);
+          return;
+        }
+        if (prevTurn.status === "running") {
+          try {
+            const turnRes = await getZeusTurn(prevTurn.turn_id);
+            if (seq !== loadSeqRef.current) return;
+            if (turnRes.turn.status === "failed") {
+              setTrackedTurn(turnRes.turn);
+              restoreDraftIfUnpersisted(id, next.messages);
+              return;
+            }
+            if (turnRes.turn.status === "running") {
+              setTrackedTurn(turnRes.turn);
+              return;
+            }
+          } catch {
+            // Fall through to clear stale turn reference.
+          }
+        }
+      }
+      if (lastSubmittedRef.current?.threadId === id) {
+        lastSubmittedRef.current = null;
+      }
+      setTrackedTurn(null);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setDetailError(err instanceof Error ? err.message : t("加载 Zeus 对话详情失败"));
     } finally {
-      setDetailLoading(false);
+      if (seq === loadSeqRef.current) {
+        setDetailLoading(false);
+      }
     }
-  }, [t]);
+  }, [restoreDraftIfUnpersisted, setTrackedTurn, t]);
 
   useEffect(() => {
     if (!activeThreadId) {
+      loadSeqRef.current += 1;
       setDetail(null);
-      setLocalTurn(null);
+      setTrackedTurn(null);
       setDetailError(null);
       lastFingerprintRef.current = "";
       return;
     }
+    if (trackedTurnRef.current && trackedTurnRef.current.thread_id !== activeThreadId) {
+      setTrackedTurn(null);
+    }
     void loadThread(activeThreadId);
-  }, [activeThreadId, loadThread]);
+  }, [activeThreadId, loadThread, setTrackedTurn]);
 
   const handleSnapshot = useCallback(
     (next: ZeusStreamSnapshot) => {
@@ -180,26 +242,33 @@ export function ZeusShell({
     { enabled: true, sse },
   );
 
-  // Fallback polling only when SSE is explicitly disabled (?nosse=1) and a turn is running.
+  // Track active turn directly until terminal state so fast failures never miss SSE sampling.
   useEffect(() => {
-    if (sse || !localTurn || localTurn.status !== "running" || !activeThreadId) return;
+    if (!localTurn || localTurn.status !== "running" || !activeThreadId) return;
     let cancelled = false;
-    const timer = window.setInterval(() => {
+    const pollTurn = () => {
       void getZeusTurn(localTurn.turn_id)
         .then((res) => {
           if (cancelled) return;
-          setLocalTurn(res.turn);
-          if (res.turn.status !== "running") {
+          if (res.turn.status === "failed") {
+            setTrackedTurn(res.turn);
+            void loadThread(activeThreadId);
+          } else if (res.turn.status === "completed") {
+            setTrackedTurn(null);
+            if (lastSubmittedRef.current?.threadId === activeThreadId) {
+              lastSubmittedRef.current = null;
+            }
             void loadThread(activeThreadId);
           }
         })
         .catch(() => {});
-    }, 500);
+    };
+    const timer = window.setInterval(pollTurn, 400);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [sse, localTurn, activeThreadId, loadThread]);
+  }, [localTurn, activeThreadId, loadThread, setTrackedTurn]);
 
   // Close Peek & Reply popover on Escape or outside click.
   useEffect(() => {
@@ -328,9 +397,10 @@ export function ZeusShell({
         targetThreadId = created.thread.thread_id;
         onNavigate({ kind: "zeus", threadId: targetThreadId });
       }
+      lastSubmittedRef.current = { threadId: targetThreadId, text };
       const accepted = await sendZeusMessage(targetThreadId, { message: text });
       setDraft("");
-      setLocalTurn(accepted.turn);
+      setTrackedTurn(accepted.turn);
       await loadThread(targetThreadId);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -346,8 +416,14 @@ export function ZeusShell({
 
   function handleRetryFailedTurn() {
     const lastUser = [...(detail?.messages ?? [])].reverse().find((m) => m.role === "user");
-    if (lastUser) {
-      void submitMessage(lastUser.content);
+    const retryText =
+      lastUser?.content ||
+      (lastSubmittedRef.current?.threadId === activeThreadId
+        ? lastSubmittedRef.current.text
+        : draft.trim());
+    if (retryText) {
+      setTrackedTurn(null);
+      void submitMessage(retryText);
     }
   }
 

@@ -123,6 +123,9 @@ export const EN: Record<string, string> = {
 
   // L2 Ariadne Detail Breadcrumb & /runs Index
   "← 返回 Zeus": "← Back to Zeus",
+  "切换到浅色": "Switch to light theme",
+  "切换到深色": "Switch to dark theme",
+  "按工作区筛选": "Filter by workspace",
   "全部运行列表": "All Runs",
   "新建高级运行": "New Advanced Run",
   "工作区": "Workspaces",

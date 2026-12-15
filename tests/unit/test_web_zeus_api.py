@@ -641,3 +641,144 @@ def test_nyx_context_docs_profile_search_status_and_spa_fallbacks(tmp_path: Path
         resp = client.get(spa_path)
         assert resp.status_code == 200, f"Expected 200 for SPA route {spa_path}"
         assert resp.headers["content-type"].startswith("text/html")
+
+
+def test_escalation_resolve_enforces_user_inbox_gate_mutex_and_wal_change_token(
+    tmp_path: Path,
+) -> None:
+    """Regression: P1 #1 (resolve mutex + awaiting_user/user_inbox gate) & P1 #4 (WAL token)."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    home = tmp_path / "home"
+    vault = NyxVault(home)
+    gstore = GlobalStore(home / "global.db")
+    project_root = tmp_path / "repo-mutex"
+    project_root.mkdir()
+    proj_state = project_root / ".olympus"
+    proj_state.mkdir()
+    project = gstore.create_project(
+        ProjectRecord(
+            slug="mutex-repo",
+            name="Mutex Repo",
+            root_path=str(project_root),
+            state_dir=str(proj_state),
+            context_path=str(vault.project_path("mutex-repo")),
+        )
+    )
+    thread = gstore.get_or_create_zeus_thread(title="Mutex thread")
+    delegation = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            objective="Test mutex",
+            status="awaiting_human",
+        )
+    )
+    esc_user = gstore.create_escalation(
+        EscalationPacket(
+            zeus_thread_id=thread.thread_id,
+            delegation_id=delegation.delegation_id,
+            project_id=project.project_id,
+            category="decision",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Pick one option.",
+            options=[
+                SymmetricOption(
+                    option_id="A",
+                    label="Option A",
+                    summary="Take A",
+                    failure_cost="Low",
+                    is_do_nothing_baseline=False,
+                ),
+                SymmetricOption(
+                    option_id="B",
+                    label="Baseline",
+                    summary="Keep as-is",
+                    failure_cost="Delay",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    esc_internal = gstore.create_escalation(
+        EscalationPacket(
+            zeus_thread_id=thread.thread_id,
+            delegation_id=delegation.delegation_id,
+            project_id=project.project_id,
+            category="decision",
+            risk_tier="low",
+            scope="zeus_internal",
+            status="zeus_resolved",
+            question_summary="Internal resolved item.",
+            resolution_source="zeus_auto",
+            ruling_payload={"ruling_message": "Auto-resolved."},
+        )
+    )
+
+    bridge_calls = 0
+    bridge_entered = threading.Event()
+    bridge_release = threading.Event()
+
+    def _slow_resume_bridge(_proj: Any, _pkt: Any, _ruling: Any) -> ZeusEscalationResumeResult:
+        nonlocal bridge_calls
+        bridge_calls += 1
+        bridge_entered.set()
+        bridge_release.wait(timeout=5.0)
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="running",
+            summary="Applied once.",
+        )
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=home),
+            escalation_resume_bridge=_slow_resume_bridge,
+        )
+
+    app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+
+    # 1. Non-awaiting_user / zeus_internal escalation MUST be rejected with 409.
+    internal_resp = client.post(
+        f"/api/escalations/{esc_internal.escalation_id}/resolve",
+        json={"ruling_request_id": "req-internal-1", "ruling_message": "Tamper"},
+    )
+    assert internal_resp.status_code == 409
+    assert gstore.find_escalation(esc_internal.escalation_id).status == "zeus_resolved"  # type: ignore[union-attr]
+
+    # 2. Concurrent resolves with distinct ruling_request_id serialize via per-id mutex;
+    #    exactly one succeeds (200) and the second sees 409 without double-invoking bridge.
+    def _post_resolve(req_id: str) -> int:
+        return client.post(
+            f"/api/escalations/{esc_user.escalation_id}/resolve",
+            json={
+                "ruling_request_id": req_id,
+                "selected_option_id": "A",
+                "ruling_message": f"Pick A ({req_id})",
+            },
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_post_resolve, "req-race-1")
+        assert bridge_entered.wait(timeout=5.0)
+        f2 = pool.submit(_post_resolve, "req-race-2")
+        # Give f2 a moment to block on the escalation mutex before releasing f1.
+        time.sleep(0.08)
+        bridge_release.set()
+        statuses = sorted([f1.result(timeout=5.0), f2.result(timeout=5.0)])
+
+    assert statuses == [200, 409]
+    assert bridge_calls == 1
+
+    # 3. WAL change_token detects SQLite writes even while a read-only connection pins WAL.
+    ro_store = GlobalStore(home / "global.db", read_only=True)
+    with ro_store._connect() as ro_conn:  # noqa: SLF001
+        ro_conn.execute("SELECT COUNT(*) FROM zeus_threads").fetchone()
+        token_before = app.zeus_bridge.change_token()
+        gstore.get_or_create_zeus_thread(thread_id="zt-wal-pinned", title="WAL-pinned write")
+        token_after = app.zeus_bridge.change_token()
+    assert token_after != token_before

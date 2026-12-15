@@ -614,3 +614,138 @@ def test_secondary_runs_index_lists_runs_and_dialogs(tmp_path: Path, browser) ->
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_failed_turn_shows_alert_preserves_draft_and_grounding_refs_open_nyx(
+    tmp_path: Path, browser
+) -> None:
+    """Regression: P1 #2 (failed turn alert + draft recovery) & P1 #3 (canonical grounding_refs)."""
+    fail_once = {"should_fail": True}
+
+    def _flaky_factory(**kwargs: Any) -> ZeusService:
+        if not kwargs.get("control_plane") and fail_once["should_fail"]:
+            fail_once["should_fail"] = False
+            raise RuntimeError("Missing provider API key")
+        return ZeusService(
+            provider=MockLLMProvider(
+                responses=[
+                    LLMResponse(
+                        content="Recovered reply after retry.",
+                        usage=UsageStats(input_tokens=5, output_tokens=5),
+                    )
+                ]
+            ),
+            config=ZeusConfig(olympus_home=kwargs["olympus_home"]),
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_flaky_factory)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        vault = NyxVault(olympus_home)
+        vault.write_profile("# Profile\n\n## rules\n- Always verify CSS tokens.\n", mode="replace")
+        vault.write_project(
+            "olympus4swe",
+            "# Olympus4SWE\n\n## ui\n- Keep L1 minimal.\n",
+            mode="replace",
+        )
+        lesson, _ = vault.upsert_lesson(
+            lesson_id="L-20261215-verify-css",
+            title="Verify CSS tokens",
+            trigger="Adding new CSS rules",
+            rule="Use only tokens.css custom properties.",
+            tags=["css"],
+        )
+
+        gstore = GlobalStore(olympus_home / "global.db")
+        proj_state = ctx["repo"] / ".olympus"
+        proj_state.mkdir(exist_ok=True)
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="olympus4swe",
+                name="Olympus4SWE",
+                root_path=str(ctx["repo"]),
+                state_dir=str(proj_state),
+                context_path=str(vault.project_path("olympus4swe")),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(title="Grounding Ref Thread")
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                objective="Verify grounding refs",
+                status="completed",
+            )
+        )
+        esc_resolved = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                category="decision",
+                risk_tier="low",
+                scope="zeus_internal",
+                status="zeus_resolved",
+                question_summary="Auto-resolved with canonical grounding refs",
+                resolution_source="zeus_auto",
+                grounding_refs=[
+                    f"lesson:{lesson.lesson_id}",
+                    "profile.md#rules",
+                    "projects/olympus4swe.md#ui",
+                ],
+                ruling_payload={"ruling_message": "Followed local lessons."},
+            )
+        )
+
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+
+        # 1. Failed async turn on fresh thread shows error banner, restores draft, and retries.
+        page.goto(f"{url}/")
+        page.locator("#zeus-composer-input").fill("Hello without API key")
+        page.locator("#zeus-composer-send").click()
+        alert = page.locator(".zeus-error-banner[role='alert']")
+        expect(alert).to_be_visible(timeout=10_000)
+        expect(alert).to_contain_text("Missing provider API key")
+        expect(page.locator("#zeus-composer-input")).to_have_value("Hello without API key")
+
+        # Clicking retry succeeds on second attempt.
+        alert.get_by_role("button", name="Retry").click()
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "Recovered reply after retry.", timeout=10_000
+        )
+
+        # 2. Resolved receipt renders clickable canonical grounding_refs without 404 in Nyx drawer.
+        page.goto(f"{url}/threads/{thread.thread_id}")
+        receipt = page.locator(f".esc-receipt[data-escalation-id='{esc_resolved.escalation_id}']")
+        expect(receipt).to_be_visible()
+
+        lesson_chip = receipt.locator(
+            "button.esc-ref-pill", has_text=f"lesson:{lesson.lesson_id}"
+        )
+        expect(lesson_chip).to_be_visible()
+        lesson_chip.click()
+        drawer = page.locator("#nyx-context-drawer")
+        expect(drawer).to_be_visible()
+        expect(drawer.locator("#nyx-lesson-content")).to_contain_text("Verify CSS tokens")
+        expect(drawer.locator("[role='alert']")).to_have_count(0)
+        page.keyboard.press("Escape")
+
+        proj_chip = receipt.locator("button.esc-ref-pill", has_text="projects/olympus4swe.md#ui")
+        expect(proj_chip).to_be_visible()
+        proj_chip.click()
+        expect(drawer).to_be_visible()
+        expect(drawer.locator("#nyx-project-content")).to_contain_text("Keep L1 minimal.")
+        expect(drawer.locator("[role='alert']")).to_have_count(0)
+        page.keyboard.press("Escape")
+
+        profile_chip = receipt.locator("button.esc-ref-pill", has_text="profile.md#rules")
+        expect(profile_chip).to_be_visible()
+        profile_chip.click()
+        expect(drawer).to_be_visible()
+        expect(drawer.locator("#nyx-profile-content")).to_contain_text("Always verify CSS tokens.")
+        expect(drawer.locator("[role='alert']")).to_have_count(0)
+        page.close()
+    finally:
+        _stop_server(ctx)

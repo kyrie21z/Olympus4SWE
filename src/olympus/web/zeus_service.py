@@ -195,10 +195,15 @@ class ZeusWebBridge:
         self.supervisor = supervisor
         self._zeus_service_factory = zeus_service_factory
         self._lock = threading.Lock()
+        self._escalation_locks: dict[str, threading.Lock] = {}
         self._turns: dict[str, ZeusTurnStatus] = {}
         self._active_turn_by_thread: dict[str, str] = {}
         self._version = 0
         self._worker_threads: set[threading.Thread] = set()
+
+    def _escalation_lock_for(self, escalation_id: str) -> threading.Lock:
+        with self._lock:
+            return self._escalation_locks.setdefault(escalation_id, threading.Lock())
 
     # ---- Store / Vault / Factory helpers ------------------------------------
 
@@ -754,8 +759,16 @@ class ZeusWebBridge:
             running_delegation_count=running_delegation_count,
         )
 
-    def change_token(self) -> tuple[int, tuple[int, int] | None, tuple[int, int] | None]:
-        """Lightweight change marker for SSE polling."""
+    def change_token(
+        self,
+    ) -> tuple[
+        int,
+        tuple[int, int] | None,
+        tuple[int, int] | None,
+        tuple[int, int] | None,
+        tuple[int, int] | None,
+    ]:
+        """Lightweight change marker for SSE polling (includes SQLite WAL)."""
         with self._lock:
             ver = self._version
 
@@ -766,7 +779,15 @@ class ZeusWebBridge:
             except OSError:
                 return None
 
-        return (ver, _stat_pair(self.global_db_path), _stat_pair(self._vault().overrides_path))
+        wal_path = Path(f"{self.global_db_path}-wal")
+        vault = self._vault()
+        return (
+            ver,
+            _stat_pair(self.global_db_path),
+            _stat_pair(wal_path),
+            _stat_pair(vault.overrides_path),
+            _stat_pair(vault.profile_path),
+        )
 
     # ---- Escalations APIs ---------------------------------------------------
 
@@ -829,51 +850,70 @@ class ZeusWebBridge:
         )
         apply_suggested_rule = bool(req.save_profile_rule and persist_profile_rule is None)
 
-        try:
-            zeus = self._build_zeus_service(control_plane=True)
-            res = zeus.resolve_user_escalation(
-                escalation_id,
-                ruling_message=req.ruling_message,
-                ruling_request_id=req_id,
-                selected_option_id=req.selected_option_id,
-                approve_gate=req.approve_gate,
-                persist_profile_rule=persist_profile_rule,
-                apply_suggested_rule=apply_suggested_rule,
-            )
-        except (EscalationNotFoundError, ProjectNotFoundError) as exc:
-            raise NotFoundError(str(exc)) from exc
-        except EscalationConflictError as exc:
-            raise ConcurrencyConflictError(str(exc)) from exc
-        except (GlobalContextError, NyxMemoryError) as exc:
-            raise ValueError(str(exc)) from exc
-        except GlobalStoreError as exc:
-            if "not found" in str(exc).lower():
-                raise NotFoundError(str(exc)) from exc
-            raise ValueError(str(exc)) from exc
-
-        if not res.get("ok") and not res.get("fenced") and res.get("error"):
-            raise ConcurrencyConflictError(str(res["error"]))
-
-        self._bump_version()
-        store = self._readonly_store()
-        slug_map = self._project_slug_map(store)
-        packet = store.find_escalation(escalation_id)
-        if packet is None:
-            raw_esc = res.get("escalation")
-            if isinstance(raw_esc, dict):
-                packet = EscalationPacket.model_validate(raw_esc)
+        with self._escalation_lock_for(escalation_id):
+            pre_store = self._readonly_store()
+            existing_by_req = pre_store.find_escalation_by_request_id(req_id)
+            if existing_by_req is not None:
+                if existing_by_req.escalation_id != escalation_id:
+                    raise ConcurrencyConflictError(
+                        f"ruling_request_id '{req_id}' already belongs to escalation "
+                        f"'{existing_by_req.escalation_id}'"
+                    )
             else:
-                raise NotFoundError(f"Escalation '{escalation_id}' not found")
+                current = pre_store.find_escalation(escalation_id)
+                if current is None:
+                    raise NotFoundError(f"Escalation '{escalation_id}' not found")
+                if current.scope != "user_inbox" or current.status != "awaiting_user":
+                    raise ConcurrencyConflictError(
+                        f"Escalation '{escalation_id}' is not awaiting user ruling "
+                        f"(scope={current.scope}, status={current.status})"
+                    )
 
-        idempotent_replay = bool(res.get("idempotent_replay", False))
-        profile_updated = bool(res.get("persisted_profile_rule"))
-        downstream_applied = packet.status == "applied"
-        return EscalationResolveResponse(
-            escalation=self._project_escalation(packet, slug_map),
-            idempotent_replay=idempotent_replay,
-            profile_updated=profile_updated,
-            downstream_applied=downstream_applied,
-        )
+            try:
+                zeus = self._build_zeus_service(control_plane=True)
+                res = zeus.resolve_user_escalation(
+                    escalation_id,
+                    ruling_message=req.ruling_message,
+                    ruling_request_id=req_id,
+                    selected_option_id=req.selected_option_id,
+                    approve_gate=req.approve_gate,
+                    persist_profile_rule=persist_profile_rule,
+                    apply_suggested_rule=apply_suggested_rule,
+                )
+            except (EscalationNotFoundError, ProjectNotFoundError) as exc:
+                raise NotFoundError(str(exc)) from exc
+            except EscalationConflictError as exc:
+                raise ConcurrencyConflictError(str(exc)) from exc
+            except (GlobalContextError, NyxMemoryError) as exc:
+                raise ValueError(str(exc)) from exc
+            except GlobalStoreError as exc:
+                if "not found" in str(exc).lower():
+                    raise NotFoundError(str(exc)) from exc
+                raise ValueError(str(exc)) from exc
+
+            if not res.get("ok") and not res.get("fenced") and res.get("error"):
+                raise ConcurrencyConflictError(str(res["error"]))
+
+            self._bump_version()
+            store = self._readonly_store()
+            slug_map = self._project_slug_map(store)
+            packet = store.find_escalation(escalation_id)
+            if packet is None:
+                raw_esc = res.get("escalation")
+                if isinstance(raw_esc, dict):
+                    packet = EscalationPacket.model_validate(raw_esc)
+                else:
+                    raise NotFoundError(f"Escalation '{escalation_id}' not found")
+
+            idempotent_replay = bool(res.get("idempotent_replay", False))
+            profile_updated = bool(res.get("persisted_profile_rule"))
+            downstream_applied = packet.status == "applied"
+            return EscalationResolveResponse(
+                escalation=self._project_escalation(packet, slug_map),
+                idempotent_replay=idempotent_replay,
+                profile_updated=profile_updated,
+                downstream_applied=downstream_applied,
+            )
 
     def override_escalation(
         self,

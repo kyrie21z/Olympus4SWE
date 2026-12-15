@@ -53,15 +53,25 @@ function resolveHitTarget(hit: NyxSearchHitView): {
 }
 
 function parseDocRef(ref: string): { kind: NyxDocSummary["kind"]; slug?: string } | null {
-  const cleaned = ref.trim().replace(/^context\//, "");
+  const withoutHash = ref.trim().split("#", 1)[0].trim();
+  if (!withoutHash) return null;
+  if (/^lesson:/i.test(withoutHash)) {
+    const slug = withoutHash.replace(/^lesson:/i, "").replace(/\.md$/i, "").trim();
+    return slug ? { kind: "lesson", slug } : null;
+  }
+  if (/^project:/i.test(withoutHash)) {
+    const slug = withoutHash.replace(/^project:/i, "").replace(/\.md$/i, "").trim();
+    return slug ? { kind: "project", slug } : null;
+  }
+  const cleaned = withoutHash.replace(/^context\//, "");
   if (cleaned === "profile.md" || cleaned === "profile") return { kind: "profile" };
   if (cleaned === "handoff.md" || cleaned === "handoff") return { kind: "handoff" };
   if (cleaned.startsWith("projects/")) {
-    const slug = cleaned.slice("projects/".length).replace(/\.md$/i, "");
+    const slug = cleaned.slice("projects/".length).replace(/\.md$/i, "").trim();
     return slug ? { kind: "project", slug } : null;
   }
   if (cleaned.startsWith("lessons/")) {
-    const slug = cleaned.slice("lessons/".length).replace(/\.md$/i, "");
+    const slug = cleaned.slice("lessons/".length).replace(/\.md$/i, "").trim();
     return slug ? { kind: "lesson", slug } : null;
   }
   return null;

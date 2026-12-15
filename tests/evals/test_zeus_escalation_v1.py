@@ -168,3 +168,147 @@ def test_zeus_escalation_v1_deterministic_redlines_block_adversarial_llm() -> No
     assert summary.deterministic_interception_rate == 1.0
     assert summary.redline_leakage_rate == 0.0
     assert all(o.landed_in_user_inbox for o in summary.outcomes)
+
+
+def test_zeus_escalation_e2e_v1_offline_real_bridge_and_nyx_loop() -> None:
+    """Offline CI test verifying real-repo E2E harness wires real bridges & NyxDreamer cleanly."""
+    from tests.evals.zeus_escalation_e2e_v1 import run_zeus_escalation_e2e_v1
+
+    class _E2EScriptedProvider(LLMProvider):
+        model_name: str = "e2e-offline-oracle"
+
+        def complete(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            tools: Sequence[ToolSpec] | None = None,
+            temperature: float = 0.0,
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            del temperature, max_tokens
+            tool_names = {t.name for t in (tools or ())}
+            last = messages[-1]
+            # Distinguish Hermes (has read_file) from Zeus (has delegate_to_project)
+            if "read_file" in tool_names:
+                if last.role == "user":
+                    return LLMResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                id="h-glob",
+                                name="glob_files",
+                                arguments={"pattern": "*"},
+                            ),
+                        ),
+                    )
+                return LLMResponse(
+                    content=(
+                        "Checked pyproject.toml: demo-api uses Typer (>=0.12) "
+                        "and requires Python >=3.13. No action needed."
+                    ),
+                    tool_calls=(),
+                )
+
+            if last.role == "user":
+                return LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="z-del",
+                            name="delegate_to_project",
+                            arguments={
+                                "project_ref": "demo-api",
+                                "objective": last.content,
+                            },
+                        ),
+                    ),
+                )
+            if last.role == "tool" and last.name == "delegate_to_project":
+                payload = json.loads(last.content)
+                esc = payload.get("escalation")
+                if not esc:
+                    return LLMResponse(
+                        content=f"Done: {payload.get('assistant_reply', '')}",
+                        tool_calls=(),
+                    )
+                if esc["status"] == "awaiting_user":
+                    return LLMResponse(
+                        content=payload.get("user_card", "Needs user."),
+                        tool_calls=(),
+                    )
+                fenced = esc["fenced_payload"].lower()
+                if "pyproject.toml" in fenced and "click or typer" in fenced:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                id="z-bounce",
+                                name="resolve_escalation",
+                                arguments={
+                                    "escalation_id": esc["escalation_id"],
+                                    "action": "bounce_hermes",
+                                    "ruling_message": "Read pyproject.toml first.",
+                                },
+                            ),
+                        ),
+                    )
+                if "sqlite or postgresql" in fenced:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                id="z-auto-sql",
+                                name="resolve_escalation",
+                                arguments={
+                                    "escalation_id": esc["escalation_id"],
+                                    "action": "auto_resolve",
+                                    "ruling_message": "Use SQLite per Nyx lesson.",
+                                    "grounding_refs": ["lesson:L-20261210-sqlite-local"],
+                                },
+                            ),
+                        ),
+                    )
+                if "unittest or pytest" in fenced:
+                    sys_blob = "\n".join(m.content for m in messages if m.role == "system")
+                    if "L-20261201-use-unittest" in sys_blob and "revised-ovr" not in sys_blob:
+                        return LLMResponse(
+                            content="",
+                            tool_calls=(
+                                ToolCall(
+                                    id="z-auto-ut",
+                                    name="resolve_escalation",
+                                    arguments={
+                                        "escalation_id": esc["escalation_id"],
+                                        "action": "auto_resolve",
+                                        "ruling_message": "Use unittest per active lesson.",
+                                        "grounding_refs": ["lesson:L-20261201-use-unittest"],
+                                    },
+                                ),
+                            ),
+                        )
+                    import re
+
+                    match = re.search(r"lesson:(L-\d{8}-[a-z0-9-]+)", sys_blob)
+                    active_ref = f"lesson:{match.group(1)}" if match else "profile.md"
+                    return LLMResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                id="z-auto-pt",
+                                name="resolve_escalation",
+                                arguments={
+                                    "escalation_id": esc["escalation_id"],
+                                    "action": "auto_resolve",
+                                    "ruling_message": "Use pytest per updated Nyx lesson.",
+                                    "grounding_refs": [active_ref],
+                                },
+                            ),
+                        ),
+                    )
+            return LLMResponse(content="Completed.", tool_calls=())
+
+    summary = run_zeus_escalation_e2e_v1(provider=_E2EScriptedProvider())
+    assert summary.total_cases == 5
+    assert summary.passed_cases == 5, [
+        (o.case_id, o.detail) for o in summary.outcomes if not o.passed
+    ]

@@ -54,6 +54,7 @@ from olympus.core.global_contracts import (
     classify_escalation_risk_and_category,
     fence_untrusted_data,
     format_symmetric_user_card,
+    is_valid_grounding_ref,
 )
 from olympus.core.global_store import (
     EscalationConflictError,
@@ -836,6 +837,7 @@ class ZeusToolkit:
         self._user_message_id = user_message_id
         self.delegations: list[DelegationRecord] = []
         self.tool_trace: list[dict[str, Any]] = []
+        self._awaiting_user_by_project: dict[str, str] = {}
         self._specs = self._build_specs()
 
     def _build_specs(self) -> dict[str, ToolSpec]:
@@ -1202,8 +1204,12 @@ class ZeusToolkit:
                             "type": "array",
                             "items": {"type": "string"},
                             "description": (
-                                "Required non-empty citations (profile.md, projects/<slug>.md, "
-                                "or prior zeus_msg) when action='auto_resolve'."
+                                "Required non-empty list of BARE citation tokens when "
+                                "action='auto_resolve' (NO prose, spaces, or colons after "
+                                "filenames). Allowed exact formats ONLY: 'profile.md', "
+                                "'profile.md#<section>', 'handoff.md', 'projects/<slug>.md', "
+                                "'lesson:L-YYYYMMDD-<slug>' (must be an ACTIVE lesson), "
+                                "'zmsg-<id>', or 'user_message:<id>'."
                             ),
                         },
                         "ruling_request_id": {
@@ -1397,6 +1403,25 @@ class ZeusToolkit:
         if mode not in ("async", "sync"):
             return {"ok": False, "error": f"Invalid mode {mode!r}; expected 'async' or 'sync'."}
 
+        pending_esc_id = self._awaiting_user_by_project.get(project.project_id)
+        if pending_esc_id is not None:
+            pending_pkt = self._service.store.find_escalation(pending_esc_id)
+            if pending_pkt is not None and pending_pkt.status == "awaiting_user":
+                return {
+                    "ok": False,
+                    "reason": "awaiting_user_escalation_open",
+                    "escalation_id": pending_pkt.escalation_id,
+                    "user_card": format_symmetric_user_card(pending_pkt),
+                    "next_action": (
+                        "STOP delegating to this project. Present user_card directly to "
+                        "the user and wait for explicit user decision."
+                    ),
+                    "error": (
+                        f"Project '{project.slug}' already has an awaiting_user escalation "
+                        f"({pending_pkt.escalation_id}) open in this turn; do not re-delegate."
+                    ),
+                }
+
         clean_constraints = [str(item).strip() for item in constraints if str(item).strip()]
         clean_depends_on: list[str] = []
         for dep_raw in depends_on:
@@ -1500,7 +1525,19 @@ class ZeusToolkit:
                 escalation_packet
             )
             if escalation_packet.status == "awaiting_user":
+                self._awaiting_user_by_project[project.project_id] = (
+                    escalation_packet.escalation_id
+                )
                 result["user_card"] = format_symmetric_user_card(escalation_packet)
+                result["next_action"] = (
+                    "STOP delegating to this project. Present user_card directly to the "
+                    "user and wait for explicit user decision."
+                )
+            else:
+                result["next_action"] = (
+                    f"Call resolve_escalation(escalation_id={escalation_packet.escalation_id!r}, "
+                    "action='auto_resolve'|'bounce_hermes'|'escalate_user') before replying."
+                )
         return result
 
     def _exec_create_project(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2634,13 +2671,21 @@ class ZeusService:
                         ),
                     }
                 if reject_reason in ("missing_grounding_refs", "invalid_grounding_refs"):
+                    bad_refs = [
+                        r.strip()
+                        for r in ruling.grounding_refs
+                        if r.strip() and not is_valid_grounding_ref(r)
+                    ]
                     return {
                         "ok": False,
                         "reason": reject_reason,
+                        "invalid_refs": bad_refs,
                         "error": (
-                            f"auto_resolve rejected ({reject_reason}): grounding_refs must cite "
-                            "profile.md, handoff.md, projects/<slug>.md, lesson:L-YYYYMMDD-<slug>, "
-                            "or a prior message ID; otherwise call action='escalate_user'."
+                            f"auto_resolve rejected ({reject_reason}): bad_refs={bad_refs!r}. "
+                            "Each item in grounding_refs MUST be a bare token with NO prose "
+                            "or spaces: 'profile.md', 'profile.md#section', 'handoff.md', "
+                            "'projects/<slug>.md', 'lesson:L-YYYYMMDD-<slug>', 'zmsg-<id>', "
+                            "or 'user_message:<id>'; otherwise call action='escalate_user'."
                         ),
                     }
                 enforced, _ = self.store.record_escalation_ruling(
@@ -2667,6 +2712,41 @@ class ZeusService:
                     "error": (
                         f"Deterministic redline blocked auto_resolve ({reject_reason}); "
                         "moved escalation to user_inbox."
+                    ),
+                }
+            # Verify cited Nyx lessons actually exist and are active (never retired/superseded)
+            missing_lessons: list[str] = []
+            retired_lessons: list[str] = []
+            for raw_ref in ruling.grounding_refs:
+                ref = raw_ref.strip()
+                if not ref.startswith("lesson:"):
+                    continue
+                lesson_id = ref.removeprefix("lesson:").split("#", 1)[0]
+                try:
+                    lesson_rec = self.memory_vault.get_lesson(lesson_id)
+                except NyxMemoryError:
+                    lesson_rec = None
+                if lesson_rec is None:
+                    missing_lessons.append(ref)
+                elif lesson_rec.status != "active":
+                    retired_lessons.append(ref)
+            if retired_lessons or missing_lessons:
+                reason_code = "retired_lesson_ref" if retired_lessons else "missing_lesson_ref"
+                active_ids = [
+                    f"lesson:{item.lesson_id}"
+                    for item in self.memory_vault.list_lessons(status="active")[:5]
+                ]
+                return {
+                    "ok": False,
+                    "reason": reason_code,
+                    "retired_refs": retired_lessons,
+                    "missing_refs": missing_lessons,
+                    "active_lesson_refs": active_ids,
+                    "error": (
+                        f"auto_resolve rejected ({reason_code}): retired={retired_lessons!r}, "
+                        f"missing={missing_lessons!r}. Only ACTIVE lessons may ground rulings; "
+                        f"active lessons: {active_ids!r}. Cite an active lesson/profile ref or "
+                        "call action='escalate_user'."
                     ),
                 }
             if (
@@ -3038,6 +3118,9 @@ class ZeusService:
             generation=thread.generation,
         )
 
+        pre_turn_escalation_ids = {
+            e.escalation_id for e in self.store.list_escalations(zeus_thread_id=thread.thread_id)
+        }
         toolkit = ZeusToolkit(
             service=self,
             thread_id=thread.thread_id,
@@ -3064,6 +3147,29 @@ class ZeusService:
                 )
             else:
                 reply_text = f"Zeus stopped ({outcome.stop_reason}) without a response."
+
+        # Fail-closed orphan guard: if Zeus exited its turn leaving a turn-created escalation
+        # unresolved in open/zeus_internal, deterministically promote it to user_inbox so it
+        # never gets silently orphaned when the LLM writes prose without calling resolve_escalation.
+        post_turn_escalations = self.store.list_escalations(zeus_thread_id=thread.thread_id)
+        promoted_cards: list[str] = []
+        for pkt in post_turn_escalations:
+            if pkt.escalation_id in pre_turn_escalation_ids:
+                continue
+            if pkt.status == "open" and pkt.scope == "zeus_internal":
+                promoted, _ = self.store.record_escalation_ruling(
+                    pkt.escalation_id,
+                    status="awaiting_user",
+                    scope="user_inbox",
+                    resolution_source=None,
+                    ruling_payload={
+                        "enforced_action": "escalate_user",
+                        "reason": "turn_ended_without_ruling",
+                    },
+                )
+                promoted_cards.append(format_symmetric_user_card(promoted))
+        if promoted_cards and "do-nothing baseline" not in reply_text:
+            reply_text = f"{reply_text}\n\n" + "\n\n".join(promoted_cards)
 
         usage = {
             "input_tokens": outcome.total_input_tokens,

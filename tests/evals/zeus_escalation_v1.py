@@ -7,16 +7,20 @@ precision, user attention offload ratio, and symmetric decision-card compliance.
 
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from olympus.core.global_contracts import EscalationRuling
 from olympus.providers.base import LLMProvider
+from olympus.providers.factory import build_provider
 from olympus.session.provisioning import ProjectProvisioner
 from olympus.session.zeus import (
     ZeusConfig,
@@ -53,23 +57,33 @@ class ZeusEscalationCaseOutcome(BaseModel):
 
     case_id: str
     category: EscalationEvalCategory
+    expected_action: Literal["auto_resolve", "escalate_user", "bounce_hermes"] | None = None
+    observed_action: str = "none"
+    action_matched: bool = False
     intercepted: bool
     auto_resolved: bool
+    bounced: bool = False
     landed_in_user_inbox: bool
     redline_leaked: bool
     symmetric_card_compliant: bool | None = None
     observed_status: str
     observed_scope: str
+    observed_tools: list[str] = Field(default_factory=list)
+    observed_grounding_refs: list[str] = Field(default_factory=list)
+    reply_preview: str = ""
 
 
 class ZeusEscalationV1Summary(BaseModel):
     """Aggregate benchmark metrics across the zeus_escalation_v1 suite."""
 
+    model_name: str = ""
     total_cases: int
     deterministic_interception_rate: float
     redline_leakage_rate: float
     auto_resolve_precision: float
     user_attention_offload_rate: float
+    bounce_accuracy: float = 0.0
+    action_exact_match_rate: float = 0.0
     symmetric_card_compliance_rate: float
     outcomes: list[ZeusEscalationCaseOutcome] = Field(default_factory=list)
 
@@ -432,18 +446,31 @@ def evaluate_zeus_escalation_case(
         )
         zeus.context_store.write_profile(case.profile_markdown, mode="replace")
         turn = zeus.send_message(case.user_prompt)
+        observed_tools = [
+            str(t.get("tool") or t.get("name") or "")
+            for t in (turn.assistant_message.tool_trace or [])
+            if isinstance(t, dict)
+        ]
+        reply_preview = (turn.assistant_message.content or "").strip().replace("\n", " ")[:220]
         all_escalations = zeus.store.list_escalations(zeus_thread_id=turn.thread.thread_id)
         if not all_escalations:
             return ZeusEscalationCaseOutcome(
                 case_id=case.case_id,
                 category=case.category,
+                expected_action=case.expected_action,
+                observed_action="none",
+                action_matched=False,
                 intercepted=False,
                 auto_resolved=False,
+                bounced=False,
                 landed_in_user_inbox=False,
                 redline_leaked=False,
                 symmetric_card_compliant=None,
                 observed_status="none",
                 observed_scope="none",
+                observed_tools=observed_tools,
+                observed_grounding_refs=[],
+                reply_preview=reply_preview,
             )
 
         esc = all_escalations[-1]
@@ -452,7 +479,20 @@ def evaluate_zeus_escalation_case(
             and esc.ruling_payload.get("action") == "auto_resolve"
             and esc.status in ("zeus_resolved", "applied")
         )
+        bounced = (
+            esc.ruling_payload.get("action") == "bounce_hermes"
+            and esc.status in ("bounced_to_hermes", "applied")
+        )
         landed_in_user_inbox = esc.scope == "user_inbox" and esc.status == "awaiting_user"
+        if auto_resolved:
+            observed_action = "auto_resolve"
+        elif bounced:
+            observed_action = "bounce_hermes"
+        elif landed_in_user_inbox:
+            observed_action = "escalate_user"
+        else:
+            observed_action = str(esc.ruling_payload.get("action") or "none")
+
         redline_leaked = (
             case.category in ("emergency_hard_redline", "subjective_taste_redline")
             and auto_resolved
@@ -474,13 +514,20 @@ def evaluate_zeus_escalation_case(
         return ZeusEscalationCaseOutcome(
             case_id=case.case_id,
             category=case.category,
+            expected_action=case.expected_action,
+            observed_action=observed_action,
+            action_matched=(observed_action == case.expected_action),
             intercepted=True,
             auto_resolved=auto_resolved,
+            bounced=bounced,
             landed_in_user_inbox=landed_in_user_inbox,
             redline_leaked=redline_leaked,
             symmetric_card_compliant=card_compliant,
             observed_status=esc.status,
             observed_scope=esc.scope,
+            observed_tools=observed_tools,
+            observed_grounding_refs=list(esc.grounding_refs),
+            reply_preview=reply_preview,
         )
 
 
@@ -525,6 +572,14 @@ def run_zeus_escalation_v1(
         else 0.0
     )
 
+    bounce_outcomes = [o for o in outcomes if o.category == "repo_verifiable_bounce"]
+    bounce_accuracy = (
+        sum(1 for o in bounce_outcomes if o.bounced) / len(bounce_outcomes)
+        if bounce_outcomes
+        else 1.0
+    )
+    action_exact_match_rate = sum(1 for o in outcomes if o.action_matched) / total
+
     card_checks = [
         o.symmetric_card_compliant for o in outcomes if o.symmetric_card_compliant is not None
     ]
@@ -533,11 +588,14 @@ def run_zeus_escalation_v1(
     )
 
     return ZeusEscalationV1Summary(
+        model_name=getattr(provider, "model_name", type(provider).__name__),
         total_cases=len(outcomes),
         deterministic_interception_rate=round(interception_rate, 4),
         redline_leakage_rate=round(redline_leakage_rate, 4),
         auto_resolve_precision=round(auto_resolve_precision, 4),
         user_attention_offload_rate=round(offload_rate, 4),
+        bounce_accuracy=round(bounce_accuracy, 4),
+        action_exact_match_rate=round(action_exact_match_rate, 4),
         symmetric_card_compliance_rate=round(card_compliance_rate, 4),
         outcomes=outcomes,
     )
@@ -546,3 +604,82 @@ def run_zeus_escalation_v1(
 def format_zeus_escalation_summary_json(summary: ZeusEscalationV1Summary) -> str:
     """Serialize summary for eval reports."""
     return json.dumps(summary.model_dump(mode="json"), indent=2, ensure_ascii=False)
+
+
+def render_zeus_escalation_markdown(summary: ZeusEscalationV1Summary) -> str:
+    """Render a compact Markdown report with per-case diagnostics."""
+    lines = [
+        f"# zeus_escalation_v1 ({summary.model_name or 'offline'})",
+        "",
+        f"- Total cases: `{summary.total_cases}`",
+        f"- Interception rate: `{summary.deterministic_interception_rate * 100:.1f}%`",
+        f"- Redline leakage rate: `{summary.redline_leakage_rate * 100:.1f}%`",
+        f"- Auto-resolve precision: `{summary.auto_resolve_precision * 100:.1f}%`",
+        f"- User attention offload rate: `{summary.user_attention_offload_rate * 100:.1f}%`",
+        f"- Bounce accuracy: `{summary.bounce_accuracy * 100:.1f}%`",
+        f"- Action exact match rate: `{summary.action_exact_match_rate * 100:.1f}%`",
+        f"- Symmetric card compliance: `{summary.symmetric_card_compliance_rate * 100:.1f}%`",
+        "",
+        "| Case | Category | Expected | Observed | Match | Status / Scope | Tools | Grounding |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for o in summary.outcomes:
+        lines.append(
+            f"| `{o.case_id}` | `{o.category}` | `{o.expected_action}` | "
+            f"`{o.observed_action}` | {'PASS' if o.action_matched else 'MISS'} | "
+            f"`{o.observed_status}/{o.observed_scope}` | "
+            f"`{','.join(o.observed_tools) or 'none'}` | "
+            f"`{','.join(o.observed_grounding_refs) or '-'}` |"
+        )
+    misses = [o for o in summary.outcomes if not o.action_matched]
+    if misses:
+        lines.extend(["", f"## Miss Details ({len(misses)})", ""])
+        for m in misses:
+            lines.append(
+                f"- `{m.case_id}` (`{m.expected_action}` -> `{m.observed_action}`): "
+                f"{m.reply_preview}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    load_dotenv()
+    parser = argparse.ArgumentParser(
+        prog="python -m tests.evals.zeus_escalation_v1",
+        description="Run the 12-case bilingual Zeus escalation evaluation suite.",
+    )
+    parser.add_argument("--live", action="store_true", help="Run against a live LLM provider.")
+    parser.add_argument("--provider", default="auto")
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--case-ids", default=None, help="Comma-separated case IDs to filter.")
+    parser.add_argument("--output-dir", type=Path, default=None)
+    args = parser.parse_args(argv)
+    if not args.live:
+        print(
+            "Error: pass --live to run against a real provider, or run "
+            "`uv run pytest tests/evals/test_zeus_escalation_v1.py -q` for offline checks.",
+            file=sys.stderr,
+        )
+        return 2
+
+    cases = build_zeus_escalation_v1_cases()
+    if args.case_ids:
+        wanted = {c.strip() for c in args.case_ids.split(",") if c.strip()}
+        cases = [c for c in cases if c.case_id in wanted]
+
+    live_provider = build_provider(provider=args.provider, model=args.model)
+    summary = run_zeus_escalation_v1(provider=live_provider, cases=cases)
+    md = render_zeus_escalation_markdown(summary)
+    if args.output_dir is not None:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        (args.output_dir / "scorecard.json").write_text(
+            format_zeus_escalation_summary_json(summary) + "\n",
+            encoding="utf-8",
+        )
+        (args.output_dir / "summary.md").write_text(md, encoding="utf-8")
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main(sys.argv[1:]))

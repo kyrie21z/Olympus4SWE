@@ -2187,9 +2187,21 @@ class HermesService:
         clean_ruling = " | ".join(parts).strip()
         if not clean_ruling:
             return "fenced", None
-        prefix = "[Zeus Repo Check Request]" if is_bounce else "[Zeus Ruling]"
+        if is_bounce:
+            ruling_prompt = (
+                f"[Zeus Repo Check Request] {clean_ruling}\n"
+                "Inspect the repository read-only and report the concrete file evidence "
+                "concisely without asking unnecessary follow-up questions."
+            )
+        else:
+            ruling_prompt = (
+                f"[Zeus Ruling] {clean_ruling}\n"
+                "Accept and apply this ruling directly. Report concisely without asking "
+                "confirmation or follow-up questions unless genuinely blocked by a new "
+                "unresolved decision."
+            )
         turn, _ = self.send_message(
-            f"{prefix} {clean_ruling}",
+            ruling_prompt,
             thread_id=thread_id,
             constraints=constraints,
             run_dispatcher=run_dispatcher,

@@ -24,7 +24,6 @@ from olympus.core.contracts import (
     ApprovalRecord,
     ApprovalTarget,
     CheckKind,
-    DesignSpec,
     GoalSpec,
     RequirementItem,
     RunStatus,
@@ -33,7 +32,7 @@ from olympus.core.contracts import (
     TaskStatus,
 )
 from olympus.core.store import RunStore
-from olympus.providers.base import LLMResponse, MockLLMProvider
+from olympus.providers.base import MockLLMProvider
 from olympus.web.demos import seed_demo_runs
 from olympus.web.server import AriadneApp, create_fastapi_app
 from olympus.web.supervisor import RunSupervisor
@@ -122,7 +121,7 @@ def test_issue_oracle_modal_scoped_creation_and_error_resilience(
 
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     expect = playwright.expect
-    page.goto(f"{url}/")
+    page.goto(f"{url}/runs")
 
     page.locator("#workspace-switcher").select_option(default_ws["workspace_id"])
     page.locator("#btn-issue-oracle").click()
@@ -238,7 +237,7 @@ def test_issue_oracle_benchmark_sample_disclosure_and_advanced_overrides(board_s
     _, _, url = board_server
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     expect = playwright.expect
-    page.goto(f"{url}/")
+    page.goto(f"{url}/runs")
 
     page.locator("#btn-issue-oracle").click()
     dialog = page.locator("#new-run-dialog")
@@ -284,7 +283,7 @@ def test_workflow_library_does_not_override_issue_oracle(board_server, browser, 
     submissions = []
     page.on("request", lambda request: submissions.append(request.post_data_json)
             if request.method == "POST" and request.url == f"{url}/api/runs" else None)
-    page.goto(f"{url}/?lang=zh")
+    page.goto(f"{url}/runs?lang=zh")
     page.locator("#btn-issue-oracle").click()
     form = page.get_by_role("dialog", name="发起 Oracle", exact=True)
     form.locator("#new-run-input").fill("核对搜索逻辑和已有测试。")
@@ -335,7 +334,7 @@ def test_compare_workflows_requires_explicit_choice_and_submit(board_server, bro
     expect = playwright.expect
     writes = []
     page.on("request", lambda req: writes.append(req.url) if req.method == "POST" else None)
-    page.goto(f"{url}/?lang=zh")
+    page.goto(f"{url}/runs?lang=zh")
     page.locator("#btn-issue-oracle").click()
     form = page.locator("#new-run-dialog")
     summary = form.locator("#new-run-workflow-meta")
@@ -385,7 +384,7 @@ def test_workflow_advice_compares_candidates_and_keeps_manual_choice(board_serve
     expect = playwright.expect
     writes = []
     page.on("request", lambda req: writes.append(req.url) if req.method == "POST" else None)
-    page.goto(f"{url}/?lang=zh")
+    page.goto(f"{url}/runs?lang=zh")
     page.locator("#btn-issue-oracle").click()
     form = page.locator("#new-run-dialog")
     summary = form.locator("#new-run-workflow-meta")
@@ -424,406 +423,6 @@ def test_workflow_advice_compares_candidates_and_keeps_manual_choice(board_serve
     expect(choices).to_have_count(0)
     assert not writes
     page.close()
-
-
-def test_quick_ruling_drawer_clarify_approve_conflict_resync_without_opening_tabs(
-    tmp_path: Path, browser
-):
-    workspace = tmp_path / "ruling-repo"
-    workspace.mkdir()
-    store = RunStore(tmp_path / "ruling.db")
-    seed_demo_runs(store, workspace)
-
-    allow_design = threading.Event()
-    design_started = threading.Event()
-    sample_design = DesignSpec.model_validate(
-        {
-            "architecture_summary": "Generate monthly CSV invoices via a billing exporter service.",
-            "modules": [
-                {
-                    "id": "BILLING",
-                    "name": "Billing Exporter",
-                    "responsibility": "Render CSV invoice summaries",
-                    "requirement_refs": ["R1"],
-                    "target_paths": ["src/billing.py"],
-                }
-            ],
-        }
-    ).model_dump_json()
-
-    def gated_responder(messages, tools):
-        design_started.set()
-        allow_design.wait(timeout=5.0)
-        return LLMResponse(content=sample_design)
-
-    supervisor = RunSupervisor(
-        store=store,
-        workspace_root=workspace,
-        provider_builder=lambda **kwargs: MockLLMProvider(responder=gated_responder),
-    )
-    app = AriadneApp(store=store, workspace_root=workspace, supervisor=supervisor)
-    server = uvicorn.Server(
-        uvicorn.Config(
-            create_fastapi_app(app),
-            host="127.0.0.1",
-            port=0,
-            log_level="warning",
-        )
-    )
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while not server.started:
-        if time.monotonic() > deadline:
-            raise RuntimeError("uvicorn server did not start within 10s")
-        time.sleep(0.01)
-    port = server.servers[0].sockets[0].getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
-
-    try:
-        existing_tab_id = store.create_run(title="Pre-Opened Inspection Tab")
-        store.set_run_status(existing_tab_id, RunStatus.RUNNING)
-
-        clarify_id = store.create_run(title="Clarify Rate Limiter")
-        store.save_spec(
-            clarify_id,
-            GoalSpec(
-                goal="Add API rate limiting",
-                requirements=[
-                    RequirementItem(
-                        id="R1",
-                        description="Throttle excessive requests",
-                        acceptance_criteria=["429"],
-                    )
-                ],
-                open_ambiguities=[
-                    AmbiguityItem(
-                        id="A1",
-                        question="Which backend stores rate-limit counters?",
-                        impact="Persistence across restarts",
-                        options=["SQLite table", "In-memory sliding window"],
-                        blocking=True,
-                    )
-                ],
-            ),
-        )
-        store.set_run_status(clarify_id, RunStatus.AWAITING_HUMAN)
-
-        spec_id = store.create_run(
-            title="Approve Billing GoalSpec",
-            workflow_name="product_blueprint",
-            workspace_mode="spec_only",
-            task_type="blueprint",
-        )
-        store.append_event(
-            run_id=spec_id,
-            stage="graph",
-            event_type="graph.started",
-            actor="supervisor",
-            payload={"workflow": "product_blueprint"},
-        )
-        store.save_spec(
-            spec_id,
-            GoalSpec(
-                goal="Generate monthly invoice summaries",
-                requirements=[
-                    RequirementItem(
-                        id="R1",
-                        description="Export CSV invoice",
-                        acceptance_criteria=["Valid CSV"],
-                    )
-                ],
-            ),
-        )
-        store.set_run_status(spec_id, RunStatus.AWAITING_HUMAN)
-
-        plan_id = store.create_run(title="Approve Export Plan", workflow_name="product_blueprint")
-        store.append_event(
-            run_id=plan_id,
-            stage="graph",
-            event_type="graph.started",
-            actor="supervisor",
-            payload={"workflow": "product_blueprint"},
-        )
-        plan_spec = GoalSpec(
-            goal="Export audit events",
-            requirements=[
-                RequirementItem(
-                    id="R1", description="Audit CSV export", acceptance_criteria=["Contains actor"]
-                )
-            ],
-        )
-        store.save_spec(plan_id, plan_spec)
-        store.record_approval(
-            ApprovalRecord(
-                run_id=plan_id,
-                target=ApprovalTarget.GOAL_SPEC,
-                target_id=plan_spec.spec_id,
-                target_hash=plan_spec.content_hash,
-                approver="zeus",
-                decision=ApprovalDecision.APPROVED,
-            )
-        )
-        plan_design = DesignSpec.model_validate(
-            {
-                "architecture_summary": "Single audit exporter module.",
-                "modules": [
-                    {
-                        "id": "AUDIT",
-                        "name": "Audit Exporter",
-                        "responsibility": "Write audit CSV",
-                        "requirement_refs": ["R1"],
-                        "target_paths": ["src/audit.py"],
-                    }
-                ],
-            }
-        )
-        store.save_design(plan_id, plan_design)
-        store.record_approval(
-            ApprovalRecord(
-                run_id=plan_id,
-                target=ApprovalTarget.DESIGN_SPEC,
-                target_id=plan_design.design_id,
-                target_hash=plan_design.content_hash,
-                approver="zeus",
-                decision=ApprovalDecision.APPROVED,
-            )
-        )
-        plan_v1 = TaskPlan(
-            spec_id=plan_spec.spec_id,
-            spec_hash=plan_spec.content_hash,
-            tasks=[
-                TaskNode(
-                    task_id="T1",
-                    title="Implement CSV writer",
-                    objective="Write audit events to CSV",
-                    write_scope=["src/audit.py"],
-                    acceptance_checks=[
-                        AcceptanceCheck(
-                            id="rev",
-                            kind=CheckKind.INDEPENDENT_REVIEW,
-                            description="Review CSV format",
-                        )
-                    ],
-                )
-            ],
-        )
-        store.save_plan(plan_id, plan_v1)
-        store.set_run_status(plan_id, RunStatus.AWAITING_HUMAN)
-
-        page = browser.new_page(viewport={"width": 1440, "height": 900})
-        expect = playwright.expect
-        page.goto(f"{url}/")
-
-        page.locator(f".oracle-card[data-run-id='{existing_tab_id}'] .oracle-card-trigger").click()
-        expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(1)
-        page.locator("#nav-oracle-board").click()
-        expect(page.locator("body")).to_have_attribute("data-surface", "board")
-
-        clarify_cta = page.locator(f"[data-quick-rule='{clarify_id}']")
-        expect(clarify_cta).to_contain_text("Answer in Drawer")
-        clarify_cta.click()
-
-        drawer = page.locator("#quick-ruling-drawer")
-        expect(drawer).to_be_visible()
-        expect(drawer).to_have_attribute("data-run-id", clarify_id)
-        expect(page.locator("body")).to_have_attribute("data-surface", "board")
-        expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(1)
-
-        drawer.get_by_role("button", name="SQLite table", exact=True).click()
-        with page.expect_response(f"{url}/api/runs/{clarify_id}/command") as clarify_res:
-            drawer.locator("#btn-clarify-submit").click()
-        assert clarify_res.value.status == 200
-        expect(drawer).to_be_hidden()
-        assert store.get_run(clarify_id)["spec"].version == 2
-        expect(page.locator(f"[data-quick-rule='{clarify_id}']")).to_contain_text("Review Spec")
-        expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(1)
-
-        spec_cta = page.locator(f"[data-quick-rule='{spec_id}']")
-        expect(spec_cta).to_contain_text("Review Spec")
-        spec_cta.click()
-        expect(drawer).to_be_visible()
-        expect(drawer.locator("[data-review-action='approve_spec']")).to_be_visible()
-        with page.expect_response(f"{url}/api/runs/{spec_id}/command") as spec_res:
-            drawer.locator("[data-approve='approve_spec']").click()
-        assert spec_res.value.status == 200
-        expect(drawer).to_be_hidden()
-        assert design_started.wait(timeout=5.0)
-        expect(
-            page.locator(f"[data-column='agent'] .oracle-card[data-run-id='{spec_id}']")
-        ).to_be_visible()
-        expect(
-            page.locator(f"[data-column='human'] .oracle-card[data-run-id='{spec_id}']")
-        ).to_have_count(0)
-        expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(1)
-        expect(
-            page.locator(f"#open-tabs .ariadne-tab[data-run-id='{existing_tab_id}']")
-        ).to_be_visible()
-        allow_design.set()
-
-        plan_cta = page.locator(f"[data-quick-rule='{plan_id}']")
-        expect(plan_cta).to_contain_text("Approve Plan")
-        plan_cta.click()
-        expect(drawer).to_be_visible()
-        expect(drawer.get_by_role("heading", name="Task plan · v1")).to_be_visible()
-
-        plan_v2 = plan_v1.model_copy(
-            update={
-                "version": 2,
-                "tasks": [plan_v1.tasks[0].model_copy(update={"title": "Implement CSV writer v2"})],
-            }
-        )
-
-        def bump_before_approve(route):
-            store.save_plan(plan_id, plan_v2)
-            route.continue_()
-
-        page.route(f"{url}/api/runs/{plan_id}/command", bump_before_approve, times=1)
-        with page.expect_response(f"{url}/api/runs/{plan_id}/command") as stale_res:
-            drawer.locator("[data-approve='approve_plan']").click()
-        assert stale_res.value.status == 409
-        expect(drawer).to_be_visible()
-        expect(drawer.locator("#quick-drawer-notice")).to_contain_text("review and retry")
-        expect(drawer.get_by_role("heading", name="Task plan · v2")).to_be_visible()
-
-        with page.expect_response(f"{url}/api/runs/{plan_id}/command") as fresh_res:
-            drawer.locator("[data-approve='approve_plan']").click()
-        assert fresh_res.value.status == 200
-        expect(drawer).to_be_hidden()
-        expect(
-            page.locator(f"[data-column='done'] .oracle-card[data-run-id='{plan_id}']")
-        ).to_be_visible()
-        expect(
-            page.locator(f"[data-column='human'] .oracle-card[data-run-id='{plan_id}']")
-        ).to_have_count(0)
-        expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(1)
-        page.close()
-    finally:
-        allow_design.set()
-        server.should_exit = True
-        thread.join(timeout=10.0)
-        supervisor.shutdown()
-
-
-def test_quick_ruling_drawer_blocker_resolution_and_open_cockpit_escape_hatch(
-    board_server, browser
-):
-    store, _, url = board_server
-    blocked_id = "run-campus-waitlist"
-
-    escape_id = store.create_run(title="Inspect Full Spec In Cockpit")
-    store.save_spec(
-        escape_id,
-        GoalSpec(
-            goal="Verify cockpit escape hatch",
-            requirements=[
-                RequirementItem(id="R1", description="Open L2 tab", acceptance_criteria=["Works"])
-            ],
-        ),
-    )
-    store.set_run_status(escape_id, RunStatus.AWAITING_HUMAN)
-
-    page = browser.new_page(viewport={"width": 1440, "height": 900})
-    expect = playwright.expect
-    page.goto(f"{url}/")
-
-    blocker_cta = page.locator(f"[data-quick-rule='{blocked_id}']")
-    expect(blocker_cta).to_contain_text("Resolve Blocker")
-    blocker_cta.click()
-
-    drawer = page.locator("#quick-ruling-drawer")
-    expect(drawer).to_be_visible()
-    expect(drawer.locator("#quick-drawer-blocker")).to_be_visible()
-    with page.expect_response(f"{url}/api/runs/{blocked_id}/command") as retry_res:
-        drawer.locator("#btn-drawer-blocker-retry").click()
-    assert retry_res.value.status == 200
-    expect(drawer).to_be_hidden()
-    expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(0)
-
-    page.locator(f"[data-quick-rule='{escape_id}']").click()
-    expect(drawer).to_be_visible()
-    drawer.locator("#btn-drawer-open-cockpit").click()
-    expect(drawer).to_have_count(0)
-    expect(page.locator("body")).to_have_attribute("data-surface", "oracle")
-    expect(page.locator(f"#open-tabs .ariadne-tab[data-run-id='{escape_id}']")).to_have_attribute(
-        "data-active", "true"
-    )
-    page.close()
-
-
-def test_stale_drawer_response_keeps_other_drawer_open_and_preserves_tabs_past_limit(
-    board_server, browser
-):
-    store, _, url = board_server
-    first_id = "run-campus-waitlist"
-    other_id = store.create_run(run_id="other-paused", title="Other Paused Oracle")
-    store.set_run_status(other_id, RunStatus.PAUSED)
-
-    page = browser.new_page(viewport={"width": 1440, "height": 900})
-    expect = playwright.expect
-    page.goto(f"{url}/")
-
-    drawer = page.locator("#quick-ruling-drawer")
-    page.locator(f"[data-quick-rule='{first_id}']").click()
-    expect(drawer).to_have_attribute("data-run-id", first_id)
-
-    held = []
-    page.route(
-        f"**/api/runs/{first_id}/command",
-        lambda route: held.append((route, route.fetch())),
-    )
-    drawer.locator("#btn-drawer-blocker-retry").click()
-    for _ in range(100):
-        if held:
-            break
-        page.wait_for_timeout(25)
-    assert held
-
-    page.keyboard.press("Escape")
-    expect(drawer).to_have_count(0)
-    page.locator(f"[data-quick-rule='{other_id}']").click()
-    expect(drawer).to_have_attribute("data-run-id", other_id)
-
-    route, response = held[0]
-    route.fulfill(response=response)
-    page.wait_for_timeout(750)
-    expect(drawer).to_be_visible()
-    expect(drawer).to_have_attribute("data-run-id", other_id)
-    page.close()
-
-    keep_id = store.create_run(run_id="keep-older-tab", title="Older Open Tab")
-    p2 = browser.new_page(viewport={"width": 1440, "height": 900})
-
-    def load_board(navigate):
-        # Cold start needs both snapshots, including the workspace counts for the full board.
-        with (
-            p2.expect_response(f"{url}/api/runs?include_archived=true&limit=200") as runs,
-            p2.expect_response(f"{url}/api/workspaces") as workspaces,
-        ):
-            navigate()
-        assert runs.value.ok
-        assert workspaces.value.ok
-
-    load_board(lambda: p2.goto(f"{url}/"))
-    p2.locator(f".oracle-card[data-run-id='{keep_id}'] .oracle-card-trigger").click()
-    tab = p2.locator(f"#open-tabs [data-run-id='{keep_id}']")
-    expect(tab).to_be_visible()
-    store.set_run_status(keep_id, RunStatus.PAUSED)
-    p2.locator("#nav-oracle-board").click()
-
-    for idx in range(52):
-        store.create_run(title=f"Newer run {idx}", run_id=f"newer-{idx}")
-    expect(p2.locator(".oracle-card[data-run-id='newer-51']")).to_be_visible()
-    expect(p2.locator(f"[data-quick-rule='{keep_id}']")).to_be_visible()
-
-    for idx in range(52, 205):
-        store.create_run(title=f"Newer run {idx}", run_id=f"newer-{idx}")
-    load_board(p2.reload)
-    expect(p2.locator(".oracle-card[data-run-id='newer-204']")).to_be_visible()
-    expect(tab).to_be_visible()
-    stored = p2.evaluate('JSON.parse(localStorage.getItem("olympus-open-tabs"))')
-    assert keep_id in stored
-    p2.close()
 
 
 def test_clarify_panel_hides_after_spec_approval_even_with_unanswered_non_blocking_ambiguity(
@@ -961,12 +560,6 @@ def test_clarify_panel_hides_after_spec_approval_even_with_unanswered_non_blocki
     expect(page.locator('#hitl-banner[data-kind="review_delivery"]')).to_be_visible()
     expect(page.locator("#clarify-panel")).to_be_hidden()
 
-    page.goto(f"{url}/")
-    page.locator(f"[data-quick-rule='{run_id}']").click()
-    drawer = page.locator("#quick-ruling-drawer")
-    expect(drawer).to_be_visible()
-    expect(drawer.locator("#clarify-panel")).to_have_count(0)
-    expect(drawer.locator("#btn-clarify-submit")).to_have_count(0)
     page.close()
 
 
@@ -996,7 +589,6 @@ def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(
         )
         return run_id
 
-    drawer_run_id = _seed_paused_craft("run-pstack-craft-drawer", "Pstack Craft Drawer Clarify")
     cockpit_run_id = _seed_paused_craft("run-pstack-craft-cockpit", "Pstack Craft Cockpit Clarify")
 
     resumed = []
@@ -1004,38 +596,13 @@ def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(
     def advance_fixture(supervisor, run_id, *, sync=False):
         # Exercise the command and projection with deterministic worker timing.
         resumed.append(run_id)
-        if run_id == drawer_run_id:
-            supervisor.store.set_run_status(run_id, RunStatus.FAILED)
         return {"run_id": run_id}
 
     monkeypatch.setattr(RunSupervisor, "resume_run", advance_fixture)
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     expect = playwright.expect
 
-    # 1. Quick Ruling Drawer on Oracle Board must show and submit the clarify form.
-    page.goto(f"{url}/")
-    page.locator(f"[data-quick-rule='{drawer_run_id}']").click()
-    drawer = page.locator("#quick-ruling-drawer")
-    expect(drawer).to_be_visible()
-    expect(drawer.locator("#clarify-panel")).to_be_visible()
-    expect(drawer.locator("#btn-clarify-submit")).to_be_visible()
-    drawer.locator("#clarify-note-input").fill("Drawer note: integers only")
-    with page.expect_response(f"{url}/api/runs/{drawer_run_id}/command") as drawer_command:
-        drawer.locator("#btn-clarify-submit").click()
-    assert drawer_command.value.status == 200
-    expect(page.locator(f".oracle-card[data-run-id='{drawer_run_id}']")).to_contain_text("Failed")
-    expect(drawer.locator("#clarify-notes")).to_contain_text("Drawer note: integers only")
-    expect(page.get_by_text("Clarification answers recorded", exact=True)).to_be_visible()
-
-    drawer_events = [
-        ev
-        for ev in store.list_events(drawer_run_id)
-        if ev.event_type == "craft.clarification_recorded"
-    ]
-    assert len(drawer_events) == 1
-    assert drawer_events[0].payload["note"] == "Drawer note: integers only"
-
-    # 2. Main Cockpit detail view must also render the clarify form and persist submitted note.
+    # 1. Main Cockpit detail view must render the clarify form and persist submitted note.
     page.goto(f"{url}/?run={cockpit_run_id}#topology")
     expect(page.locator("#clarify-panel")).to_be_visible()
     page.locator("#clarify-note-input").fill("Support integers only")
@@ -1043,7 +610,7 @@ def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(
         page.locator("#btn-clarify-submit").click()
     assert cockpit_command.value.status == 200
     expect(page.locator("#clarify-notes")).to_contain_text("Support integers only")
-    assert resumed == [drawer_run_id, cockpit_run_id]
+    assert resumed == [cockpit_run_id]
 
     cockpit_events = [
         ev

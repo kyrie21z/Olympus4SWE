@@ -1537,7 +1537,7 @@ def test_board_compares_only_selected_runs_and_opens_recorded_evidence(workbench
         conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", ("completed", second))
 
     page = browser.new_page(viewport={"width": 1500, "height": 900})
-    page.goto(f"{url}/?lang=en")
+    page.goto(f"{url}/runs?lang=en")
     expect = playwright.expect
     board = page.locator("#oracle-board")
     reads, writes = [], []
@@ -3986,57 +3986,40 @@ def test_oracle_board_landing_columns_mode_filters_and_deep_link(workbench, brow
 
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     expect = playwright.expect
-    page.goto(f"{url}/")
+    page.goto(f"{url}/runs")
 
-    # Lands on L1 Oracle Board with 3 Ball-in-Court columns and data-god attributes.
-    expect(page.locator("body")).to_have_attribute("data-surface", "board")
-    expect(page.get_by_role("heading", name="Oracle Board", exact=True)).to_be_visible()
+    # /runs renders the secondary runs index with mode filters, archive toggle, and deep-link.
+    expect(page.locator("body")).to_have_attribute("data-surface", "runs")
+    expect(page.locator("#oracle-board")).to_be_visible()
 
-    human_col = page.locator("[data-column='human']")
-    agent_col = page.locator("[data-column='agent']")
-    done_col = page.locator("[data-column='done']")
-
-    expect(human_col.locator(f".oracle-card[data-run-id='{human_id}']")).to_have_attribute(
-        "data-god", "prometheus"
-    )
-    expect(agent_col.locator(f".oracle-card[data-run-id='{agent_id}']")).to_be_visible()
-    expect(done_col.locator(f".oracle-card[data-run-id='{done_id}']")).to_have_attribute(
-        "data-god", "athena"
-    )
+    expect(page.locator(f".oracle-card[data-run-id='{human_id}']")).to_be_visible()
+    expect(page.locator(f".oracle-card[data-run-id='{agent_id}']")).to_be_visible()
+    expect(page.locator(f".oracle-card[data-run-id='{done_id}']")).to_be_visible()
     expect(page.locator(f".oracle-card[data-run-id='{archived_id}']")).to_have_count(0)
 
-    # Sidebar pending-ruling badge reflects live human-held count.
-    pending_count = httpx.get(f"{url}/api/runs").json()["pending_ruling_total"]
-    assert pending_count >= 1
-    expect(page.locator("#nav-pending-badge")).to_have_text(str(pending_count))
-
-    # Mode filter pills filter across columns.
+    # Mode filter pills filter runs in place.
     page.locator("[data-mode-filter='greenfield']").click()
-    expect(human_col.locator(f".oracle-card[data-run-id='{human_id}']")).to_be_visible()
-    expect(agent_col.locator(f".oracle-card[data-run-id='{agent_id}']")).to_have_count(0)
-    expect(done_col.locator(f".oracle-card[data-run-id='{done_id}']")).to_have_count(0)
+    expect(page.locator(f".oracle-card[data-run-id='{human_id}']")).to_be_visible()
+    expect(page.locator(f".oracle-card[data-run-id='{agent_id}']")).to_have_count(0)
+    expect(page.locator(f".oracle-card[data-run-id='{done_id}']")).to_have_count(0)
 
     page.locator("[data-mode-filter='spec_only']").click()
-    expect(done_col.locator(f".oracle-card[data-run-id='{done_id}']")).to_be_visible()
-    expect(human_col.locator(f".oracle-card[data-run-id='{human_id}']")).to_have_count(0)
+    expect(page.locator(f".oracle-card[data-run-id='{done_id}']")).to_be_visible()
+    expect(page.locator(f".oracle-card[data-run-id='{human_id}']")).to_have_count(0)
 
     page.locator("[data-mode-filter='all']").click()
-    expect(human_col.locator(f".oracle-card[data-run-id='{human_id}']")).to_be_visible()
+    expect(page.locator(f".oracle-card[data-run-id='{human_id}']")).to_be_visible()
 
-    # Archive toggle surfaces cancelled/completed history and returns cleanly to active board.
+    # Archive toggle surfaces cancelled/completed history and returns cleanly to active runs.
     page.locator("#nav-archive").click()
-    expect(page.locator("#oracle-board-archive")).to_be_visible()
     expect(page.locator(f".oracle-card[data-run-id='{archived_id}']")).to_be_visible()
-    page.locator("#nav-oracle-board").click()
-    expect(page.locator("#oracle-board-columns")).to_be_visible()
+    page.locator("#nav-archive").click()
+    expect(page.locator(f".oracle-card[data-run-id='{human_id}']")).to_be_visible()
 
-    # Legacy deep link (?run=<id>#design) lands directly in L2 Ariadne Cockpit with tab open.
+    # Legacy deep link (?run=<id>#design) lands directly in L2 Ariadne Detail Page.
     page.goto(f"{url}/?run={demo_id}#design")
     expect(page.locator("body")).to_have_attribute("data-surface", "oracle")
     expect(page.locator("#view-design")).to_be_visible()
-    expect(page.locator(f"#open-tabs .ariadne-tab[data-run-id='{demo_id}']")).to_have_attribute(
-        "data-active", "true"
-    )
     page.close()
 
 
@@ -4060,16 +4043,15 @@ def test_workspace_register_unregister_and_switching_preserves_cross_project_tab
 
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     expect = playwright.expect
-    page.goto(f"{url}/")
+    page.goto(f"{url}/runs")
 
-    # Open a Workspace 1 Oracle as an L2 Ariadne tab, then return to Oracle Board.
+    # Open a Workspace 1 run as an L2 Ariadne page, then return to /runs.
     page.locator(f".oracle-card[data-run-id='{ws1_run}'] .oracle-card-trigger").click()
     expect(page.locator("body")).to_have_attribute("data-surface", "oracle")
-    expect(page.locator(f"#open-tabs .ariadne-tab[data-run-id='{ws1_run}']")).to_be_visible()
     page.locator("#nav-oracle-board").click()
-    expect(page.locator("body")).to_have_attribute("data-surface", "board")
+    expect(page.locator("body")).to_have_attribute("data-surface", "runs")
 
-    # Open Workspace Manager via sidebar and test invalid path rejection first.
+    # Open Workspace Manager and test invalid path rejection first.
     page.locator("#nav-workspaces").click()
     dialog = page.locator("#workspace-manager-dialog")
     expect(dialog).to_be_visible()
@@ -4100,12 +4082,6 @@ def test_workspace_register_unregister_and_switching_preserves_cross_project_tab
     expect(page.locator(f".oracle-card[data-run-id='{ws2_run}']")).to_be_visible()
     expect(page.locator(f".oracle-card[data-run-id='{ws1_run}']")).to_have_count(0)
 
-    # Invariant: switching Workspace NEVER closes already-open cross-project Ariadne tabs
-    # and surfaces the tab's workspace badge for disambiguation.
-    cross_tab = page.locator(f"#open-tabs .ariadne-tab[data-run-id='{ws1_run}']")
-    expect(cross_tab).to_be_visible()
-    expect(cross_tab.locator(".ariadne-tab-workspace")).to_have_text(default_ws["name"])
-
     # Unregister voice-cli via Workspace Manager: resets filter to All Projects, keeps disk files.
     page.locator("#nav-workspaces").click()
     expect(dialog).to_be_visible()
@@ -4116,95 +4092,4 @@ def test_workspace_register_unregister_and_switching_preserves_cross_project_tab
     assert second_repo.is_dir() and marker_file.read_text(encoding="utf-8") == "# voice-cli\n"
     expect(page.locator("#workspace-switcher")).to_have_value("")
     expect(page.locator(f".oracle-card[data-run-id='{ws1_run}']")).to_be_visible()
-    page.close()
-
-
-def test_open_and_close_ariadne_tabs_persist_without_deleting_runs(workbench, browser):
-    store, demo_id, url = workbench
-    extra_id = store.create_run(title="Keep On Board After Close")
-
-    page = browser.new_page(viewport={"width": 1440, "height": 900})
-    expect = playwright.expect
-    page.goto(f"{url}/")
-
-    # Seed a stale ID in localStorage alongside opening a real card.
-    page.evaluate(
-        "() => localStorage.setItem('olympus-open-tabs', JSON.stringify(['run-stale-gone']))"
-    )
-    page.reload()
-    expect(page.locator("#open-tabs .ariadne-tab[data-run-id='run-stale-gone']")).to_have_count(0)
-
-    # Open card from Oracle Board -> appears in Open Ariadne Tabs and persists across reload.
-    page.locator(f".oracle-card[data-run-id='{extra_id}'] .oracle-card-trigger").click()
-    expect(page.locator("body")).to_have_attribute("data-surface", "oracle")
-    expect(page.locator(f"#open-tabs .ariadne-tab[data-run-id='{extra_id}']")).to_be_visible()
-    stored = page.evaluate("() => JSON.parse(localStorage.getItem('olympus-open-tabs') || '[]')")
-    assert extra_id in stored
-
-    # Open a second tab, reload to verify persistence of both tabs.
-    page.locator("#nav-oracle-board").click()
-    page.locator(f".oracle-card[data-run-id='{demo_id}'] .oracle-card-trigger").click()
-    expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(2)
-    page.reload()
-    expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(2)
-
-    # Close both tabs with × -> returns to Oracle Board and never deletes backend runs.
-    page.locator(f"[data-close-tab='{demo_id}']").click()
-    expect(page.locator(f"#open-tabs .ariadne-tab[data-run-id='{demo_id}']")).to_have_count(0)
-    expect(page.locator("body")).to_have_attribute("data-surface", "oracle")
-
-    page.locator(f"[data-close-tab='{extra_id}']").click()
-    expect(page.locator("#open-tabs .ariadne-tab")).to_have_count(0)
-    expect(page.locator("body")).to_have_attribute("data-surface", "board")
-    expect(page.locator(f".oracle-card[data-run-id='{extra_id}']")).to_be_visible()
-    expect(page.locator(f".oracle-card[data-run-id='{demo_id}']")).to_be_visible()
-    assert store.get_run(extra_id)["run_id"] == extra_id
-    page.close()
-
-
-def test_live_board_sse_updates_pending_ruling_badge_while_on_l2_tab(workbench, browser):
-    store, demo_id, url = workbench
-    watcher_id = store.create_run(title="Background In-Flight Oracle")
-    store.set_run_status(watcher_id, RunStatus.RUNNING)
-
-    page = browser.new_page(viewport={"width": 1440, "height": 900})
-    expect = playwright.expect
-    page.goto(f"{url}/?run={demo_id}")
-    expect(page.locator("body")).to_have_attribute("data-surface", "oracle")
-
-    initial_pending = httpx.get(f"{url}/api/runs").json()["pending_ruling_total"]
-    if initial_pending > 0:
-        expect(page.locator("#nav-pending-badge")).to_have_text(str(initial_pending))
-    else:
-        expect(page.locator("#nav-pending-badge")).to_have_count(0)
-
-    # Transition the other Oracle to ball_holder="human" while staying on demo_id's L2 tab.
-    store.save_spec(
-        watcher_id,
-        GoalSpec(
-            goal="Need human ruling",
-            requirements=[
-                RequirementItem(id="R1", description="Clarify target", acceptance_criteria=["Done"])
-            ],
-            open_ambiguities=[
-                AmbiguityItem(
-                    id="AMB-1",
-                    question="Which branch is the base?",
-                    impact="Worktree target",
-                    blocking=True,
-                )
-            ],
-        ),
-    )
-    store.set_run_status(watcher_id, RunStatus.AWAITING_HUMAN)
-
-    # Sidebar Oracle Board pending badge updates live via /api/board/stream without leaving L2.
-    expect(page.locator("#nav-pending-badge")).to_have_text(str(initial_pending + 1))
-    expect(page.locator("body")).to_have_attribute("data-surface", "oracle")
-
-    # Switching back to Oracle Board immediately shows the Oracle in Awaiting Your Ruling.
-    page.locator("#nav-oracle-board").click()
-    card = page.locator(f"[data-column='human'] .oracle-card[data-run-id='{watcher_id}']")
-    expect(card).to_be_visible()
-    expect(card).to_have_attribute("data-god", "prometheus")
     page.close()

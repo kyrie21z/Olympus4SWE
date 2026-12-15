@@ -87,7 +87,7 @@ def test_default_locale_is_english_and_toggle_persists(locale_server, browser) -
 
     # First visit: no stored choice, no ?lang= — the console renders English.
     expect(page.locator("html")).to_have_attribute("lang", "en")
-    expect(page.locator(".board-title")).to_have_text("Oracle Board")
+    expect(page.locator(".zeus-title")).to_have_text("Zeus · Command")
     toggle = page.locator("#locale-toggle")
     expect(toggle).to_have_attribute("data-locale", "en")
     expect(toggle).to_have_text("EN")
@@ -95,14 +95,14 @@ def test_default_locale_is_english_and_toggle_persists(locale_server, browser) -
     toggle.click()
 
     expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
-    expect(page.locator(".board-title")).to_have_text("Oracle 看板")
+    expect(page.locator(".zeus-title")).to_have_text("Zeus · 主控对话")
     expect(toggle).to_have_attribute("data-locale", "zh")
     assert page.evaluate("() => localStorage.getItem('olympus-locale')") == "zh"
 
     # The choice survives a reload.
     page.reload()
     expect(page.locator("html")).to_have_attribute("lang", "zh-CN")
-    expect(page.locator(".board-title")).to_have_text("Oracle 看板")
+    expect(page.locator(".zeus-title")).to_have_text("Zeus · 主控对话")
     expect(page.locator("#locale-toggle")).to_have_text("中")
     page.close()
 
@@ -117,6 +117,6 @@ def test_lang_query_overrides_stored_locale(locale_server, browser) -> None:
     page.goto(f"{url}/?lang=en")
 
     expect(page.locator("html")).to_have_attribute("lang", "en")
-    expect(page.locator(".board-title")).to_have_text("Oracle Board")
+    expect(page.locator(".zeus-title")).to_have_text("Zeus · Command")
     expect(page.locator("#locale-toggle")).to_have_text("EN")
     page.close()

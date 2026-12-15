@@ -12,6 +12,7 @@ export function eventLink(runId: string | null, sequence: number): string | unde
   if (url.protocol !== "http:" && url.protocol !== "https:") return;
   url.username = "";
   url.password = "";
+  url.pathname = "/";
   url.search = "";
   url.searchParams.set("run", runId);
   url.searchParams.set("event", String(sequence));

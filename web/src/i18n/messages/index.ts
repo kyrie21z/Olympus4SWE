@@ -11,6 +11,7 @@ import { EN as runtimeEN, ZH as runtimeZH } from "./runtime";
 import { EN as specEN, ZH as specZH } from "./spec";
 import { EN as topologyEN, ZH as topologyZH } from "./topology";
 import { EN as viewsEN, ZH as viewsZH } from "./views";
+import { EN as zeusEN, ZH as zeusZH } from "./zeus";
 
 /** Source copy -> translation. Missing keys fall back to the source copy itself. */
 export const MESSAGES: Record<Locale, Record<string, string>> = {
@@ -26,6 +27,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     ...viewsEN,
     ...graphEN,
     ...runtimeEN,
+    ...zeusEN,
   },
   zh: {
     ...commonZH,
@@ -39,6 +41,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     ...viewsZH,
     ...graphZH,
     ...runtimeZH,
+    ...zeusZH,
   },
 };
 

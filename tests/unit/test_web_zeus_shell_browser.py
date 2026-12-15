@@ -1,0 +1,616 @@
+"""Playwright E2E tests for Phase 2 Zeus-first L1 Workspace, Escalations, Nyx Drawer, and /runs."""
+
+from __future__ import annotations
+
+import importlib
+import os
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+
+from olympus.core.contracts import (
+    AcceptanceCheck,
+    CheckKind,
+    DelegationRecord,
+    GoalSpec,
+    ProjectRecord,
+    RequirementItem,
+    RunStatus,
+    TaskNode,
+    TaskPlan,
+    TaskStatus,
+)
+from olympus.core.global_contracts import EscalationPacket, SymmetricOption
+from olympus.core.global_store import GlobalStore
+from olympus.core.store import RunStore
+from olympus.memory.contracts import DreamReport, MemoryVerificationReport
+from olympus.memory.dream import persist_dream_report
+from olympus.memory.vault import NyxVault
+from olympus.providers.types import LLMResponse, MockLLMProvider, UsageStats
+from olympus.session.zeus import ZeusConfig, ZeusEscalationResumeResult, ZeusService
+from olympus.web.server import AriadneApp, create_fastapi_app
+
+playwright = (
+    importlib.import_module("playwright.sync_api")
+    if os.environ.get("OLYMPUS_REQUIRE_BROWSER_TESTS") == "1"
+    else pytest.importorskip("playwright.sync_api")
+)
+
+
+def _start_server(
+    tmp_path: Path,
+    *,
+    zeus_service_factory: Callable[..., Any] | None = None,
+):
+    repo = tmp_path / "workspace"
+    repo.mkdir(parents=True, exist_ok=True)
+    olympus_home = tmp_path / "olympus-home"
+    store = RunStore(repo / ".olympus" / "state.db")
+    app = AriadneApp(
+        store=store,
+        workspace_root=repo,
+        olympus_home=olympus_home,
+        zeus_service_factory=zeus_service_factory,
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(
+            create_fastapi_app(app),
+            host="127.0.0.1",
+            port=0,
+            log_level="warning",
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("uvicorn server did not start within 10s")
+        time.sleep(0.01)
+    assert server.servers
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return {
+        "app": app,
+        "store": store,
+        "repo": repo,
+        "olympus_home": olympus_home,
+        "url": f"http://127.0.0.1:{port}",
+        "server": server,
+        "thread": thread,
+    }
+
+
+def _stop_server(ctx: dict[str, Any]) -> None:
+    ctx["server"].should_exit = True
+    ctx["thread"].join(timeout=10.0)
+
+
+@pytest.fixture
+def browser():
+    with playwright.sync_playwright() as runtime:
+        chrome_path = os.environ.get("CHROME_PATH")
+        if chrome_path:
+            launched = runtime.chromium.launch(executable_path=chrome_path)
+        else:
+            try:
+                launched = runtime.chromium.launch()
+            except playwright.Error:
+                if os.environ.get("OLYMPUS_REQUIRE_BROWSER_TESTS") == "1":
+                    raise
+                existing = sorted(
+                    Path.home().glob(".cache/ms-playwright/chromium-*/chrome-linux*/chrome")
+                )
+                if not existing:
+                    raise
+                launched = runtime.chromium.launch(executable_path=str(existing[-1]))
+        try:
+            yield launched
+        finally:
+            launched.close()
+
+
+def _seed_ariadne_run(store: RunStore, run_id: str, title: str) -> str:
+    store.create_run(run_id=run_id, title=title, workflow_name="full_sdlc_tdd")
+    goal = GoalSpec(
+        goal=title,
+        requirements=[
+            RequirementItem(
+                id="R1",
+                description="Expose typed Zeus stream and Ariadne L2 drilldown",
+                acceptance_criteria=["Topology renders cleanly"],
+            )
+        ],
+    )
+    store.save_spec(run_id, goal)
+    plan = TaskPlan(
+        spec_id=goal.spec_id,
+        spec_hash=goal.content_hash,
+        tasks=[
+            TaskNode(
+                task_id="T01",
+                title="Implement Zeus Web Shell",
+                objective="Wire L1 Zeus workspace and L2 Ariadne drilldown",
+                requirement_refs=["R1"],
+                write_scope=["web/src/App.tsx"],
+                status=TaskStatus.RUNNING,
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id="CHK-1",
+                        kind=CheckKind.INDEPENDENT_REVIEW,
+                        description="Verify topology link",
+                    )
+                ],
+            )
+        ],
+    )
+    store.save_plan(run_id, plan)
+    store.set_run_status(run_id, RunStatus.RUNNING)
+    return run_id
+
+
+def test_zeus_l1_minimal_workspace_engine_pill_and_stream_isolation(
+    tmp_path: Path, browser
+) -> None:
+    ctx = _start_server(tmp_path)
+    try:
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+
+        seen_urls: list[str] = []
+        page.on("request", lambda req: seen_urls.append(req.url))
+
+        page.goto(f"{url}/")
+
+        expect(page.locator("body")).to_have_attribute("data-surface", "zeus")
+        expect(page.locator("#zeus-shell")).to_be_visible()
+        expect(page.locator(".zeus-title")).to_have_text("Zeus · Command")
+        expect(page.locator("#zeus-live-capsule")).to_contain_text("0 running · 0 awaiting ruling")
+        expect(page.locator("#zeus-sidebar")).to_be_visible()
+        expect(page.locator("#zeus-composer-input")).to_be_visible()
+
+        # Zero legacy PantheonDock or 3-column OracleBoard on L1 home.
+        expect(page.locator("#pantheon-dock")).to_have_count(0)
+        expect(page.locator("#oracle-board")).to_have_count(0)
+        expect(page.locator("#oracle-board-columns")).to_have_count(0)
+
+        # Engine/Budget pill popover opens and renders external drivers + budget summary.
+        page.locator("#zeus-engine-pill").click()
+        popover = page.locator("#zeus-engine-popover")
+        expect(popover).to_be_visible()
+        expect(popover).to_contain_text("pi")
+        expect(popover).to_contain_text("opencode")
+        expect(popover).to_contain_text("0 / 0")
+        page.keyboard.press("Escape")
+        expect(popover).to_have_count(0)
+
+        # L1 Zeus must never connect /api/board/stream or /api/runs/<id>/stream.
+        assert not any("/api/board/stream" in u for u in seen_urls)
+        assert not any("/api/runs/" in u and "/stream" in u for u in seen_urls)
+
+        # Mobile 375px viewport: sidebar collapses cleanly and composer fits with zero overflow.
+        page.set_viewport_size({"width": 375, "height": 812})
+        page.locator("#zeus-sidebar-toggle").click()
+        expect(page.locator("#zeus-shell")).to_have_attribute("data-sidebar", "closed")
+        assert page.locator("#zeus-composer").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_zeus_message_sse_delegation_capsule_l2_drilldown_and_back(
+    tmp_path: Path, browser
+) -> None:
+    run_id = "run-zeus-drill-01"
+
+    def factory(*, olympus_home: Path, record_only: bool = False, **_kwargs: Any) -> ZeusService:
+        provider = MockLLMProvider(
+            responses=[
+                LLMResponse(
+                    content="Dispatched Olympus4SWE delegation to Hermes.",
+                    usage=UsageStats(input_tokens=12, output_tokens=8),
+                )
+            ]
+        )
+        svc = ZeusService(
+            provider=provider,
+            config=ZeusConfig(olympus_home=olympus_home, record_only=record_only),
+        )
+        orig_send = svc.send_message
+
+        def wrapped_send(user_message: str, *, thread_id: str | None = None, **send_kwargs: Any):
+            result = orig_send(user_message, thread_id=thread_id, **send_kwargs)
+            gstore = GlobalStore(olympus_home / "global.db")
+            target_tid = result.thread.thread_id
+            proj = gstore.find_project("olympus4swe")
+            msg = gstore.append_zeus_message(
+                thread_id=target_tid,
+                role="assistant",
+                content="Delegated to Olympus4SWE after recalling Nyx preferences.",
+                tool_trace=[
+                    {"name": "recall_memory", "arguments": {"query": "zeus frontend"}},
+                    {"name": "delegate_to_project", "arguments": {"project_slug": "olympus4swe"}},
+                ],
+            )
+            gstore.create_delegation(
+                DelegationRecord(
+                    zeus_thread_id=target_tid,
+                    zeus_message_id=msg.message_id,
+                    project_id=proj.project_id if proj else None,
+                    kind="project_hermes",
+                    objective="Wire L1 Zeus minimal workspace",
+                    status="running",
+                    dispatched_run_ids=[run_id],
+                    summary="Hermes dispatched Ariadne run",
+                )
+            )
+            return result
+
+        svc.send_message = wrapped_send  # type: ignore[method-assign]
+        return svc
+
+    ctx = _start_server(tmp_path, zeus_service_factory=factory)
+    try:
+        _seed_ariadne_run(ctx["store"], run_id, "Zeus Web Drilldown Run")
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        gstore.create_project(
+            ProjectRecord(
+                slug="olympus4swe",
+                name="Olympus4SWE",
+                root_path=str(ctx["repo"]),
+                state_dir=str(ctx["repo"] / ".olympus"),
+                context_path=str(ctx["olympus_home"] / "context" / "projects" / "olympus4swe.md"),
+            )
+        )
+
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{url}/")
+
+        # Click project in sidebar to insert @olympus4swe mention, then send message.
+        page.locator("[data-project-slug='olympus4swe']").click()
+        composer = page.locator("#zeus-composer-input")
+        expect(composer).to_have_value("@olympus4swe ")
+        composer.fill("@olympus4swe Wire the Zeus frontend workspace")
+        page.locator("#zeus-composer-send").click()
+
+        # Assistant reply + tool summary + Nyx provenance + Delegation capsule stream via SSE.
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Delegated to Olympus4SWE after recalling Nyx preferences.",
+            timeout=10_000,
+        )
+        expect(page.locator(".zeus-tool-summary").first).to_be_visible()
+        expect(page.locator(".zeus-nyx-provenance").first).to_be_visible()
+        capsule = page.locator(".zeus-delegation-capsule").first
+        expect(capsule).to_be_visible()
+        expect(capsule).to_contain_text(run_id)
+
+        # Drill down to L2 Ariadne Topology view.
+        capsule.get_by_role("button", name="Inspect Topology ↗").click()
+        expect(page.locator("body")).to_have_attribute("data-surface", "oracle")
+        expect(page.locator("#ariadne-run-detail")).to_be_visible()
+        expect(page.locator("#view-topology")).to_be_visible()
+        assert f"/runs/{run_id}/topology" in page.url
+
+        # Return cleanly to L1 Zeus via breadcrumb button.
+        page.locator("#btn-back-zeus").click()
+        expect(page.locator("body")).to_have_attribute("data-surface", "zeus")
+        expect(page.locator("#zeus-shell")).to_be_visible()
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_symmetric_escalation_card_profile_save_override_and_peek_reply(
+    tmp_path: Path, browser
+) -> None:
+    def _resume_factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=lambda _proj, _pkt, _ruling: ZeusEscalationResumeResult(
+                outcome="applied",
+                status="running",
+                summary="Downstream run resumed with user ruling.",
+            ),
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_resume_factory)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="olympus4swe",
+                name="Olympus4SWE",
+                root_path=str(ctx["repo"]),
+                state_dir=str(ctx["repo"] / ".olympus"),
+                context_path=str(olympus_home / "context" / "projects" / "olympus4swe.md"),
+            )
+        )
+        thread_main = gstore.get_or_create_zeus_thread(
+            thread_id="zeus-thread-main", title="Frontend Redesign", pinned=True
+        )
+        thread_bg = gstore.get_or_create_zeus_thread(
+            thread_id="zeus-thread-bg", title="Billing Migration", pinned=False
+        )
+
+        del_main = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread_main.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Frontend Redesign",
+                status="awaiting_human",
+            )
+        )
+        del_bg = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread_bg.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Billing Migration",
+                status="awaiting_human",
+            )
+        )
+
+        esc_main = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread_main.thread_id,
+                delegation_id=del_main.delegation_id,
+                project_id=project.project_id,
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="How should Zeus stream turn output to Web?",
+                options=[
+                    SymmetricOption(
+                        option_id="A",
+                        label="Async job + global SSE",
+                        summary="Return turn_id immediately and stream snapshots.",
+                        failure_cost="Reconnect needs snapshot resync.",
+                        is_do_nothing_baseline=False,
+                    ),
+                    SymmetricOption(
+                        option_id="B",
+                        label="Synchronous HTTP wait",
+                        summary="Hold POST open until Zeus finishes.",
+                        failure_cost="Long tool chains time out.",
+                        is_do_nothing_baseline=False,
+                    ),
+                    SymmetricOption(
+                        option_id="C",
+                        label="Defer Web integration",
+                        summary="Keep CLI-only flow for now.",
+                        failure_cost="Contract drift surfaces later.",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+                hermes_evidence=["Measured 15s turn duration on multi-tool loops"],
+                known_limitations=["Requires SSE reconnect handler"],
+                residual_risk="Low if snapshot fingerprint is deterministic",
+                grounding_refs=["context/profile.md"],
+                profile_rule_suggestion="Prefer async turn jobs with global SSE streams.",
+            )
+        )
+
+        esc_bg = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread_bg.thread_id,
+                delegation_id=del_bg.delegation_id,
+                project_id=project.project_id,
+                category="decision",
+                risk_tier="low",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="Keep legacy CSV billing export?",
+                options=[
+                    SymmetricOption(
+                        option_id="A",
+                        label="Keep CSV export",
+                        summary="Retain backward-compatible CSV endpoint.",
+                        failure_cost="Extra maintenance surface.",
+                        is_do_nothing_baseline=True,
+                    ),
+                    SymmetricOption(
+                        option_id="B",
+                        label="Drop CSV export",
+                        summary="Serve JSON only.",
+                        failure_cost="Breaks existing finance scripts.",
+                        is_do_nothing_baseline=False,
+                    ),
+                ],
+            )
+        )
+
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{url}/threads/{thread_main.thread_id}")
+
+        # Topbar live capsule shows 2 awaiting ruling with warn styling.
+        capsule = page.locator("#zeus-live-capsule")
+        expect(capsule).to_have_attribute("data-pending", "true")
+        expect(capsule).to_contain_text("2 awaiting ruling")
+
+        # Symmetric Escalation Ruling Card renders all 3 options with Baseline & Failure cost.
+        card = page.locator(f".esc-card[data-escalation-id='{esc_main.escalation_id}']")
+        expect(card).to_be_visible()
+        expect(card.locator(".esc-option-card")).to_have_count(3)
+        expect(card.locator("[data-option-id='C'] .esc-baseline-tag")).to_have_text("Baseline")
+        for opt_id in ("A", "B", "C"):
+            expect(card.locator(f"[data-option-id='{opt_id}'] .esc-failure-cost")).to_contain_text(
+                "Failure cost"
+            )
+
+        # Select option A + check Save to profile.md + confirm.
+        card.locator("[data-option-id='A']").click()
+        card.locator(".esc-profile-check input[type='checkbox']").check()
+        card.locator(".esc-confirm-btn").click()
+
+        # Collapses to resolved receipt and writes rule to context/profile.md.
+        receipt = page.locator(f".esc-receipt[data-escalation-id='{esc_main.escalation_id}']")
+        expect(receipt).to_be_visible(timeout=10_000)
+        profile_text = (olympus_home / "context" / "profile.md").read_text(encoding="utf-8")
+        assert "Prefer async turn jobs with global SSE streams." in profile_text
+
+        # Override ruling from resolved receipt.
+        receipt.locator(".esc-override-toggle").click()
+        receipt.locator(".esc-override-form input").nth(0).fill("Use Option B for debugging")
+        receipt.locator(".esc-override-form input").nth(1).fill("Simpler local trace")
+        receipt.locator(".esc-override-submit").click()
+        expect(receipt.locator(".esc-override-form")).to_have_count(0)
+        overrides = httpx.get(f"{url}/api/context/overrides").json()["overrides"]
+        assert any(o["escalation_id"] == esc_main.escalation_id for o in overrides)
+
+        # Background Peek & Reply resolves esc_bg in place without leaving thread_main.
+        expect(capsule).to_contain_text("1 awaiting ruling")
+        capsule.click()
+        popover = page.locator("#zeus-peek-popover")
+        expect(popover).to_be_visible()
+        bg_card = popover.locator(f".esc-card[data-escalation-id='{esc_bg.escalation_id}']")
+        expect(bg_card).to_be_visible()
+        bg_card.locator("[data-option-id='A']").click()
+        bg_card.locator(".esc-confirm-btn").click()
+
+        expect(capsule).to_contain_text("0 awaiting ruling", timeout=10_000)
+        assert f"/threads/{thread_main.thread_id}" in page.url
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_nyx_context_drawer_profile_edit_projects_lessons_and_hybrid_search(
+    tmp_path: Path, browser
+) -> None:
+    ctx = _start_server(tmp_path)
+    try:
+        vault = NyxVault(ctx["olympus_home"])
+        vault.write_profile("# User Profile\n- Keep primary UI calm.\n")
+        vault.write_handoff("# Handoff\n- Phase 2 frontend in progress.\n")
+        vault.write_project(
+            "olympus4swe",
+            "# Olympus4SWE\nWarm Editorial Stone design system with quartztoken42.\n",
+        )
+        active_lesson, _ = vault.upsert_lesson(
+            title="Verify CSS tokens",
+            trigger="When editing frontend styles",
+            rule="Never hardcode hex colors outside tokens.css.",
+            tags=["ui"],
+        )
+        retired_lesson, _ = vault.upsert_lesson(
+            title="Legacy Pantheon layout",
+            trigger="When opening home page",
+            rule="Retired 3-column board rule.",
+            tags=["legacy"],
+        )
+        vault.retire_lesson(retired_lesson.lesson_id, reason="Replaced by Zeus L1")
+        persist_dream_report(
+            vault,
+            DreamReport(
+                dream_id="dream-0412",
+                summary="Consolidated 2 overrides into CSS token lesson.",
+                status="applied",
+                mode="deterministic",
+                upserted_lesson_ids=[active_lesson.lesson_id],
+                verification=MemoryVerificationReport(passed=True),
+            ),
+        )
+
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{url}/")
+        expect(page.locator("#zeus-shell")).to_be_visible()
+
+        # Open Nyx drawer via Cmd/Ctrl+K shortcut.
+        page.keyboard.press("Control+k")
+        drawer = page.locator("#nyx-context-drawer")
+        expect(drawer).to_be_visible()
+        expect(drawer.locator("#nyx-verify-badge")).to_contain_text("verify ok")
+        expect(drawer.locator("#nyx-vault-root")).to_contain_text(str(vault.context_dir))
+        expect(drawer.locator("#nyx-profile-content")).to_contain_text("Keep primary UI calm.")
+
+        # Edit and save profile.md.
+        drawer.locator("#nyx-profile-edit").click()
+        drawer.locator("#nyx-profile-editor").fill("# User Profile\n- Verified Nyx edit.\n")
+        drawer.locator("#nyx-profile-save").click()
+        expect(drawer.locator("#nyx-profile-content")).to_contain_text("Verified Nyx edit.")
+        assert "Verified Nyx edit." in vault.read_profile()
+
+        # Switch to Projects tab.
+        drawer.locator("[data-nyx-tab='projects']").click()
+        expect(drawer.locator("#nyx-project-content")).to_contain_text("quartztoken42")
+
+        # Switch to Lessons tab and confirm active/retired tags.
+        drawer.locator("[data-nyx-tab='lessons']").click()
+        expect(drawer.locator(f"[data-lesson-doc='{active_lesson.lesson_id}']")).to_contain_text(
+            "active"
+        )
+        expect(drawer.locator(f"[data-lesson-doc='{retired_lesson.lesson_id}']")).to_contain_text(
+            "retired"
+        )
+
+        # Switch to Search / Dream tab, inspect Dream report, run hybrid search, click hit.
+        drawer.locator("[data-nyx-tab='search']").click()
+        expect(drawer).to_contain_text("dream-0412")
+        drawer.locator("#nyx-search-input").fill("quartztoken42")
+        drawer.locator("#nyx-search-submit").click()
+        hit = drawer.locator("#nyx-search-hits .nyx-hit-card").first
+        expect(hit).to_be_visible()
+        hit.click()
+        expect(drawer.locator("#nyx-project-content")).to_contain_text("quartztoken42")
+
+        # Escape closes the drawer.
+        page.keyboard.press("Escape")
+        expect(drawer).to_have_count(0)
+
+        # /recall shortcut in composer opens Nyx search directly.
+        page.locator("#zeus-composer-input").fill("/recall quartztoken42")
+        page.locator("#zeus-composer-send").click()
+        expect(drawer).to_be_visible()
+        expect(drawer.locator("#nyx-search-hits .nyx-hit-card").first).to_be_visible()
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_secondary_runs_index_lists_runs_and_dialogs(tmp_path: Path, browser) -> None:
+    ctx = _start_server(tmp_path)
+    try:
+        run_id = _seed_ariadne_run(ctx["store"], "run-index-01", "Indexed Secondary Run")
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+
+        page.goto(f"{url}/")
+        page.locator("#zeus-all-runs").click()
+        expect(page.locator("#runs-index-page")).to_be_visible()
+        expect(page.locator(f".oracle-card[data-run-id='{run_id}']")).to_be_visible()
+
+        # Workspaces and New Advanced Run dialogs open cleanly from /runs.
+        page.locator("#nav-workspaces").click()
+        expect(page.locator("#workspace-manager-dialog")).to_be_visible()
+        page.locator("#workspace-manager-dialog").get_by_role("button", name="Done").click()
+        expect(page.locator("#workspace-manager-dialog")).to_be_hidden()
+
+        page.locator("#btn-issue-oracle").click()
+        expect(page.locator("#new-run-dialog")).to_be_visible()
+        page.keyboard.press("Escape")
+
+        # Clicking a run enters L2 Ariadne topology detail page.
+        page.locator(f".oracle-card[data-run-id='{run_id}'] .oracle-card-trigger").click()
+        expect(page.locator("#ariadne-run-detail")).to_be_visible()
+        expect(page.locator("#view-topology")).to_be_visible()
+        page.close()
+    finally:
+        _stop_server(ctx)

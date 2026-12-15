@@ -1,0 +1,248 @@
+import type { components } from "./schema";
+import { ApiError } from "./client";
+import { tr } from "../i18n/translate";
+
+type Schemas = components["schemas"];
+
+export type ZeusThreadSummary = Schemas["ZeusThreadSummary"];
+export type ZeusThreadListResponse = Schemas["ZeusThreadListResponse"];
+export type ZeusThreadResponse = Schemas["ZeusThreadResponse"];
+export type ZeusThreadDetailResponse = Schemas["ZeusThreadDetailResponse"];
+export type ZeusMessageView = Schemas["ZeusMessageView"];
+export type ZeusDelegationView = Schemas["ZeusDelegationView"];
+export type ZeusTurnStatus = Schemas["ZeusTurnStatus"];
+export type ZeusTurnAcceptedResponse = Schemas["ZeusTurnAcceptedResponse"];
+export type ZeusTurnStatusResponse = Schemas["ZeusTurnStatusResponse"];
+export type ZeusProjectView = Schemas["ZeusProjectView"];
+export type ZeusProjectListResponse = Schemas["ZeusProjectListResponse"];
+export type ZeusDriverStatus = Schemas["ZeusDriverStatus"];
+export type ZeusBudgetSummary = Schemas["ZeusBudgetSummary"];
+export type ZeusEngineStatusResponse = Schemas["ZeusEngineStatusResponse"];
+export type ZeusStreamSnapshot = Schemas["ZeusStreamSnapshot"];
+export type CreateZeusThreadRequest = Schemas["CreateZeusThreadRequest"];
+export type SendZeusMessageRequest = Schemas["SendZeusMessageRequest"];
+
+export type SymmetricOptionView = Schemas["SymmetricOptionView"];
+export type EscalationView = Schemas["EscalationView"];
+export type EscalationListResponse = Schemas["EscalationListResponse"];
+export type EscalationResponse = Schemas["EscalationResponse"];
+export type EscalationResolveResponse = Schemas["EscalationResolveResponse"];
+export type EscalationOverrideResponse = Schemas["EscalationOverrideResponse"];
+export type ResolveEscalationRequest = Schemas["ResolveEscalationRequest"];
+export type OverrideEscalationRequest = Schemas["OverrideEscalationRequest"];
+
+export type NyxContextStatusResponse = Schemas["NyxContextStatusResponse"];
+export type NyxDocSummary = Schemas["NyxDocSummary"];
+export type NyxDocListResponse = Schemas["NyxDocListResponse"];
+export type NyxDocResponse = Schemas["NyxDocResponse"];
+export type NyxDreamReportSummary = Schemas["NyxDreamReportSummary"];
+export type NyxOverrideEntryView = Schemas["NyxOverrideEntryView"];
+export type NyxOverridesResponse = Schemas["NyxOverridesResponse"];
+export type NyxSearchHitView = Schemas["NyxSearchHitView"];
+export type NyxSearchRequest = Schemas["NyxSearchRequest"];
+export type NyxSearchResponse = Schemas["NyxSearchResponse"];
+export type NyxVerifySummary = Schemas["NyxVerifySummary"];
+export type UpdateProfileRequest = Schemas["UpdateProfileRequest"];
+
+export const zeusStreamUrl = (): string => "/api/zeus/stream";
+
+async function parseResponse<T>(response: Response, fallbackError: string): Promise<T> {
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  if (!response.ok) {
+    const message =
+      body && typeof body === "object" && "error" in body && typeof (body as { error?: unknown }).error === "string"
+        ? (body as { error: string }).error
+        : body && typeof body === "object" && "detail" in body && typeof (body as { detail?: unknown }).detail === "string"
+          ? (body as { detail: string }).detail
+          : fallbackError;
+    throw new ApiError(message, response.status);
+  }
+  return body as T;
+}
+
+// ── Zeus Threads & Turns ────────────────────────────────────────────────
+
+export async function listZeusThreads(): Promise<ZeusThreadListResponse> {
+  const res = await fetch("/api/zeus/threads", { cache: "no-store" });
+  return parseResponse<ZeusThreadListResponse>(res, tr("加载 Zeus 对话列表失败"));
+}
+
+export async function createZeusThread(
+  body: Partial<CreateZeusThreadRequest> = {},
+): Promise<ZeusThreadResponse> {
+  const res = await fetch("/api/zeus/threads", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ZeusThreadResponse>(res, tr("创建 Zeus 对话失败"));
+}
+
+export async function getZeusThread(threadId: string): Promise<ZeusThreadDetailResponse> {
+  const res = await fetch(`/api/zeus/threads/${encodeURIComponent(threadId)}`, {
+    cache: "no-store",
+  });
+  return parseResponse<ZeusThreadDetailResponse>(res, tr("加载 Zeus 对话详情失败"));
+}
+
+export async function sendZeusMessage(
+  threadId: string,
+  body: Pick<SendZeusMessageRequest, "message"> &
+    Partial<Omit<SendZeusMessageRequest, "message">>,
+): Promise<ZeusTurnAcceptedResponse> {
+  const res = await fetch(
+    `/api/zeus/threads/${encodeURIComponent(threadId)}/messages`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ record_only: false, ...body }),
+    },
+  );
+  return parseResponse<ZeusTurnAcceptedResponse>(res, tr("发送消息给 Zeus 失败"));
+}
+
+export async function getZeusTurn(turnId: string): Promise<ZeusTurnStatusResponse> {
+  const res = await fetch(`/api/zeus/turns/${encodeURIComponent(turnId)}`, {
+    cache: "no-store",
+  });
+  return parseResponse<ZeusTurnStatusResponse>(res, tr("读取 Zeus 回合状态失败"));
+}
+
+// ── Projects & Engine ───────────────────────────────────────────────────
+
+export async function listZeusProjects(): Promise<ZeusProjectListResponse> {
+  const res = await fetch("/api/zeus/projects", { cache: "no-store" });
+  return parseResponse<ZeusProjectListResponse>(res, tr("加载项目列表失败"));
+}
+
+export async function getZeusEngineStatus(): Promise<ZeusEngineStatusResponse> {
+  const res = await fetch("/api/zeus/engine", { cache: "no-store" });
+  return parseResponse<ZeusEngineStatusResponse>(res, tr("加载引擎状态失败"));
+}
+
+// ── Escalations ─────────────────────────────────────────────────────────
+
+export interface ListEscalationsParams {
+  scope?: EscalationView["scope"];
+  status?: EscalationView["status"];
+  projectId?: string;
+  threadId?: string;
+}
+
+export async function listEscalations(
+  params: ListEscalationsParams = {},
+): Promise<EscalationListResponse> {
+  const query = new URLSearchParams();
+  if (params.scope) query.set("scope", params.scope);
+  if (params.status) query.set("status", params.status);
+  if (params.projectId) query.set("project_id", params.projectId);
+  if (params.threadId) query.set("thread_id", params.threadId);
+  const qs = query.toString();
+  const res = await fetch(qs ? `/api/escalations?${qs}` : "/api/escalations", {
+    cache: "no-store",
+  });
+  return parseResponse<EscalationListResponse>(res, tr("加载裁决列表失败"));
+}
+
+export async function ackEscalation(escalationId: string): Promise<EscalationResponse> {
+  const res = await fetch(
+    `/api/escalations/${encodeURIComponent(escalationId)}/ack`,
+    { method: "POST" },
+  );
+  return parseResponse<EscalationResponse>(res, tr("确认裁决状态失败"));
+}
+
+export async function resolveEscalation(
+  escalationId: string,
+  body: ResolveEscalationRequest,
+): Promise<EscalationResolveResponse> {
+  const res = await fetch(
+    `/api/escalations/${encodeURIComponent(escalationId)}/resolve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  return parseResponse<EscalationResolveResponse>(res, tr("提交裁决失败"));
+}
+
+export async function overrideEscalation(
+  escalationId: string,
+  body: OverrideEscalationRequest,
+): Promise<EscalationOverrideResponse> {
+  const res = await fetch(
+    `/api/escalations/${encodeURIComponent(escalationId)}/override`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  return parseResponse<EscalationOverrideResponse>(res, tr("覆盖裁决失败"));
+}
+
+// ── Nyx Context Vault ───────────────────────────────────────────────────
+
+export async function getNyxStatus(): Promise<NyxContextStatusResponse> {
+  const res = await fetch("/api/context/status", { cache: "no-store" });
+  return parseResponse<NyxContextStatusResponse>(res, tr("加载 Nyx 上下文状态失败"));
+}
+
+export async function listNyxDocs(): Promise<NyxDocListResponse> {
+  const res = await fetch("/api/context/docs", { cache: "no-store" });
+  return parseResponse<NyxDocListResponse>(res, tr("加载 Nyx 文档列表失败"));
+}
+
+export async function getNyxDoc(
+  kind: NyxDocSummary["kind"],
+  slug?: string,
+): Promise<NyxDocResponse> {
+  const path =
+    kind === "profile" || kind === "handoff"
+      ? `/api/context/docs/${encodeURIComponent(kind)}`
+      : `/api/context/docs/${encodeURIComponent(kind)}/${encodeURIComponent(slug ?? "")}`;
+  const res = await fetch(path, { cache: "no-store" });
+  return parseResponse<NyxDocResponse>(res, tr("读取 Nyx 文档失败"));
+}
+
+export async function updateNyxProfile(
+  content: string,
+  mode: UpdateProfileRequest["mode"] = "replace",
+): Promise<NyxDocResponse> {
+  const res = await fetch("/api/context/docs/profile", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content, mode } satisfies UpdateProfileRequest),
+  });
+  return parseResponse<NyxDocResponse>(res, tr("保存 profile.md 失败"));
+}
+
+export async function searchNyxContext(
+  body: Pick<NyxSearchRequest, "query"> & Partial<Omit<NyxSearchRequest, "query">>,
+): Promise<NyxSearchResponse> {
+  const payload: NyxSearchRequest = {
+    query: body.query,
+    include_retired: body.include_retired ?? false,
+    limit: body.limit ?? 12,
+    sources: body.sources ?? ["memory", "transcripts"],
+    modes: body.modes,
+    project_slug: body.project_slug ?? null,
+  };
+  const res = await fetch("/api/context/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<NyxSearchResponse>(res, tr("检索 Nyx 上下文失败"));
+}
+
+export async function listNyxOverrides(): Promise<NyxOverridesResponse> {
+  const res = await fetch("/api/context/overrides", { cache: "no-store" });
+  return parseResponse<NyxOverridesResponse>(res, tr("加载裁决覆盖历史失败"));
+}

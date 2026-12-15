@@ -12,7 +12,6 @@ import {
   listWorkspaces,
   postCommand,
   runExists,
-  seedDemo,
   type WorkbenchOptions,
 } from "../api/client";
 import type { StreamPhase } from "../api/useRunStream";
@@ -54,6 +53,7 @@ import {
   type View,
 } from "../lib/labels";
 import { captureReadingPosition, highlightProgress } from "../lib/readingPosition";
+import { navigateRoute, parseRoute, type AppRoute } from "./routes";
 
 export type Theme = "light" | "dark";
 export type ActiveSurface = "board" | "oracle";
@@ -342,26 +342,38 @@ export class Workbench {
   private recoveryRequests = new Set<string>();
   private lastBoardWorkspaceRefreshKey = "";
   private boardRequestSeq = 0;
-  private userNavigated = false;
   private closedTabIds = new Set<string>();
   private dockReturnFocus: HTMLElement | null = null;
   private pendingDeliveryFocusRunId: string | null = null;
+  private runsLoaded = false;
+  private runsLoadPromise: Promise<void> | null = null;
+  private syncingFromRoute = false;
 
   constructor(location: Location = window.location) {
     this.params = new URLSearchParams(location.search);
-    const hashView = location.hash.replace(/^#/, "");
+    const initialRoute = parseRoute(location);
     const queryView = this.params.get("view");
     const queryTab = this.params.get("tab");
-    const queryRun = this.params.get("run")?.trim() || null;
-    const view = isView(hashView) ? hashView : isView(queryView) ? queryView : "topology";
-    const event = view === "events" ? eventSequence(this.params.get("event")) : undefined;
+    const initialRunId = initialRoute.kind === "run" ? initialRoute.runId : null;
+    const view: View =
+      initialRoute.kind === "run"
+        ? initialRoute.view
+        : isView(queryView)
+          ? queryView
+          : "topology";
+    const event =
+      initialRoute.kind === "run" && initialRoute.view === "events"
+        ? initialRoute.eventSeq ?? eventSequence(this.params.get("event"))
+        : undefined;
     this.sse = this.params.get("nosse") !== "1";
     const storedTabs = readStoredTabs();
     const initialTabs =
-      queryRun && !storedTabs.includes(queryRun) ? [queryRun, ...storedTabs] : storedTabs;
+      initialRunId && !storedTabs.includes(initialRunId)
+        ? [initialRunId, ...storedTabs]
+        : storedTabs;
     this.state = {
-      activeSurface: queryRun ? "oracle" : "board",
-      eventFocus: queryRun && event !== undefined ? { runId: queryRun, seq: event } : null,
+      activeSurface: initialRunId ? "oracle" : "board",
+      eventFocus: initialRunId && event !== undefined ? { runId: initialRunId, seq: event } : null,
       designFocus: null,
       workspaces: [],
       selectedWorkspaceId: null,
@@ -377,7 +389,7 @@ export class Workbench {
       runs: [],
       pantheon: [],
       pendingRulingTotal: 0,
-      runId: queryRun,
+      runId: initialRunId,
       projection: null,
       view,
       selectedTaskId: this.params.get("task") || null,
@@ -437,77 +449,95 @@ export class Workbench {
   }
 
   async start(): Promise<void> {
-    window.addEventListener("hashchange", () => {
-      const view = window.location.hash.replace(/^#/, "");
-      if (isView(view) && view !== this.state.view) this.setView(view);
-    });
     this.setTheme(this.state.theme);
-    const queryRun = this.params.get("run")?.trim() || null;
-
-    let seeded = false;
-    let [wsData, allData] = await Promise.all([
-      listWorkspaces().catch(() => ({ ok: true as const, workspaces: [] })),
-      listRuns({ includeArchived: true, limit: 200 }),
-    ]);
-    const eventLink = queryRun && this.state.view === "events" && this.params.has("event");
-    if (!allData.runs.length && !eventLink) {
-      seeded = true;
-      await seedDemo();
-      [wsData, allData] = await Promise.all([
-        listWorkspaces().catch(() => ({ ok: true as const, workspaces: [] })),
-        listRuns({ includeArchived: true, limit: 200 }),
-      ]);
+    const initialRoute = parseRoute(window.location);
+    if (initialRoute.kind === "run" || initialRoute.kind === "runs") {
+      await this.ensureRunsLoaded();
     }
+  }
 
-    const s = this.state;
-    s.workspaces = wsData.workspaces || [];
-    this.mergeAllRuns(allData.runs || [], true);
-    s.pantheon = allData.pantheon || [];
-    s.pendingRulingTotal = allData.pending_ruling_total ?? 0;
-    s.runs = s.showArchived
-      ? allData.runs || []
-      : (allData.runs || []).filter((run) => !run.is_archived);
+  async ensureRunsLoaded(): Promise<void> {
+    if (this.runsLoaded) return;
+    if (this.runsLoadPromise) return this.runsLoadPromise;
+    this.runsLoadPromise = (async () => {
+      try {
+        const [wsData, allData] = await Promise.all([
+          listWorkspaces().catch(() => ({ ok: true as const, workspaces: [] })),
+          listRuns({ includeArchived: true, limit: 200 }),
+        ]);
+        const s = this.state;
+        s.workspaces = wsData.workspaces || [];
+        this.mergeAllRuns(allData.runs || [], true);
+        s.pantheon = allData.pantheon || [];
+        s.pendingRulingTotal = allData.pending_ruling_total ?? 0;
+        s.runs = s.showArchived
+          ? allData.runs || []
+          : (allData.runs || []).filter((run) => !run.is_archived);
 
-    const knownIds = new Set(s.allRuns.map((run) => run.run_id));
-    const truncated = (allData.runs || []).length >= 200;
-    const candidateTabs = s.openTabs.filter((id) => !this.closedTabIds.has(id));
-    let validatedTabs: string[];
-    if (!truncated) {
-      validatedTabs = candidateTabs.filter((id) => knownIds.has(id) || id === queryRun);
-    } else {
-      const checks = await Promise.all(
-        candidateTabs.map(async (id) =>
-          knownIds.has(id) || id === queryRun ? true : await runExists(id),
-        ),
-      );
-      validatedTabs = candidateTabs.filter((_, idx) => checks[idx]);
-    }
-    if (queryRun && !this.closedTabIds.has(queryRun) && !validatedTabs.includes(queryRun)) {
-      validatedTabs.unshift(queryRun);
-    }
-    this.persistTabs(validatedTabs);
-
-    if (this.userNavigated) {
-      this.commit();
-      return;
-    }
-
-    if (queryRun) {
-      // Constructor already booted Oracle view on `queryRun` (streamGeneration 0); avoid
-      // re-running `loadRun(queryRun)` after startup fetches finish, which would issue a
-      // duplicate `/snapshot` fetch and race with `?nosse=1` stale-revision checks.
-      if (s.activeSurface === "oracle" && s.runId === queryRun && !seeded) {
-        this.syncUrl();
-        this.commit();
-      } else {
-        s.activeSurface = "oracle";
-        this.loadRun(queryRun);
+        const knownIds = new Set(s.allRuns.map((run) => run.run_id));
+        const truncated = (allData.runs || []).length >= 200;
+        const candidateTabs = s.openTabs.filter((id) => !this.closedTabIds.has(id));
+        const currentRunId = s.runId;
+        let validatedTabs: string[];
+        if (!truncated) {
+          validatedTabs = candidateTabs.filter((id) => knownIds.has(id) || id === currentRunId);
+        } else {
+          const checks = await Promise.all(
+            candidateTabs.map(async (id) =>
+              knownIds.has(id) || id === currentRunId ? true : await runExists(id),
+            ),
+          );
+          validatedTabs = candidateTabs.filter((_, idx) => checks[idx]);
+        }
+        if (currentRunId && !this.closedTabIds.has(currentRunId) && !validatedTabs.includes(currentRunId)) {
+          validatedTabs.unshift(currentRunId);
+        }
+        this.persistTabs(validatedTabs);
+        this.runsLoaded = true;
+        this.commit(false);
+      } finally {
+        this.runsLoadPromise = null;
       }
-    } else {
-      s.activeSurface = "board";
-      s.runId = null;
-      this.syncUrl();
-      this.commit();
+    })();
+    return this.runsLoadPromise;
+  }
+
+  syncFromRoute(route: AppRoute): void {
+    this.syncingFromRoute = true;
+    try {
+      const s = this.state;
+      if (route.kind === "run") {
+        s.activeSurface = "oracle";
+        s.view = route.view;
+        s.eventFocus =
+          route.view === "events" && route.eventSeq
+            ? { runId: route.runId, seq: route.eventSeq }
+            : null;
+        if (!s.openTabs.includes(route.runId)) {
+          this.persistTabs([...s.openTabs, route.runId]);
+        }
+        if (s.runId !== route.runId) {
+          s.selectedTaskId = null;
+          s.workflowNode = null;
+          this.loadRun(route.runId);
+        } else {
+          this.commit(false);
+        }
+        void this.ensureRunsLoaded();
+        return;
+      }
+      if (route.kind === "runs") {
+        s.activeSurface = "board";
+        s.dockOpen = false;
+        this.commit(false);
+        void this.ensureRunsLoaded();
+        return;
+      }
+      // route.kind === "zeus"
+      s.dockOpen = false;
+      this.commit(false);
+    } finally {
+      this.syncingFromRoute = false;
     }
   }
 
@@ -589,7 +619,6 @@ export class Workbench {
   };
 
   openBoard(options: { archived?: boolean } = {}): void {
-    this.userNavigated = true;
     this.pendingDeliveryFocusRunId = null;
     const s = this.state;
     const nextArchived = options.archived ?? false;
@@ -628,7 +657,6 @@ export class Workbench {
 
   openOracleTab(runId: string, target?: { view: View; eventSeq?: number }): void {
     if (!runId) return;
-    this.userNavigated = true;
     this.closedTabIds.delete(runId);
     const s = this.state;
     if (target) s.view = target.view;
@@ -680,7 +708,6 @@ export class Workbench {
   }
 
   closeOracleTab(runId: string): void {
-    this.userNavigated = true;
     this.closedTabIds.add(runId);
     const s = this.state;
     const idx = s.openTabs.indexOf(runId);
@@ -991,20 +1018,21 @@ export class Workbench {
   }
 
   private syncUrl(): void {
-    const url = new URL(window.location.href);
+    if (this.syncingFromRoute) return;
     const { activeSurface, runId, view, eventFocus } = this.state;
-    url.searchParams.delete("event");
     if (activeSurface === "oracle" && runId) {
-      url.searchParams.set("run", runId);
-      url.hash = view;
-      if (view === "events" && eventFocus?.runId === runId) {
-        url.searchParams.set("event", String(eventFocus.seq));
-      }
+      navigateRoute(
+        {
+          kind: "run",
+          runId,
+          view,
+          eventSeq: view === "events" && eventFocus?.runId === runId ? eventFocus.seq : undefined,
+        },
+        { replace: true },
+      );
     } else {
-      url.searchParams.delete("run");
-      url.hash = "";
+      navigateRoute({ kind: "runs" }, { replace: false });
     }
-    if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
   }
 
   setView(view: View, designFocus: WorkbenchState["designFocus"] = null): void {

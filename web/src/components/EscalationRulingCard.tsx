@@ -4,6 +4,7 @@
  */
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowUpRight,
   Check,
   ChevronRight,
@@ -235,8 +236,9 @@ export function EscalationRulingCard({
           className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
           onClick={() => onNavigateRun(runRef.runId, runRef.view)}
         >
-          <GitBranch className="size-3 text-muted-foreground" />
+          <GitBranch className="size-3 shrink-0 text-muted-foreground" />
           <span>{ref}</span>
+          <ArrowUpRight className="size-3 shrink-0 text-muted-foreground" />
         </button>
       );
     }
@@ -248,8 +250,9 @@ export function EscalationRulingCard({
           className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
           onClick={() => onOpenNyxDoc(ref)}
         >
-          <FileText className="size-3 text-muted-foreground" />
+          <FileText className="size-3 shrink-0 text-muted-foreground" />
           <span>{ref}</span>
+          <ArrowUpRight className="size-3 shrink-0 text-muted-foreground" />
         </button>
       );
     }
@@ -489,13 +492,13 @@ export function EscalationRulingCard({
                 data-selected={isSelected ? "true" : "false"}
                 onClick={() => setSelectedOptionId(opt.option_id)}
               >
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="inline-flex min-w-0 items-start gap-2">
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2">
                       <span
                         aria-hidden="true"
                         className={cn(
-                          "mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                          "inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
                           isSelected
                             ? "border-primary bg-primary text-primary-foreground"
                             : "border-input bg-card group-hover:border-muted-foreground",
@@ -503,9 +506,16 @@ export function EscalationRulingCard({
                       >
                         {isSelected && <span className="size-1.5 rounded-full bg-primary-foreground" />}
                       </span>
-                      <strong className="text-xs font-semibold leading-snug text-foreground">
-                        {opt.option_id}. {opt.label}
-                      </strong>
+                      <span
+                        className={cn(
+                          "inline-flex h-5 min-w-5 items-center justify-center rounded px-1.5 font-mono text-2xs font-semibold",
+                          isSelected
+                            ? "bg-primary text-primary-foreground"
+                            : "border border-border bg-secondary text-foreground",
+                        )}
+                      >
+                        {opt.option_id}
+                      </span>
                     </span>
                     {opt.is_do_nothing_baseline && (
                       <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
@@ -513,14 +523,18 @@ export function EscalationRulingCard({
                       </UiBadge>
                     )}
                   </div>
-                  <p className="pl-6 text-xs leading-relaxed text-muted-foreground">
+                  <strong className="text-xs font-semibold leading-snug text-foreground">
+                    {opt.label}
+                  </strong>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
                     {opt.summary}
                   </p>
                 </div>
 
-                <div className="esc-failure-cost mt-3 flex flex-col gap-0.5 border-t border-border/70 pt-2">
-                  <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    {t("失败代价")}
+                <div className="esc-failure-cost mt-3 flex flex-col gap-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-2">
+                  <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    <AlertTriangle className="size-3 shrink-0 text-warning" />
+                    <span>{t("失败代价")}</span>
                   </span>
                   <span className="text-xs leading-snug text-foreground/85">
                     {opt.failure_cost}

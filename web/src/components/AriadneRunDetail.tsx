@@ -150,10 +150,10 @@ export function AriadneRunDetail({
 
   return (
     <div
-      className="ariadne-detail-shell flex h-dvh flex-col overflow-hidden bg-background text-foreground"
+      className="ariadne-detail-shell flex min-h-dvh flex-col bg-background text-foreground min-[1025px]:h-dvh min-[1025px]:overflow-hidden"
       id="ariadne-run-detail"
     >
-      <header className="flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border bg-background/95 px-3 backdrop-blur-xs sm:px-4">
+      <header className="ariadne-topbar flex min-h-[var(--workspace-topbar-height)] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background/95 px-3 py-1.5 backdrop-blur-xs sm:px-4 min-[1025px]:h-[var(--workspace-topbar-height)] min-[1025px]:flex-nowrap min-[1025px]:py-0">
         <div className="flex min-w-0 items-center gap-2">
           <Button
             type="button"

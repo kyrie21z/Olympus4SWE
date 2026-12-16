@@ -841,7 +841,7 @@ export function ZeusShell({
                   <h2 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
                     {t("今天要推进什么？")}
                   </h2>
-                  <p className="mt-2 max-w-md text-sm leading-relaxed text-muted-foreground">
+                  <p className="mt-2 max-w-lg text-balance text-sm leading-relaxed text-muted-foreground">
                     {t(
                       "向 Zeus 下达意图、使用 @项目 委派给 Hermes，或输入 /recall 检索 Nyx 上下文。",
                     )}

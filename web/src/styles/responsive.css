@@ -6,6 +6,11 @@
     overflow: visible;
   }
 
+  .ariadne-detail-cockpit {
+    grid-template-columns: minmax(0, 1fr);
+    min-block-size: 0;
+  }
+
   #rail {
     flex-direction: row;
     align-items: center;

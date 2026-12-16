@@ -14,6 +14,7 @@ import {
   Pencil,
   Search,
   Sparkles,
+  User,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -363,18 +364,18 @@ export function NyxContextDrawer({
 
           <div className="border-b border-border/80 px-4 py-2.5">
             <nav
-              className="grid grid-cols-4 gap-1 rounded-lg bg-secondary/80 p-1"
+              className="flex items-center gap-1 rounded-lg bg-secondary/80 p-1"
               role="tablist"
               aria-label={t("Nyx 上下文 Vault")}
             >
               {(
                 [
-                  ["profile", t("Profile")],
-                  ["projects", t("项目")],
-                  ["lessons", t("Lessons")],
-                  ["search", t("检索 / Dream")],
+                  ["profile", t("Profile"), User],
+                  ["projects", t("项目"), FolderOpen],
+                  ["lessons", t("Lessons"), BookOpen],
+                  ["search", t("检索 / Dream"), Search],
                 ] as const
-              ).map(([id, label]) => {
+              ).map(([id, label, Icon]) => {
                 const active = tab === id;
                 return (
                   <button
@@ -383,7 +384,7 @@ export function NyxContextDrawer({
                     role="tab"
                     aria-selected={active}
                     className={cn(
-                      "inline-flex h-7 cursor-pointer items-center justify-center rounded-md px-2 text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "inline-flex h-7 flex-auto cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
                         ? "bg-card text-foreground shadow-2xs"
                         : "text-muted-foreground hover:text-foreground",
@@ -392,6 +393,7 @@ export function NyxContextDrawer({
                     data-active={active ? "true" : "false"}
                     onClick={() => setTab(id)}
                   >
+                    <Icon className="size-3.5 shrink-0" />
                     <span className="truncate">{label}</span>
                   </button>
                 );
@@ -486,12 +488,14 @@ export function NyxContextDrawer({
                         />
                       </div>
                     ) : profileDoc?.content ? (
-                      <pre
-                        className="m-0 max-h-72 overflow-auto whitespace-pre-wrap break-words p-3.5 font-mono text-xs leading-relaxed text-foreground/90"
-                        id="nyx-profile-content"
-                      >
-                        {profileDoc.content}
-                      </pre>
+                      <div className="p-3">
+                        <pre
+                          className="m-0 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-muted/35 p-3 font-mono text-xs leading-relaxed text-foreground/90"
+                          id="nyx-profile-content"
+                        >
+                          {profileDoc.content}
+                        </pre>
+                      </div>
                     ) : (
                       <p className="p-3.5 text-xs text-muted-foreground">
                         {t("尚未创建 profile.md，点击编辑可立即创建。")}
@@ -512,9 +516,11 @@ export function NyxContextDrawer({
                       </UiBadge>
                     </header>
                     {handoffDoc?.content ? (
-                      <pre className="m-0 max-h-60 overflow-auto whitespace-pre-wrap break-words p-3.5 font-mono text-xs leading-relaxed text-foreground/90">
-                        {handoffDoc.content}
-                      </pre>
+                      <div className="p-3">
+                        <pre className="m-0 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-muted/35 p-3 font-mono text-xs leading-relaxed text-foreground/90">
+                          {handoffDoc.content}
+                        </pre>
+                      </div>
                     ) : (
                       <p className="p-3.5 text-xs text-muted-foreground">
                         {t("暂无 handoff.md")}
@@ -568,12 +574,14 @@ export function NyxContextDrawer({
                               {t("本地文件")}
                             </UiBadge>
                           </header>
-                          <pre
-                            className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words p-3.5 font-mono text-xs leading-relaxed text-foreground/90"
-                            id="nyx-project-content"
-                          >
-                            {selectedProjectDoc.content}
-                          </pre>
+                          <div className="p-3">
+                            <pre
+                              className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-muted/35 p-3 font-mono text-xs leading-relaxed text-foreground/90"
+                              id="nyx-project-content"
+                            >
+                              {selectedProjectDoc.content}
+                            </pre>
+                          </div>
                         </section>
                       )}
                     </>
@@ -638,12 +646,14 @@ export function NyxContextDrawer({
                                 : t("活跃")}
                             </UiBadge>
                           </header>
-                          <pre
-                            className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words p-3.5 font-mono text-xs leading-relaxed text-foreground/90"
-                            id="nyx-lesson-content"
-                          >
-                            {selectedLessonDoc.content}
-                          </pre>
+                          <div className="p-3">
+                            <pre
+                              className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-muted/35 p-3 font-mono text-xs leading-relaxed text-foreground/90"
+                              id="nyx-lesson-content"
+                            >
+                              {selectedLessonDoc.content}
+                            </pre>
+                          </div>
                         </section>
                       )}
                     </>

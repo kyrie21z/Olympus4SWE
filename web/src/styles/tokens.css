@@ -7,7 +7,7 @@
  * Every other stylesheet and component under web/ must consume these tokens only.
  */
 
-@layer theme, base, components, utilities;
+@layer theme, base, ariadne, components, utilities;
 @import "tailwindcss";
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, .dark, .dark *));

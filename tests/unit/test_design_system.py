@@ -17,7 +17,9 @@ WEB_SRC = WEB_DIR / "src"
 TOKENS_CSS = WEB_SRC / "styles" / "tokens.css"
 STATIC_DIR = REPO_ROOT / "src" / "olympus" / "web" / "static"
 
-COLOUR = re.compile(r"(?<![&\w])#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla)\(")
+COLOUR = re.compile(
+    r"(?<![&\w])#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch)\("
+)
 BUTTONS = re.compile(r"(?:^|[\s,>+~])(?:button|\.btn)\b")
 GROUNDS = {
     "transparent",
@@ -215,6 +217,38 @@ def test_transitions_use_motion_token() -> None:
         and re.search(r"(?<![\w-])\d*\.?\d+m?s\b", value)
     ]
     assert not found, f"transitions use var(--motion-fast): {found}"
+
+
+def test_tailwind_v4_and_ui_primitives_gate() -> None:
+    """L1 workbench uses Tailwind v4 + MIT UI primitives and zero raw Unicode chrome."""
+    tokens = TOKENS_CSS.read_text(encoding="utf-8")
+    assert '@import "tailwindcss";' in tokens, "tokens.css must load Tailwind v4"
+    ui_dir = WEB_SRC / "components" / "ui"
+    for primitive in (
+        "button.tsx",
+        "badge.tsx",
+        "popover.tsx",
+        "sheet.tsx",
+        "kbd.tsx",
+        "separator.tsx",
+        "scroll-area.tsx",
+    ):
+        assert (ui_dir / primitive).is_file(), f"missing UI primitive: {primitive}"
+    forbidden_chrome = ("☰", "☾", "☀", "✦")
+    l1_components = (
+        "ZeusShell.tsx",
+        "EscalationRulingCard.tsx",
+        "EngineBudgetPopover.tsx",
+        "NyxContextDrawer.tsx",
+        "RunsIndexView.tsx",
+        "AriadneRunDetail.tsx",
+    )
+    for name in l1_components:
+        content = (WEB_SRC / "components" / name).read_text(encoding="utf-8")
+        found = [ch for ch in forbidden_chrome if ch in content]
+        assert not found, (
+            f"{name} contains raw Unicode chrome instead of lucide-react icons: {found}"
+        )
 
 
 def test_committed_spa_bundle_matches_web_sources() -> None:

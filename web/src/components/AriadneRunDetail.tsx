@@ -1,3 +1,8 @@
+/*
+ * L2 Ariadne Detail Page — Preserves all 7 Ariadne views + InspectorDock + ReplayDialog
+ * under a clean T3 Code 52px topbar header.
+ */
+import { ArrowLeft, BookOpen, Layers, Moon, Sun } from "lucide-react";
 import { useEffect, useRef, useState, type RefObject } from "react";
 
 import { useRunStream } from "../api/useRunStream";
@@ -19,10 +24,23 @@ import { ReplayDialog } from "./TaskReplay";
 import { TopologyView } from "./TopologyView";
 import { DesignView, MatrixView, WaterfallView } from "./Views";
 import type { NyxOpenRequest } from "./ZeusShell";
+import { UiBadge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { Separator } from "./ui/separator";
 
 const DOCK_MIN = 320;
 const DOCK_MAX = 720;
 const DOCK_STEP = 24;
+
+function statusBadgeVariant(
+  variant: string,
+): "success" | "warning" | "error" | "info" | "muted" {
+  if (variant === "ok") return "success";
+  if (variant === "warn") return "warning";
+  if (variant === "bad") return "error";
+  if (variant === "live" || variant === "accent") return "info";
+  return "muted";
+}
 
 function DockResizer({ cockpit }: { cockpit: RefObject<HTMLDivElement | null> }) {
   const t = useT();
@@ -131,68 +149,91 @@ export function AriadneRunDetail({
       : null);
 
   return (
-    <div className="ariadne-detail-shell" id="ariadne-run-detail">
-      <header className="ariadne-topbar">
-        <div className="ariadne-topbar-left">
-          <button
+    <div
+      className="ariadne-detail-shell flex h-dvh flex-col overflow-hidden bg-background text-foreground"
+      id="ariadne-run-detail"
+    >
+      <header className="flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border bg-background/95 px-3 backdrop-blur-xs sm:px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <Button
             type="button"
             id="btn-back-zeus"
-            className="btn btn-quiet ariadne-back-btn"
+            variant="ghost"
+            size="compact"
+            className="gap-1.5 text-foreground"
             onClick={() => onNavigate({ kind: "zeus" })}
           >
-            {t("← 返回 Zeus")}
-          </button>
-          <span className="ariadne-crumb-sep" aria-hidden="true">
-            |
-          </span>
-          <div className="ariadne-breadcrumb">
+            <ArrowLeft className="size-3.5" />
+            <span>{t("← 返回 Zeus").replace(/^←\s*/, "")}</span>
+          </Button>
+
+          <Separator orientation="vertical" className="mx-0.5" />
+
+          <div className="flex min-w-0 items-center gap-2">
             {workspaceLabel && (
               <>
-                <span className="ariadne-crumb-ws">{workspaceLabel}</span>
-                <span className="ariadne-crumb-sep" aria-hidden="true">
+                <span className="hidden truncate text-xs text-muted-foreground sm:inline">
+                  {workspaceLabel}
+                </span>
+                <span className="hidden text-xs text-muted-foreground/60 sm:inline" aria-hidden="true">
                   /
                 </span>
               </>
             )}
-            <span className="ariadne-crumb-run">{projection?.title || runId}</span>
+            <span className="truncate text-sm font-semibold tracking-tight text-foreground">
+              {projection?.title || runId}
+            </span>
             {runMeta && (
-              <span className="badge ariadne-crumb-status" data-variant={runMeta.variant}>
-                {runMeta.glyph} {runMeta.label}
-              </span>
+              <UiBadge
+                size="sm"
+                variant={statusBadgeVariant(runMeta.variant)}
+                data-variant={runMeta.variant}
+              >
+                {runMeta.label}
+              </UiBadge>
             )}
           </div>
         </div>
 
-        <div className="ariadne-topbar-right">
-          <button
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
             type="button"
             id="nav-oracle-board"
-            className="btn btn-quiet zeus-topbar-pill"
+            variant="ghost"
+            size="compact"
+            className="gap-1.5 text-muted-foreground hover:text-foreground"
             aria-label={t("返回 Oracle Board")}
             onClick={() => onNavigate({ kind: "runs" })}
           >
-            {t("全部运行")}
-          </button>
+            <Layers className="size-3.5" />
+            <span className="hidden sm:inline">{t("全部运行")}</span>
+          </Button>
 
-          <button
+          <Button
             type="button"
             id="ariadne-nyx-toggle"
-            className="btn btn-quiet zeus-topbar-pill"
+            variant="ghost"
+            size="compact"
+            className="gap-1.5 text-muted-foreground hover:text-foreground"
             onClick={() => onOpenNyx()}
           >
-            {t("上下文 Nyx")}
-          </button>
+            <BookOpen className="size-3.5" />
+            <span className="hidden sm:inline">{t("上下文 Nyx")}</span>
+          </Button>
 
-          <button
+          <Separator orientation="vertical" className="mx-0.5 hidden sm:block" />
+
+          <Button
             type="button"
             id="theme-toggle"
-            className="btn btn-quiet zeus-icon-btn"
+            variant="ghost"
+            size="icon-sm"
             aria-label={state.theme === "dark" ? t("切换到浅色") : t("切换到深色")}
             title={state.theme === "dark" ? t("切换到浅色") : t("切换到深色")}
             onClick={() => workbench.toggleTheme()}
           >
-            {state.theme === "dark" ? "☀" : "☾"}
-          </button>
+            {state.theme === "dark" ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+          </Button>
 
           <LocaleToggle />
         </div>

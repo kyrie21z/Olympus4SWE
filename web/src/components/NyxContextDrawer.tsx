@@ -1,3 +1,21 @@
+/*
+ * Nyx Context Vault Slide-Over Drawer (⌘K)
+ * Built on T3 Code MIT Sheet/Button/Badge/ScrollArea primitives (@base-ui/react + lucide-react).
+ */
+import {
+  AlertCircle,
+  ArrowLeft,
+  BookOpen,
+  Check,
+  FileText,
+  FolderOpen,
+  History,
+  MoonStar,
+  Pencil,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import {
@@ -14,7 +32,13 @@ import {
   type NyxSearchHitView,
 } from "../api/zeusClient";
 import { useT } from "../i18n";
+import { cn } from "../lib/cn";
 import type { NyxOpenRequest } from "./ZeusShell";
+import { UiBadge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { ScrollArea } from "./ui/scroll-area";
+import { Sheet, SheetFooter, SheetHeader, SheetPopup, SheetTitle } from "./ui/sheet";
+import { StatusDot } from "./ui/status-dot";
 
 export type NyxTab = "profile" | "projects" | "lessons" | "search";
 
@@ -40,12 +64,14 @@ function resolveHitTarget(hit: NyxSearchHitView): {
     return { kind: "handoff" };
   }
   if (rawKind === "project" || docId.startsWith("project:")) {
-    const slug = docId.replace(/^project:/i, "").trim() ||
+    const slug =
+      docId.replace(/^project:/i, "").trim() ||
       hit.rel_path.replace(/^.*projects\//, "").replace(/\.md$/i, "");
     return slug ? { kind: "project", slug } : null;
   }
   if (rawKind === "lesson" || docId.startsWith("lesson:")) {
-    const slug = docId.replace(/^lesson:/i, "").trim() ||
+    const slug =
+      docId.replace(/^lesson:/i, "").trim() ||
       hit.rel_path.replace(/^.*lessons\//, "").replace(/\.md$/i, "");
     return slug ? { kind: "lesson", slug } : null;
   }
@@ -132,27 +158,33 @@ export function NyxContextDrawer({
     }
   }, [t]);
 
-  const openProjectDoc = useCallback(async (slug: string) => {
-    setSelectedProjectSlug(slug);
-    setError(null);
-    try {
-      const doc = await getNyxDoc("project", slug);
-      setSelectedProjectDoc(doc);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t("读取 Nyx 文档失败"));
-    }
-  }, [t]);
+  const openProjectDoc = useCallback(
+    async (slug: string) => {
+      setSelectedProjectSlug(slug);
+      setError(null);
+      try {
+        const doc = await getNyxDoc("project", slug);
+        setSelectedProjectDoc(doc);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : t("读取 Nyx 文档失败"));
+      }
+    },
+    [t],
+  );
 
-  const openLessonDoc = useCallback(async (slug: string) => {
-    setSelectedLessonSlug(slug);
-    setError(null);
-    try {
-      const doc = await getNyxDoc("lesson", slug);
-      setSelectedLessonDoc(doc);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : t("读取 Nyx 文档失败"));
-    }
-  }, [t]);
+  const openLessonDoc = useCallback(
+    async (slug: string) => {
+      setSelectedLessonSlug(slug);
+      setError(null);
+      try {
+        const doc = await getNyxDoc("lesson", slug);
+        setSelectedLessonDoc(doc);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : t("读取 Nyx 文档失败"));
+      }
+    },
+    [t],
+  );
 
   const runSearch = useCallback(
     async (
@@ -213,18 +245,6 @@ export function NyxContextDrawer({
     }
   }, [open, request, loadBase, openProjectDoc, openLessonDoc, runSearch]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
   const projectDocs = docs.filter((doc) => doc.kind === "project");
   const lessonDocs = docs.filter((doc) => doc.kind === "lesson");
 
@@ -246,8 +266,6 @@ export function NyxContextDrawer({
     openProjectDoc,
     openLessonDoc,
   ]);
-
-  if (!open) return null;
 
   async function handleSaveProfile() {
     setSavingProfile(true);
@@ -289,429 +307,559 @@ export function NyxContextDrawer({
   const issueCount = status?.verify.issue_count ?? 0;
 
   return (
-    <div className="nyx-drawer-backdrop" onClick={onClose}>
-      <aside
-        id="nyx-context-drawer"
-        className="nyx-drawer"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("Nyx 上下文 Vault")}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="nyx-drawer-head">
-          <div className="nyx-drawer-title-row">
-            <h2 className="nyx-drawer-title">{t("Nyx 上下文 Vault")}</h2>
-            <span
-              id="nyx-verify-badge"
-              className="nyx-verify-badge"
-              data-ok={verifyOk ? "true" : "false"}
-            >
-              <span
-                className="zeus-dot"
-                data-tone={verifyOk ? "ok" : "warn"}
-                aria-hidden="true"
-              />
-              <span>
-                {verifyOk
-                  ? t("校验通过")
-                  : t("{count} 项问题", { count: issueCount })}
-              </span>
-            </span>
-          </div>
-          <button
-            type="button"
-            id="nyx-drawer-close"
-            className="btn btn-quiet zeus-icon-btn"
-            aria-label={t("关闭")}
-            onClick={onClose}
-          >
-            ×
-          </button>
-        </header>
-
-        {status?.vault_root && (
-          <div className="nyx-vault-root" id="nyx-vault-root" title={status.vault_root}>
-            {status.vault_root}
-          </div>
-        )}
-
-        <nav className="nyx-tabs" role="tablist" aria-label={t("Nyx 上下文 Vault")}>
-          {(
-            [
-              ["profile", t("Profile")],
-              ["projects", t("项目")],
-              ["lessons", t("Lessons")],
-              ["search", t("检索 / Dream")],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
+    <Sheet
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      {open && (
+        <SheetPopup
+          id="nyx-context-drawer"
+          side="right"
+          aria-label={t("Nyx 上下文 Vault")}
+          className="nyx-drawer"
+        >
+          <SheetHeader>
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-secondary text-foreground">
+                <BookOpen className="size-3.5" />
+              </div>
+              <SheetTitle className="truncate">{t("Nyx 上下文 Vault")}</SheetTitle>
+              <UiBadge
+                id="nyx-verify-badge"
+                size="sm"
+                variant={verifyOk ? "success" : "warning"}
+                data-ok={verifyOk ? "true" : "false"}
+              >
+                <StatusDot tone={verifyOk ? "ok" : "warn"} className="size-1.5" />
+                <span>
+                  {verifyOk ? t("校验通过") : t("{count} 项问题", { count: issueCount })}
+                </span>
+              </UiBadge>
+            </div>
+            <Button
               type="button"
-              role="tab"
-              aria-selected={tab === id}
-              className="nyx-tab"
-              data-nyx-tab={id}
-              data-active={tab === id ? "true" : "false"}
-              onClick={() => setTab(id)}
+              id="nyx-drawer-close"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("关闭")}
+              onClick={onClose}
             >
-              {label}
-            </button>
-          ))}
-        </nav>
+              <X className="size-4" />
+            </Button>
+          </SheetHeader>
 
-        {error && (
-          <div className="nyx-error" role="alert">
-            {error}
-          </div>
-        )}
+          {status?.vault_root && (
+            <div
+              className="flex items-center gap-1.5 border-b border-border/70 bg-secondary/40 px-4 py-1.5 font-mono text-2xs text-muted-foreground"
+              id="nyx-vault-root"
+              title={status.vault_root}
+            >
+              <FolderOpen className="size-3 shrink-0" />
+              <span className="truncate">{status.vault_root}</span>
+            </div>
+          )}
 
-        <div className="nyx-drawer-body">
-          {tab === "profile" && (
-            <div className="nyx-panel" id="nyx-panel-profile">
-              <section className="nyx-doc-card">
-                <header className="nyx-doc-head">
-                  <div className="nyx-doc-path-group">
-                    <strong className="nyx-doc-path">context/profile.md</strong>
-                    <span className="nyx-local-tag">{t("本地文件")}</span>
-                  </div>
-                  <div className="nyx-doc-actions">
-                    {!editingProfile ? (
-                      <button
-                        type="button"
-                        id="nyx-profile-edit"
-                        className="btn btn-quiet"
-                        onClick={() => {
-                          setProfileDraft(profileDoc?.content ?? "");
-                          setEditingProfile(true);
-                          setProfileSavedNotice(false);
-                        }}
-                      >
-                        {t("编辑")}
-                      </button>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-quiet"
-                          onClick={() => setEditingProfile(false)}
-                        >
-                          {t("取消")}
-                        </button>
-                        <button
-                          type="button"
-                          id="nyx-profile-save"
-                          className="btn btn-primary"
-                          disabled={savingProfile}
-                          onClick={() => void handleSaveProfile()}
-                        >
-                          {savingProfile ? t("保存中…") : t("保存")}
-                        </button>
-                      </>
+          <div className="border-b border-border/80 px-4 py-2.5">
+            <nav
+              className="grid grid-cols-4 gap-1 rounded-lg bg-secondary/80 p-1"
+              role="tablist"
+              aria-label={t("Nyx 上下文 Vault")}
+            >
+              {(
+                [
+                  ["profile", t("Profile")],
+                  ["projects", t("项目")],
+                  ["lessons", t("Lessons")],
+                  ["search", t("检索 / Dream")],
+                ] as const
+              ).map(([id, label]) => {
+                const active = tab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={cn(
+                      "inline-flex h-7 cursor-pointer items-center justify-center rounded-md px-2 text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      active
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
                     )}
-                  </div>
-                </header>
+                    data-nyx-tab={id}
+                    data-active={active ? "true" : "false"}
+                    onClick={() => setTab(id)}
+                  >
+                    <span className="truncate">{label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
 
-                {profileSavedNotice && (
-                  <p className="nyx-saved-notice" role="status">
-                    {t("已保存 profile.md")}
-                  </p>
-                )}
-
-                {editingProfile ? (
-                  <textarea
-                    id="nyx-profile-editor"
-                    className="nyx-editor"
-                    rows={10}
-                    value={profileDraft}
-                    onChange={(e) => setProfileDraft(e.currentTarget.value)}
-                  />
-                ) : profileDoc?.content ? (
-                  <pre className="nyx-doc-pre" id="nyx-profile-content">
-                    {profileDoc.content}
-                  </pre>
-                ) : (
-                  <p className="nyx-empty">
-                    {t("尚未创建 profile.md，点击编辑可立即创建。")}
-                  </p>
-                )}
-              </section>
-
-              <section className="nyx-doc-card">
-                <header className="nyx-doc-head">
-                  <div className="nyx-doc-path-group">
-                    <strong className="nyx-doc-path">context/handoff.md</strong>
-                    <span className="nyx-local-tag">{t("最近交接摘要（只读）")}</span>
-                  </div>
-                </header>
-                {handoffDoc?.content ? (
-                  <pre className="nyx-doc-pre">{handoffDoc.content}</pre>
-                ) : (
-                  <p className="nyx-empty">{t("暂无 handoff.md")}</p>
-                )}
-              </section>
+          {error && (
+            <div
+              className="mx-4 mt-3 flex items-start gap-2 rounded-lg border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"
+              role="alert"
+            >
+              <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+              <span>{error}</span>
             </div>
           )}
 
-          {tab === "projects" && (
-            <div className="nyx-panel" id="nyx-panel-projects">
-              {projectDocs.length === 0 ? (
-                <p className="nyx-empty">{t("暂无项目上下文文档。")}</p>
-              ) : (
-                <>
-                  <ul className="nyx-doc-list">
-                    {projectDocs.map((doc) => (
-                      <li key={doc.slug}>
-                        <button
-                          type="button"
-                          className="nyx-doc-list-btn"
-                          data-project-doc={doc.slug}
-                          data-active={selectedProjectSlug === doc.slug ? "true" : "false"}
-                          onClick={() => void openProjectDoc(doc.slug)}
-                        >
-                          <span>{doc.title || doc.slug}</span>
-                          <span className="nyx-meta-mono">{doc.rel_path}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                  {selectedProjectDoc && (
-                    <section className="nyx-doc-card">
-                      <header className="nyx-doc-head">
-                        <strong className="nyx-doc-path">
-                          {selectedProjectDoc.doc.rel_path}
+          <ScrollArea className="flex-1">
+            <div className="flex flex-col gap-4 p-4">
+              {tab === "profile" && (
+                <div className="flex flex-col gap-4" id="nyx-panel-profile">
+                  <section className="overflow-hidden rounded-xl border border-border bg-background">
+                    <header className="flex items-center justify-between gap-2 border-b border-border/80 bg-card/60 px-3.5 py-2.5">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                        <strong className="truncate font-mono text-xs font-medium text-foreground">
+                          context/profile.md
                         </strong>
-                        <span className="nyx-local-tag">{t("本地文件")}</span>
-                      </header>
-                      <pre className="nyx-doc-pre" id="nyx-project-content">
-                        {selectedProjectDoc.content}
-                      </pre>
-                    </section>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-
-          {tab === "lessons" && (
-            <div className="nyx-panel" id="nyx-panel-lessons">
-              {lessonDocs.length === 0 ? (
-                <p className="nyx-empty">{t("暂无 Lesson 记录。")}</p>
-              ) : (
-                <>
-                  <ul className="nyx-doc-list">
-                    {lessonDocs.map((doc) => {
-                      const retired = doc.status === "retired";
-                      return (
-                        <li key={doc.slug}>
-                          <button
+                        <UiBadge size="sm" variant="secondary">
+                          {t("本地文件")}
+                        </UiBadge>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {!editingProfile ? (
+                          <Button
                             type="button"
-                            className="nyx-doc-list-btn"
-                            data-lesson-doc={doc.slug}
-                            data-active={selectedLessonSlug === doc.slug ? "true" : "false"}
-                            onClick={() => void openLessonDoc(doc.slug)}
+                            id="nyx-profile-edit"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => {
+                              setProfileDraft(profileDoc?.content ?? "");
+                              setEditingProfile(true);
+                              setProfileSavedNotice(false);
+                            }}
                           >
-                            <span className="nyx-lesson-title">{doc.title || doc.slug}</span>
-                            <span
-                              className="nyx-status-tag"
-                              data-retired={retired ? "true" : "false"}
+                            <Pencil className="size-3" />
+                            <span>{t("编辑")}</span>
+                          </Button>
+                        ) : (
+                          <>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => setEditingProfile(false)}
                             >
-                              {retired ? t("已退役") : t("活跃")}
-                            </span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {selectedLessonDoc && (
-                    <section className="nyx-doc-card">
-                      <header className="nyx-doc-head">
-                        <strong className="nyx-doc-path">
-                          {selectedLessonDoc.doc.rel_path}
-                        </strong>
-                        <span
-                          className="nyx-status-tag"
-                          data-retired={
-                            selectedLessonDoc.doc.status === "retired" ? "true" : "false"
-                          }
-                        >
-                          {selectedLessonDoc.doc.status === "retired"
-                            ? t("已退役")
-                            : t("活跃")}
-                        </span>
-                      </header>
-                      <pre className="nyx-doc-pre" id="nyx-lesson-content">
-                        {selectedLessonDoc.content}
+                              {t("取消")}
+                            </Button>
+                            <Button
+                              type="button"
+                              id="nyx-profile-save"
+                              variant="default"
+                              size="xs"
+                              disabled={savingProfile}
+                              onClick={() => void handleSaveProfile()}
+                            >
+                              {savingProfile ? t("保存中…") : t("保存")}
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </header>
+
+                    {profileSavedNotice && (
+                      <div
+                        className="flex items-center gap-1.5 border-b border-success/20 bg-success-surface px-3.5 py-1.5 text-xs text-success-foreground"
+                        role="status"
+                      >
+                        <Check className="size-3.5" />
+                        <span>{t("已保存 profile.md")}</span>
+                      </div>
+                    )}
+
+                    {editingProfile ? (
+                      <div className="p-3">
+                        <textarea
+                          id="nyx-profile-editor"
+                          className="block w-full resize-y rounded-lg border border-border bg-card p-3 font-mono text-xs leading-relaxed text-foreground outline-none focus:border-ring focus:ring-2 focus:ring-ring/20"
+                          rows={10}
+                          value={profileDraft}
+                          onChange={(e) => setProfileDraft(e.currentTarget.value)}
+                        />
+                      </div>
+                    ) : profileDoc?.content ? (
+                      <pre
+                        className="m-0 max-h-72 overflow-auto whitespace-pre-wrap break-words p-3.5 font-mono text-xs leading-relaxed text-foreground/90"
+                        id="nyx-profile-content"
+                      >
+                        {profileDoc.content}
                       </pre>
+                    ) : (
+                      <p className="p-3.5 text-xs text-muted-foreground">
+                        {t("尚未创建 profile.md，点击编辑可立即创建。")}
+                      </p>
+                    )}
+                  </section>
+
+                  <section className="overflow-hidden rounded-xl border border-border bg-background">
+                    <header className="flex items-center justify-between gap-2 border-b border-border/80 bg-card/60 px-3.5 py-2.5">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <History className="size-3.5 shrink-0 text-muted-foreground" />
+                        <strong className="truncate font-mono text-xs font-medium text-foreground">
+                          context/handoff.md
+                        </strong>
+                      </div>
+                      <UiBadge size="sm" variant="muted">
+                        {t("最近交接摘要（只读）")}
+                      </UiBadge>
+                    </header>
+                    {handoffDoc?.content ? (
+                      <pre className="m-0 max-h-60 overflow-auto whitespace-pre-wrap break-words p-3.5 font-mono text-xs leading-relaxed text-foreground/90">
+                        {handoffDoc.content}
+                      </pre>
+                    ) : (
+                      <p className="p-3.5 text-xs text-muted-foreground">
+                        {t("暂无 handoff.md")}
+                      </p>
+                    )}
+                  </section>
+                </div>
+              )}
+
+              {tab === "projects" && (
+                <div className="flex flex-col gap-3.5" id="nyx-panel-projects">
+                  {projectDocs.length === 0 ? (
+                    <p className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                      {t("暂无项目上下文文档。")}
+                    </p>
+                  ) : (
+                    <>
+                      <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                        {projectDocs.map((doc) => {
+                          const active = selectedProjectSlug === doc.slug;
+                          return (
+                            <li key={doc.slug}>
+                              <button
+                                type="button"
+                                className={cn(
+                                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
+                                  active
+                                    ? "border-primary/40 bg-primary/[0.05] text-foreground"
+                                    : "border-border/70 bg-background text-foreground hover:bg-accent/60",
+                                )}
+                                data-project-doc={doc.slug}
+                                data-active={active ? "true" : "false"}
+                                onClick={() => void openProjectDoc(doc.slug)}
+                              >
+                                <span className="truncate font-medium">{doc.title || doc.slug}</span>
+                                <span className="shrink-0 font-mono text-2xs text-muted-foreground">
+                                  {doc.rel_path}
+                                </span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                      {selectedProjectDoc && (
+                        <section className="overflow-hidden rounded-xl border border-border bg-background">
+                          <header className="flex items-center justify-between gap-2 border-b border-border/80 bg-card/60 px-3.5 py-2.5">
+                            <strong className="truncate font-mono text-xs font-medium text-foreground">
+                              {selectedProjectDoc.doc.rel_path}
+                            </strong>
+                            <UiBadge size="sm" variant="secondary">
+                              {t("本地文件")}
+                            </UiBadge>
+                          </header>
+                          <pre
+                            className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words p-3.5 font-mono text-xs leading-relaxed text-foreground/90"
+                            id="nyx-project-content"
+                          >
+                            {selectedProjectDoc.content}
+                          </pre>
+                        </section>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {tab === "lessons" && (
+                <div className="flex flex-col gap-3.5" id="nyx-panel-lessons">
+                  {lessonDocs.length === 0 ? (
+                    <p className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                      {t("暂无 Lesson 记录。")}
+                    </p>
+                  ) : (
+                    <>
+                      <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                        {lessonDocs.map((doc) => {
+                          const retired = doc.status === "retired";
+                          const active = selectedLessonSlug === doc.slug;
+                          return (
+                            <li key={doc.slug}>
+                              <button
+                                type="button"
+                                className={cn(
+                                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
+                                  active
+                                    ? "border-primary/40 bg-primary/[0.05] text-foreground"
+                                    : "border-border/70 bg-background text-foreground hover:bg-accent/60",
+                                )}
+                                data-lesson-doc={doc.slug}
+                                data-active={active ? "true" : "false"}
+                                onClick={() => void openLessonDoc(doc.slug)}
+                              >
+                                <span className="truncate font-medium">{doc.title || doc.slug}</span>
+                                <UiBadge
+                                  size="sm"
+                                  variant={retired ? "muted" : "success"}
+                                  data-retired={retired ? "true" : "false"}
+                                >
+                                  {retired ? t("已退役") : t("活跃")}
+                                </UiBadge>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                      {selectedLessonDoc && (
+                        <section className="overflow-hidden rounded-xl border border-border bg-background">
+                          <header className="flex items-center justify-between gap-2 border-b border-border/80 bg-card/60 px-3.5 py-2.5">
+                            <strong className="truncate font-mono text-xs font-medium text-foreground">
+                              {selectedLessonDoc.doc.rel_path}
+                            </strong>
+                            <UiBadge
+                              size="sm"
+                              variant={selectedLessonDoc.doc.status === "retired" ? "muted" : "success"}
+                              data-retired={
+                                selectedLessonDoc.doc.status === "retired" ? "true" : "false"
+                              }
+                            >
+                              {selectedLessonDoc.doc.status === "retired"
+                                ? t("已退役")
+                                : t("活跃")}
+                            </UiBadge>
+                          </header>
+                          <pre
+                            className="m-0 max-h-96 overflow-auto whitespace-pre-wrap break-words p-3.5 font-mono text-xs leading-relaxed text-foreground/90"
+                            id="nyx-lesson-content"
+                          >
+                            {selectedLessonDoc.content}
+                          </pre>
+                        </section>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {tab === "search" && (
+                <div className="flex flex-col gap-4" id="nyx-panel-search">
+                  <form
+                    className="flex flex-col gap-2.5 rounded-xl border border-border bg-background p-3"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void runSearch(searchQuery);
+                    }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                        <input
+                          type="search"
+                          id="nyx-search-input"
+                          className="h-8 w-full rounded-lg border border-border bg-card pr-3 pl-8 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+                          value={searchQuery}
+                          placeholder={t("三路混合检索（FTS5 + grep + vector）…")}
+                          onChange={(e) => setSearchQuery(e.currentTarget.value)}
+                        />
+                      </div>
+                      <Button
+                        type="submit"
+                        id="nyx-search-submit"
+                        variant="default"
+                        size="sm"
+                        disabled={searching}
+                      >
+                        {t("检索")}
+                      </Button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                      <span>{t("检索范围：")}</span>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                        <input
+                          type="checkbox"
+                          className="size-3.5 rounded border-input accent-primary"
+                          checked={searchSources.memory}
+                          onChange={(e) =>
+                            setSearchSources((prev) => ({
+                              ...prev,
+                              memory: e.currentTarget.checked,
+                            }))
+                          }
+                        />
+                        <span>{t("记忆文档")}</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                        <input
+                          type="checkbox"
+                          className="size-3.5 rounded border-input accent-primary"
+                          checked={searchSources.transcripts}
+                          onChange={(e) =>
+                            setSearchSources((prev) => ({
+                              ...prev,
+                              transcripts: e.currentTarget.checked,
+                            }))
+                          }
+                        />
+                        <span>{t("会话记录")}</span>
+                      </label>
+                    </div>
+                  </form>
+
+                  {searchHits !== null && (
+                    <section className="flex flex-col gap-2">
+                      {searchHits.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">{t("无匹配结果")}</p>
+                      ) : (
+                        <ul className="m-0 flex list-none flex-col gap-2 p-0" id="nyx-search-hits">
+                          {searchHits.map((hit) => {
+                            const clickable = Boolean(resolveHitTarget(hit));
+                            return (
+                              <li key={`${hit.source}:${hit.doc_id}:${hit.rel_path}`}>
+                                <button
+                                  type="button"
+                                  className={cn(
+                                    "nyx-hit-card flex w-full flex-col gap-1 rounded-xl border border-border bg-background p-3 text-left transition-colors",
+                                    clickable
+                                      ? "cursor-pointer hover:border-input hover:bg-accent/50"
+                                      : "cursor-default opacity-80",
+                                  )}
+                                  disabled={!clickable}
+                                  onClick={() => handleOpenSearchHit(hit)}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <strong className="truncate text-xs font-semibold text-foreground">
+                                      {hit.title || hit.doc_id}
+                                    </strong>
+                                    <UiBadge size="sm" variant="info" className="font-mono">
+                                      {(hit.matched_modes || []).join(" + ") || hit.source}
+                                    </UiBadge>
+                                  </div>
+                                  <div className="truncate font-mono text-2xs text-muted-foreground">
+                                    {hit.rel_path}
+                                  </div>
+                                  {hit.snippet && (
+                                    <p className="line-clamp-3 text-xs leading-relaxed text-muted-foreground">
+                                      {hit.snippet}
+                                    </p>
+                                  )}
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
                     </section>
                   )}
-                </>
+
+                  <section className="flex flex-col gap-2">
+                    <h3 className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      <MoonStar className="size-3" />
+                      <span>{t("Dream 巩固报告")}</span>
+                    </h3>
+                    {(status?.recent_dreams ?? []).length === 0 ? (
+                      <p className="text-xs text-muted-foreground">{t("暂无 Dream 巩固报告。")}</p>
+                    ) : (
+                      <ul className="m-0 flex list-none flex-col gap-2 p-0">
+                        {(status?.recent_dreams ?? []).map((dream) => (
+                          <li
+                            key={dream.dream_id}
+                            className="flex flex-col gap-1.5 rounded-xl border border-border bg-background p-3"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <strong className="font-mono text-xs font-semibold text-foreground">
+                                {dream.dream_id}
+                              </strong>
+                              <UiBadge size="sm" variant="secondary">
+                                {dream.status}
+                              </UiBadge>
+                            </div>
+                            <p className="text-xs leading-relaxed text-muted-foreground">
+                              {dream.summary}
+                            </p>
+                            <div className="font-mono text-2xs text-muted-foreground tabular-nums">
+                              {t("已处理 {overrides} 条覆盖 · 新增 {created} · 更新 {updated}", {
+                                overrides: dream.overrides_processed,
+                                created: dream.lessons_created,
+                                updated: dream.lessons_updated,
+                              })}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+
+                  <section className="flex flex-col gap-2">
+                    <h3 className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      <Sparkles className="size-3" />
+                      <span>{t("裁决覆盖审计（overrides.jsonl）")}</span>
+                    </h3>
+                    {overrides.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">{t("暂无裁决覆盖记录。")}</p>
+                    ) : (
+                      <ul className="m-0 flex list-none flex-col gap-2 p-0">
+                        {overrides.map((entry) => (
+                          <li
+                            key={entry.override_id}
+                            className="flex flex-col gap-1 rounded-xl border border-border bg-background p-3"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <strong className="font-mono text-xs font-semibold text-foreground">
+                                {entry.escalation_id}
+                              </strong>
+                              <UiBadge
+                                size="sm"
+                                variant={entry.processed ? "success" : "warning"}
+                                data-processed={entry.processed ? "true" : "false"}
+                              >
+                                {entry.processed ? t("已巩固") : t("待巩固")}
+                              </UiBadge>
+                            </div>
+                            <p className="text-xs text-foreground/90">
+                              {entry.original_ruling} → {entry.user_override}
+                            </p>
+                            {entry.reason && (
+                              <div className="text-2xs text-muted-foreground">{entry.reason}</div>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+                </div>
               )}
             </div>
-          )}
+          </ScrollArea>
 
-          {tab === "search" && (
-            <div className="nyx-panel" id="nyx-panel-search">
-              <form
-                className="nyx-search-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void runSearch(searchQuery);
+          {onBackToZeus && (
+            <SheetFooter>
+              <Button
+                type="button"
+                variant="default"
+                size="sm"
+                onClick={() => {
+                  onClose();
+                  onBackToZeus();
                 }}
               >
-                <div className="nyx-search-row">
-                  <input
-                    type="search"
-                    id="nyx-search-input"
-                    className="nyx-search-input"
-                    value={searchQuery}
-                    placeholder={t("三路混合检索（FTS5 + grep + vector）…")}
-                    onChange={(e) => setSearchQuery(e.currentTarget.value)}
-                  />
-                  <button
-                    type="submit"
-                    id="nyx-search-submit"
-                    className="btn btn-primary"
-                    disabled={searching}
-                  >
-                    {t("检索")}
-                  </button>
-                </div>
-
-                <div className="nyx-search-sources">
-                  <span>{t("检索范围：")}</span>
-                  <label className="nyx-check">
-                    <input
-                      type="checkbox"
-                      checked={searchSources.memory}
-                      onChange={(e) =>
-                        setSearchSources((prev) => ({
-                          ...prev,
-                          memory: e.currentTarget.checked,
-                        }))
-                      }
-                    />
-                    <span>{t("记忆文档")}</span>
-                  </label>
-                  <label className="nyx-check">
-                    <input
-                      type="checkbox"
-                      checked={searchSources.transcripts}
-                      onChange={(e) =>
-                        setSearchSources((prev) => ({
-                          ...prev,
-                          transcripts: e.currentTarget.checked,
-                        }))
-                      }
-                    />
-                    <span>{t("会话记录")}</span>
-                  </label>
-                </div>
-              </form>
-
-              {searchHits !== null && (
-                <section className="nyx-hits-section">
-                  {searchHits.length === 0 ? (
-                    <p className="nyx-empty">{t("无匹配结果")}</p>
-                  ) : (
-                    <ul className="nyx-hits-list" id="nyx-search-hits">
-                      {searchHits.map((hit) => {
-                        const clickable = Boolean(resolveHitTarget(hit));
-                        return (
-                          <li key={`${hit.source}:${hit.doc_id}:${hit.rel_path}`}>
-                            <button
-                              type="button"
-                              className="nyx-hit-card"
-                              disabled={!clickable}
-                              onClick={() => handleOpenSearchHit(hit)}
-                            >
-                              <div className="nyx-hit-head">
-                                <strong>{hit.title || hit.doc_id}</strong>
-                                <span className="nyx-meta-mono">
-                                  {(hit.matched_modes || []).join(" + ") || hit.source}
-                                </span>
-                              </div>
-                              <div className="nyx-hit-path">{hit.rel_path}</div>
-                              {hit.snippet && <p className="nyx-hit-snippet">{hit.snippet}</p>}
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </section>
-              )}
-
-              <section className="nyx-section">
-                <h3 className="nyx-section-title">{t("Dream 巩固报告")}</h3>
-                {(status?.recent_dreams ?? []).length === 0 ? (
-                  <p className="nyx-empty">{t("暂无 Dream 巩固报告。")}</p>
-                ) : (
-                  <ul className="nyx-dream-list">
-                    {(status?.recent_dreams ?? []).map((dream) => (
-                      <li key={dream.dream_id} className="nyx-doc-card nyx-dream-card">
-                        <div className="nyx-hit-head">
-                          <strong>{dream.dream_id}</strong>
-                          <span className="nyx-status-tag">{dream.status}</span>
-                        </div>
-                        <p className="nyx-hit-snippet">{dream.summary}</p>
-                        <div className="nyx-meta-mono">
-                          {t("已处理 {overrides} 条覆盖 · 新增 {created} · 更新 {updated}", {
-                            overrides: dream.overrides_processed,
-                            created: dream.lessons_created,
-                            updated: dream.lessons_updated,
-                          })}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-
-              <section className="nyx-section">
-                <h3 className="nyx-section-title">{t("裁决覆盖审计（overrides.jsonl）")}</h3>
-                {overrides.length === 0 ? (
-                  <p className="nyx-empty">{t("暂无裁决覆盖记录。")}</p>
-                ) : (
-                  <ul className="nyx-override-list">
-                    {overrides.map((entry) => (
-                      <li key={entry.override_id} className="nyx-doc-card nyx-override-card">
-                        <div className="nyx-hit-head">
-                          <strong>{entry.escalation_id}</strong>
-                          <span
-                            className="nyx-status-tag"
-                            data-processed={entry.processed ? "true" : "false"}
-                          >
-                            {entry.processed ? t("已巩固") : t("待巩固")}
-                          </span>
-                        </div>
-                        <p className="nyx-hit-snippet">
-                          {entry.original_ruling} → {entry.user_override}
-                        </p>
-                        {entry.reason && <div className="nyx-hit-path">{entry.reason}</div>}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-            </div>
+                <ArrowLeft className="size-3.5" />
+                <span>{t("回到 Zeus")}</span>
+              </Button>
+            </SheetFooter>
           )}
-        </div>
-
-        {onBackToZeus && (
-          <footer className="nyx-drawer-foot">
-            <button
-              type="button"
-              className="btn btn-primary nyx-back-zeus-btn"
-              onClick={() => {
-                onClose();
-                onBackToZeus();
-              }}
-            >
-              {t("回到 Zeus")}
-            </button>
-          </footer>
-        )}
-      </aside>
-    </div>
+        </SheetPopup>
+      )}
+    </Sheet>
   );
 }

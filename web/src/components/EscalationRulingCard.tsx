@@ -1,3 +1,18 @@
+/*
+ * Symmetric Escalation Ruling Card
+ * Built on T3 Code MIT Button/Badge primitives with unbiased equal-width option comparison.
+ */
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Check,
+  ChevronRight,
+  FileText,
+  GitBranch,
+  PenLine,
+  Scale,
+  ShieldAlert,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { ApiError } from "../api/client";
@@ -9,7 +24,10 @@ import {
   type SymmetricOptionView,
 } from "../api/zeusClient";
 import { useT } from "../i18n";
+import { cn } from "../lib/cn";
 import { isView, type View } from "../lib/labels";
+import { UiBadge } from "./ui/badge";
+import { Button } from "./ui/button";
 
 export interface EscalationRulingCardProps {
   escalation: EscalationView;
@@ -64,15 +82,15 @@ function isContextRef(ref: string): boolean {
   );
 }
 
-function resolvedBadgeLabel(
+function resolvedBadgeMeta(
   status: EscalationView["status"],
   t: (k: string) => string,
-): { label: string; variant: "ok" | "warn" | "muted" } {
-  if (status === "applied") return { label: t("已应用"), variant: "ok" };
-  if (status === "fenced") return { label: t("已围栏阻断（下游未应用）"), variant: "warn" };
-  if (status === "zeus_resolved") return { label: t("已由 Zeus 自动裁决"), variant: "ok" };
+): { label: string; variant: "success" | "warning" | "muted" } {
+  if (status === "applied") return { label: t("已应用"), variant: "success" };
+  if (status === "fenced") return { label: t("已围栏阻断（下游未应用）"), variant: "warning" };
+  if (status === "zeus_resolved") return { label: t("已由 Zeus 自动裁决"), variant: "success" };
   if (status === "superseded") return { label: t("已由更晚裁决替代"), variant: "muted" };
-  return { label: t("已裁决"), variant: "ok" };
+  return { label: t("已裁决"), variant: "success" };
 }
 
 function extractChosenLabel(escalation: EscalationView): string {
@@ -214,10 +232,11 @@ export function EscalationRulingCard({
         <button
           key={ref}
           type="button"
-          className="esc-ref-pill esc-ref-link"
+          className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
           onClick={() => onNavigateRun(runRef.runId, runRef.view)}
         >
-          {ref}
+          <GitBranch className="size-3 text-muted-foreground" />
+          <span>{ref}</span>
         </button>
       );
     }
@@ -226,55 +245,77 @@ export function EscalationRulingCard({
         <button
           key={ref}
           type="button"
-          className="esc-ref-pill esc-ref-link"
+          className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
           onClick={() => onOpenNyxDoc(ref)}
         >
-          {ref}
+          <FileText className="size-3 text-muted-foreground" />
+          <span>{ref}</span>
         </button>
       );
     }
     return (
-      <span key={ref} className="esc-ref-pill">
+      <span
+        key={ref}
+        className="esc-ref-pill inline-flex items-center gap-1 rounded-md border border-border/70 bg-secondary/40 px-2 py-0.5 font-mono text-2xs text-muted-foreground"
+      >
         {ref}
       </span>
     );
   }
 
   if (!isActionable) {
-    const badge = resolvedBadgeLabel(escalation.status, t);
+    const badge = resolvedBadgeMeta(escalation.status, t);
     const chosen = extractChosenLabel(escalation);
     return (
       <section
-        className="esc-receipt"
+        className="esc-receipt flex flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3 shadow-2xs"
         data-escalation-id={escalation.escalation_id}
         data-status={escalation.status}
         data-fenced={escalation.status === "fenced" ? "true" : "false"}
       >
-        <div className="esc-receipt-row">
-          <span className="esc-receipt-badge" data-variant={badge.variant}>
-            {badge.label}
-          </span>
-          <span className="esc-receipt-question">{escalation.question_summary}</span>
-          {chosen && <span className="esc-receipt-choice">{chosen}</span>}
-          <button
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <UiBadge
+              className="esc-receipt-badge"
+              variant={badge.variant}
+              data-variant={badge.variant}
+            >
+              <Check className="size-3" />
+              <span>{badge.label}</span>
+            </UiBadge>
+            <span className="esc-receipt-question text-sm font-medium text-foreground">
+              {escalation.question_summary}
+            </span>
+            {chosen && (
+              <span className="esc-receipt-choice rounded-md border border-border bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
+                {chosen}
+              </span>
+            )}
+          </div>
+          <Button
             type="button"
-            className="btn btn-quiet esc-override-toggle"
+            variant="ghost"
+            size="xs"
+            className="esc-override-toggle"
             onClick={() => setOverrideOpen((prev) => !prev)}
           >
-            {overrideOpen ? t("取消") : t("覆盖裁决")}
-          </button>
+            <PenLine className="size-3" />
+            <span>{overrideOpen ? t("取消") : t("覆盖裁决")}</span>
+          </Button>
         </div>
 
         {(groundingRefs.length > 0 || escalation.run_id) && (
-          <div className="esc-grounding">
-            <span className="esc-grounding-label">{t("证据链：")}</span>
+          <div className="esc-grounding flex flex-wrap items-center gap-1.5">
+            <span className="text-2xs font-medium text-muted-foreground">{t("证据链：")}</span>
             {escalation.run_id && (
               <button
                 type="button"
-                className="esc-ref-pill esc-ref-link"
+                className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
                 onClick={() => onNavigateRun(escalation.run_id!, "design")}
               >
-                {escalation.run_id}#design ↗
+                <GitBranch className="size-3 text-muted-foreground" />
+                <span>{escalation.run_id}#design</span>
+                <ArrowUpRight className="size-3 text-muted-foreground" />
               </button>
             )}
             {groundingRefs.map((ref) => renderRefPill(ref))}
@@ -282,75 +323,85 @@ export function EscalationRulingCard({
         )}
 
         {(fencedNotice || escalation.status === "fenced") && (
-          <p className="esc-fenced-note" role="status">
-            {t("该裁决被下游围栏拦截（可能已过期或被替代），下游运行未应用此更改。")}
-          </p>
+          <div
+            className="esc-fenced-note flex items-start gap-2 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-warning-foreground"
+            role="status"
+          >
+            <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
+            <span>{t("该裁决被下游围栏拦截（可能已过期或被替代），下游运行未应用此更改。")}</span>
+          </div>
         )}
 
         {error && (
-          <p className="esc-error" role="alert">
+          <p className="esc-error text-xs text-error-foreground" role="alert">
             {error}
           </p>
         )}
 
         {overrideOpen && (
-          <div className="esc-override-form">
+          <div className="esc-override-form flex flex-col gap-2.5 rounded-lg border border-border bg-background p-3">
             {options.length > 0 && (
-              <div className="esc-override-options">
-                {options.map((opt) => (
-                  <button
-                    key={opt.option_id}
-                    type="button"
-                    className="btn btn-quiet esc-override-opt"
-                    data-selected={overrideOptionId === opt.option_id ? "true" : "false"}
-                    onClick={() => {
-                      setOverrideOptionId(opt.option_id);
-                      if (!overrideMessage.trim()) {
-                        setOverrideMessage(`${opt.option_id}: ${opt.label}`);
-                      }
-                    }}
-                  >
-                    {opt.option_id} · {opt.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap gap-1.5">
+                {options.map((opt) => {
+                  const active = overrideOptionId === opt.option_id;
+                  return (
+                    <Button
+                      key={opt.option_id}
+                      type="button"
+                      size="xs"
+                      variant={active ? "secondary" : "outline"}
+                      className={cn(
+                        "esc-override-opt",
+                        active && "border-primary text-foreground",
+                      )}
+                      data-selected={active ? "true" : "false"}
+                      onClick={() => {
+                        setOverrideOptionId(opt.option_id);
+                        if (!overrideMessage.trim()) {
+                          setOverrideMessage(`${opt.option_id}: ${opt.label}`);
+                        }
+                      }}
+                    >
+                      {opt.option_id} · {opt.label}
+                    </Button>
+                  );
+                })}
               </div>
             )}
-            <label className="esc-field">
+            <label className="flex flex-col gap-1 text-xs font-medium text-muted-foreground">
               <span>{t("新的裁决说明")}</span>
               <input
                 type="text"
-                className="esc-input"
+                className="h-8 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
                 value={overrideMessage}
                 placeholder={t("输入新的裁决结论…")}
                 onChange={(e) => setOverrideMessage(e.currentTarget.value)}
               />
             </label>
-            <label className="esc-field">
+            <label className="flex flex-col gap-1 text-xs font-medium text-muted-foreground">
               <span>{t("覆盖原因")}</span>
               <input
                 type="text"
-                className="esc-input"
+                className="h-8 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
                 value={overrideReason}
                 placeholder={t("说明为何覆盖原裁决…")}
                 onChange={(e) => setOverrideReason(e.currentTarget.value)}
               />
             </label>
-            <div className="esc-override-actions">
-              <button
-                type="button"
-                className="btn btn-quiet"
-                onClick={() => setOverrideOpen(false)}
-              >
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button type="button" variant="ghost" size="xs" onClick={() => setOverrideOpen(false)}>
                 {t("取消")}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="btn btn-primary esc-override-submit"
+                variant="default"
+                size="xs"
+                className="esc-override-submit"
                 disabled={overriding || !overrideMessage.trim()}
                 onClick={() => void handleOverride()}
               >
                 {t("提交覆盖")}
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -358,43 +409,67 @@ export function EscalationRulingCard({
     );
   }
 
+  const gridColsClass =
+    options.length === 2
+      ? "sm:grid-cols-2"
+      : options.length >= 3
+        ? "sm:grid-cols-3"
+        : "grid-cols-1";
+
   return (
     <section
-      className={`esc-card ${compact ? "esc-card-compact" : ""}`.trim()}
+      className={cn(
+        "esc-card flex flex-col gap-3.5 rounded-xl border border-border bg-card shadow-2xs",
+        compact ? "p-3.5" : "p-4",
+      )}
       data-escalation-id={escalation.escalation_id}
       data-status={escalation.status}
       data-risk-tier={escalation.risk_tier}
       aria-label={escalation.question_summary}
     >
-      <header className="esc-card-head">
-        <div className="esc-head-left">
-          <span className="esc-tag-pill">
-            {t("Hermes → Zeus 强上报")} · {escalation.status}
-          </span>
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <UiBadge variant="warning" size="default">
+            <Scale className="size-3" />
+            <span>
+              {t("Hermes → Zeus 强上报")} · {escalation.status}
+            </span>
+          </UiBadge>
           {escalation.project_slug && (
-            <span className="esc-project-tag">{escalation.project_slug}</span>
+            <UiBadge variant="secondary" size="default" className="font-mono">
+              {escalation.project_slug}
+            </UiBadge>
           )}
         </div>
-        <div className="esc-head-right">
-          <span className="esc-meta-mono">
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-2xs text-muted-foreground tabular-nums">
             {escalation.escalation_id} · {escalation.risk_tier}
           </span>
           {onJumpToThread && escalation.zeus_thread_id && (
-            <button
+            <Button
               type="button"
-              className="btn btn-quiet esc-jump-thread"
+              variant="ghost"
+              size="xs"
+              className="esc-jump-thread"
               onClick={() => onJumpToThread(escalation.zeus_thread_id)}
             >
-              {t("前往对应对话")}
-            </button>
+              <span>{t("前往对应对话")}</span>
+              <ArrowUpRight className="size-3" />
+            </Button>
           )}
         </div>
       </header>
 
-      <h3 className="esc-question">{escalation.question_summary}</h3>
+      <h3 className="esc-question text-sm font-semibold leading-snug tracking-tight text-foreground">
+        {escalation.question_summary}
+      </h3>
 
       {options.length > 0 && (
-        <div className="esc-options-grid" role="radiogroup" aria-label={escalation.question_summary}>
+        <div
+          className={cn("esc-options-grid grid grid-cols-1 gap-2.5", gridColsClass)}
+          role="radiogroup"
+          aria-label={escalation.question_summary}
+        >
           {options.map((opt) => {
             const isSelected = selectedOptionId === opt.option_id;
             return (
@@ -403,24 +478,53 @@ export function EscalationRulingCard({
                 type="button"
                 role="radio"
                 aria-checked={isSelected}
-                className="esc-option-card"
+                className={cn(
+                  "esc-option-card group flex flex-col justify-between rounded-lg border p-3 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  isSelected
+                    ? "border-primary bg-primary/[0.04] ring-1 ring-primary"
+                    : "border-border bg-background hover:border-input hover:bg-accent/40",
+                )}
                 data-option-id={opt.option_id}
                 data-baseline={opt.is_do_nothing_baseline ? "true" : "false"}
                 data-selected={isSelected ? "true" : "false"}
                 onClick={() => setSelectedOptionId(opt.option_id)}
               >
-                <div className="esc-option-head">
-                  <strong className="esc-option-title">
-                    {opt.option_id}. {opt.label}
-                  </strong>
-                  {opt.is_do_nothing_baseline && (
-                    <span className="esc-baseline-tag">{t("基线")}</span>
-                  )}
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="inline-flex min-w-0 items-start gap-2">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                          isSelected
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-input bg-card group-hover:border-muted-foreground",
+                        )}
+                      >
+                        {isSelected && <span className="size-1.5 rounded-full bg-primary-foreground" />}
+                      </span>
+                      <strong className="text-xs font-semibold leading-snug text-foreground">
+                        {opt.option_id}. {opt.label}
+                      </strong>
+                    </span>
+                    {opt.is_do_nothing_baseline && (
+                      <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
+                        {t("基线")}
+                      </UiBadge>
+                    )}
+                  </div>
+                  <p className="pl-6 text-xs leading-relaxed text-muted-foreground">
+                    {opt.summary}
+                  </p>
                 </div>
-                <p className="esc-option-summary">{opt.summary}</p>
-                <div className="esc-failure-cost">
-                  <span className="esc-failure-label">{t("失败代价")}</span>
-                  <span className="esc-failure-text">{opt.failure_cost}</span>
+
+                <div className="esc-failure-cost mt-3 flex flex-col gap-0.5 border-t border-border/70 pt-2">
+                  <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    {t("失败代价")}
+                  </span>
+                  <span className="text-xs leading-snug text-foreground/85">
+                    {opt.failure_cost}
+                  </span>
                 </div>
               </button>
             );
@@ -429,13 +533,18 @@ export function EscalationRulingCard({
       )}
 
       {hasEvidenceBlock && (
-        <details className="esc-evidence">
-          <summary>{t("证据与局限性")}</summary>
-          <div className="esc-evidence-body">
+        <details className="esc-evidence group rounded-lg border border-border/80 bg-background/70">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <ChevronRight className="size-3.5 transition-transform duration-150 group-open:rotate-90" />
+            <span>{t("证据与局限性")}</span>
+          </summary>
+          <div className="flex flex-col gap-2.5 border-t border-border/70 px-3 py-2.5 text-xs">
             {evidence.length > 0 && (
               <div>
-                <div className="esc-evidence-label">{t("Hermes 证据")}</div>
-                <ul className="esc-evidence-list">
+                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  {t("Hermes 证据")}
+                </div>
+                <ul className="m-0 flex flex-col gap-1 pl-4 text-foreground/90">
                   {evidence.map((item, idx) => (
                     <li key={idx}>{item}</li>
                   ))}
@@ -444,8 +553,10 @@ export function EscalationRulingCard({
             )}
             {limitations.length > 0 && (
               <div>
-                <div className="esc-evidence-label">{t("已知局限")}</div>
-                <ul className="esc-evidence-list">
+                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  {t("已知局限")}
+                </div>
+                <ul className="m-0 flex flex-col gap-1 pl-4 text-foreground/90">
                   {limitations.map((item, idx) => (
                     <li key={idx}>{item}</li>
                   ))}
@@ -454,69 +565,77 @@ export function EscalationRulingCard({
             )}
             {escalation.residual_risk && (
               <div>
-                <div className="esc-evidence-label">{t("残余风险")}</div>
-                <p className="esc-residual-risk">{escalation.residual_risk}</p>
+                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  {t("残余风险")}
+                </div>
+                <p className="text-foreground/90">{escalation.residual_risk}</p>
               </div>
             )}
           </div>
         </details>
       )}
 
-      <div className="esc-note-row">
+      <div className="flex flex-col gap-2">
         <input
           type="text"
-          className="esc-input esc-note-input"
+          className="h-8 w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
           value={rulingMessage}
           placeholder={t("补充裁决说明或约束条件…")}
           aria-label={t("补充说明（可选）")}
           onChange={(e) => setRulingMessage(e.currentTarget.value)}
         />
-      </div>
 
-      {saveProfileRule && (
-        <div className="esc-profile-rule-row">
+        {saveProfileRule && (
           <input
             type="text"
-            className="esc-input esc-profile-rule-input"
+            className="h-8 w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
             value={profileRuleText}
             placeholder={t("待写入 profile.md 的长期偏好规则…")}
             onChange={(e) => setProfileRuleText(e.currentTarget.value)}
           />
+        )}
+      </div>
+
+      {error && (
+        <div
+          className="esc-error flex items-start gap-2 rounded-lg border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"
+          role="alert"
+        >
+          <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+          <span>{error}</span>
         </div>
       )}
 
-      {error && (
-        <p className="esc-error" role="alert">
-          {error}
-        </p>
-      )}
-
-      <footer className="esc-card-foot">
-        <div className="esc-refs">
+      <footer className="esc-card-foot flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
+        <div className="flex flex-wrap items-center gap-1.5">
           {escalation.run_id && (
             <button
               type="button"
-              className="esc-ref-pill esc-ref-link"
+              className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
               onClick={() => onNavigateRun(escalation.run_id!, "design")}
             >
-              {escalation.run_id}#design
+              <GitBranch className="size-3 text-muted-foreground" />
+              <span>{escalation.run_id}#design</span>
             </button>
           )}
           {groundingRefs.map((ref) => renderRefPill(ref))}
         </div>
 
-        <div className="esc-submit-group">
-          <label className="esc-profile-check">
+        <div className="ml-auto flex flex-wrap items-center gap-3">
+          <label className="esc-profile-check inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none hover:text-foreground">
             <input
               type="checkbox"
+              className="size-3.5 rounded border-input accent-primary"
               checked={saveProfileRule}
               onChange={(e) => setSaveProfileRule(e.currentTarget.checked)}
             />
             <span>{t("写入 profile.md")}</span>
           </label>
-          <button
+          <Button
             type="button"
-            className="btn btn-primary esc-confirm-btn"
+            variant="default"
+            size="sm"
+            className="esc-confirm-btn"
             disabled={!canSubmit}
             onClick={() => void handleConfirm()}
           >
@@ -525,7 +644,7 @@ export function EscalationRulingCard({
               : selectedOptionId
                 ? t("确认裁决（选 {opt}）", { opt: selectedOptionId })
                 : t("确认裁决")}
-          </button>
+          </Button>
         </div>
       </footer>
     </section>

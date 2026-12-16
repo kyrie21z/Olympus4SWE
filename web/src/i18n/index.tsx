@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 
+import { Button } from "../components/ui/button";
+import { cn } from "../lib/cn";
 import {
   LOCALE_META,
   DEFAULT_LOCALE,
@@ -83,17 +85,22 @@ export function LocaleToggle({ className = "" }: { className?: string }) {
   const target = nextLocale(locale);
   const title = target === "zh" ? t("切换为简体中文") : t("切换为英文界面");
   return (
-    <button
+    <Button
       type="button"
       id="locale-toggle"
-      className={`btn btn-quiet locale-toggle ${className}`.trim()}
+      variant="ghost"
+      size="compact"
+      className={cn(
+        "locale-toggle min-w-7 px-2 font-medium text-xs text-muted-foreground hover:text-foreground",
+        className,
+      )}
       data-locale={locale}
       aria-label={title}
       title={title}
       onClick={toggleLocale}
     >
-      <span className="locale-toggle-label">{LOCALE_META[locale].label}</span>
-    </button>
+      {LOCALE_META[locale].label}
+    </Button>
   );
 }
 

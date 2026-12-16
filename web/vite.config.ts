@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 
@@ -115,7 +116,7 @@ const GRAPH_CHUNK = "ariadne-graph";
 export default defineConfig({
   root: ROOT,
   base: "/static/",
-  plugins: [react(), graphChunkGuard(), sourceStampPlugin()],
+  plugins: [tailwindcss(), react(), graphChunkGuard(), sourceStampPlugin()],
   server: {
     // Same-origin API in dev: the FastAPI server (`uv run olympus serve`) answers /api and /healthz.
     proxy: {

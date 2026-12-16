@@ -1,3 +1,29 @@
+/*
+ * L1 Primary Surface — Zeus Command Workbench
+ * Adapted from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
+ * application shell geometry: quiet sidebar, 52px topbar, centered 48rem timeline,
+ * elevated composer card, and Base UI Popover/Sheet overlays.
+ */
+import {
+  AlertCircle,
+  ArrowUp,
+  ArrowUpRight,
+  BookOpen,
+  ChevronRight,
+  Compass,
+  FolderGit2,
+  Inbox,
+  Layers,
+  MessageSquare,
+  Moon,
+  PanelLeft,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  Sun,
+  Wrench,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError } from "../api/client";
@@ -16,11 +42,19 @@ import {
   type ZeusTurnStatus,
 } from "../api/zeusClient";
 import { LocaleToggle, useT } from "../i18n";
+import { cn } from "../lib/cn";
 import type { View } from "../lib/labels";
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
 import { EngineBudgetPopover } from "./EngineBudgetPopover";
 import { EscalationRulingCard } from "./EscalationRulingCard";
+import { UiBadge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { Kbd } from "./ui/kbd";
+import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "./ui/popover";
+import { ScrollArea } from "./ui/scroll-area";
+import { Separator } from "./ui/separator";
+import { StatusDot } from "./ui/status-dot";
 
 export interface NyxOpenRequest {
   tab?: "profile" | "projects" | "lessons" | "search";
@@ -115,7 +149,6 @@ export function ZeusShell({
   const [localTurn, setLocalTurn] = useState<ZeusTurnStatus | null>(null);
 
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const peekWrapRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const lastFingerprintRef = useRef<string>("");
   const loadSeqRef = useRef<number>(0);
@@ -143,55 +176,58 @@ export function ZeusShell({
     [],
   );
 
-  const loadThread = useCallback(async (id: string) => {
-    const seq = ++loadSeqRef.current;
-    setDetailLoading(true);
-    setDetailError(null);
-    try {
-      const next = await getZeusThread(id);
-      if (seq !== loadSeqRef.current) return;
-      setDetail(next);
-      if (next.active_turn) {
-        setTrackedTurn(next.active_turn);
-        return;
-      }
-      const prevTurn = trackedTurnRef.current;
-      if (prevTurn && prevTurn.thread_id === id) {
-        if (prevTurn.status === "failed") {
-          restoreDraftIfUnpersisted(id, next.messages);
+  const loadThread = useCallback(
+    async (id: string) => {
+      const seq = ++loadSeqRef.current;
+      setDetailLoading(true);
+      setDetailError(null);
+      try {
+        const next = await getZeusThread(id);
+        if (seq !== loadSeqRef.current) return;
+        setDetail(next);
+        if (next.active_turn) {
+          setTrackedTurn(next.active_turn);
           return;
         }
-        if (prevTurn.status === "running") {
-          try {
-            const turnRes = await getZeusTurn(prevTurn.turn_id);
-            if (seq !== loadSeqRef.current) return;
-            if (turnRes.turn.status === "failed") {
-              setTrackedTurn(turnRes.turn);
-              restoreDraftIfUnpersisted(id, next.messages);
-              return;
+        const prevTurn = trackedTurnRef.current;
+        if (prevTurn && prevTurn.thread_id === id) {
+          if (prevTurn.status === "failed") {
+            restoreDraftIfUnpersisted(id, next.messages);
+            return;
+          }
+          if (prevTurn.status === "running") {
+            try {
+              const turnRes = await getZeusTurn(prevTurn.turn_id);
+              if (seq !== loadSeqRef.current) return;
+              if (turnRes.turn.status === "failed") {
+                setTrackedTurn(turnRes.turn);
+                restoreDraftIfUnpersisted(id, next.messages);
+                return;
+              }
+              if (turnRes.turn.status === "running") {
+                setTrackedTurn(turnRes.turn);
+                return;
+              }
+            } catch {
+              // Fall through to clear stale turn reference.
             }
-            if (turnRes.turn.status === "running") {
-              setTrackedTurn(turnRes.turn);
-              return;
-            }
-          } catch {
-            // Fall through to clear stale turn reference.
           }
         }
+        if (lastSubmittedRef.current?.threadId === id) {
+          lastSubmittedRef.current = null;
+        }
+        setTrackedTurn(null);
+      } catch (err) {
+        if (seq !== loadSeqRef.current) return;
+        setDetailError(err instanceof Error ? err.message : t("加载 Zeus 对话详情失败"));
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setDetailLoading(false);
+        }
       }
-      if (lastSubmittedRef.current?.threadId === id) {
-        lastSubmittedRef.current = null;
-      }
-      setTrackedTurn(null);
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setDetailError(err instanceof Error ? err.message : t("加载 Zeus 对话详情失败"));
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setDetailLoading(false);
-      }
-    }
-  }, [restoreDraftIfUnpersisted, setTrackedTurn, t]);
+    },
+    [restoreDraftIfUnpersisted, setTrackedTurn, t],
+  );
 
   useEffect(() => {
     if (!activeThreadId) {
@@ -237,12 +273,8 @@ export function ZeusShell({
     [activeThreadId, loadThread],
   );
 
-  useZeusStream(
-    { apply: handleSnapshot },
-    { enabled: true, sse },
-  );
+  useZeusStream({ apply: handleSnapshot }, { enabled: true, sse });
 
-  // Track active turn directly until terminal state so fast failures never miss SSE sampling.
   useEffect(() => {
     if (!localTurn || localTurn.status !== "running" || !activeThreadId) return;
     let cancelled = false;
@@ -269,25 +301,6 @@ export function ZeusShell({
       window.clearInterval(timer);
     };
   }, [localTurn, activeThreadId, loadThread, setTrackedTurn]);
-
-  // Close Peek & Reply popover on Escape or outside click.
-  useEffect(() => {
-    if (!peekOpen) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (peekWrapRef.current && !peekWrapRef.current.contains(event.target as Node)) {
-        setPeekOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setPeekOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [peekOpen]);
 
   const threads = snapshot?.threads ?? [];
   const projects = snapshot?.projects ?? [];
@@ -379,7 +392,6 @@ export function ZeusShell({
     const text = rawText.trim();
     if (!text || isTurnRunning) return;
 
-    // `/recall <query>` shortcut directly opens Nyx search
     if (text === "/recall" || text.startsWith("/recall ")) {
       const query = text.slice("/recall".length).trim();
       setDraft("");
@@ -446,496 +458,693 @@ export function ZeusShell({
   return (
     <div
       id="zeus-shell"
-      className="zeus-shell"
+      className="flex h-dvh w-full overflow-hidden bg-background text-foreground"
       data-sidebar={sidebarOpen ? "open" : "closed"}
     >
-      <header className="zeus-topbar">
-        <div className="zeus-topbar-left">
-          <button
+      {/* Mobile sidebar backdrop */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-x-0 top-[var(--workspace-topbar-height)] bottom-0 z-30 bg-[var(--backdrop-scrim)] backdrop-blur-[2px] md:hidden"
+          aria-hidden="true"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
+      {/* Left Sidebar — T3 Code quiet zinc/obsidian navigation column */}
+      <aside
+        id="zeus-sidebar"
+        aria-label={t("近期对话")}
+        className={cn(
+          "flex w-[264px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-transform duration-200 ease-[var(--ease-drawer)]",
+          sidebarOpen
+            ? "fixed top-[var(--workspace-topbar-height)] bottom-0 left-0 z-40 translate-x-0 md:static md:z-auto md:h-full"
+            : "hidden",
+        )}
+      >
+        <div className="flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-sidebar-border/80 px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-card text-primary shadow-2xs">
+              <Compass className="size-3.5" />
+            </span>
+            <span className="truncate text-xs font-semibold tracking-tight text-sidebar-foreground">
+              Olympus4SWE
+            </span>
+          </div>
+          <Button
             type="button"
-            id="zeus-sidebar-toggle"
-            className="btn btn-quiet zeus-icon-btn"
-            aria-label={t("展开或收起侧边栏")}
-            aria-expanded={sidebarOpen}
-            onClick={() => setSidebarOpen((prev) => !prev)}
+            variant="ghost"
+            size="icon-xs"
+            className="md:hidden"
+            aria-label={t("关闭")}
+            onClick={() => setSidebarOpen(false)}
           >
-            ☰
-          </button>
-
-          <div className="zeus-brand">
-            <span
-              className="zeus-dot"
-              data-tone={isTurnRunning ? "live" : pendingCount > 0 ? "warn" : "ok"}
-              aria-hidden="true"
-            />
-            <h1 className="zeus-title">{t("Zeus · 主控对话")}</h1>
-          </div>
-
-          <div className="zeus-popover-wrap" ref={peekWrapRef}>
-            <button
-              type="button"
-              id="zeus-live-capsule"
-              className="zeus-live-capsule"
-              data-pending={pendingCount > 0 ? "true" : "false"}
-              aria-expanded={peekOpen}
-              aria-haspopup="dialog"
-              onClick={() => setPeekOpen((prev) => !prev)}
-            >
-              <span
-                className="zeus-dot"
-                data-tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "muted"}
-                aria-hidden="true"
-              />
-              <span>
-                {t("{running} 项推进中 · {pending} 项待裁决", {
-                  running: runningCount,
-                  pending: pendingCount,
-                })}
-              </span>
-            </button>
-
-            {peekOpen && (
-              <div
-                id="zeus-peek-popover"
-                className="zeus-popover zeus-peek-popover"
-                role="dialog"
-                aria-label={t("快速裁决收件箱")}
-              >
-                <header className="zeus-popover-head">
-                  <strong>{t("快速裁决收件箱")}</strong>
-                  <button
-                    type="button"
-                    className="btn btn-quiet zeus-popover-close"
-                    aria-label={t("关闭")}
-                    onClick={() => setPeekOpen(false)}
-                  >
-                    ×
-                  </button>
-                </header>
-                {pendingEscalations.length === 0 ? (
-                  <p className="zeus-popover-muted">{t("当前没有待拍板的强上报。")}</p>
-                ) : (
-                  <div className="zeus-peek-list">
-                    {pendingEscalations.map((esc) => (
-                      <EscalationRulingCard
-                        key={esc.escalation_id}
-                        escalation={esc}
-                        compact
-                        onResolved={handleEscalationResolved}
-                        onConflictRefresh={handleEscalationResolved}
-                        onNavigateRun={(runId, view) => {
-                          setPeekOpen(false);
-                          handleNavigateRun(runId, view);
-                        }}
-                        onOpenNyxDoc={(ref) => {
-                          setPeekOpen(false);
-                          handleOpenNyxRef(ref);
-                        }}
-                        onJumpToThread={(tid) => {
-                          setPeekOpen(false);
-                          onNavigate({ kind: "zeus", threadId: tid });
-                        }}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+            <X className="size-3.5" />
+          </Button>
         </div>
 
-        <div className="zeus-topbar-right">
-          <EngineBudgetPopover />
-
-          <button
-            type="button"
-            id="zeus-nyx-toggle"
-            className="btn btn-quiet zeus-topbar-pill"
-            onClick={() => onOpenNyx()}
-          >
-            {t("上下文 Nyx ⌘K")}
-          </button>
-
-          <button
-            type="button"
-            id="zeus-all-runs"
-            className="btn btn-quiet zeus-topbar-pill"
-            onClick={() => onNavigate({ kind: "runs" })}
-          >
-            {t("全部运行")}
-          </button>
-
-          <button
-            type="button"
-            id="theme-toggle"
-            className="btn btn-quiet zeus-icon-btn"
-            aria-label={theme === "dark" ? t("切换到浅色") : t("切换到深色")}
-            title={theme === "dark" ? t("切换到浅色") : t("切换到深色")}
-            onClick={onToggleTheme}
-          >
-            {theme === "dark" ? "☀" : "☾"}
-          </button>
-
-          <LocaleToggle />
-        </div>
-      </header>
-
-      <div className="zeus-body">
-        <aside id="zeus-sidebar" className="zeus-sidebar" aria-label={t("近期对话")}>
-          <button
+        <div className="p-2.5">
+          <Button
             type="button"
             id="zeus-new-thread"
-            className="btn zeus-new-thread-btn"
+            variant="outline"
+            size="sm"
+            className="w-full justify-start gap-2 border-border bg-card text-foreground shadow-2xs hover:bg-sidebar-row-hover"
             onClick={() => void handleNewThread()}
           >
-            {t("+ 新对话")}
-          </button>
+            <Plus className="size-3.5 text-muted-foreground" />
+            <span>{t("+ 新对话").replace(/^\+\s*/, "")}</span>
+          </Button>
+        </div>
 
-          <div className="zeus-sidebar-section">
-            <div className="zeus-sidebar-heading">{t("注意力收件箱")}</div>
-            <button
-              type="button"
-              id="zeus-inbox-pending"
-              className="zeus-sidebar-row zeus-inbox-row"
-              data-has-pending={pendingCount > 0 ? "true" : "false"}
-              onClick={() => setPeekOpen(true)}
-            >
-              <span>{t("待我拍板")}</span>
-              {pendingCount > 0 && (
-                <span className="zeus-count-badge" id="zeus-pending-count">
-                  {pendingCount}
-                </span>
-              )}
-            </button>
-          </div>
-
-          <div className="zeus-sidebar-section">
-            <div className="zeus-sidebar-heading">{t("项目")}</div>
-            {projects.length === 0 ? (
-              <p className="zeus-sidebar-empty">{t("暂无注册项目")}</p>
-            ) : (
-              <ul className="zeus-sidebar-list">
-                {projects.map((proj) => (
-                  <li key={proj.project_id} className="zeus-project-item">
-                    <button
-                      type="button"
-                      className="zeus-sidebar-row zeus-project-btn"
-                      data-project-slug={proj.slug}
-                      onClick={() => insertProjectMention(proj.slug)}
-                    >
-                      <span
-                        className="zeus-dot"
-                        data-tone={projectTone(proj)}
-                        aria-hidden="true"
-                      />
-                      <span className="zeus-sidebar-label">{proj.name || proj.slug}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="zeus-project-runs-link"
-                      aria-label={`${t("查看项目运行")}: ${proj.slug}`}
-                      title={t("查看项目运行")}
-                      onClick={() => onNavigate({ kind: "runs", projectSlug: proj.slug })}
-                    >
-                      ↗
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          <div className="zeus-sidebar-section zeus-sidebar-threads">
-            <div className="zeus-sidebar-heading">{t("近期对话")}</div>
-            {threads.length === 0 ? (
-              <p className="zeus-sidebar-empty">{t("暂无对话记录")}</p>
-            ) : (
-              <ul className="zeus-sidebar-list">
-                {threads.map((th) => {
-                  const isActive = th.thread_id === activeThreadId;
-                  return (
-                    <li key={th.thread_id}>
-                      <button
-                        type="button"
-                        className="zeus-sidebar-row zeus-thread-row"
-                        data-thread-id={th.thread_id}
-                        data-active={isActive ? "true" : "false"}
-                        onClick={() => {
-                          onNavigate({ kind: "zeus", threadId: th.thread_id });
-                          if (window.innerWidth < 820) setSidebarOpen(false);
-                        }}
-                      >
-                        <span className="zeus-sidebar-label">
-                          {th.title || th.thread_id}
-                        </span>
-                        {th.pending_escalation_count > 0 && (
-                          <span className="zeus-count-badge">
-                            {th.pending_escalation_count}
-                          </span>
-                        )}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-        </aside>
-
-        {sidebarOpen && (
-          <div
-            className="zeus-sidebar-scrim"
-            aria-hidden="true"
-            onClick={() => setSidebarOpen(false)}
-          />
-        )}
-
-        <main className="zeus-main">
-          <div className="zeus-stream-container">
-            {detailError && (
-              <div className="zeus-error-banner" role="alert">
-                {detailError}
+        <ScrollArea className="flex-1 px-2.5 pb-3">
+          <div className="flex flex-col gap-4">
+            {/* Attention Inbox */}
+            <section className="flex flex-col gap-1">
+              <div className="px-2 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground">
+                {t("注意力收件箱")}
               </div>
-            )}
+              <button
+                type="button"
+                id="zeus-inbox-pending"
+                data-has-pending={pendingCount > 0 ? "true" : "false"}
+                onClick={() => setPeekOpen(true)}
+                className={cn(
+                  "flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  pendingCount > 0
+                    ? "bg-warning-surface text-warning-foreground hover:bg-warning-surface/80"
+                    : "text-sidebar-foreground/85 hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+                )}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Inbox className="size-3.5 shrink-0 opacity-75" />
+                  <span className="truncate">{t("待我拍板")}</span>
+                </span>
+                {pendingCount > 0 && (
+                  <UiBadge id="zeus-pending-count" variant="warning" size="sm">
+                    {pendingCount}
+                  </UiBadge>
+                )}
+              </button>
+            </section>
 
-            {timeline.length === 0 &&
-            !detailLoading &&
-            !isTurnRunning &&
-            activeTurn?.status !== "failed" ? (
-              <section className="zeus-empty-state">
-                <h2 className="zeus-empty-heading">{t("今天要推进什么？")}</h2>
-                <p className="zeus-empty-copy">
-                  {t(
-                    "向 Zeus 下达意图、使用 @项目 委派给 Hermes，或输入 /recall 检索 Nyx 上下文。",
-                  )}
+            {/* Registered Projects */}
+            <section className="flex flex-col gap-1">
+              <div className="px-2 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground">
+                {t("项目")}
+              </div>
+              {projects.length === 0 ? (
+                <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">
+                  {t("暂无注册项目")}
                 </p>
-                {projects.length > 0 && (
-                  <div className="zeus-quick-chips">
-                    {projects.slice(0, 5).map((proj) => (
+              ) : (
+                <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+                  {projects.map((proj) => (
+                    <li
+                      key={proj.project_id}
+                      className="group flex items-center gap-1 rounded-lg pr-1 transition-colors hover:bg-sidebar-row-hover"
+                    >
                       <button
-                        key={proj.project_id}
                         type="button"
-                        className="zeus-chip"
+                        className="flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg px-2 text-left text-xs font-medium text-sidebar-foreground/90 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        data-project-slug={proj.slug}
                         onClick={() => insertProjectMention(proj.slug)}
                       >
-                        @{proj.slug}
+                        <StatusDot tone={projectTone(proj)} className="size-1.5" />
+                        <FolderGit2 className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+                        <span className="truncate">{proj.name || proj.slug}</span>
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-70 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100"
+                        aria-label={`${t("查看项目运行")}: ${proj.slug}`}
+                        title={t("查看项目运行")}
+                        onClick={() => onNavigate({ kind: "runs", projectSlug: proj.slug })}
+                      >
+                        <ArrowUpRight className="size-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            {/* Recent Threads */}
+            <section className="flex flex-col gap-1">
+              <div className="px-2 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground">
+                {t("近期对话")}
+              </div>
+              {threads.length === 0 ? (
+                <p className="px-2 py-1 text-xs text-sidebar-muted-foreground">
+                  {t("暂无对话记录")}
+                </p>
+              ) : (
+                <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+                  {threads.map((th) => {
+                    const isActive = th.thread_id === activeThreadId;
+                    return (
+                      <li key={th.thread_id}>
+                        <button
+                          type="button"
+                          data-thread-id={th.thread_id}
+                          data-active={isActive ? "true" : "false"}
+                          onClick={() => {
+                            onNavigate({ kind: "zeus", threadId: th.thread_id });
+                            if (window.innerWidth < 820) setSidebarOpen(false);
+                          }}
+                          className={cn(
+                            "flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            isActive
+                              ? "border-border/80 bg-sidebar-row-selected font-medium text-sidebar-foreground shadow-2xs"
+                              : "border-transparent text-sidebar-foreground/80 hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+                          )}
+                        >
+                          <span className="inline-flex min-w-0 items-center gap-2">
+                            <MessageSquare className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+                            <span className="truncate">{th.title || th.thread_id}</span>
+                          </span>
+                          {th.pending_escalation_count > 0 && (
+                            <UiBadge variant="warning" size="sm">
+                              {th.pending_escalation_count}
+                            </UiBadge>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          </div>
+        </ScrollArea>
+      </aside>
+
+      {/* Primary Main Column */}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
+        {/* Clean 52px T3 Code Topbar */}
+        <header className="relative z-50 flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border bg-background/95 px-3 backdrop-blur-xs sm:px-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <Button
+              type="button"
+              id="zeus-sidebar-toggle"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("展开或收起侧边栏")}
+              aria-expanded={sidebarOpen}
+              onClick={() => setSidebarOpen((prev) => !prev)}
+            >
+              <PanelLeft className="size-4" />
+            </Button>
+
+            <div className="flex min-w-0 items-center gap-2">
+              <StatusDot
+                tone={isTurnRunning ? "live" : pendingCount > 0 ? "warn" : "ok"}
+                pulse={isTurnRunning}
+              />
+              <h1 className="zeus-title truncate text-sm font-semibold tracking-tight text-foreground">
+                {t("Zeus · 主控对话")}
+              </h1>
+            </div>
+
+            <Separator orientation="vertical" className="mx-0.5 hidden sm:block" />
+
+            {/* Peek & Reply Live Capsule */}
+            <Popover open={peekOpen} onOpenChange={setPeekOpen}>
+              <PopoverTrigger
+                render={
+                  <button
+                    type="button"
+                    id="zeus-live-capsule"
+                    data-pending={pendingCount > 0 ? "true" : "false"}
+                    aria-expanded={peekOpen}
+                    aria-haspopup="dialog"
+                    className={cn(
+                      "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs font-medium tabular-nums transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      pendingCount > 0
+                        ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface/85"
+                        : "border-border/80 bg-card text-muted-foreground hover:border-input hover:text-foreground",
+                    )}
+                  />
+                }
+              >
+                <StatusDot
+                  tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "muted"}
+                  className="size-1.5"
+                />
+                <span className="truncate">
+                  {t("{running} 项推进中 · {pending} 项待裁决", {
+                    running: runningCount,
+                    pending: pendingCount,
+                  })}
+                </span>
+              </PopoverTrigger>
+
+              <PopoverPopup
+                id="zeus-peek-popover"
+                align="start"
+                side="bottom"
+                sideOffset={8}
+                role="dialog"
+                aria-label={t("快速裁决收件箱")}
+                className="flex max-h-[75vh] w-[min(600px,calc(100vw-1.5rem))] flex-col overflow-hidden p-0"
+              >
+                <header className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <Inbox className="size-3.5 text-muted-foreground" />
+                    <PopoverTitle className="text-xs font-semibold tracking-tight">
+                      {t("快速裁决收件箱")}
+                    </PopoverTitle>
+                    {pendingCount > 0 && (
+                      <UiBadge variant="warning" size="sm">
+                        {pendingCount}
+                      </UiBadge>
+                    )}
                   </div>
-                )}
-              </section>
-            ) : (
-              <div className="zeus-timeline" id="zeus-timeline">
-                {timeline.map((item) => {
-                  if (item.kind === "message") {
-                    const msg = item.data;
-                    if (msg.role === "user") {
+                  <PopoverClose
+                    render={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={t("关闭")}
+                      />
+                    }
+                  >
+                    <X className="size-3.5" />
+                  </PopoverClose>
+                </header>
+
+                <div className="overflow-y-auto p-3">
+                  {pendingEscalations.length === 0 ? (
+                    <p className="py-4 text-center text-xs text-muted-foreground">
+                      {t("当前没有待拍板的强上报。")}
+                    </p>
+                  ) : (
+                    <div className="flex flex-col gap-3">
+                      {pendingEscalations.map((esc) => (
+                        <EscalationRulingCard
+                          key={esc.escalation_id}
+                          escalation={esc}
+                          compact
+                          onResolved={handleEscalationResolved}
+                          onConflictRefresh={handleEscalationResolved}
+                          onNavigateRun={(runId, view) => {
+                            setPeekOpen(false);
+                            handleNavigateRun(runId, view);
+                          }}
+                          onOpenNyxDoc={(ref) => {
+                            setPeekOpen(false);
+                            handleOpenNyxRef(ref);
+                          }}
+                          onJumpToThread={(tid) => {
+                            setPeekOpen(false);
+                            onNavigate({ kind: "zeus", threadId: tid });
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </PopoverPopup>
+            </Popover>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <div className="hidden md:flex md:items-center">
+              <EngineBudgetPopover />
+            </div>
+
+            <Button
+              type="button"
+              id="zeus-nyx-toggle"
+              variant="ghost"
+              size="compact"
+              className="gap-1.5 text-muted-foreground hover:text-foreground"
+              onClick={() => onOpenNyx()}
+            >
+              <BookOpen className="size-3.5" />
+              <span className="hidden sm:inline">{t("上下文 Nyx")}</span>
+              <Kbd className="hidden lg:inline-flex">⌘K</Kbd>
+            </Button>
+
+            <Button
+              type="button"
+              id="zeus-all-runs"
+              variant="ghost"
+              size="compact"
+              className="gap-1.5 text-muted-foreground hover:text-foreground"
+              onClick={() => onNavigate({ kind: "runs" })}
+            >
+              <Layers className="size-3.5" />
+              <span className="hidden sm:inline">{t("全部运行")}</span>
+            </Button>
+
+            <Separator orientation="vertical" className="mx-0.5 hidden sm:block" />
+
+            <Button
+              type="button"
+              id="theme-toggle"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={theme === "dark" ? t("切换到浅色") : t("切换到深色")}
+              title={theme === "dark" ? t("切换到浅色") : t("切换到深色")}
+              onClick={onToggleTheme}
+            >
+              {theme === "dark" ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+            </Button>
+
+            <LocaleToggle />
+          </div>
+        </header>
+
+        {/* Scrollable Conversation Area */}
+        <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="flex-1 overflow-y-auto">
+            <div className="mx-auto flex min-h-full w-full max-w-[var(--chat-content-max-width)] flex-col px-4 sm:px-6">
+              {detailError && (
+                <div
+                  className="zeus-error-banner mt-4 flex items-center gap-2 rounded-xl border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
+                  role="alert"
+                >
+                  <AlertCircle className="size-4 shrink-0" />
+                  <span>{detailError}</span>
+                </div>
+              )}
+
+              {timeline.length === 0 &&
+              !detailLoading &&
+              !isTurnRunning &&
+              activeTurn?.status !== "failed" ? (
+                <section className="my-auto flex flex-col items-center justify-center py-12 text-center">
+                  <div className="mb-4 inline-flex size-11 items-center justify-center rounded-2xl border border-border bg-card text-primary shadow-xs">
+                    <Compass className="size-5" />
+                  </div>
+                  <h2 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+                    {t("今天要推进什么？")}
+                  </h2>
+                  <p className="mt-2 max-w-md text-sm leading-relaxed text-muted-foreground">
+                    {t(
+                      "向 Zeus 下达意图、使用 @项目 委派给 Hermes，或输入 /recall 检索 Nyx 上下文。",
+                    )}
+                  </p>
+
+                  <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+                    {projects.slice(0, 5).map((proj) => (
+                      <Button
+                        key={proj.project_id}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="rounded-lg bg-card font-mono text-xs shadow-2xs"
+                        onClick={() => insertProjectMention(proj.slug)}
+                      >
+                        <FolderGit2 className="size-3 text-muted-foreground" />
+                        <span>@{proj.slug}</span>
+                      </Button>
+                    ))}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="rounded-lg bg-card text-xs text-muted-foreground shadow-2xs hover:text-foreground"
+                      onClick={() => onOpenNyx({ tab: "search" })}
+                    >
+                      <BookOpen className="size-3" />
+                      <span>/recall</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="rounded-lg bg-card text-xs text-muted-foreground shadow-2xs hover:text-foreground"
+                      onClick={() => onNavigate({ kind: "runs" })}
+                    >
+                      <Layers className="size-3" />
+                      <span>{t("全部运行")}</span>
+                    </Button>
+                  </div>
+                </section>
+              ) : (
+                <div className="flex flex-col gap-5 py-6" id="zeus-timeline">
+                  {timeline.map((item) => {
+                    if (item.kind === "message") {
+                      const msg = item.data;
+                      if (msg.role === "user") {
+                        return (
+                          <article
+                            key={msg.message_id}
+                            className="zeus-msg zeus-msg-user flex justify-end"
+                            data-message-id={msg.message_id}
+                          >
+                            <div className="zeus-user-bubble max-w-[85%] rounded-2xl rounded-br-sm bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground whitespace-pre-wrap">
+                              {msg.content}
+                            </div>
+                          </article>
+                        );
+                      }
+                      const toolCalls = msg.tool_calls || [];
+                      const nyxProv = nyxProvenanceForMessage(msg);
                       return (
                         <article
                           key={msg.message_id}
-                          className="zeus-msg zeus-msg-user"
+                          className="zeus-msg zeus-msg-assistant flex flex-col gap-2.5"
                           data-message-id={msg.message_id}
                         >
-                          <div className="zeus-user-bubble">{msg.content}</div>
+                          {toolCalls.length > 0 && (
+                            <details className="zeus-tool-summary group rounded-lg border border-border/80 bg-card/80">
+                              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+                                <span className="inline-flex min-w-0 items-center gap-2">
+                                  <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
+                                  <Wrench className="size-3.5 shrink-0 opacity-75" />
+                                  <span className="truncate font-mono text-xs text-foreground/90">
+                                    {summarizeToolCall(toolCalls[0])}
+                                    {toolCalls.length > 1 ? ` +${toolCalls.length - 1}` : ""}
+                                  </span>
+                                </span>
+                                <UiBadge size="sm" variant="secondary">
+                                  {t("工具调用（{count}）", { count: toolCalls.length })}
+                                </UiBadge>
+                              </summary>
+                              <ul className="m-0 flex list-none flex-col gap-1 border-t border-border/70 px-3 py-2">
+                                {toolCalls.map((call, idx) => (
+                                  <li
+                                    key={idx}
+                                    className="font-mono text-2xs text-muted-foreground"
+                                  >
+                                    <code>{summarizeToolCall(call)}</code>
+                                  </li>
+                                ))}
+                              </ul>
+                            </details>
+                          )}
+
+                          {msg.content && (
+                            <div className="zeus-assistant-text text-sm leading-relaxed text-foreground whitespace-pre-wrap">
+                              {msg.content}
+                            </div>
+                          )}
+
+                          {nyxProv && (
+                            <div className="zeus-nyx-provenance inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                              <Sparkles className="size-3 text-primary" />
+                              <span>
+                                {nyxProv === "update"
+                                  ? t("已更新全局上下文")
+                                  : t("已参考 Nyx 上下文")}
+                              </span>
+                              <button
+                                type="button"
+                                className="cursor-pointer font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
+                                onClick={() => onOpenNyx({ tab: "profile" })}
+                              >
+                                {t("查看上下文")}
+                              </button>
+                            </div>
+                          )}
                         </article>
                       );
                     }
-                    const toolCalls = msg.tool_calls || [];
-                    const nyxProv = nyxProvenanceForMessage(msg);
-                    return (
-                      <article
-                        key={msg.message_id}
-                        className="zeus-msg zeus-msg-assistant"
-                        data-message-id={msg.message_id}
-                      >
-                        {toolCalls.length > 0 && (
-                          <details className="zeus-tool-summary">
-                            <summary>
-                              <span className="zeus-tool-preview">
-                                {summarizeToolCall(toolCalls[0])}
-                                {toolCalls.length > 1 ? ` +${toolCalls.length - 1}` : ""}
-                              </span>
-                              <span className="zeus-tool-count">
-                                {t("工具调用（{count}）", { count: toolCalls.length })}
-                              </span>
-                            </summary>
-                            <ul className="zeus-tool-list">
-                              {toolCalls.map((call, idx) => (
-                                <li key={idx} className="zeus-tool-item">
-                                  <code>{summarizeToolCall(call)}</code>
-                                </li>
-                              ))}
-                            </ul>
-                          </details>
-                        )}
-                        {msg.content && <div className="zeus-assistant-text">{msg.content}</div>}
-                        {nyxProv && (
-                          <div className="zeus-nyx-provenance">
-                            <span aria-hidden="true">✦</span>
-                            <span>
-                              {nyxProv === "update"
-                                ? t("已更新全局上下文")
-                                : t("已参考 Nyx 上下文")}
+
+                    if (item.kind === "delegation") {
+                      const del = item.data;
+                      const runIds = del.dispatched_run_ids || [];
+                      const primaryRunId = runIds[runIds.length - 1] ?? null;
+                      return (
+                        <section
+                          key={del.delegation_id}
+                          className="zeus-delegation-capsule flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 shadow-2xs"
+                          data-delegation-id={del.delegation_id}
+                          data-status={del.status}
+                        >
+                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                            <StatusDot tone={delegationTone(del.status)} />
+                            <span className="text-xs font-semibold text-foreground">
+                              {del.project_slug ||
+                                (del.kind === "general_scratch" ? t("临时任务") : t("项目委派"))}
                             </span>
-                            <button
-                              type="button"
-                              className="zeus-inline-link"
-                              onClick={() => onOpenNyx({ tab: "profile" })}
-                            >
-                              {t("查看上下文")}
-                            </button>
+                            {primaryRunId && (
+                              <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-2xs text-muted-foreground">
+                                {primaryRunId}
+                              </span>
+                            )}
+                            <span className="truncate text-xs text-muted-foreground">
+                              {del.summary || del.objective}
+                            </span>
                           </div>
-                        )}
-                      </article>
-                    );
-                  }
-
-                  if (item.kind === "delegation") {
-                    const del = item.data;
-                    const runIds = del.dispatched_run_ids || [];
-                    const primaryRunId = runIds[runIds.length - 1] ?? null;
-                    return (
-                      <section
-                        key={del.delegation_id}
-                        className="zeus-delegation-capsule"
-                        data-delegation-id={del.delegation_id}
-                        data-status={del.status}
-                      >
-                        <div className="zeus-delegation-info">
-                          <span
-                            className="zeus-dot"
-                            data-tone={delegationTone(del.status)}
-                            aria-hidden="true"
-                          />
-                          <span className="zeus-delegation-slug">
-                            {del.project_slug ||
-                              (del.kind === "general_scratch" ? t("临时任务") : t("项目委派"))}
-                          </span>
                           {primaryRunId && (
-                            <span className="zeus-meta-mono">{primaryRunId}</span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="xs"
+                                onClick={() => handleNavigateRun(primaryRunId, "topology")}
+                              >
+                                {t("查看拓扑详情 ↗")}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => handleNavigateRun(primaryRunId, "design")}
+                              >
+                                {t("架构与评审 ↗")}
+                              </Button>
+                            </div>
                           )}
-                          <span className="zeus-delegation-objective">
-                            {del.summary || del.objective}
-                          </span>
-                        </div>
-                        {primaryRunId && (
-                          <div className="zeus-delegation-actions">
-                            <button
-                              type="button"
-                              className="btn btn-quiet zeus-drill-btn"
-                              onClick={() => handleNavigateRun(primaryRunId, "topology")}
-                            >
-                              {t("查看拓扑详情 ↗")}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-quiet zeus-drill-btn"
-                              onClick={() => handleNavigateRun(primaryRunId, "design")}
-                            >
-                              {t("架构与评审 ↗")}
-                            </button>
-                          </div>
-                        )}
-                      </section>
+                        </section>
+                      );
+                    }
+
+                    const esc = item.data;
+                    return (
+                      <EscalationRulingCard
+                        key={esc.escalation_id}
+                        escalation={esc}
+                        onResolved={handleEscalationResolved}
+                        onConflictRefresh={handleEscalationResolved}
+                        onNavigateRun={handleNavigateRun}
+                        onOpenNyxDoc={handleOpenNyxRef}
+                      />
                     );
-                  }
+                  })}
 
-                  const esc = item.data;
-                  return (
-                    <EscalationRulingCard
-                      key={esc.escalation_id}
-                      escalation={esc}
-                      onResolved={handleEscalationResolved}
-                      onConflictRefresh={handleEscalationResolved}
-                      onNavigateRun={handleNavigateRun}
-                      onOpenNyxDoc={handleOpenNyxRef}
-                    />
-                  );
-                })}
-
-                {isTurnRunning && (
-                  <div className="zeus-turn-status" role="status" aria-live="polite">
-                    <span className="zeus-dot zeus-dot-pulse" data-tone="live" aria-hidden="true" />
-                    <span>{t("Zeus 正在思考并调用控制工具…")}</span>
-                  </div>
-                )}
-
-                {activeTurn?.status === "failed" && (
-                  <div className="zeus-error-banner" role="alert">
-                    <span>
-                      {t("回合执行失败")}
-                      {activeTurn.error ? `: ${activeTurn.error}` : ""}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
-                      onClick={handleRetryFailedTurn}
+                  {isTurnRunning && (
+                    <div
+                      className="inline-flex items-center gap-2 text-xs text-muted-foreground"
+                      role="status"
+                      aria-live="polite"
                     >
-                      {t("重试")}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-            <div ref={endRef} />
+                      <StatusDot tone="live" pulse />
+                      <span>{t("Zeus 正在思考并调用控制工具…")}</span>
+                    </div>
+                  )}
+
+                  {activeTurn?.status === "failed" && (
+                    <div
+                      className="zeus-error-banner flex flex-wrap items-center justify-between gap-3 rounded-xl border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
+                      role="alert"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <AlertCircle className="size-4 shrink-0" />
+                        <span>
+                          {t("回合执行失败")}
+                          {activeTurn.error ? `: ${activeTurn.error}` : ""}
+                        </span>
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={handleRetryFailedTurn}
+                      >
+                        <RotateCcw className="size-3" />
+                        <span>{t("重试")}</span>
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+              <div ref={endRef} />
+            </div>
           </div>
 
-          <div className="zeus-composer-dock">
-            {sendError && (
-              <div className="zeus-composer-error" role="alert">
-                {sendError}
-              </div>
-            )}
+          {/* Elevated T3 Code Composer Dock */}
+          <div className="shrink-0 px-3 pt-1 pb-3 sm:px-6 sm:pb-5">
+            <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-2">
+              {sendError && (
+                <div
+                  className="flex items-center gap-2 rounded-lg border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"
+                  role="alert"
+                >
+                  <AlertCircle className="size-3.5 shrink-0" />
+                  <span>{sendError}</span>
+                </div>
+              )}
 
-            {mentionSuggestions.length > 0 && (
-              <div className="zeus-mention-bar" role="listbox" aria-label={t("项目")}>
-                {mentionSuggestions.map((proj) => (
-                  <button
-                    key={proj.project_id}
-                    type="button"
-                    className="zeus-chip"
-                    onClick={() => insertProjectMention(proj.slug)}
-                  >
-                    @{proj.slug}
-                  </button>
-                ))}
-              </div>
-            )}
+              {mentionSuggestions.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="listbox"
+                  aria-label={t("项目")}
+                >
+                  {mentionSuggestions.map((proj) => (
+                    <Button
+                      key={proj.project_id}
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className="font-mono"
+                      onClick={() => insertProjectMention(proj.slug)}
+                    >
+                      @{proj.slug}
+                    </Button>
+                  ))}
+                </div>
+              )}
 
-            <form
-              id="zeus-composer"
-              className="zeus-composer"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void submitMessage(draft);
-              }}
-            >
-              <textarea
-                ref={composerRef}
-                id="zeus-composer-input"
-                className="zeus-composer-input"
-                rows={1}
-                value={draft}
-                placeholder={t("对 Zeus 下达意图、@项目 委派，或 /recall 检索上下文…")}
-                disabled={isTurnRunning}
-                onChange={(e) => setDraft(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                    e.preventDefault();
-                    void submitMessage(draft);
-                  }
+              <form
+                id="zeus-composer"
+                className="flex w-full min-w-0 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-composer transition-[border-color,box-shadow] duration-150 focus-within:border-ring/60 focus-within:ring-2 focus-within:ring-ring/15"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void submitMessage(draft);
                 }}
-              />
-              <button
-                type="submit"
-                id="zeus-composer-send"
-                className="btn zeus-composer-send"
-                disabled={isTurnRunning || !draft.trim()}
-                title="⌘↵"
               >
-                {t("发送")} ⌘↵
-              </button>
-            </form>
+                <textarea
+                  ref={composerRef}
+                  id="zeus-composer-input"
+                  className="block w-full min-w-0 resize-none bg-transparent px-4 pt-3 pb-2 text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
+                  rows={2}
+                  value={draft}
+                  placeholder={t("对 Zeus 下达意图、@项目 委派，或 /recall 检索上下文…")}
+                  disabled={isTurnRunning}
+                  onChange={(e) => setDraft(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void submitMessage(draft);
+                    }
+                  }}
+                />
+                <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
+                  <div className="flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
+                    <span className="truncate font-mono">@project · /recall</span>
+                  </div>
+                  <Button
+                    type="submit"
+                    id="zeus-composer-send"
+                    variant="default"
+                    size="sm"
+                    className="shrink-0 gap-1.5 rounded-lg"
+                    disabled={isTurnRunning || !draft.trim()}
+                    title="⌘↵"
+                  >
+                    <ArrowUp className="size-3.5" />
+                    <span>{t("发送")}</span>
+                    <Kbd className="bg-primary-foreground/15 text-primary-foreground">⌘↵</Kbd>
+                  </Button>
+                </div>
+              </form>
+            </div>
           </div>
         </main>
       </div>

@@ -1,24 +1,4 @@
-import "./styles/tokens.css";
-import "./styles/base.css";
-import "./styles/layout.css";
-import "./styles/buttons.css";
-import "./styles/stage.css";
-import "./styles/hitl.css";
-import "./styles/deliberation.css";
-import "./styles/views.css";
-import "./styles/cards.css";
-import "./styles/topology.css";
-import "./styles/workflow-stages.css";
-import "./styles/table.css";
-import "./styles/waterfall.css";
-import "./styles/dock.css";
-import "./styles/dialog.css";
-import "./styles/picker.css";
-import "./styles/workbench.css";
-import "./styles/zeus.css";
-import "./styles/nyx.css";
-import "./styles/runs.css";
-import "./styles/responsive.css";
+import "./styles/app.css";
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";

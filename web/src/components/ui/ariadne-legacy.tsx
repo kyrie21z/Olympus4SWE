@@ -1,8 +1,8 @@
 import { Fragment, type ReactNode } from "react";
 
-import type { SubagentStep, TurnReceipt } from "../api/types";
-import { useT } from "../i18n";
-import type { Variant } from "../lib/labels";
+import type { SubagentStep, TurnReceipt } from "../../api/types";
+import { useT } from "../../i18n";
+import type { Variant } from "../../lib/labels";
 
 export function Badge({ variant = "muted", children, id }: { variant?: Variant | string; children: ReactNode; id?: string }) {
   return (

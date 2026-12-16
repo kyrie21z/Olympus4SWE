@@ -5,6 +5,8 @@ import { isView, type View } from "../lib/labels";
 
 export type AppRoute =
   | { kind: "zeus"; threadId?: string }
+  | { kind: "context"; docRef?: string }
+  | { kind: "settings" }
   | { kind: "run"; runId: string; view: View; eventSeq?: number }
   | { kind: "runs"; projectSlug?: string };
 
@@ -61,6 +63,15 @@ export function parseRoute(input: URL | Location): AppRoute {
     return { kind: "runs", projectSlug: decodeSegment(segments[1]) };
   }
 
+  if (segments[0] === "context") {
+    const docRef = url.searchParams.get("doc")?.trim() || undefined;
+    return { kind: "context", docRef };
+  }
+
+  if (segments[0] === "settings") {
+    return { kind: "settings" };
+  }
+
   if (segments[0] === "threads" && segments[1]) {
     return { kind: "zeus", threadId: decodeSegment(segments[1]) };
   }
@@ -86,6 +97,11 @@ export function formatRouteUrl(route: AppRoute, currentHref?: string): string {
     pathname = route.threadId
       ? `/threads/${encodeURIComponent(route.threadId)}`
       : "/";
+  } else if (route.kind === "context") {
+    pathname = "/context";
+    if (route.docRef) preservedParams.set("doc", route.docRef);
+  } else if (route.kind === "settings") {
+    pathname = "/settings";
   } else if (route.kind === "runs") {
     pathname = route.projectSlug
       ? `/projects/${encodeURIComponent(route.projectSlug)}`
@@ -106,6 +122,12 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "zeus" && b.kind === "zeus") {
     return (a.threadId ?? "") === (b.threadId ?? "");
+  }
+  if (a.kind === "context" && b.kind === "context") {
+    return (a.docRef ?? "") === (b.docRef ?? "");
+  }
+  if (a.kind === "settings" && b.kind === "settings") {
+    return true;
   }
   if (a.kind === "runs" && b.kind === "runs") {
     return (a.projectSlug ?? "") === (b.projectSlug ?? "");

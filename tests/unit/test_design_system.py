@@ -236,10 +236,12 @@ def test_tailwind_v4_and_ui_primitives_gate() -> None:
         assert (ui_dir / primitive).is_file(), f"missing UI primitive: {primitive}"
     forbidden_chrome = ("☰", "☾", "☀", "✦")
     l1_components = (
+        "OlympusMark.tsx",
         "ZeusShell.tsx",
         "EscalationRulingCard.tsx",
-        "EngineBudgetPopover.tsx",
-        "NyxContextDrawer.tsx",
+        "ModelSwitcherPopover.tsx",
+        "NyxContextBoard.tsx",
+        "SettingsView.tsx",
         "RunsIndexView.tsx",
         "AriadneRunDetail.tsx",
     )

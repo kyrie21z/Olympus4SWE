@@ -750,6 +750,61 @@ class GlobalStore:
             raise GlobalStoreError(f"Zeus thread {thread_id!r} not found")
         return thread
 
+    def update_zeus_thread_title(self, thread_id: str, title: str) -> ZeusThread:
+        """Atomically rename an existing Zeus thread."""
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Zeus thread title must be non-empty")
+        if len(clean_title) > 120:
+            clean_title = clean_title[:120].rstrip()
+        now = utc_now().isoformat()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if row is None:
+                raise GlobalStoreError(f"Zeus thread {thread_id!r} not found")
+            conn.execute(
+                "UPDATE zeus_threads SET title = ?, updated_at = ? WHERE thread_id = ?",
+                (clean_title, now, thread_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._zeus_thread_from_row(
+                updated, self._thread_message_count(conn, thread_id)
+            )
+
+    def promote_zeus_thread_head(self, thread_id: str) -> ZeusThread:
+        """Promote one Zeus thread to the active pinned head chapter."""
+        now = utc_now().isoformat()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if row is None:
+                raise GlobalStoreError(f"Zeus thread {thread_id!r} not found")
+            conn.execute(
+                """
+                UPDATE zeus_threads
+                SET pinned = CASE WHEN thread_id = ? THEN 1 ELSE 0 END,
+                    updated_at = CASE WHEN thread_id = ? THEN ? ELSE updated_at END
+                """,
+                (thread_id, thread_id, now),
+            )
+            updated = conn.execute(
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            assert updated is not None
+            return self._zeus_thread_from_row(
+                updated, self._thread_message_count(conn, thread_id)
+            )
+
     def list_zeus_threads(self) -> list[ZeusThread]:
         """List all Zeus threads with message counts in strict read-only mode."""
         if not self.db_path.is_file():

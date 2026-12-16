@@ -20,6 +20,8 @@ export type ZeusBudgetSummary = Schemas["ZeusBudgetSummary"];
 export type ZeusEngineStatusResponse = Schemas["ZeusEngineStatusResponse"];
 export type ZeusStreamSnapshot = Schemas["ZeusStreamSnapshot"];
 export type CreateZeusThreadRequest = Schemas["CreateZeusThreadRequest"];
+export type UpdateZeusThreadRequest = Schemas["UpdateZeusThreadRequest"];
+export type ZeusHandoffRequest = Schemas["ZeusHandoffRequest"];
 export type SendZeusMessageRequest = Schemas["SendZeusMessageRequest"];
 
 export type SymmetricOptionView = Schemas["SymmetricOptionView"];
@@ -43,6 +45,8 @@ export type NyxSearchRequest = Schemas["NyxSearchRequest"];
 export type NyxSearchResponse = Schemas["NyxSearchResponse"];
 export type NyxVerifySummary = Schemas["NyxVerifySummary"];
 export type UpdateProfileRequest = Schemas["UpdateProfileRequest"];
+export type UpdateNyxProjectRequest = Schemas["UpdateNyxProjectRequest"];
+export type UpsertNyxLessonRequest = Schemas["UpsertNyxLessonRequest"];
 
 export const zeusStreamUrl = (): string => "/api/zeus/stream";
 
@@ -88,6 +92,30 @@ export async function getZeusThread(threadId: string): Promise<ZeusThreadDetailR
     cache: "no-store",
   });
   return parseResponse<ZeusThreadDetailResponse>(res, tr("加载 Zeus 对话详情失败"));
+}
+
+export async function renameZeusThread(
+  threadId: string,
+  title: string,
+): Promise<ZeusThreadResponse> {
+  const res = await fetch(`/api/zeus/threads/${encodeURIComponent(threadId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title } satisfies UpdateZeusThreadRequest),
+  });
+  return parseResponse<ZeusThreadResponse>(res, tr("重命名章节失败"));
+}
+
+export async function handoffZeusThread(
+  threadId: string,
+  body: Partial<ZeusHandoffRequest> = {},
+): Promise<ZeusThreadResponse> {
+  const res = await fetch(`/api/zeus/threads/${encodeURIComponent(threadId)}/handoff`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ZeusThreadResponse>(res, tr("执行阶段交接失败"));
 }
 
 export async function sendZeusMessage(
@@ -221,6 +249,40 @@ export async function updateNyxProfile(
     body: JSON.stringify({ content, mode } satisfies UpdateProfileRequest),
   });
   return parseResponse<NyxDocResponse>(res, tr("保存 profile.md 失败"));
+}
+
+export async function updateNyxProject(
+  slug: string,
+  content: string,
+  mode: UpdateNyxProjectRequest["mode"] = "replace",
+): Promise<NyxDocResponse> {
+  const res = await fetch(`/api/context/docs/project/${encodeURIComponent(slug)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content, mode } satisfies UpdateNyxProjectRequest),
+  });
+  return parseResponse<NyxDocResponse>(res, tr("保存项目记忆失败"));
+}
+
+export async function upsertNyxLesson(
+  body: Pick<UpsertNyxLessonRequest, "title"> & Partial<Omit<UpsertNyxLessonRequest, "title">>,
+): Promise<NyxDocResponse> {
+  const payload: UpsertNyxLessonRequest = {
+    lesson_id: body.lesson_id ?? null,
+    title: body.title,
+    trigger: body.trigger ?? "",
+    rule: body.rule ?? "",
+    body: body.body ?? "",
+    project_slug: body.project_slug ?? null,
+    tags: body.tags ?? [],
+    grounding_refs: body.grounding_refs ?? [],
+  };
+  const res = await fetch("/api/context/docs/lessons", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<NyxDocResponse>(res, tr("保存记忆便签失败"));
 }
 
 export async function searchNyxContext(

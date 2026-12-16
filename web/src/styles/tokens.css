@@ -1,7 +1,8 @@
 /*
  * Olympus4SWE · Unified Design Tokens
  * Adapted from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
- * apps/web/src/index.css
+ * with Olympus Gold default accent, Claude-inspired editorial font pairing,
+ * customizable accent/font/size presets, and Nyx sticky-note surface tokens.
  *
  * Single source of truth for all colors, surfaces, elevation, typography, and motion.
  * Every other stylesheet and component under web/ must consume these tokens only.
@@ -16,6 +17,9 @@
   --font-sans:
     -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC",
     "Noto Sans CJK SC", "Segoe UI", system-ui, sans-serif;
+  --font-serif:
+    "Iowan Old Style", "Palatino Linotype", "Source Serif 4", "Songti SC",
+    "STSong", "Noto Serif CJK SC", Georgia, Cambria, serif;
   --font-mono:
     "JetBrains Mono", "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas,
     "Liberation Mono", monospace;
@@ -70,6 +74,15 @@
   --color-info-foreground: var(--info-foreground);
   --color-info-surface: var(--info-surface);
 
+  --color-note-gold: var(--note-gold-bg);
+  --color-note-gold-border: var(--note-gold-border);
+  --color-note-sky: var(--note-sky-bg);
+  --color-note-sky-border: var(--note-sky-border);
+  --color-note-sage: var(--note-sage-bg);
+  --color-note-sage-border: var(--note-sage-border);
+  --color-note-amber: var(--note-amber-bg);
+  --color-note-amber-border: var(--note-amber-border);
+
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -103,13 +116,25 @@
 :root {
   color-scheme: light;
 
-  /* ── T3 Code Semantic Tokens (Light: crisp zinc-25 canvas + white surfaces) ── */
+  /* ── Base Font Stacks (immune to preset overrides) ── */
+  --font-stack-sans:
+    -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC",
+    "Noto Sans CJK SC", "Segoe UI", system-ui, sans-serif;
+  --font-stack-serif:
+    "Iowan Old Style", "Palatino Linotype", "Source Serif 4", "Songti SC",
+    "STSong", "Noto Serif CJK SC", Georgia, Cambria, serif;
+  --font-stack-mono:
+    "JetBrains Mono", "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas,
+    "Liberation Mono", monospace;
+
+  /* ── Layout & Elevation Geometry ── */
   --control-radius: 0.5rem;
   --workspace-topbar-height: 52px;
   --chat-content-max-width: 48rem;
   --z-sheet: 60;
   --z-popover: 70;
 
+  /* ── Light Surfaces (Clean neutral alabaster canvas + elevated pure white) ── */
   --background: #fafafa;
   --foreground: #18181b;
   --card: #ffffff;
@@ -117,8 +142,28 @@
   --popover: #ffffff;
   --popover-foreground: #18181b;
 
-  --primary: oklch(0.488 0.217 264);
+  /* ── Default Accent: Olympus Gold (harmonized with OlympusMark) ── */
+  --primary: #a8621b;
   --primary-foreground: #ffffff;
+  --ring: #b87324;
+  --accent-fg: #8a4d12;
+  --accent-ink: #ffffff;
+  --accent-soft: #f7eedc;
+
+  /* ── OlympusMark Brand Tokens ── */
+  --brand-frame-fill: #f2e2c8;
+  --brand-frame-stroke: #a8621b;
+  --brand-peak-stroke: #8a4d12;
+  --brand-base-stroke: #a8621b;
+  --brand-core-fill: #8a4d12;
+
+  /* ── Accent Swatch Tokens (consumed by Settings swatches) ── */
+  --swatch-gold: #a8621b;
+  --swatch-indigo: #4f46e5;
+  --swatch-emerald: #0f766e;
+  --swatch-crimson: #b91c1c;
+  --swatch-graphite: #27272a;
+
   --secondary: #f4f4f5;
   --secondary-foreground: #27272a;
   --muted: #f4f4f5;
@@ -127,7 +172,6 @@
   --ui-accent-foreground: #18181b;
   --border: #e4e4e7;
   --input: #d4d4d8;
-  --ring: oklch(0.488 0.217 264);
 
   --sidebar: #f4f4f5;
   --sidebar-foreground: #18181b;
@@ -136,15 +180,16 @@
   --sidebar-row-hover: #fafafa;
   --sidebar-row-selected: #ffffff;
 
-  --message-surface: #f1f2f5;
+  --message-surface: #f2f1ee;
   --message-foreground: #18181b;
 
+  /* ── Semantic Status Tokens ── */
   --success: #10b981;
   --success-foreground: #047857;
   --success-surface: rgba(16, 185, 129, 0.1);
-  --warning: #f59e0b;
-  --warning-foreground: #b45309;
-  --warning-surface: rgba(245, 158, 11, 0.12);
+  --warning: #d97706;
+  --warning-foreground: #92400e;
+  --warning-surface: rgba(217, 119, 6, 0.11);
   --error: #ef4444;
   --error-foreground: #b91c1c;
   --error-surface: rgba(239, 68, 68, 0.1);
@@ -153,6 +198,16 @@
   --info: #3b82f6;
   --info-foreground: #1d4ed8;
   --info-surface: rgba(59, 130, 246, 0.1);
+
+  /* ── Nyx Sticky-Note Surface Tints (Light: soft editorial paper tints) ── */
+  --note-gold-bg: #fdfaf2;
+  --note-gold-border: #eadbc0;
+  --note-sky-bg: #f6f9fc;
+  --note-sky-border: #dce6f2;
+  --note-sage-bg: #f5faf7;
+  --note-sage-border: #d5e8dc;
+  --note-amber-bg: #fffcf5;
+  --note-amber-border: #efe2c6;
 
   --app-scrollbar-thumb: rgb(212 212 216);
   --app-scrollbar-thumb-hover: rgb(161 161 170);
@@ -178,9 +233,6 @@
   --rule-hard: var(--input);
 
   --accent: var(--primary);
-  --accent-fg: #1d4ed8;
-  --accent-ink: #ffffff;
-  --accent-soft: #eff6ff;
   --ok: #059669;
   --ok-soft: #ecfdf5;
   --warn: #b45309;
@@ -195,9 +247,10 @@
   --scrollbar-thumb: var(--app-scrollbar-thumb);
   --scrollbar-track: transparent;
 
-  --face-sans: var(--font-sans);
-  --face-mono: var(--font-mono);
-  --face-display: var(--font-sans);
+  /* ── Default Claude-Inspired Editorial Font Pairing (Serif display + clean Sans body) ── */
+  --face-sans: var(--font-stack-sans);
+  --face-mono: var(--font-stack-mono);
+  --face-display: var(--font-stack-serif);
 
   --text-xs: 11px;
   --text-sm: 12.5px;
@@ -232,7 +285,7 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* ── T3 Code Semantic Tokens (Dark: obsidian canvas + elevated dark surfaces) ── */
+  /* ── Dark Surfaces (Obsidian canvas + subtle elevated chrome) ── */
   --background: #09090b;
   --foreground: #f4f4f5;
   --card: #111114;
@@ -240,8 +293,27 @@
   --popover: #141418;
   --popover-foreground: #f4f4f5;
 
-  --primary: oklch(0.61 0.2 264);
-  --primary-foreground: #ffffff;
+  /* ── Default Dark Accent: Burnished Olympus Gold ── */
+  --primary: #d99a4c;
+  --primary-foreground: #14100a;
+  --ring: #e8b468;
+  --accent-fg: #eebc7b;
+  --accent-ink: #14100a;
+  --accent-soft: rgba(217, 154, 76, 0.16);
+
+  /* ── OlympusMark Brand Tokens (Dark) ── */
+  --brand-frame-fill: #372a18;
+  --brand-frame-stroke: #d99a4c;
+  --brand-peak-stroke: #eebc7b;
+  --brand-base-stroke: #d99a4c;
+  --brand-core-fill: #eebc7b;
+
+  --swatch-gold: #d99a4c;
+  --swatch-indigo: #818cf8;
+  --swatch-emerald: #2dd4bf;
+  --swatch-crimson: #f87171;
+  --swatch-graphite: #e4e4e7;
+
   --secondary: rgba(255, 255, 255, 0.045);
   --secondary-foreground: #e4e4e7;
   --muted: rgba(255, 255, 255, 0.045);
@@ -250,7 +322,6 @@
   --ui-accent-foreground: #fafafa;
   --border: rgba(255, 255, 255, 0.09);
   --input: rgba(255, 255, 255, 0.14);
-  --ring: oklch(0.61 0.2 264);
 
   --sidebar: #0d0d10;
   --sidebar-foreground: #f4f4f5;
@@ -277,6 +348,16 @@
   --info-foreground: #93c5fd;
   --info-surface: rgba(96, 165, 250, 0.15);
 
+  /* ── Nyx Sticky-Note Surface Tints (Dark: calm tinted obsidian) ── */
+  --note-gold-bg: #17140f;
+  --note-gold-border: rgba(217, 154, 76, 0.28);
+  --note-sky-bg: #10141a;
+  --note-sky-border: rgba(96, 165, 250, 0.22);
+  --note-sage-bg: #101614;
+  --note-sage-border: rgba(52, 211, 153, 0.22);
+  --note-amber-bg: #161410;
+  --note-amber-border: rgba(251, 191, 36, 0.22);
+
   --app-scrollbar-thumb: rgb(255 255 255 / 24%);
   --app-scrollbar-thumb-hover: rgb(255 255 255 / 38%);
   --composer-shadow: 0 14px 32px -18px rgb(0 0 0 / 85%), inset 0 1px 0 rgb(255 255 255 / 4%);
@@ -299,9 +380,6 @@
   --rule-hard: var(--input);
 
   --accent: var(--primary);
-  --accent-fg: #93c5fd;
-  --accent-ink: #09090b;
-  --accent-soft: rgba(59, 130, 246, 0.16);
   --ok: #34d399;
   --ok-soft: rgba(16, 185, 129, 0.14);
   --warn: #fbbf24;
@@ -318,7 +396,131 @@
   --shadow-md: 0 22px 48px -20px rgba(0, 0, 0, 0.78);
 }
 
+/* ── Accent Presets (Light) ── */
+:root[data-accent="indigo"] {
+  --primary: #4f46e5;
+  --primary-foreground: #ffffff;
+  --ring: #6366f1;
+  --accent-fg: #4338ca;
+  --accent-soft: #eef2ff;
+}
+
+:root[data-accent="emerald"] {
+  --primary: #0f766e;
+  --primary-foreground: #ffffff;
+  --ring: #14b8a6;
+  --accent-fg: #115e59;
+  --accent-soft: #ecfdf5;
+}
+
+:root[data-accent="crimson"] {
+  --primary: #b91c1c;
+  --primary-foreground: #ffffff;
+  --ring: #dc2626;
+  --accent-fg: #991b1b;
+  --accent-soft: #fef2f2;
+}
+
+:root[data-accent="graphite"] {
+  --primary: #27272a;
+  --primary-foreground: #ffffff;
+  --ring: #52525b;
+  --accent-fg: #18181b;
+  --accent-soft: #f4f4f5;
+}
+
+/* ── Accent Presets (Dark) ── */
+:root[data-theme="dark"][data-accent="indigo"] {
+  --primary: #818cf8;
+  --primary-foreground: #0f1024;
+  --ring: #a5b4fc;
+  --accent-fg: #a5b4fc;
+  --accent-soft: rgba(129, 140, 248, 0.16);
+}
+
+:root[data-theme="dark"][data-accent="emerald"] {
+  --primary: #2dd4bf;
+  --primary-foreground: #041d1a;
+  --ring: #5eead4;
+  --accent-fg: #5eead4;
+  --accent-soft: rgba(45, 212, 191, 0.16);
+}
+
+:root[data-theme="dark"][data-accent="crimson"] {
+  --primary: #f87171;
+  --primary-foreground: #200909;
+  --ring: #fca5a5;
+  --accent-fg: #fca5a5;
+  --accent-soft: rgba(248, 113, 113, 0.16);
+}
+
+:root[data-theme="dark"][data-accent="graphite"] {
+  --primary: #e4e4e7;
+  --primary-foreground: #09090b;
+  --ring: #d4d4d8;
+  --accent-fg: #f4f4f5;
+  --accent-soft: rgba(228, 228, 231, 0.14);
+}
+
+/* ── Claude-Inspired Font Presets ── */
+:root[data-font="editorial"] {
+  --face-display: var(--font-stack-serif);
+  --face-sans: var(--font-stack-sans);
+  --font-sans: var(--font-stack-sans);
+}
+
+:root[data-font="sans"] {
+  --face-display: var(--font-stack-sans);
+  --face-sans: var(--font-stack-sans);
+  --font-sans: var(--font-stack-sans);
+}
+
+:root[data-font="serif"] {
+  --face-display: var(--font-stack-serif);
+  --face-sans: var(--font-stack-serif);
+  --font-sans: var(--font-stack-serif);
+}
+
+:root[data-font="mono"] {
+  --face-display: var(--font-stack-mono);
+  --face-sans: var(--font-stack-mono);
+  --font-sans: var(--font-stack-mono);
+}
+
+/* ── Font Size Scale Presets ── */
+html[data-font-size="sm"] {
+  font-size: 14.5px;
+  --text-base: 13px;
+}
+
+html[data-font-size="md"] {
+  font-size: 16px;
+  --text-base: 14px;
+}
+
+html[data-font-size="lg"] {
+  font-size: 17px;
+  --text-base: 15px;
+}
+
+html[data-font-size="xl"] {
+  font-size: 18px;
+  --text-base: 16px;
+}
+
 @layer utilities {
+  .font-display {
+    font-family: var(--face-display);
+  }
+  .font-editorial-serif {
+    font-family: var(--font-stack-serif);
+  }
+  .font-editorial-sans {
+    font-family: var(--font-stack-sans);
+  }
+  .font-editorial-mono {
+    font-family: var(--font-stack-mono);
+  }
   .shadow-composer {
     box-shadow: var(--composer-shadow);
   }

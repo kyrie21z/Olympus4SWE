@@ -2,7 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 
 import { AriadneRunDetail } from "./components/AriadneRunDetail";
 import { NewRunDialog, Toast } from "./components/Dialogs";
-import { NyxContextDrawer } from "./components/NyxContextDrawer";
 import { RunsIndexView } from "./components/RunsIndexView";
 import { WorkflowLibrary, type LibraryOptions } from "./components/WorkflowLibrary";
 import { WorkspaceDialog } from "./components/WorkspaceDialog";
@@ -14,12 +13,21 @@ export function App({ workbench }: { workbench: Workbench }) {
   const state = useWorkbench(workbench);
   const { route, navigate } = useAppRoute();
   const [workflowLibrary, setWorkflowLibrary] = useState<LibraryOptions | null>(null);
-  const [nyxOpen, setNyxOpen] = useState(false);
-  const [nyxRequest, setNyxRequest] = useState<NyxOpenRequest | null>(null);
+  const [pendingNyxSearch, setPendingNyxSearch] = useState<string | undefined>(undefined);
+  const [pendingNyxDocRef, setPendingNyxDocRef] = useState<string | undefined>(undefined);
 
-  const openNyx = useCallback((req?: NyxOpenRequest) => {
-    setNyxRequest(req ? { ...req } : null);
-    setNyxOpen(true);
+  const openNyx = useCallback(
+    (req?: NyxOpenRequest) => {
+      setPendingNyxSearch(req?.searchQuery);
+      setPendingNyxDocRef(req?.docRef);
+      navigate({ kind: "context", docRef: req?.docRef });
+    },
+    [navigate],
+  );
+
+  const consumeContextDeepLink = useCallback(() => {
+    setPendingNyxSearch(undefined);
+    setPendingNyxDocRef(undefined);
   }, []);
 
   useEffect(() => {
@@ -30,15 +38,18 @@ export function App({ workbench }: { workbench: Workbench }) {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setNyxOpen((prev) => {
-          if (!prev) setNyxRequest(null);
-          return !prev;
-        });
+        if (route.kind === "context") {
+          navigate({ kind: "zeus" });
+        } else {
+          setPendingNyxSearch(undefined);
+          setPendingNyxDocRef(undefined);
+          navigate({ kind: "context" });
+        }
       }
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, []);
+  }, [navigate, route.kind]);
 
   useLayoutEffect(() => {
     document.body.dataset.surface =
@@ -47,14 +58,24 @@ export function App({ workbench }: { workbench: Workbench }) {
       route.kind === "run" && state.dockOpen ? "open" : "closed";
   });
 
+  const isZeusWorkspace =
+    route.kind === "zeus" || route.kind === "context" || route.kind === "settings";
+
   return (
     <>
-      {route.kind === "zeus" && (
+      {isZeusWorkspace && (
         <ZeusShell
-          threadId={route.threadId}
+          activeMode={route.kind}
+          threadId={route.kind === "zeus" ? route.threadId : undefined}
+          contextDocRef={
+            route.kind === "context" ? route.docRef ?? pendingNyxDocRef : undefined
+          }
+          contextSearchQuery={route.kind === "context" ? pendingNyxSearch : undefined}
+          onConsumeContextDeepLink={consumeContextDeepLink}
           sse={workbench.sse}
           theme={state.theme}
           onToggleTheme={() => workbench.toggleTheme()}
+          onSetTheme={(next) => workbench.setTheme(next)}
           onNavigate={navigate}
           onOpenNyx={openNyx}
         />
@@ -80,13 +101,6 @@ export function App({ workbench }: { workbench: Workbench }) {
           onBrowseWorkflows={() => setWorkflowLibrary({})}
         />
       )}
-
-      <NyxContextDrawer
-        open={nyxOpen}
-        request={nyxRequest}
-        onClose={() => setNyxOpen(false)}
-        onBackToZeus={route.kind !== "zeus" ? () => navigate({ kind: "zeus" }) : undefined}
-      />
 
       <WorkspaceDialog workbench={workbench} state={state} />
       <NewRunDialog

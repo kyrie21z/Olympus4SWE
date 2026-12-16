@@ -782,3 +782,125 @@ def test_escalation_resolve_enforces_user_inbox_gate_mutex_and_wal_change_token(
         gstore.get_or_create_zeus_thread(thread_id="zt-wal-pinned", title="WAL-pinned write")
         token_after = app.zeus_bridge.change_token()
     assert token_after != token_before
+
+
+def test_thread_auto_titling_rename_handoff_and_nyx_sticky_note_writes(tmp_path: Path) -> None:
+    """Issue #381: auto-titling, manual rename, chapter handoff, Nyx note writes & SPA fallbacks."""
+    home = tmp_path / "olympus-home"
+
+    def _mock_factory(**kwargs: Any) -> ZeusService:
+        return ZeusService(
+            provider=MockLLMProvider(
+                responses=[
+                    LLMResponse(
+                        content="Acknowledged continuous directive.",
+                        usage=UsageStats(input_tokens=12, output_tokens=8),
+                    )
+                ]
+            ),
+            config=ZeusConfig(olympus_home=home),
+        )
+
+    _app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_mock_factory)
+
+    # 1. Create a default-titled thread ("Zeus") and send a directive with @project prefix.
+    created = client.post("/api/zeus/threads", json={}).json()["thread"]
+    assert created["title"] == "Zeus"
+    tid = created["thread_id"]
+
+    sent = client.post(
+        f"/api/zeus/threads/{tid}/messages",
+        json={
+            "message": (
+                "@olympus4swe Switch default theme to Olympus Gold. Keep tokens single-source."
+            )
+        },
+    )
+    assert sent.status_code == 200
+    turn_id = sent.json()["turn"]["turn_id"]
+    for _ in range(50):
+        status = client.get(f"/api/zeus/turns/{turn_id}").json()["turn"]["status"]
+        if status != "running":
+            break
+        time.sleep(0.05)
+
+    detail = client.get(f"/api/zeus/threads/{tid}").json()
+    assert detail["thread"]["title"] == "Switch default theme to Olympus Gold"
+
+    # 2. Manual rename via PATCH /api/zeus/threads/{id}.
+    renamed = client.patch(
+        f"/api/zeus/threads/{tid}",
+        json={"title": "Olympus Gold & Continuous UX"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["thread"]["title"] == "Olympus Gold & Continuous UX"
+
+    # Empty title fails 400; missing thread fails 404.
+    assert client.patch(f"/api/zeus/threads/{tid}", json={"title": "   "}).status_code == 400
+    assert (
+        client.patch("/api/zeus/threads/zeus-nonexistent", json={"title": "Test"}).status_code
+        == 404
+    )
+
+    # 3. Chapter handoff writes handoff.md and promotes new head chapter to threads[0].
+    handed = client.post(f"/api/zeus/threads/{tid}/handoff", json={})
+    assert handed.status_code == 200
+    next_tid = handed.json()["thread"]["thread_id"]
+    assert next_tid != tid
+
+    threads = client.get("/api/zeus/threads").json()["threads"]
+    assert threads[0]["thread_id"] == next_tid
+    assert threads[1]["thread_id"] == tid
+    handoff_doc = client.get("/api/context/docs/handoff").json()
+    assert handoff_doc["doc"]["exists"] is True
+    assert "Olympus Gold & Continuous UX" in handoff_doc["content"]
+
+    # 4. Nyx sticky-note writes: upsert lesson + update project doc + list previews.
+    lesson_resp = client.post(
+        "/api/context/docs/lessons",
+        json={
+            "title": "Keep OlympusMark SVG native",
+            "trigger": "When refactoring L1 sidebar",
+            "rule": "Use OlympusMark component instead of generic icon placeholders.",
+            "body": "Preserves brand continuity with favicon.svg.",
+            "tags": ["brand", "ui"],
+        },
+    )
+    assert lesson_resp.status_code == 200
+    lesson_id = lesson_resp.json()["doc"]["slug"]
+    assert lesson_resp.json()["doc"]["trigger"] == "When refactoring L1 sidebar"
+    assert "brand" in lesson_resp.json()["doc"]["tags"]
+
+    # Update the same lesson in-place.
+    updated_lesson = client.post(
+        "/api/context/docs/lessons",
+        json={
+            "lesson_id": lesson_id,
+            "title": "Keep OlympusMark SVG native",
+            "body": "Updated sticky note details.",
+            "tags": ["brand", "ui", "gold"],
+        },
+    )
+    assert updated_lesson.status_code == 200
+    assert updated_lesson.json()["doc"]["slug"] == lesson_id
+    assert "Updated sticky note details." in updated_lesson.json()["content"]
+
+    # Project doc write via PUT /api/context/docs/project/{slug}.
+    proj_resp = client.put(
+        "/api/context/docs/project/olympus4swe",
+        json={"content": "# Olympus4SWE\n- Default Gold accent.\n", "mode": "replace"},
+    )
+    assert proj_resp.status_code == 200
+    assert "Default Gold accent." in proj_resp.json()["content"]
+
+    # List docs returns previews for all cards.
+    docs = client.get("/api/context/docs").json()["docs"]
+    by_key = {(d["kind"], d["slug"]): d for d in docs}
+    assert "Default Gold accent." in by_key[("project", "olympus4swe")]["preview"]
+    assert by_key[("lesson", lesson_id)]["preview"] != ""
+
+    # 5. SPA fallbacks for /context and /settings return 200 HTML.
+    for path in ("/context", "/settings"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert "text/html" in resp.headers.get("content-type", "")

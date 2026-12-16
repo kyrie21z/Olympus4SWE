@@ -174,19 +174,20 @@ def test_zeus_l1_minimal_workspace_engine_pill_and_stream_isolation(
         expect(page.locator("#zeus-live-capsule")).to_contain_text("0 running · 0 awaiting ruling")
         expect(page.locator("#zeus-sidebar")).to_be_visible()
         expect(page.locator("#zeus-composer-input")).to_be_visible()
+        expect(page.locator("[data-slot='olympus-mark']").first).to_be_visible()
 
         # Zero legacy PantheonDock or 3-column OracleBoard on L1 home.
         expect(page.locator("#pantheon-dock")).to_have_count(0)
         expect(page.locator("#oracle-board")).to_have_count(0)
         expect(page.locator("#oracle-board-columns")).to_have_count(0)
 
-        # Engine/Budget pill popover opens and renders external drivers + budget summary.
+        # Inline Composer Model Switcher opens and renders providers, drivers, and budget telemetry.
         page.locator("#zeus-engine-pill").click()
         popover = page.locator("#zeus-engine-popover")
         expect(popover).to_be_visible()
-        expect(popover).to_contain_text("pi")
+        expect(popover).to_contain_text("pi", timeout=10_000)
         expect(popover).to_contain_text("opencode")
-        expect(popover).to_contain_text("0 / 0")
+        expect(popover).to_contain_text("$0.00")
         page.keyboard.press("Escape")
         expect(popover).to_have_count(0)
 
@@ -532,53 +533,63 @@ def test_nyx_context_drawer_profile_edit_projects_lessons_and_hybrid_search(
         page.goto(f"{url}/")
         expect(page.locator("#zeus-shell")).to_be_visible()
 
-        # Open Nyx drawer via Cmd/Ctrl+K shortcut.
+        # Open full-page Nyx Sticky-Notes Board via Cmd/Ctrl+K shortcut.
         page.keyboard.press("Control+k")
-        drawer = page.locator("#nyx-context-drawer")
-        expect(drawer).to_be_visible()
-        expect(drawer.locator("#nyx-verify-badge")).to_contain_text("verify ok")
-        expect(drawer.locator("#nyx-vault-root")).to_contain_text(str(vault.context_dir))
-        expect(drawer.locator("#nyx-profile-content")).to_contain_text("Keep primary UI calm.")
+        board = page.locator("#nyx-context-board")
+        expect(board).to_be_visible()
+        expect(board.locator("#nyx-verify-badge")).to_contain_text("verify ok")
+        expect(board.locator("#nyx-vault-root")).to_contain_text(str(vault.context_dir))
+        expect(board.locator("#nyx-profile-content")).to_contain_text("Keep primary UI calm.")
 
-        # Edit and save profile.md.
-        drawer.locator("#nyx-profile-edit").click()
-        drawer.locator("#nyx-profile-editor").fill("# User Profile\n- Verified Nyx edit.\n")
-        drawer.locator("#nyx-profile-save").click()
-        expect(drawer.locator("#nyx-profile-content")).to_contain_text("Verified Nyx edit.")
+        # Edit and save profile.md inline on the pinned gold sticky note.
+        board.locator("#nyx-profile-edit").click()
+        board.locator("#nyx-profile-editor").fill("# User Profile\n- Verified Nyx edit.\n")
+        board.locator("#nyx-profile-save").click()
+        expect(board.locator("#nyx-profile-content")).to_contain_text("Verified Nyx edit.")
         assert "Verified Nyx edit." in vault.read_profile()
 
-        # Switch to Projects tab.
-        drawer.locator("[data-nyx-tab='projects']").click()
-        expect(drawer.locator("#nyx-project-content")).to_contain_text("quartztoken42")
+        # Filter to Projects and click project sticky note to inspect full content.
+        board.locator("[data-nyx-tab='projects']").click()
+        board.locator("[data-project-doc='olympus4swe']").click()
+        expect(page.locator("#nyx-project-content")).to_contain_text("quartztoken42")
+        page.keyboard.press("Escape")
 
-        # Switch to Lessons tab and confirm active/retired tags.
-        drawer.locator("[data-nyx-tab='lessons']").click()
-        expect(drawer.locator(f"[data-lesson-doc='{active_lesson.lesson_id}']")).to_contain_text(
+        # Filter to Lessons and confirm active/retired sticky notes + create new sticky note.
+        board.locator("[data-nyx-tab='lessons']").click()
+        expect(board.locator(f"[data-lesson-doc='{active_lesson.lesson_id}']")).to_contain_text(
             "active"
         )
-        expect(drawer.locator(f"[data-lesson-doc='{retired_lesson.lesson_id}']")).to_contain_text(
+        expect(board.locator(f"[data-lesson-doc='{retired_lesson.lesson_id}']")).to_contain_text(
             "retired"
         )
+        board.locator("#nyx-new-note-btn").click()
+        page.locator("#nyx-note-title").fill("Sticky note from UI")
+        page.locator("#nyx-note-body").fill("Always preserve gold brand identity.")
+        page.locator("#nyx-note-save-btn").click()
+        expect(page.locator("#nyx-lesson-content")).to_contain_text(
+            "Always preserve gold brand identity."
+        )
+        page.keyboard.press("Escape")
 
-        # Switch to Search / Dream tab, inspect Dream report, run hybrid search, click hit.
-        drawer.locator("[data-nyx-tab='search']").click()
-        expect(drawer).to_contain_text("dream-0412")
-        drawer.locator("#nyx-search-input").fill("quartztoken42")
-        drawer.locator("#nyx-search-submit").click()
-        hit = drawer.locator("#nyx-search-hits .nyx-hit-card").first
+        # Inspect History / Dream tab.
+        board.locator("[data-nyx-tab='history']").click()
+        expect(board).to_contain_text("dream-0412")
+
+        # Run hybrid search directly from board toolbar and click hit.
+        board.locator("#nyx-search-input").fill("quartztoken42")
+        board.locator("#nyx-search-submit").click()
+        hit = board.locator("#nyx-search-hits .nyx-hit-card").first
         expect(hit).to_be_visible()
         hit.click()
-        expect(drawer.locator("#nyx-project-content")).to_contain_text("quartztoken42")
-
-        # Escape closes the drawer.
+        expect(page.locator("#nyx-project-content")).to_contain_text("quartztoken42")
         page.keyboard.press("Escape")
-        expect(drawer).to_have_count(0)
 
-        # /recall shortcut in composer opens Nyx search directly.
+        # Return to Zeus via sidebar row and verify /recall shortcut opens Nyx search directly.
+        page.locator("#zeus-nav-agent").click()
         page.locator("#zeus-composer-input").fill("/recall quartztoken42")
         page.locator("#zeus-composer-send").click()
-        expect(drawer).to_be_visible()
-        expect(drawer.locator("#nyx-search-hits .nyx-hit-card").first).to_be_visible()
+        expect(board).to_be_visible()
+        expect(board.locator("#nyx-search-hits .nyx-hit-card").first).to_be_visible()
         page.close()
     finally:
         _stop_server(ctx)
@@ -745,7 +756,7 @@ def test_failed_turn_shows_alert_preserves_draft_and_grounding_refs_open_nyx(
         )
         assert seen_prompts[-1] == "Second turn prompt"
 
-        # 2. Resolved receipt renders clickable canonical grounding_refs without 404 in Nyx drawer.
+        # 2. Resolved receipt renders clickable canonical grounding_refs opening Nyx board.
         page.goto(f"{url}/threads/{thread.thread_id}")
         receipt = page.locator(f".esc-receipt[data-escalation-id='{esc_resolved.escalation_id}']")
         expect(receipt).to_be_visible()
@@ -755,26 +766,115 @@ def test_failed_turn_shows_alert_preserves_draft_and_grounding_refs_open_nyx(
         )
         expect(lesson_chip).to_be_visible()
         lesson_chip.click()
-        drawer = page.locator("#nyx-context-drawer")
-        expect(drawer).to_be_visible()
-        expect(drawer.locator("#nyx-lesson-content")).to_contain_text("Verify CSS tokens")
-        expect(drawer.locator("[role='alert']")).to_have_count(0)
+        board = page.locator("#nyx-context-board")
+        expect(board).to_be_visible()
+        expect(page.locator("#nyx-lesson-content")).to_contain_text("Verify CSS tokens")
+        expect(board.locator("[role='alert']")).to_have_count(0)
         page.keyboard.press("Escape")
 
+        page.goto(f"{url}/threads/{thread.thread_id}")
         proj_chip = receipt.locator("button.esc-ref-pill", has_text="projects/olympus4swe.md#ui")
         expect(proj_chip).to_be_visible()
         proj_chip.click()
-        expect(drawer).to_be_visible()
-        expect(drawer.locator("#nyx-project-content")).to_contain_text("Keep L1 minimal.")
-        expect(drawer.locator("[role='alert']")).to_have_count(0)
+        expect(board).to_be_visible()
+        expect(page.locator("#nyx-project-content")).to_contain_text("Keep L1 minimal.")
+        expect(board.locator("[role='alert']")).to_have_count(0)
         page.keyboard.press("Escape")
 
+        page.goto(f"{url}/threads/{thread.thread_id}")
         profile_chip = receipt.locator("button.esc-ref-pill", has_text="profile.md#rules")
         expect(profile_chip).to_be_visible()
         profile_chip.click()
-        expect(drawer).to_be_visible()
-        expect(drawer.locator("#nyx-profile-content")).to_contain_text("Always verify CSS tokens.")
-        expect(drawer.locator("[role='alert']")).to_have_count(0)
+        expect(board).to_be_visible()
+        expect(board.locator("#nyx-profile-content")).to_contain_text("Always verify CSS tokens.")
+        expect(board.locator("[role='alert']")).to_have_count(0)
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
+    tmp_path: Path, browser
+) -> None:
+    """Issue #381: OlympusMark, Gold default accent, Settings persistence, Model Switcher,
+    auto-titling, and seamless multi-chapter continuous Zeus handoff."""
+    seen_models: list[tuple[str | None, str | None]] = []
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        if not kwargs.get("control_plane"):
+            seen_models.append((kwargs.get("provider"), kwargs.get("model")))
+        return ZeusService(
+            provider=MockLLMProvider(
+                responses=[
+                    LLMResponse(
+                        content="Continuous Zeus reply ready.",
+                        usage=UsageStats(input_tokens=10, output_tokens=8),
+                    )
+                ]
+            ),
+            config=ZeusConfig(olympus_home=kwargs["olympus_home"]),
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{url}/")
+
+        # Default appearance: Olympus Gold + Editorial (Claude-style) font pairing + md size.
+        expect(page.locator("html")).to_have_attribute("data-accent", "gold")
+        expect(page.locator("html")).to_have_attribute("data-font", "editorial")
+        expect(page.locator("html")).to_have_attribute("data-font-size", "md")
+
+        # Nyx is in sidebar, NOT in top header.
+        expect(page.locator("#zeus-sidebar #zeus-nyx-toggle")).to_be_visible()
+        expect(page.locator("header #zeus-nyx-toggle")).to_have_count(0)
+
+        # Open Settings from sidebar footer, customize accent/font/size, reload to verify.
+        page.locator("#zeus-nav-settings").click()
+        expect(page.locator("#settings-page")).to_be_visible()
+        page.locator("[data-settings-accent='indigo']").click()
+        page.locator("[data-settings-font='serif']").click()
+        page.locator("[data-settings-size='lg']").click()
+        expect(page.locator("html")).to_have_attribute("data-accent", "indigo")
+        expect(page.locator("html")).to_have_attribute("data-font", "serif")
+        expect(page.locator("html")).to_have_attribute("data-font-size", "lg")
+
+        page.reload()
+        expect(page.locator("html")).to_have_attribute("data-accent", "indigo")
+        expect(page.locator("html")).to_have_attribute("data-font", "serif")
+        expect(page.locator("html")).to_have_attribute("data-font-size", "lg")
+
+        # Reset back to default Olympus Gold + Editorial.
+        page.locator("#settings-reset-appearance").click()
+        expect(page.locator("html")).to_have_attribute("data-accent", "gold")
+        expect(page.locator("html")).to_have_attribute("data-font", "editorial")
+
+        # Return to Zeus, switch model inline in Composer, send message -> auto-titles chapter!
+        page.locator("#zeus-nav-agent").click()
+        page.locator("#zeus-engine-pill").click()
+        page.locator("#model-picker-custom").fill("custom-gold-model")
+        page.locator("#zeus-engine-popover").get_by_role("button", name="Apply").click()
+        expect(page.locator("#zeus-engine-pill")).to_contain_text("custom-gold-model")
+
+        page.locator("#zeus-composer-input").fill("Design Olympus continuous workspace")
+        page.locator("#zeus-composer-send").click()
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "Continuous Zeus reply ready.", timeout=10_000
+        )
+        assert any(model == "custom-gold-model" for _, model in seen_models)
+
+        # Auto-titled chapter appears in collapsible Past Chapters (never stuck at "Zeus").
+        page.locator("#zeus-chapters-toggle").click()
+        expect(page.locator("#zeus-chapter-list")).to_contain_text(
+            "Design Olympus continuous workspace"
+        )
+
+        # Trigger Handoff: stays on continuous stream with 2 stitched chapter sections!
+        page.locator("#zeus-handoff-btn").click()
+        expect(page.locator("#zeus-timeline [data-chapter-id]")).to_have_count(2, timeout=10_000)
+        assert (ctx["olympus_home"] / "context" / "handoff.md").is_file()
         page.close()
     finally:
         _stop_server(ctx)

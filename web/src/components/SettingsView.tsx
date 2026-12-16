@@ -1,0 +1,644 @@
+/*
+ * Workspace Settings View (/settings)
+ * Appearance (theme, Olympus Gold & accent presets, Claude-inspired font pairings,
+ * font size scale, language) and Default Model / External Harness configuration.
+ */
+import {
+  Check,
+  Cpu,
+  Globe,
+  Moon,
+  Palette,
+  RotateCcw,
+  Server,
+  Sparkles,
+  Sun,
+  Type,
+  Wallet,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+
+import { getZeusEngineStatus, type ZeusEngineStatusResponse } from "../api/zeusClient";
+import { useI18n } from "../i18n";
+import { cn } from "../lib/cn";
+import {
+  resetAppearancePreferences,
+  updatePreferences,
+  usePreferences,
+  type AccentPreset,
+  type FontPreset,
+  type FontSizePreset,
+} from "../state/preferences";
+import { OlympusMark } from "./OlympusMark";
+import { UiBadge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { Separator } from "./ui/separator";
+import { StatusDot } from "./ui/status-dot";
+
+interface ProviderRow {
+  id: string;
+  dialect: string;
+  defaultModel: string;
+  configured: boolean;
+  envVars: string[];
+}
+
+function parseProviders(raw: Record<string, unknown>[]): ProviderRow[] {
+  return raw.map((item, idx) => ({
+    id: String(item.id ?? item.name ?? `provider-${idx}`),
+    dialect: String(item.dialect ?? ""),
+    defaultModel: String(item.default_model ?? item.model ?? ""),
+    configured: Boolean(item.configured ?? item.available ?? false),
+    envVars: Array.isArray(item.env_vars) ? item.env_vars.map(String) : [],
+  }));
+}
+
+function formatTokens(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return "0";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(count);
+}
+
+const ACCENT_OPTIONS: { id: AccentPreset; label: string; subtitle: string; swatchClass: string }[] =
+  [
+    {
+      id: "gold",
+      label: "Olympus 金",
+      subtitle: "默认 · 圣山鎏金",
+      swatchClass: "bg-[var(--swatch-gold)]",
+    },
+    {
+      id: "indigo",
+      label: "雅典娜靛蓝",
+      subtitle: "经典工程蓝紫",
+      swatchClass: "bg-[var(--swatch-indigo)]",
+    },
+    {
+      id: "emerald",
+      label: "月桂翡翠",
+      subtitle: "沉静青绿",
+      swatchClass: "bg-[var(--swatch-emerald)]",
+    },
+    {
+      id: "crimson",
+      label: "圣火朱砂",
+      subtitle: "克制赤红",
+      swatchClass: "bg-[var(--swatch-crimson)]",
+    },
+    {
+      id: "graphite",
+      label: "黑曜石墨",
+      subtitle: "极简无彩",
+      swatchClass: "bg-[var(--swatch-graphite)]",
+    },
+  ];
+
+const FONT_OPTIONS: {
+  id: FontPreset;
+  label: string;
+  desc: string;
+  sampleClass: string;
+  sampleText: string;
+}[] = [
+  {
+    id: "editorial",
+    label: "Editorial 混排",
+    desc: "默认 · 衬线展示标题 + 温润无衬线正文（Claude 风格）",
+    sampleClass: "font-editorial-serif",
+    sampleText: "Aa 圣山",
+  },
+  {
+    id: "sans",
+    label: "现代无衬线",
+    desc: "全站干净中性无衬线，高密度工作台体验",
+    sampleClass: "font-editorial-sans",
+    sampleText: "Aa 圣山",
+  },
+  {
+    id: "serif",
+    label: "古典衬线",
+    desc: "标题与对话正文均为典雅衬线，适合长篇思辨阅读",
+    sampleClass: "font-editorial-serif",
+    sampleText: "Aa 圣山",
+  },
+  {
+    id: "mono",
+    label: "工程师等宽",
+    desc: "全界面等宽字形，代码与协议对齐一致",
+    sampleClass: "font-editorial-mono",
+    sampleText: "Aa 圣山",
+  },
+];
+
+const SIZE_OPTIONS: { id: FontSizePreset; label: string; px: string }[] = [
+  { id: "sm", label: "紧凑", px: "13px" },
+  { id: "md", label: "标准", px: "14px" },
+  { id: "lg", label: "舒适", px: "15px" },
+  { id: "xl", label: "宽松", px: "16px" },
+];
+
+export interface SettingsViewProps {
+  theme: "light" | "dark";
+  onSetTheme: (theme: "light" | "dark") => void;
+}
+
+export function SettingsView({ theme, onSetTheme }: SettingsViewProps) {
+  const { locale, setLocale, t } = useI18n();
+  const prefs = usePreferences();
+  const [engine, setEngine] = useState<ZeusEngineStatusResponse | null>(null);
+  const [modelDraft, setModelDraft] = useState(prefs.defaultModel ?? "");
+  const [savedModelNotice, setSavedModelNotice] = useState(false);
+
+  const loadEngine = useCallback(async () => {
+    try {
+      const next = await getZeusEngineStatus();
+      setEngine(next);
+    } catch {
+      // Keep page interactive offline.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadEngine();
+  }, [loadEngine]);
+
+  useEffect(() => {
+    setModelDraft(prefs.defaultModel ?? "");
+  }, [prefs.defaultModel]);
+
+  const providers = engine ? parseProviders(engine.providers) : [];
+  const selectedProviderRow = providers.find((p) => p.id === prefs.defaultProvider) ?? null;
+
+  function handleSaveModel() {
+    updatePreferences({ defaultModel: modelDraft.trim() || null });
+    setSavedModelNotice(true);
+    window.setTimeout(() => setSavedModelNotice(false), 1800);
+  }
+
+  return (
+    <div
+      id="settings-page"
+      className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-5 py-7 sm:px-8"
+    >
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-col gap-1">
+          <h1 className="font-display text-2xl font-medium tracking-tight text-foreground">
+            {t("工作台设置")}
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            {t("自定义 Olympus4SWE 的外观主题、字体排版与默认推理模型，设置即时生效并保存在本机浏览器。")}
+          </p>
+        </div>
+        <Button
+          type="button"
+          id="settings-reset-appearance"
+          variant="outline"
+          size="sm"
+          onClick={() => resetAppearancePreferences()}
+        >
+          <RotateCcw className="size-3.5" />
+          <span>{t("恢复默认外观")}</span>
+        </Button>
+      </header>
+
+      {/* ── Appearance: Theme & Accent ── */}
+      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs">
+        <div className="flex items-center gap-2 border-b border-border/80 px-5 py-3.5">
+          <Palette className="size-4 text-primary" />
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">{t("主题与强调色")}</h2>
+        </div>
+
+        <div className="flex flex-col gap-5 p-5">
+          {/* Light / Dark */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-foreground">{t("外观模式")}</div>
+              <div className="text-xs text-muted-foreground">
+                {t("在柔和石膏浅色与黑曜石深色之间切换")}
+              </div>
+            </div>
+            <div
+              className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/70 p-1"
+              role="radiogroup"
+              aria-label={t("外观模式")}
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={theme === "light"}
+                data-settings-theme="light"
+                className={cn(
+                  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-all",
+                  theme === "light"
+                    ? "bg-card text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => onSetTheme("light")}
+              >
+                <Sun className="size-3.5" />
+                <span>{t("浅色")}</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={theme === "dark"}
+                data-settings-theme="dark"
+                className={cn(
+                  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-all",
+                  theme === "dark"
+                    ? "bg-card text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => onSetTheme("dark")}
+              >
+                <Moon className="size-3.5" />
+                <span>{t("深色")}</span>
+              </button>
+            </div>
+          </div>
+
+          <Separator />
+
+          {/* Accent Presets */}
+          <div className="flex flex-col gap-3">
+            <div>
+              <div className="text-sm font-medium text-foreground">{t("强调色")}</div>
+              <div className="text-xs text-muted-foreground">
+                {t("默认使用 Olympus 圣山金，影响主操作按钮、选中高亮与焦点环")}
+              </div>
+            </div>
+            <div
+              className="grid grid-cols-2 gap-2.5 sm:grid-cols-5"
+              role="radiogroup"
+              aria-label={t("强调色")}
+            >
+              {ACCENT_OPTIONS.map((opt) => {
+                const active = prefs.accent === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-settings-accent={opt.id}
+                    className={cn(
+                      "flex cursor-pointer flex-col items-start gap-2 rounded-xl border p-3 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      active
+                        ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
+                        : "border-border bg-background hover:border-input hover:bg-accent/50",
+                    )}
+                    onClick={() => updatePreferences({ accent: opt.id })}
+                  >
+                    <div className="flex w-full items-center justify-between">
+                      <span
+                        className={cn(
+                          "inline-block size-5 rounded-full border border-border/70 shadow-2xs",
+                          opt.swatchClass,
+                        )}
+                      />
+                      {active && <Check className="size-3.5 text-primary" />}
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-xs font-semibold text-foreground">{t(opt.label)}</span>
+                      <span className="text-3xs leading-tight text-muted-foreground">
+                        {t(opt.subtitle)}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <Separator />
+
+          {/* Language */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Globe className="size-4 text-muted-foreground" />
+              <div>
+                <div className="text-sm font-medium text-foreground">{t("界面语言")}</div>
+                <div className="text-xs text-muted-foreground">
+                  {t("切换工作台界面与状态标签语言")}
+                </div>
+              </div>
+            </div>
+            <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/70 p-1">
+              <button
+                type="button"
+                data-settings-locale="zh"
+                className={cn(
+                  "h-7 cursor-pointer rounded-md px-3 text-xs font-medium transition-all",
+                  locale === "zh"
+                    ? "bg-card text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setLocale("zh")}
+              >
+                简体中文
+              </button>
+              <button
+                type="button"
+                data-settings-locale="en"
+                className={cn(
+                  "h-7 cursor-pointer rounded-md px-3 text-xs font-medium transition-all",
+                  locale === "en"
+                    ? "bg-card text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setLocale("en")}
+              >
+                English
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* ── Typography (Claude-inspired Font Pairing & Size) ── */}
+      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs">
+        <div className="flex items-center gap-2 border-b border-border/80 px-5 py-3.5">
+          <Type className="size-4 text-primary" />
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">{t("字体与字号")}</h2>
+        </div>
+
+        <div className="flex flex-col gap-5 p-5">
+          <div
+            className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+            role="radiogroup"
+            aria-label={t("字体风格")}
+          >
+            {FONT_OPTIONS.map((opt) => {
+              const active = prefs.fontPreset === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  data-settings-font={opt.id}
+                  className={cn(
+                    "flex cursor-pointer flex-col gap-2 rounded-xl border p-3.5 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    active
+                      ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
+                      : "border-border bg-background hover:border-input hover:bg-accent/50",
+                  )}
+                  onClick={() => updatePreferences({ fontPreset: opt.id })}
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className={cn("text-xl font-medium text-foreground", opt.sampleClass)}>
+                      {opt.sampleText}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-semibold text-foreground">{t(opt.label)}</span>
+                      {active && <Check className="size-3.5 text-primary" />}
+                    </div>
+                  </div>
+                  <p className="text-xs leading-relaxed text-muted-foreground">{t(opt.desc)}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          <Separator />
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-foreground">{t("文字大小")}</div>
+              <div className="text-xs text-muted-foreground">
+                {t("按比例缩放对话正文、侧边栏与便签卡片字号")}
+              </div>
+            </div>
+            <div
+              className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/70 p-1"
+              role="radiogroup"
+              aria-label={t("文字大小")}
+            >
+              {SIZE_OPTIONS.map((opt) => {
+                const active = prefs.fontSize === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-settings-size={opt.id}
+                    className={cn(
+                      "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-all",
+                      active
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    onClick={() => updatePreferences({ fontSize: opt.id })}
+                  >
+                    <span>{t(opt.label)}</span>
+                    <span className="font-mono text-3xs text-muted-foreground">{opt.px}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Live Typography Preview */}
+          <div className="rounded-xl border border-border/80 bg-background p-4">
+            <div className="mb-2 flex items-center gap-2">
+              <OlympusMark size={20} />
+              <span className="font-display text-lg font-medium tracking-tight text-foreground">
+                {t("今天要推进什么？")}
+              </span>
+            </div>
+            <p className="text-sm leading-relaxed text-muted-foreground">
+              {t(
+                "Zeus 作为你的常驻工程中枢持续在线，跨阶段保留上下文交接与项目记忆，只在关键分叉请求你拍板。",
+              )}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* ── Models & External Harnesses ── */}
+      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs">
+        <div className="flex items-center justify-between gap-2 border-b border-border/80 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Cpu className="size-4 text-primary" />
+            <h2 className="text-sm font-semibold tracking-tight text-foreground">
+              {t("默认模型与外部驱动")}
+            </h2>
+          </div>
+          <UiBadge size="sm" variant="muted">
+            {prefs.defaultProvider
+              ? `${prefs.defaultProvider}${prefs.defaultModel ? ` · ${prefs.defaultModel}` : ""}`
+              : t("自动选择")}
+          </UiBadge>
+        </div>
+
+        <div className="flex flex-col gap-5 p-5">
+          {/* Provider selector */}
+          <div className="flex flex-col gap-2.5">
+            <div>
+              <div className="text-sm font-medium text-foreground">{t("默认推理提供方")}</div>
+              <div className="text-xs text-muted-foreground">
+                {t("输入框左下角也可随时临时切换模型；此处设定跨会话默认项")}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                data-settings-provider="auto"
+                className={cn(
+                  "flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left transition-all",
+                  !prefs.defaultProvider
+                    ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
+                    : "border-border bg-background hover:border-input hover:bg-accent/50",
+                )}
+                onClick={() => updatePreferences({ defaultProvider: null, defaultModel: null })}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Sparkles className="size-3.5 shrink-0 text-primary" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-foreground">{t("自动选择")}</div>
+                    <div className="truncate text-2xs text-muted-foreground">
+                      {t("跟随服务端环境配置")}
+                    </div>
+                  </div>
+                </div>
+                {!prefs.defaultProvider && <Check className="size-3.5 shrink-0 text-primary" />}
+              </button>
+
+              {providers.map((provider) => {
+                const active = prefs.defaultProvider === provider.id;
+                return (
+                  <button
+                    key={provider.id}
+                    type="button"
+                    data-settings-provider={provider.id}
+                    className={cn(
+                      "flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left transition-all",
+                      active
+                        ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
+                        : "border-border bg-background hover:border-input hover:bg-accent/50",
+                    )}
+                    onClick={() =>
+                      updatePreferences({
+                        defaultProvider: provider.id,
+                        defaultModel: provider.defaultModel || null,
+                      })
+                    }
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <StatusDot tone={provider.configured ? "ok" : "muted"} />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-xs font-semibold text-foreground">
+                            {provider.id}
+                          </span>
+                          <UiBadge
+                            size="sm"
+                            variant={provider.configured ? "success" : "muted"}
+                          >
+                            {provider.configured ? t("已配置") : t("未配置")}
+                          </UiBadge>
+                        </div>
+                        <div className="truncate font-mono text-2xs text-muted-foreground">
+                          {provider.defaultModel || provider.dialect}
+                        </div>
+                      </div>
+                    </div>
+                    {active && <Check className="size-3.5 shrink-0 text-primary" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Custom Model ID Override */}
+          <div className="flex flex-col gap-2">
+            <label
+              htmlFor="settings-default-model"
+              className="text-xs font-medium text-foreground"
+            >
+              {t("指定模型 ID（可选覆盖）")}
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="settings-default-model"
+                type="text"
+                className="h-9 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+                placeholder={
+                  selectedProviderRow?.defaultModel
+                    ? `${t("默认")}: ${selectedProviderRow.defaultModel}`
+                    : t("例如 gpt-5 / claude-sonnet-4-5 / deepseek-chat")
+                }
+                value={modelDraft}
+                onChange={(e) => setModelDraft(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleSaveModel();
+                }}
+              />
+              <Button
+                type="button"
+                id="settings-save-model"
+                variant="default"
+                size="sm"
+                onClick={handleSaveModel}
+              >
+                {savedModelNotice ? (
+                  <>
+                    <Check className="size-3.5" />
+                    <span>{t("已保存")}</span>
+                  </>
+                ) : (
+                  <span>{t("应用模型")}</span>
+                )}
+              </Button>
+            </div>
+          </div>
+
+          {engine && (
+            <>
+              <Separator />
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    <Server className="size-3" />
+                    <span>{t("外部编码驱动")}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {engine.drivers.map((driver) => (
+                      <UiBadge
+                        key={driver.name}
+                        size="sm"
+                        variant={driver.available ? "success" : "muted"}
+                      >
+                        <StatusDot tone={driver.available ? "ok" : "muted"} className="size-1.5" />
+                        <span className="font-mono">{driver.name}</span>
+                      </UiBadge>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    <Wallet className="size-3" />
+                    <span>{t("累计用量")}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-foreground tabular-nums">
+                    <span>
+                      {t("总运行")} {engine.budget.total_runs}
+                    </span>
+                    <span className="text-muted-foreground">·</span>
+                    <span>
+                      {t("累计 Token")} {formatTokens(engine.budget.total_tokens)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

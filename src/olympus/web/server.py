@@ -83,8 +83,12 @@ from olympus.web.zeus_schemas import (
     OverrideEscalationRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
+    UpdateNyxProjectRequest,
     UpdateProfileRequest,
+    UpdateZeusThreadRequest,
+    UpsertNyxLessonRequest,
     ZeusEngineStatusResponse,
+    ZeusHandoffRequest,
     ZeusProjectListResponse,
     ZeusStreamSnapshot,
     ZeusThreadDetailResponse,
@@ -1864,6 +1868,30 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     def get_zeus_thread(thread_id: str) -> ZeusThreadDetailResponse:
         return service.zeus_bridge.get_thread_detail(thread_id)
 
+    @api.patch(
+        "/api/zeus/threads/{thread_id}",
+        response_model=ZeusThreadResponse,
+        responses=write_responses,
+    )
+    def rename_zeus_thread(
+        thread_id: str,
+        payload: UpdateZeusThreadRequest,
+    ) -> ZeusThreadResponse:
+        return service.zeus_bridge.rename_thread(thread_id, payload)
+
+    handoff_body = Body(default_factory=ZeusHandoffRequest)
+
+    @api.post(
+        "/api/zeus/threads/{thread_id}/handoff",
+        response_model=ZeusThreadResponse,
+        responses=write_responses,
+    )
+    def handoff_zeus_thread(
+        thread_id: str,
+        payload: ZeusHandoffRequest = handoff_body,
+    ) -> ZeusThreadResponse:
+        return service.zeus_bridge.handoff_thread(thread_id, payload)
+
     @api.post(
         "/api/zeus/threads/{thread_id}/messages",
         response_model=ZeusTurnAcceptedResponse,
@@ -1997,6 +2025,25 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     def update_context_profile(payload: UpdateProfileRequest) -> NyxDocResponse:
         return service.zeus_bridge.update_profile(payload)
 
+    @api.put(
+        "/api/context/docs/project/{slug}",
+        response_model=NyxDocResponse,
+        responses=error_responses,
+    )
+    def update_context_project(
+        slug: str,
+        payload: UpdateNyxProjectRequest,
+    ) -> NyxDocResponse:
+        return service.zeus_bridge.update_project_doc(slug, payload)
+
+    @api.post(
+        "/api/context/docs/lessons",
+        response_model=NyxDocResponse,
+        responses=error_responses,
+    )
+    def upsert_context_lesson(payload: UpsertNyxLessonRequest) -> NyxDocResponse:
+        return service.zeus_bridge.upsert_lesson(payload)
+
     @api.get(
         "/api/context/docs/{kind}",
         response_model=NyxDocResponse,
@@ -2035,6 +2082,8 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
 
     @api.get("/", include_in_schema=False)
     @api.get("/index.html", include_in_schema=False)
+    @api.get("/context", include_in_schema=False)
+    @api.get("/settings", include_in_schema=False)
     @api.get("/threads/{thread_id:path}", include_in_schema=False)
     @api.get("/runs", include_in_schema=False)
     @api.get("/runs/{run_id:path}", include_in_schema=False)

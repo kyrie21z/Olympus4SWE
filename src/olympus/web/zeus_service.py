@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import re
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -75,11 +76,15 @@ from olympus.web.zeus_schemas import (
     ResolveEscalationRequest,
     SendZeusMessageRequest,
     SymmetricOptionView,
+    UpdateNyxProjectRequest,
     UpdateProfileRequest,
+    UpdateZeusThreadRequest,
+    UpsertNyxLessonRequest,
     ZeusBudgetSummary,
     ZeusDelegationView,
     ZeusDriverStatus,
     ZeusEngineStatusResponse,
+    ZeusHandoffRequest,
     ZeusMessageView,
     ZeusProjectListResponse,
     ZeusProjectView,
@@ -175,6 +180,62 @@ def _probe_drivers() -> list[ZeusDriverStatus]:
             detail = str(exc) or exc.__class__.__name__
         results.append(ZeusDriverStatus(name=name, available=avail, detail=detail))
     return results
+
+
+_DIRECTIVE_PREFIX_RE = re.compile(r"^(?:/[a-zA-Z0-9_-]+|@[a-zA-Z0-9._-]+)\s+")
+_FRONTMATTER_RE = re.compile(r"^---\s*\n.*?\n---\s*\n?", re.DOTALL)
+_DEFAULT_THREAD_TITLES = frozenset({"", "zeus"})
+
+
+def _derive_thread_title(message: str, *, max_chars: int = 42) -> str:
+    """Deterministically extract a short readable chapter title from the first user message."""
+    cleaned = message.strip()
+    while True:
+        updated = _DIRECTIVE_PREFIX_RE.sub("", cleaned, count=1).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    if not cleaned:
+        cleaned = message.strip()
+    first_line = next((line.strip() for line in cleaned.splitlines() if line.strip()), "")
+    if not first_line:
+        return "Zeus"
+    first_line = re.sub(r"^[#>*\-\s`]+", "", first_line)
+    first_line = re.sub(r"\s+", " ", first_line).strip()
+    if not first_line:
+        return "Zeus"
+    clause = re.split(r"[。！？!?]|(?:\.\s+)", first_line, maxsplit=1)[0].strip()
+    candidate = clause or first_line
+    if len(candidate) > max_chars:
+        candidate = candidate[: max_chars - 1].rstrip(" ,.;:，；：") + "…"
+    return candidate or "Zeus"
+
+
+def _build_doc_preview(raw_text: str, *, max_chars: int = 240) -> str:
+    """Extract clean plain-text preview lines for Nyx sticky-note cards."""
+    stripped = _FRONTMATTER_RE.sub("", raw_text).strip()
+    if not stripped:
+        return ""
+    lines: list[str] = []
+    for raw_line in stripped.splitlines():
+        line = re.sub(r"^#{1,6}\s+", "", raw_line).strip()
+        if not line:
+            continue
+        lines.append(line)
+        if sum(len(item) for item in lines) >= max_chars:
+            break
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        return joined[: max_chars - 1].rstrip() + "…"
+    return joined
+
+
+def _safe_read_preview(path: Path, *, max_chars: int = 240) -> str:
+    if not path.is_file() or path.is_symlink():
+        return ""
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        return _build_doc_preview(path.read_text(encoding="utf-8"), max_chars=max_chars)
+    return ""
 
 
 class ZeusWebBridge:
@@ -539,6 +600,83 @@ class ZeusWebBridge:
             active_turn=self._active_turn_for_thread(thread_id),
         )
 
+    def rename_thread(
+        self, thread_id: str, req: UpdateZeusThreadRequest
+    ) -> ZeusThreadResponse:
+        clean_title = req.title.strip()
+        if not clean_title:
+            raise ValueError("Zeus thread title must be non-empty")
+        store = self._writable_store()
+        try:
+            updated = store.update_zeus_thread_title(thread_id, clean_title)
+        except GlobalStoreError as exc:
+            raise NotFoundError(f"Zeus thread '{thread_id}' not found") from exc
+        pending_count = sum(
+            1
+            for e in store.list_escalations(zeus_thread_id=thread_id)
+            if e.scope == "user_inbox" and e.status == "awaiting_user"
+        )
+        self._bump_version()
+        return ZeusThreadResponse(
+            thread=self._project_thread_summary(updated, pending_escalation_count=pending_count)
+        )
+
+    def handoff_thread(
+        self, thread_id: str, req: ZeusHandoffRequest
+    ) -> ZeusThreadResponse:
+        store = self._readonly_store()
+        current = store.find_zeus_thread(thread_id)
+        if current is None:
+            raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+        with self._lock:
+            existing_turn_id = self._active_turn_by_thread.get(thread_id)
+            if existing_turn_id is not None:
+                existing_turn = self._turns.get(existing_turn_id)
+                if existing_turn is not None and existing_turn.status == "running":
+                    raise ConcurrencyConflictError(
+                        f"Zeus thread '{thread_id}' has an active turn ({existing_turn_id}); "
+                        "wait for it to settle before handoff."
+                    )
+
+        messages = store.list_zeus_messages(thread_id)
+        summary_text = (req.summary or "").strip()
+        if not summary_text:
+            lines = [
+                f"# Handoff · {current.title}",
+                "",
+                f"- Previous chapter: `{current.thread_id}`",
+                f"- Messages: {len(messages)}",
+                f"- Handed off at: {utc_now().isoformat()}",
+            ]
+            if messages:
+                lines.append("")
+                lines.append("## Recent context")
+                for msg in messages[-4:]:
+                    snippet = re.sub(r"\s+", " ", msg.content.strip())
+                    if len(snippet) > 160:
+                        snippet = snippet[:159].rstrip() + "…"
+                    lines.append(f"- **{msg.role}**: {snippet}")
+            summary_text = "\n".join(lines) + "\n"
+
+        vault = self._vault()
+        try:
+            vault.write_handoff(summary_text, mode="replace")
+        except (NyxMemoryError, GlobalContextError) as exc:
+            raise ValueError(str(exc)) from exc
+
+        wstore = self._writable_store()
+        next_title = (req.next_title or "").strip() or "Zeus"
+        created = wstore.get_or_create_zeus_thread(
+            thread_id=new_id("zeus"),
+            title=next_title,
+            pinned=True,
+        )
+        promoted = wstore.promote_zeus_thread_head(created.thread_id)
+        self._bump_version()
+        return ZeusThreadResponse(
+            thread=self._project_thread_summary(promoted, pending_escalation_count=0)
+        )
+
     def send_message(
         self,
         thread_id: str,
@@ -548,7 +686,8 @@ class ZeusWebBridge:
         if not clean_message:
             raise ValueError("Zeus message must be non-empty")
         store = self._readonly_store()
-        if store.find_zeus_thread(thread_id) is None:
+        existing_thread = store.find_zeus_thread(thread_id)
+        if existing_thread is None:
             raise NotFoundError(f"Zeus thread '{thread_id}' not found")
 
         now_iso = utc_now().isoformat()
@@ -572,6 +711,13 @@ class ZeusWebBridge:
             self._turns[turn_id] = turn
             self._active_turn_by_thread[thread_id] = turn_id
             self._version += 1
+
+        if existing_thread.title.strip().lower() in _DEFAULT_THREAD_TITLES:
+            derived = _derive_thread_title(clean_message)
+            if derived.lower() not in _DEFAULT_THREAD_TITLES:
+                with contextlib.suppress(GlobalStoreError, ValueError):
+                    self._writable_store().update_zeus_thread_title(thread_id, derived)
+                    self._bump_version()
 
         worker = threading.Thread(
             target=self._run_turn_worker,
@@ -988,6 +1134,8 @@ class ZeusWebBridge:
         )
 
     def _lesson_summary(self, lesson: LessonRecord) -> NyxDocSummary:
+        preview_parts = [p for p in (lesson.rule.strip(), lesson.body.strip()) if p]
+        preview = _build_doc_preview("\n".join(preview_parts), max_chars=240)
         return NyxDocSummary(
             kind="lesson",
             slug=lesson.lesson_id,
@@ -997,6 +1145,10 @@ class ZeusWebBridge:
             updated_at=lesson.updated_at,
             status=lesson.status,
             tags=list(lesson.tags),
+            preview=preview,
+            trigger=lesson.trigger,
+            rule=lesson.rule,
+            project_slug=lesson.project_slug,
         )
 
     def get_context_status(self) -> NyxContextStatusResponse:
@@ -1045,6 +1197,7 @@ class ZeusWebBridge:
                 rel_path="context/profile.md",
                 exists=vault.profile_path.is_file(),
                 updated_at=_mtime_iso(vault.profile_path),
+                preview=_safe_read_preview(vault.profile_path),
             ),
             NyxDocSummary(
                 kind="handoff",
@@ -1053,6 +1206,7 @@ class ZeusWebBridge:
                 rel_path="context/handoff.md",
                 exists=vault.handoff_path.is_file(),
                 updated_at=_mtime_iso(vault.handoff_path),
+                preview=_safe_read_preview(vault.handoff_path),
             ),
         ]
         for slug in vault.list_project_slugs():
@@ -1065,6 +1219,8 @@ class ZeusWebBridge:
                     rel_path=f"context/projects/{slug}.md",
                     exists=path.is_file(),
                     updated_at=_mtime_iso(path),
+                    preview=_safe_read_preview(path),
+                    project_slug=slug,
                 )
             )
         for lesson in vault.list_lessons(status=None):
@@ -1149,6 +1305,47 @@ class ZeusWebBridge:
             raise ValueError(str(exc)) from exc
         self._bump_version()
         return self.get_singleton_doc("profile")
+
+    def update_project_doc(self, slug: str, req: UpdateNyxProjectRequest) -> NyxDocResponse:
+        vault = self._vault()
+        try:
+            vault.write_project(slug, req.content, mode=req.mode)
+        except (NyxMemoryError, GlobalContextError) as exc:
+            raise ValueError(str(exc)) from exc
+        self._bump_version()
+        return self.get_slugged_doc("project", slug)
+
+    def upsert_lesson(self, req: UpsertNyxLessonRequest) -> NyxDocResponse:
+        clean_title = req.title.strip()
+        if not clean_title:
+            raise ValueError("Lesson title must be non-empty")
+        clean_body = req.body.strip()
+        clean_slug = (req.project_slug or "").strip() or None
+        clean_trigger = req.trigger.strip() or (
+            f"Project {clean_slug}" if clean_slug else "General note"
+        )
+        first_body_line = next(
+            (line.strip() for line in clean_body.splitlines() if line.strip()),
+            "",
+        )
+        clean_rule = req.rule.strip() or (first_body_line[:500] if first_body_line else clean_title)
+        vault = self._vault()
+        try:
+            record, _ = vault.upsert_lesson(
+                title=clean_title,
+                trigger=clean_trigger,
+                rule=clean_rule,
+                lesson_id=(req.lesson_id or "").strip() or None,
+                project_slug=clean_slug,
+                tags=list(req.tags),
+                source="user_feedback",
+                grounding_refs=list(req.grounding_refs),
+                body=clean_body,
+            )
+        except (NyxMemoryError, GlobalContextError, ValueError) as exc:
+            raise ValueError(str(exc)) from exc
+        self._bump_version()
+        return self.get_slugged_doc("lesson", record.lesson_id)
 
     def search_context(self, req: NyxSearchRequest) -> NyxSearchResponse:
         vault = self._vault()

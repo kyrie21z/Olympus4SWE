@@ -172,9 +172,28 @@ def test_zeus_l1_minimal_workspace_engine_pill_and_stream_isolation(
         expect(page.locator("#zeus-shell")).to_be_visible()
         expect(page.locator(".zeus-title")).to_have_text("Zeus · Command")
         expect(page.locator("#zeus-live-capsule")).to_contain_text("0 running · 0 awaiting ruling")
-        expect(page.locator("#zeus-sidebar")).to_be_visible()
         expect(page.locator("#zeus-composer-input")).to_be_visible()
+
+        # Claude-style 3-state sidebar: default collapsed with anchored top-left toggle,
+        # hover peeks without shifting main canvas, mouse leave dismisses, click pins open.
+        expect(page.locator("#zeus-shell")).to_have_attribute("data-sidebar", "closed")
+        expect(page.locator("#zeus-sidebar-toggle")).to_be_visible()
+        toggle_box_closed = page.locator("#zeus-sidebar-toggle").bounding_box()
+        page.locator("#zeus-sidebar-toggle").hover()
+        expect(page.locator("#zeus-shell")).to_have_attribute("data-sidebar", "peek")
+        expect(page.locator("#zeus-sidebar")).to_be_visible()
         expect(page.locator("[data-slot='olympus-mark']").first).to_be_visible()
+        page.mouse.move(700, 400)
+        expect(page.locator("#zeus-shell")).to_have_attribute("data-sidebar", "closed")
+
+        # Click pins sidebar open while toggle stays anchored at the exact same top-left spot.
+        page.locator("#zeus-sidebar-toggle").click()
+        expect(page.locator("#zeus-shell")).to_have_attribute("data-sidebar", "open")
+        expect(page.locator("#zeus-sidebar")).to_be_visible()
+        toggle_box_open = page.locator("#zeus-sidebar-toggle").bounding_box()
+        assert toggle_box_closed and toggle_box_open
+        assert abs(toggle_box_closed["x"] - toggle_box_open["x"]) <= 1
+        assert abs(toggle_box_closed["y"] - toggle_box_open["y"]) <= 1
 
         # Zero legacy PantheonDock or 3-column OracleBoard on L1 home.
         expect(page.locator("#pantheon-dock")).to_have_count(0)
@@ -195,7 +214,7 @@ def test_zeus_l1_minimal_workspace_engine_pill_and_stream_isolation(
         assert not any("/api/board/stream" in u for u in seen_urls)
         assert not any("/api/runs/" in u and "/stream" in u for u in seen_urls)
 
-        # Mobile 375px viewport: sidebar collapses cleanly and composer fits with zero overflow.
+        # Mobile 375px viewport: clicking pinned toggle collapses cleanly without bounce.
         page.set_viewport_size({"width": 375, "height": 812})
         page.locator("#zeus-sidebar-toggle").click()
         expect(page.locator("#zeus-shell")).to_have_attribute("data-sidebar", "closed")
@@ -276,7 +295,8 @@ def test_zeus_message_sse_delegation_capsule_l2_drilldown_and_back(
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.goto(f"{url}/")
 
-        # Click project in sidebar to insert @olympus4swe mention, then send message.
+        # Pin sidebar open and click project to insert @olympus4swe mention, then send message.
+        page.locator("#zeus-sidebar-toggle").click()
         page.locator("[data-project-slug='olympus4swe']").click()
         composer = page.locator("#zeus-composer-input")
         expect(composer).to_have_value("@olympus4swe ")
@@ -584,7 +604,8 @@ def test_nyx_context_drawer_profile_edit_projects_lessons_and_hybrid_search(
         expect(page.locator("#nyx-project-content")).to_contain_text("quartztoken42")
         page.keyboard.press("Escape")
 
-        # Return to Zeus via sidebar row and verify /recall shortcut opens Nyx search directly.
+        # Return to Zeus via sidebar row (hover-peek or pinned) and verify /recall shortcut.
+        page.locator("#zeus-sidebar-toggle").click()
         page.locator("#zeus-nav-agent").click()
         page.locator("#zeus-composer-input").fill("/recall quartztoken42")
         page.locator("#zeus-composer-send").click()
@@ -604,6 +625,7 @@ def test_secondary_runs_index_lists_runs_and_dialogs(tmp_path: Path, browser) ->
         page = browser.new_page(viewport={"width": 1440, "height": 900})
 
         page.goto(f"{url}/")
+        page.locator("#zeus-sidebar-toggle").click()
         page.locator("#zeus-all-runs").click()
         expect(page.locator("#runs-index-page")).to_be_visible()
         expect(page.locator(f".oracle-card[data-run-id='{run_id}']")).to_be_visible()
@@ -827,7 +849,8 @@ def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
         expect(page.locator("html")).to_have_attribute("data-font", "editorial")
         expect(page.locator("html")).to_have_attribute("data-font-size", "md")
 
-        # Nyx is in sidebar, NOT in top header.
+        # Pin sidebar open: Nyx is in sidebar, NOT in top header.
+        page.locator("#zeus-sidebar-toggle").click()
         expect(page.locator("#zeus-sidebar #zeus-nyx-toggle")).to_be_visible()
         expect(page.locator("header #zeus-nyx-toggle")).to_have_count(0)
 
@@ -851,7 +874,8 @@ def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
         expect(page.locator("html")).to_have_attribute("data-accent", "gold")
         expect(page.locator("html")).to_have_attribute("data-font", "editorial")
 
-        # Return to Zeus, switch model inline in Composer, send message -> auto-titles chapter!
+        # Return to Zeus via sidebar, switch model inline in Composer, send message.
+        page.locator("#zeus-sidebar-toggle").click()
         page.locator("#zeus-nav-agent").click()
         page.locator("#zeus-engine-pill").click()
         page.locator("#model-picker-custom").fill("custom-gold-model")

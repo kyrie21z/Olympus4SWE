@@ -13,6 +13,8 @@ export const EN: Record<string, string> = {
   "暂无注册项目": "No registered projects yet",
   "暂无对话记录": "No threads yet",
   "展开或收起侧边栏": "Toggle sidebar",
+  "收起侧边栏": "Collapse sidebar",
+  "固定展开侧边栏": "Pin sidebar open",
   "查看项目运行": "View project runs",
 
   // Peek & Reply Popover

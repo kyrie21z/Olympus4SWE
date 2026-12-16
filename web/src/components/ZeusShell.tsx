@@ -284,10 +284,60 @@ export function ZeusShell({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 820 : true,
-  );
+  const [sidebarPinned, setSidebarPinned] = useState(false);
+  const [sidebarHovered, setSidebarHovered] = useState(false);
+  const suppressHoverRef = useRef(false);
+  const hoverCloseTimerRef = useRef<number | null>(null);
   const [peekOpen, setPeekOpen] = useState(false);
+
+  const isSidebarPeek = !sidebarPinned && sidebarHovered;
+  const isSidebarVisible = sidebarPinned || isSidebarPeek;
+
+  const clearHoverCloseTimer = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const openHoverPeek = useCallback(() => {
+    if (sidebarPinned || suppressHoverRef.current) return;
+    clearHoverCloseTimer();
+    setSidebarHovered(true);
+  }, [clearHoverCloseTimer, sidebarPinned]);
+
+  const scheduleCloseHoverPeek = useCallback(() => {
+    clearHoverCloseTimer();
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      suppressHoverRef.current = false;
+      setSidebarHovered(false);
+    }, 140);
+  }, [clearHoverCloseTimer]);
+
+  const handleToggleSidebarPin = useCallback(() => {
+    clearHoverCloseTimer();
+    if (sidebarPinned) {
+      suppressHoverRef.current = true;
+      setSidebarHovered(false);
+      setSidebarPinned(false);
+    } else {
+      suppressHoverRef.current = false;
+      setSidebarHovered(false);
+      setSidebarPinned(true);
+    }
+  }, [clearHoverCloseTimer, sidebarPinned]);
+
+  const dismissPeekOnSelect = useCallback(() => {
+    if (!sidebarPinned) {
+      clearHoverCloseTimer();
+      setSidebarHovered(false);
+    }
+  }, [clearHoverCloseTimer, sidebarPinned]);
+
+  useEffect(() => {
+    return () => clearHoverCloseTimer();
+  }, [clearHoverCloseTimer]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
@@ -786,27 +836,55 @@ export function ZeusShell({
   return (
     <div
       id="zeus-shell"
-      data-sidebar={sidebarOpen ? "open" : "closed"}
+      data-sidebar={sidebarPinned ? "open" : isSidebarPeek ? "peek" : "closed"}
+      data-sidebar-pinned={sidebarPinned ? "true" : "false"}
       data-mode={activeMode}
-      className="flex h-dvh w-full overflow-hidden bg-background text-foreground"
+      className="relative flex h-dvh w-full overflow-hidden bg-background text-foreground"
     >
-      {/* ── Unified Persistent Left Sidebar ── */}
+      {/* ── Always-Anchored Top-Left Sidebar Toggle (0px jump across collapsed / hover-peek / pinned) ── */}
+      <Button
+        type="button"
+        id="zeus-sidebar-toggle"
+        variant="ghost"
+        size="icon-sm"
+        aria-label={t("展开或收起侧边栏")}
+        aria-expanded={isSidebarVisible}
+        title={sidebarPinned ? t("收起侧边栏") : t("固定展开侧边栏")}
+        className="absolute top-3 left-3 z-50 text-muted-foreground hover:bg-accent hover:text-foreground"
+        onMouseEnter={openHoverPeek}
+        onMouseLeave={scheduleCloseHoverPeek}
+        onClick={handleToggleSidebarPin}
+      >
+        <PanelLeft className="size-4" />
+      </Button>
+
+      {/* ── Unified Left Sidebar (Collapsed / Hover-Peek Overlay / Docked Pinned) ── */}
       <aside
         id="zeus-sidebar"
         aria-label={t("工作台导航")}
+        data-state={sidebarPinned ? "pinned" : isSidebarPeek ? "peek" : "closed"}
+        onMouseEnter={openHoverPeek}
+        onMouseLeave={scheduleCloseHoverPeek}
         className={cn(
-          "h-full shrink-0 flex-col border-r border-sidebar-border bg-sidebar",
-          sidebarOpen ? "flex w-[264px]" : "hidden",
+          "h-full w-[264px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar",
+          sidebarPinned
+            ? "relative z-30 flex"
+            : isSidebarPeek
+              ? "absolute inset-y-0 left-0 z-40 flex shadow-popover"
+              : "hidden",
         )}
       >
-        {/* Brand Header with native OlympusMark */}
-        <div className="flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 px-3.5">
+        {/* Brand Header aligned right beside the anchored top-left toggle */}
+        <div className="flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 pr-3 pl-12">
           <button
             type="button"
-            className="flex min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-1 py-1 text-left transition-colors hover:bg-sidebar-row-hover"
-            onClick={() => onNavigate({ kind: "zeus" })}
+            className="flex min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors hover:bg-sidebar-row-hover"
+            onClick={() => {
+              dismissPeekOnSelect();
+              onNavigate({ kind: "zeus" });
+            }}
           >
-            <OlympusMark size={22} className="shrink-0" />
+            <OlympusMark size={20} className="shrink-0" />
             <span className="truncate font-display text-[15px] font-medium tracking-tight text-sidebar-foreground">
               Olympus4SWE
             </span>
@@ -828,7 +906,10 @@ export function ZeusShell({
                     ? "bg-sidebar-row-selected text-sidebar-foreground shadow-2xs"
                     : "text-sidebar-foreground hover:bg-sidebar-row-hover",
                 )}
-                onClick={() => onNavigate({ kind: "zeus" })}
+                onClick={() => {
+                  dismissPeekOnSelect();
+                  onNavigate({ kind: "zeus" });
+                }}
               >
                 <span className="inline-flex min-w-0 items-center gap-2">
                   <OlympusMark size={16} className="shrink-0" />
@@ -857,6 +938,7 @@ export function ZeusShell({
                     : "text-sidebar-foreground hover:bg-sidebar-row-hover",
                 )}
                 onClick={() => {
+                  dismissPeekOnSelect();
                   if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
                   setPeekOpen((prev) => !prev);
                 }}
@@ -883,7 +965,10 @@ export function ZeusShell({
                     ? "bg-sidebar-row-selected font-medium text-sidebar-foreground shadow-2xs"
                     : "text-sidebar-foreground hover:bg-sidebar-row-hover",
                 )}
-                onClick={() => onNavigate({ kind: "context" })}
+                onClick={() => {
+                  dismissPeekOnSelect();
+                  onNavigate({ kind: "context" });
+                }}
               >
                 <span className="inline-flex min-w-0 items-center gap-2">
                   <StickyNote className="size-3.5 shrink-0 text-primary" />
@@ -897,7 +982,10 @@ export function ZeusShell({
                 type="button"
                 id="zeus-all-runs"
                 className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-sidebar-foreground transition-colors hover:bg-sidebar-row-hover"
-                onClick={() => onNavigate({ kind: "runs" })}
+                onClick={() => {
+                  dismissPeekOnSelect();
+                  onNavigate({ kind: "runs" });
+                }}
               >
                 <span className="inline-flex items-center gap-2">
                   <Layers className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
@@ -931,7 +1019,10 @@ export function ZeusShell({
                         type="button"
                         data-project-slug={proj.slug}
                         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-xs text-sidebar-foreground"
-                        onClick={() => insertProjectMention(proj.slug)}
+                        onClick={() => {
+                          dismissPeekOnSelect();
+                          insertProjectMention(proj.slug);
+                        }}
                         title={`@${proj.slug}`}
                       >
                         <StatusDot tone={projectTone(proj)} />
@@ -1035,7 +1126,10 @@ export function ZeusShell({
                                       ? "bg-sidebar-row-selected font-medium text-sidebar-foreground shadow-2xs"
                                       : "text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
                                   )}
-                                  onClick={() => handleSelectChapter(th)}
+                                  onClick={() => {
+                                    dismissPeekOnSelect();
+                                    handleSelectChapter(th);
+                                  }}
                                 >
                                   <span className="inline-flex min-w-0 items-center gap-1.5">
                                     <History className="size-3 shrink-0 opacity-70" />
@@ -1082,7 +1176,10 @@ export function ZeusShell({
                 ? "bg-sidebar-row-selected font-medium text-sidebar-foreground shadow-2xs"
                 : "text-sidebar-foreground hover:bg-sidebar-row-hover",
             )}
-            onClick={() => onNavigate({ kind: "settings" })}
+            onClick={() => {
+              dismissPeekOnSelect();
+              onNavigate({ kind: "settings" });
+            }}
           >
             <span className="inline-flex items-center gap-2">
               <Settings className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
@@ -1099,19 +1196,13 @@ export function ZeusShell({
       {/* ── Main Surface Column ── */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Quiet 52px Topbar (Zero Nyx pill, zero mystery engine pill) */}
-        <header className="flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border bg-background/95 px-3 backdrop-blur-xs sm:px-4">
+        <header
+          className={cn(
+            "flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border bg-background/95 pr-3 backdrop-blur-xs sm:pr-4",
+            sidebarPinned ? "pl-4" : "pl-12",
+          )}
+        >
           <div className="flex min-w-0 items-center gap-2">
-            <Button
-              type="button"
-              id="zeus-sidebar-toggle"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={t("展开或收起侧边栏")}
-              aria-expanded={sidebarOpen}
-              onClick={() => setSidebarOpen((prev) => !prev)}
-            >
-              <PanelLeft className="size-4" />
-            </Button>
 
             {activeMode === "zeus" && (
               <>

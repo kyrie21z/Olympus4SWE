@@ -228,6 +228,27 @@ function chapterDisplayTitle(
   return fallbackLabel;
 }
 
+function sortChaptersByHeadPriority(list: ZeusThreadSummary[]): ZeusThreadSummary[] {
+  return [...list].sort((a, b) => {
+    const pinnedDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinnedDiff !== 0) return pinnedDiff;
+    const createdCmp = b.created_at.localeCompare(a.created_at);
+    if (createdCmp !== 0) return createdCmp;
+    return b.updated_at.localeCompare(a.updated_at);
+  });
+}
+
+function orderContinuousChapters(picked: ZeusThreadSummary[], headId: string | null): string[] {
+  const ordered = [...picked].sort((a, b) => {
+    const aIsHead = headId !== null && a.thread_id === headId;
+    const bIsHead = headId !== null && b.thread_id === headId;
+    if (aIsHead !== bIsHead) return aIsHead ? 1 : -1;
+    const createdCmp = a.created_at.localeCompare(b.created_at);
+    return createdCmp !== 0 ? createdCmp : a.thread_id.localeCompare(b.thread_id);
+  });
+  return ordered.map((th) => th.thread_id);
+}
+
 function buildTimeline(detail: ZeusThreadDetailResponse): TimelineItem[] {
   const items: TimelineItem[] = [];
   for (const msg of detail.messages) {
@@ -355,13 +376,10 @@ export function ZeusShell({
   const trackedTurnRef = useRef<ZeusTurnStatus | null>(null);
   const lastSubmittedRef = useRef<{ threadId: string; text: string } | null>(null);
 
-  const threads = useMemo(() => {
-    const raw = snapshot?.threads ?? [];
-    return [...raw].sort((a, b) => {
-      const cmp = b.updated_at.localeCompare(a.updated_at);
-      return cmp !== 0 ? cmp : b.created_at.localeCompare(a.created_at);
-    });
-  }, [snapshot?.threads]);
+  const threads = useMemo(
+    () => sortChaptersByHeadPriority(snapshot?.threads ?? []),
+    [snapshot?.threads],
+  );
   const projects = useMemo(() => snapshot?.projects ?? [], [snapshot?.projects]);
   const pendingEscalations = useMemo(
     () => snapshot?.pending_escalations ?? [],
@@ -370,8 +388,8 @@ export function ZeusShell({
   const pendingCount = snapshot?.pending_escalation_count ?? pendingEscalations.length;
   const runningCount = snapshot?.running_delegation_count ?? 0;
 
-  // Continuous-agent model: default "/" always anchors to the newest active head chapter
-  // and seamlessly stitches recent chapters into one unbroken stream.
+  // Continuous-agent model: default "/" always anchors to the authoritative pinned head chapter
+  // and seamlessly stitches recent chapters chronologically leading into the active head.
   const headThreadId = threads[0]?.thread_id ?? null;
   const isFocusedHistorical = Boolean(threadId && headThreadId && threadId !== headThreadId);
   const targetThreadId = threadId ?? headThreadId;
@@ -381,17 +399,38 @@ export function ZeusShell({
       return [threadId];
     }
     if (threads.length > 0) {
-      const picked = threads.slice(0, loadedChapterLimit);
-      // Display strictly oldest -> newest so the continuous timeline always flows downward in time.
-      return [...picked]
-        .sort((a, b) => a.created_at.localeCompare(b.created_at))
-        .map((th) => th.thread_id);
+      return orderContinuousChapters(threads.slice(0, loadedChapterLimit), headThreadId);
     }
     if (threadId) {
       return [threadId];
     }
     return [];
-  }, [isFocusedHistorical, loadedChapterLimit, threadId, threads]);
+  }, [headThreadId, isFocusedHistorical, loadedChapterLimit, threadId, threads]);
+
+  const mergeThreadIntoSnapshot = useCallback(
+    (incoming: ZeusThreadSummary, options?: { demoteOthers?: boolean }) => {
+      setSnapshot((prev) => {
+        const base: ZeusStreamSnapshot = prev ?? {
+          ok: true,
+          threads: [],
+          projects: [],
+          active_turns: [],
+          pending_escalations: [],
+          pending_escalation_count: 0,
+          running_delegation_count: 0,
+        };
+        const existing = base.threads.filter((th) => th.thread_id !== incoming.thread_id);
+        const normalizedExisting = options?.demoteOthers
+          ? existing.map((th) => ({ ...th, pinned: false }))
+          : existing;
+        return {
+          ...base,
+          threads: sortChaptersByHeadPriority([incoming, ...normalizedExisting]),
+        };
+      });
+    },
+    [],
+  );
 
   const hiddenChapterCount = isFocusedHistorical
     ? 0
@@ -498,18 +537,13 @@ export function ZeusShell({
   const handleSnapshot = useCallback(
     (next: ZeusStreamSnapshot) => {
       setSnapshot(next);
-      const sorted = [...next.threads].sort((a, b) => {
-        const cmp = b.updated_at.localeCompare(a.updated_at);
-        return cmp !== 0 ? cmp : b.created_at.localeCompare(a.created_at);
-      });
+      const sorted = sortChaptersByHeadPriority(next.threads);
       const nextHead = sorted[0]?.thread_id ?? null;
       const nextIds =
         threadId && nextHead && threadId !== nextHead
           ? [threadId]
           : sorted.length > 0
-            ? [...sorted.slice(0, loadedChapterLimit)]
-                .sort((a, b) => a.created_at.localeCompare(b.created_at))
-                .map((th) => th.thread_id)
+            ? orderContinuousChapters(sorted.slice(0, loadedChapterLimit), nextHead)
             : threadId
               ? [threadId]
               : [];
@@ -519,7 +553,7 @@ export function ZeusShell({
       const summaryPart = nextIds
         .map((id) => {
           const s = next.threads.find((th) => th.thread_id === id);
-          return `${id}:${s?.title ?? ""}:${s?.updated_at ?? ""}:${s?.message_count ?? 0}:${s?.status ?? ""}:${s?.active_turn_id ?? ""}:${s?.pending_escalation_count ?? 0}`;
+          return `${id}:${s?.title ?? ""}:${s?.pinned ? "1" : "0"}:${s?.updated_at ?? ""}:${s?.message_count ?? 0}:${s?.status ?? ""}:${s?.active_turn_id ?? ""}:${s?.pending_escalation_count ?? 0}`;
         })
         .join(";");
       const turnsPart = next.active_turns
@@ -540,21 +574,23 @@ export function ZeusShell({
   useZeusStream({ apply: handleSnapshot }, { enabled: true, sse });
 
   useEffect(() => {
-    if (!localTurn || localTurn.status !== "running" || !targetThreadId) return;
+    const pollThreadId = targetThreadId ?? localTurn?.thread_id ?? null;
+    if (!localTurn || localTurn.status !== "running" || !pollThreadId) return;
     let cancelled = false;
+    const refreshIds = visibleChapterIds.length > 0 ? visibleChapterIds : [pollThreadId];
     const pollTurn = () => {
       void getZeusTurn(localTurn.turn_id)
         .then((res) => {
           if (cancelled) return;
           if (res.turn.status === "failed") {
             setTrackedTurn(res.turn);
-            void loadChapters(visibleChapterIds, targetThreadId);
+            void loadChapters(refreshIds, pollThreadId);
           } else if (res.turn.status === "completed") {
             setTrackedTurn(null);
-            if (lastSubmittedRef.current?.threadId === targetThreadId) {
+            if (lastSubmittedRef.current?.threadId === pollThreadId) {
               lastSubmittedRef.current = null;
             }
-            void loadChapters(visibleChapterIds, targetThreadId);
+            void loadChapters(refreshIds, pollThreadId);
           }
         })
         .catch(() => {});
@@ -634,6 +670,7 @@ export function ZeusShell({
     try {
       const created = await handoffZeusThread(targetThreadId);
       const nextId = created.thread.thread_id;
+      mergeThreadIntoSnapshot(created.thread, { demoteOthers: true });
       onNavigate({ kind: "zeus" });
       await loadChapters(
         [...visibleChapterIds.slice(-(loadedChapterLimit - 1)), nextId],
@@ -652,7 +689,8 @@ export function ZeusShell({
     setRenamingId(null);
     if (!clean) return;
     try {
-      await renameZeusThread(id, clean);
+      const updated = await renameZeusThread(id, clean);
+      mergeThreadIntoSnapshot(updated.thread);
       await loadChapters(visibleChapterIds, targetThreadId);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : t("重命名章节失败"));
@@ -678,6 +716,7 @@ export function ZeusShell({
       if (!sendTargetId) {
         const created = await createZeusThread({});
         sendTargetId = created.thread.thread_id;
+        mergeThreadIntoSnapshot(created.thread);
         nextIds = [sendTargetId];
       }
       lastSubmittedRef.current = { threadId: sendTargetId, text };
@@ -689,6 +728,8 @@ export function ZeusShell({
       setDraft("");
       setTrackedTurn(accepted.turn);
       await loadChapters(nextIds, sendTargetId);
+      const refreshedHead = await getZeusThread(sendTargetId);
+      mergeThreadIntoSnapshot(refreshedHead.thread);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setSendError(t("Zeus 正在思考并调用控制工具…"));
@@ -850,7 +891,7 @@ export function ZeusShell({
         aria-label={t("展开或收起侧边栏")}
         aria-expanded={isSidebarVisible}
         title={sidebarPinned ? t("收起侧边栏") : t("固定展开侧边栏")}
-        className="absolute top-3 left-3 z-50 text-muted-foreground hover:bg-accent hover:text-foreground"
+        className="absolute top-3 left-3 z-50 text-primary/85 hover:bg-accent hover:text-primary"
         onMouseEnter={openHoverPeek}
         onMouseLeave={scheduleCloseHoverPeek}
         onClick={handleToggleSidebarPin}
@@ -944,7 +985,7 @@ export function ZeusShell({
                 }}
               >
                 <span className="inline-flex items-center gap-2">
-                  <Inbox className="size-3.5 shrink-0" />
+                  <Inbox className="size-3.5 shrink-0 text-primary/85" />
                   <span>{t("待我拍板")}</span>
                 </span>
                 {pendingCount > 0 && (
@@ -988,7 +1029,7 @@ export function ZeusShell({
                 }}
               >
                 <span className="inline-flex items-center gap-2">
-                  <Layers className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+                  <Layers className="size-3.5 shrink-0 text-primary/85" />
                   <span>{t("全部运行")}</span>
                 </span>
                 {runningCount > 0 && (
@@ -1026,7 +1067,7 @@ export function ZeusShell({
                         title={`@${proj.slug}`}
                       >
                         <StatusDot tone={projectTone(proj)} />
-                        <FolderGit2 className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+                        <FolderGit2 className="size-3.5 shrink-0 text-primary/80" />
                         <span className="truncate font-medium">{proj.name}</span>
                       </button>
                       <button
@@ -1132,7 +1173,7 @@ export function ZeusShell({
                                   }}
                                 >
                                   <span className="inline-flex min-w-0 items-center gap-1.5">
-                                    <History className="size-3 shrink-0 opacity-70" />
+                                    <History className="size-3 shrink-0 text-primary/75" />
                                     <span className="truncate">{th.title}</span>
                                   </span>
                                   <span className="shrink-0 font-mono text-3xs opacity-70">
@@ -1182,7 +1223,7 @@ export function ZeusShell({
             }}
           >
             <span className="inline-flex items-center gap-2">
-              <Settings className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
+              <Settings className="size-3.5 shrink-0 text-primary/85" />
               <span>{t("设置")}</span>
             </span>
             <span
@@ -1388,7 +1429,11 @@ export function ZeusShell({
               title={theme === "dark" ? t("切换到浅色") : t("切换到深色")}
               onClick={onToggleTheme}
             >
-              {theme === "dark" ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+              {theme === "dark" ? (
+                <Sun className="size-3.5 text-primary/85" />
+              ) : (
+                <Moon className="size-3.5 text-primary/85" />
+              )}
             </Button>
 
             <LocaleToggle />
@@ -1446,7 +1491,7 @@ export function ZeusShell({
                   className="text-muted-foreground hover:text-foreground"
                   onClick={() => onNavigate({ kind: "runs" })}
                 >
-                  <Layers className="size-3.5" />
+                  <Layers className="size-3.5 text-primary" />
                   <span>{t("查看全部运行")}</span>
                 </Button>
                 <Button
@@ -1456,7 +1501,7 @@ export function ZeusShell({
                   className="text-muted-foreground hover:text-foreground"
                   onClick={() => onNavigate({ kind: "settings" })}
                 >
-                  <Settings className="size-3.5" />
+                  <Settings className="size-3.5 text-primary" />
                   <span>{t("字体与模型设置")}</span>
                 </Button>
               </div>

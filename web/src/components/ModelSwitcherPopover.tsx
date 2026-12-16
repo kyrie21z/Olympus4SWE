@@ -214,7 +214,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
         {/* Search bar */}
         <div className="border-b border-border/70 px-3 py-2">
           <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-primary/75" />
             <input
               type="search"
               id="model-picker-search"
@@ -331,7 +331,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
               <Separator />
               <section className="flex flex-col gap-1.5">
                 <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  <Server className="size-3" />
+                  <Server className="size-3 text-primary" />
                   <span>{t("外部驱动")}</span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -351,7 +351,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
 
               <section className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
                 <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                  <Wallet className="size-3" />
+                  <Wallet className="size-3 text-primary" />
                   {formatUsd(status.budget.total_cost_usd)} · {formatTokens(status.budget.total_tokens)}{" "}
                   tok
                 </span>

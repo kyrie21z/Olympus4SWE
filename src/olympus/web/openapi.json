@@ -9806,6 +9806,11 @@
             "title": "Pending Escalation Count",
             "type": "integer"
           },
+          "pinned": {
+            "default": false,
+            "title": "Pinned",
+            "type": "boolean"
+          },
           "status": {
             "enum": [
               "idle",

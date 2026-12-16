@@ -316,7 +316,7 @@ export function SettingsView({ theme, onSetTheme }: SettingsViewProps) {
           {/* Language */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <Globe className="size-4 text-muted-foreground" />
+              <Globe className="size-4 text-primary" />
               <div>
                 <div className="text-sm font-medium text-foreground">{t("界面语言")}</div>
                 <div className="text-xs text-muted-foreground">
@@ -602,7 +602,7 @@ export function SettingsView({ theme, onSetTheme }: SettingsViewProps) {
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="flex flex-col gap-2">
                   <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    <Server className="size-3" />
+                    <Server className="size-3 text-primary" />
                     <span>{t("外部编码驱动")}</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -621,7 +621,7 @@ export function SettingsView({ theme, onSetTheme }: SettingsViewProps) {
 
                 <div className="flex flex-col gap-2">
                   <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    <Wallet className="size-3" />
+                    <Wallet className="size-3 text-primary" />
                     <span>{t("累计用量")}</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-foreground tabular-nums">

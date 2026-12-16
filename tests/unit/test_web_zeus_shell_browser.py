@@ -595,13 +595,22 @@ def test_nyx_context_drawer_profile_edit_projects_lessons_and_hybrid_search(
         board.locator("[data-nyx-tab='history']").click()
         expect(board).to_contain_text("dream-0412")
 
-        # Run hybrid search directly from board toolbar and click hit.
+        # Run hybrid search for both project and lesson hits; clicking lesson hit strips lesson:.
         board.locator("#nyx-search-input").fill("quartztoken42")
         board.locator("#nyx-search-submit").click()
         hit = board.locator("#nyx-search-hits .nyx-hit-card").first
         expect(hit).to_be_visible()
         hit.click()
         expect(page.locator("#nyx-project-content")).to_contain_text("quartztoken42")
+        page.keyboard.press("Escape")
+
+        board.locator("#nyx-search-input").fill("tokens.css")
+        board.locator("#nyx-search-submit").click()
+        lesson_hit = board.locator("#nyx-search-hits .nyx-hit-card").first
+        expect(lesson_hit).to_be_visible()
+        lesson_hit.click()
+        expect(page.locator("#nyx-lesson-content")).to_contain_text("Never hardcode hex colors")
+        expect(board.locator("[role='alert']")).to_have_count(0)
         page.keyboard.press("Escape")
 
         # Return to Zeus via sidebar row (hover-peek or pinned) and verify /recall shortcut.
@@ -855,6 +864,9 @@ def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
         expect(page.locator("header #zeus-nyx-toggle")).to_have_count(0)
 
         # Open Settings from sidebar footer, customize accent/font/size, reload to verify.
+        gold_stroke = page.locator("[data-slot='olympus-mark'] path").first.evaluate(
+            "el => getComputedStyle(el).stroke"
+        )
         page.locator("#zeus-nav-settings").click()
         expect(page.locator("#settings-page")).to_be_visible()
         page.locator("[data-settings-accent='indigo']").click()
@@ -863,6 +875,10 @@ def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
         expect(page.locator("html")).to_have_attribute("data-accent", "indigo")
         expect(page.locator("html")).to_have_attribute("data-font", "serif")
         expect(page.locator("html")).to_have_attribute("data-font-size", "lg")
+        indigo_stroke = page.locator("[data-slot='olympus-mark'] path").first.evaluate(
+            "el => getComputedStyle(el).stroke"
+        )
+        assert indigo_stroke != gold_stroke
 
         page.reload()
         expect(page.locator("html")).to_have_attribute("data-accent", "indigo")
@@ -899,6 +915,17 @@ def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
         page.locator("#zeus-handoff-btn").click()
         expect(page.locator("#zeus-timeline [data-chapter-id]")).to_have_count(2, timeout=10_000)
         assert (ctx["olympus_home"] / "context" / "handoff.md").is_file()
+
+        # Verify Carbon P1 #3 under ?nosse=1: fresh message in handed-off chapter completes cleanly.
+        page.goto(f"{url}/?nosse=1")
+        page.locator("#zeus-composer-input").fill("Post-handoff directive under nosse")
+        page.locator("#zeus-composer-send").click()
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Post-handoff directive under nosse", timeout=10_000
+        )
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "Continuous Zeus reply ready.", timeout=10_000
+        )
         page.close()
     finally:
         _stop_server(ctx)

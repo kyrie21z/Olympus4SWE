@@ -1,6 +1,8 @@
 import { flushSync } from "react-dom";
 import { useSyncExternalStore } from "react";
 
+import { syncFaviconFromTokens } from "./preferences";
+
 import {
   cloneWorkspace,
   createRun,
@@ -1054,6 +1056,7 @@ export class Workbench {
   setTheme(theme: Theme): void {
     this.state.theme = theme;
     document.documentElement.dataset.theme = theme;
+    window.requestAnimationFrame(() => syncFaviconFromTokens());
     try {
       localStorage.setItem("olympus-theme", theme);
     } catch {

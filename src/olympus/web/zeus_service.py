@@ -45,6 +45,7 @@ from olympus.memory.contracts import (
     MemorySearchHit,
     NyxMemoryError,
     ZeusRulingOverride,
+    redact_secrets,
 )
 from olympus.memory.dream import list_dream_reports
 from olympus.memory.retrieval import hybrid_search
@@ -488,6 +489,7 @@ class ZeusWebBridge:
             thread_id=thread.thread_id,
             title=thread.title,
             status=status,
+            pinned=thread.pinned,
             generation=thread.generation,
             message_count=thread.message_count,
             created_at=_iso(thread.created_at) or "",
@@ -641,8 +643,9 @@ class ZeusWebBridge:
         messages = store.list_zeus_messages(thread_id)
         summary_text = (req.summary or "").strip()
         if not summary_text:
+            safe_title = redact_secrets(current.title)
             lines = [
-                f"# Handoff · {current.title}",
+                f"# Handoff · {safe_title}",
                 "",
                 f"- Previous chapter: `{current.thread_id}`",
                 f"- Messages: {len(messages)}",
@@ -652,7 +655,7 @@ class ZeusWebBridge:
                 lines.append("")
                 lines.append("## Recent context")
                 for msg in messages[-4:]:
-                    snippet = re.sub(r"\s+", " ", msg.content.strip())
+                    snippet = redact_secrets(re.sub(r"\s+", " ", msg.content.strip()))
                     if len(snippet) > 160:
                         snippet = snippet[:159].rstrip() + "…"
                     lines.append(f"- **{msg.role}**: {snippet}")

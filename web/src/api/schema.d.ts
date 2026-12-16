@@ -4219,6 +4219,11 @@ export interface components {
              */
             pending_escalation_count: number;
             /**
+             * Pinned
+             * @default false
+             */
+            pinned: boolean;
+            /**
              * Status
              * @enum {string}
              */

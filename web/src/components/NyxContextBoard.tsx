@@ -343,8 +343,11 @@ export function NyxContextBoard({
       if (slug) void openFullDoc("project", slug);
       return;
     }
-    if (metaKind === "lesson" || hit.doc_id.startsWith("L-")) {
-      void openFullDoc("lesson", hit.doc_id);
+    if (metaKind === "lesson" || /^lesson:/i.test(hit.doc_id) || hit.doc_id.startsWith("L-")) {
+      const lessonId =
+        hit.doc_id.replace(/^lesson:/i, "").trim() ||
+        hit.rel_path.replace(/^.*lessons\//, "").replace(/\.md$/i, "");
+      if (lessonId) void openFullDoc("lesson", lessonId);
     }
   }
 
@@ -386,7 +389,7 @@ export function NyxContextBoard({
               className="inline-flex items-center gap-1.5 font-mono text-2xs text-muted-foreground"
               title={status.vault_root}
             >
-              <FolderOpen className="size-3 shrink-0" />
+              <FolderOpen className="size-3 shrink-0 text-primary/80" />
               <span className="truncate">{status.vault_root}</span>
             </div>
           )}
@@ -414,7 +417,7 @@ export function NyxContextBoard({
           }}
         >
           <div className="relative flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-primary/75" />
             <input
               id="nyx-search-input"
               type="search"
@@ -750,7 +753,7 @@ export function NyxContextBoard({
               <div className="flex flex-col gap-2.5">
                 <header className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
-                    <History className="size-3.5 text-info-foreground" />
+                    <History className="size-3.5 text-primary" />
                     <span className="text-3xs font-semibold uppercase tracking-wider text-info-foreground">
                       {t("阶段交接摘要")}
                     </span>
@@ -795,7 +798,7 @@ export function NyxContextBoard({
                 <div className="flex flex-col gap-2">
                   <header className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
-                      <FolderOpen className="size-3.5 text-success-foreground" />
+                      <FolderOpen className="size-3.5 text-primary" />
                       <span className="text-3xs font-semibold uppercase tracking-wider text-success-foreground">
                         {t("项目记忆")}
                       </span>
@@ -834,7 +837,7 @@ export function NyxContextBoard({
                 <div className="flex flex-col gap-2">
                   <header className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
-                      <StickyNote className="size-3.5 text-warning-foreground" />
+                      <StickyNote className="size-3.5 text-primary" />
                       <span className="text-3xs font-semibold uppercase tracking-wider text-warning-foreground">
                         {t("经验便签")}
                       </span>

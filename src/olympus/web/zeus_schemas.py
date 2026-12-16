@@ -128,6 +128,7 @@ class ZeusThreadSummary(StrictModel):
     thread_id: str
     title: str
     status: ZeusThreadState
+    pinned: bool = False
     generation: int
     message_count: int
     created_at: str

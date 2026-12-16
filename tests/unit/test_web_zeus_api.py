@@ -842,18 +842,35 @@ def test_thread_auto_titling_rename_handoff_and_nyx_sticky_note_writes(tmp_path:
         == 404
     )
 
-    # 3. Chapter handoff writes handoff.md and promotes new head chapter to threads[0].
+    # 3. Chapter handoff redacts secrets in auto-summary, writes handoff.md, and promotes head.
+    gstore = GlobalStore(home / "global.db")
+    gstore.append_zeus_message(
+        thread_id=tid,
+        role="user",
+        content="Debug token sk-testsecretvalue1234567890abcdef in log output",
+    )
+    # Explicit summary containing a secret is still rejected by assert_no_secrets.
+    leak_resp = client.post(
+        f"/api/zeus/threads/{tid}/handoff",
+        json={"summary": "Leaked sk-testsecretvalue1234567890abcdef"},
+    )
+    assert leak_resp.status_code == 400
+
     handed = client.post(f"/api/zeus/threads/{tid}/handoff", json={})
     assert handed.status_code == 200
     next_tid = handed.json()["thread"]["thread_id"]
     assert next_tid != tid
+    assert handed.json()["thread"]["pinned"] is True
 
     threads = client.get("/api/zeus/threads").json()["threads"]
     assert threads[0]["thread_id"] == next_tid
+    assert threads[0]["pinned"] is True
     assert threads[1]["thread_id"] == tid
+    assert threads[1]["pinned"] is False
     handoff_doc = client.get("/api/context/docs/handoff").json()
     assert handoff_doc["doc"]["exists"] is True
     assert "Olympus Gold & Continuous UX" in handoff_doc["content"]
+    assert "sk-testsecretvalue1234567890abcdef" not in handoff_doc["content"]
 
     # 4. Nyx sticky-note writes: upsert lesson + update project doc + list previews.
     lesson_resp = client.post(

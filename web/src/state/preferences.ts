@@ -67,12 +67,42 @@ function readStored(): UserPreferences {
 let currentPreferences: UserPreferences = readStored();
 const listeners = new Set<() => void>();
 
+export function syncFaviconFromTokens(): void {
+  if (typeof document === "undefined" || typeof window === "undefined") return;
+  const styles = window.getComputedStyle(document.documentElement);
+  const frameFill = styles.getPropertyValue("--brand-frame-fill").trim();
+  const frameStroke = styles.getPropertyValue("--brand-frame-stroke").trim();
+  const peakStroke = styles.getPropertyValue("--brand-peak-stroke").trim();
+  const baseStroke = styles.getPropertyValue("--brand-base-stroke").trim();
+  const coreFill = styles.getPropertyValue("--brand-core-fill").trim();
+  if (!frameStroke || !peakStroke) return;
+
+  const svg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">',
+    `<path d="M12 2L22 12L12 22L2 12Z" fill="${frameFill}" fill-opacity="0.86" stroke="${frameStroke}" stroke-width="1.65" stroke-linejoin="miter"/>`,
+    `<path d="M7.5 14.25L12 7.75L16.5 14.25" stroke="${peakStroke}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>`,
+    `<path d="M9 16.5H15" stroke="${baseStroke}" stroke-opacity="0.9" stroke-width="1.5" stroke-linecap="round"/>`,
+    `<path d="M12 11.2L13.45 12.65L12 14.1L10.55 12.65Z" fill="${coreFill}"/>`,
+    "</svg>",
+  ].join("");
+
+  let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (!link) {
+    link = document.createElement("link");
+    link.rel = "icon";
+    link.type = "image/svg+xml";
+    document.head.appendChild(link);
+  }
+  link.href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
 export function applyPreferencesToDocument(prefs: UserPreferences = currentPreferences): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   root.dataset.accent = prefs.accent;
   root.dataset.font = prefs.fontPreset;
   root.dataset.fontSize = prefs.fontSize;
+  window.requestAnimationFrame(() => syncFaviconFromTokens());
 }
 
 function persist(next: UserPreferences): void {

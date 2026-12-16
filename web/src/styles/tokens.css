@@ -150,12 +150,12 @@
   --accent-ink: #ffffff;
   --accent-soft: #f7eedc;
 
-  /* ── OlympusMark Brand Tokens ── */
-  --brand-frame-fill: #f2e2c8;
-  --brand-frame-stroke: #a8621b;
-  --brand-peak-stroke: #8a4d12;
-  --brand-base-stroke: #a8621b;
-  --brand-core-fill: #8a4d12;
+  /* ── OlympusMark Brand Tokens (follow active accent automatically) ── */
+  --brand-frame-fill: var(--accent-soft);
+  --brand-frame-stroke: var(--primary);
+  --brand-peak-stroke: var(--accent-fg);
+  --brand-base-stroke: var(--primary);
+  --brand-core-fill: var(--accent-fg);
 
   /* ── Accent Swatch Tokens (consumed by Settings swatches) ── */
   --swatch-gold: #a8621b;
@@ -199,9 +199,9 @@
   --info-foreground: #1d4ed8;
   --info-surface: rgba(59, 130, 246, 0.1);
 
-  /* ── Nyx Sticky-Note Surface Tints (Light: soft editorial paper tints) ── */
-  --note-gold-bg: #fdfaf2;
-  --note-gold-border: #eadbc0;
+  /* ── Nyx Sticky-Note Surface Tints (Light: pinned card follows active accent) ── */
+  --note-gold-bg: color-mix(in srgb, var(--primary) 6%, var(--card));
+  --note-gold-border: color-mix(in srgb, var(--primary) 28%, var(--border));
   --note-sky-bg: #f6f9fc;
   --note-sky-border: #dce6f2;
   --note-sage-bg: #f5faf7;
@@ -301,12 +301,12 @@
   --accent-ink: #14100a;
   --accent-soft: rgba(217, 154, 76, 0.16);
 
-  /* ── OlympusMark Brand Tokens (Dark) ── */
-  --brand-frame-fill: #372a18;
-  --brand-frame-stroke: #d99a4c;
-  --brand-peak-stroke: #eebc7b;
-  --brand-base-stroke: #d99a4c;
-  --brand-core-fill: #eebc7b;
+  /* ── OlympusMark Brand Tokens (Dark: follow active accent automatically) ── */
+  --brand-frame-fill: var(--accent-soft);
+  --brand-frame-stroke: var(--primary);
+  --brand-peak-stroke: var(--accent-fg);
+  --brand-base-stroke: var(--primary);
+  --brand-core-fill: var(--accent-fg);
 
   --swatch-gold: #d99a4c;
   --swatch-indigo: #818cf8;
@@ -348,9 +348,9 @@
   --info-foreground: #93c5fd;
   --info-surface: rgba(96, 165, 250, 0.15);
 
-  /* ── Nyx Sticky-Note Surface Tints (Dark: calm tinted obsidian) ── */
-  --note-gold-bg: #17140f;
-  --note-gold-border: rgba(217, 154, 76, 0.28);
+  /* ── Nyx Sticky-Note Surface Tints (Dark: pinned card follows active accent) ── */
+  --note-gold-bg: color-mix(in srgb, var(--primary) 9%, var(--card));
+  --note-gold-border: color-mix(in srgb, var(--primary) 32%, var(--border));
   --note-sky-bg: #10141a;
   --note-sky-border: rgba(96, 165, 250, 0.22);
   --note-sage-bg: #101614;

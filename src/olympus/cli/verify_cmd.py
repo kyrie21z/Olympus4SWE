@@ -27,7 +27,7 @@ def _resolve_slug(slug: str | None, workspace: Path) -> str:
     if slug and slug.strip():
         return slug.strip()
     raw = re.sub(r"[^a-z0-9-]+", "-", workspace.resolve().name.lower()).strip("-")
-    return raw[:48] or "project"
+    return raw[:48].strip("-") or "project"
 
 
 @verify_app.command("init")

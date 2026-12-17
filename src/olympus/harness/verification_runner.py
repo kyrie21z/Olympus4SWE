@@ -289,8 +289,9 @@ def run_deterministic_holdout_commands(
                         "the candidate workspace."
                     ),
                     repro_steps=[
-                        f"In candidate workspace, run: {case.command}",
-                        f"Inspect captured log artifact: {artifact_str}",
+                        f"Re-run out-of-repo holdout check '{case.case_id}' ({case.title}) "
+                        "through the Independent Verifier.",
+                        f"Review captured holdout failure output in {log_path.name}.",
                     ],
                     remediation_hint=hint,
                     evidence_ref=artifact_str,
@@ -408,6 +409,7 @@ def parse_verifier_receipt_output(
     run_id: str,
     project_slug: str,
     round_index: int,
+    max_rounds: int = MAX_VERIFICATION_ROUNDS,
     risk_tier: VerificationRiskTier,
     acceptance_spec_hash: str | None,
     holdout_manifest_hash: str,
@@ -508,7 +510,7 @@ def parse_verifier_receipt_output(
         run_id=run_id,
         project_slug=project_slug,
         round_index=round_index,
-        max_rounds=MAX_VERIFICATION_ROUNDS,
+        max_rounds=max_rounds,
         risk_tier=risk_tier,
         acceptance_spec_hash=acceptance_spec_hash,
         holdout_manifest_hash=holdout_manifest_hash,
@@ -618,6 +620,9 @@ def build_holdout_mutation_escalation_draft(
         "category": "approval",
         "risk_tier": "high",
         "artifact_hash": proposal.content_hash,
+        "proposal_id": proposal.proposal_id,
+        "proposal_hash": proposal.content_hash,
+        "case_id": proposal.case_id,
         "question_summary": (
             f"Human approval required to {proposal.action} existing out-of-repo holdout case "
             f"'{proposal.case_id}' (proposal={proposal.proposal_id}). "

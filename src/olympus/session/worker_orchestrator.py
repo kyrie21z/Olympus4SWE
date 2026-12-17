@@ -34,6 +34,7 @@ from olympus.core.scope_paths import normalize_scope_path, scopes_overlap
 from olympus.core.store import RunStore
 from olympus.core.verification_contracts import (
     MAX_VERIFICATION_ROUNDS,
+    VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
     VERIFICATION_EVENT_FAST_CHECK_COMPLETED,
     VERIFICATION_EVENT_HOLDOUT_PROPOSED,
     VERIFICATION_EVENT_HOLDOUT_UPDATED,
@@ -53,7 +54,7 @@ from olympus.core.verification_contracts import (
     infer_verification_risk_tier,
     select_pilot_checklist,
 )
-from olympus.harness.diff_gate import run_diff_gate
+from olympus.harness.diff_gate import detect_escaping_symlinks, run_diff_gate
 from olympus.harness.driver import (
     ActiveTurnHandle,
     AgentDriver,
@@ -229,7 +230,7 @@ def _derive_project_slug(workspace_root: Path, explicit_slug: str | None) -> str
     if explicit_slug and explicit_slug.strip():
         return validate_project_slug(explicit_slug.strip())
     raw = re.sub(r"[^a-z0-9-]+", "-", workspace_root.name.lower()).strip("-")
-    candidate = raw[:48] or "project"
+    candidate = raw[:48].strip("-") or "project"
     if not candidate[0].isalnum():
         candidate = f"p-{candidate}"
     try:
@@ -279,6 +280,7 @@ class WorkerOrchestrator:
         self._thread_extra_rounds: dict[str, int] = {}
         self._thread_escalation_drafts: dict[str, dict[str, Any]] = {}
         self._worker_vault_baselines: dict[str, str] = {}
+        self._hydrated_threads: set[str] = set()
         self._pool = ThreadPoolExecutor(
             max_workers=self.config.clamped_concurrency(),
             thread_name_prefix="hermes-worker",
@@ -300,14 +302,26 @@ class WorkerOrchestrator:
 
     def _find_persisted_run_id(self, thread_id: str) -> str | None:
         existing_workers = self.store.list_hermes_workers(thread_id=thread_id, limit=1)
-        if not existing_workers:
-            return None
-        candidate = existing_workers[0].run_id
+        if existing_workers:
+            candidate = existing_workers[0].run_id
+            try:
+                self.store.get_run(candidate)
+                return candidate
+            except Exception:  # noqa: BLE001
+                pass
+        expected_title = f"Hermes orchestration ({thread_id})"
         try:
-            self.store.get_run(candidate)
+            runs = self.store.list_runs(limit=100, workspace_root=self.workspace_root)
         except Exception:  # noqa: BLE001
             return None
-        return candidate
+        for row in runs:
+            if (
+                row.get("workflow_name") == "hermes_orchestrator"
+                and row.get("title") == expected_title
+                and row.get("run_id")
+            ):
+                return str(row["run_id"])
+        return None
 
     def _ensure_backing_run(self, thread_id: str) -> str:
         with self._lock:
@@ -498,6 +512,43 @@ class WorkerOrchestrator:
                         )
 
             driver, resolved_model = self._resolve_driver(spec, run_id=target_run_id)
+            self._hydrate_verification_state(thread_id)
+
+            # Pre-flight holdout isolation & integrity check BEFORE reserving budget,
+            # creating a git worktree, or writing a 'running' record (zero leak on fail-closed).
+            masked_host_paths: list[str] = []
+            strip_olympus_home = False
+            frozen_spec: AcceptanceSpec | None = None
+            pre_flight_vault_hash: str | None = None
+            if spec.worker_role != "verifier":
+                strip_olympus_home = True
+                if spec.acceptance_spec_hash:
+                    frozen_spec = self._resolve_acceptance_spec(
+                        thread_id, spec.acceptance_spec_hash
+                    )
+                if self.config.enable_holdout_isolation and self.holdout_vault.root.is_dir():
+                    try:
+                        pre_flight_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+                        active_spec = frozen_spec or self._thread_specs.get(thread_id)
+                        tier: VerificationRiskTier = (
+                            active_spec.risk_tier if active_spec is not None else "standard"
+                        )
+                        card = self.holdout_vault.load_launch_card()
+                        require_os_full = (
+                            card.require_os_holdout_isolation_for_full
+                            if card is not None
+                            else True
+                        )
+                        iso_plan = build_holdout_isolation_plan(
+                            self.holdout_vault.root,
+                            risk_tier=tier,
+                            require_os_isolation_for_full=require_os_full,
+                            bwrap_bin_override=self.config.bwrap_bin_override,
+                            use_probe=self.config.use_bwrap_probe,
+                        )
+                        masked_host_paths = list(iso_plan.masked_paths)
+                    except (HoldoutIsolationError, HoldoutIntegrityError) as exc:
+                        raise WorkerGuardrailError(str(exc)) from exc
 
             worker_actor = f"hermes_worker:{spec.worker_role}:{worker_id}"
             try:
@@ -613,56 +664,30 @@ class WorkerOrchestrator:
                 loaded_skills=loaded_skills,
                 next_depth=next_depth,
             )
-            masked_host_paths: list[str] = []
-            strip_olympus_home = False
             if spec.worker_role != "verifier":
-                strip_olympus_home = True
-                if spec.acceptance_spec_hash:
-                    frozen_spec = self._resolve_acceptance_spec(
-                        thread_id, spec.acceptance_spec_hash
+                if frozen_spec is not None:
+                    criteria_lines = "\n".join(
+                        f"- [{c.criterion_id}] {c.title}: {c.description}"
+                        for c in frozen_spec.criteria
                     )
-                    if frozen_spec is not None:
-                        criteria_lines = "\n".join(
-                            f"- [{c.criterion_id}] {c.title}: {c.description}"
-                            for c in frozen_spec.criteria
-                        )
-                        system_prompt += (
-                            "\n\n--- Frozen Acceptance Spec (Read-Only) ---\n"
-                            f"spec_hash={frozen_spec.content_hash} "
-                            f"risk_tier={frozen_spec.risk_tier}\n"
-                            f"{criteria_lines}"
-                        )
-                if self.config.enable_holdout_isolation and self.holdout_vault.root.is_dir():
-                    try:
-                        baseline_hash = self.holdout_vault.snapshot_integrity_hash()
-                        self._worker_vault_baselines[worker_id] = baseline_hash
-                        active_spec = self._thread_specs.get(thread_id)
-                        tier: VerificationRiskTier = (
-                            active_spec.risk_tier if active_spec is not None else "standard"
-                        )
-                        card = self.holdout_vault.load_launch_card()
-                        require_os_full = (
-                            card.require_os_holdout_isolation_for_full
-                            if card is not None
-                            else True
-                        )
-                        iso_plan = build_holdout_isolation_plan(
-                            self.holdout_vault.root,
-                            risk_tier=tier,
-                            require_os_isolation_for_full=require_os_full,
-                            bwrap_bin_override=self.config.bwrap_bin_override,
-                            use_probe=self.config.use_bwrap_probe,
-                        )
-                        masked_host_paths = list(iso_plan.masked_paths)
-                    except (HoldoutIsolationError, HoldoutIntegrityError) as exc:
-                        self._active.pop(worker_id, None)
-                        timer.cancel()
-                        self.store.settle_llm_call(
-                            target_run_id,
-                            actor=worker_actor,
-                            cancelled=True,
-                        )
-                        raise WorkerGuardrailError(str(exc)) from exc
+                    system_prompt += (
+                        "\n\n--- Frozen Acceptance Spec (Read-Only) ---\n"
+                        f"spec_hash={frozen_spec.content_hash} "
+                        f"risk_tier={frozen_spec.risk_tier}\n"
+                        f"{criteria_lines}"
+                    )
+                if pre_flight_vault_hash is not None:
+                    self._worker_vault_baselines[worker_id] = pre_flight_vault_hash
+                    self._emit_event(
+                        target_run_id,
+                        event_type="hermes.worker_vault_baseline",
+                        actor="hermes",
+                        payload={
+                            "worker_id": worker_id,
+                            "thread_id": thread_id,
+                            "vault_manifest_hash": pre_flight_vault_hash,
+                        },
+                    )
 
             trace_dir = self._artifacts_dir(worker_id)
             trace_dir.mkdir(parents=True, exist_ok=True)
@@ -760,6 +785,14 @@ class WorkerOrchestrator:
             status = "failed"
             if outcome is not None and not error_msg:
                 error_msg = f"Driver stopped without completion (stop_reason={outcome.stop_reason})"
+
+        # Immediate post-flight holdout vault tamper check for non-verifier workers.
+        expected_vault_hash = self._worker_vault_baselines.get(live.worker_id)
+        if expected_vault_hash is not None and status == "completed":
+            intact, integrity_detail = self.holdout_vault.verify_integrity(expected_vault_hash)
+            if not intact:
+                status = "failed"
+                error_msg = integrity_detail
 
         # Inspect sandbox changes and write diff artifact if any.
         changed_files: list[str] = []
@@ -1095,6 +1128,7 @@ class WorkerOrchestrator:
                 )
 
             # Stage 0: Verify out-of-repo holdout vault was not tampered with during builder turn.
+            self._hydrate_verification_state(record.thread_id)
             expected_vault_hash = self._worker_vault_baselines.get(worker_id)
             if expected_vault_hash is not None:
                 intact, integrity_detail = self.holdout_vault.verify_integrity(expected_vault_hash)
@@ -1258,9 +1292,101 @@ class WorkerOrchestrator:
 
             return receipt
 
+    def _hydrate_verification_state(self, thread_id: str) -> None:
+        """Restore persisted verification rounds, unlocks, spec, and vault baselines from SQLite."""
+        with self._lock:
+            if thread_id in self._hydrated_threads:
+                return
+            run_id = self._thread_runs.get(thread_id) or self._find_persisted_run_id(thread_id)
+            if run_id is None:
+                self._hydrated_threads.add(thread_id)
+                return
+            self._thread_runs[thread_id] = run_id
+            events = self.store.list_events(run_id)
+            max_round = self._thread_verification_rounds.get(thread_id, 0)
+            extra_total = 0
+            latest_spec_hash: str | None = None
+            for evt in events:
+                payload = evt.payload if isinstance(evt.payload, Mapping) else {}
+                ev_type = evt.event_type
+                if ev_type == VERIFICATION_EVENT_SPEC_FROZEN:
+                    spec_hash = payload.get("spec_hash")
+                    if isinstance(spec_hash, str) and spec_hash.strip():
+                        latest_spec_hash = spec_hash.strip()
+                elif ev_type in (
+                    VERIFICATION_EVENT_ROUND_STARTED,
+                    VERIFICATION_EVENT_ROUND_COMPLETED,
+                ):
+                    rnd = int(payload.get("round", 0) or 0)
+                    if rnd > max_round:
+                        max_round = rnd
+                elif ev_type == VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED:
+                    extra_total += int(payload.get("extra_rounds", 0) or 0)
+                elif ev_type == "hermes.worker_vault_baseline":
+                    wid = payload.get("worker_id")
+                    vhash = payload.get("vault_manifest_hash")
+                    if isinstance(wid, str) and isinstance(vhash, str) and wid and vhash:
+                        self._worker_vault_baselines.setdefault(wid, vhash)
+
+            if max_round > 0:
+                self._thread_verification_rounds[thread_id] = max_round
+            if extra_total > 0:
+                self._thread_extra_rounds[thread_id] = max(
+                    self._thread_extra_rounds.get(thread_id, 0),
+                    extra_total,
+                )
+            if latest_spec_hash and thread_id not in self._thread_specs:
+                loaded = self.holdout_vault.load_acceptance_spec(latest_spec_hash)
+                if loaded is not None:
+                    self._thread_specs[thread_id] = loaded
+            self._hydrated_threads.add(thread_id)
+
+    def _assert_vault_and_sandbox_clean(
+        self,
+        thread_id: str,
+        *,
+        worker_id: str | None = None,
+        sandbox: SandboxHandle | None = None,
+        baseline: SandboxBaseline | None = None,
+    ) -> None:
+        """Fail closed before fast checks or verification if vault tampered or symlinks escape."""
+        self._hydrate_verification_state(thread_id)
+        if self.holdout_vault.root.is_dir():
+            try:
+                self.holdout_vault.snapshot_integrity_hash()
+            except HoldoutIntegrityError as exc:
+                raise WorkerGuardrailError(str(exc)) from exc
+            if worker_id is not None:
+                expected_hash = self._worker_vault_baselines.get(worker_id)
+                if expected_hash is not None:
+                    intact, detail = self.holdout_vault.verify_integrity(expected_hash)
+                    if not intact:
+                        raise WorkerGuardrailError(detail)
+        if sandbox is not None and baseline is not None:
+            changed = collect_sandbox_changes(sandbox, baseline)
+            forbidden_abs = (
+                collect_mask_targets(self.holdout_vault.root)
+                if self.holdout_vault.root.is_dir()
+                else ()
+            )
+            symlink_violations = detect_escaping_symlinks(
+                sandbox.workspace_path,
+                changed,
+                forbidden_abs_paths=forbidden_abs,
+            )
+            if symlink_violations:
+                offending = ", ".join(
+                    f"{v.path} -> {v.matched_pattern}" for v in symlink_violations
+                )
+                raise WorkerGuardrailError(
+                    "Refusing verification on candidate worktree with escaping/holdout-targeting "
+                    f"symlink(s): {offending}"
+                )
+
     def _resolve_acceptance_spec(
         self, thread_id: str, spec_hash: str | None
     ) -> AcceptanceSpec | None:
+        self._hydrate_verification_state(thread_id)
         cached = self._thread_specs.get(thread_id)
         if cached is not None and (spec_hash is None or cached.content_hash == spec_hash):
             return cached
@@ -1288,12 +1414,54 @@ class WorkerOrchestrator:
 
     def unlock_extra_verification_round(self, thread_id: str, *, extra_rounds: int = 1) -> int:
         """Grant explicit human-approved extra verification round(s) after 2-round stop-loss."""
+        self._hydrate_verification_state(thread_id)
+        grant = max(1, extra_rounds)
         with self._lock:
-            self._thread_extra_rounds[thread_id] = self._thread_extra_rounds.get(
-                thread_id, 0
-            ) + max(1, extra_rounds)
+            self._thread_extra_rounds[thread_id] = (
+                self._thread_extra_rounds.get(thread_id, 0) + grant
+            )
             self._thread_escalation_drafts.pop(thread_id, None)
-            return MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds[thread_id]
+            new_cap = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds[thread_id]
+        run_id = self._ensure_backing_run(thread_id)
+        self._emit_event(
+            run_id,
+            event_type=VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
+            actor="user",
+            payload={
+                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                "thread_id": thread_id,
+                "extra_rounds": grant,
+                "new_max_rounds": new_cap,
+            },
+        )
+        return new_cap
+
+    def record_holdout_updated_event(
+        self,
+        thread_id: str,
+        *,
+        proposal_id: str,
+        action: str,
+        case_id: str,
+        manifest_hash: str,
+        approval_required: bool = True,
+    ) -> None:
+        """Emit the Phase B+ holdout-updated read-only event after human approval."""
+        run_id = self._ensure_backing_run(thread_id)
+        self._emit_event(
+            run_id,
+            event_type=VERIFICATION_EVENT_HOLDOUT_UPDATED,
+            actor="user",
+            payload={
+                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                "thread_id": thread_id,
+                "proposal_id": proposal_id,
+                "action": action,
+                "case_id": case_id,
+                "approval_required": approval_required,
+                "manifest_hash": manifest_hash,
+            },
+        )
 
     def pop_pending_escalation_draft(self, thread_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1426,12 +1594,21 @@ class WorkerOrchestrator:
     ) -> LocalFastCheckReport:
         """Run left-shifted local fast checks on a candidate worktree or main workspace."""
         target_ws = self.workspace_root
+        sandbox: SandboxHandle | None = None
+        baseline: SandboxBaseline | None = None
         if worker_id:
             record = self.store.get_hermes_worker(worker_id)
             if record is None or record.thread_id != thread_id:
                 raise WorkerGuardrailError(f"Unknown worker_id '{worker_id}' for thread.")
-            sandbox, _ = self._resolve_sandbox_and_baseline(record)
+            sandbox, baseline = self._resolve_sandbox_and_baseline(record)
             target_ws = sandbox.workspace_path
+
+        self._assert_vault_and_sandbox_clean(
+            thread_id,
+            worker_id=worker_id,
+            sandbox=sandbox,
+            baseline=baseline,
+        )
 
         card = self.holdout_vault.load_launch_card()
         report = execute_local_fast_checks(
@@ -1479,6 +1656,28 @@ class WorkerOrchestrator:
 
         self.holdout_vault.ensure_layout()
         run_id = self._ensure_backing_run(thread_id)
+        self._hydrate_verification_state(thread_id)
+
+        target_ws = self.workspace_root
+        changed_files: list[str] = []
+        sandbox: SandboxHandle | None = None
+        baseline: SandboxBaseline | None = None
+        if worker_id:
+            record = self.store.get_hermes_worker(worker_id)
+            if record is None or record.thread_id != thread_id:
+                raise WorkerGuardrailError(f"Unknown worker_id '{worker_id}' for thread.")
+            sandbox, baseline = self._resolve_sandbox_and_baseline(record)
+            target_ws = sandbox.workspace_path
+            changed_files = list(record.changed_files)
+
+        # Pre-verification vault integrity & escaping-symlink gate (blocks tampered vault or
+        # symlink exfiltration BEFORE consuming a round or spawning an unmasked verifier).
+        self._assert_vault_and_sandbox_clean(
+            thread_id,
+            worker_id=worker_id,
+            sandbox=sandbox,
+            baseline=baseline,
+        )
 
         with self._lock:
             used_rounds = self._thread_verification_rounds.get(thread_id, 0)
@@ -1500,16 +1699,6 @@ class WorkerOrchestrator:
                 }
             next_round = used_rounds + 1
             self._thread_verification_rounds[thread_id] = next_round
-
-        target_ws = self.workspace_root
-        changed_files: list[str] = []
-        if worker_id:
-            record = self.store.get_hermes_worker(worker_id)
-            if record is None or record.thread_id != thread_id:
-                raise WorkerGuardrailError(f"Unknown worker_id '{worker_id}' for thread.")
-            sandbox, _ = self._resolve_sandbox_and_baseline(record)
-            target_ws = sandbox.workspace_path
-            changed_files = list(record.changed_files)
 
         spec = self._resolve_acceptance_spec(thread_id, acceptance_spec_hash)
         resolved_tier: VerificationRiskTier = (
@@ -1637,7 +1826,8 @@ class WorkerOrchestrator:
                     "",
                     run_id=run_id,
                     project_slug=self.project_slug,
-                    round_index=min(next_round, MAX_VERIFICATION_ROUNDS),
+                    round_index=next_round,
+                    max_rounds=max_allowed,
                     risk_tier=resolved_tier,
                     acceptance_spec_hash=(
                         spec.content_hash if spec is not None else acceptance_spec_hash
@@ -1661,12 +1851,12 @@ class WorkerOrchestrator:
             [d.name for d in card.unavailable_external_deps] if card is not None else []
         )
         budget_ratio = self._compute_budget_ratio(thread_id)
-        receipt_round = min(next_round, MAX_VERIFICATION_ROUNDS)
         receipt, warnings = parse_verifier_receipt_output(
             raw_output,
             run_id=run_id,
             project_slug=self.project_slug,
-            round_index=receipt_round,
+            round_index=next_round,
+            max_rounds=max_allowed,
             risk_tier=resolved_tier,
             acceptance_spec_hash=spec.content_hash if spec is not None else acceptance_spec_hash,
             holdout_manifest_hash=manifest.content_hash,

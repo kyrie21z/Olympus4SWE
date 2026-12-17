@@ -10,7 +10,9 @@
  * remain authoritative: this extension helps the model self-correct early.
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 function readList(name: string): string[] {
@@ -70,8 +72,31 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`${out}$`);
 }
 
+const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200B\u202F\u205F\u3000]/g;
+
+function normalizePiToolPath(raw: string): string {
+  let normalized = raw.replace(UNICODE_SPACES_RE, " ").trim();
+  if (normalized.startsWith("@")) {
+    normalized = normalized.slice(1).trim();
+  }
+  if (normalized.startsWith("file://")) {
+    try {
+      normalized = fileURLToPath(normalized);
+    } catch {
+      // Keep original string if malformed file:// URL so it stays safely blocked below.
+    }
+  }
+  if (normalized === "~") {
+    normalized = os.homedir();
+  } else if (normalized.startsWith("~/") || normalized.startsWith("~\\")) {
+    normalized = path.join(os.homedir(), normalized.slice(2));
+  }
+  return normalized;
+}
+
 function resolveRealTarget(raw: string): string {
-  const lexical = path.resolve(workspaceRoot, raw);
+  const expanded = normalizePiToolPath(raw);
+  const lexical = path.resolve(workspaceRoot, expanded);
   let cursor = lexical;
   const tail: string[] = [];
   while (true) {
@@ -98,8 +123,9 @@ function hitsForbiddenAbsPath(raw: unknown): string | null {
   if (typeof raw !== "string" || raw.trim() === "" || forbiddenAbsPaths.length === 0) {
     return null;
   }
-  const lexical = path.resolve(workspaceRoot, raw);
-  const real = resolveRealTarget(raw);
+  const expanded = normalizePiToolPath(raw);
+  const lexical = path.resolve(workspaceRoot, expanded);
+  const real = resolveRealTarget(expanded);
   for (const masked of forbiddenAbsPaths) {
     if (isInsideDir(lexical, masked) || isInsideDir(real, masked)) {
       return masked;
@@ -112,7 +138,11 @@ function relativeTarget(raw: unknown): string | null {
   if (typeof raw !== "string" || raw.trim() === "") {
     return null;
   }
-  const resolved = resolveRealTarget(raw);
+  const expanded = normalizePiToolPath(raw);
+  if (expanded === "") {
+    return null;
+  }
+  const resolved = resolveRealTarget(expanded);
   const relative = path.relative(workspaceRoot, resolved);
   if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
     return null;

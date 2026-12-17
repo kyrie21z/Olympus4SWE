@@ -128,3 +128,71 @@ def test_diff_gate_detects_escaping_and_vault_symlinks(tmp_path: Path) -> None:
     assert by_path["src/vault_link"].reason == SYMLINK_ESCAPE_REASON
     assert str(vault_dir.resolve()) in (by_path["src/vault_link"].matched_pattern or "")
     assert by_path["src/outside_link"].reason == SYMLINK_ESCAPE_REASON
+
+
+def test_pi_scope_guard_blocks_tilde_at_prefix_and_file_url_bypasses(tmp_path: Path) -> None:
+    import shutil
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node unavailable")
+    fake_home = tmp_path / "fake_home"
+    verif_dir = fake_home / ".olympus" / "projects" / "demo" / "verification"
+    cases_dir = verif_dir / "holdout" / "cases"
+    cases_dir.mkdir(parents=True)
+    secret = cases_dir / "secret.yaml"
+    secret.write_text("case: 1\n", encoding="utf-8")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    guard_path = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "olympus"
+        / "harness"
+        / "pi_scope_guard.ts"
+    )
+    script = f"""
+    import {{ pathToFileURL }} from "node:url";
+    const mod = await import(pathToFileURL({str(guard_path)!r}).href);
+    let handler;
+    mod.default({{ on: (ev, fn) => {{ if (ev === "tool_call") handler = fn; }} }});
+    const cases = [
+      ["read", "~/.olympus/projects/demo/verification/holdout/cases/secret.yaml"],
+      ["read", "@{str(secret)}"],
+      ["read", pathToFileURL({str(secret)!r}).href],
+      ["write", "~/.olympus/projects/demo/verification/holdout/cases/evil.yaml"],
+      ["write", "@{str(verif_dir / 'evil.yaml')}"],
+      ["write", pathToFileURL({str(verif_dir / 'evil.yaml')!r}).href],
+    ];
+    for (const [toolName, target] of cases) {{
+      const res = await handler({{ toolName, input: {{ path: target }} }});
+      if (!res || !res.block) {{
+        console.error("BYPASS:", toolName, target, res);
+        process.exit(2);
+      }}
+    }}
+    const ok = await handler({{ toolName: "write", input: {{ path: "src/app.py" }} }});
+    if (ok && ok.block) {{
+      console.error("FALSE_BLOCK:", ok);
+      process.exit(3);
+    }}
+    console.log("PI_GUARD_HARDENED_OK");
+    """
+    env = os.environ.copy()
+    env["HOME"] = str(fake_home)
+    env["OLYMPUS_PI_WRITE_SCOPE"] = '["src/"]'
+    env["OLYMPUS_PI_FORBIDDEN_GLOBS"] = "[]"
+    env["OLYMPUS_PI_FORBIDDEN_ABS_PATHS"] = f'[{str(verif_dir)!r}]'.replace("'", '"')
+    env["OLYMPUS_PI_STRICT_SCOPE"] = "0"
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", script],
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "PI_GUARD_HARDENED_OK" in proc.stdout

@@ -46,6 +46,7 @@ VERIFICATION_EVENT_FAST_CHECK_COMPLETED = "verification.fast_check_completed"
 VERIFICATION_EVENT_ROUND_STARTED = "verification.round_started"
 VERIFICATION_EVENT_ROUND_COMPLETED = "verification.round_completed"
 VERIFICATION_EVENT_STOP_LOSS_ESCALATED = "verification.stop_loss_escalated"
+VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED = "verification.extra_round_unlocked"
 VERIFICATION_EVENT_HOLDOUT_PROPOSED = "verification.holdout_proposed"
 VERIFICATION_EVENT_HOLDOUT_UPDATED = "verification.holdout_updated"
 
@@ -837,8 +838,8 @@ class VerificationReceipt(FingerprintedModel):
     receipt_id: str = Field(default_factory=lambda: new_id("vrcpt"), min_length=1)
     run_id: str = Field(min_length=1)
     project_slug: str = Field(min_length=1)
-    round_index: int = Field(ge=1, le=MAX_VERIFICATION_ROUNDS)
-    max_rounds: int = Field(default=MAX_VERIFICATION_ROUNDS, ge=1, le=MAX_VERIFICATION_ROUNDS)
+    round_index: int = Field(ge=1)
+    max_rounds: int = Field(default=MAX_VERIFICATION_ROUNDS, ge=1)
     risk_tier: VerificationRiskTier = "standard"
     acceptance_spec_hash: str | None = None
     holdout_manifest_hash: str = ""
@@ -1002,16 +1003,16 @@ def validate_and_normalize_receipt(
         i.status == "failed" for i in normalized_items
     )
     has_passed = any(i.status == "passed" for i in normalized_items)
-    has_unverified = any(i.status == "unverified" for i in normalized_items)
 
     verdict: VerificationVerdict
     if has_blocking:
         verdict = "fail"
-    elif has_unverified and not has_passed:
+    elif not has_passed:
         verdict = "unverified_only"
-    elif not normalized_items and not receipt.findings:
-        verdict = "unverified_only"
-        warnings.append("Receipt had zero verified items; marked unverified_only.")
+        if not normalized_items:
+            warnings.append("Receipt had zero verified items; marked unverified_only.")
+        elif not any(i.status == "unverified" for i in normalized_items):
+            warnings.append("Receipt had zero passed items; marked unverified_only.")
     else:
         verdict = "pass"
 

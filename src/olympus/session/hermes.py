@@ -3131,13 +3131,21 @@ class HermesService:
         reply_text = loop_result.final_content.strip()
         if orchestrator is not None:
             pending_escalation = orchestrator.pop_pending_escalation_draft(thread.thread_id)
-            if pending_escalation is not None and "[ESCALATION]" not in reply_text:
+            if pending_escalation is not None:
+                # Deterministic escalations (2-round stop-loss, holdout mutation approval)
+                # always supersede any LLM-authored [ESCALATION] block (Invariant #1).
+                stripped = re.sub(
+                    r"\[ESCALATION\].*?\[/ESCALATION\]",
+                    "",
+                    reply_text,
+                    flags=re.DOTALL,
+                ).strip()
                 block = (
                     "[ESCALATION]\n"
                     + json.dumps(pending_escalation, ensure_ascii=False)
                     + "\n[/ESCALATION]"
                 )
-                reply_text = f"{reply_text}\n\n{block}" if reply_text else block
+                reply_text = f"{stripped}\n\n{block}" if stripped else block
         if (
             orchestrator is not None
             and "[ESCALATION]" in reply_text
@@ -3227,22 +3235,39 @@ class HermesService:
             if selected_option_id == "grant_extra_round":
                 orchestrator.unlock_extra_verification_round(thread_id, extra_rounds=1)
             elif selected_option_id == "approve_holdout_mutation":
-                pending_proposals = orchestrator.holdout_vault.list_proposals()
-                matched_prop = None
-                if last_assistant is not None and "[ESCALATION]" in last_assistant.content:
-                    for candidate in pending_proposals:
-                        if candidate.proposal_id in last_assistant.content:
-                            matched_prop = candidate
-                            break
-                if matched_prop is None and len(pending_proposals) == 1:
-                    matched_prop = pending_proposals[0]
-                if matched_prop is not None:
-                    orchestrator.holdout_vault.approve_and_apply_proposal(
-                        matched_prop.proposal_id,
-                        expected_proposal_hash=matched_prop.content_hash,
-                        approver="user",
-                        note=ruling_message or "Approved via Zeus escalation ruling",
-                    )
+                marker = (
+                    _parse_structured_escalation_marker(last_assistant.content)
+                    if last_assistant is not None
+                    else None
+                )
+                prop_id = (
+                    str(marker.get("proposal_id") or "").strip()
+                    if isinstance(marker, Mapping)
+                    else ""
+                )
+                prop_hash = (
+                    str(marker.get("proposal_hash") or "").strip()
+                    if isinstance(marker, Mapping)
+                    else ""
+                )
+                if not prop_id or not prop_hash:
+                    return "fenced", None
+                proposal = orchestrator.holdout_vault.get_proposal(prop_id)
+                if proposal is None or proposal.content_hash != prop_hash:
+                    return "fenced", None
+                updated_manifest, _ = orchestrator.holdout_vault.approve_and_apply_proposal(
+                    prop_id,
+                    expected_proposal_hash=prop_hash,
+                    approver="user",
+                    note=ruling_message or "Approved via Zeus escalation ruling",
+                )
+                orchestrator.record_holdout_updated_event(
+                    thread_id,
+                    proposal_id=prop_id,
+                    action=proposal.action,
+                    case_id=proposal.case_id,
+                    manifest_hash=updated_manifest.content_hash,
+                )
         if is_bounce:
             ruling_prompt = (
                 f"[Zeus Repo Check Request] {clean_ruling}\n"

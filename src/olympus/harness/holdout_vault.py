@@ -377,7 +377,8 @@ class HoldoutVault:
         if not path.is_file():
             return None
         spec = AcceptanceSpec.model_validate_json(path.read_text(encoding="utf-8"))
-        if spec.content_hash != spec_hash and not spec.content_hash.endswith(short_hash):
+        spec_hex = spec.content_hash.split(":", 1)[-1]
+        if spec.content_hash != spec_hash and not spec_hex.startswith(short_hash):
             return None
         return spec
 

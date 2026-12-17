@@ -208,6 +208,42 @@ def test_receipt_anti_hallucination_and_honest_unverified() -> None:
     assert len(warnings) == 3
 
 
+def test_receipt_zero_passed_items_never_returns_pass() -> None:
+    advisory_only = VerificationReceipt(
+        run_id="orch-zero",
+        project_slug="demo",
+        round_index=1,
+        items=[],
+        findings=[
+            VerificationFinding(
+                severity="advisory",
+                title="Minor nit",
+                description="No items were actually verified.",
+            )
+        ],
+    )
+    norm_adv, adv_warnings = validate_and_normalize_receipt(advisory_only)
+    assert norm_adv.verdict == "unverified_only"
+    assert adv_warnings
+
+    all_skipped = VerificationReceipt(
+        run_id="orch-skip",
+        project_slug="demo",
+        round_index=1,
+        items=[
+            VerificationItemResult(
+                item_id="crit-1",
+                source="acceptance_spec",
+                title="Skipped check",
+                status="skipped",
+            )
+        ],
+    )
+    norm_skip, skip_warnings = validate_and_normalize_receipt(all_skipped)
+    assert norm_skip.verdict == "unverified_only"
+    assert skip_warnings
+
+
 def test_phase_b_plus_event_projection() -> None:
     events = [
         {

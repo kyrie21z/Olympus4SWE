@@ -40,6 +40,7 @@ from olympus.core.contracts import (
 from olympus.core.global_context import GlobalContextError, GlobalContextStore
 from olympus.core.global_store import GlobalStore, GlobalStoreError, resolve_olympus_home
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
+from olympus.core.verification_contracts import FastCheckSpec
 from olympus.graph.loader import (
     WorkflowDefinition,
     list_builtin_workflows,
@@ -85,7 +86,16 @@ _HERMES_CONTROL_TOOLS: frozenset[str] = frozenset(
     {"list_workflows", "dispatch_run", "list_runs", "get_run_receipt"}
 )
 _ORCHESTRATOR_CONTROL_TOOLS: frozenset[str] = frozenset(
-    {"spawn_worker", "check_workers", "cancel_worker", "promote_worker_changes"}
+    {
+        "spawn_worker",
+        "check_workers",
+        "cancel_worker",
+        "promote_worker_changes",
+        "prepare_acceptance_spec",
+        "run_local_fast_checks",
+        "run_independent_verification",
+        "propose_holdout_case",
+    }
 )
 _ALLOWED_HERMES_TOOLS: frozenset[str] = _READ_ONLY_WORKSPACE_TOOLS | _HERMES_CONTROL_TOOLS
 _HERMES_ORCHESTRATOR_PROMPT_ADDENDUM = """## Project Orchestrator Mode (Active)
@@ -104,10 +114,23 @@ Instead, you have two complementary execution modes:
 2. **Optional Preset Pipelines — Deterministic Workflows** (`list_workflows`, `dispatch_run`):
    - The 9 deterministic YAML workflows are optional preset plugins in your toolbox (best for
      smaller/cheaper models, rigid recurring pipelines, or explicit user requests).
-3. **Safety & Escalation**:
+3. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
+   `run_local_fast_checks`, `run_independent_verification`, `propose_holdout_case`):
+   - Before coding high-risk tasks (money/concurrency, auth/permissions, DB migration, core flows),
+     call `prepare_acceptance_spec` to select 3-5 Pilot Checklist pitfalls and freeze an
+     `AcceptanceSpec` (read-only to builders via `spawn_worker.acceptance_spec_hash`).
+   - After builders finish, run `run_local_fast_checks` first for fast remediation hints, then
+     call `run_independent_verification` (fresh-context external verifier using the project's
+     out-of-repo LaunchCard + Holdout Regression Suite).
+   - Heavy independent verification is deterministically capped at 2 rounds: if Round 2 still
+     reports blocking findings, stop immediately and escalate to Zeus/user with evidence.
+   - After a passing receipt, optionally call `propose_holdout_case` to grow the out-of-repo
+     holdout suite (mutating/disabling existing holdout cases always requires human approval).
+4. **Safety & Escalation**:
    - Deterministic guardrails enforce concurrency limits, recursion depth, write-scope mutual
-     exclusion, monotonic budget, timeouts, and DiffGate. If a guardrail or conflict cannot be
-     resolved safely, cancel/settle active workers and escalate clearly."""
+     exclusion, holdout physical isolation, monotonic budget, timeouts, and DiffGate. If a
+     guardrail, 2-round stop-loss, or conflict cannot be resolved safely, cancel/settle active
+     workers and escalate clearly."""
 _MUTATING_STOP_AFTERS: frozenset[str] = frozenset({"execute", "verify"})
 _MUTATING_NODE_TYPES: frozenset[str] = frozenset(
     {
@@ -279,6 +302,8 @@ class HermesConfig:
     nyx_skills_dir: Path | None = None
     orchestrator_config: WorkerOrchestratorConfig | None = None
     include_deprecated_workflows: bool | None = None
+    project_slug: str | None = None
+    olympus_home: Path | None = None
 
 
 def resolve_hermes_context_snippets(
@@ -1263,6 +1288,156 @@ class HermesToolkit:
                     "additionalProperties": False,
                 },
             ),
+            "prepare_acceptance_spec": ToolSpec(
+                name="prepare_acceptance_spec",
+                description=(
+                    "Select 3-5 scenario pitfall checks from the built-in Pilot Checklist and "
+                    "optionally freeze a SHA-256 AcceptanceSpec (read-only to builders)."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "task_summary": {
+                            "type": "string",
+                            "description": (
+                                "Concise task description used to infer risk and pitfalls."
+                            ),
+                        },
+                        "risk_tier": {
+                            "type": "string",
+                            "enum": ["light", "standard", "full"],
+                            "description": "Optional explicit verification risk tier.",
+                        },
+                        "changed_paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional target file paths to refine risk scoring.",
+                        },
+                        "custom_criteria": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": "Optional custom acceptance criteria dicts.",
+                        },
+                        "freeze": {
+                            "type": "boolean",
+                            "description": (
+                                "Freeze and persist the spec to $OLYMPUS_HOME verification vault."
+                            ),
+                        },
+                        "frozen_by": {
+                            "type": "string",
+                            "enum": ["user", "hermes_low_risk_auto"],
+                            "description": (
+                                "Required to be 'user' when freezing 'full' risk tier specs."
+                            ),
+                        },
+                    },
+                    "required": ["task_summary"],
+                    "additionalProperties": False,
+                },
+            ),
+            "run_local_fast_checks": ToolSpec(
+                name="run_local_fast_checks",
+                description=(
+                    "Run left-shifted local fast checks (lint/type/unit tests from LaunchCard) "
+                    "and return actionable remediation hints before heavy independent verification."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "worker_id": {
+                            "type": "string",
+                            "description": "Optional worker_id to check in its isolated worktree.",
+                        },
+                        "extra_checks": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                            "description": "Optional extra FastCheckSpec dicts to run.",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            "run_independent_verification": ToolSpec(
+                name="run_independent_verification",
+                description=(
+                    "Launch a fresh-context external Independent Verifier against the workspace "
+                    "using the out-of-repo LaunchCard, AcceptanceSpec, and Holdout Suite. "
+                    "Deterministically capped at 2 rounds with automatic stop-loss escalation."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "worker_id": {
+                            "type": "string",
+                            "description": "Optional worker_id whose worktree should be verified.",
+                        },
+                        "risk_tier": {
+                            "type": "string",
+                            "enum": ["light", "standard", "full"],
+                            "description": "Optional risk tier controlling holdout coverage.",
+                        },
+                        "focus_domains": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional holdout domain/tag filter for standard tier.",
+                        },
+                        "acceptance_spec_hash": {
+                            "type": "string",
+                            "description": (
+                                "Optional frozen acceptance_spec_hash to verify against."
+                            ),
+                        },
+                        "driver": {
+                            "type": "string",
+                            "description": "Optional explicit verifier external driver spec.",
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": (
+                                "Optional explicit verifier model for cross-model blind review."
+                            ),
+                        },
+                        "timeout_s": {
+                            "type": "integer",
+                            "minimum": 10,
+                            "maximum": 3600,
+                            "description": "Verifier wall-clock timeout in seconds.",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            "propose_holdout_case": ToolSpec(
+                name="propose_holdout_case",
+                description=(
+                    "Propose adding a new core regression case to the out-of-repo Holdout Suite "
+                    "or request human-approved unlock to update/disable an existing holdout case."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["add", "update", "disable"],
+                        },
+                        "case_id": {"type": "string"},
+                        "rationale": {"type": "string"},
+                        "title": {"type": "string"},
+                        "domain": {"type": "string"},
+                        "kind": {
+                            "type": "string",
+                            "enum": ["command", "http", "browser", "hybrid"],
+                        },
+                        "command": {"type": "string"},
+                        "steps": {"type": "array", "items": {"type": "string"}},
+                        "expected_assertions": {"type": "array", "items": {"type": "string"}},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["action", "case_id", "rationale"],
+                    "additionalProperties": False,
+                },
+            ),
         }
 
     def tool_specs(self) -> list[ToolSpec]:
@@ -1371,6 +1546,14 @@ class HermesToolkit:
             return self._exec_cancel_worker(arguments)
         if name == "promote_worker_changes":
             return self._exec_promote_worker_changes(arguments)
+        if name == "prepare_acceptance_spec":
+            return self._exec_prepare_acceptance_spec(arguments)
+        if name == "run_local_fast_checks":
+            return self._exec_run_local_fast_checks(arguments)
+        if name == "run_independent_verification":
+            return self._exec_run_independent_verification(arguments)
+        if name == "propose_holdout_case":
+            return self._exec_propose_holdout_case(arguments)
         return f"Error: unknown tool '{name}'."
 
     def _record_trace(
@@ -2278,6 +2461,150 @@ class HermesToolkit:
         )
         return receipt.model_dump_json(indent=2)
 
+    def _exec_prepare_acceptance_spec(self, arguments: dict[str, Any]) -> str:
+        orchestrator = self._require_orchestrator("prepare_acceptance_spec")
+        if orchestrator is None or self.thread_id is None:
+            return "Error: Worker orchestrator is not enabled for prepare_acceptance_spec."
+        task_summary = str(arguments.get("task_summary") or "").strip()
+        if not task_summary:
+            err = "Error: task_summary must be a non-empty string."
+            self._record_trace("prepare_acceptance_spec", arguments, ok=False, summary=err)
+            return err
+        try:
+            result = orchestrator.prepare_acceptance_spec(
+                self.thread_id,
+                task_summary=task_summary,
+                risk_tier=arguments.get("risk_tier"),
+                changed_paths=arguments.get("changed_paths") or (),
+                custom_criteria=arguments.get("custom_criteria") or (),
+                freeze=bool(arguments.get("freeze", False)),
+                frozen_by=str(arguments.get("frozen_by") or "hermes_low_risk_auto"),
+            )
+        except (WorkerGuardrailError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("prepare_acceptance_spec", arguments, ok=False, summary=err)
+            return err
+        self._record_trace(
+            "prepare_acceptance_spec",
+            arguments,
+            ok=True,
+            summary=(
+                f"frozen {result.get('spec_hash')}"
+                if result.get("frozen")
+                else f"draft checklist ({result.get('risk_tier')})"
+            ),
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    def _exec_run_local_fast_checks(self, arguments: dict[str, Any]) -> str:
+        orchestrator = self._require_orchestrator("run_local_fast_checks")
+        if orchestrator is None or self.thread_id is None:
+            return "Error: Worker orchestrator is not enabled for run_local_fast_checks."
+        raw_extra = arguments.get("extra_checks") or []
+        extra_specs: list[FastCheckSpec] = []
+        if isinstance(raw_extra, list):
+            for entry in raw_extra:
+                try:
+                    extra_specs.append(FastCheckSpec.model_validate(entry))
+                except Exception as exc:  # noqa: BLE001
+                    err = f"Error: invalid extra_checks entry: {exc}"
+                    self._record_trace("run_local_fast_checks", arguments, ok=False, summary=err)
+                    return err
+        try:
+            report = orchestrator.run_local_fast_checks(
+                self.thread_id,
+                worker_id=(
+                    str(arguments["worker_id"]).strip()
+                    if arguments.get("worker_id")
+                    else None
+                ),
+                extra_checks=extra_specs,
+            )
+        except (WorkerGuardrailError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("run_local_fast_checks", arguments, ok=False, summary=err)
+            return err
+        self._record_trace(
+            "run_local_fast_checks",
+            arguments,
+            ok=report.passed,
+            summary=(
+                f"fast checks passed ({len(report.checks)} checks)"
+                if report.passed
+                else f"fast checks failed: {report.remediation_summary[:180]}"
+            ),
+        )
+        return report.model_dump_json(indent=2)
+
+    def _exec_run_independent_verification(self, arguments: dict[str, Any]) -> str:
+        orchestrator = self._require_orchestrator("run_independent_verification")
+        if orchestrator is None or self.thread_id is None:
+            return "Error: Worker orchestrator is not enabled for run_independent_verification."
+        try:
+            result = orchestrator.run_independent_verification(
+                self.thread_id,
+                worker_id=(
+                    str(arguments["worker_id"]).strip()
+                    if arguments.get("worker_id")
+                    else None
+                ),
+                risk_tier=arguments.get("risk_tier"),
+                focus_domains=arguments.get("focus_domains") or (),
+                acceptance_spec_hash=(
+                    str(arguments["acceptance_spec_hash"]).strip()
+                    if arguments.get("acceptance_spec_hash")
+                    else None
+                ),
+                driver=(str(arguments["driver"]).strip() if arguments.get("driver") else None),
+                model=(str(arguments["model"]).strip() if arguments.get("model") else None),
+                timeout_s=int(arguments.get("timeout_s") or 600),
+            )
+        except (WorkerGuardrailError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("run_independent_verification", arguments, ok=False, summary=err)
+            return err
+        verdict = str(result.get("verdict") or "fail")
+        self._record_trace(
+            "run_independent_verification",
+            arguments,
+            ok=(verdict == "pass"),
+            summary=(
+                f"round {result.get('round_index')}/{result.get('max_rounds')} "
+                f"verdict={verdict} stop_loss={result.get('stop_loss_triggered')}"
+            ),
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    def _exec_propose_holdout_case(self, arguments: dict[str, Any]) -> str:
+        orchestrator = self._require_orchestrator("propose_holdout_case")
+        if orchestrator is None or self.thread_id is None:
+            return "Error: Worker orchestrator is not enabled for propose_holdout_case."
+        try:
+            result = orchestrator.propose_holdout_case(
+                self.thread_id,
+                action=arguments["action"],
+                case_id=str(arguments["case_id"]).strip(),
+                rationale=str(arguments["rationale"]).strip(),
+                title=(str(arguments["title"]).strip() if arguments.get("title") else None),
+                domain=str(arguments.get("domain") or "core"),
+                kind=arguments.get("kind") or "command",
+                command=(str(arguments["command"]).strip() if arguments.get("command") else None),
+                steps=arguments.get("steps") or (),
+                expected_assertions=arguments.get("expected_assertions") or (),
+                tags=arguments.get("tags") or (),
+            )
+        except (WorkerGuardrailError, KeyError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("propose_holdout_case", arguments, ok=False, summary=err)
+            return err
+        self._record_trace(
+            "propose_holdout_case",
+            arguments,
+            ok=True,
+            summary=f"{result.get('status')} holdout proposal {result.get('proposal_id')}",
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
 
 class HermesService:
     """Workspace-scoped Hermes Project Chief-of-Staff orchestration service.
@@ -2330,6 +2657,8 @@ class HermesService:
             provider=self.provider,
             nyx_skills_dir=self.config.nyx_skills_dir,
             config=self.config.orchestrator_config,
+            project_slug=self.config.project_slug,
+            olympus_home=self.config.olympus_home,
         )
         self._owns_worker_orchestrator = True
         return self._worker_orchestrator
@@ -2800,6 +3129,15 @@ class HermesService:
             temperature=self.config.temperature,
         )
         reply_text = loop_result.final_content.strip()
+        if orchestrator is not None:
+            pending_escalation = orchestrator.pop_pending_escalation_draft(thread.thread_id)
+            if pending_escalation is not None and "[ESCALATION]" not in reply_text:
+                block = (
+                    "[ESCALATION]\n"
+                    + json.dumps(pending_escalation, ensure_ascii=False)
+                    + "\n[/ESCALATION]"
+                )
+                reply_text = f"{reply_text}\n\n{block}" if reply_text else block
         if (
             orchestrator is not None
             and "[ESCALATION]" in reply_text
@@ -2883,6 +3221,28 @@ class HermesService:
         clean_ruling = " | ".join(parts).strip()
         if not clean_ruling:
             return "fenced", None
+        ws_root = Path(existing.workspace_root).resolve() if existing.workspace_root else None
+        orchestrator = self._resolve_worker_orchestrator(ws_root)
+        if orchestrator is not None and not is_bounce:
+            if selected_option_id == "grant_extra_round":
+                orchestrator.unlock_extra_verification_round(thread_id, extra_rounds=1)
+            elif selected_option_id == "approve_holdout_mutation":
+                pending_proposals = orchestrator.holdout_vault.list_proposals()
+                matched_prop = None
+                if last_assistant is not None and "[ESCALATION]" in last_assistant.content:
+                    for candidate in pending_proposals:
+                        if candidate.proposal_id in last_assistant.content:
+                            matched_prop = candidate
+                            break
+                if matched_prop is None and len(pending_proposals) == 1:
+                    matched_prop = pending_proposals[0]
+                if matched_prop is not None:
+                    orchestrator.holdout_vault.approve_and_apply_proposal(
+                        matched_prop.proposal_id,
+                        expected_proposal_hash=matched_prop.content_hash,
+                        approver="user",
+                        note=ruling_message or "Approved via Zeus escalation ruling",
+                    )
         if is_bounce:
             ruling_prompt = (
                 f"[Zeus Repo Check Request] {clean_ruling}\n"

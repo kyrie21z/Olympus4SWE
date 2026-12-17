@@ -230,6 +230,7 @@ def build_sandbox_env(
     host_root: Path | str | None = None,
     *,
     tmp_dir: Path | str | None = None,
+    strip_olympus_home: bool = False,
 ) -> dict[str, str]:
     """Build an isolated subprocess environment bound to sandbox paths and target .venv."""
     ws = Path(workspace_root).resolve()
@@ -237,6 +238,8 @@ def build_sandbox_env(
     env = os.environ.copy()
     env.pop("VIRTUAL_ENV", None)
     env.pop("PYTHONHOME", None)
+    if strip_olympus_home:
+        env.pop("OLYMPUS_HOME", None)
 
     venv_candidates = [ws / ".venv"]
     if host is not None and host != ws:

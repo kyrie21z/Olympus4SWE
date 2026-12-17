@@ -10,8 +10,10 @@ block the attempt with the exact offending paths.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from olympus.harness.worktree import (
     SandboxBaseline,
@@ -22,6 +24,7 @@ from olympus.tools.aci import WorkspacePolicy
 
 FORBIDDEN_REASON = "forbidden"
 OUTSIDE_SCOPE_REASON = "outside_write_scope"
+SYMLINK_ESCAPE_REASON = "symlink_escape"
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,11 @@ class DiffGateResult:
         for violation in self.violations:
             if violation.reason == FORBIDDEN_REASON:
                 detail = f"forbidden: matches {violation.matched_pattern!r}"
+            elif violation.reason == SYMLINK_ESCAPE_REASON:
+                detail = (
+                    "escaping symlink targeting forbidden/outside path "
+                    f"({violation.matched_pattern!r})"
+                )
             else:
                 detail = "outside authorized write_scope"
             lines.append(f"- {violation.path} ({detail})")
@@ -115,6 +123,58 @@ def evaluate_sandbox_changes(
     )
 
 
+def detect_escaping_symlinks(
+    workspace_root: Path,
+    changed_paths: Sequence[str],
+    *,
+    forbidden_abs_paths: Sequence[str] = (),
+) -> list[DiffGateViolation]:
+    """Reject any mutated symlink whose resolved target escapes the sandbox or hits masked paths."""
+    ws_resolved = workspace_root.resolve()
+    masked_resolved = [Path(p).expanduser().resolve() for p in forbidden_abs_paths if p]
+    violations: list[DiffGateViolation] = []
+    for rel in sorted(set(changed_paths)):
+        candidate = workspace_root / rel
+        if not candidate.is_symlink():
+            continue
+        try:
+            raw_target = os.readlink(candidate)
+            target_path = Path(raw_target)
+            if not target_path.is_absolute():
+                target_path = candidate.parent / target_path
+            resolved_target = target_path.resolve()
+        except OSError as exc:
+            violations.append(
+                DiffGateViolation(
+                    path=rel,
+                    reason=SYMLINK_ESCAPE_REASON,
+                    matched_pattern=f"unresolvable symlink: {exc}",
+                )
+            )
+            continue
+
+        for masked in masked_resolved:
+            if resolved_target == masked or masked in resolved_target.parents:
+                violations.append(
+                    DiffGateViolation(
+                        path=rel,
+                        reason=SYMLINK_ESCAPE_REASON,
+                        matched_pattern=str(masked),
+                    )
+                )
+                break
+        else:
+            if resolved_target != ws_resolved and ws_resolved not in resolved_target.parents:
+                violations.append(
+                    DiffGateViolation(
+                        path=rel,
+                        reason=SYMLINK_ESCAPE_REASON,
+                        matched_pattern=str(resolved_target),
+                    )
+                )
+    return violations
+
+
 def run_diff_gate(
     handle: SandboxHandle,
     baseline: SandboxBaseline,
@@ -122,11 +182,36 @@ def run_diff_gate(
     allowed_write_scope: Sequence[str],
     forbidden_globs: Sequence[str],
     strict_scope: bool = True,
+    forbidden_abs_paths: Sequence[str] = (),
+    check_escaping_symlinks: bool = False,
 ) -> DiffGateResult:
     """Collect worker mutations in the sandbox and evaluate them against its scope."""
-    return evaluate_sandbox_changes(
-        collect_sandbox_changes(handle, baseline),
+    changed = collect_sandbox_changes(handle, baseline)
+    result = evaluate_sandbox_changes(
+        changed,
         allowed_write_scope=allowed_write_scope,
         forbidden_globs=forbidden_globs,
         strict_scope=strict_scope,
+    )
+    if not check_escaping_symlinks and not forbidden_abs_paths:
+        return result
+    symlink_violations = detect_escaping_symlinks(
+        handle.workspace_path,
+        changed,
+        forbidden_abs_paths=forbidden_abs_paths,
+    )
+    if not symlink_violations:
+        return result
+    existing_keys = {(v.path, v.reason) for v in result.violations}
+    merged = list(result.violations)
+    for violation in symlink_violations:
+        if (violation.path, violation.reason) not in existing_keys:
+            merged.append(violation)
+    return DiffGateResult(
+        changed_paths=result.changed_paths,
+        violations=tuple(merged),
+        allowed_write_scope=result.allowed_write_scope,
+        forbidden_globs=result.forbidden_globs,
+        advisory_out_of_scope=result.advisory_out_of_scope,
+        strict_scope=result.strict_scope,
     )

@@ -39,6 +39,7 @@ from olympus.harness.driver import (
     DriverTurnRequest,
     TurnOutcome,
 )
+from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
 from olympus.tools.aci import build_sandbox_env
 
@@ -499,11 +500,18 @@ class _CodeBuddyTurn:
 
     def _spawn(self) -> None:
         env, config_dir, owns_config_dir, secrets = _prepare_codebuddy_runtime(self._request)
+        if self._request.strip_olympus_home:
+            env.pop("OLYMPUS_HOME", None)
         self._config_dir = config_dir
         self._owns_config_dir = owns_config_dir
         self._redaction_secrets = secrets
         self._trace.set_secrets(secrets)
         command = self._build_command()
+        if self._request.masked_host_paths:
+            command = wrap_command_with_holdout_isolation(
+                command,
+                self._request.masked_host_paths,
+            )
         self._trace.append({"event": "codebuddy.spawn", "argv": _safe_argv(command)})
         try:
             self._process = subprocess.Popen(

@@ -1,0 +1,488 @@
+"""End-to-end tests for Hermes Phase B verification loop, 2-round stop-loss, and holdout guards."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from olympus.core.contracts import WorkerSpec
+from olympus.core.store import RunStore
+from olympus.core.verification_contracts import (
+    FastCheckSpec,
+    HoldoutCase,
+    LaunchCard,
+    UnavailableDependency,
+    project_verification_summary,
+)
+from olympus.harness.driver import (
+    ActiveTurnHandle,
+    DriverRegistry,
+    DriverTurnRequest,
+    ExecutionDriversConfig,
+    TurnOutcome,
+)
+from olympus.providers.types import LLMResponse, MockLLMProvider, ToolCall, UsageStats
+from olympus.session.hermes import (
+    HermesConfig,
+    HermesService,
+    extract_hermes_escalation_draft,
+)
+from olympus.session.worker_orchestrator import WorkerOrchestrator, WorkerOrchestratorConfig
+
+
+class _RecordingDriver:
+    """Fake external AgentDriver recording requests and executing scripted behavior."""
+
+    def __init__(
+        self,
+        name: str,
+        handler: Callable[[DriverTurnRequest], TurnOutcome],
+    ) -> None:
+        self.name = name
+        self._handler = handler
+        self.requests: list[DriverTurnRequest] = []
+
+    def run_turn(
+        self,
+        request: DriverTurnRequest,
+        *,
+        on_event: Any = None,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+    ) -> TurnOutcome:
+        self.requests.append(request)
+        return self._handler(request)
+
+
+def _init_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@olympus.local"], cwd=path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=path, check=True)
+    (path / "app.py").write_text("def discount(total):\n    return 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True)
+    return path
+
+
+def test_hermes_phase_b_full_loop_stop_loss_unlock_and_projection(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "coupon-shop")
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "state" / "olympus.db")
+
+    builder_driver = _RecordingDriver(
+        "builder_ext",
+        lambda req: (
+            (req.workspace_path / "app.py").write_text(
+                "def discount(total):\n    return 20 if total >= 100 else 0\n",
+                encoding="utf-8",
+            ),
+            TurnOutcome(
+                completed=True,
+                stop_reason="end_turn",
+                final_content="Implemented coupon discount.",
+                steps_taken=1,
+                total_input_tokens=100,
+                total_output_tokens=40,
+                driver_name="builder_ext",
+            ),
+        )[1],
+    )
+
+    verifier_calls = {"count": 0}
+
+    def _verifier_handler(req: DriverTurnRequest) -> TurnOutcome:
+        verifier_calls["count"] += 1
+        call_no = verifier_calls["count"]
+        # Extract artifacts_dir from user prompt JSON to write a real evidence artifact.
+        marker = "--- Verification Context (JSON) ---\n"
+        end_marker = "\n\n--- Required Final Output JSON Shape ---"
+        ctx = json.loads(req.user_prompt.split(marker, 1)[1].split(end_marker, 1)[0])
+        art_dir = Path(ctx["artifacts_dir"])
+        art_dir.mkdir(parents=True, exist_ok=True)
+        shot = art_dir / f"round_{call_no}.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nshot")
+
+        if call_no <= 2:
+            payload = {
+                "summary": f"Round {call_no}: concurrent double-submit still fails.",
+                "items": [
+                    {
+                        "item_id": "crit-conc",
+                        "source": "acceptance_spec",
+                        "title": "Concurrent coupon redemption",
+                        "status": "failed",
+                        "evidence_ref": str(shot.resolve()),
+                        "observed": "Two simultaneous requests both succeeded.",
+                    }
+                ],
+                "findings": [
+                    {
+                        "severity": "blocking",
+                        "title": "Race condition allows double coupon redemption",
+                        "description": "Missing atomic lock on coupon redemption.",
+                        "repro_steps": ["Send two concurrent POST /redeem calls."],
+                        "remediation_hint": "Use atomic UPDATE ... WHERE used=0.",
+                        "evidence_ref": str(shot.resolve()),
+                    }
+                ],
+                "artifact_paths": [str(shot.resolve())],
+                "unverified_dependencies": ["wechat_pay"],
+            }
+        else:
+            payload = {
+                "summary": "Round 3 (human unlocked): all checks green; WeChat Pay unverified.",
+                "items": [
+                    {
+                        "item_id": "crit-conc",
+                        "source": "acceptance_spec",
+                        "title": "Concurrent coupon redemption",
+                        "status": "passed",
+                        "evidence_ref": str(shot.resolve()),
+                        "observed": "Exactly 1 of 2 concurrent requests succeeded.",
+                    },
+                    {
+                        "item_id": "crit-pay",
+                        "source": "acceptance_spec",
+                        "title": "Live WeChat charge",
+                        "status": "passed",
+                        "evidence_ref": str(shot.resolve()),
+                        "external_dep_name": "wechat_pay",
+                    },
+                ],
+                "findings": [
+                    {
+                        "severity": "advisory",
+                        "title": "Consider adding rate limit header",
+                        "description": "Nice-to-have polish.",
+                    }
+                ],
+                "artifact_paths": [str(shot.resolve())],
+                "unverified_dependencies": [],
+            }
+        return TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content=f"```json\n{json.dumps(payload)}\n```",
+            steps_taken=1,
+            total_input_tokens=80,
+            total_output_tokens=60,
+            driver_name="verifier_ext",
+        )
+
+    verifier_driver = _RecordingDriver("verifier_ext", _verifier_handler)
+    registry = DriverRegistry(
+        factories={
+            "builder_ext": lambda: builder_driver,
+            "verifier_ext": lambda: verifier_driver,
+        }
+    )
+    exec_drivers = ExecutionDriversConfig(
+        stage_driver="builder_ext",
+        worker_driver="builder_ext",
+        reviewer_driver="verifier_ext",
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="coupon-shop",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(
+            use_bwrap_probe=False,
+        ),
+    )
+
+    # Seed LaunchCard & one active out-of-repo holdout case.
+    card = LaunchCard(
+        project_slug="coupon-shop",
+        app_kind="api",
+        fast_check_commands=[
+            FastCheckSpec(
+                name="py-compile",
+                command="python3 -m py_compile app.py",
+                category="lint",
+            )
+        ],
+        unavailable_external_deps=[
+            UnavailableDependency(name="wechat_pay", reason="No sandbox merchant key")
+        ],
+        require_os_holdout_isolation_for_full=False,
+    )
+    orch.holdout_vault.save_launch_card(card)
+    seed_case = HoldoutCase(
+        case_id="discount-100",
+        title="Existing 100-20 discount math holds",
+        domain="billing",
+        kind="command",
+        command="python3 -c 'import app; assert app.discount(100) == 20'",
+    )
+    seed_prop = orch.holdout_vault.propose_mutation(
+        action="add",
+        case_id=seed_case.case_id,
+        rationale="Seed baseline holdout",
+        proposed_case=seed_case,
+    )
+    orch.holdout_vault.approve_and_apply_proposal(
+        seed_prop.proposal_id,
+        expected_proposal_hash=seed_prop.content_hash,
+    )
+
+    thread_id = "hermes-thread-1"
+
+    # 1. High-risk ('full') AcceptanceSpec cannot auto-freeze without user confirmation.
+    draft_spec = orch.prepare_acceptance_spec(
+        thread_id,
+        task_summary="Add 100-20 coupon discount with concurrent checkout protection",
+        freeze=True,
+        frozen_by="hermes_low_risk_auto",
+    )
+    assert draft_spec["frozen"] is False
+    assert draft_spec["needs_user_confirmation"] is True
+    assert draft_spec["risk_tier"] == "full"
+
+    frozen_spec = orch.prepare_acceptance_spec(
+        thread_id,
+        task_summary="Add 100-20 coupon discount with concurrent checkout protection",
+        freeze=True,
+        frozen_by="user",
+    )
+    assert frozen_spec["frozen"] is True
+    spec_hash = frozen_spec["spec_hash"]
+
+    # 2. Spawn builder worker: must strip OLYMPUS_HOME, mask holdout vault, inject read-only spec.
+    worker = orch.spawn_worker(
+        WorkerSpec(
+            title="Implement coupon discount",
+            prompt="Implement discount(total) returning 20 when total >= 100.",
+            worker_role="builder",
+            write_scope=["app.py"],
+            acceptance_spec_hash=spec_hash,
+        ),
+        thread_id=thread_id,
+    )
+    settled = orch.check_workers(thread_id=thread_id, wait=True, wait_for="all")
+    assert settled[0].status == "completed"
+    assert len(builder_driver.requests) == 1
+    b_req = builder_driver.requests[0]
+    assert b_req.strip_olympus_home is True
+    assert str(orch.holdout_vault.root.resolve()) in b_req.masked_host_paths
+    assert spec_hash in b_req.system_prompt
+    assert "discount-100" not in b_req.system_prompt  # Holdout case never leaked to builder!
+
+    # 3. Local fast check passes on builder worktree.
+    fast_report = orch.run_local_fast_checks(thread_id, worker_id=worker.worker_id)
+    assert fast_report.passed is True
+
+    # 4. Round 1 independent verification -> fails with red card (uses reviewer driver slot!).
+    r1 = orch.run_independent_verification(
+        thread_id,
+        worker_id=worker.worker_id,
+        acceptance_spec_hash=spec_hash,
+    )
+    assert r1["round_index"] == 1
+    assert r1["verdict"] == "fail"
+    assert r1["stop_loss_triggered"] is False
+    assert r1["receipt"]["holdout_passed"] == 1
+    assert r1["receipt"]["holdout_total"] == 1
+    assert len(verifier_driver.requests) == 1
+    assert verifier_driver.requests[0].masked_host_paths == []
+    assert verifier_driver.requests[0].read_only is True
+
+    # 5. Round 2 independent verification -> still fails -> 2-ROUND STOP-LOSS TRIPS!
+    r2 = orch.run_independent_verification(
+        thread_id,
+        worker_id=worker.worker_id,
+        acceptance_spec_hash=spec_hash,
+    )
+    assert r2["round_index"] == 2
+    assert r2["verdict"] == "fail"
+    assert r2["stop_loss_triggered"] is True
+    assert r2["escalation_draft"] is not None
+    assert r2["escalation_draft"]["pause_kind"] == "verification_stop_loss"
+    assert r2["escalation_draft"]["risk_tier"] == "high"
+
+    # 6. Round 3 is deterministically blocked until human unlocks an extra round.
+    r3_blocked = orch.run_independent_verification(thread_id, worker_id=worker.worker_id)
+    assert r3_blocked["blocked_by_stop_loss"] is True
+    assert verifier_calls["count"] == 2  # Did not spend a 3rd verifier LLM call!
+
+    # 7. Human unlocks 1 extra round -> Round 3 passes with honest unverified WeChat Pay.
+    orch.unlock_extra_verification_round(thread_id, extra_rounds=1)
+    r3 = orch.run_independent_verification(
+        thread_id,
+        worker_id=worker.worker_id,
+        acceptance_spec_hash=spec_hash,
+    )
+    assert r3["round_index"] == 3
+    assert r3["verdict"] == "pass"
+    assert "wechat_pay" in r3["receipt"]["unverified_dependencies"]
+    assert Path(r3["receipt_path"]).is_file()
+
+    # 8. Phase B+ read-only SQLite event projection folds every milestone accurately.
+    run_id = orch._ensure_backing_run(thread_id)
+    raw_events = store.list_events(run_id)
+    event_dicts = [
+        {"event_type": e.event_type, "payload": e.payload}
+        for e in raw_events
+    ]
+    proj = project_verification_summary(event_dicts)
+    assert proj.spec_hash == spec_hash
+    assert proj.fast_check_passed is True
+    assert proj.current_round == 3
+    assert proj.verdict == "pass"
+    assert proj.holdout_passed == 1
+    assert proj.holdout_total == 1
+    assert proj.latest_receipt_hash == r3["receipt"]["content_hash"]
+
+    # 9. Out-of-band holdout tamper hard-blocks promote_worker_changes!
+    case_file = orch.holdout_vault.cases_dir / "discount-100.yaml"
+    original_yaml = case_file.read_text(encoding="utf-8")
+    case_file.write_text(
+        original_yaml.replace("Existing 100-20", "Tampered 100-20"),
+        encoding="utf-8",
+    )
+    rejected_promo = orch.promote_worker_changes(worker.worker_id, thread_id=thread_id)
+    assert rejected_promo.promoted is False
+    assert rejected_promo.diff_gate_passed is False
+    assert "P0 holdout tamper detected" in rejected_promo.rejection_reason
+    # Restore intact vault and promote cleanly.
+    case_file.write_text(original_yaml, encoding="utf-8")
+    ok_promo = orch.promote_worker_changes(worker.worker_id, thread_id=thread_id)
+    assert ok_promo.promoted is True
+    orch.shutdown()
+
+
+def test_hermes_service_surfaces_stop_loss_and_holdout_unlock_via_zeus_protocol(
+    tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(tmp_path / "shop-zeus")
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "state" / "olympus.db")
+
+    failing_verifier = _RecordingDriver(
+        "verifier_ext",
+        lambda _req: TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content=json.dumps(
+                {
+                    "summary": "Still broken",
+                    "items": [],
+                    "findings": [
+                        {
+                            "severity": "blocking",
+                            "title": "Crash on checkout",
+                            "description": "500 error",
+                            "repro_steps": ["POST /checkout"],
+                        }
+                    ],
+                }
+            ),
+            steps_taken=1,
+            driver_name="verifier_ext",
+        ),
+    )
+    registry = DriverRegistry(factories={"verifier_ext": lambda: failing_verifier})
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="verifier_ext",
+            worker_driver="verifier_ext",
+            reviewer_driver="verifier_ext",
+        ),
+        driver_registry=registry,
+        project_slug="shop-zeus",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    orch.holdout_vault.save_launch_card(
+        LaunchCard(project_slug="shop-zeus", require_os_holdout_isolation_for_full=False)
+    )
+    # Seed 1 holdout case so we can test human-gated mutation proposal too.
+    seed_prop = orch.holdout_vault.propose_mutation(
+        action="add",
+        case_id="old-rule",
+        rationale="Baseline rule",
+        proposed_case=HoldoutCase(
+            case_id="old-rule",
+            title="Old checkout rule",
+            domain="core",
+            command="true",
+        ),
+    )
+    orch.holdout_vault.approve_and_apply_proposal(
+        seed_prop.proposal_id,
+        expected_proposal_hash=seed_prop.content_hash,
+    )
+
+    # Script Hermes LLM to call propose_holdout_case(update) and reply WITHOUT [ESCALATION] tag.
+    provider = MockLLMProvider(
+        responses=[
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-1",
+                        name="propose_holdout_case",
+                        arguments={
+                            "action": "update",
+                            "case_id": "old-rule",
+                            "title": "New checkout rule",
+                            "command": "true",
+                            "rationale": "Business changed rule",
+                        },
+                    )
+                ],
+                usage=UsageStats(input_tokens=20, output_tokens=10),
+            ),
+            LLMResponse(
+                content="Submitted holdout update proposal for human review.",
+                tool_calls=[],
+                usage=UsageStats(input_tokens=20, output_tokens=10),
+            ),
+            LLMResponse(
+                content="Applied approved holdout update.",
+                tool_calls=[],
+                usage=UsageStats(input_tokens=20, output_tokens=10),
+            ),
+        ]
+    )
+    service = HermesService(
+        store=store,
+        provider=provider,
+        config=HermesConfig(
+            workspace_root=repo,
+            enable_worker_orchestration=True,
+            project_slug="shop-zeus",
+            olympus_home=olympus_home,
+        ),
+        worker_orchestrator=orch,
+    )
+    thread = service.get_or_create_thread(workspace_root=repo)
+    turn, _ = service.send_message("Update old checkout rule holdout", thread_id=thread.thread_id)
+    # Deterministic guard appends [ESCALATION] even though Hermes LLM omitted it!
+    assert "[ESCALATION]" in turn.assistant_message.content
+    draft = extract_hermes_escalation_draft(store, turn)
+    assert draft is not None
+    assert draft["pause_kind"] == "holdout_mutation_approval"
+    assert draft["risk_tier"] == "high"
+    # Holdout case is still unchanged prior to human approval.
+    assert orch.holdout_vault.get_holdout_case("old-rule").title == "Old checkout rule"  # type: ignore[union-attr]
+
+    # Zeus delivers human approval ruling -> unlocks and updates holdout vault!
+    status, _resume_turn = service.apply_escalation_ruling(
+        thread_id=thread.thread_id,
+        expected_artifact_hash=draft["artifact_hash"],
+        selected_option_id="approve_holdout_mutation",
+        ruling_message="Approved business rule change.",
+    )
+    assert status == "applied"
+    assert orch.holdout_vault.get_holdout_case("old-rule").title == "New checkout rule"  # type: ignore[union-attr]
+    orch.shutdown()

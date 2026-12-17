@@ -9,6 +9,7 @@ All actual coding/shell turns run strictly via external ``AgentDriver`` harnesse
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -16,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from olympus.core.contracts import (
     BudgetPolicy,
@@ -28,8 +29,30 @@ from olympus.core.contracts import (
     new_id,
     utc_now,
 )
+from olympus.core.provisioning_rules import validate_project_slug
 from olympus.core.scope_paths import normalize_scope_path, scopes_overlap
 from olympus.core.store import RunStore
+from olympus.core.verification_contracts import (
+    MAX_VERIFICATION_ROUNDS,
+    VERIFICATION_EVENT_FAST_CHECK_COMPLETED,
+    VERIFICATION_EVENT_HOLDOUT_PROPOSED,
+    VERIFICATION_EVENT_HOLDOUT_UPDATED,
+    VERIFICATION_EVENT_ROUND_COMPLETED,
+    VERIFICATION_EVENT_ROUND_STARTED,
+    VERIFICATION_EVENT_SCHEMA_VERSION,
+    VERIFICATION_EVENT_SPEC_FROZEN,
+    VERIFICATION_EVENT_STOP_LOSS_ESCALATED,
+    AcceptanceCriterion,
+    AcceptanceSpec,
+    FastCheckSpec,
+    HoldoutCase,
+    HoldoutKind,
+    HoldoutMutationAction,
+    LocalFastCheckReport,
+    VerificationRiskTier,
+    infer_verification_risk_tier,
+    select_pilot_checklist,
+)
 from olympus.harness.diff_gate import run_diff_gate
 from olympus.harness.driver import (
     ActiveTurnHandle,
@@ -40,6 +63,27 @@ from olympus.harness.driver import (
     TurnOutcome,
     default_driver_factories,
     resolve_driver_spec,
+)
+from olympus.harness.holdout_isolation import (
+    HoldoutIsolationError,
+    build_holdout_isolation_plan,
+    collect_mask_targets,
+)
+from olympus.harness.holdout_vault import (
+    HoldoutGovernanceError,
+    HoldoutIntegrityError,
+    HoldoutVault,
+)
+from olympus.harness.verification_runner import (
+    build_holdout_mutation_escalation_draft,
+    build_stop_loss_escalation_draft,
+    build_verifier_prompts,
+    parse_verifier_receipt_output,
+    run_deterministic_holdout_commands,
+    select_holdout_cases_for_tier,
+)
+from olympus.harness.verification_runner import (
+    run_local_fast_checks as execute_local_fast_checks,
 )
 from olympus.harness.worktree import (
     SandboxBaseline,
@@ -90,6 +134,9 @@ class WorkerOrchestratorConfig:
     cleanup_sandbox_on_cancel: bool = True
     sandbox_root: Path | None = None
     artifacts_root: Path | None = None
+    enable_holdout_isolation: bool = True
+    bwrap_bin_override: str | None = None
+    use_bwrap_probe: bool = True
 
     def clamped_concurrency(self) -> int:
         return max(1, min(self.max_concurrent_workers, 6))
@@ -178,6 +225,19 @@ def _normalize_worker_scope(
     return normalized
 
 
+def _derive_project_slug(workspace_root: Path, explicit_slug: str | None) -> str:
+    if explicit_slug and explicit_slug.strip():
+        return validate_project_slug(explicit_slug.strip())
+    raw = re.sub(r"[^a-z0-9-]+", "-", workspace_root.name.lower()).strip("-")
+    candidate = raw[:48] or "project"
+    if not candidate[0].isalnum():
+        candidate = f"p-{candidate}"
+    try:
+        return validate_project_slug(candidate)
+    except Exception:  # noqa: BLE001
+        return "project"
+
+
 class WorkerOrchestrator:
     """Deterministic control plane managing external AgentDriver workers for Hermes."""
 
@@ -193,6 +253,8 @@ class WorkerOrchestrator:
         nyx_skills_dir: Path | None = None,
         config: WorkerOrchestratorConfig | None = None,
         on_worker_event: Callable[[str, dict[str, Any]], None] | None = None,
+        project_slug: str | None = None,
+        olympus_home: Path | str | None = None,
     ) -> None:
         self.store = store
         self.workspace_root = workspace_root.resolve()
@@ -203,6 +265,8 @@ class WorkerOrchestrator:
         self.nyx_skills_dir = nyx_skills_dir.resolve() if nyx_skills_dir is not None else None
         self.config = config or WorkerOrchestratorConfig()
         self._on_worker_event = on_worker_event
+        self.project_slug = _derive_project_slug(self.workspace_root, project_slug)
+        self.holdout_vault = HoldoutVault(self.project_slug, olympus_home=olympus_home)
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -210,6 +274,11 @@ class WorkerOrchestrator:
         self._active: dict[str, _LiveWorker] = {}
         self._retained: dict[str, tuple[SandboxHandle, SandboxBaseline]] = {}
         self._thread_runs: dict[str, str] = {}
+        self._thread_specs: dict[str, AcceptanceSpec] = {}
+        self._thread_verification_rounds: dict[str, int] = {}
+        self._thread_extra_rounds: dict[str, int] = {}
+        self._thread_escalation_drafts: dict[str, dict[str, Any]] = {}
+        self._worker_vault_baselines: dict[str, str] = {}
         self._pool = ThreadPoolExecutor(
             max_workers=self.config.clamped_concurrency(),
             thread_name_prefix="hermes-worker",
@@ -544,6 +613,57 @@ class WorkerOrchestrator:
                 loaded_skills=loaded_skills,
                 next_depth=next_depth,
             )
+            masked_host_paths: list[str] = []
+            strip_olympus_home = False
+            if spec.worker_role != "verifier":
+                strip_olympus_home = True
+                if spec.acceptance_spec_hash:
+                    frozen_spec = self._resolve_acceptance_spec(
+                        thread_id, spec.acceptance_spec_hash
+                    )
+                    if frozen_spec is not None:
+                        criteria_lines = "\n".join(
+                            f"- [{c.criterion_id}] {c.title}: {c.description}"
+                            for c in frozen_spec.criteria
+                        )
+                        system_prompt += (
+                            "\n\n--- Frozen Acceptance Spec (Read-Only) ---\n"
+                            f"spec_hash={frozen_spec.content_hash} "
+                            f"risk_tier={frozen_spec.risk_tier}\n"
+                            f"{criteria_lines}"
+                        )
+                if self.config.enable_holdout_isolation and self.holdout_vault.root.is_dir():
+                    try:
+                        baseline_hash = self.holdout_vault.snapshot_integrity_hash()
+                        self._worker_vault_baselines[worker_id] = baseline_hash
+                        active_spec = self._thread_specs.get(thread_id)
+                        tier: VerificationRiskTier = (
+                            active_spec.risk_tier if active_spec is not None else "standard"
+                        )
+                        card = self.holdout_vault.load_launch_card()
+                        require_os_full = (
+                            card.require_os_holdout_isolation_for_full
+                            if card is not None
+                            else True
+                        )
+                        iso_plan = build_holdout_isolation_plan(
+                            self.holdout_vault.root,
+                            risk_tier=tier,
+                            require_os_isolation_for_full=require_os_full,
+                            bwrap_bin_override=self.config.bwrap_bin_override,
+                            use_probe=self.config.use_bwrap_probe,
+                        )
+                        masked_host_paths = list(iso_plan.masked_paths)
+                    except (HoldoutIsolationError, HoldoutIntegrityError) as exc:
+                        self._active.pop(worker_id, None)
+                        timer.cancel()
+                        self.store.settle_llm_call(
+                            target_run_id,
+                            actor=worker_actor,
+                            cancelled=True,
+                        )
+                        raise WorkerGuardrailError(str(exc)) from exc
+
             trace_dir = self._artifacts_dir(worker_id)
             trace_dir.mkdir(parents=True, exist_ok=True)
             turn_request = DriverTurnRequest(
@@ -563,6 +683,8 @@ class WorkerOrchestrator:
                 pi_provider=self.execution_drivers.pi_provider,
                 thinking_level=self.execution_drivers.thinking_level,
                 context_window=self.execution_drivers.context_window,
+                masked_host_paths=masked_host_paths,
+                strip_olympus_home=strip_olympus_home,
                 isolation_profile="hermetic",
             )
 
@@ -972,13 +1094,53 @@ class WorkerOrchestrator:
                     else strict_scope
                 )
 
-            # Stage 1: Deterministic DiffGate scope verification
+            # Stage 0: Verify out-of-repo holdout vault was not tampered with during builder turn.
+            expected_vault_hash = self._worker_vault_baselines.get(worker_id)
+            if expected_vault_hash is not None:
+                intact, integrity_detail = self.holdout_vault.verify_integrity(expected_vault_hash)
+                if not intact:
+                    receipt = PromotionReceipt(
+                        worker_id=worker_id,
+                        promoted=False,
+                        dry_run=dry_run,
+                        base_commit=record.base_commit,
+                        diff_patch_path=record.diff_patch_path,
+                        diff_stat=record.diff_stat,
+                        diff_gate_passed=False,
+                        rejection_reason=integrity_detail,
+                        remediation_hint=(
+                            "Out-of-repo holdout vault integrity check failed. "
+                            "Do NOT promote changes; inspect tampering and restore holdout vault."
+                        ),
+                        acceptance_spec_hash=record.acceptance_spec_hash,
+                        verification_round=record.verification_round,
+                    )
+                    self._emit_event(
+                        record.run_id,
+                        event_type="hermes.worker_promotion_rejected",
+                        actor="hermes",
+                        payload={
+                            "worker_id": worker_id,
+                            "reason": receipt.rejection_reason,
+                            "changed_files": [],
+                        },
+                    )
+                    return receipt
+
+            # Stage 1: Deterministic DiffGate scope verification (including symlink escape check)
+            forbidden_abs = (
+                collect_mask_targets(self.holdout_vault.root)
+                if self.holdout_vault.root.is_dir()
+                else ()
+            )
             gate = run_diff_gate(
                 sandbox,
                 baseline,
                 allowed_write_scope=eff_scope,
                 forbidden_globs=eff_forbidden,
                 strict_scope=eff_strict,
+                forbidden_abs_paths=forbidden_abs,
+                check_escaping_symlinks=True,
             )
             if gate.rejected:
                 receipt = PromotionReceipt(
@@ -1095,6 +1257,610 @@ class WorkerOrchestrator:
                         self._retained.pop(worker_id, None)
 
             return receipt
+
+    def _resolve_acceptance_spec(
+        self, thread_id: str, spec_hash: str | None
+    ) -> AcceptanceSpec | None:
+        cached = self._thread_specs.get(thread_id)
+        if cached is not None and (spec_hash is None or cached.content_hash == spec_hash):
+            return cached
+        if spec_hash:
+            return self.holdout_vault.load_acceptance_spec(spec_hash)
+        return cached
+
+    def _compute_budget_ratio(self, thread_id: str) -> float | None:
+        summary = self.budget_summary(thread_id)
+        if not summary:
+            return None
+        ratios: list[float] = []
+        max_calls = int(summary.get("max_llm_calls") or 0)
+        if max_calls > 0:
+            used_calls = int(summary.get("llm_calls_used") or 0) + int(
+                summary.get("llm_calls_reserved") or 0
+            )
+            ratios.append(used_calls / max_calls)
+        max_tokens = int(summary.get("max_total_tokens") or 0)
+        if max_tokens > 0:
+            ratios.append(int(summary.get("total_tokens") or 0) / max_tokens)
+        if not ratios:
+            return None
+        return round(min(1.0, max(0.0, max(ratios))), 4)
+
+    def unlock_extra_verification_round(self, thread_id: str, *, extra_rounds: int = 1) -> int:
+        """Grant explicit human-approved extra verification round(s) after 2-round stop-loss."""
+        with self._lock:
+            self._thread_extra_rounds[thread_id] = self._thread_extra_rounds.get(
+                thread_id, 0
+            ) + max(1, extra_rounds)
+            self._thread_escalation_drafts.pop(thread_id, None)
+            return MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds[thread_id]
+
+    def pop_pending_escalation_draft(self, thread_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._thread_escalation_drafts.pop(thread_id, None)
+
+    def peek_pending_escalation_draft(self, thread_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            draft = self._thread_escalation_drafts.get(thread_id)
+            return dict(draft) if draft is not None else None
+
+    def prepare_acceptance_spec(
+        self,
+        thread_id: str,
+        *,
+        task_summary: str,
+        risk_tier: VerificationRiskTier | None = None,
+        changed_paths: Sequence[str] = (),
+        custom_criteria: Sequence[Mapping[str, Any]] = (),
+        freeze: bool = False,
+        frozen_by: str = "hermes_low_risk_auto",
+    ) -> dict[str, Any]:
+        """Select 3-5 Pilot Checklist items and optionally freeze an AcceptanceSpec."""
+        self.holdout_vault.ensure_layout()
+        resolved_tier = risk_tier or infer_verification_risk_tier(task_summary, changed_paths)
+        pilot_items = select_pilot_checklist(
+            task_summary,
+            risk_tier=resolved_tier,
+            changed_paths=changed_paths,
+        )
+        criteria: list[AcceptanceCriterion] = [
+            AcceptanceCriterion(
+                title=item.title,
+                description=item.check_prompt,
+                category=item.category,
+                pilot_item_id=item.item_id,
+            )
+            for item in pilot_items
+        ]
+        for raw in custom_criteria:
+            title = str(raw.get("title") or "").strip()
+            desc = str(raw.get("description") or title).strip()
+            if not title:
+                continue
+            criteria.append(
+                AcceptanceCriterion(
+                    title=title,
+                    description=desc,
+                    category="custom",
+                    must_verify=bool(raw.get("must_verify", True)),
+                    external_dep_name=(
+                        str(raw["external_dep_name"]).strip()
+                        if raw.get("external_dep_name")
+                        else None
+                    ),
+                )
+            )
+
+        if not freeze:
+            return {
+                "frozen": False,
+                "needs_user_confirmation": resolved_tier == "full",
+                "risk_tier": resolved_tier,
+                "pilot_checklist_items": [i.model_dump(mode="json") for i in pilot_items],
+                "proposed_criteria": [c.model_dump(mode="json") for c in criteria],
+                "note": (
+                    "Present these 3-5 pitfall checks to the user for quick confirmation before "
+                    "freezing on high-risk tasks."
+                    if resolved_tier == "full"
+                    else "Call prepare_acceptance_spec with freeze=true to lock this spec."
+                ),
+            }
+
+        effective_frozen_by: Literal["user", "hermes_low_risk_auto"] = (
+            "user" if frozen_by == "user" else "hermes_low_risk_auto"
+        )
+        if resolved_tier == "full" and effective_frozen_by != "user":
+            return {
+                "frozen": False,
+                "needs_user_confirmation": True,
+                "risk_tier": resolved_tier,
+                "pilot_checklist_items": [i.model_dump(mode="json") for i in pilot_items],
+                "proposed_criteria": [c.model_dump(mode="json") for c in criteria],
+                "note": (
+                    "High-risk ('full') tasks require user confirmation (frozen_by='user') "
+                    "before freezing the AcceptanceSpec."
+                ),
+            }
+
+        spec = AcceptanceSpec(
+            project_slug=self.project_slug,
+            task_summary=task_summary,
+            risk_tier=resolved_tier,
+            criteria=criteria,
+            pilot_checklist_ids=[i.item_id for i in pilot_items],
+            frozen_by=effective_frozen_by,
+        )
+        spec_path = self.holdout_vault.save_acceptance_spec(spec)
+        with self._lock:
+            self._thread_specs[thread_id] = spec
+        run_id = self._ensure_backing_run(thread_id)
+        self._emit_event(
+            run_id,
+            event_type=VERIFICATION_EVENT_SPEC_FROZEN,
+            actor="hermes",
+            payload={
+                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                "thread_id": thread_id,
+                "spec_id": spec.spec_id,
+                "spec_hash": spec.content_hash,
+                "spec_path": str(spec_path),
+                "risk_tier": spec.risk_tier,
+                "total_criteria": len(spec.criteria),
+                "pilot_checklist_ids": list(spec.pilot_checklist_ids),
+                "frozen_by": spec.frozen_by,
+            },
+        )
+        return {
+            "frozen": True,
+            "spec_hash": spec.content_hash,
+            "spec_path": str(spec_path),
+            "acceptance_spec": spec.model_dump(mode="json"),
+        }
+
+    def run_local_fast_checks(
+        self,
+        thread_id: str,
+        *,
+        worker_id: str | None = None,
+        extra_checks: Sequence[FastCheckSpec] = (),
+    ) -> LocalFastCheckReport:
+        """Run left-shifted local fast checks on a candidate worktree or main workspace."""
+        target_ws = self.workspace_root
+        if worker_id:
+            record = self.store.get_hermes_worker(worker_id)
+            if record is None or record.thread_id != thread_id:
+                raise WorkerGuardrailError(f"Unknown worker_id '{worker_id}' for thread.")
+            sandbox, _ = self._resolve_sandbox_and_baseline(record)
+            target_ws = sandbox.workspace_path
+
+        card = self.holdout_vault.load_launch_card()
+        report = execute_local_fast_checks(
+            target_ws,
+            launch_card=card,
+            extra_checks=extra_checks,
+            env_root=self.workspace_root,
+        )
+        run_id = self._ensure_backing_run(thread_id)
+        current_round = self._thread_verification_rounds.get(thread_id, 0)
+        self._emit_event(
+            run_id,
+            event_type=VERIFICATION_EVENT_FAST_CHECK_COMPLETED,
+            actor="hermes",
+            payload={
+                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                "thread_id": thread_id,
+                "worker_id": worker_id,
+                "round": current_round,
+                "passed": report.passed,
+                "duration_ms": report.total_duration_ms,
+                "failed_count": sum(1 for c in report.checks if not c.passed),
+                "remediation_hints": [
+                    c.remediation_hint for c in report.checks if not c.passed and c.remediation_hint
+                ],
+            },
+        )
+        return report
+
+    def run_independent_verification(
+        self,
+        thread_id: str,
+        *,
+        worker_id: str | None = None,
+        risk_tier: VerificationRiskTier | None = None,
+        focus_domains: Sequence[str] = (),
+        acceptance_spec_hash: str | None = None,
+        driver: str | None = None,
+        model: str | None = None,
+        timeout_s: int = 600,
+    ) -> dict[str, Any]:
+        """Run fresh-context independent verification with deterministic 2-round stop-loss."""
+        if self._closed:
+            raise WorkerGuardrailError("WorkerOrchestrator has been shut down.")
+
+        self.holdout_vault.ensure_layout()
+        run_id = self._ensure_backing_run(thread_id)
+
+        with self._lock:
+            used_rounds = self._thread_verification_rounds.get(thread_id, 0)
+            max_allowed = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
+            if used_rounds >= max_allowed:
+                existing_draft = self._thread_escalation_drafts.get(thread_id)
+                return {
+                    "blocked_by_stop_loss": True,
+                    "stop_loss_triggered": True,
+                    "round_index": used_rounds,
+                    "max_rounds": max_allowed,
+                    "verdict": "fail",
+                    "error": (
+                        f"Independent verification stop-loss cap reached "
+                        f"({used_rounds}/{max_allowed} rounds). Escalate to Zeus/user "
+                        "before spending more verification budget."
+                    ),
+                    "escalation_draft": existing_draft,
+                }
+            next_round = used_rounds + 1
+            self._thread_verification_rounds[thread_id] = next_round
+
+        target_ws = self.workspace_root
+        changed_files: list[str] = []
+        if worker_id:
+            record = self.store.get_hermes_worker(worker_id)
+            if record is None or record.thread_id != thread_id:
+                raise WorkerGuardrailError(f"Unknown worker_id '{worker_id}' for thread.")
+            sandbox, _ = self._resolve_sandbox_and_baseline(record)
+            target_ws = sandbox.workspace_path
+            changed_files = list(record.changed_files)
+
+        spec = self._resolve_acceptance_spec(thread_id, acceptance_spec_hash)
+        resolved_tier: VerificationRiskTier = (
+            risk_tier or (spec.risk_tier if spec is not None else "standard")
+        )
+        card = self.holdout_vault.load_launch_card()
+        require_os_full = (
+            card.require_os_holdout_isolation_for_full if card is not None else True
+        )
+        try:
+            iso_plan = build_holdout_isolation_plan(
+                self.holdout_vault.root,
+                risk_tier=resolved_tier,
+                require_os_isolation_for_full=require_os_full,
+                bwrap_bin_override=self.config.bwrap_bin_override,
+                use_probe=self.config.use_bwrap_probe,
+            )
+        except HoldoutIsolationError as exc:
+            raise WorkerGuardrailError(str(exc)) from exc
+
+        manifest = self.holdout_vault.compute_live_manifest()
+        all_holdout = self.holdout_vault.list_holdout_cases(active_only=True)
+        selected_holdout = select_holdout_cases_for_tier(
+            all_holdout,
+            risk_tier=resolved_tier,
+            focus_domains=focus_domains,
+        )
+        artifacts_dir = self.holdout_vault.run_artifacts_dir(run_id) / f"round_{next_round}"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+        verifier_spec = WorkerSpec(
+            title=f"Independent Verifier (round {next_round}/{max_allowed})",
+            prompt="independent verification",
+            worker_role="verifier",
+            workspace_isolation="shared",
+            read_only=True,
+            driver=driver,
+            model=model,
+            timeout_s=timeout_s,
+            acceptance_spec_hash=spec.content_hash if spec is not None else acceptance_spec_hash,
+            verification_round=next_round,
+        )
+        verifier_driver, resolved_model = self._resolve_driver(verifier_spec, run_id=run_id)
+
+        self._emit_event(
+            run_id,
+            event_type=VERIFICATION_EVENT_ROUND_STARTED,
+            actor="hermes",
+            payload={
+                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                "thread_id": thread_id,
+                "worker_id": worker_id,
+                "round": next_round,
+                "max_rounds": max_allowed,
+                "risk_tier": resolved_tier,
+                "verifier_driver": verifier_driver.name,
+                "verifier_model": resolved_model,
+                "holdout_count": len(selected_holdout),
+                "isolation_level": iso_plan.isolation_level,
+            },
+        )
+
+        started = time.monotonic()
+        det_items, det_findings, det_artifacts = run_deterministic_holdout_commands(
+            target_ws,
+            selected_holdout,
+            artifacts_dir=artifacts_dir,
+            env_root=self.workspace_root,
+        )
+        sys_prompt, usr_prompt = build_verifier_prompts(
+            project_slug=self.project_slug,
+            run_id=run_id,
+            round_index=next_round,
+            risk_tier=resolved_tier,
+            acceptance_spec=spec,
+            launch_card=card,
+            holdout_cases=selected_holdout,
+            artifacts_dir=artifacts_dir,
+            changed_files=changed_files,
+            deterministic_holdout_items=det_items,
+        )
+
+        verifier_actor = f"hermes_verifier:round_{next_round}"
+        self.store.reserve_llm_call(
+            run_id,
+            actor=verifier_actor,
+            purpose=f"independent_verification_round_{next_round}",
+        )
+        raw_output = ""
+        outcome: TurnOutcome | None = None
+        try:
+            turn_request = DriverTurnRequest(
+                workspace_path=target_ws,
+                env_root=self.workspace_root,
+                system_prompt=sys_prompt,
+                user_prompt=usr_prompt,
+                actor=verifier_actor,
+                task_id=f"verify-{run_id}-r{next_round}",
+                read_only=True,
+                strict_scope=True,
+                write_scope=[],
+                forbidden_globs=[],
+                trace_path=artifacts_dir / "verifier_trace.jsonl",
+                model=resolved_model,
+                pi_provider=self.execution_drivers.pi_provider,
+                thinking_level=self.execution_drivers.thinking_level,
+                context_window=self.execution_drivers.context_window,
+                masked_host_paths=[],
+                strip_olympus_home=False,
+            )
+            outcome = verifier_driver.run_turn(turn_request)
+            raw_output = outcome.final_content or ""
+            self.store.settle_llm_call(
+                run_id,
+                actor=verifier_actor,
+                input_tokens=outcome.total_input_tokens,
+                output_tokens=outcome.total_output_tokens,
+                cancelled=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.store.settle_llm_call(run_id, actor=verifier_actor, cancelled=True)
+            raw_output = ""
+            det_findings.append(
+                parse_verifier_receipt_output(
+                    "",
+                    run_id=run_id,
+                    project_slug=self.project_slug,
+                    round_index=min(next_round, MAX_VERIFICATION_ROUNDS),
+                    risk_tier=resolved_tier,
+                    acceptance_spec_hash=(
+                        spec.content_hash if spec is not None else acceptance_spec_hash
+                    ),
+                    holdout_manifest_hash=manifest.content_hash,
+                    isolation_level=iso_plan.isolation_level,
+                    verifier_driver=verifier_driver.name,
+                    verifier_model=resolved_model,
+                    unavailable_dep_names=(),
+                    artifacts_dir=artifacts_dir,
+                )[0].findings[0].model_copy(
+                    update={
+                        "title": f"Independent verifier driver execution failed: {exc}",
+                        "description": str(exc),
+                    }
+                )
+            )
+
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        unavail_names = (
+            [d.name for d in card.unavailable_external_deps] if card is not None else []
+        )
+        budget_ratio = self._compute_budget_ratio(thread_id)
+        receipt_round = min(next_round, MAX_VERIFICATION_ROUNDS)
+        receipt, warnings = parse_verifier_receipt_output(
+            raw_output,
+            run_id=run_id,
+            project_slug=self.project_slug,
+            round_index=receipt_round,
+            risk_tier=resolved_tier,
+            acceptance_spec_hash=spec.content_hash if spec is not None else acceptance_spec_hash,
+            holdout_manifest_hash=manifest.content_hash,
+            isolation_level=iso_plan.isolation_level,
+            verifier_driver=verifier_driver.name,
+            verifier_model=resolved_model,
+            unavailable_dep_names=unavail_names,
+            artifacts_dir=artifacts_dir,
+            deterministic_holdout_items=det_items,
+            deterministic_holdout_findings=det_findings,
+            deterministic_artifact_paths=det_artifacts,
+            duration_ms=elapsed_ms,
+            budget_ratio=budget_ratio,
+        )
+        receipt_path = self.holdout_vault.save_receipt(receipt)
+
+        self._emit_event(
+            run_id,
+            event_type=VERIFICATION_EVENT_ROUND_COMPLETED,
+            actor="hermes",
+            payload={
+                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                "thread_id": thread_id,
+                "worker_id": worker_id,
+                "round": next_round,
+                "max_rounds": max_allowed,
+                "verdict": receipt.verdict,
+                "blocking_count": len(receipt.blocking_findings),
+                "advisory_count": len(receipt.advisory_findings),
+                "unverified_count": len(receipt.unverified_items),
+                "holdout_passed": receipt.holdout_passed,
+                "holdout_total": receipt.holdout_total,
+                "artifact_paths": list(receipt.artifact_paths),
+                "receipt_path": str(receipt_path),
+                "receipt_hash": receipt.content_hash,
+                "duration_ms": elapsed_ms,
+                "budget_ratio": budget_ratio,
+            },
+        )
+
+        stop_loss_triggered = False
+        escalation_draft: dict[str, Any] | None = None
+        if receipt.verdict == "fail" and next_round >= max_allowed:
+            stop_loss_triggered = True
+            if self.active_worker_ids(thread_id=thread_id):
+                self.cancel_all_active(
+                    thread_id=thread_id,
+                    reason="Independent verification 2-round stop-loss triggered",
+                )
+            escalation_draft = build_stop_loss_escalation_draft(
+                receipt,
+                receipt_path=receipt_path,
+                acceptance_spec_hash=receipt.acceptance_spec_hash,
+            )
+            with self._lock:
+                self._thread_escalation_drafts[thread_id] = escalation_draft
+            self._emit_event(
+                run_id,
+                event_type=VERIFICATION_EVENT_STOP_LOSS_ESCALATED,
+                actor="hermes",
+                payload={
+                    "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                    "thread_id": thread_id,
+                    "round": next_round,
+                    "max_rounds": max_allowed,
+                    "escalation_id": None,
+                    "receipt_hash": receipt.content_hash,
+                    "blocking_summary": [f.title for f in receipt.blocking_findings[:5]],
+                    "artifact_paths": list(receipt.artifact_paths),
+                },
+            )
+
+        return {
+            "round_index": next_round,
+            "max_rounds": max_allowed,
+            "verdict": receipt.verdict,
+            "receipt": receipt.model_dump(mode="json"),
+            "receipt_path": str(receipt_path),
+            "warnings": warnings,
+            "stop_loss_triggered": stop_loss_triggered,
+            "escalation_draft": escalation_draft,
+        }
+
+    def propose_holdout_case(
+        self,
+        thread_id: str,
+        *,
+        action: HoldoutMutationAction,
+        case_id: str,
+        rationale: str,
+        title: str | None = None,
+        domain: str = "core",
+        kind: HoldoutKind = "command",
+        command: str | None = None,
+        steps: Sequence[str] = (),
+        expected_assertions: Sequence[str] = (),
+        tags: Sequence[str] = (),
+        auto_apply_if_allowed: bool = True,
+    ) -> dict[str, Any]:
+        """Propose adding a new holdout case or human-gated mutation of an existing one."""
+        self.holdout_vault.ensure_layout()
+        run_id = self._ensure_backing_run(thread_id)
+        proposed_case: HoldoutCase | None = None
+        if action in {"add", "update"}:
+            proposed_case = HoldoutCase(
+                case_id=case_id,
+                title=title or case_id,
+                domain=domain,
+                kind=kind,
+                command=command,
+                steps=list(steps),
+                expected_assertions=list(expected_assertions),
+                tags=list(tags),
+                added_from_run_id=run_id,
+            )
+        try:
+            proposal = self.holdout_vault.propose_mutation(
+                action=action,
+                case_id=case_id,
+                rationale=rationale,
+                proposed_case=proposed_case,
+                source_run_id=run_id,
+            )
+        except HoldoutGovernanceError as exc:
+            raise WorkerGuardrailError(str(exc)) from exc
+
+        approval_required = action in {"update", "disable"}
+        self._emit_event(
+            run_id,
+            event_type=VERIFICATION_EVENT_HOLDOUT_PROPOSED,
+            actor="hermes",
+            payload={
+                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                "thread_id": thread_id,
+                "proposal_id": proposal.proposal_id,
+                "proposal_hash": proposal.content_hash,
+                "action": action,
+                "case_id": case_id,
+                "approval_required": approval_required,
+                "manifest_hash": proposal.base_manifest_hash,
+            },
+        )
+
+        card = self.holdout_vault.load_launch_card()
+        if (
+            action == "add"
+            and auto_apply_if_allowed
+            and card is not None
+            and card.auto_accept_new_holdout
+        ):
+            updated_manifest, reason = self.holdout_vault.apply_proposal(
+                proposal.proposal_id,
+                allow_auto_accept_new=True,
+            )
+            self._emit_event(
+                run_id,
+                event_type=VERIFICATION_EVENT_HOLDOUT_UPDATED,
+                actor="hermes",
+                payload={
+                    "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+                    "thread_id": thread_id,
+                    "proposal_id": proposal.proposal_id,
+                    "action": action,
+                    "case_id": case_id,
+                    "approval_required": False,
+                    "manifest_hash": updated_manifest.content_hash,
+                },
+            )
+            return {
+                "status": "applied",
+                "reason": reason,
+                "proposal_id": proposal.proposal_id,
+                "manifest_hash": updated_manifest.content_hash,
+            }
+
+        escalation_draft: dict[str, Any] | None = None
+        if approval_required:
+            escalation_draft = build_holdout_mutation_escalation_draft(proposal)
+            with self._lock:
+                self._thread_escalation_drafts[thread_id] = escalation_draft
+
+        return {
+            "status": "awaiting_human_approval" if approval_required else "pending_confirmation",
+            "proposal_id": proposal.proposal_id,
+            "proposal_hash": proposal.content_hash,
+            "action": action,
+            "case_id": case_id,
+            "approval_required": approval_required,
+            "escalation_draft": escalation_draft,
+            "cli_approve_command": (
+                f"olympus verify approve-holdout {proposal.proposal_id} "
+                f"--slug {self.project_slug} --hash {proposal.content_hash}"
+            ),
+        }
 
     def active_worker_ids(self, *, thread_id: str | None = None) -> list[str]:
         with self._lock:

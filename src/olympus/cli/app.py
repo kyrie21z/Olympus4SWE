@@ -12,6 +12,7 @@ from olympus.cli.hermes_cmd import hermes_app
 from olympus.cli.memory_cmd import memory_app
 from olympus.cli.project_cmd import project_app
 from olympus.cli.session_cmd import session_app
+from olympus.cli.verify_cmd import verify_app
 from olympus.cli.zeus_cmd import zeus_app
 from olympus.core.contracts import RunMode, new_id
 from olympus.core.control import RunControl
@@ -31,6 +32,7 @@ app.add_typer(hermes_app, name="hermes")
 app.add_typer(memory_app, name="memory")
 app.add_typer(project_app, name="project")
 app.add_typer(session_app, name="session")
+app.add_typer(verify_app, name="verify")
 app.add_typer(zeus_app, name="zeus")
 
 WorkspaceOpt = Annotated[

@@ -35,6 +35,7 @@ from olympus.harness.driver import (
     IsolationProfile,
     TurnOutcome,
 )
+from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
 from olympus.providers.auth import ExternalGatewayBinding
 from olympus.providers.base import LLMProvider
@@ -806,8 +807,11 @@ class _PiTurn:
 
     def _spawn(self) -> None:
         env = _build_pi_env(self._request)
+        if self._request.strip_olympus_home:
+            env.pop("OLYMPUS_HOME", None)
         env["OLYMPUS_PI_WRITE_SCOPE"] = json.dumps(self._request.write_scope)
         env["OLYMPUS_PI_FORBIDDEN_GLOBS"] = json.dumps(self._request.forbidden_globs)
+        env["OLYMPUS_PI_FORBIDDEN_ABS_PATHS"] = json.dumps(self._request.masked_host_paths)
         env["OLYMPUS_PI_STRICT_SCOPE"] = "1" if self._request.strict_scope else "0"
         provider_name, model_id, cfg_dir, extra_secrets = _prepare_gateway_config(
             env,
@@ -823,6 +827,11 @@ class _PiTurn:
         self._redaction_secrets = _collect_redaction_secrets(env, extra_secrets)
         self._trace.set_secrets(self._redaction_secrets)
         command = self._build_command()
+        if self._request.masked_host_paths:
+            command = wrap_command_with_holdout_isolation(
+                command,
+                self._request.masked_host_paths,
+            )
         self._trace.append(
             {
                 "event": "pi.spawn",
@@ -884,9 +893,13 @@ class _PiTurn:
             command += ["--no-tools"]
         elif request.read_only:
             command += ["--tools", _READ_ONLY_TOOLS, "--exclude-tools", _FORBIDDEN_WRITE_TOOLS]
+            if request.masked_host_paths and self._scope_guard_path.is_file():
+                command += ["--extension", str(self._scope_guard_path)]
         elif is_native:
             if (
-                request.strict_scope or bool(request.forbidden_globs)
+                request.strict_scope
+                or bool(request.forbidden_globs)
+                or bool(request.masked_host_paths)
             ) and self._scope_guard_path.is_file():
                 command += ["--extension", str(self._scope_guard_path)]
         else:

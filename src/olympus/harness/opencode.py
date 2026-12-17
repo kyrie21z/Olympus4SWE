@@ -40,6 +40,7 @@ from olympus.harness.driver import (
     DriverTurnRequest,
     TurnOutcome,
 )
+from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
 from olympus.providers.auth import ExternalGatewayBinding
 from olympus.providers.base import LLMProvider
@@ -893,12 +894,19 @@ class _OpenCodeTurn:
             context_window=self._context_window,
             step_cap=step_cap,
         )
+        if self._request.strip_olympus_home:
+            env.pop("OLYMPUS_HOME", None)
         self._effective_model = effective_model
         self._state_dir = state_dir
         self._owns_state_dir = self._request.session_dir is None
         self._redaction_secrets = secrets
         self._trace.set_secrets(secrets)
         command = self._build_command()
+        if self._request.masked_host_paths:
+            command = wrap_command_with_holdout_isolation(
+                command,
+                self._request.masked_host_paths,
+            )
         self._trace.append({"event": "opencode.spawn", "argv": _safe_argv(command)})
         try:
             self._process = subprocess.Popen(

@@ -121,6 +121,8 @@ class DriverTurnRequest(StrictModel):
     isolation_profile: IsolationProfile = "hermetic"
     session_dir: Path | None = None
     session_id: str | None = None
+    masked_host_paths: list[str] = Field(default_factory=list)
+    strip_olympus_home: bool = False
 
 
 @dataclass(frozen=True)

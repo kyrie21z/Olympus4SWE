@@ -140,10 +140,28 @@ class ZeusThreadSummary(StrictModel):
 class ZeusMessageView(StrictModel):
     message_id: str
     thread_id: str
+    generation: int = 0
     role: Literal["user", "assistant"]
     content: str
+    project_id: str | None = None
+    project_slug: str | None = None
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class ZeusDigestView(StrictModel):
+    digest_id: str
+    thread_id: str
+    generation: int
+    trigger: Literal["idle_auto", "gap_auto", "manual_handoff"]
+    summary_markdown: str
+    decisions: list[str] = Field(default_factory=list)
+    project_highlights: dict[str, list[str]] = Field(default_factory=dict)
+    open_loops: list[str] = Field(default_factory=list)
+    message_count: int = 0
+    first_message_at: str | None = None
+    last_message_at: str | None = None
     created_at: str
 
 
@@ -172,6 +190,10 @@ class ZeusTurnStatus(StrictModel):
     assistant_message_id: str | None = None
     delegation_ids: list[str] = Field(default_factory=list)
     escalation_ids: list[str] = Field(default_factory=list)
+    resolved_project_id: str | None = None
+    resolved_project_slug: str | None = None
+    routing_source: str | None = None
+    routing_reason: str | None = None
 
 
 class ZeusProjectView(StrictModel):
@@ -181,6 +203,8 @@ class ZeusProjectView(StrictModel):
     root_path: str
     description: str = ""
     default_workspace_mode: WorkspaceModeName
+    aliases: list[str] = Field(default_factory=list)
+    message_count: int = 0
     is_archived: bool
     updated_at: str
     active_delegation_count: int = 0
@@ -239,6 +263,7 @@ class ZeusThreadDetailResponse(StrictModel):
     messages: list[ZeusMessageView]
     delegations: list[ZeusDelegationView]
     escalations: list[EscalationView]
+    digests: list[ZeusDigestView] = Field(default_factory=list)
     active_turn: ZeusTurnStatus | None = None
 
 
@@ -248,6 +273,10 @@ class SendZeusMessageRequest(StrictModel):
     model: str | None = None
     base_url: str | None = None
     record_only: bool = False
+    target_project_slug: str | None = None
+    router_provider: str | None = None
+    router_model: str | None = None
+    idle_distill_minutes: int | None = None
 
 
 class ZeusTurnAcceptedResponse(StrictModel):
@@ -265,12 +294,62 @@ class ZeusProjectListResponse(StrictModel):
     projects: list[ZeusProjectView]
 
 
+class ZeusProjectResponse(StrictModel):
+    ok: Literal[True] = True
+    project: ZeusProjectView
+
+
+class UpdateProjectAliasesRequest(StrictModel):
+    aliases: list[str] = Field(default_factory=list)
+
+
+class ZeusProjectMessagesResponse(StrictModel):
+    ok: Literal[True] = True
+    project: ZeusProjectView
+    messages: list[ZeusMessageView]
+    summary_excerpt: str = ""
+    active_delegations: list[ZeusDelegationView] = Field(default_factory=list)
+    total_count: int = 0
+
+
+class ZeusDigestListResponse(StrictModel):
+    ok: Literal[True] = True
+    digests: list[ZeusDigestView]
+
+
+class ZeusDigestResponse(StrictModel):
+    ok: Literal[True] = True
+    digest: ZeusDigestView | None = None
+    thread: ZeusThreadSummary
+
+
+class ZeusRuntimeConfig(StrictModel):
+    idle_distill_minutes: int = Field(default=20, ge=0, le=240)
+    router_provider: str | None = None
+    router_model: str | None = None
+    auto_pull_project_drawer: bool = True
+
+
+class UpdateZeusRuntimeConfigRequest(StrictModel):
+    idle_distill_minutes: int | None = Field(default=None, ge=0, le=240)
+    router_provider: str | None = None
+    router_model: str | None = None
+    clear_router: bool = False
+    auto_pull_project_drawer: bool | None = None
+
+
+class ZeusRuntimeConfigResponse(StrictModel):
+    ok: Literal[True] = True
+    config: ZeusRuntimeConfig
+
+
 class ZeusStreamSnapshot(StrictModel):
     ok: Literal[True] = True
     threads: list[ZeusThreadSummary]
     projects: list[ZeusProjectView]
     active_turns: list[ZeusTurnStatus]
     pending_escalations: list[EscalationView]
+    recent_digests: list[ZeusDigestView] = Field(default_factory=list)
     pending_escalation_count: int
     running_delegation_count: int
 
@@ -437,16 +516,25 @@ __all__ = [
     "SymmetricOptionView",
     "UpdateNyxProjectRequest",
     "UpdateProfileRequest",
+    "UpdateProjectAliasesRequest",
+    "UpdateZeusRuntimeConfigRequest",
     "UpdateZeusThreadRequest",
     "UpsertNyxLessonRequest",
     "ZeusBudgetSummary",
     "ZeusDelegationView",
+    "ZeusDigestListResponse",
+    "ZeusDigestResponse",
+    "ZeusDigestView",
     "ZeusDriverStatus",
     "ZeusEngineStatusResponse",
     "ZeusHandoffRequest",
     "ZeusMessageView",
     "ZeusProjectListResponse",
+    "ZeusProjectMessagesResponse",
+    "ZeusProjectResponse",
     "ZeusProjectView",
+    "ZeusRuntimeConfig",
+    "ZeusRuntimeConfigResponse",
     "ZeusStreamSnapshot",
     "ZeusThreadDetailResponse",
     "ZeusThreadListResponse",

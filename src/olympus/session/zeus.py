@@ -11,6 +11,7 @@ Zeus sits strictly above project-scoped Hermes instances:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -18,6 +19,7 @@ import shlex
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -29,10 +31,13 @@ from olympus.core.contracts import (
     ProjectRecord,
     RunMode,
     StrictModel,
+    ZeusDigest,
+    ZeusDigestTrigger,
     ZeusMessage,
     ZeusThread,
     ZeusTurnResult,
     new_id,
+    utc_now,
 )
 from olympus.core.global_context import (
     DEFAULT_HANDOFF_MAX_CHARS,
@@ -78,6 +83,7 @@ from olympus.memory import (
     build_gated_recall_bundle,
     hybrid_search,
 )
+from olympus.memory.contracts import redact_secrets
 from olympus.providers.base import LLMProvider, ToolSpec, canonical_tool_specs
 from olympus.providers.types import ChatMessage
 from olympus.session.executor import RunExecutionManager
@@ -105,6 +111,7 @@ ZEUS_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "list_projects",
         "get_project_status",
+        "bind_project_context",
         "create_project",
         "manage_project",
         "delegate_to_project",
@@ -169,7 +176,12 @@ _ZEUS_SYSTEM_PROMPT = (
     "recalled Nyx lessons (`lesson:L-YYYYMMDD-<slug>`), or prior user directives; use "
     "`action='bounce_hermes'` (max 1 round) if repo-verifiable "
     "evidence is missing; use `action='escalate_user'` with symmetric options and downside "
-    "costs for high-risk, emergency, or ungrounded product/taste trade-offs."
+    "costs for high-risk, emergency, or ungrounded product/taste trade-offs.\n"
+    "11. When the user's message clearly pertains to one registered project (including spoken "
+    "aliases or indirect references to a previous topic) and `Active Project Context` is not "
+    "already bound in the preamble, call `bind_project_context(project_ref, reason)` FIRST so "
+    "the UI pulls up that project's prior Q&A history and you receive its recent context before "
+    "answering or delegating."
 )
 
 
@@ -190,6 +202,8 @@ class ZeusConfig:
     stage_driver: str | None = None
     worker_driver: str | None = None
     reviewer_driver: str | None = None
+    idle_distill_minutes: int = 20
+    auto_distill_on_gap: bool = True
 
 
 class ZeusProjectDelegationResult(StrictModel):
@@ -232,6 +246,83 @@ class ZeusHandoffResult(StrictModel):
     previous_generation: int
     new_generation: int
     summary: str
+
+
+ProjectBoundCallback = Callable[[ProjectRecord, str, str], None]
+
+_MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+
+
+def _extract_json_object_safe(raw: str) -> dict[str, Any] | None:
+    """Extract the first valid JSON object from an LLM reply (tolerating code fences)."""
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _term_matches_text(term: str, text_lower: str) -> bool:
+    needle = term.strip().lower()
+    if not needle:
+        return False
+    is_ascii = all(ord(ch) < 128 for ch in needle)
+    if is_ascii and len(needle) <= 4:
+        return re.search(rf"(?<![a-z0-9_]){re.escape(needle)}(?![a-z0-9_])", text_lower) is not None
+    return needle in text_lower
+
+
+def match_project_deterministically(
+    message: str,
+    projects: Sequence[ProjectRecord],
+    *,
+    target_project_slug: str | None = None,
+) -> tuple[ProjectRecord, str, str] | None:
+    """Resolve an unambiguous project match deterministically (0ms, no LLM)."""
+    active = [p for p in projects if p.status != "archived"]
+    if not active:
+        return None
+
+    if target_project_slug and target_project_slug.strip():
+        wanted = target_project_slug.strip().lower()
+        for proj in active:
+            if proj.slug.lower() == wanted or proj.project_id.lower() == wanted:
+                return proj, "explicit", f"Explicitly targeted project '{proj.slug}'"
+
+    mentions = [m.group(1).lower() for m in _MENTION_RE.finditer(message)]
+    if mentions:
+        matched: dict[str, tuple[ProjectRecord, str]] = {}
+        for token in mentions:
+            for proj in active:
+                terms = [proj.slug.lower(), proj.name.lower(), *(a.lower() for a in proj.aliases)]
+                if token in terms:
+                    matched[proj.project_id] = (proj, f"Matched @{token}")
+        if len(matched) == 1:
+            proj, reason = next(iter(matched.values()))
+            return proj, "deterministic_mention", reason
+
+    lowered = message.lower()
+    term_hits: dict[str, tuple[ProjectRecord, str]] = {}
+    for proj in active:
+        candidates = [proj.slug, proj.name, *proj.aliases]
+        for cand in candidates:
+            if _term_matches_text(cand, lowered):
+                term_hits[proj.project_id] = (proj, f"Matched project reference '{cand}'")
+                break
+    if len(term_hits) == 1:
+        proj, reason = next(iter(term_hits.values()))
+        return proj, "deterministic_alias", reason
+    return None
 
 
 ProjectHermesBridge = Callable[
@@ -823,7 +914,7 @@ def _read_runs_by_ids_readonly(
 
 
 class ZeusToolkit:
-    """Deterministic 8-tool control plane exposed to Global Zeus during a single turn."""
+    """Deterministic control plane exposed to Global Zeus during a single turn."""
 
     def __init__(
         self,
@@ -831,10 +922,18 @@ class ZeusToolkit:
         service: ZeusService,
         thread_id: str,
         user_message_id: str,
+        on_project_bound: ProjectBoundCallback | None = None,
+        initial_project: ProjectRecord | None = None,
+        initial_routing_source: str | None = None,
+        initial_routing_reason: str | None = None,
     ) -> None:
         self._service = service
         self._thread_id = thread_id
         self._user_message_id = user_message_id
+        self._on_project_bound = on_project_bound
+        self.bound_project: ProjectRecord | None = initial_project
+        self.routing_source: str | None = initial_routing_source
+        self.routing_reason: str | None = initial_routing_reason
         self.delegations: list[DelegationRecord] = []
         self.tool_trace: list[dict[str, Any]] = []
         self._awaiting_user_by_project: dict[str, str] = {}
@@ -868,6 +967,32 @@ class ZeusToolkit:
                         "project_ref": {
                             "type": "string",
                             "description": "Project slug, project_id, or canonical root path.",
+                        },
+                    },
+                    "required": ["project_ref"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="bind_project_context",
+                description=(
+                    "Bind the current user turn to a registered project (or 'global') so the UI "
+                    "immediately pulls up that project's prior Q&A history and returns its recent "
+                    "context and summary to you."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "project_ref": {
+                            "type": "string",
+                            "description": (
+                                "Registered project slug, name, alias, project_id, or 'global' "
+                                "for cross-project turns."
+                            ),
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short rationale for why this turn belongs to it.",
                         },
                     },
                     "required": ["project_ref"],
@@ -1282,6 +1407,7 @@ class ZeusToolkit:
         handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "list_projects": self._exec_list_projects,
             "get_project_status": self._exec_get_project_status,
+            "bind_project_context": self._exec_bind_project_context,
             "create_project": self._exec_create_project,
             "manage_project": self._exec_manage_project,
             "delegate_to_project": self._exec_delegate_to_project,
@@ -1361,6 +1487,83 @@ class ZeusToolkit:
             for d in digests
         ]
         return {"ok": True, "projects": items, "summary": f"Found {len(items)} project(s)."}
+
+    def _exec_bind_project_context(self, args: dict[str, Any]) -> dict[str, Any]:
+        ref = str(args.get("project_ref") or "").strip()
+        reason = " ".join(str(args.get("reason") or "").split())[:200]
+        if not ref:
+            return {"ok": False, "error": "project_ref must be a non-empty string."}
+        if ref.lower() in {"global", "none", "cross-project", "cross_project"}:
+            self.bound_project = None
+            self.routing_source = "tool_bind_global"
+            self.routing_reason = reason or "Classified as cross-project turn"
+            self._service.store.update_zeus_message_project(
+                self._user_message_id,
+                project_id=None,
+                project_slug=None,
+            )
+            return {"ok": True, "scope": "global", "summary": "Bound turn to global scope."}
+
+        proj = self._service.resolve_project_ref(ref)
+        if proj is None:
+            return {
+                "ok": False,
+                "error": f"No registered project matched {ref!r}. Call list_projects first.",
+            }
+        self._service.store.update_zeus_message_project(
+            self._user_message_id,
+            project_id=proj.project_id,
+            project_slug=proj.slug,
+        )
+        self.bound_project = proj
+        self.routing_source = "tool_bind"
+        self.routing_reason = reason or f"Bound to {proj.slug} via bind_project_context"
+        if self._on_project_bound is not None:
+            with contextlib.suppress(Exception):
+                self._on_project_bound(proj, self.routing_source, self.routing_reason)
+
+        prior = [
+            m
+            for m in self._service.store.list_project_zeus_messages(proj.slug, limit=12)
+            if m.message_id != self._user_message_id
+        ][-6:]
+        summary_md = ""
+        try:
+            summary_md = self._service.context_store.read_project_context(
+                proj.slug, max_chars=1200
+            ).strip()
+        except (GlobalContextError, OSError):
+            summary_md = ""
+        delegations = self._service.store.list_delegations(project_id=proj.project_id)[-5:]
+        return {
+            "ok": True,
+            "project": {
+                "project_id": proj.project_id,
+                "slug": proj.slug,
+                "name": proj.name,
+                "aliases": proj.aliases,
+                "root_path": proj.root_path,
+            },
+            "summary_markdown": summary_md,
+            "recent_qa": [
+                {
+                    "role": m.role,
+                    "content": m.content[:400],
+                    "created_at": m.created_at.isoformat(),
+                }
+                for m in prior
+            ],
+            "recent_delegations": [
+                {
+                    "delegation_id": d.delegation_id,
+                    "status": d.status,
+                    "objective": d.objective[:180],
+                    "run_ids": d.dispatched_run_ids,
+                }
+                for d in delegations
+            ],
+            "summary": f"Bound turn to project '{proj.slug}' ({len(prior)} prior Q&A loaded).",
+        }
 
     def _exec_get_project_status(self, args: dict[str, Any]) -> dict[str, Any]:
         ref = str(args.get("project_ref") or "").strip()
@@ -2236,6 +2439,7 @@ class ZeusService:
         self,
         *,
         provider: LLMProvider,
+        router_provider: LLMProvider | None = None,
         config: ZeusConfig | None = None,
         provisioner: ProjectProvisioner | None = None,
         project_bridge: ProjectHermesBridge | None = None,
@@ -2244,6 +2448,7 @@ class ZeusService:
         embedding_provider: EmbeddingProvider | None = None,
     ) -> None:
         self.provider = provider
+        self.router_provider = router_provider
         self.config = config or ZeusConfig()
         if provisioner is not None:
             self.provisioner = provisioner
@@ -2282,11 +2487,146 @@ class ZeusService:
     def get_or_create_thread(self, thread_id: str | None = None) -> ZeusThread:
         return self.store.get_or_create_zeus_thread(thread_id=thread_id)
 
+    def resolve_project_ref(self, ref: str) -> ProjectRecord | None:
+        """Resolve a project by id, slug, canonical path, name, or spoken alias."""
+        clean = ref.strip()
+        if not clean:
+            return None
+        direct = self.store.find_project(clean)
+        if direct is not None:
+            return direct
+        wanted = clean.lower()
+        for proj in self.store.list_projects(include_archived=False):
+            if proj.slug.lower() == wanted or proj.name.lower() == wanted:
+                return proj
+            if any(alias.lower() == wanted for alias in proj.aliases):
+                return proj
+        return None
+
+    def _classify_project_with_router(
+        self,
+        *,
+        message: str,
+        projects: Sequence[ProjectRecord],
+        recent_history: Sequence[ZeusMessage],
+        latest_digest: ZeusDigest | None,
+    ) -> tuple[ProjectRecord, str, str] | None:
+        """Stage 0B: independent lightweight router LLM for voice-friendly project attribution."""
+        if self.router_provider is None or not projects:
+            return None
+        active = [p for p in projects if p.status != "archived"]
+        if not active:
+            return None
+
+        catalog_lines: list[str] = []
+        for proj in active[:20]:
+            summary_line = ""
+            try:
+                raw_md = self.context_store.read_project_context(proj.slug, max_chars=240).strip()
+                first_lines = [
+                    ln.strip().lstrip("#- ").strip()
+                    for ln in raw_md.splitlines()
+                    if ln.strip() and not ln.strip().startswith("---")
+                ]
+                summary_line = " | ".join(first_lines[:2])[:140]
+            except (GlobalContextError, OSError):
+                summary_line = ""
+            alias_str = f" aliases={proj.aliases}" if proj.aliases else ""
+            desc_str = f" summary={summary_line}" if summary_line else ""
+            catalog_lines.append(f"- slug={proj.slug} name={proj.name}{alias_str}{desc_str}")
+
+        context_lines: list[str] = []
+        if latest_digest is not None and latest_digest.summary_markdown.strip():
+            context_lines.append(
+                f"Latest session digest:\n{latest_digest.summary_markdown.strip()[:450]}"
+            )
+        if recent_history:
+            hist_bits = [
+                f"[{m.role}{'#' + m.project_slug if m.project_slug else ''}] "
+                f"{' '.join(m.content.split())[:140]}"
+                for m in recent_history[-4:]
+            ]
+            context_lines.append("Recent turns:\n" + "\n".join(hist_bits))
+
+        router_system = (
+            "You classify which single registered project a user's message belongs to "
+            "(tolerating voice-to-text typos, Chinese/English nicknames, and implicit follow-ups). "
+            "Respond ONLY with strict JSON: "
+            '{"project_slug": "<slug or null>", "confidence": 0.0-1.0, "reason": "short"}'
+            ". Use null when the request spans multiple projects, is general chit-chat, or is "
+            "genuinely ambiguous. Never invent a slug outside the provided list."
+        )
+        router_user = (
+            "Registered projects:\n"
+            + "\n".join(catalog_lines)
+            + ("\n\n" + "\n\n".join(context_lines) if context_lines else "")
+            + f"\n\nUser message:\n{message[:1200]}"
+        )
+        try:
+            response = self.router_provider.complete(
+                messages=[
+                    ChatMessage(role="system", content=router_system),
+                    ChatMessage(role="user", content=router_user),
+                ],
+                temperature=0.0,
+            )
+        except Exception:  # noqa: BLE001 - router failure must degrade cleanly to Stage 1 tool
+            return None
+
+        parsed = _extract_json_object_safe(str(getattr(response, "content", "") or ""))
+        if not parsed:
+            return None
+        raw_slug = parsed.get("project_slug")
+        if not isinstance(raw_slug, str) or not raw_slug.strip():
+            return None
+        try:
+            confidence = float(parsed.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if confidence < 0.65:
+            return None
+        by_slug = {p.slug.lower(): p for p in active}
+        matched = by_slug.get(raw_slug.strip().lower())
+        if matched is None:
+            return None
+        reason = " ".join(str(parsed.get("reason") or "").split())[:180]
+        return (
+            matched,
+            "router_model",
+            reason or f"Router classified '{matched.slug}' (confidence={confidence:.2f})",
+        )
+
+    def _resolve_project_pre_turn(
+        self,
+        *,
+        message: str,
+        target_project_slug: str | None,
+        recent_history: Sequence[ZeusMessage],
+        latest_digest: ZeusDigest | None,
+    ) -> tuple[ProjectRecord, str, str] | None:
+        projects = self.store.list_projects(include_archived=False)
+        if not projects:
+            return None
+        deterministic = match_project_deterministically(
+            message,
+            projects,
+            target_project_slug=target_project_slug,
+        )
+        if deterministic is not None:
+            return deterministic
+        return self._classify_project_with_router(
+            message=message,
+            projects=projects,
+            recent_history=recent_history,
+            latest_digest=latest_digest,
+        )
+
     def _build_context_preamble(
         self,
         *,
         thread: ZeusThread,
         recall_query: str = "",
+        resolved_project: ProjectRecord | None = None,
     ) -> str:
         sections: list[str] = [
             f"## Zeus Session\nthread_id: {thread.thread_id}\ngeneration: {thread.generation}"
@@ -2300,25 +2640,75 @@ class ZeusService:
         if profile_text:
             sections.append(f"## Global Profile (profile.md)\n{profile_text}")
 
+        latest_digests = self.store.list_zeus_digests(thread_id=thread.thread_id, limit=2)
+        if not latest_digests:
+            latest_digests = self.store.list_zeus_digests(limit=1)
+        if latest_digests:
+            digest_lines: list[str] = []
+            for dig in latest_digests[:2]:
+                header = (
+                    f"### Episode gen#{dig.generation} "
+                    f"({dig.trigger}, {dig.message_count} msgs)"
+                )
+                digest_lines.append(f"{header}\n{dig.summary_markdown.strip()[:1200]}")
+            sections.append(
+                "## Previous Episode Distilled Keypoints\n" + "\n\n".join(digest_lines)
+            )
+
         try:
             handoff_text = self.context_store.read_handoff(
                 max_chars=self.config.handoff_max_chars
             ).strip()
         except (GlobalContextError, OSError):
             handoff_text = ""
-        if handoff_text:
+        if handoff_text and (
+            not latest_digests or handoff_text != latest_digests[0].summary_markdown.strip()
+        ):
             sections.append(f"## Active Handoff Digest (handoff.md)\n{handoff_text}")
 
         projects = self.store.list_projects(include_archived=False)
         if projects:
-            proj_lines = [
-                f"- `{p.slug}` ({p.name}) [status={p.status}, mode={p.default_workspace_mode}] "
-                f"root={p.root_path}"
-                for p in projects
-            ]
+            proj_lines = []
+            for p in projects:
+                alias_bit = f" aliases={p.aliases}" if p.aliases else ""
+                proj_lines.append(
+                    f"- `{p.slug}` ({p.name}) [status={p.status}, "
+                    f"mode={p.default_workspace_mode}]{alias_bit} root={p.root_path}"
+                )
             sections.append("## Registered Projects\n" + "\n".join(proj_lines))
         else:
             sections.append("## Registered Projects\n(none registered)")
+
+        if resolved_project is not None:
+            proj_ctx_parts = [
+                f"Active bound project: `{resolved_project.slug}` ({resolved_project.name})"
+            ]
+            try:
+                p_summary = self.context_store.read_project_context(
+                    resolved_project.slug, max_chars=1200
+                ).strip()
+            except (GlobalContextError, OSError):
+                p_summary = ""
+            if p_summary:
+                proj_ctx_parts.append(
+                    f"### Project Summary (projects/{resolved_project.slug}.md)\n{p_summary}"
+                )
+            prior_proj_msgs = self.store.list_project_zeus_messages(
+                resolved_project.slug, limit=6
+            )
+            if prior_proj_msgs:
+                qa_lines = [
+                    f"- [{m.role} @ {m.created_at.strftime('%m-%d %H:%M')}] "
+                    f"{' '.join(m.content.split())[:260]}"
+                    for m in prior_proj_msgs[-6:]
+                ]
+                proj_ctx_parts.append(
+                    "### Prior Same-Project Q&A\n" + "\n".join(qa_lines)
+                )
+            sections.append(
+                f"## Active Project Context ({resolved_project.slug})\n"
+                + "\n\n".join(proj_ctx_parts)
+            )
 
         open_escalations = self.store.list_escalations(
             zeus_thread_id=thread.thread_id,
@@ -3095,8 +3485,13 @@ class ZeusService:
         thread: ZeusThread,
         history: Sequence[ZeusMessage],
         user_message: str,
+        resolved_project: ProjectRecord | None = None,
     ) -> list[ChatMessage]:
-        preamble = self._build_context_preamble(thread=thread, recall_query=user_message)
+        preamble = self._build_context_preamble(
+            thread=thread,
+            recall_query=user_message,
+            resolved_project=resolved_project,
+        )
         system_content = f"{_ZEUS_SYSTEM_PROMPT.strip()}\n\n{preamble}"
 
         raw_recent = (
@@ -3151,6 +3546,8 @@ class ZeusService:
         message: str,
         *,
         thread_id: str | None = None,
+        target_project_slug: str | None = None,
+        on_project_bound: ProjectBoundCallback | None = None,
     ) -> ZeusTurnResult:
         """Process one conversational turn through Global Zeus and persist receipts."""
         clean_message = message.strip()
@@ -3162,16 +3559,44 @@ class ZeusService:
             if thread_id is not None
             else self.store.get_or_create_zeus_thread()
         )
+        if self.config.auto_distill_on_gap and self.config.idle_distill_minutes > 0:
+            distilled = self.distill_if_idle(
+                thread_id=thread.thread_id,
+                trigger="gap_auto",
+            )
+            if distilled is not None:
+                thread = self.store.get_zeus_thread(thread.thread_id)
+
         prior_history = self.store.list_zeus_messages(
             thread.thread_id,
             generation=thread.generation,
         )
+        latest_digests = self.store.list_zeus_digests(thread_id=thread.thread_id, limit=1)
+        pre_bound = self._resolve_project_pre_turn(
+            message=clean_message,
+            target_project_slug=target_project_slug,
+            recent_history=prior_history,
+            latest_digest=latest_digests[0] if latest_digests else None,
+        )
+        initial_project = pre_bound[0] if pre_bound is not None else None
+        initial_source = pre_bound[1] if pre_bound is not None else None
+        initial_reason = pre_bound[2] if pre_bound is not None else None
+
         user_msg = self.store.append_zeus_message(
             thread_id=thread.thread_id,
             role="user",
             content=clean_message,
             generation=thread.generation,
+            project_id=initial_project.project_id if initial_project is not None else None,
+            project_slug=initial_project.slug if initial_project is not None else None,
         )
+        if initial_project is not None and on_project_bound is not None:
+            with contextlib.suppress(Exception):
+                on_project_bound(
+                    initial_project,
+                    initial_source or "router",
+                    initial_reason or "",
+                )
 
         pre_turn_escalation_ids = {
             e.escalation_id for e in self.store.list_escalations(zeus_thread_id=thread.thread_id)
@@ -3180,11 +3605,16 @@ class ZeusService:
             service=self,
             thread_id=thread.thread_id,
             user_message_id=user_msg.message_id,
+            on_project_bound=on_project_bound,
+            initial_project=initial_project,
+            initial_routing_source=initial_source,
+            initial_routing_reason=initial_reason,
         )
         initial_messages = self._build_turn_messages(
             thread=thread,
             history=prior_history,
             user_message=clean_message,
+            resolved_project=initial_project,
         )
         outcome = _run_zeus_turn_loop(
             provider=self.provider,
@@ -3202,6 +3632,35 @@ class ZeusService:
                 )
             else:
                 reply_text = f"Zeus stopped ({outcome.stop_reason}) without a response."
+
+        # End-of-turn deterministic backfill: if project attribution was not yet bound but all
+        # project delegations in this turn point to a single registered project, stamp both turns.
+        final_project = toolkit.bound_project
+        final_source = toolkit.routing_source
+        final_reason = toolkit.routing_reason
+        if final_project is None and toolkit.delegations:
+            del_project_ids = {d.project_id for d in toolkit.delegations if d.project_id}
+            if len(del_project_ids) == 1:
+                only_pid = next(iter(del_project_ids))
+                inferred = self.store.find_project(only_pid)
+                if inferred is not None:
+                    final_project = inferred
+                    final_source = "delegation_backfill"
+                    final_reason = f"Inferred from delegation to '{inferred.slug}'"
+                    user_msg = self.store.update_zeus_message_project(
+                        user_msg.message_id,
+                        project_id=inferred.project_id,
+                        project_slug=inferred.slug,
+                    )
+                    if on_project_bound is not None:
+                        with contextlib.suppress(Exception):
+                            on_project_bound(inferred, final_source, final_reason)
+        elif final_project is not None and user_msg.project_id != final_project.project_id:
+            user_msg = self.store.update_zeus_message_project(
+                user_msg.message_id,
+                project_id=final_project.project_id,
+                project_slug=final_project.slug,
+            )
 
         # Fail-closed orphan guard: if Zeus exited its turn leaving a turn-created escalation
         # unresolved in open/zeus_internal, atomically promote it to user_inbox so it never gets
@@ -3239,6 +3698,8 @@ class ZeusService:
             tool_trace=toolkit.tool_trace,
             token_usage=usage,
             generation=thread.generation,
+            project_id=final_project.project_id if final_project is not None else None,
+            project_slug=final_project.slug if final_project is not None else None,
         )
         updated_thread = self.store.get_zeus_thread(thread.thread_id)
         return ZeusTurnResult(
@@ -3246,6 +3707,10 @@ class ZeusService:
             user_message=user_msg,
             assistant_message=assistant_msg,
             delegations=list(toolkit.delegations),
+            resolved_project_id=final_project.project_id if final_project is not None else None,
+            resolved_project_slug=final_project.slug if final_project is not None else None,
+            routing_source=final_source,
+            routing_reason=final_reason,
             steps_taken=outcome.steps_taken,
             stop_reason=outcome.stop_reason,
             input_tokens=outcome.total_input_tokens,
@@ -3395,6 +3860,248 @@ class ZeusService:
             digest = digest[: self.config.handoff_max_chars].rstrip()
         return digest
 
+    def _build_structured_deterministic_digest(
+        self,
+        *,
+        thread: ZeusThread,
+        messages: Sequence[ZeusMessage],
+        delegations: Sequence[DelegationRecord],
+    ) -> tuple[str, list[str], dict[str, list[str]], list[str]]:
+        """Deterministic fallback digest grouping key highlights by project & open loops."""
+        decisions: list[str] = []
+        project_highlights: dict[str, list[str]] = {}
+        open_loops: list[str] = []
+
+        for d in delegations[-8:]:
+            obj = redact_secrets(" ".join(d.objective.split())[:120])
+            if d.status in {"dispatched", "running", "awaiting_human", "paused"}:
+                open_loops.append(f"[{d.status}] {obj}")
+            elif d.status == "completed":
+                decisions.append(f"Completed: {obj}")
+
+        for msg in messages[-12:]:
+            snippet = redact_secrets(" ".join(msg.content.split())[:140])
+            if not snippet:
+                continue
+            if msg.project_slug:
+                bucket = project_highlights.setdefault(msg.project_slug, [])
+                if len(bucket) < 3:
+                    prefix = "Q" if msg.role == "user" else "A"
+                    bucket.append(f"{prefix}: {snippet}")
+            elif msg.role == "assistant" and len(decisions) < 4:
+                decisions.append(snippet)
+
+        md_lines = [
+            f"# Zeus Episode Digest — {redact_secrets(thread.title)} (gen#{thread.generation})",
+            "",
+        ]
+        if decisions:
+            md_lines.append("## Decisions & Outcomes")
+            md_lines.extend(f"- {item}" for item in decisions[:5])
+            md_lines.append("")
+        if project_highlights:
+            md_lines.append("## Project Highlights")
+            for slug, items in project_highlights.items():
+                md_lines.append(f"- **{slug}**: " + " / ".join(items[:2]))
+            md_lines.append("")
+        if open_loops:
+            md_lines.append("## Open Loops")
+            md_lines.extend(f"- {item}" for item in open_loops[:5])
+            md_lines.append("")
+        if len(md_lines) <= 2:
+            md_lines.append(
+                redact_secrets(
+                    self._build_deterministic_handoff_summary(
+                        thread=thread,
+                        messages=messages,
+                        delegations=delegations,
+                    )
+                )
+            )
+        summary_md = "\n".join(md_lines).strip()
+        if len(summary_md) > self.config.handoff_max_chars:
+            summary_md = summary_md[: self.config.handoff_max_chars].rstrip()
+        return summary_md, decisions[:6], project_highlights, open_loops[:6]
+
+    def _distill_with_llm(
+        self,
+        *,
+        thread: ZeusThread,
+        messages: Sequence[ZeusMessage],
+        delegations: Sequence[DelegationRecord],
+    ) -> tuple[str, list[str], dict[str, list[str]], list[str]] | None:
+        """Semantically distill one conversation episode using router_provider or main provider."""
+        distiller = self.router_provider or self.provider
+        transcript_lines = []
+        for msg in messages[-16:]:
+            tag = f"#{msg.project_slug}" if msg.project_slug else "global"
+            clean = redact_secrets(" ".join(msg.content.split())[:320])
+            transcript_lines.append(f"[{msg.role} | {tag}] {clean}")
+        del_lines = [
+            f"- {d.delegation_id} [{d.status}] {redact_secrets(d.objective[:140])}"
+            for d in delegations[-8:]
+        ]
+        system_prompt = (
+            "Distill this completed conversation episode into concise, high-signal keypoints to "
+            "inject into the next conversation turn. Preserve project names, metrics, decisions, "
+            "and unfinished open loops. Never include secrets or tokens. Respond ONLY with JSON: "
+            '{"decisions": [str], "project_highlights": {"<slug>": [str]}, '
+            '"open_loops": [str], "summary_markdown": "<compact markdown <= 900 chars>"}.'
+        )
+        user_prompt = (
+            f"Thread: {redact_secrets(thread.title)} (gen#{thread.generation})\n\n"
+            "Conversation:\n"
+            + "\n".join(transcript_lines)
+            + ("\n\nDelegations:\n" + "\n".join(del_lines) if del_lines else "")
+        )
+        try:
+            response = distiller.complete(
+                messages=[
+                    ChatMessage(role="system", content=system_prompt),
+                    ChatMessage(role="user", content=user_prompt),
+                ],
+                temperature=0.0,
+            )
+        except Exception:  # noqa: BLE001 - fall back to deterministic distillation
+            return None
+
+        parsed = _extract_json_object_safe(str(getattr(response, "content", "") or ""))
+        if not parsed:
+            return None
+        raw_decisions = parsed.get("decisions")
+        raw_highlights = parsed.get("project_highlights")
+        raw_loops = parsed.get("open_loops")
+        raw_md = str(parsed.get("summary_markdown") or "").strip()
+
+        decisions = (
+            [redact_secrets(str(x).strip()) for x in raw_decisions if str(x).strip()][:8]
+            if isinstance(raw_decisions, list)
+            else []
+        )
+        open_loops = (
+            [redact_secrets(str(x).strip()) for x in raw_loops if str(x).strip()][:8]
+            if isinstance(raw_loops, list)
+            else []
+        )
+        project_highlights: dict[str, list[str]] = {}
+        if isinstance(raw_highlights, dict):
+            for slug, items in raw_highlights.items():
+                if isinstance(items, list):
+                    cleaned = [redact_secrets(str(x).strip()) for x in items if str(x).strip()][:5]
+                    if cleaned:
+                        project_highlights[str(slug).strip()] = cleaned
+
+        if not raw_md:
+            parts: list[str] = []
+            if decisions:
+                parts.append("## Decisions\n" + "\n".join(f"- {d}" for d in decisions))
+            if project_highlights:
+                lines = [f"- **{s}**: " + "; ".join(v) for s, v in project_highlights.items()]
+                parts.append("## Project Highlights\n" + "\n".join(lines))
+            if open_loops:
+                parts.append("## Open Loops\n" + "\n".join(f"- {x}" for x in open_loops))
+            raw_md = "\n\n".join(parts).strip()
+        if not raw_md:
+            return None
+        summary_md = redact_secrets(raw_md)[: self.config.handoff_max_chars].rstrip()
+        return summary_md, decisions, project_highlights, open_loops
+
+    def distill_generation(
+        self,
+        *,
+        thread_id: str | None = None,
+        trigger: ZeusDigestTrigger = "manual_handoff",
+        use_llm: bool = True,
+    ) -> ZeusDigest | None:
+        """Distill current generation keypoints, persist handoff.md + ZeusDigest, advance gen."""
+        thread = (
+            self.store.get_zeus_thread(thread_id)
+            if thread_id is not None
+            else self.store.get_or_create_zeus_thread()
+        )
+        gen = thread.generation
+        gen_messages = self.store.list_zeus_messages(thread.thread_id, generation=gen)
+        if not gen_messages:
+            return None
+
+        msg_ids = {m.message_id for m in gen_messages}
+        thread_delegations = [
+            d
+            for d in self.store.list_delegations(zeus_thread_id=thread.thread_id)
+            if d.zeus_message_id is None or d.zeus_message_id in msg_ids
+        ]
+
+        distilled: tuple[str, list[str], dict[str, list[str]], list[str]] | None = None
+        if use_llm and not self.config.record_only:
+            distilled = self._distill_with_llm(
+                thread=thread,
+                messages=gen_messages,
+                delegations=thread_delegations,
+            )
+        if distilled is None:
+            distilled = self._build_structured_deterministic_digest(
+                thread=thread,
+                messages=gen_messages,
+                delegations=thread_delegations,
+            )
+
+        summary_md, decisions, project_highlights, open_loops = distilled
+        digest = self.store.record_zeus_digest(
+            thread_id=thread.thread_id,
+            generation=gen,
+            trigger=trigger,
+            summary_markdown=summary_md,
+            decisions=decisions,
+            project_highlights=project_highlights,
+            open_loops=open_loops,
+            message_count=len(gen_messages),
+            first_message_at=gen_messages[0].created_at,
+            last_message_at=gen_messages[-1].created_at,
+        )
+        with contextlib.suppress(GlobalContextError, OSError):
+            self.context_store.write_handoff(summary_md, mode="replace")
+        self.store.increment_zeus_generation(thread.thread_id)
+        return digest
+
+    def distill_if_idle(
+        self,
+        *,
+        thread_id: str | None = None,
+        idle_minutes: int | None = None,
+        trigger: ZeusDigestTrigger = "idle_auto",
+        now: datetime | None = None,
+        use_llm: bool = True,
+    ) -> ZeusDigest | None:
+        """Auto-distill and advance generation when a thread has been idle past the threshold."""
+        threshold = (
+            self.config.idle_distill_minutes if idle_minutes is None else int(idle_minutes)
+        )
+        if threshold <= 0:
+            return None
+        thread = (
+            self.store.find_zeus_thread(thread_id)
+            if thread_id is not None
+            else self.store.get_or_create_zeus_thread()
+        )
+        if thread is None:
+            return None
+        latest_msg = self.store.get_latest_zeus_message(
+            thread.thread_id, generation=thread.generation
+        )
+        if latest_msg is None:
+            return None
+        if self.store.find_zeus_digest(thread.thread_id, thread.generation) is not None:
+            return None
+        current_time = now or utc_now()
+        elapsed = current_time - latest_msg.created_at
+        if elapsed < timedelta(minutes=threshold):
+            return None
+        return self.distill_generation(
+            thread_id=thread.thread_id,
+            trigger=trigger,
+            use_llm=use_llm,
+        )
+
     def handoff(
         self,
         *,
@@ -3408,21 +4115,39 @@ class ZeusService:
             else self.store.get_or_create_zeus_thread()
         )
         previous_generation = thread.generation
+        gen_messages = self.store.list_zeus_messages(
+            thread.thread_id,
+            generation=previous_generation,
+        )
+        thread_delegations = self.store.list_delegations(zeus_thread_id=thread.thread_id)
+        decisions: list[str] = []
+        project_highlights: dict[str, list[str]] = {}
+        open_loops: list[str] = []
         if summary is not None and summary.strip():
             handoff_text = summary.strip()
         else:
-            gen_messages = self.store.list_zeus_messages(
-                thread.thread_id,
-                generation=previous_generation,
-            )
-            thread_delegations = self.store.list_delegations(zeus_thread_id=thread.thread_id)
-            handoff_text = self._build_deterministic_handoff_summary(
-                thread=thread,
-                messages=gen_messages,
-                delegations=thread_delegations,
+            handoff_text, decisions, project_highlights, open_loops = (
+                self._build_structured_deterministic_digest(
+                    thread=thread,
+                    messages=gen_messages,
+                    delegations=thread_delegations,
+                )
             )
 
         handoff_path = self.context_store.write_handoff(handoff_text, mode="replace")
+        if gen_messages or summary is not None:
+            self.store.record_zeus_digest(
+                thread_id=thread.thread_id,
+                generation=previous_generation,
+                trigger="manual_handoff",
+                summary_markdown=redact_secrets(handoff_text),
+                decisions=decisions,
+                project_highlights=project_highlights,
+                open_loops=open_loops,
+                message_count=len(gen_messages),
+                first_message_at=gen_messages[0].created_at if gen_messages else None,
+                last_message_at=gen_messages[-1].created_at if gen_messages else None,
+            )
         updated_thread = self.store.increment_zeus_generation(thread.thread_id)
         return ZeusHandoffResult(
             thread=updated_thread,

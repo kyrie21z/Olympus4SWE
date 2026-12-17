@@ -1786,6 +1786,7 @@ class ProjectRecord(StrictModel):
     is_git_repo: bool = False
     default_branch: str | None = None
     default_workspace_mode: WorkspaceModeName = "brownfield"
+    aliases: list[str] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -1852,11 +1853,34 @@ class ZeusMessage(StrictModel):
     message_id: str = Field(default_factory=lambda: new_id("zmsg"), min_length=1)
     thread_id: str = Field(min_length=1)
     seq: int = Field(ge=1)
+    generation: int = Field(default=0, ge=0)
     role: Literal["user", "assistant"]
     content: str
+    project_id: str | None = None
+    project_slug: str | None = None
     delegations: list[DelegationRecord] = Field(default_factory=list)
     tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     token_usage: dict[str, int] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+ZeusDigestTrigger = Literal["idle_auto", "gap_auto", "manual_handoff"]
+
+
+class ZeusDigest(StrictModel):
+    """Structured distilled keypoints summarizing one sealed Zeus generation."""
+
+    digest_id: str = Field(default_factory=lambda: new_id("zdig"), min_length=1)
+    thread_id: str = Field(min_length=1)
+    generation: int = Field(ge=0)
+    trigger: ZeusDigestTrigger = "idle_auto"
+    summary_markdown: str = ""
+    decisions: list[str] = Field(default_factory=list)
+    project_highlights: dict[str, list[str]] = Field(default_factory=dict)
+    open_loops: list[str] = Field(default_factory=list)
+    message_count: int = Field(default=0, ge=0)
+    first_message_at: datetime | None = None
+    last_message_at: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -1867,6 +1891,10 @@ class ZeusTurnResult(StrictModel):
     user_message: ZeusMessage
     assistant_message: ZeusMessage
     delegations: list[DelegationRecord] = Field(default_factory=list)
+    resolved_project_id: str | None = None
+    resolved_project_slug: str | None = None
+    routing_source: str | None = None
+    routing_reason: str | None = None
     steps_taken: int = Field(default=0, ge=0)
     stop_reason: str = "completed"
     input_tokens: int = Field(default=0, ge=0)

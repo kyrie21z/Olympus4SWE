@@ -17,6 +17,8 @@ from olympus.core.contracts import (
     ProjectRecord,
     ProjectStatus,
     WorkspaceModeName,
+    ZeusDigest,
+    ZeusDigestTrigger,
     ZeusMessage,
     ZeusThread,
     new_id,
@@ -73,6 +75,7 @@ CREATE TABLE IF NOT EXISTS projects (
     is_git_repo INTEGER NOT NULL DEFAULT 0,
     default_branch TEXT,
     default_workspace_mode TEXT NOT NULL DEFAULT 'brownfield',
+    aliases_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -93,6 +96,8 @@ CREATE TABLE IF NOT EXISTS zeus_messages (
     generation INTEGER NOT NULL DEFAULT 0,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(project_id) ON DELETE SET NULL,
+    project_slug TEXT,
     delegations_json TEXT NOT NULL DEFAULT '[]',
     tool_trace_json TEXT NOT NULL DEFAULT '[]',
     token_usage_json TEXT NOT NULL DEFAULT '{}',
@@ -102,6 +107,25 @@ CREATE TABLE IF NOT EXISTS zeus_messages (
 
 CREATE INDEX IF NOT EXISTS idx_zeus_messages_thread
 ON zeus_messages (thread_id, seq);
+
+CREATE TABLE IF NOT EXISTS zeus_digests (
+    digest_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES zeus_threads(thread_id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'idle_auto',
+    summary_markdown TEXT NOT NULL DEFAULT '',
+    decisions_json TEXT NOT NULL DEFAULT '[]',
+    project_highlights_json TEXT NOT NULL DEFAULT '{}',
+    open_loops_json TEXT NOT NULL DEFAULT '[]',
+    message_count INTEGER NOT NULL DEFAULT 0,
+    first_message_at TEXT,
+    last_message_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(thread_id, generation)
+);
+
+CREATE INDEX IF NOT EXISTS idx_zeus_digests_created
+ON zeus_digests (created_at DESC);
 
 CREATE TABLE IF NOT EXISTS delegations (
     delegation_id TEXT PRIMARY KEY,
@@ -227,9 +251,18 @@ class GlobalStore:
             self._migrate_legacy_tables(conn)
             conn.executescript(_GLOBAL_SCHEMA_SQL)
             self._migrate_zeus_messages_columns(conn)
+            self._migrate_projects_columns(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_zeus_messages_generation "
                 "ON zeus_messages (thread_id, generation, seq)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_zeus_messages_project "
+                "ON zeus_messages (project_id, created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_zeus_messages_project_slug "
+                "ON zeus_messages (project_slug, created_at)"
             )
         finally:
             conn.close()
@@ -353,16 +386,45 @@ class GlobalStore:
             raise
 
     @staticmethod
-    def _zeus_messages_has_generation(conn: sqlite3.Connection) -> bool:
-        rows = conn.execute("PRAGMA table_info(zeus_messages)").fetchall()
-        return any(str(row["name"]) == "generation" for row in rows)
+    def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(row["name"]) for row in rows}
+
+    @staticmethod
+    def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        return row is not None
+
+    @classmethod
+    def _zeus_messages_has_generation(cls, conn: sqlite3.Connection) -> bool:
+        return "generation" in cls._table_columns(conn, "zeus_messages")
 
     @classmethod
     def _migrate_zeus_messages_columns(cls, conn: sqlite3.Connection) -> None:
-        """Idempotently add the generation column to pre-existing zeus_messages tables."""
-        if not cls._zeus_messages_has_generation(conn):
+        """Idempotently add generation/project columns to pre-existing zeus_messages tables."""
+        cols = cls._table_columns(conn, "zeus_messages")
+        if "generation" not in cols:
             conn.execute(
                 "ALTER TABLE zeus_messages ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+            )
+        if "project_id" not in cols:
+            conn.execute(
+                "ALTER TABLE zeus_messages "
+                "ADD COLUMN project_id TEXT REFERENCES projects(project_id) ON DELETE SET NULL"
+            )
+        if "project_slug" not in cols:
+            conn.execute("ALTER TABLE zeus_messages ADD COLUMN project_slug TEXT")
+
+    @classmethod
+    def _migrate_projects_columns(cls, conn: sqlite3.Connection) -> None:
+        """Idempotently add aliases_json to pre-existing projects tables."""
+        cols = cls._table_columns(conn, "projects")
+        if "aliases_json" not in cols:
+            conn.execute(
+                "ALTER TABLE projects ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'"
             )
 
     @contextmanager
@@ -413,7 +475,25 @@ class GlobalStore:
                 conn.close()
 
     @staticmethod
-    def _project_from_row(row: sqlite3.Row) -> ProjectRecord:
+    def _normalize_aliases(aliases: Sequence[str]) -> list[str]:
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for raw in aliases:
+            item = " ".join(str(raw).strip().split())
+            if not item:
+                continue
+            key = item.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(item)
+        return cleaned
+
+    @classmethod
+    def _project_from_row(cls, row: sqlite3.Row) -> ProjectRecord:
+        keys = set(row.keys())
+        raw_aliases = json.loads(str(row["aliases_json"] or "[]")) if "aliases_json" in keys else []
+        aliases = cls._normalize_aliases(raw_aliases) if isinstance(raw_aliases, list) else []
         return ProjectRecord(
             project_id=str(row["project_id"]),
             slug=str(row["slug"]),
@@ -425,6 +505,7 @@ class GlobalStore:
             is_git_repo=bool(row["is_git_repo"]),
             default_branch=row["default_branch"],
             default_workspace_mode=row["default_workspace_mode"],
+            aliases=aliases,
             created_at=datetime.fromisoformat(str(row["created_at"])),
             updated_at=datetime.fromisoformat(str(row["updated_at"])),
         )
@@ -443,6 +524,7 @@ class GlobalStore:
 
     @classmethod
     def _zeus_message_from_row(cls, row: sqlite3.Row) -> ZeusMessage:
+        keys = set(row.keys())
         raw_delegations = json.loads(str(row["delegations_json"] or "[]"))
         raw_trace = json.loads(str(row["tool_trace_json"] or "[]"))
         raw_usage = json.loads(str(row["token_usage_json"] or "{}"))
@@ -455,11 +537,57 @@ class GlobalStore:
             message_id=str(row["message_id"]),
             thread_id=str(row["thread_id"]),
             seq=int(row["seq"]),
+            generation=int(row["generation"]) if "generation" in keys else 0,
             role=row["role"],
             content=str(row["content"]),
+            project_id=(
+                str(row["project_id"])
+                if "project_id" in keys and row["project_id"]
+                else None
+            ),
+            project_slug=(
+                str(row["project_slug"]) if "project_slug" in keys and row["project_slug"] else None
+            ),
             delegations=delegations,
             tool_trace=list(raw_trace),
             token_usage={str(k): int(v) for k, v in dict(raw_usage).items()},
+            created_at=datetime.fromisoformat(str(row["created_at"])),
+        )
+
+    @staticmethod
+    def _zeus_digest_from_row(row: sqlite3.Row) -> ZeusDigest:
+        raw_decisions = json.loads(str(row["decisions_json"] or "[]"))
+        raw_highlights = json.loads(str(row["project_highlights_json"] or "{}"))
+        raw_loops = json.loads(str(row["open_loops_json"] or "[]"))
+        project_highlights: dict[str, list[str]] = {}
+        if isinstance(raw_highlights, dict):
+            for slug, items in raw_highlights.items():
+                if isinstance(items, list):
+                    project_highlights[str(slug)] = [str(x) for x in items if str(x).strip()]
+        return ZeusDigest(
+            digest_id=str(row["digest_id"]),
+            thread_id=str(row["thread_id"]),
+            generation=int(row["generation"]),
+            trigger=row["trigger"],
+            summary_markdown=str(row["summary_markdown"] or ""),
+            decisions=[str(x) for x in raw_decisions if str(x).strip()]
+            if isinstance(raw_decisions, list)
+            else [],
+            project_highlights=project_highlights,
+            open_loops=[str(x) for x in raw_loops if str(x).strip()]
+            if isinstance(raw_loops, list)
+            else [],
+            message_count=int(row["message_count"] or 0),
+            first_message_at=(
+                datetime.fromisoformat(str(row["first_message_at"]))
+                if row["first_message_at"]
+                else None
+            ),
+            last_message_at=(
+                datetime.fromisoformat(str(row["last_message_at"]))
+                if row["last_message_at"]
+                else None
+            ),
             created_at=datetime.fromisoformat(str(row["created_at"])),
         )
 
@@ -506,8 +634,8 @@ class GlobalStore:
                     INSERT INTO projects (
                         project_id, slug, name, root_path, state_dir, context_path,
                         status, is_git_repo, default_branch, default_workspace_mode,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        aliases_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.project_id,
@@ -520,6 +648,7 @@ class GlobalStore:
                         int(record.is_git_repo),
                         record.default_branch,
                         record.default_workspace_mode,
+                        json.dumps(self._normalize_aliases(record.aliases), ensure_ascii=False),
                         record.created_at.isoformat(),
                         record.updated_at.isoformat(),
                     ),
@@ -612,6 +741,10 @@ class GlobalStore:
         """Update a project's lifecycle status."""
         return self.update_project(project_id, status=status)
 
+    def update_project_aliases(self, project_id: str, aliases: Sequence[str]) -> ProjectRecord:
+        """Replace a project's voice/spoken alias list."""
+        return self.update_project(project_id, aliases=aliases)
+
     def update_project(
         self,
         project_id: str,
@@ -622,6 +755,7 @@ class GlobalStore:
         default_branch: str | None = None,
         update_default_branch: bool = False,
         default_workspace_mode: WorkspaceModeName | None = None,
+        aliases: Sequence[str] | None = None,
     ) -> ProjectRecord:
         """Update mutable project metadata fields."""
         now = utc_now().isoformat()
@@ -649,14 +783,33 @@ class GlobalStore:
                 if default_workspace_mode is not None
                 else str(existing["default_workspace_mode"])
             )
+            existing_aliases_json = (
+                str(existing["aliases_json"] or "[]")
+                if "aliases_json" in set(existing.keys())
+                else "[]"
+            )
+            new_aliases_json = (
+                json.dumps(self._normalize_aliases(aliases), ensure_ascii=False)
+                if aliases is not None
+                else existing_aliases_json
+            )
             conn.execute(
                 """
                 UPDATE projects
                 SET name = ?, status = ?, is_git_repo = ?, default_branch = ?,
-                    default_workspace_mode = ?, updated_at = ?
+                    default_workspace_mode = ?, aliases_json = ?, updated_at = ?
                 WHERE project_id = ?
                 """,
-                (new_name, new_status, new_is_git, new_branch, new_mode, now, project_id),
+                (
+                    new_name,
+                    new_status,
+                    new_is_git,
+                    new_branch,
+                    new_mode,
+                    new_aliases_json,
+                    now,
+                    project_id,
+                ),
             )
             updated = conn.execute(
                 "SELECT * FROM projects WHERE project_id = ?",
@@ -862,8 +1015,10 @@ class GlobalStore:
         token_usage: Mapping[str, int] | None = None,
         message_id: str | None = None,
         generation: int | None = None,
+        project_id: str | None = None,
+        project_slug: str | None = None,
     ) -> ZeusMessage:
-        """Append a sequenced message to a Zeus thread, tagged with its generation."""
+        """Append a sequenced message to a Zeus thread with generation & optional project."""
         msg_id = message_id or new_id("zmsg")
         now = utc_now().isoformat()
         delegations_json = json.dumps(
@@ -894,8 +1049,9 @@ class GlobalStore:
                 """
                 INSERT INTO zeus_messages (
                     message_id, thread_id, seq, generation, role, content,
+                    project_id, project_slug,
                     delegations_json, tool_trace_json, token_usage_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     msg_id,
@@ -904,6 +1060,8 @@ class GlobalStore:
                     effective_generation,
                     role,
                     content,
+                    project_id,
+                    project_slug,
                     delegations_json,
                     trace_json,
                     usage_json,
@@ -920,6 +1078,243 @@ class GlobalStore:
             ).fetchone()
             assert created is not None
             return self._zeus_message_from_row(created)
+
+    def update_zeus_message_project(
+        self,
+        message_id: str,
+        *,
+        project_id: str | None,
+        project_slug: str | None,
+    ) -> ZeusMessage:
+        """Bind or clear project attribution on an existing Zeus message."""
+        with self._tx() as conn:
+            cursor = conn.execute(
+                "UPDATE zeus_messages SET project_id = ?, project_slug = ? WHERE message_id = ?",
+                (project_id, project_slug, message_id),
+            )
+            if cursor.rowcount == 0:
+                raise GlobalStoreError(f"Zeus message {message_id!r} not found")
+            row = conn.execute(
+                "SELECT * FROM zeus_messages WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            assert row is not None
+            return self._zeus_message_from_row(row)
+
+    def get_latest_zeus_message(
+        self,
+        thread_id: str,
+        *,
+        generation: int | None = None,
+    ) -> ZeusMessage | None:
+        """Return the most recent message in a thread (optionally scoped to one generation)."""
+        if not self.db_path.is_file():
+            return None
+        conn = open_sqlite_readonly(self.db_path)
+        try:
+            clauses = ["thread_id = ?"]
+            params: list[Any] = [thread_id]
+            if generation is not None:
+                if self._zeus_messages_has_generation(conn):
+                    clauses.append("generation = ?")
+                    params.append(int(generation))
+                elif int(generation) != 0:
+                    return None
+            row = conn.execute(
+                f"SELECT * FROM zeus_messages WHERE {' AND '.join(clauses)} "
+                "ORDER BY seq DESC LIMIT 1",
+                tuple(params),
+            ).fetchone()
+            return self._zeus_message_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_project_zeus_messages(
+        self,
+        project_ref: str,
+        *,
+        limit: int = 40,
+    ) -> list[ZeusMessage]:
+        """Return chronological Zeus Q&A messages attributed to one project across all threads."""
+        if not self.db_path.is_file():
+            return []
+        project = self.find_project(project_ref)
+        target_id = project.project_id if project is not None else None
+        target_slug = project.slug if project is not None else project_ref.strip()
+        if not target_id and not target_slug:
+            return []
+        conn = open_sqlite_readonly(self.db_path)
+        try:
+            cols = self._table_columns(conn, "zeus_messages")
+            if "project_id" not in cols and "project_slug" not in cols:
+                return []
+            clauses: list[str] = []
+            params: list[Any] = []
+            if target_id and "project_id" in cols:
+                clauses.append("project_id = ?")
+                params.append(target_id)
+            if target_slug and "project_slug" in cols:
+                clauses.append("project_slug = ?")
+                params.append(target_slug)
+            if not clauses:
+                return []
+            where_sql = " OR ".join(clauses)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM (
+                    SELECT * FROM zeus_messages
+                    WHERE {where_sql}
+                    ORDER BY created_at DESC, seq DESC
+                    LIMIT ?
+                )
+                ORDER BY created_at ASC, seq ASC
+                """,
+                (*params, max(1, int(limit))),
+            ).fetchall()
+            return [self._zeus_message_from_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def count_project_zeus_messages(self) -> dict[str, int]:
+        """Return message counts grouped by project_id for active project badges (read-only)."""
+        if not self.db_path.is_file():
+            return {}
+        conn = open_sqlite_readonly(self.db_path)
+        try:
+            if "project_id" not in self._table_columns(conn, "zeus_messages"):
+                return {}
+            rows = conn.execute(
+                """
+                SELECT project_id, COUNT(*) AS cnt
+                FROM zeus_messages
+                WHERE project_id IS NOT NULL
+                GROUP BY project_id
+                """
+            ).fetchall()
+            return {str(row["project_id"]): int(row["cnt"]) for row in rows}
+        finally:
+            conn.close()
+
+    # ---- Zeus Digests (Idle / Handoff Distilled Keypoints) ----------------
+
+    def record_zeus_digest(
+        self,
+        *,
+        thread_id: str,
+        generation: int,
+        trigger: ZeusDigestTrigger,
+        summary_markdown: str,
+        decisions: Sequence[str] = (),
+        project_highlights: Mapping[str, Sequence[str]] | None = None,
+        open_loops: Sequence[str] = (),
+        message_count: int = 0,
+        first_message_at: datetime | None = None,
+        last_message_at: datetime | None = None,
+        digest_id: str | None = None,
+    ) -> ZeusDigest:
+        """Idempotently store distilled keypoints for one (thread_id, generation)."""
+        did = digest_id or new_id("zdig")
+        now = utc_now().isoformat()
+        clean_decisions = [str(x).strip() for x in decisions if str(x).strip()]
+        clean_loops = [str(x).strip() for x in open_loops if str(x).strip()]
+        clean_highlights: dict[str, list[str]] = {}
+        for slug, items in (project_highlights or {}).items():
+            clean_items = [str(x).strip() for x in items if str(x).strip()]
+            if clean_items:
+                clean_highlights[str(slug).strip()] = clean_items
+
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO zeus_digests (
+                    digest_id, thread_id, generation, trigger, summary_markdown,
+                    decisions_json, project_highlights_json, open_loops_json,
+                    message_count, first_message_at, last_message_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id, generation) DO UPDATE SET
+                    trigger = excluded.trigger,
+                    summary_markdown = excluded.summary_markdown,
+                    decisions_json = excluded.decisions_json,
+                    project_highlights_json = excluded.project_highlights_json,
+                    open_loops_json = excluded.open_loops_json,
+                    message_count = excluded.message_count,
+                    first_message_at = excluded.first_message_at,
+                    last_message_at = excluded.last_message_at,
+                    created_at = excluded.created_at
+                """,
+                (
+                    did,
+                    thread_id,
+                    int(generation),
+                    trigger,
+                    summary_markdown,
+                    json.dumps(clean_decisions, ensure_ascii=False),
+                    json.dumps(clean_highlights, ensure_ascii=False),
+                    json.dumps(clean_loops, ensure_ascii=False),
+                    max(0, int(message_count)),
+                    first_message_at.isoformat() if first_message_at is not None else None,
+                    last_message_at.isoformat() if last_message_at is not None else None,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM zeus_digests WHERE thread_id = ? AND generation = ?",
+                (thread_id, int(generation)),
+            ).fetchone()
+            assert row is not None
+            return self._zeus_digest_from_row(row)
+
+    def find_zeus_digest(self, thread_id: str, generation: int) -> ZeusDigest | None:
+        """Find an existing distilled digest for a specific (thread_id, generation)."""
+        if not self.db_path.is_file():
+            return None
+        conn = open_sqlite_readonly(self.db_path)
+        try:
+            if not self._table_exists(conn, "zeus_digests"):
+                return None
+            row = conn.execute(
+                "SELECT * FROM zeus_digests WHERE thread_id = ? AND generation = ? LIMIT 1",
+                (thread_id, int(generation)),
+            ).fetchone()
+            return self._zeus_digest_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_zeus_digests(
+        self,
+        *,
+        thread_id: str | None = None,
+        limit: int = 10,
+    ) -> list[ZeusDigest]:
+        """List distilled generation digests newest-first (read-only)."""
+        if not self.db_path.is_file():
+            return []
+        conn = open_sqlite_readonly(self.db_path)
+        try:
+            if not self._table_exists(conn, "zeus_digests"):
+                return []
+            if thread_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM zeus_digests
+                    WHERE thread_id = ?
+                    ORDER BY generation DESC, created_at DESC
+                    LIMIT ?
+                    """,
+                    (thread_id, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM zeus_digests
+                    ORDER BY created_at DESC, generation DESC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+            return [self._zeus_digest_from_row(row) for row in rows]
+        finally:
+            conn.close()
 
     def list_zeus_messages(
         self,

@@ -516,6 +516,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zeus/digests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Zeus Digests */
+        get: operations["list_zeus_digests_api_zeus_digests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/zeus/engine": {
         parameters: {
             query?: never;
@@ -548,6 +565,58 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/projects/{slug}/aliases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Zeus Project Aliases */
+        patch: operations["update_zeus_project_aliases_api_zeus_projects__slug__aliases_patch"];
+        trace?: never;
+    };
+    "/api/zeus/projects/{slug}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Zeus Project Messages */
+        get: operations["get_zeus_project_messages_api_zeus_projects__slug__messages_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/runtime-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Zeus Runtime Config */
+        get: operations["get_zeus_runtime_config_api_zeus_runtime_config_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Zeus Runtime Config */
+        patch: operations["update_zeus_runtime_config_api_zeus_runtime_config_patch"];
         trace?: never;
     };
     "/api/zeus/stream": {
@@ -601,6 +670,23 @@ export interface paths {
         head?: never;
         /** Rename Zeus Thread */
         patch: operations["rename_zeus_thread_api_zeus_threads__thread_id__patch"];
+        trace?: never;
+    };
+    "/api/zeus/threads/{thread_id}/distill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Distill Zeus Thread */
+        post: operations["distill_zeus_thread_api_zeus_threads__thread_id__distill_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/zeus/threads/{thread_id}/handoff": {
@@ -3407,6 +3493,8 @@ export interface components {
         SendZeusMessageRequest: {
             /** Base Url */
             base_url?: string | null;
+            /** Idle Distill Minutes */
+            idle_distill_minutes?: number | null;
             /** Message */
             message: string;
             /** Model */
@@ -3418,6 +3506,12 @@ export interface components {
              * @default false
              */
             record_only: boolean;
+            /** Router Model */
+            router_model?: string | null;
+            /** Router Provider */
+            router_provider?: string | null;
+            /** Target Project Slug */
+            target_project_slug?: string | null;
         };
         /**
          * SpecStatus
@@ -3721,6 +3815,27 @@ export interface components {
              * @enum {string}
              */
             mode: "replace" | "append";
+        };
+        /** UpdateProjectAliasesRequest */
+        UpdateProjectAliasesRequest: {
+            /** Aliases */
+            aliases?: string[];
+        };
+        /** UpdateZeusRuntimeConfigRequest */
+        UpdateZeusRuntimeConfigRequest: {
+            /** Auto Pull Project Drawer */
+            auto_pull_project_drawer?: boolean | null;
+            /**
+             * Clear Router
+             * @default false
+             */
+            clear_router: boolean;
+            /** Idle Distill Minutes */
+            idle_distill_minutes?: number | null;
+            /** Router Model */
+            router_model?: string | null;
+            /** Router Provider */
+            router_provider?: string | null;
         };
         /** UpdateZeusThreadRequest */
         UpdateZeusThreadRequest: {
@@ -4038,6 +4153,63 @@ export interface components {
             /** Zeus Thread Id */
             zeus_thread_id: string;
         };
+        /** ZeusDigestListResponse */
+        ZeusDigestListResponse: {
+            /** Digests */
+            digests: components["schemas"]["ZeusDigestView"][];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+        };
+        /** ZeusDigestResponse */
+        ZeusDigestResponse: {
+            digest?: components["schemas"]["ZeusDigestView"] | null;
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            thread: components["schemas"]["ZeusThreadSummary"];
+        };
+        /** ZeusDigestView */
+        ZeusDigestView: {
+            /** Created At */
+            created_at: string;
+            /** Decisions */
+            decisions?: string[];
+            /** Digest Id */
+            digest_id: string;
+            /** First Message At */
+            first_message_at?: string | null;
+            /** Generation */
+            generation: number;
+            /** Last Message At */
+            last_message_at?: string | null;
+            /**
+             * Message Count
+             * @default 0
+             */
+            message_count: number;
+            /** Open Loops */
+            open_loops?: string[];
+            /** Project Highlights */
+            project_highlights?: {
+                [key: string]: string[];
+            };
+            /** Summary Markdown */
+            summary_markdown: string;
+            /** Thread Id */
+            thread_id: string;
+            /**
+             * Trigger
+             * @enum {string}
+             */
+            trigger: "idle_auto" | "gap_auto" | "manual_handoff";
+        };
         /** ZeusDriverStatus */
         ZeusDriverStatus: {
             /** Available */
@@ -4078,12 +4250,21 @@ export interface components {
             content: string;
             /** Created At */
             created_at: string;
+            /**
+             * Generation
+             * @default 0
+             */
+            generation: number;
             /** Message Id */
             message_id: string;
             /** Metadata */
             metadata?: {
                 [key: string]: unknown;
             };
+            /** Project Id */
+            project_id?: string | null;
+            /** Project Slug */
+            project_slug?: string | null;
             /**
              * Role
              * @enum {string}
@@ -4107,6 +4288,40 @@ export interface components {
             /** Projects */
             projects: components["schemas"]["ZeusProjectView"][];
         };
+        /** ZeusProjectMessagesResponse */
+        ZeusProjectMessagesResponse: {
+            /** Active Delegations */
+            active_delegations?: components["schemas"]["ZeusDelegationView"][];
+            /** Messages */
+            messages: components["schemas"]["ZeusMessageView"][];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            project: components["schemas"]["ZeusProjectView"];
+            /**
+             * Summary Excerpt
+             * @default
+             */
+            summary_excerpt: string;
+            /**
+             * Total Count
+             * @default 0
+             */
+            total_count: number;
+        };
+        /** ZeusProjectResponse */
+        ZeusProjectResponse: {
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            project: components["schemas"]["ZeusProjectView"];
+        };
         /** ZeusProjectView */
         ZeusProjectView: {
             /**
@@ -4114,6 +4329,8 @@ export interface components {
              * @default 0
              */
             active_delegation_count: number;
+            /** Aliases */
+            aliases?: string[];
             /**
              * Default Workspace Mode
              * @enum {string}
@@ -4128,6 +4345,11 @@ export interface components {
             is_archived: boolean;
             /** Latest Run Id */
             latest_run_id?: string | null;
+            /**
+             * Message Count
+             * @default 0
+             */
+            message_count: number;
             /** Name */
             name: string;
             /**
@@ -4143,6 +4365,33 @@ export interface components {
             slug: string;
             /** Updated At */
             updated_at: string;
+        };
+        /** ZeusRuntimeConfig */
+        ZeusRuntimeConfig: {
+            /**
+             * Auto Pull Project Drawer
+             * @default true
+             */
+            auto_pull_project_drawer: boolean;
+            /**
+             * Idle Distill Minutes
+             * @default 20
+             */
+            idle_distill_minutes: number;
+            /** Router Model */
+            router_model?: string | null;
+            /** Router Provider */
+            router_provider?: string | null;
+        };
+        /** ZeusRuntimeConfigResponse */
+        ZeusRuntimeConfigResponse: {
+            config: components["schemas"]["ZeusRuntimeConfig"];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
         };
         /** ZeusStreamSnapshot */
         ZeusStreamSnapshot: {
@@ -4160,6 +4409,8 @@ export interface components {
             pending_escalations: components["schemas"]["EscalationView"][];
             /** Projects */
             projects: components["schemas"]["ZeusProjectView"][];
+            /** Recent Digests */
+            recent_digests?: components["schemas"]["ZeusDigestView"][];
             /** Running Delegation Count */
             running_delegation_count: number;
             /** Threads */
@@ -4170,6 +4421,8 @@ export interface components {
             active_turn?: components["schemas"]["ZeusTurnStatus"] | null;
             /** Delegations */
             delegations: components["schemas"]["ZeusDelegationView"][];
+            /** Digests */
+            digests?: components["schemas"]["ZeusDigestView"][];
             /** Escalations */
             escalations: components["schemas"]["EscalationView"][];
             /** Messages */
@@ -4257,6 +4510,14 @@ export interface components {
             error?: string | null;
             /** Escalation Ids */
             escalation_ids?: string[];
+            /** Resolved Project Id */
+            resolved_project_id?: string | null;
+            /** Resolved Project Slug */
+            resolved_project_slug?: string | null;
+            /** Routing Reason */
+            routing_reason?: string | null;
+            /** Routing Source */
+            routing_source?: string | null;
             /**
              * Status
              * @enum {string}
@@ -5509,6 +5770,38 @@ export interface operations {
             };
         };
     };
+    list_zeus_digests_api_zeus_digests_get: {
+        parameters: {
+            query?: {
+                thread_id?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusDigestListResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     get_zeus_engine_api_zeus_engine_get: {
         parameters: {
             query?: never;
@@ -5563,6 +5856,181 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_zeus_project_aliases_api_zeus_projects__slug__aliases_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProjectAliasesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    get_zeus_project_messages_api_zeus_projects__slug__messages_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectMessagesResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_zeus_runtime_config_api_zeus_runtime_config_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusRuntimeConfigResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_zeus_runtime_config_api_zeus_runtime_config_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateZeusRuntimeConfigRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusRuntimeConfigResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
                 };
             };
         };
@@ -5722,6 +6190,55 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ZeusThreadResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    distill_zeus_thread_api_zeus_threads__thread_id__distill_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusDigestResponse"];
                 };
             };
             /** @description Bad Request */

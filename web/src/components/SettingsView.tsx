@@ -5,10 +5,12 @@
  */
 import {
   Check,
+  Clock,
   Cpu,
   Globe,
   Moon,
   Palette,
+  PanelRightOpen,
   RotateCcw,
   Server,
   Sparkles,
@@ -18,7 +20,14 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
-import { getZeusEngineStatus, type ZeusEngineStatusResponse } from "../api/zeusClient";
+import {
+  distillZeusThread,
+  getZeusEngineStatus,
+  getZeusRuntimeConfig,
+  updateZeusRuntimeConfig,
+  type ZeusEngineStatusResponse,
+  type ZeusRuntimeConfig,
+} from "../api/zeusClient";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
 import {
@@ -138,22 +147,58 @@ const SIZE_OPTIONS: { id: FontSizePreset; label: string; px: string }[] = [
   { id: "xl", label: "宽松", px: "16px" },
 ];
 
+const IDLE_DISTILL_OPTIONS: { minutes: number; label: string }[] = [
+  { minutes: 0, label: "关闭" },
+  { minutes: 15, label: "15 分钟" },
+  { minutes: 20, label: "20 分钟" },
+  { minutes: 30, label: "30 分钟" },
+  { minutes: 60, label: "60 分钟" },
+];
+
 export interface SettingsViewProps {
   theme: "light" | "dark";
   onSetTheme: (theme: "light" | "dark") => void;
+  activeThreadId?: string | null;
+  onRuntimeConfigChanged?: (cfg: ZeusRuntimeConfig) => void;
+  onDistilled?: () => void;
 }
 
-export function SettingsView({ theme, onSetTheme }: SettingsViewProps) {
+export function SettingsView({
+  theme,
+  onSetTheme,
+  activeThreadId,
+  onRuntimeConfigChanged,
+  onDistilled,
+}: SettingsViewProps) {
   const { locale, setLocale, t } = useI18n();
   const prefs = usePreferences();
   const [engine, setEngine] = useState<ZeusEngineStatusResponse | null>(null);
   const [modelDraft, setModelDraft] = useState(prefs.defaultModel ?? "");
   const [savedModelNotice, setSavedModelNotice] = useState(false);
 
+  const [runtimeCfg, setRuntimeCfg] = useState<ZeusRuntimeConfig>({
+    idle_distill_minutes: 20,
+    router_provider: null,
+    router_model: null,
+    auto_pull_project_drawer: true,
+  });
+  const [routerModelDraft, setRouterModelDraft] = useState("");
+  const [savingRuntime, setSavingRuntime] = useState(false);
+  const [savedRuntimeNotice, setSavedRuntimeNotice] = useState(false);
+  const [distillingNow, setDistillingNow] = useState(false);
+  const [distillFeedback, setDistillFeedback] = useState<string | null>(null);
+
   const loadEngine = useCallback(async () => {
     try {
-      const next = await getZeusEngineStatus();
+      const [next, rt] = await Promise.all([
+        getZeusEngineStatus(),
+        getZeusRuntimeConfig().catch(() => null),
+      ]);
       setEngine(next);
+      if (rt?.config) {
+        setRuntimeCfg(rt.config);
+        setRouterModelDraft(rt.config.router_model ?? "");
+      }
     } catch {
       // Keep page interactive offline.
     }
@@ -174,6 +219,48 @@ export function SettingsView({ theme, onSetTheme }: SettingsViewProps) {
     updatePreferences({ defaultModel: modelDraft.trim() || null });
     setSavedModelNotice(true);
     window.setTimeout(() => setSavedModelNotice(false), 1800);
+  }
+
+  async function patchRuntime(
+    patch: Parameters<typeof updateZeusRuntimeConfig>[0],
+  ) {
+    setSavingRuntime(true);
+    try {
+      const res = await updateZeusRuntimeConfig(patch);
+      setRuntimeCfg(res.config);
+      setRouterModelDraft(res.config.router_model ?? "");
+      onRuntimeConfigChanged?.(res.config);
+      setSavedRuntimeNotice(true);
+      window.setTimeout(() => setSavedRuntimeNotice(false), 1800);
+    } catch {
+      // Keep interactive offline.
+    } finally {
+      setSavingRuntime(false);
+    }
+  }
+
+  async function handleDistillNow() {
+    if (!activeThreadId || distillingNow) return;
+    setDistillingNow(true);
+    setDistillFeedback(null);
+    try {
+      const res = await distillZeusThread(activeThreadId);
+      if (res.digest) {
+        setDistillFeedback(
+          t("已提炼 gen#{gen} 要点（{count} 条消息）并开启新上下文窗口。", {
+            gen: res.digest.generation,
+            count: res.digest.message_count,
+          }),
+        );
+        onDistilled?.();
+      } else {
+        setDistillFeedback(t("当前上下文窗口暂无待提炼的新对话。"));
+      }
+    } catch (err) {
+      setDistillFeedback(err instanceof Error ? err.message : t("提炼当前对话要点失败"));
+    } finally {
+      setDistillingNow(false);
+    }
   }
 
   return (
@@ -637,6 +724,220 @@ export function SettingsView({ theme, onSetTheme }: SettingsViewProps) {
               </div>
             </>
           )}
+        </div>
+      </section>
+
+      {/* ── Smart Context Distillation & Voice-Friendly Project Routing ── */}
+      <section
+        id="settings-context-routing-section"
+        className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-border/80 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Clock className="size-4 text-primary" />
+            <h2 className="text-sm font-semibold tracking-tight text-foreground">
+              {t("智能上下文与项目路由")}
+            </h2>
+          </div>
+          {savedRuntimeNotice && (
+            <span className="inline-flex items-center gap-1 text-2xs font-medium text-primary">
+              <Check className="size-3" />
+              {t("已保存")}
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-5 p-5">
+          {/* Idle Auto-Distillation Threshold */}
+          <div className="flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-medium text-foreground">
+                  {t("闲置自动提炼要点")}
+                </div>
+                <div className="text-xs text-muted-foreground">
+                  {t("Zeus 闲置超过阈值后自动提炼本轮要点并热清脑；下次对话自动注入要点，UI 历史保持连续。")}
+                </div>
+              </div>
+              {activeThreadId && (
+                <Button
+                  type="button"
+                  id="settings-distill-now"
+                  variant="outline"
+                  size="xs"
+                  disabled={distillingNow}
+                  onClick={() => void handleDistillNow()}
+                >
+                  <Sparkles className="size-3 text-primary" />
+                  <span>{distillingNow ? t("提炼中…") : t("立即提炼当前对话")}</span>
+                </Button>
+              )}
+            </div>
+
+            <div
+              className="grid grid-cols-5 gap-2"
+              role="radiogroup"
+              aria-label={t("闲置自动提炼要点")}
+            >
+              {IDLE_DISTILL_OPTIONS.map((opt) => {
+                const active = runtimeCfg.idle_distill_minutes === opt.minutes;
+                return (
+                  <button
+                    key={opt.minutes}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-settings-idle-minutes={opt.minutes}
+                    disabled={savingRuntime}
+                    className={cn(
+                      "flex cursor-pointer flex-col items-center justify-center rounded-xl border px-2 py-2.5 text-center text-xs font-medium transition-all",
+                      active
+                        ? "border-primary bg-primary/[0.06] text-foreground ring-1 ring-primary/30"
+                        : "border-border bg-background text-muted-foreground hover:border-border-strong hover:text-foreground",
+                    )}
+                    onClick={() => void patchRuntime({ idle_distill_minutes: opt.minutes })}
+                  >
+                    <span>{t(opt.label)}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {distillFeedback && (
+              <p className="m-0 rounded-lg border border-border/80 bg-secondary/50 px-3 py-2 text-xs text-foreground">
+                {distillFeedback}
+              </p>
+            )}
+          </div>
+
+          <Separator />
+
+          {/* Auto-Pull Right Project Q&A Drawer */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                <PanelRightOpen className="size-3.5 text-primary" />
+                <span>{t("同项目历史问答自动侧拉")}</span>
+              </div>
+              <div className="text-xs text-muted-foreground">
+                {t("当新需求归属到之前被其他项目淹没的项目时，自动在右侧拉出该项目前序问答。")}
+              </div>
+            </div>
+            <button
+              type="button"
+              id="settings-auto-pull-drawer"
+              role="switch"
+              aria-checked={runtimeCfg.auto_pull_project_drawer}
+              disabled={savingRuntime}
+              className={cn(
+                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors",
+                runtimeCfg.auto_pull_project_drawer
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border bg-secondary text-muted-foreground hover:text-foreground",
+              )}
+              onClick={() =>
+                void patchRuntime({
+                  auto_pull_project_drawer: !runtimeCfg.auto_pull_project_drawer,
+                })
+              }
+            >
+              <span>{runtimeCfg.auto_pull_project_drawer ? t("已开启") : t("已关闭")}</span>
+            </button>
+          </div>
+
+          <Separator />
+
+          {/* Step-0 Lightweight Project Router Model */}
+          <div className="flex flex-col gap-2.5">
+            <div>
+              <div className="text-sm font-medium text-foreground">
+                {t("免 @ 项目归属路由模型")}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                {t("可选指定独立轻量模型在对话第一步判定项目归属（适合语音输入）；留空则由主模型调用 bind_project_context 自动判定。")}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-settings-router-provider="auto"
+                disabled={savingRuntime}
+                className={cn(
+                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-all",
+                  !runtimeCfg.router_provider
+                    ? "border-primary bg-primary/[0.06] text-foreground ring-1 ring-primary/30"
+                    : "border-border bg-background text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => void patchRuntime({ clear_router: true })}
+              >
+                <Sparkles className="size-3 text-primary" />
+                <span>{t("自动（主模型工具判定）")}</span>
+              </button>
+              {providers.map((provider) => {
+                const active = runtimeCfg.router_provider === provider.id;
+                return (
+                  <button
+                    key={provider.id}
+                    type="button"
+                    data-settings-router-provider={provider.id}
+                    disabled={savingRuntime}
+                    className={cn(
+                      "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 font-mono text-xs transition-all",
+                      active
+                        ? "border-primary bg-primary/[0.06] text-foreground ring-1 ring-primary/30"
+                        : "border-border bg-background text-muted-foreground hover:text-foreground",
+                    )}
+                    onClick={() =>
+                      void patchRuntime({
+                        router_provider: provider.id,
+                        router_model: routerModelDraft.trim() || provider.defaultModel || null,
+                      })
+                    }
+                  >
+                    <StatusDot tone={provider.configured ? "ok" : "muted"} className="size-1.5" />
+                    <span>{provider.id}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {runtimeCfg.router_provider && (
+              <div className="flex items-center gap-2">
+                <input
+                  id="settings-router-model"
+                  type="text"
+                  className="h-9 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+                  placeholder={t("轻量路由模型 ID（如 gpt-4o-mini / deepseek-chat / gemini-flash）")}
+                  value={routerModelDraft}
+                  onChange={(e) => setRouterModelDraft(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      void patchRuntime({
+                        router_provider: runtimeCfg.router_provider,
+                        router_model: routerModelDraft.trim() || null,
+                      });
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  id="settings-save-router-model"
+                  variant="default"
+                  size="sm"
+                  disabled={savingRuntime}
+                  onClick={() =>
+                    void patchRuntime({
+                      router_provider: runtimeCfg.router_provider,
+                      router_model: routerModelDraft.trim() || null,
+                    })
+                  }
+                >
+                  {t("应用路由模型")}
+                </Button>
+              </div>
+            )}
+          </div>
         </div>
       </section>
     </div>

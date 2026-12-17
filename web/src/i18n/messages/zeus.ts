@@ -332,6 +332,68 @@ export const EN: Record<string, string> = {
   "待吸收": "Pending",
   "近期 Nyx Dream 整理": "Recent Nyx Dream Consolidations",
   "尚未运行 Dream 离线整理。": "No Dream consolidation runs yet.",
+
+  // Project Q&A Context Rail, Voice-Friendly Routing & Idle Auto-Distillation
+  "同项目历史问答": "Same-Project Q&A History",
+  "同项目问答": "Project Q&A",
+  "轮": "turns",
+  "自动拉回": "Auto-pulled",
+  "配置语音口语别名": "Configure spoken aliases",
+  "收起右侧上下文": "Close project context drawer",
+  "语音口语别名（逗号分隔，用于免 @ 自动识别）":
+    "Spoken aliases (comma-separated for hands-free routing)",
+  "例如：船只识别, 重识别, 船舶实验": "e.g. ship reid, vessel model, maritime exp",
+  "已保存项目语音别名": "Project aliases saved",
+  "别名": "Aliases",
+  "正在拉取同项目历史问答…": "Loading project Q&A history…",
+  "该项目尚无历史问答记录。后续对话提及项目名称或口语别名时，问答将自动归集到此处。":
+    "No Q&A turns recorded for this project yet. Future mentions or spoken aliases will collect here automatically.",
+  "最新轮次": "Latest turn",
+  "问": "Q",
+  "答": "A",
+  "锚定 @{slug} 继续提问": "Continue with @{slug}",
+  "打开同项目历史问答": "Open project Q&A drawer",
+  "在右侧查看该项目历史问答": "View project Q&A history in side drawer",
+  "闲置自动提炼要点": "Idle Auto-Distillation",
+  "续聊前自动提炼要点": "Pre-Resume Auto-Distillation",
+  "阶段要点归档": "Episode Keypoints Archived",
+  "条对话": "messages",
+  "收起要点": "Hide keypoints",
+  "展开要点": "View keypoints",
+  "核心结论": "Key Decisions",
+  "分项目要点": "Per-Project Highlights",
+  "待跟进事项": "Open Loops",
+  "已判定归属": "Routed to",
+  "智能上下文与项目路由": "Smart Context & Project Routing",
+  "Zeus 闲置超过阈值后自动提炼本轮要点并热清脑；下次对话自动注入要点，UI 历史保持连续。":
+    "Automatically distill keypoints and start a clean LLM context generation after Zeus sits idle; UI history stays continuous.",
+  "立即提炼当前对话": "Distill Now",
+  "提炼中…": "Distilling…",
+  "15 分钟": "15 min",
+  "20 分钟": "20 min",
+  "30 分钟": "30 min",
+  "60 分钟": "60 min",
+  "已提炼 gen#{gen} 要点（{count} 条消息）并开启新上下文窗口。":
+    "Distilled gen#{gen} keypoints ({count} messages) and opened a clean LLM window.",
+  "当前上下文窗口暂无待提炼的新对话。": "No un-distilled turns in the current context window.",
+  "同项目历史问答自动侧拉": "Auto-Pull Project Q&A Drawer",
+  "当新需求归属到之前被其他项目淹没的项目时，自动在右侧拉出该项目前序问答。":
+    "Automatically slide open a project's prior Q&A history on the right when a new request returns to a buried project.",
+  "已开启": "Enabled",
+  "已关闭": "Disabled",
+  "免 @ 项目归属路由模型": "Hands-Free Project Router Model",
+  "可选指定独立轻量模型在对话第一步判定项目归属（适合语音输入）；留空则由主模型调用 bind_project_context 自动判定。":
+    "Optionally assign a fast model to classify project ownership before the turn (ideal for voice input); leave automatic to let the main model call bind_project_context.",
+  "自动（主模型工具判定）": "Auto (main model tool)",
+  "轻量路由模型 ID（如 gpt-4o-mini / deepseek-chat / gemini-flash）":
+    "Fast router model ID (e.g. gpt-4o-mini / deepseek-chat / gemini-flash)",
+  "应用路由模型": "Apply Router Model",
+  "提炼当前对话要点失败": "Failed to distill current conversation",
+  "加载同项目历史问答失败": "Failed to load project Q&A history",
+  "更新项目口语别名失败": "Failed to update project aliases",
+  "加载对话要点失败": "Failed to load conversation digests",
+  "加载智能路由配置失败": "Failed to load runtime routing config",
+  "保存智能路由配置失败": "Failed to save runtime routing config",
 };
 
 export const ZH: Record<string, string> = {};

@@ -7574,6 +7574,17 @@
             ],
             "title": "Base Url"
           },
+          "idle_distill_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Distill Minutes"
+          },
           "message": {
             "title": "Message",
             "type": "string"
@@ -7604,6 +7615,39 @@
             "default": false,
             "title": "Record Only",
             "type": "boolean"
+          },
+          "router_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Model"
+          },
+          "router_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Provider"
+          },
+          "target_project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Project Slug"
           }
         },
         "required": [
@@ -8421,6 +8465,78 @@
           "content"
         ],
         "title": "UpdateProfileRequest",
+        "type": "object"
+      },
+      "UpdateProjectAliasesRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Aliases",
+            "type": "array"
+          }
+        },
+        "title": "UpdateProjectAliasesRequest",
+        "type": "object"
+      },
+      "UpdateZeusRuntimeConfigRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_pull_project_drawer": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Pull Project Drawer"
+          },
+          "clear_router": {
+            "default": false,
+            "title": "Clear Router",
+            "type": "boolean"
+          },
+          "idle_distill_minutes": {
+            "anyOf": [
+              {
+                "maximum": 240.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Distill Minutes"
+          },
+          "router_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Model"
+          },
+          "router_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Provider"
+          }
+        },
+        "title": "UpdateZeusRuntimeConfigRequest",
         "type": "object"
       },
       "UpdateZeusThreadRequest": {
@@ -9374,6 +9490,153 @@
         "title": "ZeusDelegationView",
         "type": "object"
       },
+      "ZeusDigestListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "digests": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusDigestView"
+            },
+            "title": "Digests",
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "digests"
+        ],
+        "title": "ZeusDigestListResponse",
+        "type": "object"
+      },
+      "ZeusDigestResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZeusDigestView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ZeusThreadSummary"
+          }
+        },
+        "required": [
+          "thread"
+        ],
+        "title": "ZeusDigestResponse",
+        "type": "object"
+      },
+      "ZeusDigestView": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "decisions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Decisions",
+            "type": "array"
+          },
+          "digest_id": {
+            "title": "Digest Id",
+            "type": "string"
+          },
+          "first_message_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Message At"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "last_message_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Message At"
+          },
+          "message_count": {
+            "default": 0,
+            "title": "Message Count",
+            "type": "integer"
+          },
+          "open_loops": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Open Loops",
+            "type": "array"
+          },
+          "project_highlights": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Project Highlights",
+            "type": "object"
+          },
+          "summary_markdown": {
+            "title": "Summary Markdown",
+            "type": "string"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "trigger": {
+            "enum": [
+              "idle_auto",
+              "gap_auto",
+              "manual_handoff"
+            ],
+            "title": "Trigger",
+            "type": "string"
+          }
+        },
+        "required": [
+          "digest_id",
+          "thread_id",
+          "generation",
+          "trigger",
+          "summary_markdown",
+          "created_at"
+        ],
+        "title": "ZeusDigestView",
+        "type": "object"
+      },
       "ZeusDriverStatus": {
         "additionalProperties": false,
         "properties": {
@@ -9485,6 +9748,11 @@
             "title": "Created At",
             "type": "string"
           },
+          "generation": {
+            "default": 0,
+            "title": "Generation",
+            "type": "integer"
+          },
           "message_id": {
             "title": "Message Id",
             "type": "string"
@@ -9493,6 +9761,28 @@
             "additionalProperties": true,
             "title": "Metadata",
             "type": "object"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Slug"
           },
           "role": {
             "enum": [
@@ -9548,6 +9838,69 @@
         "title": "ZeusProjectListResponse",
         "type": "object"
       },
+      "ZeusProjectMessagesResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "active_delegations": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusDelegationView"
+            },
+            "title": "Active Delegations",
+            "type": "array"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusMessageView"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ZeusProjectView"
+          },
+          "summary_excerpt": {
+            "default": "",
+            "title": "Summary Excerpt",
+            "type": "string"
+          },
+          "total_count": {
+            "default": 0,
+            "title": "Total Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project",
+          "messages"
+        ],
+        "title": "ZeusProjectMessagesResponse",
+        "type": "object"
+      },
+      "ZeusProjectResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ZeusProjectView"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "title": "ZeusProjectResponse",
+        "type": "object"
+      },
       "ZeusProjectView": {
         "additionalProperties": false,
         "properties": {
@@ -9555,6 +9908,13 @@
             "default": 0,
             "title": "Active Delegation Count",
             "type": "integer"
+          },
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Aliases",
+            "type": "array"
           },
           "default_workspace_mode": {
             "enum": [
@@ -9584,6 +9944,11 @@
               }
             ],
             "title": "Latest Run Id"
+          },
+          "message_count": {
+            "default": 0,
+            "title": "Message Count",
+            "type": "integer"
           },
           "name": {
             "title": "Name",
@@ -9623,6 +9988,66 @@
         "title": "ZeusProjectView",
         "type": "object"
       },
+      "ZeusRuntimeConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_pull_project_drawer": {
+            "default": true,
+            "title": "Auto Pull Project Drawer",
+            "type": "boolean"
+          },
+          "idle_distill_minutes": {
+            "default": 20,
+            "maximum": 240.0,
+            "minimum": 0.0,
+            "title": "Idle Distill Minutes",
+            "type": "integer"
+          },
+          "router_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Model"
+          },
+          "router_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Provider"
+          }
+        },
+        "title": "ZeusRuntimeConfig",
+        "type": "object"
+      },
+      "ZeusRuntimeConfigResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/ZeusRuntimeConfig"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "config"
+        ],
+        "title": "ZeusRuntimeConfigResponse",
+        "type": "object"
+      },
       "ZeusStreamSnapshot": {
         "additionalProperties": false,
         "properties": {
@@ -9655,6 +10080,13 @@
               "$ref": "#/components/schemas/ZeusProjectView"
             },
             "title": "Projects",
+            "type": "array"
+          },
+          "recent_digests": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusDigestView"
+            },
+            "title": "Recent Digests",
             "type": "array"
           },
           "running_delegation_count": {
@@ -9698,6 +10130,13 @@
               "$ref": "#/components/schemas/ZeusDelegationView"
             },
             "title": "Delegations",
+            "type": "array"
+          },
+          "digests": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusDigestView"
+            },
+            "title": "Digests",
             "type": "array"
           },
           "escalations": {
@@ -9906,6 +10345,50 @@
             },
             "title": "Escalation Ids",
             "type": "array"
+          },
+          "resolved_project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Project Id"
+          },
+          "resolved_project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Project Slug"
+          },
+          "routing_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Routing Reason"
+          },
+          "routing_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Routing Source"
           },
           "status": {
             "enum": [
@@ -11768,6 +12251,62 @@
         "summary": "Delete Workspace"
       }
     },
+    "/api/zeus/digests": {
+      "get": {
+        "operationId": "list_zeus_digests_api_zeus_digests_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "thread_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Thread Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 12,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusDigestListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "List Zeus Digests"
+      }
+    },
     "/api/zeus/engine": {
       "get": {
         "operationId": "get_zeus_engine_api_zeus_engine_get",
@@ -11822,6 +12361,218 @@
           }
         },
         "summary": "List Zeus Projects"
+      }
+    },
+    "/api/zeus/projects/{slug}/aliases": {
+      "patch": {
+        "operationId": "update_zeus_project_aliases_api_zeus_projects__slug__aliases_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProjectAliasesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Update Zeus Project Aliases"
+      }
+    },
+    "/api/zeus/projects/{slug}/messages": {
+      "get": {
+        "operationId": "get_zeus_project_messages_api_zeus_projects__slug__messages_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 40,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectMessagesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Zeus Project Messages"
+      }
+    },
+    "/api/zeus/runtime-config": {
+      "get": {
+        "operationId": "get_zeus_runtime_config_api_zeus_runtime_config_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusRuntimeConfigResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "Get Zeus Runtime Config"
+      },
+      "patch": {
+        "operationId": "update_zeus_runtime_config_api_zeus_runtime_config_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateZeusRuntimeConfigRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusRuntimeConfigResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Update Zeus Runtime Config"
       }
     },
     "/api/zeus/stream": {
@@ -12041,6 +12792,65 @@
           }
         },
         "summary": "Rename Zeus Thread"
+      }
+    },
+    "/api/zeus/threads/{thread_id}/distill": {
+      "post": {
+        "operationId": "distill_zeus_thread_api_zeus_threads__thread_id__distill_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusDigestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Distill Zeus Thread"
       }
     },
     "/api/zeus/threads/{thread_id}/handoff": {

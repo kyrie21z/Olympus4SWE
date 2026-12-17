@@ -11,12 +11,14 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   FolderGit2,
   History,
   Inbox,
   Layers,
   Moon,
   PanelLeft,
+  PanelRightOpen,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -33,6 +35,7 @@ import { ApiError } from "../api/client";
 import { useZeusStream } from "../api/useZeusStream";
 import {
   createZeusThread,
+  getZeusRuntimeConfig,
   getZeusThread,
   getZeusTurn,
   handoffZeusThread,
@@ -40,8 +43,10 @@ import {
   sendZeusMessage,
   type EscalationView,
   type ZeusDelegationView,
+  type ZeusDigestView,
   type ZeusMessageView,
   type ZeusProjectView,
+  type ZeusRuntimeConfig,
   type ZeusStreamSnapshot,
   type ZeusThreadDetailResponse,
   type ZeusThreadSummary,
@@ -57,6 +62,7 @@ import { EscalationRulingCard } from "./EscalationRulingCard";
 import { ModelSwitcherPopover } from "./ModelSwitcherPopover";
 import { NyxContextBoard } from "./NyxContextBoard";
 import { OlympusMark } from "./OlympusMark";
+import { ProjectContextRail } from "./ProjectContextRail";
 import { SettingsView } from "./SettingsView";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -89,7 +95,8 @@ export interface ZeusShellProps {
 type TimelineItem =
   | { kind: "message"; sortKey: string; rank: number; data: ZeusMessageView }
   | { kind: "delegation"; sortKey: string; rank: number; data: ZeusDelegationView }
-  | { kind: "escalation"; sortKey: string; rank: number; data: EscalationView };
+  | { kind: "escalation"; sortKey: string; rank: number; data: EscalationView }
+  | { kind: "digest"; sortKey: string; rank: number; data: ZeusDigestView };
 
 const INITIAL_CONTINUOUS_CHAPTERS = 3;
 
@@ -275,6 +282,14 @@ function buildTimeline(detail: ZeusThreadDetailResponse): TimelineItem[] {
       data: esc,
     });
   }
+  for (const dig of detail.digests ?? []) {
+    items.push({
+      kind: "digest",
+      sortKey: dig.last_message_at || dig.created_at,
+      rank: 5,
+      data: dig,
+    });
+  }
   items.sort((a, b) => {
     const cmp = a.sortKey.localeCompare(b.sortKey);
     return cmp !== 0 ? cmp : a.rank - b.rank;
@@ -368,6 +383,18 @@ export function ZeusShell({
   // Inline chapter rename state
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [projectRailSlug, setProjectRailSlug] = useState<string | null>(null);
+  const [projectRailMeta, setProjectRailMeta] = useState<{
+    source?: string | null;
+    reason?: string | null;
+    autoPulled?: boolean;
+  } | null>(null);
+  const [projectRailRefresh, setProjectRailRefresh] = useState(0);
+  const [autoPullDrawer, setAutoPullDrawer] = useState(true);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [expandedDigests, setExpandedDigests] = useState<Record<string, boolean>>({});
+  const lastAutoPullKeyRef = useRef<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -633,6 +660,160 @@ export function ZeusShell({
     () => renderedChapters.reduce((sum, entry) => sum + entry.items.length, 0),
     [renderedChapters],
   );
+
+  useEffect(() => {
+    let active = true;
+    void getZeusRuntimeConfig()
+      .then((res) => {
+        if (active && res.config) {
+          setAutoPullDrawer(Boolean(res.config.auto_pull_project_drawer));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const openProjectRail = useCallback(
+    (
+      slug: string,
+      meta?: { source?: string | null; reason?: string | null; autoPulled?: boolean },
+    ) => {
+      setProjectRailSlug(slug);
+      setProjectRailMeta(meta ?? null);
+      setProjectRailRefresh((n) => n + 1);
+    },
+    [],
+  );
+
+  const handleFocusRailMessage = useCallback((messageId: string) => {
+    setHighlightedMessageId(messageId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    const targetEl = document.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+    if (targetEl instanceof HTMLElement) {
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
+    }, 2200);
+  }, []);
+
+  const allChronologicalMessages = useMemo(() => {
+    const collected: ZeusMessageView[] = [];
+    for (const entry of renderedChapters) {
+      for (const item of entry.items) {
+        if (item.kind === "message") collected.push(item.data);
+      }
+    }
+    return collected;
+  }, [renderedChapters]);
+
+  const isProjectContextBuried = useCallback(
+    (slug: string, currentTurnMsgIds: Set<string> = new Set()): boolean => {
+      const priorMessages = allChronologicalMessages.filter(
+        (m) => !currentTurnMsgIds.has(m.message_id),
+      );
+      let lastSameIdx = -1;
+      for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
+        if (priorMessages[i].project_slug === slug) {
+          lastSameIdx = i;
+          break;
+        }
+      }
+      if (lastSameIdx === -1) {
+        const proj = projects.find((p) => p.slug === slug);
+        // Earlier Q&A exists in storage outside the currently loaded chapters
+        return Boolean(proj && (proj.message_count ?? 0) >= 2);
+      }
+      const lastSame = priorMessages[lastSameIdx];
+      // Buried if another project's or global message intervened after lastSame
+      for (let i = lastSameIdx + 1; i < priorMessages.length; i += 1) {
+        if (priorMessages[i].project_slug !== slug) {
+          return true;
+        }
+      }
+      // Or if lastSame belongs to an earlier generation than the active chapter
+      const activeGen = activeDetail?.thread.generation ?? 0;
+      if ((lastSame.generation ?? 0) < activeGen) {
+        return true;
+      }
+      return false;
+    },
+    [allChronologicalMessages, projects, activeDetail?.thread.generation],
+  );
+
+  // Auto-pull right Project Q&A Drawer mid-turn as soon as Step-0 Router or Step-1 Tool binds project
+  useEffect(() => {
+    if (activeMode !== "zeus" || !autoPullDrawer) return;
+    const resolvedSlug = activeTurn?.resolved_project_slug;
+    if (!resolvedSlug || !activeTurn?.turn_id) return;
+    const key = `turn:${activeTurn.turn_id}:${resolvedSlug}`;
+    if (lastAutoPullKeyRef.current === key) return;
+    if (isProjectContextBuried(resolvedSlug)) {
+      lastAutoPullKeyRef.current = key;
+      openProjectRail(resolvedSlug, {
+        source: activeTurn.routing_source,
+        reason: activeTurn.routing_reason,
+        autoPulled: true,
+      });
+    }
+  }, [
+    activeMode,
+    autoPullDrawer,
+    activeTurn?.turn_id,
+    activeTurn?.resolved_project_slug,
+    activeTurn?.routing_source,
+    activeTurn?.routing_reason,
+    isProjectContextBuried,
+    openProjectRail,
+  ]);
+
+  // Also auto-pull right Project Q&A Drawer when a completed/loaded latest turn reveals buried context
+  useEffect(() => {
+    if (activeMode !== "zeus" || !autoPullDrawer) return;
+    if (allChronologicalMessages.length === 0) return;
+    const latest = allChronologicalMessages[allChronologicalMessages.length - 1];
+    const slug = latest.project_slug;
+    if (!slug) return;
+    const key = `msg:${latest.message_id}:${slug}`;
+    if (lastAutoPullKeyRef.current === key) return;
+    const currentTurnIds = new Set<string>([latest.message_id]);
+    if (
+      latest.role === "assistant" &&
+      allChronologicalMessages.length >= 2 &&
+      allChronologicalMessages[allChronologicalMessages.length - 2].role === "user" &&
+      allChronologicalMessages[allChronologicalMessages.length - 2].project_slug === slug
+    ) {
+      currentTurnIds.add(allChronologicalMessages[allChronologicalMessages.length - 2].message_id);
+    }
+    if (isProjectContextBuried(slug, currentTurnIds)) {
+      lastAutoPullKeyRef.current = key;
+      openProjectRail(slug, {
+        source: "message_attribution",
+        reason: null,
+        autoPulled: true,
+      });
+    }
+  }, [
+    activeMode,
+    autoPullDrawer,
+    allChronologicalMessages,
+    isProjectContextBuried,
+    openProjectRail,
+  ]);
+
+  // Keep open ProjectContextRail synced whenever new messages arrive in the main stream
+  useEffect(() => {
+    if (projectRailSlug && allChronologicalMessages.length > 0) {
+      setProjectRailRefresh((n) => n + 1);
+    }
+  }, [projectRailSlug, allChronologicalMessages.length]);
 
   useEffect(() => {
     if (activeMode === "zeus" && totalRenderedItems > 0) {
@@ -1069,6 +1250,25 @@ export function ZeusShell({
                         <StatusDot tone={projectTone(proj)} />
                         <FolderGit2 className="size-3.5 shrink-0 text-primary/80" />
                         <span className="truncate font-medium">{proj.name}</span>
+                        {(proj.message_count ?? 0) > 0 && (
+                          <span className="ml-auto shrink-0 font-mono text-3xs text-sidebar-muted-foreground">
+                            {Math.ceil((proj.message_count ?? 0) / 2)}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        data-open-project-rail={proj.slug}
+                        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-60 transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground group-hover:opacity-100"
+                        title={t("打开同项目历史问答")}
+                        aria-label={`${proj.name} ${t("打开同项目历史问答")}`}
+                        onClick={() => {
+                          dismissPeekOnSelect();
+                          if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
+                          openProjectRail(proj.slug, { autoPulled: false });
+                        }}
+                      >
+                        <PanelRightOpen className="size-3.5" />
                       </button>
                       <button
                         type="button"
@@ -1451,11 +1651,22 @@ export function ZeusShell({
           </main>
         ) : activeMode === "settings" ? (
           <main className="flex-1 overflow-y-auto">
-            <SettingsView theme={theme} onSetTheme={onSetTheme} />
+            <SettingsView
+              theme={theme}
+              onSetTheme={onSetTheme}
+              activeThreadId={targetThreadId}
+              onRuntimeConfigChanged={(cfg: ZeusRuntimeConfig) =>
+                setAutoPullDrawer(Boolean(cfg.auto_pull_project_drawer))
+              }
+              onDistilled={() => void loadChapters(visibleChapterIds, targetThreadId)}
+            />
           </main>
-        ) : isEmptyState ? (
+        ) : (
+          /* ── Continuous Zeus Surface (Empty Hero or Timeline) + Optional Right Project Q&A Rail ── */
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+          {isEmptyState ? (
           /* ── Claude-Inspired Calm Centered Empty State (Hero tightly paired with Composer) ── */
-          <main className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10 sm:px-6">
+          <main className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10 sm:px-6">
             <div className="flex w-full max-w-[var(--chat-content-max-width)] flex-col items-center">
               <div className="mb-7 flex flex-col items-center text-center">
                 <div className="mb-3 flex items-center gap-3">
@@ -1517,9 +1728,9 @@ export function ZeusShell({
               )}
             </div>
           </main>
-        ) : (
+          ) : (
           /* ── Continuous Zeus Conversation Timeline ── */
-          <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <div
               id="zeus-timeline"
               className="flex-1 overflow-y-auto px-4 pt-6 pb-8 sm:px-6"
@@ -1620,13 +1831,34 @@ export function ZeusShell({
                           const provenance = !isUser ? nyxProvenanceForMessage(msg) : null;
 
                           if (isUser) {
+                            const isHighlighted = highlightedMessageId === msg.message_id;
                             return (
                               <article
                                 key={msg.message_id}
+                                data-message-id={msg.message_id}
                                 data-role="user"
-                                className="flex justify-end"
+                                className="flex flex-col items-end gap-1"
                               >
-                                <div className="max-w-[82%] rounded-2xl border border-border/60 bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground">
+                                {msg.project_slug && (
+                                  <button
+                                    type="button"
+                                    data-msg-project-pill={msg.project_slug}
+                                    onClick={() =>
+                                      openProjectRail(msg.project_slug!, { autoPulled: false })
+                                    }
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2 py-0.5 font-mono text-3xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                                    title={t("在右侧查看该项目历史问答")}
+                                  >
+                                    <FolderGit2 className="size-2.5 text-primary/80" />
+                                    <span>#{msg.project_slug}</span>
+                                  </button>
+                                )}
+                                <div
+                                  className={cn(
+                                    "max-w-[82%] rounded-2xl border border-border/60 bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground transition-shadow",
+                                    isHighlighted && "ring-2 ring-primary/60",
+                                  )}
+                                >
                                   <div className="whitespace-pre-wrap break-words">
                                     {msg.content}
                                   </div>
@@ -1639,18 +1871,37 @@ export function ZeusShell({
                             typeof msg.metadata?.model === "string" && msg.metadata.model.trim()
                               ? msg.metadata.model.trim()
                               : null;
+                          const isHighlighted = highlightedMessageId === msg.message_id;
 
                           return (
                             <article
                               key={msg.message_id}
+                              data-message-id={msg.message_id}
                               data-role={msg.role}
-                              className="flex flex-col gap-2"
+                              className={cn(
+                                "flex flex-col gap-2 rounded-xl transition-shadow",
+                                isHighlighted && "p-2 ring-2 ring-primary/50",
+                              )}
                             >
-                              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                                 <OlympusMark size={16} />
                                 <span className="font-display font-medium text-foreground">
                                   Zeus
                                 </span>
+                                {msg.project_slug && (
+                                  <button
+                                    type="button"
+                                    data-msg-project-pill={msg.project_slug}
+                                    onClick={() =>
+                                      openProjectRail(msg.project_slug!, { autoPulled: false })
+                                    }
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2 py-0.5 font-mono text-3xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                                    title={t("在右侧查看该项目历史问答")}
+                                  >
+                                    <FolderGit2 className="size-2.5 text-primary/80" />
+                                    <span>#{msg.project_slug}</span>
+                                  </button>
+                                )}
                                 {modelMeta && (
                                   <span className="font-mono text-2xs text-muted-foreground">
                                     {modelMeta}
@@ -1699,6 +1950,112 @@ export function ZeusShell({
                                 </div>
                               )}
                             </article>
+                          );
+                        }
+
+                        if (item.kind === "digest") {
+                          const dig = item.data;
+                          const isExpanded = Boolean(expandedDigests[dig.digest_id]);
+                          const triggerLabel =
+                            dig.trigger === "idle_auto"
+                              ? t("闲置自动提炼要点")
+                              : dig.trigger === "gap_auto"
+                                ? t("续聊前自动提炼要点")
+                                : t("阶段要点归档");
+                          const projectKeys = Object.keys(dig.project_highlights ?? {});
+                          return (
+                            <div
+                              key={dig.digest_id}
+                              data-digest-id={dig.digest_id}
+                              className="my-1 rounded-xl border border-dashed border-primary/35 bg-primary/[0.04] px-3.5 py-2.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 text-foreground">
+                                  <Clock className="size-3.5 shrink-0 text-primary" />
+                                  <span className="font-medium">{triggerLabel}</span>
+                                  <span className="font-mono text-3xs text-muted-foreground">
+                                    gen#{dig.generation} · {dig.message_count} {t("条对话")}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="inline-flex cursor-pointer items-center gap-1 text-2xs font-medium text-primary hover:underline"
+                                  onClick={() =>
+                                    setExpandedDigests((prev) => ({
+                                      ...prev,
+                                      [dig.digest_id]: !prev[dig.digest_id],
+                                    }))
+                                  }
+                                >
+                                  <span>{isExpanded ? t("收起要点") : t("展开要点")}</span>
+                                  {isExpanded ? (
+                                    <ChevronDown className="size-3" />
+                                  ) : (
+                                    <ChevronRight className="size-3" />
+                                  )}
+                                </button>
+                              </div>
+                              {isExpanded && (
+                                <div className="mt-2.5 flex flex-col gap-2 border-t border-border/70 pt-2 text-2xs leading-relaxed text-muted-foreground">
+                                  {(dig.decisions?.length ?? 0) > 0 && (
+                                    <div>
+                                      <div className="font-medium text-foreground">
+                                        {t("核心结论")}
+                                      </div>
+                                      <ul className="m-0 mt-1 list-disc pl-4">
+                                        {dig.decisions!.map((d, idx) => (
+                                          <li key={idx}>{d}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                  {projectKeys.length > 0 && (
+                                    <div>
+                                      <div className="font-medium text-foreground">
+                                        {t("分项目要点")}
+                                      </div>
+                                      <div className="mt-1 flex flex-col gap-1">
+                                        {projectKeys.map((slug) => (
+                                          <div key={slug} className="flex items-start gap-1.5">
+                                            <button
+                                              type="button"
+                                              className="shrink-0 cursor-pointer font-mono text-primary hover:underline"
+                                              onClick={() =>
+                                                openProjectRail(slug, { autoPulled: false })
+                                              }
+                                            >
+                                              #{slug}
+                                            </button>
+                                            <span>
+                                              {(dig.project_highlights?.[slug] ?? []).join(" / ")}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                  {(dig.open_loops?.length ?? 0) > 0 && (
+                                    <div>
+                                      <div className="font-medium text-foreground">
+                                        {t("待跟进事项")}
+                                      </div>
+                                      <ul className="m-0 mt-1 list-disc pl-4">
+                                        {dig.open_loops!.map((loop, idx) => (
+                                          <li key={idx}>{loop}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                  {(!dig.decisions || dig.decisions.length === 0) &&
+                                    projectKeys.length === 0 &&
+                                    (!dig.open_loops || dig.open_loops.length === 0) && (
+                                      <div className="whitespace-pre-wrap">
+                                        {dig.summary_markdown}
+                                      </div>
+                                    )}
+                                </div>
+                              )}
+                            </div>
                           );
                         }
 
@@ -1796,11 +2153,31 @@ export function ZeusShell({
 
                 {isTurnRunning && (
                   <div
-                    className="ml-6 flex items-center gap-2.5 rounded-xl border border-border/80 bg-card/80 px-3.5 py-2.5 text-xs text-muted-foreground"
+                    className="ml-6 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-card/80 px-3.5 py-2.5 text-xs text-muted-foreground"
                     role="status"
                   >
-                    <StatusDot tone="live" pulse />
-                    <span>{t("Zeus 正在思考并调用控制工具…")}</span>
+                    <div className="flex items-center gap-2.5">
+                      <StatusDot tone="live" pulse />
+                      <span>{t("Zeus 正在思考并调用控制工具…")}</span>
+                    </div>
+                    {activeTurn?.resolved_project_slug && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openProjectRail(activeTurn.resolved_project_slug!, {
+                            source: activeTurn.routing_source,
+                            reason: activeTurn.routing_reason,
+                            autoPulled: false,
+                          })
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-primary/35 bg-primary/[0.06] px-2.5 py-0.5 font-mono text-3xs text-primary hover:bg-primary/10"
+                      >
+                        <FolderGit2 className="size-3" />
+                        <span>
+                          {t("已判定归属")} #{activeTurn.resolved_project_slug}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1848,6 +2225,25 @@ export function ZeusShell({
               </div>
             </div>
           </main>
+          )}
+
+          {projectRailSlug && (
+            <ProjectContextRail
+              projectSlug={projectRailSlug}
+              routingSource={projectRailMeta?.source}
+              routingReason={projectRailMeta?.reason}
+              autoPulled={projectRailMeta?.autoPulled}
+              refreshKey={projectRailRefresh}
+              onClose={() => setProjectRailSlug(null)}
+              onFocusMessage={handleFocusRailMessage}
+              onOpenRuns={(slug) => onNavigate({ kind: "runs", projectSlug: slug })}
+              onContinueProject={(slug) => insertProjectMention(slug)}
+              onAliasesUpdated={() => {
+                setProjectRailRefresh((n) => n + 1);
+              }}
+            />
+          )}
+          </div>
         )}
       </div>
     </div>

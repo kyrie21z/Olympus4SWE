@@ -524,14 +524,15 @@ def test_zeus_module_never_imports_tools_or_presentation_layers() -> None:
     )
 
 
-def test_zeus_tool_surface_is_strictly_bounded_to_10_control_tools() -> None:
-    """Global Zeus must expose exactly the 10 control-plane tools and zero repo/workflow tools."""
+def test_zeus_tool_surface_is_strictly_bounded_to_11_control_tools() -> None:
+    """Global Zeus must expose exactly the 11 control-plane tools and zero repo/workflow tools."""
     from olympus.session.zeus import ZEUS_TOOL_NAMES
 
     expected = frozenset(
         {
             "list_projects",
             "get_project_status",
+            "bind_project_context",
             "create_project",
             "manage_project",
             "delegate_to_project",
@@ -552,5 +553,5 @@ def test_zeus_tool_surface_is_strictly_bounded_to_10_control_tools() -> None:
         }
     )
     assert expected == ZEUS_TOOL_NAMES
-    assert len(ZEUS_TOOL_NAMES) == 10
+    assert len(ZEUS_TOOL_NAMES) == 11
     assert ZEUS_TOOL_NAMES.isdisjoint(forbidden)

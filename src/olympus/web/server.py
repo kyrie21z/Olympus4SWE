@@ -85,11 +85,18 @@ from olympus.web.zeus_schemas import (
     SendZeusMessageRequest,
     UpdateNyxProjectRequest,
     UpdateProfileRequest,
+    UpdateProjectAliasesRequest,
+    UpdateZeusRuntimeConfigRequest,
     UpdateZeusThreadRequest,
     UpsertNyxLessonRequest,
+    ZeusDigestListResponse,
+    ZeusDigestResponse,
     ZeusEngineStatusResponse,
     ZeusHandoffRequest,
     ZeusProjectListResponse,
+    ZeusProjectMessagesResponse,
+    ZeusProjectResponse,
+    ZeusRuntimeConfigResponse,
     ZeusStreamSnapshot,
     ZeusThreadDetailResponse,
     ZeusThreadListResponse,
@@ -1388,11 +1395,21 @@ class _AriadneFastAPI(FastAPI):
 def create_fastapi_app(app: AriadneApp) -> FastAPI:
     """Create the ASGI application serving the Ariadne console over one service layer."""
     service = app
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_api: FastAPI) -> AsyncIterator[None]:
+        service.zeus_bridge.start_idle_sweeper()
+        try:
+            yield
+        finally:
+            service.zeus_bridge.stop_idle_sweeper()
+
     api = _AriadneFastAPI(
         title="Olympus4SWE Ariadne API",
         version="0.1.0",
         default_response_class=_NoStoreJSONResponse,
         redirect_slashes=False,
+        lifespan=_lifespan,
     )
 
     @api.exception_handler(RequestValidationError)
@@ -1893,6 +1910,14 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         return service.zeus_bridge.handoff_thread(thread_id, payload)
 
     @api.post(
+        "/api/zeus/threads/{thread_id}/distill",
+        response_model=ZeusDigestResponse,
+        responses=write_responses,
+    )
+    def distill_zeus_thread(thread_id: str) -> ZeusDigestResponse:
+        return service.zeus_bridge.distill_thread(thread_id)
+
+    @api.post(
         "/api/zeus/threads/{thread_id}/messages",
         response_model=ZeusTurnAcceptedResponse,
         responses=write_responses,
@@ -1918,6 +1943,54 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     )
     def list_zeus_projects() -> ZeusProjectListResponse:
         return service.zeus_bridge.list_projects()
+
+    @api.get(
+        "/api/zeus/projects/{slug}/messages",
+        response_model=ZeusProjectMessagesResponse,
+        responses=read_responses,
+    )
+    def get_zeus_project_messages(slug: str, limit: int = 40) -> ZeusProjectMessagesResponse:
+        return service.zeus_bridge.get_project_messages(slug, limit=limit)
+
+    @api.patch(
+        "/api/zeus/projects/{slug}/aliases",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def update_zeus_project_aliases(
+        slug: str,
+        payload: UpdateProjectAliasesRequest,
+    ) -> ZeusProjectResponse:
+        return service.zeus_bridge.update_project_aliases(slug, payload)
+
+    @api.get(
+        "/api/zeus/digests",
+        response_model=ZeusDigestListResponse,
+        responses=error_responses,
+    )
+    def list_zeus_digests(
+        thread_id: str | None = None,
+        limit: int = 12,
+    ) -> ZeusDigestListResponse:
+        return service.zeus_bridge.list_digests(thread_id=thread_id, limit=limit)
+
+    @api.get(
+        "/api/zeus/runtime-config",
+        response_model=ZeusRuntimeConfigResponse,
+        responses=error_responses,
+    )
+    def get_zeus_runtime_config() -> ZeusRuntimeConfigResponse:
+        return ZeusRuntimeConfigResponse(config=service.zeus_bridge.get_runtime_config())
+
+    @api.patch(
+        "/api/zeus/runtime-config",
+        response_model=ZeusRuntimeConfigResponse,
+        responses=write_responses,
+    )
+    def update_zeus_runtime_config(
+        payload: UpdateZeusRuntimeConfigRequest,
+    ) -> ZeusRuntimeConfigResponse:
+        return service.zeus_bridge.update_runtime_config(payload)
 
     @api.get(
         "/api/zeus/engine",

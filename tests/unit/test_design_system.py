@@ -238,6 +238,7 @@ def test_tailwind_v4_and_ui_primitives_gate() -> None:
     l1_components = (
         "OlympusMark.tsx",
         "ZeusShell.tsx",
+        "ProjectContextRail.tsx",
         "EscalationRulingCard.tsx",
         "ModelSwitcherPopover.tsx",
         "NyxContextBoard.tsx",

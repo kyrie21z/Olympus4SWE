@@ -929,3 +929,145 @@ def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_right_project_qa_drawer_auto_pull_digest_divider_and_routing_settings(
+    tmp_path: Path, browser
+) -> None:
+    """Issue #383: Buried project Q&A auto-pulls on the right without hiding main stream,
+    idle digest divider expands cleanly, aliases save, and runtime settings persist."""
+    from olympus.session.provisioning import ProjectProvisioner
+
+    ctx = _start_server(tmp_path)
+    try:
+        home = ctx["olympus_home"]
+        repos = tmp_path / "browser-repos"
+        proj_a_dir = repos / "olympus4swe"
+        proj_b_dir = repos / "shipreid"
+        proj_a_dir.mkdir(parents=True)
+        proj_b_dir.mkdir(parents=True)
+
+        prov = ProjectProvisioner(olympus_home=home, allowed_roots=(repos,))
+        proj_a = prov.register_project(
+            root_path=proj_a_dir, name="Olympus4SWE", slug="olympus4swe"
+        ).project
+        proj_b = prov.register_project(
+            root_path=proj_b_dir, name="ShipReID", slug="shipreid"
+        ).project
+
+        gstore = GlobalStore(home / "global.db")
+        thread = gstore.get_or_create_zeus_thread(title="Multi-project session")
+        # Seed B1 -> A1 -> [idle digest gen#0] -> B2 (so ShipReID B1 is buried by Olympus4SWE A1)
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="Fix ShipReID random seed and measure baseline mAP",
+            generation=0,
+            project_id=proj_b.project_id,
+            project_slug=proj_b.slug,
+        )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content="ShipReID baseline mAP verified at 74.2%.",
+            generation=0,
+            project_id=proj_b.project_id,
+            project_slug=proj_b.slug,
+        )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="Make Olympus4SWE sidebar 3-state hover-peek",
+            generation=0,
+            project_id=proj_a.project_id,
+            project_slug=proj_a.slug,
+        )
+        m_a1 = gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content="Olympus4SWE 3-state sidebar merged into main.",
+            generation=0,
+            project_id=proj_a.project_id,
+            project_slug=proj_a.slug,
+        )
+        digest = gstore.record_zeus_digest(
+            thread_id=thread.thread_id,
+            generation=0,
+            trigger="idle_auto",
+            summary_markdown="ShipReID baseline 74.2%; Olympus4SWE sidebar merged.",
+            decisions=["Locked ShipReID baseline at 74.2% mAP"],
+            project_highlights={"shipreid": ["Baseline 74.2% mAP"]},
+            open_loops=["Add multi-scale augmentation"],
+            message_count=4,
+            last_message_at=m_a1.created_at,
+        )
+        gstore.increment_zeus_generation(thread.thread_id)
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="Add multi-scale augmentation on top of that baseline",
+            generation=1,
+            project_id=proj_b.project_id,
+            project_slug=proj_b.slug,
+        )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content="Continuing ShipReID baseline with multi-scale augmentation.",
+            generation=1,
+            project_id=proj_b.project_id,
+            project_slug=proj_b.slug,
+        )
+
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{url}/")
+
+        # 1. Right Project Q&A Drawer automatically pulls open for buried ShipReID!
+        rail = page.locator("#zeus-project-context-rail")
+        expect(rail).to_be_visible(timeout=10_000)
+        expect(rail).to_have_attribute("data-project-slug", "shipreid")
+        expect(rail).to_contain_text("ShipReID baseline mAP verified at 74.2%.")
+        expect(rail).to_contain_text("Add multi-scale augmentation on top of that baseline")
+
+        # Main chronological stream still keeps Olympus4SWE A1 intact (never hidden).
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Make Olympus4SWE sidebar 3-state hover-peek"
+        )
+
+        # 2. Idle auto-distill divider renders inline and expands structured keypoints.
+        digest_el = page.locator(f"[data-digest-id='{digest.digest_id}']")
+        expect(digest_el).to_be_visible()
+        digest_el.get_by_role("button").click()
+        expect(digest_el).to_contain_text("Locked ShipReID baseline at 74.2% mAP")
+
+        # 3. Edit voice aliases inside right rail & verify persistence.
+        page.locator("#zeus-project-rail-aliases-btn").click()
+        page.locator("#zeus-project-aliases-input").fill("ship exp, vessel model")
+        page.locator("#zeus-project-aliases-save").click()
+        expect(rail).to_contain_text("vessel model", timeout=10_000)
+
+        # 4. Clicking Olympus4SWE project badge in main stream switches right rail to olympus4swe.
+        page.locator("[data-msg-project-pill='olympus4swe']").first.click()
+        expect(rail).to_have_attribute("data-project-slug", "olympus4swe")
+        expect(rail).to_contain_text("Olympus4SWE 3-state sidebar merged into main.")
+
+        # Closing right rail hides it cleanly.
+        page.locator("#zeus-project-rail-close").click()
+        expect(rail).to_have_count(0)
+
+        # 5. Settings page shows Smart Context & Project Routing section and persists idle=15.
+        page.goto(f"{url}/settings")
+        expect(page.locator("#settings-context-routing-section")).to_be_visible(timeout=10_000)
+        page.locator("[data-settings-idle-minutes='15']").click()
+        expect(page.locator("[data-settings-idle-minutes='15']")).to_have_attribute(
+            "aria-checked", "true", timeout=10_000
+        )
+        page.reload()
+        expect(page.locator("[data-settings-idle-minutes='15']")).to_have_attribute(
+            "aria-checked", "true", timeout=10_000
+        )
+        page.close()
+    finally:
+        _stop_server(ctx)

@@ -9,12 +9,21 @@ export type ZeusThreadListResponse = Schemas["ZeusThreadListResponse"];
 export type ZeusThreadResponse = Schemas["ZeusThreadResponse"];
 export type ZeusThreadDetailResponse = Schemas["ZeusThreadDetailResponse"];
 export type ZeusMessageView = Schemas["ZeusMessageView"];
+export type ZeusDigestView = Schemas["ZeusDigestView"];
+export type ZeusDigestListResponse = Schemas["ZeusDigestListResponse"];
+export type ZeusDigestResponse = Schemas["ZeusDigestResponse"];
 export type ZeusDelegationView = Schemas["ZeusDelegationView"];
 export type ZeusTurnStatus = Schemas["ZeusTurnStatus"];
 export type ZeusTurnAcceptedResponse = Schemas["ZeusTurnAcceptedResponse"];
 export type ZeusTurnStatusResponse = Schemas["ZeusTurnStatusResponse"];
 export type ZeusProjectView = Schemas["ZeusProjectView"];
 export type ZeusProjectListResponse = Schemas["ZeusProjectListResponse"];
+export type ZeusProjectResponse = Schemas["ZeusProjectResponse"];
+export type ZeusProjectMessagesResponse = Schemas["ZeusProjectMessagesResponse"];
+export type UpdateProjectAliasesRequest = Schemas["UpdateProjectAliasesRequest"];
+export type ZeusRuntimeConfig = Schemas["ZeusRuntimeConfig"];
+export type UpdateZeusRuntimeConfigRequest = Schemas["UpdateZeusRuntimeConfigRequest"];
+export type ZeusRuntimeConfigResponse = Schemas["ZeusRuntimeConfigResponse"];
 export type ZeusDriverStatus = Schemas["ZeusDriverStatus"];
 export type ZeusBudgetSummary = Schemas["ZeusBudgetSummary"];
 export type ZeusEngineStatusResponse = Schemas["ZeusEngineStatusResponse"];
@@ -116,6 +125,62 @@ export async function handoffZeusThread(
     body: JSON.stringify(body),
   });
   return parseResponse<ZeusThreadResponse>(res, tr("执行阶段交接失败"));
+}
+
+export async function distillZeusThread(threadId: string): Promise<ZeusDigestResponse> {
+  const res = await fetch(`/api/zeus/threads/${encodeURIComponent(threadId)}/distill`, {
+    method: "POST",
+  });
+  return parseResponse<ZeusDigestResponse>(res, tr("提炼当前对话要点失败"));
+}
+
+export async function getZeusProjectMessages(
+  slug: string,
+  limit = 40,
+): Promise<ZeusProjectMessagesResponse> {
+  const res = await fetch(
+    `/api/zeus/projects/${encodeURIComponent(slug)}/messages?limit=${encodeURIComponent(String(limit))}`,
+    { cache: "no-store" },
+  );
+  return parseResponse<ZeusProjectMessagesResponse>(res, tr("加载同项目历史问答失败"));
+}
+
+export async function updateZeusProjectAliases(
+  slug: string,
+  aliases: string[],
+): Promise<ZeusProjectResponse> {
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}/aliases`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ aliases } satisfies UpdateProjectAliasesRequest),
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("更新项目口语别名失败"));
+}
+
+export async function listZeusDigests(
+  threadId?: string,
+  limit = 12,
+): Promise<ZeusDigestListResponse> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (threadId) qs.set("thread_id", threadId);
+  const res = await fetch(`/api/zeus/digests?${qs.toString()}`, { cache: "no-store" });
+  return parseResponse<ZeusDigestListResponse>(res, tr("加载对话要点失败"));
+}
+
+export async function getZeusRuntimeConfig(): Promise<ZeusRuntimeConfigResponse> {
+  const res = await fetch("/api/zeus/runtime-config", { cache: "no-store" });
+  return parseResponse<ZeusRuntimeConfigResponse>(res, tr("加载智能路由配置失败"));
+}
+
+export async function updateZeusRuntimeConfig(
+  body: Partial<UpdateZeusRuntimeConfigRequest>,
+): Promise<ZeusRuntimeConfigResponse> {
+  const res = await fetch("/api/zeus/runtime-config", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ZeusRuntimeConfigResponse>(res, tr("保存智能路由配置失败"));
 }
 
 export async function sendZeusMessage(

@@ -767,3 +767,180 @@ def test_record_only_scratch_stays_dispatched_on_refresh_and_emits_real_handoff_
     assert receipt["status"] == "dispatched"
     assert receipt["handoff_command"].startswith("olympus status ")
     assert "--db " in receipt["handoff_command"]
+
+
+def test_two_stage_voice_project_routing_and_idle_auto_distill(tmp_path: Path) -> None:
+    """Issue #383: Stage 0A aliases, Stage 0B router LLM, Stage 1 bind_project_context tool,
+    and idle/gap auto-distillation with next-turn keypoint injection."""
+    from datetime import timedelta
+
+    from olympus.core.contracts import utc_now
+
+    home = tmp_path / "olympus-home"
+    projects_root = tmp_path / "projects"
+    proj_a_dir = projects_root / "olympus4swe"
+    proj_b_dir = projects_root / "shipreid"
+    proj_a_dir.mkdir(parents=True)
+    proj_b_dir.mkdir(parents=True)
+
+    setup_service = ZeusService(
+        provider=MockLLMProvider(responses=[]),
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    proj_a = setup_service.provisioner.register_project(
+        root_path=proj_a_dir, name="Olympus4SWE", slug="olympus4swe"
+    ).project
+    proj_b = setup_service.provisioner.register_project(
+        root_path=proj_b_dir, name="ShipReID", slug="shipreid"
+    ).project
+    setup_service.store.update_project_aliases(proj_b.project_id, ["船只识别", "船舶实验"])
+
+    # 1. Stage 0A deterministic voice-alias hit (no @ required)
+    bound_events: list[tuple[str, str]] = []
+    main_p1 = MockLLMProvider(responses=[_resp("Baseline fixed at 74.2% mAP.")])
+    svc1 = ZeusService(
+        provider=main_p1,
+        provisioner=setup_service.provisioner,
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    t1 = svc1.send_message(
+        "帮我固定一下船舶实验的随机种子跑 baseline",
+        on_project_bound=lambda p, src, _r: bound_events.append((p.slug, src)),
+    )
+    assert t1.resolved_project_slug == "shipreid"
+    assert t1.routing_source == "deterministic_alias"
+    assert t1.user_message.project_slug == "shipreid"
+    assert t1.assistant_message.project_slug == "shipreid"
+    assert bound_events == [("shipreid", "deterministic_alias")]
+
+    # Interleave a Project A turn so Project B is buried in chronological stream
+    svc_a = ZeusService(
+        provider=MockLLMProvider(responses=[_resp("Updated sidebar states.")]),
+        provisioner=setup_service.provisioner,
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    ta = svc_a.send_message("把 olympus4swe 的侧边栏改成三态", thread_id=t1.thread.thread_id)
+    assert ta.resolved_project_slug == "olympus4swe"
+
+    # 2. Stage 0B independent lightweight router LLM (voice utterance without literal alias)
+    router_llm = MockLLMProvider(
+        responses=[
+            _resp(
+                '{"project_slug": "shipreid", "confidence": 0.91, '
+                '"reason": "Follows up on baseline metric"}'
+            )
+        ]
+    )
+    main_p2 = MockLLMProvider(responses=[_resp("Queued multi-scale augmentation run.")])
+    svc2 = ZeusService(
+        provider=main_p2,
+        router_provider=router_llm,
+        provisioner=setup_service.provisioner,
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    t2 = svc2.send_message("在刚才那个基线上加多尺度增强", thread_id=t1.thread.thread_id)
+    assert t2.resolved_project_slug == "shipreid"
+    assert t2.routing_source == "router_model"
+    # Active Project Context + prior same-project Q&A injected into system prompt
+    sys_msg = main_p2.recorded_requests[0][0][0].content
+    assert "Active Project Context (shipreid)" in sys_msg
+    assert "Baseline fixed at 74.2% mAP." in sys_msg
+
+    # Verify hallucinated slug from router is rejected cleanly
+    bad_router = MockLLMProvider(
+        responses=[_resp('{"project_slug": "nonexistent-proj", "confidence": 0.99}')]
+    )
+    svc_bad = ZeusService(
+        provider=MockLLMProvider(
+            responses=[
+                _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_bind",
+                            name="bind_project_context",
+                            arguments={"project_ref": "shipreid", "reason": "Confirmed by Zeus"},
+                        ),
+                    )
+                ),
+                _resp("Bound via Stage 1 tool."),
+            ]
+        ),
+        router_provider=bad_router,
+        provisioner=setup_service.provisioner,
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    tool_events: list[tuple[str, str]] = []
+    t3 = svc_bad.send_message(
+        "继续看那个指标有没有提升",
+        thread_id=t1.thread.thread_id,
+        on_project_bound=lambda p, src, _r: tool_events.append((p.slug, src)),
+    )
+    assert t3.resolved_project_slug == "shipreid"
+    assert t3.routing_source == "tool_bind"
+    assert tool_events == [("shipreid", "tool_bind")]
+    assert len(setup_service.store.list_project_zeus_messages("shipreid")) == 6
+
+    # 3. Idle auto-distillation (with secret redaction + generation advance + next-turn injection)
+    setup_service.store.append_zeus_message(
+        thread_id=t1.thread.thread_id,
+        role="user",
+        content="Debug leak sk-secretkey999888777666555444 in shipreid logs",
+        project_id=proj_b.project_id,
+        project_slug=proj_b.slug,
+    )
+    distill_llm = MockLLMProvider(
+        responses=[
+            _resp(
+                '{"decisions": ["Fixed baseline mAP 74.2%"], '
+                '"project_highlights": {"shipreid": ["Queued multi-scale aug"]}, '
+                '"open_loops": ["Compare 5-epoch mAP"], '
+                '"summary_markdown": "ShipReID baseline 74.2%; multi-scale aug queued."}'
+            )
+        ]
+    )
+    svc_distill = ZeusService(
+        provider=MockLLMProvider(responses=[]),
+        router_provider=distill_llm,
+        provisioner=setup_service.provisioner,
+        config=ZeusConfig(
+            olympus_home=home,
+            allowed_roots=(projects_root,),
+            record_only=False,
+            idle_distill_minutes=20,
+        ),
+    )
+    # Not idle yet (5 minutes elapsed)
+    assert (
+        svc_distill.distill_if_idle(
+            thread_id=t1.thread.thread_id,
+            now=utc_now() + timedelta(minutes=5),
+        )
+        is None
+    )
+    # Idle past threshold (25 minutes elapsed) -> distills and advances generation
+    digest = svc_distill.distill_if_idle(
+        thread_id=t1.thread.thread_id,
+        now=utc_now() + timedelta(minutes=25),
+    )
+    assert digest is not None
+    assert digest.trigger == "idle_auto"
+    assert digest.generation == 0
+    assert "74.2%" in digest.summary_markdown
+    assert "sk-secretkey999888777666555444" not in digest.summary_markdown
+    updated_thread = setup_service.store.get_zeus_thread(t1.thread.thread_id)
+    assert updated_thread.generation == 1
+
+    # Next turn runs in fresh gen#1 with distilled keypoints injected & zero stale gen#0 raw turns
+    next_provider = MockLLMProvider(responses=[_resp("Continuing from distilled keypoints.")])
+    svc_next = ZeusService(
+        provider=next_provider,
+        provisioner=setup_service.provisioner,
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    t_next = svc_next.send_message("下一步怎么做？", thread_id=t1.thread.thread_id)
+    assert t_next.thread.generation == 1
+    sent_msgs = next_provider.recorded_requests[0][0]
+    assert len(sent_msgs) == 2  # only system + new user message (gen#0 raw turns compacted!)
+    assert "Previous Episode Distilled Keypoints" in sent_msgs[0].content
+    assert "ShipReID baseline 74.2%" in sent_msgs[0].content
+    assert proj_a.slug == "olympus4swe"

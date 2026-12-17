@@ -42,6 +42,13 @@ HF_DATASETS_SERVER_URL = "https://datasets-server.huggingface.co/rows"
 HF_FEATUREBENCH_DATASET = "LiberCoders/FeatureBench"
 HF_FEATUREBENCH_CONFIG = "default"
 HF_FETCH_BATCH_SIZE = 100
+TIER2_MANIFEST_SCHEMA_VERSION = "olympus.tier2_manifest.v1"
+DEFAULT_TIER2_MANIFEST_PATH = (
+    Path(__file__).resolve().parents[1] / "datasets" / "featurebench_tier2_v1.json"
+)
+OLYMPUS_BENCHMARK_METRICS_PREFIX = "OLYMPUS_BENCHMARK_METRICS="
+_ALLOWED_DIFFICULTIES = frozenset({"compact", "medium", "hard"})
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _INSTANCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
 _DOCKER_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:+-]*$")
@@ -230,6 +237,192 @@ class FeatureBenchExportSummary:
     tasks_written: int
     skipped_lv2: int
     task_dirs: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class FeatureBenchManifestEntry:
+    """One frozen task specification inside a Tier 2 FeatureBench slice manifest."""
+
+    instance_id: str
+    task_slug: str
+    repo: str
+    level: Literal[1, 2]
+    difficulty: str
+    base_commit: str
+    image_name: str
+    masked_file_count: int
+    fail_to_pass_count: int
+    pass_to_pass_count: int
+    test_cmd: str = DEFAULT_TEST_CMD
+
+    def __post_init__(self) -> None:
+        _validate_identifier(
+            self.instance_id, field_name="instance_id", pattern=_INSTANCE_ID_RE
+        )
+        expected_slug = featurebench_task_slug(self.instance_id)
+        if self.task_slug != expected_slug:
+            raise ValueError(
+                f"manifest task_slug mismatch for {self.instance_id!r}: "
+                f"expected {expected_slug!r}, got {self.task_slug!r}"
+            )
+        if not isinstance(self.repo, str) or not self.repo.strip():
+            raise ValueError(f"repo must be a non-empty string, got {self.repo!r}")
+        if self.level not in (1, 2):
+            raise ValueError(f"level must be 1 or 2, got {self.level!r}")
+        if self.difficulty not in _ALLOWED_DIFFICULTIES:
+            allowed = sorted(_ALLOWED_DIFFICULTIES)
+            raise ValueError(f"difficulty must be one of {allowed}, got {self.difficulty!r}")
+        if not isinstance(self.base_commit, str) or not _COMMIT_SHA_RE.fullmatch(
+            self.base_commit
+        ):
+            raise ValueError(f"invalid base_commit SHA: {self.base_commit!r}")
+        _validate_image_name(self.image_name)
+        if (
+            isinstance(self.masked_file_count, bool)
+            or not isinstance(self.masked_file_count, int)
+            or self.masked_file_count < 0
+        ):
+            raise ValueError(
+                f"masked_file_count must be >= 0 int, got {self.masked_file_count!r}"
+            )
+        _validate_positive_int(self.fail_to_pass_count, field_name="fail_to_pass_count")
+        if (
+            isinstance(self.pass_to_pass_count, bool)
+            or not isinstance(self.pass_to_pass_count, int)
+            or self.pass_to_pass_count < 0
+        ):
+            raise ValueError(
+                f"pass_to_pass_count must be >= 0 int, got {self.pass_to_pass_count!r}"
+            )
+        _validate_test_cmd(self.test_cmd)
+
+
+@dataclass(frozen=True)
+class FeatureBenchManifest:
+    """Versioned, reproducible Tier 2 FeatureBench slice manifest."""
+
+    schema_version: str
+    benchmark: str
+    slice_id: str
+    dataset: str
+    config: str
+    split: str
+    license: str
+    selection_policy: str
+    tasks: tuple[FeatureBenchManifestEntry, ...]
+    source_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.schema_version != TIER2_MANIFEST_SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported manifest schema_version {self.schema_version!r}; "
+                f"expected {TIER2_MANIFEST_SCHEMA_VERSION!r}"
+            )
+        if self.benchmark != "featurebench":
+            raise ValueError(f"expected benchmark='featurebench', got {self.benchmark!r}")
+        if not self.slice_id.strip():
+            raise ValueError("slice_id must be a non-empty string")
+        if not self.tasks:
+            raise ValueError("manifest must contain at least one task")
+        seen_ids: set[str] = set()
+        seen_slugs: set[str] = set()
+        for entry in self.tasks:
+            if entry.instance_id in seen_ids:
+                raise ValueError(f"duplicate instance_id in manifest: {entry.instance_id!r}")
+            if entry.task_slug in seen_slugs:
+                raise ValueError(f"duplicate task_slug in manifest: {entry.task_slug!r}")
+            seen_ids.add(entry.instance_id)
+            seen_slugs.add(entry.task_slug)
+
+    @property
+    def instance_ids(self) -> tuple[str, ...]:
+        return tuple(entry.instance_id for entry in self.tasks)
+
+    @property
+    def task_slugs(self) -> tuple[str, ...]:
+        return tuple(entry.task_slug for entry in self.tasks)
+
+
+def load_featurebench_manifest(
+    path: Path | str = DEFAULT_TIER2_MANIFEST_PATH,
+) -> FeatureBenchManifest:
+    """Load and strictly validate a frozen Tier 2 FeatureBench manifest JSON file."""
+    manifest_path = Path(path).expanduser().resolve()
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"FeatureBench manifest must be a JSON object: {manifest_path}")
+    raw_tasks = payload.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError(f"FeatureBench manifest tasks must be a non-empty list: {manifest_path}")
+    entries: list[FeatureBenchManifestEntry] = []
+    for raw_entry in raw_tasks:
+        if not isinstance(raw_entry, Mapping):
+            raise ValueError("FeatureBench manifest task entry must be a JSON object")
+        raw_level = raw_entry.get("level", 1)
+        if raw_level not in (1, 2):
+            raise ValueError(f"manifest task level must be 1 or 2, got {raw_level!r}")
+        entries.append(
+            FeatureBenchManifestEntry(
+                instance_id=str(raw_entry.get("instance_id") or ""),
+                task_slug=str(raw_entry.get("task_slug") or ""),
+                repo=str(raw_entry.get("repo") or ""),
+                level=1 if raw_level == 1 else 2,
+                difficulty=str(raw_entry.get("difficulty") or ""),
+                base_commit=str(raw_entry.get("base_commit") or ""),
+                image_name=str(raw_entry.get("image_name") or ""),
+                masked_file_count=raw_entry.get("masked_file_count", 0),
+                fail_to_pass_count=raw_entry.get("fail_to_pass_count", 0),
+                pass_to_pass_count=raw_entry.get("pass_to_pass_count", 0),
+                test_cmd=str(raw_entry.get("test_cmd") or DEFAULT_TEST_CMD),
+            )
+        )
+    return FeatureBenchManifest(
+        schema_version=str(payload.get("schema_version") or ""),
+        benchmark=str(payload.get("benchmark") or ""),
+        slice_id=str(payload.get("slice_id") or ""),
+        dataset=str(payload.get("dataset") or ""),
+        config=str(payload.get("config") or "default"),
+        split=str(payload.get("split") or "lite"),
+        license=str(payload.get("license") or ""),
+        selection_policy=str(payload.get("selection_policy") or ""),
+        tasks=tuple(entries),
+        source_path=manifest_path,
+    )
+
+
+def verify_featurebench_slice_matches_manifest(
+    instances: Sequence[FeatureBenchInstance],
+    manifest: FeatureBenchManifest,
+    *,
+    strict: bool = True,
+) -> tuple[FeatureBenchInstance, ...]:
+    """Filter and order instances to match ``manifest``, validating base commit and image."""
+    by_id = {instance.instance_id: instance for instance in instances}
+    ordered: list[FeatureBenchInstance] = []
+    missing: list[str] = []
+    mismatches: list[str] = []
+    for entry in manifest.tasks:
+        instance = by_id.get(entry.instance_id)
+        if instance is None:
+            missing.append(entry.instance_id)
+            continue
+        if instance.base_commit and instance.base_commit != entry.base_commit:
+            mismatches.append(
+                f"{entry.instance_id}: base_commit "
+                f"{instance.base_commit!r} != {entry.base_commit!r}"
+            )
+        if instance.image_name != entry.image_name:
+            mismatches.append(
+                f"{entry.instance_id}: image_name {instance.image_name!r} != {entry.image_name!r}"
+            )
+        ordered.append(instance)
+    if mismatches:
+        raise ValueError("FeatureBench manifest contract mismatch: " + "; ".join(mismatches))
+    if strict and missing:
+        raise ValueError(
+            f"FeatureBench input is missing {len(missing)} manifest task(s): {', '.join(missing)}"
+        )
+    return tuple(ordered)
 
 
 def _parse_path_list(raw_value: Any, *, field_name: str) -> tuple[str, ...]:
@@ -707,6 +900,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -716,6 +910,71 @@ from pathlib import Path
 from typing import Any
 
 _SHELL_UNSAFE_CHARS = frozenset(";|&$`<>(){}\\\\'\\"!#~*?\\n\\r\\t\\x00")
+_PYTEST_STATUS_RE = re.compile(
+    r"^(PASSED|FAILED|ERROR|XFAIL|XPASS|SKIPPED)\\s+([^\\s]+)"
+)
+_METRICS_PREFIX = "OLYMPUS_BENCHMARK_METRICS="
+
+
+def _parse_pytest_counts(stdout: str) -> dict[str, int]:
+    status_by_test: dict[str, str] = {}
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        match = _PYTEST_STATUS_RE.match(line)
+        if not match:
+            continue
+        status, nodeid = match.group(1), match.group(2)
+        status_by_test[nodeid] = status
+    passed = sum(1 for status in status_by_test.values() if status in ("PASSED", "XFAIL"))
+    failed = sum(1 for status in status_by_test.values() if status in ("FAILED", "ERROR"))
+    return {
+        "passed_count": passed,
+        "failed_count": failed,
+        "total_count": passed + failed,
+    }
+
+
+def _compute_metrics(
+    *,
+    f2p_result: dict[str, Any] | None,
+    p2p_result: dict[str, Any] | None,
+    resolved: bool,
+    status: str,
+) -> dict[str, Any]:
+    f2p_passed = int((f2p_result or {}).get("passed_count") or 0)
+    f2p_total = int((f2p_result or {}).get("total_count") or 0)
+    if f2p_total == 0 and f2p_result and not f2p_result.get("skipped"):
+        f2p_total = max(len(f2p_result.get("targets") or []), 1)
+        f2p_passed = f2p_total if f2p_result.get("passed") else 0
+
+    p2p_skipped = bool((p2p_result or {}).get("skipped", True))
+    p2p_passed = int((p2p_result or {}).get("passed_count") or 0)
+    p2p_total = int((p2p_result or {}).get("total_count") or 0)
+    if p2p_total == 0 and p2p_result and not p2p_skipped:
+        p2p_total = max(len(p2p_result.get("targets") or []), 1)
+        p2p_passed = p2p_total if p2p_result.get("passed") else 0
+
+    f2p_pass_rate = round(f2p_passed / f2p_total, 6) if f2p_total > 0 else 0.0
+    p2p_ok = bool(p2p_result and p2p_result.get("passed"))
+    if p2p_total > 0:
+        p2p_pass_rate = round(p2p_passed / p2p_total, 6)
+    elif p2p_skipped:
+        p2p_pass_rate = 1.0 if p2p_ok else 0.0
+    else:
+        p2p_pass_rate = 1.0 if p2p_ok else 0.0
+    fix_rate = f2p_pass_rate if (p2p_ok and f2p_total > 0) else 0.0
+    return {
+        "benchmark": "featurebench",
+        "resolved": bool(resolved),
+        "status": status,
+        "fix_rate": fix_rate,
+        "f2p_passed": f2p_passed,
+        "f2p_total": f2p_total,
+        "f2p_pass_rate": f2p_pass_rate,
+        "p2p_passed": p2p_passed,
+        "p2p_total": p2p_total,
+        "p2p_pass_rate": p2p_pass_rate,
+    }
 
 
 def _tail(text: str, *, max_chars: int = 4000) -> str:
@@ -748,6 +1007,13 @@ def _write_outputs(
     reward: float,
     payload: dict[str, Any],
 ) -> None:
+    if "metrics" not in payload:
+        payload["metrics"] = _compute_metrics(
+            f2p_result=payload.get("fail_to_pass"),
+            p2p_result=payload.get("pass_to_pass"),
+            resolved=reward >= 1.0,
+            status=str(payload.get("status") or "failed"),
+        )
     reward_file.parent.mkdir(parents=True, exist_ok=True)
     result_file.parent.mkdir(parents=True, exist_ok=True)
     reward_file.write_text(f"{reward:.1f}\\n", encoding="utf-8")
@@ -755,6 +1021,7 @@ def _write_outputs(
         json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\\n",
         encoding="utf-8",
     )
+    print(f"{_METRICS_PREFIX}{json.dumps(payload['metrics'], sort_keys=True, ensure_ascii=False)}")
 
 
 def _build_test_argv(test_cmd: str, targets: list[str], *, use_uv: bool) -> list[str]:
@@ -802,6 +1069,7 @@ def _run_suite(
             check=False,
         )
         duration = round(time.monotonic() - started, 3)
+        counts = _parse_pytest_counts(proc.stdout or "")
         return {
             "name": name,
             "command": argv,
@@ -811,6 +1079,9 @@ def _run_suite(
             "exit_code": proc.returncode,
             "timed_out": False,
             "duration_sec": duration,
+            "passed_count": counts["passed_count"],
+            "failed_count": counts["failed_count"],
+            "total_count": counts["total_count"],
             "stdout_tail": _tail(proc.stdout or ""),
             "stderr_tail": _tail(proc.stderr or ""),
         }
@@ -1210,8 +1481,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         type=Path,
-        required=True,
-        help="Destination directory for materialized Harbor task subdirectories.",
+        default=None,
+        help=(
+            "Destination directory for materialized Harbor task subdirectories "
+            "(required unless --dry-run)."
+        ),
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Path to a frozen FeatureBench manifest JSON file.",
+    )
+    parser.add_argument(
+        "--tier2-slice",
+        action="store_true",
+        help=f"Use the frozen Tier 2 FeatureBench manifest ({DEFAULT_TIER2_MANIFEST_PATH.name}).",
+    )
+    parser.add_argument(
+        "--strict-manifest",
+        action="store_true",
+        help="Fail if any manifest instance_id is missing from the input or fetched split.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate manifest/inputs and print the resolved export plan without writing files.",
     )
     parser.add_argument(
         "--limit",
@@ -1249,25 +1544,112 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for exporting FeatureBench tasks to Harbor format."""
     args = build_arg_parser().parse_args(argv)
+    manifest_path: Path | None = None
+    if args.tier2_slice and args.manifest is not None:
+        print("error: specify at most one of --tier2-slice or --manifest", file=sys.stderr)
+        return 2
+    if args.tier2_slice:
+        manifest_path = DEFAULT_TIER2_MANIFEST_PATH
+    elif args.manifest is not None:
+        manifest_path = args.manifest
+
+    manifest = load_featurebench_manifest(manifest_path) if manifest_path is not None else None
+
+    if args.dry_run and args.input is None and not args.fetch:
+        if manifest is None:
+            print(
+                "error: --dry-run without --input/--fetch requires --manifest or --tier2-slice",
+                file=sys.stderr,
+            )
+            return 2
+        selected_entries = list(manifest.tasks)
+        if args.instance_ids:
+            wanted = set(args.instance_ids)
+            selected_entries = [e for e in selected_entries if e.instance_id in wanted]
+        if args.limit is not None:
+            selected_entries = selected_entries[: args.limit]
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "benchmark": manifest.benchmark,
+                    "slice_id": manifest.slice_id,
+                    "dataset": manifest.dataset,
+                    "split": manifest.split,
+                    "task_count": len(selected_entries),
+                    "instance_ids": [e.instance_id for e in selected_entries],
+                    "task_slugs": [e.task_slug for e in selected_entries],
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if not args.dry_run and args.output is None:
+        print("error: --output is required unless --dry-run is set", file=sys.stderr)
+        return 2
+
     if (args.input is None) == (not args.fetch):
         print("error: provide exactly one of --input or --fetch", file=sys.stderr)
         return 2
 
+    selected_instance_ids: list[str] | None = list(args.instance_ids) if args.instance_ids else None
+    if manifest is not None and selected_instance_ids is None:
+        selected_instance_ids = list(manifest.instance_ids)
+
     if args.input is not None:
         instances = load_featurebench_file(args.input)
     else:
-        fetch_limit = args.limit if (args.include_lv2 and not args.instance_ids) else None
+        fetch_split = (
+            manifest.split if (manifest is not None and args.split == "lite") else args.split
+        )
+        fetch_limit = (
+            args.limit if (args.include_lv2 and not selected_instance_ids) else None
+        )
         instances = fetch_featurebench_split(
-            args.split,
+            fetch_split,
             limit=fetch_limit,
             offset=args.offset,
         )
+
+    if manifest is not None:
+        instances = list(
+            verify_featurebench_slice_matches_manifest(
+                instances,
+                manifest,
+                strict=bool(args.strict_manifest),
+            )
+        )
+
+    if args.dry_run:
+        filtered = [
+            inst
+            for inst in instances
+            if (selected_instance_ids is None or inst.instance_id in set(selected_instance_ids))
+            and (args.include_lv2 or inst.level != 2)
+        ]
+        if args.limit is not None:
+            filtered = filtered[: args.limit]
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "benchmark": "featurebench",
+                    "slice_id": manifest.slice_id if manifest is not None else None,
+                    "task_count": len(filtered),
+                    "instance_ids": [inst.instance_id for inst in filtered],
+                    "task_slugs": [featurebench_task_slug(inst.instance_id) for inst in filtered],
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     summary = export_featurebench_harbor(
         instances,
         args.output,
         include_lv2=args.include_lv2,
-        instance_ids=args.instance_ids,
+        instance_ids=selected_instance_ids,
         limit=args.limit,
         agent_timeout_sec=args.agent_timeout,
         verifier_timeout_sec=args.verifier_timeout,
@@ -1276,6 +1658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         json.dumps(
             {
                 "output_dir": str(summary.output_dir),
+                "slice_id": manifest.slice_id if manifest is not None else None,
                 "tasks_written": summary.tasks_written,
                 "skipped_lv2": summary.skipped_lv2,
                 "task_dirs": [str(path) for path in summary.task_dirs],

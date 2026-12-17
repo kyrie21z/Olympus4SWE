@@ -17,6 +17,7 @@ from olympus.core.contracts import (
     BudgetLedger,
     BudgetPolicy,
     ChallengeItem,
+    CritiqueNote,
     CritiqueSeverity,
     DeliberationSummary,
     DesignSpec,
@@ -31,6 +32,9 @@ from olympus.core.contracts import (
     TaskNode,
     TaskPlan,
     TaskStatus,
+    canonical_critique_note_id,
+    critique_note_content_tag,
+    normalize_critique_note_ids,
     pending_blocking_challenge_ids,
 )
 from olympus.core.dag import compute_dispatchable_tasks
@@ -1474,18 +1478,68 @@ def _build_stage1_deliberation(
     ]
     if raw is not None:
         summary = DeliberationSummary.model_validate_json(raw)
-        by_note_id = {note.id: note for note in (spec.minority_notes if spec else ())}
-        merged_notes = [by_note_id.get(n.id, n) for n in summary.merged_notes]
+        spec_notes = list(spec.minority_notes) if spec else []
+        summary_has_id_collision = len({n.id for n in summary.merged_notes}) < len(
+            summary.merged_notes
+        )
+        source_notes = (
+            normalize_critique_note_ids(summary.merged_notes)
+            if summary_has_id_collision
+            else list(summary.merged_notes)
+        )
+
+        exact_counts: dict[str, int] = {}
+        canonical_counts: dict[str, int] = {}
+        for note in spec_notes:
+            exact_counts[note.id] = exact_counts.get(note.id, 0) + 1
+            cid = canonical_critique_note_id(note)
+            canonical_counts[cid] = canonical_counts.get(cid, 0) + 1
+        spec_by_unique_id = {
+            note.id: note for note in spec_notes if exact_counts[note.id] == 1
+        }
+        spec_by_canonical_id = {
+            canonical_critique_note_id(note): note
+            for note in spec_notes
+            if canonical_counts[canonical_critique_note_id(note)] == 1
+        }
+        spec_by_identity = {
+            (canonical_critique_note_id(note), critique_note_content_tag(note)): note
+            for note in spec_notes
+        }
+
+        def _match_spec_note(note: CritiqueNote) -> CritiqueNote:
+            identity = (canonical_critique_note_id(note), critique_note_content_tag(note))
+            if (matched := spec_by_identity.get(identity)) is not None:
+                return matched
+            if (matched := spec_by_unique_id.get(note.id)) is not None and (
+                matched.perspective == note.perspective
+            ):
+                return matched
+            if (matched := spec_by_canonical_id.get(canonical_critique_note_id(note))) is not None:
+                return matched
+            return note
+
+        merged_notes = [_match_spec_note(n) for n in source_notes]
         blocking_notes = [n for n in merged_notes if n.severity == CritiqueSeverity.BLOCKING]
         synced = summary.model_copy(
             update={"merged_notes": merged_notes, "blocking_notes": blocking_notes}
         )
         # Blocking CodeConflictItems are mirrored into spec.minority_notes under their
-        # conflict_id; filter out conflict_ids whose mirrored note is now resolved=True.
-        resolved_ids = {nid for nid, note in by_note_id.items() if note.resolved}
-        unresolved_blocking_ids = [
-            bid for bid in synced.unresolved_blocking_ids if bid not in resolved_ids
+        # conflict_id; filter out conflict_ids whose mirrored blocking note is resolved.
+        unresolved_note_ids = [note.id for note in synced.blocking_notes if not note.resolved]
+        resolved_conflict_ids = {
+            note.id
+            for note in spec_notes
+            if note.resolved and note.severity == CritiqueSeverity.BLOCKING
+        }
+        unresolved_conflict_ids = [
+            conflict.conflict_id
+            for conflict in synced.code_conflicts
+            if conflict.blocking
+            and conflict.conflict_id not in unresolved_note_ids
+            and conflict.conflict_id not in resolved_conflict_ids
         ]
+        unresolved_blocking_ids = [*unresolved_note_ids, *unresolved_conflict_ids]
         return {
             "choices": [c.model_dump(mode="json") for c in synced.choices],
             "code_conflicts": [c.model_dump(mode="json") for c in synced.code_conflicts],

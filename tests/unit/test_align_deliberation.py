@@ -119,18 +119,22 @@ def test_stage1_deliberation_id_alignment_timing_and_resynthesis(tmp_path: Path)
     assert observed_during_critique
     assert all("deliberation.round_started" in evs for evs in observed_during_critique)
 
-    # Merged N1 (elevated to BLOCKING) aligns GoalSpec blockers with DeliberationSummary IDs
-    assert [n.id for n in updated.minority_notes] == ["N1", "CF1"]
+    # Merged product:N1 (elevated to BLOCKING) aligns GoalSpec blockers with DeliberationSummary IDs
+    assert [n.id for n in updated.minority_notes] == ["product:N1", "CF1"]
     assert updated.minority_notes[0].severity == c.CritiqueSeverity.BLOCKING
     assert updated.minority_notes[0].evidence_refs == ["docs/spec.md:7"]
     assert [a.id for a in updated.open_ambiguities] == ["CH1"]
-    assert set(updated.unresolved_blockers()) == {"ambiguity:CH1", "critique:N1", "critique:CF1"}
+    assert set(updated.unresolved_blockers()) == {
+        "ambiguity:CH1",
+        "critique:product:N1",
+        "critique:CF1",
+    }
 
     art = tmp_path / "runs" / rid / "deliberation-align.json"
     summary_raw = json.loads(art.read_text("utf-8"))
     summary = c.DeliberationSummary.model_validate(summary_raw)
     assert summary.stage == "align_deliberation" and summary.suppressed_duplicates == 1
-    assert set(summary.unresolved_blocking_ids) == {"N1", "CF1"}
+    assert set(summary.unresolved_blocking_ids) == {"product:N1", "CF1"}
 
     evs = [e.event_type for e in store.list_events(rid) if e.event_type.startswith("delib")]
     assert evs == ["deliberation.round_started", "deliberation.round_completed"]
@@ -138,7 +142,7 @@ def test_stage1_deliberation_id_alignment_timing_and_resynthesis(tmp_path: Path)
     clarified = stage.apply_clarifications(
         run_id=rid,
         answers={"CH1": "预置"},
-        resolutions={"N1": "预置", "CF1": "/api/v2/feed"},
+        resolutions={"product:N1": "预置", "CF1": "/api/v2/feed"},
     )
     resynthesized = stage.resynthesize_after_clarification(
         run_id=rid,
@@ -320,7 +324,7 @@ def test_stage1_engineering_critique_retries_until_evidence_refs_grounded(tmp_pa
 
     assert eng_attempts == 2
     assert any(
-        note.id == "E1" and note.evidence_refs == ["src/service.py:1"]
+        note.id == "engineering:E1" and note.evidence_refs == ["src/service.py:1"]
         for note in updated.minority_notes
     )
 
@@ -356,7 +360,7 @@ def test_stage1_critique_rejects_out_of_bounds_line_number(tmp_path: Path) -> No
 
     assert eng_attempts == 2
     assert any(
-        note.id == "E-OOB" and note.evidence_refs == ["app.py:1"]
+        note.id == "engineering:E-OOB" and note.evidence_refs == ["app.py:1"]
         for note in updated.minority_notes
     )
 
@@ -477,7 +481,8 @@ def test_stage1_deliberation_degrades_gracefully_and_preserves_gate_spec(tmp_pat
     assert any(amb.id == "AMB-1" for amb in spec.open_ambiguities)
     assert len(spec.minority_notes) == 2
     assert any(
-        n.id == "P3" and n.severity == c.CritiqueSeverity.BLOCKING for n in spec.minority_notes
+        n.id == "product:P3" and n.severity == c.CritiqueSeverity.BLOCKING
+        for n in spec.minority_notes
     )
     degraded_events = [
         ev for ev in store.list_events(rid) if ev.event_type == "align.critique_validation_degraded"
@@ -650,7 +655,7 @@ def test_stage1_deliberation_fuse_order_invariance_idempotence_and_same_role_col
     assert spec_pq.unresolved_blockers() == ["critique:qa:N1"]
     assert spec_qp.unresolved_blockers() == ["critique:qa:N1"]
 
-    # Repeated fusion with raw OR already-prefixed summaries must stay idempotent (no double prefix).
+    # Repeated fusion with raw or prefixed summaries stays idempotent (no double prefix).
     reloaded_raw = _fuse_deliberation_into_spec(
         spec_pq,
         c.DeliberationSummary(

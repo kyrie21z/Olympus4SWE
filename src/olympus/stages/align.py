@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -25,8 +26,11 @@ from olympus.core.contracts import (
     RunStatus,
     SpecStatus,
     StrictModel,
+    canonical_critique_note_id,
+    critique_note_content_tag,
     merge_critique_notes,
     norm_alnum,
+    normalize_critique_note_ids,
 )
 from olympus.core.control import (
     RunControl,
@@ -903,22 +907,74 @@ def _same_conflict(left: CodeConflictItem, right: CodeConflictItem) -> bool:
     ) or set(left.evidence_refs) == set(right.evidence_refs)
 
 
+def _disambiguate_item_ids(
+    items: Sequence[Any], *, id_field: str, content_fn: Callable[[Any], str]
+) -> list[Any]:
+    """Append a deterministic short content tag only when distinct items share an ID."""
+    tags_by_id: dict[str, set[str]] = {}
+    item_tags: list[tuple[str, str]] = []
+    for item in items:
+        raw_id = str(getattr(item, id_field)).strip()
+        tag = hashlib.sha256(content_fn(item).encode("utf-8")).hexdigest()[:6]
+        tags_by_id.setdefault(raw_id, set()).add(tag)
+        item_tags.append((raw_id, tag))
+    result: list[Any] = []
+    for item, (raw_id, tag) in zip(items, item_tags, strict=True):
+        if len(tags_by_id[raw_id]) > 1:
+            suffix = f"#{tag}"
+            new_id = raw_id if raw_id.endswith(suffix) else f"{raw_id}{suffix}"
+            result.append(item.model_copy(update={id_field: new_id}))
+        else:
+            result.append(item)
+    return result
+
+
+def _choice_content_key(choice: DeliberationChoice) -> str:
+    return norm_alnum(choice.question) or choice.question.strip()
+
+
+def _conflict_content_key(conflict: CodeConflictItem) -> str:
+    return "\n".join(
+        [norm_alnum(conflict.summary) or conflict.summary.strip(), *sorted(conflict.evidence_refs)]
+    )
+
+
 def _fuse_deliberation_into_spec(spec: GoalSpec, summary: DeliberationSummary) -> GoalSpec:
     """Fuse deduplicated summary notes/conflicts/choices into GoalSpec blockers."""
     notes = list(spec.minority_notes)
-    note_ids = {note.id for note in notes}
-    for merged_note in summary.merged_notes:
-        if merged_note.id not in note_ids:
-            notes.append(merged_note)
-            note_ids.add(merged_note.id)
+    existing_by_id = {note.id: note for note in notes}
+    existing_identities = {
+        (canonical_critique_note_id(note), critique_note_content_tag(note)) for note in notes
+    }
+    for merged_note in normalize_critique_note_ids(summary.merged_notes):
+        identity = (
+            canonical_critique_note_id(merged_note),
+            critique_note_content_tag(merged_note),
+        )
+        if identity in existing_identities:
+            continue
+        candidate = merged_note
+        if candidate.id in existing_by_id:
+            suffix = f"#{critique_note_content_tag(candidate)}"
+            new_id = candidate.id if candidate.id.endswith(suffix) else f"{candidate.id}{suffix}"
+            candidate = candidate.model_copy(update={"id": new_id})
+            if candidate.id in existing_by_id:
+                continue
+        notes.append(candidate)
+        existing_by_id[candidate.id] = candidate
+        existing_identities.add(identity)
 
+    note_ids = set(existing_by_id)
     blocking_refs = {
         ref
         for note in notes
         if note.severity == CritiqueSeverity.BLOCKING
         for ref in note.evidence_refs
     }
-    for conflict in summary.code_conflicts:
+    conflicts = _disambiguate_item_ids(
+        summary.code_conflicts, id_field="conflict_id", content_fn=_conflict_content_key
+    )
+    for conflict in conflicts:
         if (
             conflict.blocking
             and conflict.conflict_id not in note_ids
@@ -938,7 +994,10 @@ def _fuse_deliberation_into_spec(spec: GoalSpec, summary: DeliberationSummary) -
     ambiguities = list(spec.open_ambiguities)
     seen_ids = {amb.id for amb in ambiguities}
     seen_questions = {norm_alnum(amb.question) for amb in ambiguities}
-    for choice in summary.choices:
+    choices = _disambiguate_item_ids(
+        summary.choices, id_field="choice_id", content_fn=_choice_content_key
+    )
+    for choice in choices:
         q_key = norm_alnum(choice.question)
         if choice.choice_id in seen_ids or (q_key and q_key in seen_questions):
             continue
@@ -1392,10 +1451,16 @@ class AlignStage:
             lambda left, right: (norm_alnum(left.question) or left.choice_id)
             == (norm_alnum(right.question) or right.choice_id),
         )
+        choices = _disambiguate_item_ids(
+            choices, id_field="choice_id", content_fn=_choice_content_key
+        )
         conflicts, dup_conflicts = _merge_deliberation_items(
             [conflict for _, out in outputs for conflict in out.code_conflicts],
             "evidence_refs",
             _same_conflict,
+        )
+        conflicts = _disambiguate_item_ids(
+            conflicts, id_field="conflict_id", content_fn=_conflict_content_key
         )
         return raw_notes, DeliberationSummary(
             stage="align_deliberation",

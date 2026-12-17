@@ -928,10 +928,10 @@ def test_stage1_web_projection_preserves_colliding_note_ids_and_independent_disp
         stage1 = proj["deliberation"]["stage1"]
         notes_by_id = {n["id"]: n for n in stage1["merged_notes"]}
         assert len(stage1["merged_notes"]) == 2
-        assert set(notes_by_id) == {"product:N1", "qa:N1"}
-        assert notes_by_id["product:N1"]["severity"] == "warning"
-        assert notes_by_id["qa:N1"]["severity"] == "blocking"
-        assert stage1["unresolved_blocking_ids"] == ["qa:N1"]
+        assert set(notes_by_id) == {"product-N1", "qa-N1"}
+        assert notes_by_id["product-N1"]["severity"] == "warning"
+        assert notes_by_id["qa-N1"]["severity"] == "blocking"
+        assert stage1["unresolved_blocking_ids"] == ["qa-N1"]
 
         # Normal spec confirmation must fail while QA blocker is unresolved.
         with pytest.raises(ValueError, match="unresolved blockers"):
@@ -942,7 +942,7 @@ def test_stage1_web_projection_preserves_colliding_note_ids_and_independent_disp
             f"/api/runs/{rid}/command",
             json={
                 "action": "dispose_dissent",
-                "note_id": "product:N1",
+                "note_id": "product-N1",
                 "disposition": "defer_out_of_scope",
                 "reason": "新用户引导排期到下一期",
             },
@@ -951,23 +951,23 @@ def test_stage1_web_projection_preserves_colliding_note_ids_and_independent_disp
         stage1_after_prod = disp_prod.json()["projection"]["deliberation"]["stage1"]
         after_prod_by_id = {n["id"]: n for n in stage1_after_prod["merged_notes"]}
         assert len(stage1_after_prod["merged_notes"]) == 2
-        assert after_prod_by_id["product:N1"]["resolved"] is True
-        assert after_prod_by_id["qa:N1"]["resolved"] is False
-        assert stage1_after_prod["unresolved_blocking_ids"] == ["qa:N1"]
+        assert after_prod_by_id["product-N1"]["resolved"] is True
+        assert after_prod_by_id["qa-N1"]["resolved"] is False
+        assert stage1_after_prod["unresolved_blocking_ids"] == ["qa-N1"]
         with pytest.raises(ValueError, match="unresolved blockers"):
             RunControl(store).confirm_spec(run_id=rid, approver="offline-test")
 
         # Refreshing projection repeatedly never duplicates notes or drops QA blocker.
         refreshed = client.get(f"/api/runs/{rid}").json()["projection"]["deliberation"]["stage1"]
         assert len(refreshed["merged_notes"]) == 2
-        assert refreshed["unresolved_blocking_ids"] == ["qa:N1"]
+        assert refreshed["unresolved_blocking_ids"] == ["qa-N1"]
 
         # Disposing the QA blocker clears blockers and allows normal confirmation.
         disp_qa = client.post(
             f"/api/runs/{rid}/command",
             json={
                 "action": "dispose_dissent",
-                "note_id": "qa:N1",
+                "note_id": "qa-N1",
                 "disposition": "adopt",
                 "reason": "公开搜索仅返回 published 状态内容",
             },

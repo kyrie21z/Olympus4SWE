@@ -169,6 +169,7 @@ DissentDisposition = Literal["adopt", "accept_risk", "defer_out_of_scope"]
 
 _EVIDENCE_REF_RE = re.compile(r"^(?P<path>[^\s:]+):(?P<start>[1-9]\d*)(?:-(?P<end>[1-9]\d*))?$")
 _NOTE_WORD_RE = re.compile(r"[a-z0-9_]{2,}|[\u3400-\u9fff]{2,}")
+_NOTE_ID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _SEVERITY_RANK = {CritiqueSeverity.WARNING: 1, CritiqueSeverity.BLOCKING: 2}
 
 
@@ -373,11 +374,11 @@ def norm_alnum(text: str) -> str:
 
 def canonical_critique_note_id(note: CritiqueNote) -> str:
     """Return an idempotent, perspective-scoped critique note identifier."""
-    raw_id = note.id.strip()
-    prefix = f"{note.perspective.value}:"
-    if raw_id.startswith(prefix):
-        return raw_id
-    return f"{prefix}{raw_id}"
+    cleaned = _NOTE_ID_UNSAFE_RE.sub("-", note.id.strip()).strip("-") or "note"
+    prefix = f"{note.perspective.value}-"
+    if cleaned.startswith(prefix):
+        return cleaned
+    return f"{prefix}{cleaned}"
 
 
 def critique_note_content_tag(note: CritiqueNote) -> str:
@@ -402,7 +403,7 @@ def normalize_critique_note_ids(notes: Sequence[CritiqueNote]) -> list[CritiqueN
     normalized: list[CritiqueNote] = []
     for note in scoped:
         if len(tags_by_id[note.id]) > 1:
-            suffix = f"#{critique_note_content_tag(note)}"
+            suffix = f"-{critique_note_content_tag(note)}"
             new_id = note.id if note.id.endswith(suffix) else f"{note.id}{suffix}"
             normalized.append(note.model_copy(update={"id": new_id}))
         else:

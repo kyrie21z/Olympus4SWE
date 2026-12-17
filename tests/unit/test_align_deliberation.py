@@ -16,6 +16,8 @@ import olympus.providers.base as pb
 from olympus.core.control import RunControl
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.graph.engine import run_graph
+from olympus.session.contracts import PauseKind
+from olympus.session.router import parse_reply
 from olympus.stages.align import AlignStage, _fuse_deliberation_into_spec
 
 
@@ -119,14 +121,14 @@ def test_stage1_deliberation_id_alignment_timing_and_resynthesis(tmp_path: Path)
     assert observed_during_critique
     assert all("deliberation.round_started" in evs for evs in observed_during_critique)
 
-    # Merged product:N1 (elevated to BLOCKING) aligns GoalSpec blockers with DeliberationSummary IDs
-    assert [n.id for n in updated.minority_notes] == ["product:N1", "CF1"]
+    # Merged product-N1 (elevated to BLOCKING) aligns GoalSpec blockers with DeliberationSummary IDs
+    assert [n.id for n in updated.minority_notes] == ["product-N1", "CF1"]
     assert updated.minority_notes[0].severity == c.CritiqueSeverity.BLOCKING
     assert updated.minority_notes[0].evidence_refs == ["docs/spec.md:7"]
     assert [a.id for a in updated.open_ambiguities] == ["CH1"]
     assert set(updated.unresolved_blockers()) == {
         "ambiguity:CH1",
-        "critique:product:N1",
+        "critique:product-N1",
         "critique:CF1",
     }
 
@@ -134,7 +136,7 @@ def test_stage1_deliberation_id_alignment_timing_and_resynthesis(tmp_path: Path)
     summary_raw = json.loads(art.read_text("utf-8"))
     summary = c.DeliberationSummary.model_validate(summary_raw)
     assert summary.stage == "align_deliberation" and summary.suppressed_duplicates == 1
-    assert set(summary.unresolved_blocking_ids) == {"product:N1", "CF1"}
+    assert set(summary.unresolved_blocking_ids) == {"product-N1", "CF1"}
 
     evs = [e.event_type for e in store.list_events(rid) if e.event_type.startswith("delib")]
     assert evs == ["deliberation.round_started", "deliberation.round_completed"]
@@ -142,7 +144,7 @@ def test_stage1_deliberation_id_alignment_timing_and_resynthesis(tmp_path: Path)
     clarified = stage.apply_clarifications(
         run_id=rid,
         answers={"CH1": "预置"},
-        resolutions={"product:N1": "预置", "CF1": "/api/v2/feed"},
+        resolutions={"product-N1": "预置", "CF1": "/api/v2/feed"},
     )
     resynthesized = stage.resynthesize_after_clarification(
         run_id=rid,
@@ -324,7 +326,7 @@ def test_stage1_engineering_critique_retries_until_evidence_refs_grounded(tmp_pa
 
     assert eng_attempts == 2
     assert any(
-        note.id == "engineering:E1" and note.evidence_refs == ["src/service.py:1"]
+        note.id == "engineering-E1" and note.evidence_refs == ["src/service.py:1"]
         for note in updated.minority_notes
     )
 
@@ -360,7 +362,7 @@ def test_stage1_critique_rejects_out_of_bounds_line_number(tmp_path: Path) -> No
 
     assert eng_attempts == 2
     assert any(
-        note.id == "engineering:E-OOB" and note.evidence_refs == ["app.py:1"]
+        note.id == "engineering-E-OOB" and note.evidence_refs == ["app.py:1"]
         for note in updated.minority_notes
     )
 
@@ -481,7 +483,7 @@ def test_stage1_deliberation_degrades_gracefully_and_preserves_gate_spec(tmp_pat
     assert any(amb.id == "AMB-1" for amb in spec.open_ambiguities)
     assert len(spec.minority_notes) == 2
     assert any(
-        n.id == "product:P3" and n.severity == c.CritiqueSeverity.BLOCKING
+        n.id == "product-P3" and n.severity == c.CritiqueSeverity.BLOCKING
         for n in spec.minority_notes
     )
     degraded_events = [
@@ -566,8 +568,8 @@ def test_stage1_deliberation_colliding_note_ids_keep_qa_blocker_and_independent_
     )
     updated = stage.critique_spec(run_id=rid, aggregate=True)
 
-    expected_product_id = "product:N1"
-    expected_qa_id = f"qa:{qa_id}"
+    expected_product_id = "product-N1"
+    expected_qa_id = f"qa-{qa_id}"
     assert len(updated.minority_notes) == 2
     by_id = {note.id: note for note in updated.minority_notes}
     assert set(by_id) == {expected_product_id, expected_qa_id}
@@ -576,6 +578,37 @@ def test_stage1_deliberation_colliding_note_ids_keep_qa_blocker_and_independent_
     assert by_id[expected_qa_id].perspective == c.CritiquePerspective.QA
     assert by_id[expected_qa_id].severity == c.CritiqueSeverity.BLOCKING
     assert updated.unresolved_blockers() == [f"critique:{expected_qa_id}"]
+
+    # Verify headless/Zeus session reply router parses scoped IDs cleanly.
+    snap = {"status": c.RunStatus.AWAITING_HUMAN, "spec": updated, "plan": None}
+    fallback_llm = pb.MockLLMProvider(responder=lambda _m, _t: pb.LLMResponse(content="not-json"))
+    parsed_direct = parse_reply(
+        provider=fallback_llm,
+        message=f"{expected_qa_id} = 搜索查询强制过滤 status=published",
+        snapshot=snap,
+        pause_kind=PauseKind.CLARIFY,
+    )
+    assert parsed_direct.action == "clarify"
+    assert parsed_direct.resolutions == {expected_qa_id: "搜索查询强制过滤 status=published"}
+    working_llm = pb.MockLLMProvider(
+        responder=lambda _m, _t: pb.LLMResponse(
+            content=json.dumps(
+                {
+                    "action": "clarify",
+                    "resolutions": {expected_qa_id: "搜索查询强制过滤 status=published"},
+                    "message": "ok",
+                }
+            )
+        )
+    )
+    parsed_negated = parse_reply(
+        provider=working_llm,
+        message=f"不要用默认方案\n{expected_qa_id} = 搜索查询强制过滤 status=published",
+        snapshot=snap,
+        pause_kind=PauseKind.CLARIFY,
+    )
+    assert parsed_negated.action == "clarify"
+    assert parsed_negated.resolutions == {expected_qa_id: "搜索查询强制过滤 status=published"}
 
     summary = c.DeliberationSummary.model_validate_json(
         (tmp_path / "runs" / rid / "deliberation-align.json").read_text("utf-8")
@@ -651,9 +684,9 @@ def test_stage1_deliberation_fuse_order_invariance_idempotence_and_same_role_col
         n.id: (n.perspective, n.severity, n.summary) for n in spec_qp.minority_notes
     }
     assert snapshot_pq == snapshot_qp
-    assert set(snapshot_pq) == {"product:N1", "qa:N1"}
-    assert spec_pq.unresolved_blockers() == ["critique:qa:N1"]
-    assert spec_qp.unresolved_blockers() == ["critique:qa:N1"]
+    assert set(snapshot_pq) == {"product-N1", "qa-N1"}
+    assert spec_pq.unresolved_blockers() == ["critique:qa-N1"]
+    assert spec_qp.unresolved_blockers() == ["critique:qa-N1"]
 
     # Repeated fusion with raw or prefixed summaries stays idempotent (no double prefix).
     reloaded_raw = _fuse_deliberation_into_spec(
@@ -672,8 +705,8 @@ def test_stage1_deliberation_fuse_order_invariance_idempotence_and_same_role_col
             ],
         ),
     )
-    assert [n.id for n in reloaded_raw.minority_notes] == ["product:N1", "qa:N1"]
-    assert [n.id for n in reloaded_prefixed.minority_notes] == ["product:N1", "qa:N1"]
+    assert [n.id for n in reloaded_raw.minority_notes] == ["product-N1", "qa-N1"]
+    assert [n.id for n in reloaded_prefixed.minority_notes] == ["product-N1", "qa-N1"]
 
     # Same perspective emitting two distinct N1 notes stays unique and order-invariant.
     qa_other = c.CritiqueNote(
@@ -698,7 +731,7 @@ def test_stage1_deliberation_fuse_order_invariance_idempotence_and_same_role_col
     assert {n.id: n.summary for n in same_ab.minority_notes} == {
         n.id: n.summary for n in same_ba.minority_notes
     }
-    assert all(n.id.startswith("qa:N1#") for n in same_ab.minority_notes)
+    assert all(n.id.startswith("qa-N1-") for n in same_ab.minority_notes)
 
 
 def test_stage1_deliberation_colliding_conflict_and_choice_ids_across_perspectives(

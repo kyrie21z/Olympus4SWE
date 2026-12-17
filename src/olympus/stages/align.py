@@ -921,7 +921,7 @@ def _disambiguate_item_ids(
     result: list[Any] = []
     for item, (raw_id, tag) in zip(items, item_tags, strict=True):
         if len(tags_by_id[raw_id]) > 1:
-            suffix = f"#{tag}"
+            suffix = f"-{tag}"
             new_id = raw_id if raw_id.endswith(suffix) else f"{raw_id}{suffix}"
             result.append(item.model_copy(update={id_field: new_id}))
         else:
@@ -955,7 +955,7 @@ def _fuse_deliberation_into_spec(spec: GoalSpec, summary: DeliberationSummary) -
             continue
         candidate = merged_note
         if candidate.id in existing_by_id:
-            suffix = f"#{critique_note_content_tag(candidate)}"
+            suffix = f"-{critique_note_content_tag(candidate)}"
             new_id = candidate.id if candidate.id.endswith(suffix) else f"{candidate.id}{suffix}"
             candidate = candidate.model_copy(update={"id": new_id})
             if candidate.id in existing_by_id:

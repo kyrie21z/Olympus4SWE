@@ -1,0 +1,1093 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Olympus4SWE 产品架构与演进总规划（v2 · 目标里程碑 v0.2.0）</title>
+<style>
+  :root {
+    --bg: #f8f7f4;
+    --surface: #ffffff;
+    --surface-2: #f2f0ea;
+    --surface-3: #eae6dc;
+    --fg: #14181f;
+    --fg-muted: #525d6d;
+    --fg-subtle: #737e8f;
+    --line: #e2ddd3;
+    --line-strong: #cfc8ba;
+    --gold: #a16207;
+    --gold-bg: rgba(161, 98, 7, 0.10);
+    --gold-border: rgba(161, 98, 7, 0.30);
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.09);
+    --teal-border: rgba(15, 118, 110, 0.28);
+    --indigo: #4338ca;
+    --indigo-bg: rgba(67, 56, 202, 0.09);
+    --indigo-border: rgba(67, 56, 202, 0.26);
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.28);
+    --warn: #b45309;
+    --warn-bg: rgba(180, 83, 9, 0.10);
+    --warn-border: rgba(180, 83, 9, 0.30);
+    --danger: #b91c1c;
+    --danger-bg: rgba(185, 28, 28, 0.09);
+    --danger-border: rgba(185, 28, 28, 0.28);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 1px 2px rgba(20, 24, 31, 0.04), 0 8px 24px rgba(20, 24, 31, 0.04);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --surface-3: #20293c;
+      --fg: #edf0f5;
+      --fg-muted: #9aa5b8;
+      --fg-subtle: #78849a;
+      --line: #253045;
+      --line-strong: #364561;
+      --gold: #eab308;
+      --gold-bg: rgba(234, 179, 8, 0.12);
+      --gold-border: rgba(234, 179, 8, 0.32);
+      --teal: #2dd4bf;
+      --teal-bg: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.32);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --indigo-border: rgba(129, 140, 248, 0.32);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.32);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-border: rgba(245, 158, 11, 0.34);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.13);
+      --danger-border: rgba(248, 113, 113, 0.34);
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --surface-3: #20293c;
+    --fg: #edf0f5;
+    --fg-muted: #9aa5b8;
+    --fg-subtle: #78849a;
+    --line: #253045;
+    --line-strong: #364561;
+    --gold: #eab308;
+    --gold-bg: rgba(234, 179, 8, 0.12);
+    --gold-border: rgba(234, 179, 8, 0.32);
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: rgba(45, 212, 191, 0.32);
+    --indigo: #818cf8;
+    --indigo-bg: rgba(129, 140, 248, 0.12);
+    --indigo-border: rgba(129, 140, 248, 0.32);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --ok-border: rgba(52, 211, 153, 0.32);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-border: rgba(245, 158, 11, 0.34);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.13);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 1140px;
+    margin: 0 auto;
+    padding: 32px 24px 72px;
+  }
+
+  /* Topbar & Hero */
+  .topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .brand-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .kicker {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--gold);
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 650;
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--fg-muted);
+  }
+  .badge.gold { background: var(--gold-bg); border-color: var(--gold-border); color: var(--gold); }
+  .badge.teal { background: var(--teal-bg); border-color: var(--teal-border); color: var(--teal); }
+  .badge.indigo { background: var(--indigo-bg); border-color: var(--indigo-border); color: var(--indigo); }
+  .badge.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+  .badge.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+  .badge.danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
+
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .btn-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--surface);
+    color: var(--fg-muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  }
+  .btn-pill:hover { border-color: var(--gold); color: var(--fg); }
+
+  .headline {
+    font-size: 30px;
+    font-weight: 760;
+    line-height: 1.24;
+    letter-spacing: -0.02em;
+    margin: 0 0 10px 0;
+  }
+  .deck {
+    font-size: 15px;
+    color: var(--fg-muted);
+    max-width: 880px;
+    margin: 0 0 22px 0;
+  }
+
+  /* Sections */
+  .sec { margin-top: 36px; }
+  .sec-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .sec-title {
+    font-size: 19px;
+    font-weight: 720;
+    letter-spacing: -0.015em;
+    margin: 0;
+  }
+  .sec-sub {
+    font-size: 13px;
+    color: var(--fg-muted);
+    margin: 4px 0 0 0;
+  }
+
+  /* Pillars Grid */
+  .pillars {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+  }
+  .pillar-num {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    margin-bottom: 6px;
+  }
+  .pillar-title {
+    font-size: 15.5px;
+    font-weight: 700;
+    margin: 0 0 6px 0;
+  }
+  .pillar-body {
+    font-size: 13px;
+    color: var(--fg-muted);
+    margin: 0;
+  }
+
+  /* Filter Bar */
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .filter-btn {
+    background: var(--surface);
+    color: var(--fg-muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .filter-btn:hover { border-color: var(--teal); color: var(--fg); }
+  .filter-btn.active {
+    background: var(--teal-bg);
+    border-color: var(--teal-border);
+    color: var(--teal);
+  }
+
+  /* Panoramic SVG Diagram Container */
+  .diagram-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px;
+    box-shadow: var(--shadow);
+    overflow-x: auto;
+  }
+  .arch-svg {
+    width: 100%;
+    min-width: 860px;
+    height: auto;
+    display: block;
+  }
+  .arch-svg text {
+    font-family: var(--sans);
+  }
+  .arch-svg .mono {
+    font-family: var(--mono);
+  }
+  .svg-layer {
+    transition: opacity 0.2s ease;
+  }
+  .svg-layer.dimmed {
+    opacity: 0.24;
+  }
+
+  /* Dual Engine Section */
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .mode-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .mode-card.primary {
+    border-color: var(--teal-border);
+    background: linear-gradient(180deg, var(--teal-bg) 0%, var(--surface) 44%);
+  }
+  .mode-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .mode-title {
+    font-size: 16px;
+    font-weight: 700;
+    margin: 0;
+  }
+  .bullet-list {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--fg-muted);
+    font-size: 13px;
+  }
+  .bullet-list li { margin-bottom: 5px; }
+  .bullet-list li:last-child { margin-bottom: 0; }
+  .bullet-list strong { color: var(--fg); }
+
+  .evolution-strip {
+    margin-top: 14px;
+    background: var(--surface-2);
+    border: 1px dashed var(--line-strong);
+    border-radius: var(--radius-sm);
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 13px;
+  }
+  .evo-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+  }
+  .evo-arrow {
+    color: var(--fg-subtle);
+    font-weight: 700;
+  }
+
+  /* Verification 4-Entity Grid */
+  .verify-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .v-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .v-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .v-name {
+    font-size: 15.5px;
+    font-weight: 720;
+    margin: 0;
+  }
+  .v-en {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--fg-subtle);
+    display: block;
+    margin-top: 2px;
+  }
+  .v-desc {
+    font-size: 13px;
+    color: var(--fg-muted);
+    margin: 0;
+  }
+  .v-catch {
+    margin-top: auto;
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    font-size: 12.5px;
+    color: var(--fg);
+  }
+  .v-catch span {
+    color: var(--fg-muted);
+    font-weight: 600;
+  }
+
+  .guardrails-row {
+    margin-top: 14px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .guardrail {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+  }
+  .guardrail-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    margin: 0 0 4px 0;
+  }
+  .guardrail-desc {
+    font-size: 12px;
+    color: var(--fg-muted);
+    margin: 0;
+  }
+
+  /* Gap Table */
+  .table-wrap {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow-x: auto;
+    box-shadow: var(--shadow);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    min-width: 720px;
+  }
+  th, td {
+    text-align: left;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  th {
+    background: var(--surface-2);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--fg-muted);
+    letter-spacing: 0.02em;
+  }
+  tr:last-child td { border-bottom: none; }
+  code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+
+  /* Roadmap Grid */
+  .roadmap-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 14px;
+  }
+  .phase-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .phase-card.milestone {
+    border-color: var(--gold-border);
+  }
+  .phase-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .phase-title {
+    font-size: 15px;
+    font-weight: 720;
+    margin: 0;
+  }
+  .milestone-banner {
+    margin-top: 14px;
+    background: var(--gold-bg);
+    border: 1px solid var(--gold-border);
+    border-radius: var(--radius-sm);
+    padding: 13px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 13px;
+  }
+
+  /* Footer */
+  .footer {
+    margin-top: 40px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--fg-muted);
+  }
+  .ref-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .ref-pill {
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    color: var(--fg-muted);
+  }
+  .footer a { color: var(--teal); text-decoration: none; font-weight: 600; }
+  .footer a:hover { text-decoration: underline; }
+
+  @media (max-width: 900px) {
+    .pillars, .two-col, .verify-grid, .roadmap-grid { grid-template-columns: 1fr; }
+    .guardrails-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 560px) {
+    .page { padding: 20px 14px 48px; }
+    .headline { font-size: 24px; }
+    .guardrails-row { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <!-- Header -->
+  <header>
+    <div class="topbar">
+      <div class="brand-row">
+        <span class="kicker">Olympus4SWE · Architecture v2</span>
+        <span class="badge gold">Target Milestone: v0.2.0</span>
+        <span class="badge">External-Driver-Only · Zero Custom Coding Agent</span>
+      </div>
+      <div class="top-actions">
+        <a class="btn-pill" href="ARCHITECTURE.md">架构文档 ARCHITECTURE.md</a>
+        <button id="theme-toggle" class="btn-pill" type="button" aria-label="切换主题">主题：自动</button>
+      </div>
+    </div>
+    <h1 class="headline">Olympus4SWE 产品架构与演进总规划（v2）</h1>
+    <p class="deck">
+      顺应<strong>“强模型正在吞掉固定工作流”</strong>的行业趋势，将 9 条确定性工作流降级为面向小模型的省钱外骨骼，围绕
+      <strong>Zeus + Hermes 自由编排</strong>、<strong>物理隔离独立验证体系</strong>与<strong>Nyx 本地资产底座</strong>构建长期不可替代的工程护城河。
+    </p>
+
+    <!-- 3 Durable Pillars -->
+    <div class="pillars">
+      <article class="card">
+        <div class="pillar-num" style="color: var(--gold);">Pillar 01 · Attention</div>
+        <h2 class="pillar-title">省心托管，保护注意力（Zeus + Hermes）</h2>
+        <p class="pillar-body">用户平时只与 Zeus 对话、只拍板关键选择题；底层拆活、隔离 worktree 派工、故障重试与合并由 Hermes 在后台静默消化。</p>
+      </article>
+      <article class="card">
+        <div class="pillar-num" style="color: var(--danger);">Pillar 02 · Trust</div>
+        <h2 class="pillar-title">独立验货，让客户放心用（L3 验证体系）</h2>
+        <p class="pillar-body">模型写得越快，人工越看不完代码。程序硬隔离“写代码、改考卷、验货”权限，凭真跑截图、日志与诚实标黄盲区交货。</p>
+      </article>
+      <article class="card">
+        <div class="pillar-num" style="color: var(--indigo);">Pillar 03 · Compounding</div>
+        <h2 class="pillar-title">越用越懂项目的本地资产（Nyx）</h2>
+        <p class="pillar-body">个人偏好、项目启动卡、踩坑教训与越攒越厚的仓外“老功能保底考卷”全部纯本地沉淀，不随换模型或关会话归零。</p>
+      </article>
+    </div>
+  </header>
+
+  <!-- Section 1: Panoramic Layered SVG -->
+  <section class="sec" aria-labelledby="sec-panoramic">
+    <div class="sec-head">
+      <div>
+        <h2 id="sec-panoramic" class="sec-title">1. 四层全景架构与权责边界</h2>
+        <p class="sec-sub">职责清晰、互不越权：点击下方层级按钮可高亮对应分层与边界约束。</p>
+      </div>
+      <div class="filter-bar" role="group" aria-label="按层级高亮">
+        <button class="filter-btn active" type="button" data-layer="all">全景</button>
+        <button class="filter-btn" type="button" data-layer="L0">L0 双层前端</button>
+        <button class="filter-btn" type="button" data-layer="L1">L1 Zeus</button>
+        <button class="filter-btn" type="button" data-layer="L2">L2 Hermes</button>
+        <button class="filter-btn" type="button" data-layer="L3">L3 独立验货</button>
+        <button class="filter-btn" type="button" data-layer="L4">L4 Nyx 底座</button>
+      </div>
+    </div>
+
+    <div class="diagram-card">
+      <svg class="arch-svg" viewBox="0 0 1060 704" role="img" aria-label="Olympus4SWE v2 四层全景架构图">
+        <defs>
+          <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--teal)" />
+          </marker>
+          <marker id="arrow-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--gold)" />
+          </marker>
+          <marker id="arrow-danger" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--danger)" />
+          </marker>
+          <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--indigo)" />
+          </marker>
+        </defs>
+
+        <!-- L0: Minimal Dual-Layer Frontend -->
+        <g class="svg-layer" data-layer="L0">
+          <rect x="16" y="14" width="940" height="104" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2" />
+          <rect x="30" y="26" width="52" height="22" rx="6" fill="var(--gold-bg)" stroke="var(--gold-border)" />
+          <text x="56" y="41" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--gold)" class="mono">L0</text>
+          <text x="92" y="41" font-size="14" font-weight="720" fill="var(--fg)">极简双层前端（保护用户注意力 · 同一份 SQLite / SSE 事件流投影）</text>
+
+          <!-- L1 Primary Screen -->
+          <rect x="30" y="56" width="590" height="50" rx="9" fill="var(--surface)" stroke="var(--gold-border)" stroke-width="1.1" />
+          <text x="44" y="75" font-size="12.5" font-weight="700" fill="var(--fg)">L1 主交互屏（90% 时间）· Zeus 连续对话 + 可抽拉 Nyx 便签</text>
+          <rect x="44" y="83" width="114" height="18" rx="9" fill="var(--teal-bg)" stroke="var(--teal-border)" />
+          <text x="101" y="95.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--teal)">1. 澄清选项框 (#384)</text>
+          <rect x="166" y="83" width="128" height="18" rx="9" fill="var(--warn-bg)" stroke="var(--warn-border)" />
+          <text x="230" y="95.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--warn)">2. 强上报裁决卡 (#353)</text>
+          <rect x="302" y="83" width="114" height="18" rx="9" fill="var(--ok-bg)" stroke="var(--ok-border)" />
+          <text x="359" y="95.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--ok)">3. 验货证据单</text>
+          <text x="428" y="95.5" font-size="11" fill="var(--fg-subtle)">仅浮出 3 类高价值卡</text>
+
+          <!-- L2 Deep Dive -->
+          <rect x="634" y="56" width="308" height="50" rx="9" fill="var(--surface)" stroke="var(--indigo-border)" stroke-width="1.1" />
+          <text x="648" y="75" font-size="12.5" font-weight="700" fill="var(--indigo)">L2 详情深潜页（10% 查底细）· Ariadne</text>
+          <text x="648" y="95" font-size="11.2" fill="var(--fg-muted)">拓扑图 · Task DAG · 事件瀑布 · Diff 与测试日志</text>
+        </g>
+
+        <!-- Arrow L0 <-> L1 -->
+        <line x1="320" y1="118" x2="320" y2="140" stroke="var(--gold)" stroke-width="1.6" marker-end="url(#arrow-gold)" />
+
+        <!-- L1: Zeus Global CoS -->
+        <g class="svg-layer" data-layer="L1">
+          <rect x="16" y="142" width="940" height="82" rx="14" fill="var(--surface-2)" stroke="var(--gold-border)" stroke-width="1.3" />
+          <rect x="30" y="155" width="52" height="22" rx="6" fill="var(--gold-bg)" stroke="var(--gold-border)" />
+          <text x="56" y="170" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--gold)" class="mono">L1</text>
+          <text x="92" y="170" font-size="14" font-weight="720" fill="var(--fg)">全局大秘：Zeus（唯一用户主入口 · 跨项目控制面）</text>
+
+          <rect x="634" y="153" width="308" height="24" rx="12" fill="var(--danger-bg)" stroke="var(--danger-border)" />
+          <text x="788" y="169" text-anchor="middle" font-size="11" font-weight="700" fill="var(--danger)">硬不变量：零读仓 · 不绕过 Hermes 微操小弟</text>
+
+          <text x="34" y="204" font-size="12" fill="var(--fg-muted)">• 承接日常对话、新建项目自动交棒、跨项目汇总</text>
+          <text x="346" y="204" font-size="12" fill="var(--fg-muted)">• 接收强上报，整理无偏见对称选项请人拍板</text>
+          <text x="656" y="204" font-size="12" fill="var(--fg-muted)">• 管理跨项目偏好、记忆召回与裁决推翻记录</text>
+        </g>
+
+        <!-- Arrow L1 -> L2 -->
+        <line x1="320" y1="224" x2="320" y2="246" stroke="var(--teal)" stroke-width="1.6" marker-end="url(#arrow-teal)" />
+        <text x="332" y="239" font-size="11" font-weight="600" fill="var(--teal)">按项目委派任务 / 回收证据回执</text>
+
+        <!-- L2: Hermes Project Orchestrator -->
+        <g class="svg-layer" data-layer="L2">
+          <rect x="16" y="248" width="940" height="148" rx="14" fill="var(--surface-2)" stroke="var(--teal-border)" stroke-width="1.3" />
+          <rect x="30" y="261" width="52" height="22" rx="6" fill="var(--teal-bg)" stroke="var(--teal-border)" />
+          <text x="56" y="276" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--teal)" class="mono">L2</text>
+          <text x="92" y="276" font-size="14" font-weight="720" fill="var(--fg)">单项目技术总管：Hermes（单项目唯一 Orchestrator · 5 项核心职责）</text>
+
+          <rect x="676" y="259" width="266" height="24" rx="12" fill="var(--danger-bg)" stroke="var(--danger-border)" />
+          <text x="809" y="275" text-anchor="middle" font-size="11" font-weight="700" fill="var(--danger)">红线：自己不下场改源码 · 不跨项目越界</text>
+
+          <!-- Left Wing: Free Orchestration -->
+          <rect x="30" y="295" width="566" height="86" rx="10" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.4" />
+          <rect x="42" y="305" width="76" height="18" rx="9" fill="var(--teal-bg)" stroke="var(--teal-border)" />
+          <text x="80" y="317.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--teal)">默认主力</text>
+          <text x="128" y="318" font-size="13" font-weight="720" fill="var(--fg)">自由编排模式（强模型 / 长尾活 / 项目专属流程）</text>
+          <text x="42" y="340" font-size="12" fill="var(--fg-muted)">读项目 Markdown Skill → 自主拆步 → 在隔离 git worktree 中派生外部 AgentDriver</text>
+          <text x="42" y="362" font-size="9.8" fill="var(--teal)" class="mono">spawn_worker · check/wait/cancel · merge_and_check_scope | pi / opencode / codebuddy / codex</text>
+
+          <!-- Right Wing: Deterministic Workflows -->
+          <rect x="610" y="295" width="332" height="86" rx="10" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.1" stroke-dasharray="4 3" />
+          <rect x="622" y="305" width="76" height="18" rx="9" fill="var(--surface-2)" stroke="var(--line-strong)" />
+          <text x="660" y="317.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--fg-muted)">降本插件</text>
+          <text x="708" y="318" font-size="13" font-weight="700" fill="var(--fg)">确定性工作流（Skill 升级版）</text>
+          <text x="622" y="340" font-size="12" fill="var(--fg-muted)">原有 9 条固定工作流降格为后台工具</text>
+          <text x="622" y="362" font-size="11.5" fill="var(--fg-subtle)">供便宜小模型托底省钱或高频稳产按需调用</text>
+        </g>
+
+        <!-- Arrow L2 -> L3 -->
+        <line x1="320" y1="396" x2="320" y2="418" stroke="var(--danger)" stroke-width="1.6" marker-end="url(#arrow-danger)" />
+        <text x="332" y="411" font-size="11" font-weight="600" fill="var(--danger)">强制独立验货 · 确定性 DiffGate 物理拦截越界修改</text>
+
+        <!-- L3: Independent Verification System -->
+        <g class="svg-layer" data-layer="L3">
+          <rect x="16" y="420" width="940" height="148" rx="14" fill="var(--surface-2)" stroke="var(--danger-border)" stroke-width="1.3" />
+          <rect x="30" y="433" width="52" height="22" rx="6" fill="var(--danger-bg)" stroke="var(--danger-border)" />
+          <text x="56" y="448" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--danger)" class="mono">L3</text>
+          <text x="92" y="448" font-size="14" font-weight="720" fill="var(--fg)">独立验证体系（程序物理隔离：写代码权限 / 改考卷权限 / 验货权限）</text>
+
+          <rect x="652" y="431" width="290" height="24" rx="12" fill="var(--warn-bg)" stroke="var(--warn-border)" />
+          <text x="797" y="447" text-anchor="middle" font-size="11" font-weight="700" fill="var(--warn)">极速左移本地秒检 · 重型验收 2 轮硬止损</text>
+
+          <!-- 4 Entities -->
+          <rect x="30" y="467" width="212" height="86" rx="10" fill="var(--surface)" stroke="var(--line-strong)" />
+          <text x="42" y="487" font-size="12.8" font-weight="720" fill="var(--fg)">1. 验货单 Acceptance Spec</text>
+          <text x="42" y="505" font-size="11" font-weight="650" fill="var(--danger)">写代码 AI 只读禁改</text>
+          <text x="42" y="523" font-size="11.2" fill="var(--fg-muted)">开工防坑清单抽 3–5 项</text>
+          <text x="42" y="539" font-size="11.2" fill="var(--fg-muted)">用户 10 秒勾选并哈希冻结</text>
+
+          <line x1="242" y1="510" x2="262" y2="510" stroke="var(--line-strong)" stroke-width="1.5" marker-end="url(#arrow-teal)" />
+
+          <rect x="266" y="467" width="214" height="86" rx="10" fill="var(--surface)" stroke="var(--danger-border)" />
+          <text x="278" y="487" font-size="12.8" font-weight="720" fill="var(--fg)">2. 仓外老功能保底集</text>
+          <text x="278" y="505" font-size="11" font-weight="650" fill="var(--danger)">存 $OLYMPUS_HOME · 不可见</text>
+          <text x="278" y="523" font-size="11.2" fill="var(--fg-muted)">防改坏老功能与背题作弊</text>
+          <text x="278" y="539" font-size="11.2" fill="var(--fg-muted)">改旧规需人工点批准解锁</text>
+
+          <line x1="480" y1="510" x2="500" y2="510" stroke="var(--line-strong)" stroke-width="1.5" marker-end="url(#arrow-teal)" />
+
+          <rect x="504" y="467" width="214" height="86" rx="10" fill="var(--surface)" stroke="var(--teal-border)" />
+          <text x="516" y="487" font-size="12.8" font-weight="720" fill="var(--fg)">3. 独立验货员 Verifier</text>
+          <text x="516" y="505" font-size="11" font-weight="650" fill="var(--teal)">全新冷启动大脑 · 可换模型</text>
+          <text x="516" y="523" font-size="11.2" fill="var(--fg-muted)">读启动卡真跑浏览器/接口/CLI</text>
+          <text x="516" y="539" font-size="11.2" fill="var(--fg-muted)">查并发/脏数据/安全红线</text>
+
+          <line x1="718" y1="510" x2="738" y2="510" stroke="var(--line-strong)" stroke-width="1.5" marker-end="url(#arrow-teal)" />
+
+          <rect x="742" y="467" width="200" height="86" rx="10" fill="var(--surface)" stroke="var(--ok-border)" />
+          <text x="754" y="487" font-size="12.8" font-weight="720" fill="var(--fg)">4. 验货证据包 Receipt</text>
+          <text x="754" y="505" font-size="11" font-weight="650" fill="var(--ok)">禁口头声称 · 凭截图日志</text>
+          <text x="754" y="523" font-size="11.2" fill="var(--fg-muted)">红牌必改 / 黄牌建议</text>
+          <text x="754" y="539" font-size="11.2" fill="var(--warn)">连不上外部必须标黄未验证</text>
+        </g>
+
+        <!-- Right Escalation Bus: L3 -> L1 (2-round hard stop) -->
+        <path d="M 956 494 L 1012 494 L 1012 386" fill="none" stroke="var(--danger)" stroke-width="1.8" stroke-dasharray="5 3" />
+        <path d="M 1012 294 L 1012 183 L 960 183" fill="none" stroke="var(--danger)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow-danger)" />
+        <rect x="974" y="294" width="76" height="92" rx="9" fill="var(--surface)" />
+        <rect x="974" y="294" width="76" height="92" rx="9" fill="var(--danger-bg)" stroke="var(--danger-border)" />
+        <text x="1012" y="317" text-anchor="middle" font-size="11" font-weight="700" fill="var(--danger)">2 轮止损</text>
+        <text x="1012" y="335" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">消不掉红牌</text>
+        <text x="1012" y="351" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">立刻停机</text>
+        <text x="1012" y="367" text-anchor="middle" font-size="10.5" font-weight="650" fill="var(--danger)">带证据上报</text>
+
+        <!-- Arrow L3 <-> L4 -->
+        <line x1="373" y1="568" x2="373" y2="590" stroke="var(--indigo)" stroke-width="1.6" marker-end="url(#arrow-indigo)" marker-start="url(#arrow-indigo)" />
+        <text x="386" y="584" font-size="11" font-weight="600" fill="var(--indigo)">读启动卡与保底考卷 / 验收沉淀新场景与教训</text>
+
+        <!-- L4: Nyx Local Context & Asset Vault -->
+        <g class="svg-layer" data-layer="L4">
+          <rect x="16" y="592" width="940" height="96" rx="14" fill="var(--surface-2)" stroke="var(--indigo-border)" stroke-width="1.3" />
+          <rect x="30" y="605" width="52" height="22" rx="6" fill="var(--indigo-bg)" stroke="var(--indigo-border)" />
+          <text x="56" y="620" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--indigo)" class="mono">L4</text>
+          <text x="92" y="620" font-size="14" font-weight="720" fill="var(--fg)">本地上下文与资产底座：Nyx（$OLYMPUS_HOME · 纯本地 Markdown 真值 + 可丢弃混合检索）</text>
+
+          <rect x="30" y="636" width="212" height="38" rx="8" fill="var(--surface)" stroke="var(--line)" />
+          <text x="42" y="659" font-size="12" font-weight="600" fill="var(--fg)">个人偏好档案 (profile.md)</text>
+
+          <rect x="256" y="636" width="234" height="38" rx="8" fill="var(--surface)" stroke="var(--line)" />
+          <text x="268" y="659" font-size="12" font-weight="600" fill="var(--fg)">项目说明书 · 启动卡 · 踩坑教训</text>
+
+          <rect x="504" y="636" width="222" height="38" rx="8" fill="var(--surface)" stroke="var(--indigo-border)" />
+          <text x="516" y="659" font-size="12" font-weight="600" fill="var(--indigo)">仓外隐藏保底集 &amp; 防坑清单库</text>
+
+          <rect x="740" y="636" width="202" height="38" rx="8" fill="var(--surface)" stroke="var(--line)" />
+          <text x="752" y="659" font-size="12" font-weight="600" fill="var(--fg)">Nyx Dream 离线夜间复盘</text>
+        </g>
+      </svg>
+    </div>
+  </section>
+
+  <!-- Section 2: Hermes Dual Mode -->
+  <section class="sec" aria-labelledby="sec-hermes">
+    <div class="sec-head">
+      <div>
+        <h2 id="sec-hermes" class="sec-title">2. Hermes 总管双模式：自由编排为主力，固定工作流降级为省钱插件</h2>
+        <p class="sec-sub">消除“Hermes 接线员 + 第 10 条工作流”的位置倒挂，让强模型与项目专属流程零阻力运转。</p>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <article class="mode-card primary">
+        <div class="mode-head">
+          <h3 class="mode-title">默认主力 · 自由编排（Orchestrator）</h3>
+          <span class="badge teal">强模型 / 长尾场景</span>
+        </div>
+        <ul class="bullet-list">
+          <li><strong>零门槛读手册</strong>：直接读取项目内的普通大白话 Markdown Skill / 操作手册，无需为每类长尾流程写 YAML 改引擎。</li>
+          <li><strong>确定性编排原语</strong>：通过轻量原语 <code>spawn_worker</code>、<code>check/wait/cancel</code>、<code>merge_and_check_scope</code> 在独立 <code>git worktree</code> 中并行或串行派活。</li>
+          <li><strong>零自研 Coding Agent</strong>：全部底层实现交由外部 <code>AgentDriver</code>（<code>pi</code> / <code>opencode</code> / <code>codebuddy</code> / <code>codex</code>），Hermes 自身绝不下场改源码。</li>
+          <li><strong>硬护栏兜底</strong>：确定性代码锁死最大并发数、最大递归深度（禁无限嵌套）、单调预算上限与超时停机。</li>
+        </ul>
+      </article>
+
+      <article class="mode-card">
+        <div class="mode-head">
+          <h3 class="mode-title">降本插件 · 确定性工作流工具箱</h3>
+          <span class="badge">小模型外骨骼 / 高频稳产</span>
+        </div>
+        <ul class="bullet-list">
+          <li><strong>重新定位</strong>：原有 9 条确定性 YAML 工作流不再作为产品主打卖点，注册为 Hermes 工具箱中的可选预设工具 <code>run_workflow(name)</code>。</li>
+          <li><strong>精准发力点</strong>：配便宜小模型（Flash 级）执行高频重复任务时充当“标准作业手册”，显著防漏测、防跑偏、省成本。</li>
+          <li><strong>收敛清理</strong>：原有裸单节点 <code>direct_agent</code> 被 Hermes 自由编排自然吸收合并，架构更干净。</li>
+          <li><strong>共享控制面</strong>：无论走哪种模式，均受同一套 SQLite 事件流、<code>DiffGate</code> 与 L3 独立验证体系约束。</li>
+        </ul>
+      </article>
+    </div>
+
+    <div class="evolution-strip">
+      <span class="evo-step"><span class="badge teal">Step 1</span> 大白话 Markdown Skill（随时写、零阻力）</span>
+      <span class="evo-arrow">→</span>
+      <span class="evo-step"><span class="badge gold">Step 2</span> Hermes 自由照着跑（强模型灵活拆步）</span>
+      <span class="evo-arrow">→</span>
+      <span class="evo-step"><span class="badge">Step 3</span> 跑熟且想用小模型省钱时，固化为确定性工作流</span>
+    </div>
+  </section>
+
+  <!-- Section 3: Independent Verification System -->
+  <section class="sec" aria-labelledby="sec-verify">
+    <div class="sec-head">
+      <div>
+        <h2 id="sec-verify" class="sec-title">3. L3 独立验证体系：4 实体物理分权（心智模型：商城“满 100 减 20 优惠券”）</h2>
+        <p class="sec-sub">用确定性程序把“写代码、改考卷、验货”权限物理隔开，系统性拉低客户投诉率。</p>
+      </div>
+    </div>
+
+    <div class="verify-grid">
+      <article class="v-card">
+        <div class="v-top">
+          <div>
+            <h3 class="v-name">1. 验货单</h3>
+            <span class="v-en">Acceptance Spec</span>
+          </div>
+          <span class="badge danger">开工前冻结 · 写代码 AI 只读禁改</span>
+        </div>
+        <p class="v-desc">借助内置“飞行员防坑清单库”（钱/并发、权限、空值、老数据升级），Hermes 自动挑 3–5 条最相关暗坑弹选项框，用户 10 秒勾选冻结（例：连点防重用、部分退款按比例退）。</p>
+        <div class="v-catch"><span>拦住客诉：</span>需求做偏与新手漏掉的隐性业务暗坑</div>
+      </article>
+
+      <article class="v-card">
+        <div class="v-top">
+          <div>
+            <h3 class="v-name">2. 仓外老功能保底集</h3>
+            <span class="v-en">Holdout Regression Suite</span>
+          </div>
+          <span class="badge danger">存 $OLYMPUS_HOME · 写代码 AI 不可见</span>
+        </div>
+        <p class="v-desc">独立存放的核心场景回归集（登录、普通下单、支付等）。每次新功能验完挑 1–2 条最核心场景沉淀入库越攒越厚；业务真改旧规则时，需人工点“批准更新旧题”解锁。</p>
+        <div class="v-catch"><span>拦住客诉：</span>加新功能改坏昨天好用的老功能，以及 AI 改考卷/背题作弊</div>
+      </article>
+
+      <article class="v-card">
+        <div class="v-top">
+          <div>
+            <h3 class="v-name">3. 独立验货员</h3>
+            <span class="v-en">Independent Verifier</span>
+          </div>
+          <span class="badge teal">全新冷启动大脑 · 支持换模型盲审</span>
+        </div>
+        <p class="v-desc">不共享写代码对话历史。读取项目“启动卡”（起服务、建假数据、不可连外网清单），按类型真跑程序：网页用真实 Playwright 点并截图、接口真发并发/脏数据、CLI 核对真产物。</p>
+        <div class="v-catch"><span>拦住客诉：</span>自写自测假绿灯与只在 Happy Path 上通过的幻觉</div>
+      </article>
+
+      <article class="v-card">
+        <div class="v-top">
+          <div>
+            <h3 class="v-name">4. 验货证据包</h3>
+            <span class="v-en">Verification Receipt</span>
+          </div>
+          <span class="badge ok">硬凭证交货 · 禁止口头声称</span>
+        </div>
+        <p class="v-desc">逐条附实测结果与真机截图日志；沙盒连不上的外部环境（如真微信扣款）必须<strong>诚实标黄“未验证”</strong>交人定夺。问题分<strong>红牌（必改）</strong>与<strong>黄牌（建议不卡交货）</strong>，带复现步骤打回。</p>
+        <div class="v-catch"><span>拦住客诉：</span>隐瞒测试盲区与交付黑盒</div>
+      </article>
+    </div>
+
+    <div class="guardrails-row">
+      <div class="guardrail">
+        <h4 class="guardrail-title">极速左移 + 2 轮硬止损</h4>
+        <p class="guardrail-desc">Lint/类型/定向单测本地秒拦；重型验货返工封顶 2 轮，仍消不掉红牌立刻停机上报 Zeus。</p>
+      </div>
+      <div class="guardrail">
+        <h4 class="guardrail-title">仓外隐藏考卷防过拟合</h4>
+        <p class="guardrail-desc">核心回归集存放仓库外部，<code>DiffGate</code> 物理禁止编码小弟读写，杜绝硬凑过关。</p>
+      </div>
+      <div class="guardrail">
+        <h4 class="guardrail-title">报错自带修复指引</h4>
+        <p class="guardrail-desc">架构与边界门禁报错直接写明“如何改对”，反馈给编码小弟一轮精准修完。</p>
+      </div>
+      <div class="guardrail">
+        <h4 class="guardrail-title">按风险分级开关</h4>
+        <p class="guardrail-desc">改文案/样式走轻量档（秒检 + 实测截图）；动钱/数据/权限/核心流程走全量档。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4: Gap Inventory & Roadmap -->
+  <section class="sec" aria-labelledby="sec-roadmap">
+    <div class="sec-head">
+      <div>
+        <h2 id="sec-roadmap" class="sec-title">4. 现状基线盘点与面向 v0.2.0 的分期路线</h2>
+        <p class="sec-sub">先跑通最小闭环，再按需演进；不贪大求全，不提前打 tag。</p>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 17%;">架构层级</th>
+            <th style="width: 12%;">就绪度</th>
+            <th style="width: 35%;">当前 main 已有能力</th>
+            <th style="width: 36%;">面向 v0.2.0 的核心缺口</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>L0 极简前端</strong></td>
+            <td><span class="badge ok">主体就绪</span></td>
+            <td>Zeus-first L1 主屏、L2 Ariadne 详情深潜、Nyx 便签抽屉、GoalSpec 审阅与设置切换（<code>#377–#389</code>）；<code>#384</code> 澄清选项框推进中</td>
+            <td>对接 Hermes 自由编排任务卡片与独立验货证据包展示</td>
+          </tr>
+          <tr>
+            <td><strong>L1 Zeus 主控</strong></td>
+            <td><span class="badge ok">基本完备</span></td>
+            <td>10 工具零读仓控制面、建项目交棒、<code>Hermes → Zeus → User</code> 强上报裁决协议与实测 Eval（<code>#353</code>/<code>#376</code>）</td>
+            <td>承接验证体系的“2 轮止损上报”与“保底考卷更新授权”</td>
+          </tr>
+          <tr>
+            <td><strong>L2 Hermes 总管</strong></td>
+            <td><span class="badge warn">Phase A 核心</span></td>
+            <td>目前仍是单层分流路由器 + 9 条固定工作流 + 裸单节点 <code>direct_agent</code></td>
+            <td><strong>缺口 1</strong>：升格为真正 Orchestrator——隔离 worktree 派生/追踪/取消/聚合原语、读项目 Markdown Skill、工作流降级为可选工具</td>
+          </tr>
+          <tr>
+            <td><strong>L3 独立验证</strong></td>
+            <td><span class="badge danger">Phase B 核心</span></td>
+            <td><code>GoalSpec</code> 冻结、<code>DiffGate</code>、冷启动代码审查（Momus/Argus）、基础 <code>Delivery Checks</code> 与 <code>verify_product</code></td>
+            <td><strong>缺口 2</strong>：<code>$OLYMPUS_HOME</code> 仓外隐藏保底集、开工防坑清单库、读启动卡真跑程序/浏览器的独立验货员、2 轮硬止损</td>
+          </tr>
+          <tr>
+            <td><strong>L4 Nyx 底座</strong></td>
+            <td><span class="badge ok">一期合入</span></td>
+            <td>Phase 1–3 Vault、三路混合检索、Nyx Dream 复盘与 Eval 全部合入（<code>#368–#374</code>）</td>
+            <td>补充项目“启动卡”与仓外保底考卷目录契约</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="roadmap-grid">
+      <article class="phase-card milestone">
+        <div class="phase-header">
+          <h3 class="phase-title">Phase A · Hermes 总管化</h3>
+          <span class="badge teal">最小闭环 1</span>
+        </div>
+        <ul class="bullet-list">
+          <li>暴露最小确定性编排原语：<code>spawn_worker</code> / <code>run_workflow</code> / <code>check/wait/cancel</code> / <code>merge_and_check_scope</code>。</li>
+          <li>支持项目内 Markdown Skill 零门槛发现与自由拆步。</li>
+          <li>补齐并发数、最大递归深度、单调预算与超时停机护栏。</li>
+          <li>9 条工作流降格为后台工具，自然吸收 <code>direct_agent</code>。</li>
+        </ul>
+      </article>
+
+      <article class="phase-card milestone">
+        <div class="phase-header">
+          <h3 class="phase-title">Phase B · 独立验证体系一期</h3>
+          <span class="badge danger">最小闭环 2</span>
+        </div>
+        <ul class="bullet-list">
+          <li>建立 <code>$OLYMPUS_HOME/projects/&lt;slug&gt;/verification/</code> 仓外隐藏保底集与启动卡，由 <code>DiffGate</code> 物理防读写。</li>
+          <li>内置“飞行员防坑清单库”，开工前抽 3–5 项勾选冻结进验货单。</li>
+          <li>冷启动独立验货员按启动卡真跑网页/接口/CLI，输出红黄牌与诚实标黄证据包。</li>
+          <li>本地快检秒回 + 重型验货 <strong>2 轮硬止损</strong>上报 Zeus + 报错附修复指引。</li>
+        </ul>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-header">
+          <h3 class="phase-title">Phase C · 二期演进</h3>
+          <span class="badge indigo">v0.2.0 之后</span>
+        </div>
+        <ul class="bullet-list">
+          <li><strong>核心逻辑变异测试抽检</strong>（Stryker / Chaos-MCP 思路）：抓“假绿灯水货测试”。</li>
+          <li><strong>Hermes 闲时代码大扫除</strong>（OpenAI GC 思路）：依托 Nyx 夜间节奏巡检熵增并提轻量重构 PR。</li>
+          <li><strong>外部接口故障模拟替身</strong>（Digital Twin）：专测超时、限流、500 断网兜底。</li>
+          <li><strong>发布与回滚检查表</strong>：补齐迁移兼容、灰度与一键回滚核对。</li>
+        </ul>
+      </article>
+    </div>
+
+    <div class="milestone-banner">
+      <div>
+        <strong>里程碑门禁 · 目标发布标签 <code>v0.2.0</code></strong>：待 <strong>Phase A + Phase B</strong> 与既有 Zeus / Nyx / L0 前端全链路跑通后，再正式打 git tag <code>v0.2.0</code>、归档 <code>docs/releases/v0.2.0/</code>（含 <code>v0.1.0 → v0.2.0</code> 演进对比 HTML）并更新 <code>CHANGELOG.md</code>。
+      </div>
+      <span class="badge gold">暂不提前打 tag</span>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <div>
+      <strong>外部标杆参考来源：</strong>
+    </div>
+    <div class="ref-pills">
+      <span class="ref-pill">Anthropic · 三角色长程 Harness + Playwright 真跑</span>
+      <span class="ref-pill">Stripe Minions · Blueprints &amp; 2 轮硬上限</span>
+      <span class="ref-pill">OpenAI Harness · 自带修复指引 Linter &amp; GC</span>
+      <span class="ref-pill">StrongDM · Holdout Scenarios &amp; Digital Twin</span>
+      <span class="ref-pill">Martin Fowler &amp; Thoughtworks · Middle Loop</span>
+      <span class="ref-pill">Stryker / Chaos-MCP / Drizz · 变异测试与仿真替身</span>
+    </div>
+    <div>
+      关联文档：<a href="ARCHITECTURE.md">docs/ARCHITECTURE.md</a> · <a href="../README.md">README.md</a> · <a href="../GLOSSARY.md">GLOSSARY.md</a> · <a href="releases/v0.1.0/README.md">v0.1.0 历史归档</a>
+    </div>
+  </footer>
+</div>
+
+<script>
+  (function () {
+    // Theme toggle: auto -> dark -> light
+    const root = document.documentElement;
+    const toggleBtn = document.getElementById('theme-toggle');
+    const modes = ['auto', 'dark', 'light'];
+    const labels = { auto: '主题：自动', dark: '主题：深色', light: '主题：浅色' };
+    let modeIndex = 0;
+
+    function applyTheme(mode) {
+      if (mode === 'auto') {
+        root.removeAttribute('data-theme');
+      } else {
+        root.setAttribute('data-theme', mode);
+      }
+      if (toggleBtn) toggleBtn.textContent = labels[mode];
+    }
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', function () {
+        modeIndex = (modeIndex + 1) % modes.length;
+        applyTheme(modes[modeIndex]);
+      });
+    }
+
+    // Layer highlight filter for panoramic SVG
+    const filterBtns = document.querySelectorAll('.filter-btn');
+    const svgLayers = document.querySelectorAll('.svg-layer');
+    filterBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const selected = btn.getAttribute('data-layer');
+        filterBtns.forEach(function (b) { b.classList.remove('active'); });
+        btn.classList.add('active');
+        svgLayers.forEach(function (layer) {
+          const id = layer.getAttribute('data-layer');
+          if (selected === 'all' || id === selected) {
+            layer.classList.remove('dimmed');
+          } else {
+            layer.classList.add('dimmed');
+          }
+        });
+      });
+    });
+  })();
+</script>
+</body>
+</html>

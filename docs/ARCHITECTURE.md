@@ -1,85 +1,248 @@
-# Olympus4SWE 架构设计（第一性原理版）
+# Olympus4SWE 产品架构与技术设计（v2）
 
-> 本文档基于 `Olympus4SWE` 独立产品愿景与 `docs/references/oiloil-curated/`（13 篇业界实战文献），以**第一性原理**剔除冗余仪式后确立 `Olympus4SWE` 的技术架构。  
-> 先前 `SWE_Homework/03 Agents Meeting` 与 `04 Agent Orchestrate` 仅作为问题域与边界参考，**不继承其机械多轮仪式、人为打分公式或 LangGraph 重脚手架**。
+- **状态**：已确认启动（基于 `main` 演进，按 Phase A → Phase B 推进）
+- **目标版本里程碑**：**`v0.2.0`**（多层架构 `Zeus + Hermes Orchestrator + Nyx + 独立验证体系一期` 全部跑通后正式打 git tag `v0.2.0`，并按规范归档 `docs/releases/v0.2.0/` 架构与 `v0.1.0 → v0.2.0` 演进对比 HTML 及 `CHANGELOG.md`；**当前阶段不提前打 tag**）
+- **全景可视化架构图**：[docs/architecture-v2.html](architecture-v2.html)（自包含单页 HTML，无外部 CDN 依赖，支持亮/暗色自动适配，可在本地浏览器直接打开查看）
 
----
-
-## 1. 第一性原理：不可简化的 4 个根本问题
-
-Agent-Native 软件工程系统本质上只为解决 4 个真实痛点：
-
-1. **意图有歧义 → 做错方向**：模型未经取证与澄清即按隐含猜测写代码。
-2. **复杂任务长程失焦 & 并发互相踩踏**：上下文衰减（Context Rot）+ 多路写入无隔离造成隐性决策冲突。
-3. **自写自审确认偏误**：同一段上下文中的模型天然偏向自证清白、用桩代码或表面通过敷衍验收。
-4. **过程黑盒、失控难干预**：无法追踪中间决策、无法在关键节点暂停/拍板/恢复、无法回放调试。
+> 本文档在保留 Olympus4SWE 第一性原理技术根基的前提下，正式升级为 **Product Architecture v2**：以「模型吞 Workflow」后的长期不可替代价值为核心，确立四层架构、权限物理隔离的独立验证体系，以及面向 `v0.2.0` 的最小闭环实施路线。历史决策脉络请参阅 [docs/adr/](adr/) 与 [docs/releases/v0.1.0/](releases/v0.1.0/README.md)。
 
 ---
 
-## 2. 核心架构原则（来自 13 篇实战文献的承重准则）
+## 1. 产品定位重塑与第一性原理根基
 
-1. **简单可组合原语，拒绝重型黑盒框架**（`13`, `06`, `11`）：核心使用**原生 Python 透明状态机 + SQLite 持久化**，Prompt 与工具调用完全透明可控，不引入重型第三方编排框架。
-2. **按需引入复杂度（不够再加）**（`13`, `04`, `07`）：小任务单写入者直接推进；仅当多文件并发或跨视角防盲区有真实收益时，才拆分 Task DAG 或启用并行只读批评。
-3. **单写入者 / 不相交写域隔离 + 只读卸载**（`12`, `09`, `01`）：代码写入要么单线程连续推进，要么通过 `git worktree` + 严格不相交的 `write_scope` 锁隔离；大上下文调研与独立审查交给冷启动只读子 Agent。
-4. **冷启动独立验收与收敛护栏**（`01`, `04`, `03`, `08`）：程序检查（测试/Lint/类型）+ 零历史独立审查（输入 = 冻结 Spec + Diff + 实测输出）；强制 `Important`/`Nit` 分级与 `max_cycles=3` 收敛上限，次轮只审增量 Diff，防死循环与过度工程化。
-5. **确定性控制面 vs. 概率模型面**（`08`, `05`, `01`）：状态迁移、DAG 拓扑、`write_scope` 锁、单调预算账本、Commit/Hash 绑定的人类审批全部由确定性代码掌控；LLM 仅输出提案、代码、测试与审查意见。
-6. **文件系统优先 + 防呆 ACI + KV 缓存纪律**（`07`, `10`, `06`, `11`）：强制绝对路径、结构化精炼返回值与可操作报错、固定前缀 + Append-Only 上下文与失败证据保留。
-7. **单一事件源驱动 CLI 与未来 Web 投影**（`05`, `06`）：所有状态迁移、工具调用、Diff、实测证据与人工裁决全部写入只追加 `SQLite` 事件表；**先跑通 CLI 闭环**，后续 Web 控制台直接只读投影同一份事件流。
+### 1.1 我们正在面对的时代变化：“模型吞 Workflow”
+
+随着大语言模型持续进化，一个清晰的工程趋势是**强模型正在吞掉写代码的固定工作流**：
+
+- **对便宜小模型（如 Flash 级）**：严丝合缝的 9 条确定性工作流就像“标准作业手册”，能显著防漏测、防跑偏，性价比极高；
+- **对强模型（如 Claude / GPT / Neon）**：硬按着它走死板的多步流程反而绑手脚、切碎上下文、既慢又贵；
+- **对真实用户的长尾场景**：面对特定项目的专属流程，如果每加一条工作流都要写 YAML、改引擎、找 Benchmark 调优，扩展阻力太大。
+
+因此，**9 条确定性工作流不再作为产品主打卖点**，而是降级为后台工具箱里的 **“Skill 升级版 / 小模型省钱外骨骼”**。
+
+### 1.2 真正不会被模型吞掉的三根产品支柱
+
+不管模型再强、写代码再快，有三件事永远需要独立于模型之外的工程系统来兜底，这也是 **Olympus4SWE 的真正核心价值**：
+
+1. **省心托管，保护注意力（Zeus + Hermes）**：用户像带一家小公司一样，平时只跟 1 个人对话，只做关键选择题，底层拆活、重试、合并全在后台静默消化。
+2. **独立验货，让客户放心用（独立验证体系）**：模型越强、产出越快，人工越看不完代码；“干活的人绝不能自己给自己打满分”这条铁律反而越值钱。用确定性程序把“写代码、改考卷、验货”权限物理分开，凭真跑截图与日志交货。
+3. **越用越懂项目的本地资产（Nyx）**：个人偏好、项目启动方式、踩过的坑、以及越攒越厚的“老功能保底考卷”全部纯本地沉淀，不随对话结束或切换模型而归零。
+
+### 1.3 第一性原理：4 个不可简化的工程痛点与承重原则
+
+v2 架构仍然扎根于 Olympus4SWE 的第一性原理，直面 Agent 软件工程中 4 个本质问题：
+
+1. **意图有歧义 → 做错方向**：未取证与澄清即按隐含猜测写代码，必须通过开工摸底与冻结契约拦截。
+2. **复杂任务长程失焦 & 并发互相踩踏**：通过独立 `git worktree` 沙盒、不相交 `write_scope` 与后置 `Diff Gate` 物理隔离并发写入，只读调研与审查按需冷启动卸载。
+3. **自写自审确认偏误**：同一上下文中的编码 Agent 天然偏向自证清白，必须由确定性门禁 + 仓外隐藏保底集 + 冷启动独立验货员提供真实运行证据。
+4. **过程黑盒、失控难干预**：所有状态迁移、工具里程碑、Diff、实测证据与人工裁决统一写入只追加 SQLite WAL 事件流，既支持 L1 极简交互，也支持 L2 无损深潜与运行中 `steer` / 暂停 / 恢复。
+
+承重设计原则一以贯之：
+
+- **确定性控制面 vs. 概率模型面**：状态迁移、DAG/写域校验、`Diff Gate`、单调预算账本、并发/深度上限与哈希绑定审批全部由确定性 Python 代码掌控；LLM 仅负责提出规格、编排方案、代码、测试与审查意见。
+- **简单可组合原语，拒绝重型黑盒框架**：原生 Python 状态机 + SQLite 持久化，不引入重型第三方编排黑盒。
+- **外部驱动执行（零自研 Coding Agent）**：生产代码严禁内置或回退自研 Coding Agent；所有编码与仓库操作均通过外部 `AgentDriver`（`pi`、`opencode`、`codebuddy`、`codex` 或注册外部驱动）在隔离沙盒内执行。
 
 ---
 
-## 3. 两阶段统一内核架构
+## 2. 四层全景架构与权责边界
 
-以极简统一内核串起「意图对齐（Stage 1）」与「编排执行及验证（Stage 2）」：
+整套产品由职责清晰、互不越权的层级组成（直观全景图见 [docs/architecture-v2.html](architecture-v2.html)）：
 
-### Stage 1: `Align`（意图对齐与契约冻结）
-- **事实取证**：先只读探测仓库与既有约束，识别真正阻塞实现的歧义、硬约束冲突与权衡选项。
-- **可选并行只读挑刺**：复杂需求可并发拉起 `Product` / `Architecture` / `QA` 三个冷启动只读视角审同一份草案，**只暴露遗漏、风险与反对意见（保留少数意见给人类，不做机械加权打分或强行凑两轮讨论）**。
-- **一次性澄清与冻结**：合并去重问题给人类集中澄清一次 → 生成带 `out_of_scope` 与可机读验收项的 `GoalSpec`，人类确认后计算规范化 **SHA-256 指纹**并绑定 `ApprovalRecord`。
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│  L0 · 极简双层前端（保护用户注意力）                                        │
+│  ├─ L1 主交互屏（90%）：Zeus 连续对话流 + 右侧 Nyx 抽屉 + 3 类高价值卡片    │
+│  └─ L2 详情深潜页（10%）：原版 Ariadne 拓扑图 / Task DAG / 瀑布 / Diff 日志 │
+├────────────────────────────────────────────────────────────────────────────┤
+│  L1 · 全局大秘：Zeus（唯一用户主入口 · 零读仓控制面）                       │
+│  └─ 日常对话、新建项目交棒、跨项目汇总、无偏见对称裁决、偏好召回            │
+├────────────────────────────────────────────────────────────────────────────┤
+│  L2 · 单项目技术总管：Hermes（单项目唯一 Orchestrator）                     │
+│  ├─ 主力模式：读 Markdown Skill 自由编排 → 隔离 git worktree + 外部 Driver  │
+│  └─ 降本插件：按需调用 9 条确定性工作流（Skill 升级版 / 小模型省钱外骨骼）  │
+├────────────────────────────────────────────────────────────────────────────┤
+│  L3 · 独立验证体系（物理隔离：写代码 / 改考卷 / 验货）                      │
+│  ├─ 1. 验货单 (Acceptance Spec)        2. 仓外老功能保底集 (Holdout Suite)  │
+│  └─ 3. 独立验货员 (Independent Verifier) 4. 验货证据包 (Verification Receipt)│
+├────────────────────────────────────────────────────────────────────────────┤
+│  L4 · 本地上下文与资产底座：Nyx（$OLYMPUS_HOME）                            │
+│  └─ 个人档案 · 项目说明书/启动卡/教训 · 仓外隐藏保底集 · Nyx Dream 离线复盘 │
+└────────────────────────────────────────────────────────────────────────────┘
+```
 
-### Stage 2: `Orchestrate & Verify`（自适应分解、隔离执行与独立验收）
-- **自适应规划**：单步可完成的任务直接生成单节点 `TaskPlan`；复杂任务拆分为 **Task DAG**（边表示“前驱产物已 `accepted`”），由确定性校验器强制拦截图环、缺失依赖与并发节点的 `write_scope` 重叠。
-- **确定性调度循环**：
-  - `waiting → ready → running → verifying → accepted`（及 `failed` / `blocked` / `cancelled` / `stale`）；
-  - 取得唯一租约代际（Lease）与 `write_scope` 锁后在 `git worktree` 中运行透明 Coding Loop；
-  - 产出经 **0-Token 程序门禁（pytest/ruff/script）+ 冷启动独立审查**双重通过后方能 `accepted`；
-  - `Important` 问题带完整上下文打回修复（`max_cycles=3`），超限转 `blocked` 交由人类裁决；人类可随时 `pause` / `resume` / `retry` / `accept_risk`（标明未验证人工接受，不伪造通过）。
+### 2.1 L0 · 极简双层前端（保护用户注意力）
+
+- **L1 主交互屏（90% 时间停在这里）**：
+  - 类似聊天工具的极简界面：左侧管理项目与会话，中间是 **Zeus 连续对话流**，右侧按需抽拉 **Nyx 便签与项目状态**。
+  - 只有 **3 类高价值卡片** 会浮到用户眼前，绝不拿底层噪音刷屏：
+    1. **澄清选项框**：需求有歧义时一键点选，减少手打与语音误差（对应 `#384`）；
+    2. **强上报裁决卡**：遇方向取舍、高风险改动或返工止损时弹出“现状 + 对称选项 + 利弊”（对应 `#353`）；
+    3. **验货证据单**：交付时给出逐条实测结果、真机截图、老功能通过数及诚实标黄的“未验证”项。
+- **L2 详情深潜页（10% 查底细时点进去）**：
+  - 原版 **Ariadne** 的所有重型观测视图——**拓扑图、任务拆解 DAG、事件浏览器、耗时瀑布、完整 Diff 与测试日志**——全部无损保留在这里。平时完全隐藏不抢注意力，需要排查“派了几个小弟、哪步花了钱/报错”时点击任务一钻到底。
+
+### 2.2 L1 · 全局大秘：Zeus（唯一用户主入口）
+
+- **做什么**：
+  - 承接用户所有日常自然语言沟通、新建项目并自动交棒、跨项目状态汇总；
+  - 接收各项目 Hermes 的强上报事件，整理成无偏见的对称选项卡请用户拍板；
+  - 管理用户跨项目偏好、记忆召回与裁决推翻记录。
+- **绝不做什么（硬不变量）**：
+  - **零读仓**：不直接读取或修改任何业务仓库源码，保持上下文极简轻量；
+  - 不绕过 Hermes 直接微操底层编码小弟。
+
+### 2.3 L2 · 单项目技术总管：Hermes（真正的 Orchestrator）
+
+不再把 9 条工作流摆在最高位、也不再另造“第 10 条总管工作流”跟 Hermes 职责撞车；**Hermes 本身就是单个项目的唯一 Orchestrator**。
+
+- **Hermes 只做 5 件事**：
+  1. **开工摸底与定验货单**：快速查看项目现状与 Nyx 历史规矩；若有歧义或暗坑，先通过防坑清单与用户对齐“做到啥样算完”。
+  2. **看菜下碟，按需选两种干活方式**：
+     - **默认主力 · 自由编排（强模型 / 长尾活 / 项目专属流程）**：直接读取项目里的普通大白话操作手册（Skill / Markdown），自己拆解步骤，在独立隔离目录（`git worktree`）中派生外部 Coding Agent（`pi` / `opencode` / `codebuddy` / `codex` 等，**严格守住零自研 Coding Agent 不变量**）并行或串行干活；
+     - **降本插件 · 确定性工作流（Skill 升级版）**：将原有 9 条工作流降格为后台工具，仅在配便宜小模型托底省钱或执行高频稳产任务时按需调用。
+     - *自然演进路径*：`大白话 Skill（随时写、零阻力） → Hermes 自由照着跑 → 跑熟且想用小模型省钱时，再固化成确定性工作流`。
+  3. **盯进度、兜底小故障、合成果**：处理小弟中途报错/超时，由确定性代码卡死预算、并发数、递归深度与改动范围，多路干完后安全合并。
+  4. **组织独立验货**：不轻信写代码小弟的自检，强制交给独立验货员真跑挑刺，红牌打回返工（重型验收硬卡 **2 轮止损**）。
+  5. **小事自扛，大事必报，干完留账**：触发红线立刻停机上报 Zeus；验收全绿后提交证据回执并沉淀经验进 Nyx。
+- **Hermes 绝不做什么**：
+  - 自己不下场改业务源码（防既当运动员又当裁判、防上下文被细节撑爆）；
+  - 不替用户拍板商业方向、高风险删除或核心架构变更；
+  - 不跨项目越界管别的项目。
+
+### 2.4 L3 · 独立验证体系（防客户投诉的核心防线）
+
+验证体系的本质是**用程序把“写代码权限、改考卷权限、验货权限”物理隔开**，由 **4 个核心实体** 构成（以“给在线商城加满 100 减 20 优惠券”为标准心智模型）：
+
+| 实体 | 定位与权限边界 | 具体做什么（优惠券例子） | 拦住哪类客诉 |
+| :--- | :--- | :--- | :--- |
+| **1. 验货单** (`Acceptance Spec`) | 开工前冻结；**写代码 AI 只读禁改** | 借助内置“飞行员防坑清单库”（钱/并发、权限、表单空值、老数据升级），Hermes 自动挑 3–5 条最相关暗坑弹选项框，用户 10 秒勾选冻结（如：连点防重用、部分退款按比例退）。 | 拦住“需求做偏”与新手漏掉的隐性暗坑 |
+| **2. 仓外老功能保底集** (`Holdout Regression Suite`) | 存 `$OLYMPUS_HOME` 仓外；**写代码 AI 既改不了、也偷看不见** | 独立存放的自动化核心场景集（登录、普通下单、支付等）。每次新功能验完，挑 1–2 条最核心场景沉淀进去越攒越厚；业务真改旧规则时，需人工点“批准更新旧题”解锁。 | 拦住“加新功能改坏昨天好用的老功能”与 AI 改考卷/背答案作弊 |
+| **3. 独立验货员** (`Independent Verifier`) | **全新大脑**，不共享写代码对话历史（支持换模型盲审） | 读取项目“启动卡”（怎么起服务/建假数据/哪些外部接口连不上），按类型真跑程序：网页用真实浏览器点并截图、接口真发并发/脏数据请求、CLI 核对真产物，顺手查安全与兼容红线。 | 拦住“自写自测假绿灯”与“Happy Path 幻觉” |
+| **4. 验货证据包** (`Verification Receipt`) | 交付硬凭证；**禁止嘴上说“测过了”** | 逐条列出通过/失败及真实截图日志；沙盒真连不上的外部环境（如真微信扣款）必须**诚实标黄“未验证”**交人定夺。发现问题分**红牌（必改）**与**黄牌（建议不卡交货）**，带复现步骤打回。 | 拦住“隐瞒盲区”与交付黑盒 |
+
+- **吸收自业界实战的关键护栏**：
+  - **极速左移 + 2 轮硬止损（Stripe Minions 经验）**：格式/类型/定向单测压在本地秒级拦截；重型独立验货返工**硬性封顶 2 轮**，2 轮仍消不掉红牌立刻停机带证据上报人，拒绝无效烧钱空转。
+  - **仓外隐藏考卷（StrongDM Holdout 经验）**：核心保底集放在仓库外，防止写代码 Agent 看见用例后硬凑过拟合。
+  - **报错自带修复指引（OpenAI Harness 经验）**：自动架构/边界检查报错直接写明“如何改对”，喂回小弟一轮修完。
+  - **按风险分级开关（防把小改动拖慢）**：改文案/样式走轻量档（秒级快检 + 实测截图）；动钱/数据/权限/核心流程走全量档（四实体全开）。
+
+### 2.5 L4 · 本地上下文与资产底座：Nyx（`$OLYMPUS_HOME`）
+
+纯本地文件系统（Markdown 真值 + 可丢弃混合检索索引，零云端/数据库强绑），沉淀四类越用越值钱的资产：
+
+1. **个人偏好档案**（`profile.md`）；
+2. **项目说明书、启动卡与踩坑教训**（`projects/<slug>.md` + `lessons/`）；
+3. **仓外隐藏老功能保底集 & 飞行员防坑清单库**；
+4. **离线夜间复盘（Nyx Dream）**：从人工改判、上报记录与验货打回中自动提炼长期规则（二期可扩展为 Hermes 闲时代码大扫除）。
 
 ---
 
-## 4. 代码库模块化结构
+## 3. CI 机械守护的架构不变量
+
+下列边界由 [`tests/unit/test_architecture_invariants.py`](../tests/unit/test_architecture_invariants.py) 与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 CI 中自动强制检查（详见 [AGENTS.md](../AGENTS.md)）：
+
+1. **确定性控制面 vs. 概率模型面**：状态迁移、DAG 校验、`write_scope` / `DiffGate`、单调预算账本、哈希绑定审批归确定性代码独占。
+2. **纯净底座（`core/`）**：`src/olympus/core/` 禁止导入同级 `olympus.*` 包、厂商 LLM SDK、Web/CLI 框架或 `tests`。
+3. **厂商 SDK 隔离**：仅 `src/olympus/providers/` 允许导入 `openai` 或 `anthropic`。
+4. **表现层解耦**：核心与运行时层（`core/`、`providers/`、`tools/`、`harness/`、`stages/`、`graph/`、`memory/`、`session/`）禁止导入 `olympus.web`、`olympus.cli`、`fastapi`、`uvicorn` 或 `typer`。
+5. **评测独立性**：严格单向依赖（`tests/evals/ → src/olympus/`），生产代码严禁导入 `tests`。
+6. **前端契约纪律**：`web/src/` 下禁止无类型 `.js`/`.jsx` 文件；后端 OpenAPI 契约变动必须同步 `web/src/api/schema.d.ts` 与 `src/olympus/web/static/`。
+7. **纯外部驱动执行（零自研 Coding Agent）**：生产代码严禁实现或回退内置 Coding Agent（`NativeDriver` / `AgentLoop`）；`auto` 在无可用外部驱动时 fail-closed 抛出 `ExternalDriverUnavailableError`。
+
+---
+
+## 4. 代码库真实模块化映射
 
 ```text
 Olympus4SWE/
-├── AGENTS.md                  # <=100 行仓库入口导航
-├── GLOSSARY.md                # 核心领域术语表
-├── pyproject.toml             # uv + Python 3.13
+├── AGENTS.md                        # 仓库技术导航与 CI 不变量契约
+├── GLOSSARY.md                      # 核心领域术语表
+├── pyproject.toml                   # uv + Python 3.13
 ├── docs/
-│   ├── ARCHITECTURE.md        # 本文档
-│   ├── adr/                   # 架构决策记录（ADR）
-│   └── references/            # 本地参考资料（已 .gitignore）
+│   ├── ARCHITECTURE.md              # 本文档（Product Architecture v2）
+│   ├── architecture-v2.html         # 自包含交互式全景架构图（亮/暗色适配）
+│   ├── adr/                         # 架构决策记录（ADR-0001 .. ADR-0004）
+│   └── releases/                    # 版本归档可视化（已归档 v0.1.0；v0.2.0 跑通后建档）
 ├── src/olympus/
-│   ├── core/                  # 强类型契约、SHA-256 指纹、DAG/Scope 校验、SQLite 事件与状态存储
-│   ├── providers/             # 轻量统一 LLM 接口（OpenAI-Compatible / Anthropic / Mock）
-│   ├── tools/                 # 防呆 ACI 原语（read/edit/glob/grep/bash）与截断/报错引导
-│   ├── harness/               # 透明 Append-Only Loop、KV 前缀稳定、git worktree 沙盒、Trace 落盘
-│   ├── stages/
-│   │   ├── align.py           # Stage 1: 意图取证、可选并行只读挑刺、澄清与 Spec 冻结
-│   │   └── orchestrate.py     # Stage 2: 自适应规划、确定性 DAG 调度、冷启动验收与收敛循环
-│   ├── skills/                # 渐进式披露 Skill 包
-│   ├── web/                   # FastAPI 后端、OpenAPI 契约、Board/Pantheon 投影与 SSE 流
-│   └── cli/                   # CLI 入口
-├── web/                       # 双层 Oracle Board + Ariadne React/TS 前端工作台源码
+│   ├── core/                        # 强类型契约、SHA-256 指纹、DAG/Scope 校验、SQLite 事件与状态存储
+│   ├── providers/                   # 可插拔 LLM 注册表、粘性故障转移池、官方 SDK 薄适配层
+│   ├── tools/                       # 防呆 ACI 原语（绝对路径约束、有界输出与可操作报错）
+│   ├── harness/                     # 外部 AgentDriver（pi/opencode/codebuddy/codex）、DiffGate、逃生舱预门禁、worktree 沙盒、TurnReceipt
+│   ├── stages/                      # Stage 1 Align、Stage 2a Design、Stage 2 Orchestrate、Post-DAG Argus & verify_product
+│   ├── graph/                       # 声明式 YAML 工作流引擎与 9 条结构化工作流 + direct_agent（降级为 Hermes 可选插件）
+│   ├── memory/                      # Nyx 本地上下文与资产底座（Vault、三路混合检索、Harvester、Nyx Dream 复盘）
+│   ├── session/                     # Zeus 全局控制面、Hermes 单项目总管、无头暂停/恢复运行器、强上报与策略路由
+│   ├── skills/                      # 渐进式披露 Skill 包
+│   ├── web/                         # FastAPI 服务、OpenAPI 契约（openapi.json）、事件只读投影、SSE、Supervisor 与静态资源
+│   └── cli/                         # Typer CLI 入口（olympus / zeus / hermes / memory / session）
+├── web/                             # React 19 + TypeScript + Tailwind v4 双层前端（L1 Zeus-first 主屏 + L2 Ariadne 深潜）
+├── benchmarks/                      # 纵向全生命周期评测记录（BlackNote Dev）
 └── tests/
-    ├── unit/                  # 内核不变量、DAG 冲突、幂等与指纹失效、设计系统与浏览器 E2E 测试
-    └── evals/                 # 真实 SWE 端到端评测任务
+    ├── unit/                        # 内核不变量、DAG/写域、Nyx/Zeus/Hermes、设计系统与 Playwright E2E 测试
+    └── evals/                       # 独立评测套件（ClarifyCodeBench / Ambig-SWE / SWE-Interact / Nyx / Escalation）
 ```
 
 ---
 
-## 5. 分期实施路线（CLI 闭环优先，不够再加）
+## 5. 当前现状 vs. 目标缺口盘点（面向 `v0.2.0`）
 
-1. **M1 — 确定性内核与持久化底座**（当前首步）：`pyproject.toml`、`AGENTS.md`、`core/fingerprint.py`、`core/contracts.py`、`core/dag.py`、`core/store.py`（SQLite WAL + 事件流 + 单调预算 + 乐观锁/幂等命令 + Hash 绑定审批）及完整单测。
-2. **M2 — 透明 Harness、防呆 ACI 与 Provider 层**：统一 LLM 客户端（含离线 Mock/Replay）、绝对路径 ACI 工具集、Append-Only Loop、`git worktree` 隔离沙盒。
-3. **M3 — Stage 1 (`Align`) + Stage 2 (`Orchestrate & Verify`) + CLI 闭环**：跑通 `olympus align` → `olympus run` → `olympus status/events/approve` 完整端到端流程。
-4. **M4 — 真实 Eval 基线与双层 `Oracle Board + Ariadne` Web 工作台**：基于既有 SQLite 事件流构建 FastAPI + SSE + React/TypeScript 双层工作台——L1 **Oracle Board**（Workspace 注册与切换、`Scope × Task Type` 下发、三列 Ball-in-Court 裁决队列、Quick Ruling Drawer 与底部 5-God **Pantheon Dock**）与 L2 **Ariadne Cockpit**（多标签深潜拓扑、契约审阅、矩阵与瀑布视图）。
+| 架构层级 | 当前 `main` 已有能力 | 面向 `v0.2.0` 的核心缺口 |
+| :--- | :--- | :--- |
+| **L0 极简前端** | 已落地 Zeus-first L1 主屏、L2 Ariadne 详情深潜、Nyx 便签抽屉、GoalSpec 质量审阅与修订反馈、设置与模型切换（`#377–#389`）；`#384` 澄清选项框推进中 | 对接 Hermes 自由编排任务卡片与独立验货证据包展示 |
+| **L1 Zeus 主控** | 10 工具零读仓控制面、建项目交棒、`Hermes -> Zeus -> User` 强上报裁决协议与实测 Eval（`#353`/`#376`） | 承接验证体系的“2 轮止损上报”与“保底考卷更新授权” |
+| **L2 Hermes 总管** | 目前仍是单层分流路由器（外加 9 条固定工作流 + 裸单节点 `direct_agent`） | **核心缺口 1**：升格为真正 Orchestrator——赋予隔离 worktree 子任务派生/追踪/取消/聚合原语、支持读项目 Markdown Skill，将 9 条工作流降级为可选工具 |
+| **L3 独立验证体系** | 有 `GoalSpec` 冻结、`DiffGate`、冷启动代码 Diff 审查（Momus/Argus）、基础 `Delivery Checks` 与 `verify_product` | **核心缺口 2**：补齐 `$OLYMPUS_HOME` 仓外隐藏保底集、开工防坑清单库、读取“启动卡”真跑程序/浏览器的独立验货员，以及 2 轮硬止损机制 |
+| **L4 Nyx 底座** | Phase 1–3 Vault、三路混合检索、Dream 复盘与 Eval 全部合入（`#368–#374`） | 补充项目“启动卡”与仓外保底考卷目录契约 |
+
+---
+
+## 6. 分期最小闭环实施路线（Phase A → Phase B → `v0.2.0` → Phase C）
+
+### Phase A · 最小闭环 1：Hermes 总管化（Orchestrator 最小原语）
+
+- **目标**：消除“Hermes 接线员 + 第 10 条工作流”的位置倒挂，让强模型和项目专属流程零阻力跑起来。
+- **核心交付**：
+  1. 为 Hermes 暴露最小确定性编排原语（面向外部 `AgentDriver`，通过轻量 MCP/CLI 协议透传，严守零自研 Coding Agent 红线）：`spawn_worker(worktree/shared, driver/model, prompt)`、`run_workflow(name)`、`check/wait/cancel`、`merge_and_check_scope`；
+  2. 支持项目内零门槛 Markdown Skill / 手册发现，Hermes 可直接照手册自由拆步派活；
+  3. 确定性护栏：最大并发数、最大递归深度（禁止无限嵌套）、单调预算上限与超时停机；
+  4. 将现有 9 条工作流注册为 Hermes 工具箱中的可选预设工具（给小模型托底省钱），自然吸收合并旧 `direct_agent`。
+
+### Phase B · 最小闭环 2：独立验证体系一期（真正拉低客户投诉率）
+
+- **目标**：把“独立验货 4 实体”和业界高性价比护栏跑成端到端闭环。
+- **核心交付**：
+  1. **仓外保底考卷**：在 `$OLYMPUS_HOME/projects/<slug>/verification/` 建立项目级隐藏保底清单与启动卡，由 `DiffGate` 物理禁止写代码小弟读写；支持验完提议入库与人工解锁更新旧题；
+  2. **开工防坑勾选**：内置场景化“飞行员防坑清单库”，高风险任务开工前自动抽 3–5 条生成选项框冻结进验货单；
+  3. **独立真跑验货员**：全新上下文拉起外部 Driver，按项目启动卡真跑网页（Playwright 截图）/ 接口 / CLI，输出带红黄牌分级与诚实标黄“未验证”的结构化证据包；
+  4. **极速止损与防错指引**：本地快检秒回、重型独立验货硬卡 **2 轮止损**自动上报 Zeus；架构/边界检查报错附带明确修复指引。
+
+### 里程碑门禁：`v0.2.0` 正式发版
+
+- 当 **Phase A（Hermes Orchestrator）+ Phase B（独立验证体系一期）** 与既有 Zeus / Nyx / L0 前端全链路跑通并通过验收基准后：
+  - 正式打 git tag **`v0.2.0`**（当前阶段不提前打 tag）；
+  - 归档 `docs/releases/v0.2.0/`（含最终版架构可视化与 `v0.1.0 → v0.2.0` 演进及实测对比 HTML）；
+  - 更新根目录 `CHANGELOG.md`。
+
+### Phase C · 二期演进（`v0.2.0` 跑稳后按需补齐）
+
+1. **核心逻辑变异测试抽检**（参考 Stryker / Chaos-MCP）：针对高风险算账/权限改动注入少量小故障，专门抓 AI 写的“假绿灯水货测试”；
+2. **Hermes 闲时代码大扫除**（参考 OpenAI Garbage Collection）：依托 Nyx 夜间节奏定期巡检死代码、重复粘贴与架构腐烂，自动提轻量重构 PR；
+3. **外部接口故障模拟替身**（参考 StrongDM / Drizz Digital Twin）：按需为关键第三方接口配置会故意超时、限流、报 500 的本地替身，专测断网与重试兜底；
+4. **发布与回滚检查表**：为上线交付补齐数据迁移兼容性、灰度与一键回滚核对项。
+
+---
+
+## 7. 外部标杆参考与历史 ADR
+
+- **Anthropic**：长程应用三角色（Planner / Generator / Independent Evaluator + Playwright 真跑）Harness 设计
+- **Stripe Minions**：确定性节点与 Agent 节点交错的 Blueprints、本地秒级快检与重型 CI 2 轮硬上限
+- **OpenAI Harness Engineering**：报错自带修复指引的自定义 Linter 与定时清理架构熵增的 Garbage Collection
+- **StrongDM Software Factory**：仓外隐藏验收场景（Holdout Scenarios）与第三方服务数字孪生
+- **Martin Fowler & Thoughtworks**：AI 时代的“Middle Loop（人退居监督与验货位）”与回归测试安全网
+- **GitHub 开源生态**：变异测试（Stryker / Chaos-MCP）与 API 仿真替身（Drizz GitHub Twin）
+- **仓内历史 ADR**：
+  - [ADR-0001：Ariadne Graph Island (React Flow + ELK)](adr/0001-ariadne-graph-island-reactflow-elk.md)
+  - [ADR-0002：Meta-Harness `AgentDriver` 接缝与后置 `Diff Gate`](adr/0002-meta-harness-driver-and-watchdog.md)
+  - [ADR-0003：务实自研/选型边界（FastAPI + OpenAPI、React/TS SPA 与官方 SDK）](adr/0003-pragmatic-foundation-fastapi-react-sdks.md)
+  - [ADR-0004：原生多工作流与 pstack 原语](adr/0004-native-multi-workflow-and-pstack-primitives.md)（v2 中其 9 条确定性工作流收敛为 Hermes 的可选降本插件）

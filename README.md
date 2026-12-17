@@ -4,8 +4,10 @@ English | [简体中文](README.zh-CN.md)
 
 **A first-principles, Agent-Native full-lifecycle software engineering system.**
 
-Olympus4SWE pairs a **deterministic SDLC control plane** (Python 3.13 + SQLite WAL + FastAPI) with a **pluggable execution meta-harness** (built-in `native` loop + external `Pi` coding agent driver) and a two-layer **Oracle Board + Ariadne** web workbench.
+Olympus4SWE pairs a **deterministic SDLC control plane** (Python 3.13 + SQLite WAL + FastAPI) with **external-driver-only execution** (`pi`, `opencode`, `codebuddy`, `codex`, or registered external `AgentDriver` harnesses—zero custom built-in coding agent), a local-first **Nyx** asset vault (`$OLYMPUS_HOME`), and a minimal dual-layer **Zeus-first L1 + Ariadne L2** web workbench.
 
+> **Product Architecture v2 (Target Milestone: `v0.2.0`):** As stronger models absorb rigid coding workflows, Olympus4SWE focuses on three durable pillars that models cannot replace—**(1) Attention-protecting orchestration (Zeus + Hermes)**, **(2) Physically separated independent verification**, and **(3) Compounding local project assets (Nyx)**—while repositioning its 9 built-in deterministic workflows as optional cost-saving plugins for smaller models. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and the standalone interactive diagram [docs/architecture-v2.html](docs/architecture-v2.html).
+>
 > **Core invariant:** LLMs propose specifications, plans, code, tests, and review findings. Deterministic code owns state transitions, SHA-256 hash-bound approvals, disjoint `write_scope` DAG validation, post-flight `Diff Gate` checks, monotonic budget ledgers, and bounded rework convergence.
 
 ---
@@ -21,32 +23,34 @@ Olympus4SWE is designed from first principles around four irreducible failure mo
 
 ---
 
-## The Olympus Pantheon & Pipeline
+## Four-Layer Architecture & Pantheon Roles
+
+> Full v2 blueprint & phased roadmap toward `v0.2.0`: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · Interactive panoramic diagram: **[docs/architecture-v2.html](docs/architecture-v2.html)**
 
 ```mermaid
-flowchart LR
-    Zeus["Zeus · Global CoS\n(Multi-Project Orchestrator & Approvals)"] -->|Delegate per Project| Hermes["Hermes · Project CoS\n(Read-Only Workspace Router)"]
-    Hermes -->|Oracle: Scope x Task Type| Prometheus["Prometheus · Align\n(GoalSpec)"]
-    Prometheus -->|Gate 1 · SHA-256| Athena["Athena · Design & Plan\n(DesignSpec + TaskPlan DAG)"]
-    Athena -->|Gate 2 · Disjoint write_scope| Hephaestus["Hephaestus · Build\n(Worktree Sandbox + AgentDriver)"]
-    Hephaestus -->|Post-flight Diff Gate| Momus["Momus · Review\n(Cold-Start Diff Audit)"]
-    Momus -->|Important rework / pass| Argus["Argus · Verify\n(Cold-Start Delivery Checks)"]
-    Argus -->|Verified Delivery| Zeus
+flowchart TB
+    L0["L0 · Minimal Dual-Layer Web Workbench\nL1 Zeus-first Primary Screen (90%) | L2 Ariadne Deep-Dive (10%)"]
+    L1["L1 · Zeus (Global Chief of Staff)\nSingle User Entry · Symmetric Escalation Rulings · Zero Repo Reads"]
+    L2["L2 · Hermes (Per-Project Orchestrator)\nPrimary: Free Orchestration (Markdown Skills + Worktree External Drivers)\nPlugin: 9 Deterministic Workflows (Cost-Saving Exoskeleton for Small Models)"]
+    L3["L3 · Independent Verification System (Physical Permission Isolation)\nAcceptance Spec · Out-of-Repo Holdout Suite · Cold-Start Verifier · Receipt (2-Round Hard Stop)"]
+    L4["L4 · Nyx Local Context & Asset Vault ($OLYMPUS_HOME)\nProfile · Project Launch Cards & Lessons · Hidden Holdouts · Nyx Dream"]
+
+    L0 --> L1 --> L2 --> L3
+    L3 -. "2-round stop / escalation" .-> L1
+    L3 <--> L4
 ```
 
-| Role | Responsibility |
+| Role / Layer | Responsibility |
 | :--- | :--- |
-| **Zeus** *(Global CoS & Authority)* | Unique top-level cross-project Chief of Staff (`olympus zeus`) coordinating registered projects, global memory/handoffs, multi-project delegations, and hash-bound operator approvals. |
-| **Hermes** *(Project CoS)* | Per-project, strictly read-only workspace router (`olympus hermes`) that inspects repository context, scopes **Oracles** (`brownfield` / `greenfield` / `spec_only` × `feature` / `fix` / `refactor` / `blueprint`), dispatches the right Pantheon workflow, and tracks run receipts. |
-| **Prometheus** *(Align)* | Gathers read-only repository evidence, surfaces blocking ambiguities, and freezes the human-approved `GoalSpec`. |
-| **Athena** *(Design & Plan)* | Authors the white-box `DesignSpec` (modules, data models, interfaces) and decomposes work into a validated dependency `TaskPlan` DAG. |
-| **Hephaestus** *(Build)* | Implements each `TaskNode` inside an isolated sandbox via its configured `AgentDriver` (`auto`, `pi`, or `native`). |
-| **Momus** *(Review & Audit)* | Cold-start diff reviewer classifying `Important` vs. `Nit` defects and enforcing bounded convergence. |
-| **Argus** *(Verify)* | Cold-start read-only verifier (defaulting to `pi` when installed on an eligible remote provider) auditing sandbox diffs, post-DAG unified multi-task reviews, and orchestrator-run delivery/E2E evidence (`verify_product`) against frozen upstream contracts. |
+| **Zeus** *(L1 · Global CoS & Authority)* | Unique top-level cross-project entry point (`olympus zeus`) managing user conversation, project onboarding/handoff, symmetric escalation rulings, and cross-project memory—strictly **zero repo reads**. |
+| **Hermes** *(L2 · Project Orchestrator)* | Single-project technical orchestrator (`olympus hermes`) evolving from a workspace router into the sole per-project orchestrator: freezes acceptance checks, dispatches external `AgentDriver` workers in isolated `git worktree` sandboxes via Markdown skills (or invokes optional deterministic workflows for smaller models), and never edits repo source code directly. |
+| **Independent Verification** *(L3 · Prometheus / Momus / Argus)* | Physically separates coding, test-mutation, and verification permissions: `Prometheus` aligns/freezes `GoalSpec`, post-flight `Diff Gate` blocks out-of-scope edits, cold-start `Momus`/`Argus` & real-run verifiers audit diffs and live runs with zero shared history, delivering structured receipts under a 2-round hard rework stop. |
+| **Athena & Hephaestus** *(Workflow / Build Roles)* | Inside deterministic workflows or Hermes worker dispatches, `Athena` produces white-box `DesignSpec` + `TaskPlan` DAGs and `Hephaestus` executes bounded `TaskNode` slices via external `AgentDriver` harnesses (`pi`, `opencode`, `codebuddy`, `codex`). |
+| **Nyx** *(L4 · Local Asset Vault)* | Pure local Markdown truth + disposable hybrid recall (`$OLYMPUS_HOME`, `olympus memory`) storing personal preferences, project notes/launch cards/lessons, out-of-repo holdout suites, and offline **Nyx Dream** consolidation. |
 
-The **Ariadne Web Workbench** exposes two coordinated surfaces over the same SQLite event stream:
-- **L1 · Oracle Board**: Multi-workspace switching, Ball-in-Court columns (`Awaiting Your Ruling` · `In Flight · Pantheon Active` · `Delivered & Verified`), inline **Quick Ruling Drawer** for clarifications/approvals/revisions, and the pinned five-seat **Pantheon Dock**.
-- **L2 · Ariadne Cockpit**: Deep-dive tabs per Oracle featuring dual live topologies (Workflow Graph + Task DAG via React Flow + ELK), hash-bound contract diff reviews with explicit revision gates, Product E2E screenshots and Post-DAG timelines, task matrix, event waterfall, and resizable inspector dock.
+The **Dual-Layer Web Workbench** projects the same SQLite event stream into two surfaces:
+- **L1 · Zeus-First Primary Screen (90% of usage)**: Minimal chat-style workspace with project sidebar, continuous Zeus conversation, collapsible Nyx notes drawer, and only three high-value floating cards (**Clarification Selector**, **Escalation Ruling Card**, and **Verification Receipt**).
+- **L2 · Ariadne Deep-Dive Cockpit (10% on-demand inspection)**: Preserves all heavy observability views—dual live topologies (Workflow Graph + Task DAG via React Flow + ELK), hash-bound contract diff reviews, Product E2E screenshots, task matrix, event waterfall, and full logs.
 
 ---
 
@@ -56,7 +60,7 @@ The **Ariadne Web Workbench** exposes two coordinated surfaces over the same SQL
 
 - **Python 3.13+**, [`uv`](https://docs.astral.sh/uv/), and **Git**
 - **Node.js 22+ & `pnpm`** *(optional — only needed when developing `web/`; runtime `olympus serve` serves pre-built static assets with zero Node requirement)*
-- **Pi CLI** *(optional — enables the external `pi` agent driver when `auto` detects it)*
+- **External Coding Agent CLI** *(required for live coding turns — e.g. `pi`, `opencode`, `codebuddy`, or `codex`; Olympus4SWE enforces an external-driver-only invariant with zero custom built-in coding agent)*
 
 ### 1. Install
 
@@ -110,9 +114,9 @@ Open **`http://127.0.0.1:8765`** to use **Oracle Board** and **Ariadne** (pass `
 
 ## Workflows, CLI & Headless Sessions
 
-### Built-in Declarative Workflows
+### Built-in Declarative Workflows *(Optional Deterministic Plugins)*
 
-Workflows live as data-only YAML definitions in `src/olympus/graph/workflows/` and can be inspected with `uv run olympus workflows`:
+Workflows live as data-only YAML definitions in `src/olympus/graph/workflows/` and can be inspected with `uv run olympus workflows`. Under **Architecture v2**, these 9 structured workflows (plus `direct_agent`) serve as optional deterministic tools inside Hermes's toolbox—especially valuable as cost-saving guardrails for smaller models or repeatable high-frequency tasks—rather than forcing strong models through rigid scripts. Representative entries:
 
 | Workflow | Topology | Gates | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -165,12 +169,12 @@ uv run olympus accept-risk <run_id> <task_id> --revision <n> --reason "Accepted 
 
 ---
 
-## Meta-Harness: Pluggable Execution Drivers
+## Meta-Harness: External Execution Drivers
 
-Per [ADR-0002](docs/adr/0002-meta-harness-driver-and-watchdog.md), Olympus4SWE separates its deterministic SDLC control plane from agent execution loops behind the `AgentDriver` protocol. The LLM Watchdog described in ADR-0002 was removed in `v0.1.0` (`#140`); runtime safety now relies on deterministic post-flight `Diff Gate` checks, 0-token escape-hatch pre-gates, and cold-start `Argus` / `verify_product` verification.
+Per [ADR-0002](docs/adr/0002-meta-harness-driver-and-watchdog.md) and Architecture Invariant #7, Olympus4SWE strictly separates its deterministic SDLC control plane from coding agent loops behind the `AgentDriver` protocol—**never implementing or falling back to a custom built-in coding agent**. Runtime safety relies on deterministic post-flight `Diff Gate` checks, 0-token escape-hatch pre-gates, and cold-start `Argus` / `verify_product` verification.
 
-- **Default `auto` resolution**: `stage_driver`, `worker_driver`, and `reviewer_driver` default to `auto`. On a real remote provider when the `pi` CLI is installed, `auto` selects `pi` (with `--mode rpc`, live milestones, mid-turn `steer`, and read-only tool lockdown for planning/review stages). In offline tests or zero-Node environments, `auto` transparently falls back to the built-in pure-Python `native` driver.
-- **Role-scoped heterogeneous overrides**: Mix drivers and models across roles via CLI flags (`--stage-driver`, `--worker-driver`, `--reviewer-driver`) or environment variables (`OLYMPUS_STAGE_DRIVER`, `OLYMPUS_WORKER_DRIVER`, `OLYMPUS_REVIEWER_DRIVER`), using `auto`, `pi`, `native`, or `driver@model`:
+- **External-driver-only `auto` resolution**: `stage_driver`, `worker_driver`, and `reviewer_driver` default to `auto`, resolving to an available external harness (`pi`, `opencode`, `codebuddy`, `codex`, or a third-party driver registered via `register_external_driver`). When no external driver is available, `auto` fails closed with `ExternalDriverUnavailableError`.
+- **Role-scoped heterogeneous overrides**: Mix external drivers and models across roles via CLI flags (`--stage-driver`, `--worker-driver`, `--reviewer-driver`) or environment variables (`OLYMPUS_STAGE_DRIVER`, `OLYMPUS_WORKER_DRIVER`, `OLYMPUS_REVIEWER_DRIVER`), using `auto`, `pi`, `opencode`, `codebuddy`, `codex`, or `driver@model`:
 
 ```bash
 uv run olympus run <run_id> \
@@ -195,13 +199,15 @@ Olympus4SWE/
 │   ├── core/          # Strict Pydantic contracts, SHA-256 fingerprints, DAG/scope validation, SQLite store, RunControl
 │   ├── providers/     # Pluggable LLM registry, sticky failover pool, thin official OpenAI/Anthropic SDK dialects
 │   ├── tools/         # Safe ACI file/shell primitives with absolute-path enforcement and bounded output
-│   ├── harness/       # Append-only loop, AgentDriver (native + pi), DiffGate, escape hatches, worktree sandbox, TurnReceipt
+│   ├── harness/       # External AgentDriver harnesses (pi/opencode/codebuddy/codex), DiffGate, escape hatches, worktree sandbox, TurnReceipt
 │   ├── stages/        # Stage 1 Align, Stage 2a Design, Stage 2 Orchestrate, post-DAG Argus & verify_product
-│   ├── graph/         # Declarative YAML workflow loader, blackboard engine, conditional routing, progress projection
-│   ├── session/       # Headless pause/resume runner, gate policies, and natural-language reply router
+│   ├── graph/         # Declarative YAML workflow engine & optional deterministic workflow plugins
+│   ├── memory/        # Nyx local Markdown vault, 3-way hybrid retrieval, harvester & Nyx Dream consolidation
+│   ├── session/       # Zeus global control plane, Hermes project orchestrator, headless runner & escalation router
+│   ├── skills/        # Progressive-disclosure skill packages
 │   ├── web/           # FastAPI server, strict OpenAPI schema (openapi.json), SSE streams, RunSupervisor, static SPA
-│   └── cli/           # Typer CLI (olympus & olympus session)
-├── web/               # React 19 + TypeScript + Vite SPA (Oracle Board & Ariadne) consuming generated OpenAPI types
+│   └── cli/           # Typer CLI (olympus / zeus / hermes / memory / session)
+├── web/               # React 19 + TypeScript + Tailwind v4 SPA (L1 Zeus-first + L2 Ariadne) consuming generated OpenAPI types
 ├── tools/             # Optional standalone operational utilities (api-key-ledger rotation proxy)
 ├── tests/
 │   ├── unit/          # Unit, contract, architecture invariant, design-system, and Playwright browser E2E tests
@@ -209,9 +215,10 @@ Olympus4SWE/
 ├── benchmarks/
 │   └── blacknote/     # Longitudinal full-lifecycle benchmark (BlackNote Dev) tracking cross-version scorecards
 └── docs/
-    ├── ARCHITECTURE.md
-    ├── adr/           # Architecture Decision Records (ADR-0001 .. ADR-0003)
-    └── releases/      # Per-release standalone HTML architecture and benchmark visualizations (see v0.1.0)
+    ├── ARCHITECTURE.md        # Product Architecture v2 & v0.2.0 roadmap
+    ├── architecture-v2.html   # Standalone interactive panoramic architecture diagram (light/dark)
+    ├── adr/                   # Architecture Decision Records (ADR-0001 .. ADR-0004)
+    └── releases/              # Per-release standalone HTML architecture and benchmark visualizations (see v0.1.0)
 ```
 
 ### Mechanically Enforced Architecture Invariants
@@ -223,6 +230,7 @@ CI enforces module boundaries via [tests/unit/test_architecture_invariants.py](t
 - **Presentation isolation**: Core and runtime layers never import `olympus.web`, `olympus.cli`, `fastapi`, `uvicorn`, or `typer`.
 - **Evaluator independence**: Strictly one-way dependency (`tests/evals/ → src/olympus/`); production code never imports `tests`.
 - **Typed frontend contract**: Untyped `.js`/`.jsx` files are banned under `web/src/`; `web/src/api/schema.d.ts` and `src/olympus/web/static/` are checked for zero drift against `openapi.json` and frontend sources.
+- **External-driver-only execution**: Production code never implements or falls back to a built-in coding agent (`NativeDriver` / `AgentLoop`); `auto` fails closed when no external driver is installed.
 
 ---
 
@@ -270,7 +278,8 @@ Cross-version full-lifecycle metrics and runnable archived overlays are tracked 
 
 - **Release History**: [CHANGELOG.md](CHANGELOG.md)
 - **Release Visuals & Demos**: [docs/releases/v0.1.0/](docs/releases/v0.1.0/README.md) *(each release archives standalone HTML architecture and benchmark comparison pages)*
-- **Architecture & Principles**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Product Architecture v2 & `v0.2.0` Roadmap**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Interactive Panoramic Architecture Diagram**: [docs/architecture-v2.html](docs/architecture-v2.html) *(standalone HTML, zero CDN, auto light/dark)*
 - **Architecture Decision Records**:
   - [ADR-0002: Meta-Harness AgentDriver Seam and Post-Flight Diff Gate](docs/adr/0002-meta-harness-driver-and-watchdog.md) *(historical; LLM Watchdog removed in `v0.1.0`)*
   - [ADR-0003: Pragmatic Build-vs-Buy Foundation](docs/adr/0003-pragmatic-foundation-fastapi-react-sdks.md)

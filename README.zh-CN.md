@@ -4,8 +4,10 @@
 
 **以第一性原理驱动的 Agent-Native 全生命周期软件工程系统。**
 
-Olympus4SWE 将**确定性 SDLC 控制面**（Python 3.13 + SQLite WAL + FastAPI）与**可插拔执行元框架（Meta-Harness）**（内置 `native` 循环 + 外部 `Pi` 编码 Agent 驱动）解耦结合，并通过双层 **Oracle Board + Ariadne** Web 工作台与无头 CLI 提供完整的人机协作闭环。
+Olympus4SWE 将**确定性 SDLC 控制面**（Python 3.13 + SQLite WAL + FastAPI）、**纯外部驱动执行层**（`pi` / `opencode` / `codebuddy` / `codex` 及第三方注册 `AgentDriver`，零自研内置 Coding Agent）、本地优先的 **Nyx** 上下文资产底座（`$OLYMPUS_HOME`）以及极简双层 **Zeus-first L1 + Ariadne L2** Web 工作台有机结合，提供省心托管且可独立验货的工程交付闭环。
 
+> **产品架构 v2（目标版本里程碑：`v0.2.0`）：** 面对“强模型正在吞掉固定工作流”的趋势，Olympus4SWE 将重心聚焦于模型无法替代的三根支柱——**（1）省心托管与注意力保护（Zeus + Hermes）**、**（2）权限物理隔离的独立验证体系**、**（3）越用越懂项目的本地资产（Nyx）**；原有 9 条确定性工作流降级为后台工具箱中面向小模型的省钱外骨骼。详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与自包含交互式全景架构图 [docs/architecture-v2.html](docs/architecture-v2.html)。
+>
 > **核心不变量：** LLM 负责提出规格、架构设计、任务规划、编写代码/测试与独立审查；确定性代码独占状态迁移、SHA-256 哈希绑定的人类审批、不相交 `write_scope` 的 DAG 校验、后置 `Diff Gate` 越界拦截、单调预算账本与有界返工收敛。
 
 ---
@@ -21,32 +23,34 @@ Olympus4SWE 不依赖重型黑盒编排框架，而是从第一性原理出发�
 
 ---
 
-## 奥林匹斯众神分工与流水线
+## 四层全景架构与核心角色
+
+> 完整 v2 产品蓝图与面向 `v0.2.0` 的分期路线：**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · 交互式全景架构图：**[docs/architecture-v2.html](docs/architecture-v2.html)**
 
 ```mermaid
-flowchart LR
-    Zeus["Zeus · 全局幕僚长\n（跨项目总控与审批权威）"] -->|按项目委派| Hermes["Hermes · 项目幕僚长\n（单仓只读路由）"]
-    Hermes -->|Oracle：Scope x Task Type| Prometheus["Prometheus · Align\n（意图对齐 · GoalSpec）"]
-    Prometheus -->|Gate 1 · SHA-256 冻结| Athena["Athena · Design & Plan\n（白盒设计 · DesignSpec + TaskPlan DAG）"]
-    Athena -->|Gate 2 · 不相交 write_scope| Hephaestus["Hephaestus · Build\n（Worktree 沙盒 + AgentDriver）"]
-    Hephaestus -->|后置 Diff Gate 拦截| Momus["Momus · Review\n（冷启动 Diff 审查）"]
-    Momus -->|Important 打回 / 通过| Argus["Argus · Verify\n（冷启动独立验收）"]
-    Argus -->|已验证交付| Zeus
+flowchart TB
+    L0["L0 · 极简双层 Web 工作台\nL1 Zeus 主交互屏（90%）｜ L2 Ariadne 详情深潜（10%）"]
+    L1["L1 · Zeus（全局大秘）\n唯一用户主入口 · 跨项目统筹 · 无偏见对称裁决 · 零读仓"]
+    L2["L2 · Hermes（单项目技术总管 / Orchestrator）\n主力：读 Markdown Skill 自由编排（Worktree + 外部驱动）\n插件：9 条确定性工作流（小模型省钱外骨骼）"]
+    L3["L3 · 独立验证体系（物理隔离：写代码 / 改考卷 / 验货）\n验货单 · 仓外隐藏保底集 · 冷启动真跑验货员 · 验货证据包（2 轮硬止损）"]
+    L4["L4 · Nyx 本地上下文与资产底座（$OLYMPUS_HOME）\n个人档案 · 项目启动卡与教训 · 仓外隐藏保底集 · Nyx Dream 复盘"]
+
+    L0 --> L1 --> L2 --> L3
+    L3 -. "2 轮止损 / 红线上报" .-> L1
+    L3 <--> L4
 ```
 
-| 角色 | 职责定位 |
+| 角色 / 层级 | 职责定位 |
 | :--- | :--- |
-| **Zeus** *(全局幕僚长与审批权威)* | 唯一顶层跨项目幕僚长（`olympus zeus`），统筹注册项目、全局偏好/交接上下文与跨项目委派，并在哈希绑定闸门拍板审批。 |
-| **Hermes** *(项目幕僚长)* | 单项目严格只读入口与路由代理（`olympus hermes`），探查工作区上下文、界定 **Oracle**（`brownfield` / `greenfield` / `spec_only` × `feature` / `fix` / `refactor` / `blueprint`）、派发匹配的 Pantheon 工作流并追踪运行回执。 |
-| **Prometheus** *(Align)* | Stage 1 意图对齐：只读探测仓库事实、收敛阻塞歧义，并冻结人类确认的 `GoalSpec`。 |
-| **Athena** *(Design & Plan)* | Stage 2a 架构与拆包：编写白盒 `DesignSpec`（模块边界、数据模型、接口契约）并将其分解为经依赖校验的 `TaskPlan` DAG。 |
-| **Hephaestus** *(Build)* | Stage 2 编码执行：在隔离沙盒内通过配置的 `AgentDriver`（`auto` / `pi` / `native`）实现单个 `TaskNode`。 |
-| **Momus** *(Review & Audit)* | 冷启动代码审查：独立审阅执行 Diff，区分 `Important` 与 `Nit` 缺陷并约束有界返工收敛。 |
-| **Argus** *(Verify)* | 冷启动只读独立验收（符合条件的远程 Provider 且安装 `pi` 时默认 `pi`）：对照上游冻结契约审计沙盒 Diff、执行多任务 Post-DAG 统一复核并审阅编排器产出的交付与实机 E2E 证据（`verify_product`），出具可审计的通过/拒绝结论。 |
+| **Zeus** *(L1 · 全局大秘与审批权威)* | 唯一顶层跨项目主入口（`olympus zeus`），承接日常对话、新建项目自动交棒、无偏见对称强上报裁决与跨项目偏好管理——严格**零读仓**。 |
+| **Hermes** *(L2 · 单项目技术总管)* | 单项目唯一技术 Orchestrator（`olympus hermes`），从单层路由演进为总管：开工定验货单、读项目 Markdown Skill 在隔离 `git worktree` 中派生外部 `AgentDriver` 自由编排（或按需调用 9 条确定性工作流给小模型托底省钱），绝不亲自下场改源码。 |
+| **独立验证体系** *(L3 · Prometheus / Momus / Argus)* | 物理隔离“写代码、改考卷、验货”权限：`Prometheus` 冻结 `GoalSpec`/验货单，`Diff Gate` 拦截越界改动，冷启动 `Momus`/`Argus` 与真跑验货员零历史独立实测并出具红黄牌证据包（硬卡 2 轮止损）。 |
+| **Athena & Hephaestus** *(设计 / 编码执行角色)* | 在确定性工作流或 Hermes 派工中，`Athena` 负责白盒 `DesignSpec` + `TaskPlan` DAG 拆包，`Hephaestus` 通过外部 `AgentDriver`（`pi` / `opencode` / `codebuddy` / `codex`）在隔离沙盒内实现任务。 |
+| **Nyx** *(L4 · 本地上下文与资产底座)* | 纯本地 Markdown 真值 + 可丢弃三路混合检索（`$OLYMPUS_HOME`，`olympus memory`），沉淀个人档案、项目启动卡与教训、仓外隐藏老功能保底集及离线 **Nyx Dream** 复盘。 |
 
-**Ariadne Web 工作台**基于同一份 SQLite 事件流提供两层协同视图：
-- **L1 · Oracle Board**：支持多 Workspace 切换、按球权归属分列（`Awaiting Your Ruling` · `In Flight · Pantheon Active` · `Delivered & Verified`）、侧抽屉 **Quick Ruling Drawer** 原地澄清/审批/修订，以及底部常驻五神席位栏 **Pantheon Dock**。
-- **L2 · Ariadne Cockpit**：按需打开的 Oracle 深潜标签页，提供双图联动实时拓扑（Workflow Graph + Task DAG，基于 React Flow + ELK）、带显式修订入口的哈希绑定契约审阅、Product E2E 实机截图与 Post-DAG 轮次时间线、任务矩阵、事件瀑布流与可拖拽检查器。
+**极简双层 Web 工作台**基于同一份 SQLite 事件流提供两层协同视图：
+- **L1 · Zeus-first 主交互屏（90% 时间）**：类似聊天工具的极简界面，左侧管理项目与会话，中间是 Zeus 连续对话流，右侧可抽拉 Nyx 便签，仅浮出 3 类高价值卡片（**澄清选项框**、**强上报裁决卡**、**验货证据单**）。
+- **L2 · Ariadne 详情深潜页（10% 按需钻取）**：无损保留原版所有重型观测视图——双图联动实时拓扑（Workflow Graph + Task DAG，基于 React Flow + ELK）、哈希绑定契约审阅、Product E2E 实机截图、任务矩阵、事件瀑布流与完整日志。
 
 ---
 
@@ -56,7 +60,7 @@ flowchart LR
 
 - **Python 3.13+**、[`uv`](https://docs.astral.sh/uv/) 与 **Git**
 - **Node.js 22+ & `pnpm`** *（可选——仅在开发 `web/` 前端时需要；运行时 `olympus serve` 直接提供仓库内预构建静态资源，零 Node 依赖）*
-- **Pi CLI** *（可选——安装后默认 `auto` 驱动会自动启用外部 `pi` Agent 执行器）*
+- **外部 Coding Agent CLI** *（真实编码执行所需——如 `pi`、`opencode`、`codebuddy` 或 `codex`；Olympus4SWE 严守纯外部驱动不变量，零自研内置 Coding Agent）*
 
 ### 1. 安装依赖
 
@@ -110,9 +114,9 @@ uv run olympus serve
 
 ## 工作流、CLI 与无头会话
 
-### 内置声明式工作流
+### 内置声明式工作流 *（可选确定性降本插件）*
 
-所有工作流以纯数据 YAML 定义在 `src/olympus/graph/workflows/` 下，可通过 `uv run olympus workflows` 查看：
+所有工作流以纯数据 YAML 定义在 `src/olympus/graph/workflows/` 下，可通过 `uv run olympus workflows` 查看。在 **Architecture v2** 下，9 条结构化工作流（另含 `direct_agent`）定位为 Hermes 工具箱中的可选确定性插件——特别适合配便宜小模型托底防跑偏或高频稳产任务，不再强制强模型走固定脚本。代表条目如下：
 
 | 工作流 | 拓扑策略 | 人工闸门 | 适用场景 |
 | :--- | :--- | :--- | :--- |
@@ -165,12 +169,12 @@ uv run olympus accept-risk <run_id> <task_id> --revision <n> --reason "Accepted 
 
 ---
 
-## Meta-Harness：可插拔执行驱动
+## Meta-Harness：纯外部执行驱动
 
-依据 [ADR-0002](docs/adr/0002-meta-harness-driver-and-watchdog.md)，Olympus4SWE 通过 `AgentDriver` 协议将确定性控制面与底层编码执行循环解耦。ADR-0002 中的 LLM Watchdog 已在 `v0.1.0`（`#140`）移除，运行期质量与边界保障收敛至确定性后置 `Diff Gate`、0-token 逃生舱预门禁以及冷启动 `Argus` / `verify_product` 验证。
+依据 [ADR-0002](docs/adr/0002-meta-harness-driver-and-watchdog.md) 与架构不变量 #7，Olympus4SWE 通过 `AgentDriver` 协议将确定性控制面与底层编码执行循环严格解耦——**生产代码零内置自研 Coding Agent，也不回退 `native` 循环**。运行期安全与边界保障依托确定性后置 `Diff Gate`、0-token 逃生舱预门禁以及冷启动 `Argus` / `verify_product` 验证。
 
-- **默认 `auto` 解析**：`stage_driver`、`worker_driver` 与 `reviewer_driver` 默认均为 `auto`。当使用真实远程 Provider 且本机已安装 `pi` CLI 时，`auto` 自动启用 `pi`（`--mode rpc`、实时事件流、运行中 `steer`，并在规划/审查阶段锁定只读工具）；在离线单测或无 Node 环境下，`auto` 自动回退至纯 Python 内置 `native` 驱动。
-- **按角色异构混搭**：支持通过 CLI 参数（`--stage-driver`、`--worker-driver`、`--reviewer-driver`）或环境变量（`OLYMPUS_STAGE_DRIVER`、`OLYMPUS_WORKER_DRIVER`、`OLYMPUS_REVIEWER_DRIVER`）按角色指定 `auto`、`pi`、`native` 或 `driver@model`：
+- **纯外部驱动 `auto` 解析**：`stage_driver`、`worker_driver` 与 `reviewer_driver` 默认均为 `auto`，自动解析本机可用的外部执行驱动（`pi`、`opencode`、`codebuddy`、`codex` 或通过 `register_external_driver` 注册的第三方驱动）；无可用外部驱动时 fail-closed 抛出 `ExternalDriverUnavailableError`。
+- **按角色异构混搭**：支持通过 CLI 参数（`--stage-driver`、`--worker-driver`、`--reviewer-driver`）或环境变量（`OLYMPUS_STAGE_DRIVER`、`OLYMPUS_WORKER_DRIVER`、`OLYMPUS_REVIEWER_DRIVER`）按角色指定 `auto`、`pi`、`opencode`、`codebuddy`、`codex` 或 `driver@model`：
 
 ```bash
 uv run olympus run <run_id> \
@@ -195,13 +199,15 @@ Olympus4SWE/
 │   ├── core/          # 强类型 Pydantic 契约、SHA-256 指纹、DAG/写域校验、SQLite 存储、RunControl
 │   ├── providers/     # 可插拔 LLM 注册表、粘性故障转移池、官方 OpenAI/Anthropic SDK 薄适配层
 │   ├── tools/         # 强制绝对路径与输出截断的安全 ACI 文件/Shell 原语
-│   ├── harness/       # Append-Only 循环、AgentDriver（native + pi）、DiffGate、逃生舱预门禁、worktree 沙盒、TurnReceipt
+│   ├── harness/       # 外部 AgentDriver（pi/opencode/codebuddy/codex）、DiffGate、逃生舱预门禁、worktree 沙盒、TurnReceipt
 │   ├── stages/        # Stage 1 Align、Stage 2a Design、Stage 2 Orchestrate、Post-DAG Argus 与 verify_product
-│   ├── graph/         # 声明式 YAML 工作流加载器、黑板引擎、纯代码条件路由与进度投影
-│   ├── session/       # 无头暂停/恢复运行器、闸门策略与自然语言回复路由
+│   ├── graph/         # 声明式 YAML 工作流引擎与可选确定性工作流插件
+│   ├── memory/        # Nyx 本地 Markdown Vault、三路混合检索、Harvester 与 Nyx Dream 复盘
+│   ├── session/       # Zeus 全局控制面、Hermes 单项目总管、无头运行器与强上报路由
+│   ├── skills/        # 渐进式披露 Skill 包
 │   ├── web/           # FastAPI 服务、强类型 OpenAPI 契约（openapi.json）、SSE 实时流、RunSupervisor 与静态 SPA
-│   └── cli/           # Typer CLI（olympus 与 olympus session）
-├── web/               # React 19 + TypeScript + Vite 工作台源码（Oracle Board & Ariadne），消费生成式 OpenAPI 类型
+│   └── cli/           # Typer CLI（olympus / zeus / hermes / memory / session）
+├── web/               # React 19 + TypeScript + Tailwind v4 工作台源码（L1 Zeus-first + L2 Ariadne），消费生成式 OpenAPI 类型
 ├── tools/             # 可选独立运维工具（如 api-key-ledger 多 Key 轮换代理）
 ├── tests/
 │   ├── unit/          # 单元、契约、架构不变量、设计系统与 Playwright 浏览器 E2E 测试
@@ -209,9 +215,10 @@ Olympus4SWE/
 ├── benchmarks/
 │   └── blacknote/     # 跨版本纵向全生命周期基准（BlackNote Dev）评分记录与归档产物
 └── docs/
-    ├── ARCHITECTURE.md
-    ├── adr/           # 架构决策记录（ADR-0001 .. ADR-0003）
-    └── releases/      # 每版本归档的独立 HTML 产品架构与效果可视化演示（详见 v0.1.0）
+    ├── ARCHITECTURE.md        # 产品架构 v2 与 v0.2.0 演进路线
+    ├── architecture-v2.html   # 自包含交互式全景架构图（自动亮/暗色适配）
+    ├── adr/                   # 架构决策记录（ADR-0001 .. ADR-0004）
+    └── releases/              # 每版本归档的独立 HTML 产品架构与效果可视化演示（详见 v0.1.0）
 ```
 
 ### CI 机械守护的架构不变量
@@ -223,6 +230,7 @@ Olympus4SWE/
 - **表现层解耦**：核心与运行时层严禁导入 `olympus.web`、`olympus.cli`、`fastapi`、`uvicorn` 或 `typer`。
 - **评测独立性**：严格单向依赖（`tests/evals/ → src/olympus/`），生产代码绝不导入 `tests`。
 - **前端契约纪律**：`web/src/` 下禁止无类型 `.js`/`.jsx` 源码；CI 自动校验 `web/src/api/schema.d.ts` 与 `src/olympus/web/static/` 与 `openapi.json` 及前端源码零漂移。
+- **纯外部驱动执行**：生产代码严禁实现或回退内置 Coding Agent（`NativeDriver` / `AgentLoop`）；无可用外部驱动时 `auto` fail-closed 报错。
 
 ---
 
@@ -270,7 +278,8 @@ uv run python -m tests.evals.run_eval --live --provider openai --model gpt-4o-mi
 
 - **版本变更记录**：[CHANGELOG.md](CHANGELOG.md)
 - **版本架构与效果可视化**：[docs/releases/v0.1.0/](docs/releases/v0.1.0/README.md) *（每个版本均归档一版独立 HTML 产品架构与基准对比演示）*
-- **架构与第一性原理设计**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **产品架构 v2 与 `v0.2.0` 演进路线**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **交互式全景架构图**：[docs/architecture-v2.html](docs/architecture-v2.html) *（独立自包含 HTML，无外部 CDN，自动亮/暗色适配）*
 - **架构决策记录（ADR）**：
   - [ADR-0002：Meta-Harness `AgentDriver` 接缝与后置 `Diff Gate`](docs/adr/0002-meta-harness-driver-and-watchdog.md) *（历史文档；LLM Watchdog 已于 `v0.1.0` 移除）*
   - [ADR-0003：务实自研/选型边界（FastAPI + OpenAPI、统一 React/TS SPA 与官方 SDK 适配）](docs/adr/0003-pragmatic-foundation-fastapi-react-sdks.md)

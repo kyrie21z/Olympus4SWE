@@ -229,8 +229,9 @@ def format_project_skills_index(
     if not entries:
         return ""
     lines: list[str] = [
-        "Discovered project playbooks & skills (L0 index — use read_file on the path "
-        "to inspect details, or pass the path/name in spawn_worker.skill_refs):"
+        "Discovered project playbooks & skills (L0 index — use read_file on repo paths "
+        "to inspect details, or pass any path/name—including nyx-skill:*—in "
+        "spawn_worker.skill_refs):"
     ]
     used = len(lines[0])
     for entry in entries:

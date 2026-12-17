@@ -658,11 +658,16 @@ def build_default_escalation_resume_bridge(
                     hermes_thread_id=target_hermes_thread_id,
                     wait=wait,
                 )
+            nyx_skills_dir = resolve_hermes_nyx_skills_dir(
+                project_root,
+                olympus_home=config.olympus_home,
+            )
             hermes = HermesService(
                 store=run_store,
                 provider=provider,
                 config=HermesConfig(
                     workspace_root=project_root,
+                    max_steps=20 if not config.record_only else HermesConfig().max_steps,
                     default_workspace_mode=project.default_workspace_mode,
                     stage_driver=config.stage_driver,
                     worker_driver=config.worker_driver,
@@ -671,6 +676,9 @@ def build_default_escalation_resume_bridge(
                     project_context_snippet=project_ctx,
                     memory_lessons_snippet=lessons_ctx,
                     caller_mode="zeus_supervised",
+                    enable_worker_orchestration=not config.record_only,
+                    state_dir=project_state_dir,
+                    nyx_skills_dir=nyx_skills_dir,
                 ),
                 run_dispatcher=dispatcher,
                 execution_tracker=executor,
@@ -695,6 +703,7 @@ def build_default_escalation_resume_bridge(
                     is_bounce=(ruling.action == "bounce_hermes"),
                 )
             finally:
+                hermes.close()
                 executor.shutdown(wait=wait)
             if outcome == "fenced" or turn is None:
                 return ZeusEscalationResumeResult(

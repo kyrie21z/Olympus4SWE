@@ -1281,11 +1281,21 @@ def _restore_workspace_paths(
     root: Path,
     backup: dict[str, tuple[str, bytes | str, int] | None],
 ) -> None:
+    resolved_root = root.resolve()
     for rel, saved in backup.items():
         target = root / rel
         if saved is None:
             if target.is_symlink() or target.is_file():
                 target.unlink(missing_ok=True)
+                parent = target.parent
+                while parent != root and parent.resolve(strict=False).is_relative_to(
+                    resolved_root
+                ):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
             continue
         kind, payload, mode = saved
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1297,6 +1307,71 @@ def _restore_workspace_paths(
             assert isinstance(payload, bytes)
             target.write_bytes(payload)
             os.chmod(target, mode)
+
+
+def sync_workspace_dirty_state_to_sandbox(handle: SandboxHandle) -> list[str]:
+    """Mirror uncommitted main-workspace changes relative to ``base_commit`` into a new worktree.
+
+    Must be called BEFORE ``snapshot_sandbox_state(handle)`` so downstream workers observe
+    previously promoted or uncommitted edits while DiffGate attributes only the worker's
+    own incremental mutations.
+    """
+    if (
+        not handle.is_git_worktree
+        or handle.base_commit is None
+        or not is_git_repo(handle.repo_root)
+    ):
+        return []
+    src_root = handle.repo_root.resolve()
+    dst_root = handle.workspace_path.resolve()
+    if src_root == dst_root:
+        return []
+
+    try:
+        dirty = _git_changed_fingerprints(src_root, handle.base_commit)
+    except RuntimeError:
+        return []
+
+    synced: list[str] = []
+    for rel in sorted(dirty):
+        if _is_ignored_rel(rel):
+            continue
+        try:
+            src_path = _validate_rel_containment(src_root, rel)
+            dst_path = _validate_rel_containment(dst_root, rel)
+        except ValueError:
+            continue
+
+        if not src_path.exists() and not src_path.is_symlink():
+            if dst_path.is_symlink() or dst_path.is_file():
+                dst_path.unlink(missing_ok=True)
+                parent = dst_path.parent
+                while parent != dst_root and parent.is_relative_to(dst_root):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+            synced.append(rel)
+            continue
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        if dst_path.is_symlink() or dst_path.is_file():
+            dst_path.unlink(missing_ok=True)
+        if src_path.is_symlink():
+            link_target = os.readlink(src_path)
+            if Path(link_target).is_absolute():
+                continue
+            resolved_dst_target = (dst_path.parent / link_target).resolve(strict=False)
+            if not resolved_dst_target.is_relative_to(dst_root):
+                continue
+            os.symlink(link_target, dst_path)
+        elif src_path.is_file():
+            shutil.copy2(src_path, dst_path)
+        else:
+            continue
+        synced.append(rel)
+    return synced
 
 
 def promote_sandbox_changes(
@@ -1410,7 +1485,17 @@ def promote_sandbox_changes(
             if dst_path.is_symlink() or dst_path.is_file():
                 dst_path.unlink()
             if src_path.is_symlink():
-                os.symlink(os.readlink(src_path), dst_path)
+                link_target = os.readlink(src_path)
+                if Path(link_target).is_absolute():
+                    raise ValueError(
+                        f"Refusing to promote absolute symlink '{rel}' -> '{link_target}'"
+                    )
+                resolved_target = (dst_path.parent / link_target).resolve(strict=False)
+                if not resolved_target.is_relative_to(dst_root):
+                    raise ValueError(
+                        f"Refusing to promote escaping symlink '{rel}' -> '{link_target}'"
+                    )
+                os.symlink(link_target, dst_path)
             else:
                 shutil.copy2(src_path, dst_path)
     except OSError as exc:

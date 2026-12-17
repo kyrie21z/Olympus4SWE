@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,6 +53,7 @@ from olympus.harness.worktree import (
     remove_sandbox,
     save_sandbox_baseline,
     snapshot_sandbox_state,
+    sync_workspace_dirty_state_to_sandbox,
 )
 from olympus.providers.base import LLMProvider
 from olympus.session.skills import load_skill_ref_contents
@@ -228,11 +229,26 @@ class WorkerOrchestrator:
         )
         return root / worker_id
 
+    def _find_persisted_run_id(self, thread_id: str) -> str | None:
+        existing_workers = self.store.list_hermes_workers(thread_id=thread_id, limit=1)
+        if not existing_workers:
+            return None
+        candidate = existing_workers[0].run_id
+        try:
+            self.store.get_run(candidate)
+        except Exception:  # noqa: BLE001
+            return None
+        return candidate
+
     def _ensure_backing_run(self, thread_id: str) -> str:
         with self._lock:
             existing = self._thread_runs.get(thread_id)
             if existing is not None:
                 return existing
+            persisted = self._find_persisted_run_id(thread_id)
+            if persisted is not None:
+                self._thread_runs[thread_id] = persisted
+                return persisted
             run_id = new_id("orch")
             self.store.create_run(
                 title=f"Hermes orchestration ({thread_id})",
@@ -248,10 +264,12 @@ class WorkerOrchestrator:
     def _driver_registry_for(self, run_id: str) -> DriverRegistry:
         if self._explicit_driver_registry is not None:
             return self._explicit_driver_registry
+        # Pass store=None so WorkerOrchestrator owns deterministic reserve/settle
+        # accounting cleanly without inner-driver self-lock on the final budget slot.
         return DriverRegistry(
             factories=default_driver_factories(
-                store=self.store,
-                run_id=run_id,
+                store=None,
+                run_id=None,
                 provider=self._provider,
                 execution_drivers=self.execution_drivers,
             )
@@ -350,6 +368,11 @@ class WorkerOrchestrator:
             raise WorkerGuardrailError(
                 f"Workspace root does not exist: '{self.workspace_root}'."
             )
+        if spec.workspace_isolation == "shared" and not spec.read_only:
+            raise WorkerGuardrailError(
+                "workspace_isolation='shared' is only permitted when read_only=True; "
+                "writable workers must use 'worktree' isolation."
+            )
 
         # 2. Validate write_scope & skill_refs deterministically
         normalized_scope = _normalize_worker_scope(
@@ -372,7 +395,13 @@ class WorkerOrchestrator:
         timeout_s = spec.timeout_s or self.config.default_timeout_s
 
         # 3. Atomic concurrency, write-scope mutual exclusion, driver resolution & budget lock
-        with self._lock:
+        # Lock hierarchy invariant: ALWAYS acquire _promotion_lock before _lock.
+        promo_guard = (
+            self._promotion_lock
+            if spec.workspace_isolation == "worktree"
+            else nullcontext()
+        )
+        with promo_guard, self._lock:
             cap = self.config.clamped_concurrency()
             if len(self._active) >= cap:
                 active_ids = sorted(self._active.keys())
@@ -401,10 +430,11 @@ class WorkerOrchestrator:
 
             driver, resolved_model = self._resolve_driver(spec, run_id=target_run_id)
 
+            worker_actor = f"hermes_worker:{spec.worker_role}:{worker_id}"
             try:
                 self.store.reserve_llm_call(
                     target_run_id,
-                    actor="hermes",
+                    actor=worker_actor,
                     purpose=f"spawn_worker:{worker_id}",
                 )
             except ValueError as exc:
@@ -422,6 +452,10 @@ class WorkerOrchestrator:
                         sandbox_root=self._sandbox_root(),
                         base_ref=spec.base_ref,
                     )
+                    if spec.base_ref is None:
+                        sync_workspace_dirty_state_to_sandbox(sandbox)
+                    baseline = snapshot_sandbox_state(sandbox)
+                    save_sandbox_baseline(sandbox, baseline)
                 else:
                     sandbox = SandboxHandle(
                         repo_root=self.workspace_root,
@@ -430,13 +464,11 @@ class WorkerOrchestrator:
                         is_git_worktree=is_git_repo(self.workspace_root),
                         reused=True,
                     )
-                baseline = snapshot_sandbox_state(sandbox)
-                if spec.workspace_isolation == "worktree":
-                    save_sandbox_baseline(sandbox, baseline)
+                    baseline = snapshot_sandbox_state(sandbox)
             except Exception:
                 self.store.settle_llm_call(
                     target_run_id,
-                    actor="hermes",
+                    actor=worker_actor,
                     cancelled=True,
                 )
                 raise
@@ -519,7 +551,7 @@ class WorkerOrchestrator:
                 env_root=sandbox.workspace_path,
                 system_prompt=system_prompt,
                 user_prompt=spec.prompt,
-                actor=f"hermes_worker:{spec.worker_role}",
+                actor=worker_actor,
                 task_id=worker_id,
                 read_only=spec.read_only,
                 strict_scope=eff_strict_spawn,
@@ -579,15 +611,6 @@ class WorkerOrchestrator:
                     handle.cancel(reason=reason)
 
         try:
-            before_snap = self.store.get_run(live.run_id)
-            before_ledger = before_snap["budget_ledger"]
-            before_calls = int(before_ledger.llm_calls_used)
-            before_tokens = int(before_ledger.total_tokens)
-        except Exception:  # noqa: BLE001
-            before_calls = 0
-            before_tokens = 0
-
-        try:
             outcome = driver.run_turn(request, on_handle=_on_handle)
         except Exception as exc:  # noqa: BLE001 - capture worker failures deterministically
             error_msg = f"{type(exc).__name__}: {exc}"
@@ -634,8 +657,9 @@ class WorkerOrchestrator:
                 if not error_msg:
                     error_msg = f"Failed to collect sandbox diff: {exc}"
 
-        # Settle monotonic budget ledger without double-counting drivers that already
-        # settled usage via RunStore.record_external_llm_usage during run_turn().
+        # Settle monotonic budget ledger per unique worker actor so parallel workers
+        # never race or drop accounting, while still avoiding double-counting if an
+        # injected custom driver explicitly settled under this worker's actor.
         in_tok = outcome.total_input_tokens if outcome is not None else 0
         out_tok = outcome.total_output_tokens if outcome is not None else 0
         cache_r = outcome.total_cache_read_tokens if outcome is not None else 0
@@ -644,10 +668,9 @@ class WorkerOrchestrator:
         steps_taken = outcome.steps_taken if outcome is not None else 0
         driver_already_settled = False
         with suppress(Exception):
-            after_ledger = self.store.get_run(live.run_id)["budget_ledger"]
-            driver_already_settled = (
-                int(after_ledger.llm_calls_used) > before_calls
-                or int(after_ledger.total_tokens) > before_tokens
+            driver_already_settled = any(
+                evt.actor == request.actor and evt.event_type == "budget.settled"
+                for evt in self.store.list_events(live.run_id)
             )
         cancelled_before_tokens = status == "cancelled" and in_tok == 0 and out_tok == 0
         with suppress(Exception):
@@ -804,7 +827,8 @@ class WorkerOrchestrator:
         if refreshed is not None and refreshed.status in _TERMINAL_STATUSES:
             return refreshed
 
-        # If worker driver did not exit synchronously, mark cancelled in store right away.
+        # If worker driver did not exit synchronously, mark cancelled in store right away
+        # and evict from _active so concurrency & write_scope slots are immediately freed.
         forced = (refreshed or record).model_copy(
             update={
                 "status": "cancelled",
@@ -812,7 +836,11 @@ class WorkerOrchestrator:
                 "finished_at": utc_now(),
             }
         )
-        return self.store.update_hermes_worker(forced)
+        updated = self.store.update_hermes_worker(forced)
+        with self._lock:
+            self._active.pop(worker_id, None)
+            self._cond.notify_all()
+        return updated
 
     def cancel_all_active(
         self,
@@ -885,6 +913,19 @@ class WorkerOrchestrator:
                 )
             if record.promoted and not dry_run and record.promotion_receipt is not None:
                 return record.promotion_receipt
+            if record.workspace_isolation == "shared":
+                return PromotionReceipt(
+                    worker_id=worker_id,
+                    promoted=False,
+                    dry_run=dry_run,
+                    base_commit=record.base_commit,
+                    diff_gate_passed=True,
+                    rejection_reason=(
+                        "Shared read-only worker has no isolated worktree edits to promote."
+                    ),
+                    acceptance_spec_hash=record.acceptance_spec_hash,
+                    verification_round=record.verification_round,
+                )
 
             sandbox, baseline = self._resolve_sandbox_and_baseline(record)
             eff_scope = (
@@ -1066,6 +1107,10 @@ class WorkerOrchestrator:
     def budget_summary(self, thread_id: str) -> dict[str, Any] | None:
         with self._lock:
             run_id = self._thread_runs.get(thread_id)
+            if run_id is None:
+                run_id = self._find_persisted_run_id(thread_id)
+                if run_id is not None:
+                    self._thread_runs[thread_id] = run_id
         if run_id is None:
             return None
         try:
@@ -1084,10 +1129,19 @@ class WorkerOrchestrator:
         }
 
     def shutdown(self, *, wait: bool = True) -> None:
+        handles_to_cancel: list[tuple[ActiveTurnHandle, str]] = []
         with self._lock:
             self._closed = True
             active_copy = list(self._active.values())
-        for live in active_copy:
-            if live.timer is not None:
-                live.timer.cancel()
+            for live in active_copy:
+                live.cancel_requested = True
+                if not live.cancel_reason:
+                    live.cancel_reason = "WorkerOrchestrator shutting down"
+                if live.timer is not None:
+                    live.timer.cancel()
+                if live.handle is not None:
+                    handles_to_cancel.append((live.handle, live.cancel_reason))
+        for handle, reason in handles_to_cancel:
+            with suppress(Exception):
+                handle.cancel(reason=reason)
         self._pool.shutdown(wait=wait, cancel_futures=not wait)

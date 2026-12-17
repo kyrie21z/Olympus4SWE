@@ -1989,15 +1989,60 @@ class HermesToolkit:
             self._freshness_check()
 
         raw_spec = dict(arguments)
-        if "write_scope" not in raw_spec and self.default_scope_paths:
-            raw_spec["write_scope"] = list(self.default_scope_paths)
+        is_read_only = bool(raw_spec.get("read_only", False))
+        if self.default_workspace_mode == "spec_only" and not is_read_only:
+            err = (
+                "Error: workspace_mode is locked to 'spec_only'; "
+                "only read_only=true workers may be spawned."
+            )
+            self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+            return err
+
+        if not is_read_only and self.default_scope_paths:
+            if "write_scope" not in raw_spec:
+                raw_spec["write_scope"] = list(self.default_scope_paths)
+            elif self.default_scope_enforcement == "strict":
+                norm_req, scope_err = _normalize_scope_paths(
+                    raw_spec.get("write_scope"),
+                    workspace_root=self.workspace_root,
+                )
+                if scope_err is not None:
+                    err = f"Error: {scope_err}"
+                    self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+                    return err
+                if not norm_req:
+                    err = (
+                        "Error: caller locked strict write_scope to "
+                        f"{list(self.default_scope_paths)}; empty write_scope is forbidden."
+                    )
+                    self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+                    return err
+                outside = [
+                    p
+                    for p in norm_req
+                    if not scope_entry_within_bounds(p, self.default_scope_paths)
+                ]
+                if outside:
+                    err = (
+                        "Error: write_scope exceeds caller-locked strict scope "
+                        f"{list(self.default_scope_paths)}: {outside}."
+                    )
+                    self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+                    return err
+                raw_spec["write_scope"] = norm_req
+
+        if not is_read_only and self.default_scope_enforcement == "strict":
+            if raw_spec.get("strict_scope") is False:
+                err = (
+                    "Error: caller locked default_scope_enforcement='strict'; "
+                    "strict_scope=false is forbidden."
+                )
+                self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+                return err
+            raw_spec["strict_scope"] = True
+
         if "base_ref" not in raw_spec and self.default_base_ref:
             raw_spec["base_ref"] = self.default_base_ref
-        if (
-            "strict_scope" not in raw_spec
-            and self.default_scope_enforcement == "strict"
-        ):
-            raw_spec["strict_scope"] = True
 
         try:
             spec = WorkerSpec.model_validate(raw_spec)
@@ -2155,6 +2200,14 @@ class HermesToolkit:
         if self._freshness_check is not None:
             self._freshness_check()
 
+        if self.default_workspace_mode == "spec_only":
+            err = (
+                "Error: workspace_mode is locked to 'spec_only'; "
+                "promoting workspace edits is forbidden."
+            )
+            self._record_trace("promote_worker_changes", arguments, ok=False, summary=err)
+            return err
+
         worker_id = str(arguments.get("worker_id") or "").strip()
         if not worker_id:
             err = "Error: promote_worker_changes requires a non-empty 'worker_id'."
@@ -2165,6 +2218,37 @@ class HermesToolkit:
         forbidden_globs = arguments.get("forbidden_globs")
         strict_scope = arguments.get("strict_scope")
         dry_run = bool(arguments.get("dry_run", False))
+
+        if self.default_scope_enforcement == "strict":
+            if strict_scope is False:
+                err = (
+                    "Error: caller locked default_scope_enforcement='strict'; "
+                    "cannot relax strict_scope during promotion."
+                )
+                self._record_trace("promote_worker_changes", arguments, ok=False, summary=err)
+                return err
+            if isinstance(allowed_scope, list) and self.default_scope_paths:
+                norm_allowed, scope_err = _normalize_scope_paths(
+                    allowed_scope,
+                    workspace_root=self.workspace_root,
+                )
+                if scope_err is not None:
+                    err = f"Error: {scope_err}"
+                    self._record_trace("promote_worker_changes", arguments, ok=False, summary=err)
+                    return err
+                outside = [
+                    p
+                    for p in norm_allowed
+                    if not scope_entry_within_bounds(p, self.default_scope_paths)
+                ]
+                if not norm_allowed or outside:
+                    err = (
+                        "Error: allowed_write_scope exceeds caller-locked strict scope "
+                        f"{list(self.default_scope_paths)}: {outside}."
+                    )
+                    self._record_trace("promote_worker_changes", arguments, ok=False, summary=err)
+                    return err
+                allowed_scope = norm_allowed
         try:
             receipt = orchestrator.promote_worker_changes(
                 worker_id,

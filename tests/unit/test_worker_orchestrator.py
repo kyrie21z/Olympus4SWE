@@ -488,3 +488,203 @@ def test_auto_driver_fails_closed_when_no_external_driver_eligible(tmp_path: Pat
             )
     finally:
         orch.shutdown()
+
+
+def test_shared_isolation_blocks_writable_worker(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="read_only=True"):
+        WorkerSpec(
+            title="Unsafe shared write",
+            prompt="edit directly",
+            workspace_isolation="shared",
+            read_only=False,
+        )
+
+    driver = _FakeDriver(
+        lambda _req, _c: TurnOutcome(
+            completed=True, stop_reason="completed", final_content="ok", steps_taken=1
+        )
+    )
+    _repo, _store, orch = _make_orchestrator(tmp_path, driver)
+    try:
+        # Read-only shared worker is permitted and promote returns non-mutating receipt
+        w = orch.spawn_worker(
+            WorkerSpec(
+                title="Safe shared read",
+                prompt="inspect",
+                worker_role="explorer",
+                workspace_isolation="shared",
+                read_only=True,
+            ),
+            thread_id="thr-shared",
+        )
+        orch.check_workers(thread_id="thr-shared", wait=True, wait_for="all", wait_timeout_s=5.0)
+        receipt = orch.promote_worker_changes(w.worker_id, thread_id="thr-shared")
+        assert receipt.promoted is False
+        assert receipt.diff_gate_passed is True
+    finally:
+        orch.shutdown()
+
+
+def test_serial_multi_step_orchestration_sees_promoted_edits_and_repromotes(
+    tmp_path: Path,
+) -> None:
+    seen_step2_content: list[str] = []
+
+    def _step_fn(req: DriverTurnRequest, _c: threading.Event) -> TurnOutcome:
+        target = req.workspace_path / "src" / "a.py"
+        if "step1" in req.user_prompt:
+            target.write_text("VALUE = 10\n", encoding="utf-8")
+        else:
+            seen_step2_content.append(target.read_text(encoding="utf-8"))
+            target.write_text("VALUE = 20\n", encoding="utf-8")
+        return TurnOutcome(
+            completed=True,
+            stop_reason="completed",
+            final_content="ok",
+            steps_taken=1,
+            total_input_tokens=40,
+            total_output_tokens=20,
+            driver_name="fake_ext",
+        )
+
+    driver = _FakeDriver(_step_fn)
+    repo, _store, orch = _make_orchestrator(tmp_path, driver)
+    try:
+        w1 = orch.spawn_worker(
+            WorkerSpec(title="Step 1", prompt="step1", write_scope=["src/a.py"]),
+            thread_id="thr-serial",
+        )
+        orch.check_workers(thread_id="thr-serial", wait=True, wait_for="all", wait_timeout_s=5.0)
+        r1 = orch.promote_worker_changes(w1.worker_id, thread_id="thr-serial")
+        assert r1.promoted is True
+        assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "VALUE = 10\n"
+
+        # Step 2 starts without a git commit; must observe VALUE = 10 and promote cleanly
+        w2 = orch.spawn_worker(
+            WorkerSpec(title="Step 2", prompt="step2", write_scope=["src/a.py"]),
+            thread_id="thr-serial",
+        )
+        orch.check_workers(thread_id="thr-serial", wait=True, wait_for="all", wait_timeout_s=5.0)
+        assert seen_step2_content == ["VALUE = 10\n"]
+        r2 = orch.promote_worker_changes(w2.worker_id, thread_id="thr-serial")
+        assert r2.promoted is True
+        assert r2.conflict_paths == []
+        assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "VALUE = 20\n"
+    finally:
+        orch.shutdown()
+
+
+def test_parallel_budget_accounting_no_race_and_persists_across_restarts(
+    tmp_path: Path,
+) -> None:
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def _parallel_fn(req: DriverTurnRequest, _c: threading.Event) -> TurnOutcome:
+        barrier.wait()
+        return TurnOutcome(
+            completed=True,
+            stop_reason="completed",
+            final_content="ok",
+            steps_taken=1,
+            total_input_tokens=100,
+            total_output_tokens=50,
+            driver_name="fake_ext",
+        )
+
+    driver = _FakeDriver(_parallel_fn)
+    repo, store, orch = _make_orchestrator(
+        tmp_path,
+        driver,
+        config=WorkerOrchestratorConfig(
+            budget_policy=BudgetPolicy(max_llm_calls=2, max_total_tokens=10_000)
+        ),
+    )
+    try:
+        orch.spawn_worker(
+            WorkerSpec(title="P1", prompt="p1", write_scope=["src/a.py"]),
+            thread_id="thr-pbudget",
+        )
+        orch.spawn_worker(
+            WorkerSpec(title="P2", prompt="p2", write_scope=["src/b.py"]),
+            thread_id="thr-pbudget",
+        )
+        orch.check_workers(thread_id="thr-pbudget", wait=True, wait_for="all", wait_timeout_s=5.0)
+        summary = orch.budget_summary("thr-pbudget")
+        assert summary is not None
+        assert summary["llm_calls_used"] == 2
+        assert summary["total_tokens"] == 300
+    finally:
+        orch.shutdown()
+
+    # Reconstruct a fresh WorkerOrchestrator on the same SQLite store (simulating restart)
+    orch2 = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
+        driver_registry=DriverRegistry(drivers={"fake_ext": driver}),
+        config=WorkerOrchestratorConfig(
+            budget_policy=BudgetPolicy(max_llm_calls=2, max_total_tokens=10_000)
+        ),
+    )
+    try:
+        summary2 = orch2.budget_summary("thr-pbudget")
+        assert summary2 is not None
+        assert summary2["llm_calls_used"] == 2
+        assert summary2["total_tokens"] == 300
+        with pytest.raises(WorkerGuardrailError, match="budget exhausted"):
+            orch2.spawn_worker(
+                WorkerSpec(title="P3", prompt="p3", write_scope=["src/a.py"]),
+                thread_id="thr-pbudget",
+            )
+    finally:
+        orch2.shutdown()
+
+
+def test_shutdown_cancels_active_workers_and_slow_cancel_frees_slot(tmp_path: Path) -> None:
+    unblock_stubborn = threading.Event()
+
+    def _stubborn(req: DriverTurnRequest, cancelled: threading.Event) -> TurnOutcome:
+        if "stubborn" in req.user_prompt:
+            # Ignores handle.cancel briefly to simulate slow child exit
+            unblock_stubborn.wait(timeout=5.0)
+        else:
+            cancelled.wait(timeout=10.0)
+        return TurnOutcome(
+            completed=False,
+            stop_reason="cancelled",
+            final_content="",
+            steps_taken=1,
+            driver_name="fake_ext",
+        )
+
+    driver = _FakeDriver(_stubborn)
+    _repo, _store, orch = _make_orchestrator(
+        tmp_path,
+        driver,
+        config=WorkerOrchestratorConfig(max_concurrent_workers=1),
+    )
+    try:
+        w1 = orch.spawn_worker(
+            WorkerSpec(title="Stubborn", prompt="stubborn", write_scope=["src/a.py"]),
+            thread_id="thr-slot",
+        )
+        # Fast cancel timeout forces immediate slot eviction
+        cancelled = orch.cancel_worker(
+            w1.worker_id, thread_id="thr-slot", reason="force free", wait_s=0.05
+        )
+        assert cancelled.status == "cancelled"
+        assert orch.active_worker_ids(thread_id="thr-slot") == []
+
+        # Slot & write_scope must be immediately reusable
+        w2 = orch.spawn_worker(
+            WorkerSpec(title="Replacement", prompt="normal", write_scope=["src/a.py"]),
+            thread_id="thr-slot",
+        )
+        assert w2.status == "running"
+    finally:
+        unblock_stubborn.set()
+        # shutdown() must cancel w2 via handle.cancel rather than hanging forever
+        orch.shutdown(wait=True)

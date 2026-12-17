@@ -356,3 +356,160 @@ def test_hermes_escalation_cancels_active_workers_and_direct_agent_remains_compa
     finally:
         release.set()
         orch.shutdown()
+
+
+def test_hermes_spec_only_and_strict_scope_locks_cannot_be_bypassed_by_llm(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo_with_skill(repo)
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+    driver = _FakeDriver(
+        lambda _req, _c: TurnOutcome(
+            completed=True, stop_reason="completed", final_content="ok", steps_taken=1
+        )
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=state_dir,
+        execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
+        driver_registry=DriverRegistry(drivers={"fake_ext": driver}),
+    )
+
+    from olympus.session.hermes import HermesToolkit, load_workflow_catalog
+
+    try:
+        # 1. spec_only blocks writable worker spawn and promote
+        spec_tk = HermesToolkit(
+            store=store,
+            catalog=load_workflow_catalog(),
+            run_dispatcher=lambda _req: (_ for _ in ()).throw(AssertionError("unused")),
+            workspace_root=repo,
+            default_workspace_mode="spec_only",
+            thread_id="thr-spec",
+            worker_orchestrator=orch,
+        )
+        out_spawn = spec_tk.execute(
+            "spawn_worker",
+            {"title": "Mutate", "prompt": "edit hello", "write_scope": ["src/hello.py"]},
+        )
+        assert out_spawn.startswith("Error:")
+        assert "spec_only" in out_spawn
+
+        out_promo = spec_tk.execute("promote_worker_changes", {"worker_id": "wrk-any"})
+        assert out_promo.startswith("Error:")
+        assert "spec_only" in out_promo
+
+        # Read-only worker is still allowed under spec_only
+        out_ro = spec_tk.execute(
+            "spawn_worker",
+            {"title": "Inspect", "prompt": "read hello", "read_only": True},
+        )
+        assert not out_ro.startswith("Error:")
+        orch.check_workers(thread_id="thr-spec", wait=True, wait_for="all", wait_timeout_s=5.0)
+
+        # 2. Caller-locked strict scope blocks widening, empty write_scope, and strict_scope=False
+        strict_tk = HermesToolkit(
+            store=store,
+            catalog=load_workflow_catalog(),
+            run_dispatcher=lambda _req: (_ for _ in ()).throw(AssertionError("unused")),
+            workspace_root=repo,
+            default_scope_paths=("src/hello.py",),
+            default_scope_enforcement="strict",
+            thread_id="thr-strict",
+            worker_orchestrator=orch,
+        )
+        for bad_args in (
+            {"title": "Widen", "prompt": "edit", "write_scope": ["pyproject.toml"]},
+            {"title": "Empty", "prompt": "edit", "write_scope": []},
+            {
+                "title": "Relax",
+                "prompt": "edit",
+                "write_scope": ["src/hello.py"],
+                "strict_scope": False,
+            },
+        ):
+            res = strict_tk.execute("spawn_worker", bad_args)
+            assert res.startswith("Error:"), f"Expected guardrail error for {bad_args}, got {res}"
+
+        # Valid narrowed spawn succeeds with strict_scope forced True
+        ok_res = strict_tk.execute(
+            "spawn_worker",
+            {"title": "Scoped OK", "prompt": "edit hello", "write_scope": ["src/hello.py"]},
+        )
+        assert not ok_res.startswith("Error:")
+        wid = json.loads(ok_res)["worker_id"]
+        orch.check_workers(thread_id="thr-strict", wait=True, wait_for="all", wait_timeout_s=5.0)
+
+        # Promote cannot relax strict_scope or widen allowed_write_scope
+        assert strict_tk.execute(
+            "promote_worker_changes", {"worker_id": wid, "strict_scope": False}
+        ).startswith("Error:")
+        assert strict_tk.execute(
+            "promote_worker_changes",
+            {"worker_id": wid, "allowed_write_scope": ["pyproject.toml"]},
+        ).startswith("Error:")
+    finally:
+        orch.shutdown()
+
+
+def test_zeus_escalation_resume_bridge_preserves_orchestrator_tools(tmp_path: Path) -> None:
+    from olympus.core.contracts import ProjectRecord
+    from olympus.core.global_contracts import EscalationPacket, EscalationRuling
+    from olympus.session.zeus import ZeusConfig, build_default_escalation_resume_bridge
+
+    repo = tmp_path / "repo"
+    _init_repo_with_skill(repo)
+    state_dir = tmp_path / "state"
+    olympus_home = tmp_path / "olympus_home"
+    run_store = RunStore(state_dir / "olympus.db")
+    thread = run_store.get_or_create_hermes_thread(workspace_root=repo)
+
+    seen_tools: list[set[str]] = []
+
+    def _llm(_messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        seen_tools.append({t.name for t in tools})
+        return LLMResponse(
+            content="Resumed with orchestrator primitives intact.",
+            usage=UsageStats(input_tokens=10, output_tokens=10),
+        )
+
+    project = ProjectRecord(
+        slug="demo",
+        name="Demo",
+        root_path=str(repo),
+        state_dir=str(state_dir),
+        context_path=str(olympus_home / "projects" / "demo.md"),
+    )
+    packet = EscalationPacket(
+        escalation_id="esc-1",
+        delegation_id="del-1",
+        zeus_thread_id="zthr-1",
+        project_id=project.project_id,
+        hermes_thread_id=thread.thread_id,
+        category="decision",
+        risk_tier="high",
+        question_summary="Proceed with refactor?",
+        artifact_hash="",
+    )
+    ruling = EscalationRuling(
+        escalation_id=packet.escalation_id,
+        action="auto_resolve",
+        ruling_message="Yes, proceed.",
+    )
+    bridge = build_default_escalation_resume_bridge(
+        provider=_ScriptedProvider(_llm),
+        config=ZeusConfig(olympus_home=olympus_home, record_only=False),
+    )
+    res = bridge(project, packet, ruling)
+    assert res.outcome == "applied"
+    assert res.status == "completed"
+    assert seen_tools
+    assert {
+        "spawn_worker",
+        "check_workers",
+        "cancel_worker",
+        "promote_worker_changes",
+    }.issubset(seen_tools[0])

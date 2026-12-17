@@ -1997,6 +1997,15 @@ class WorkerSpec(StrictModel):
     acceptance_spec_hash: str | None = None
     verification_round: int = Field(default=0, ge=0)
 
+    @model_validator(mode="after")
+    def _validate_shared_isolation_read_only(self) -> WorkerSpec:
+        if self.workspace_isolation == "shared" and not self.read_only:
+            raise ValueError(
+                "workspace_isolation='shared' is only permitted when read_only=True; "
+                "writable workers must use 'worktree' isolation."
+            )
+        return self
+
 
 class PromotionReceipt(StrictModel):
     """Deterministic audit receipt produced by promote_worker_changes."""

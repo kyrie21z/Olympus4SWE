@@ -147,8 +147,8 @@ class TestPureCodeBuddyArmAndCommands:
     def test_arm_detection_and_effective_model(self, tmp_path: Path) -> None:
         bare = WorkflowArmSpec.parse(
             "pure_codebuddy=pure_codebuddy@deepseek-v4.1-flash",
-            default_provider="bailian_qianwen",
-            default_base_url="http://127.0.0.1:8788/p/bailian_qianwen/v1",
+            default_provider="control_gateway",
+            default_base_url="http://127.0.0.1:8788/v1",
         )
         assert bare.runner == PURE_CODEBUDDY_WORKFLOW
         assert bare.is_pure_codebuddy is True
@@ -165,8 +165,8 @@ class TestPureCodeBuddyArmAndCommands:
         olympus = WorkflowArmSpec(
             label="olympus",
             workflow="pstack_craft",
-            provider="bailian_qianwen",
-            model="qwen3.8-flash",
+            provider="control_gateway",
+            model="control-model-fast",
             stage_driver="codebuddy@deepseek-v4.1-flash",
             worker_driver="codebuddy@deepseek-v4.1-flash",
             reviewer_driver="codebuddy@deepseek-v4.1-flash",

@@ -1116,9 +1116,9 @@ class TestCliAndTier2Comparison:
                 "--model",
                 "deepseek-v4.1-flash",
                 "--provider",
-                "bailian_qianwen",
+                "control_gateway",
                 "--control-model",
-                "qwen3.8-flash",
+                "control-model-fast",
                 "--task",
                 target_slug,
                 "--dry-run",
@@ -1133,8 +1133,8 @@ class TestCliAndTier2Comparison:
         assert arms["pure_codebuddy"]["model"] == "deepseek-v4.1-flash"
         assert arms["pure_codebuddy"]["provider"] is None
         assert arms["olympus"]["workflow"] == "pstack_craft"
-        assert arms["olympus"]["provider"] == "bailian_qianwen"
-        assert arms["olympus"]["model"] == "qwen3.8-flash"
+        assert arms["olympus"]["provider"] == "control_gateway"
+        assert arms["olympus"]["model"] == "control-model-fast"
         assert arms["olympus"]["stage_driver"] == "codebuddy@deepseek-v4.1-flash"
         assert arms["olympus"]["worker_driver"] == "codebuddy@deepseek-v4.1-flash"
         assert arms["olympus"]["reviewer_driver"] == "codebuddy@deepseek-v4.1-flash"

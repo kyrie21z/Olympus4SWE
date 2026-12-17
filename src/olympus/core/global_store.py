@@ -1004,6 +1004,94 @@ class GlobalStore:
             assert row is not None
             return self._zeus_thread_from_row(row, self._thread_message_count(conn, thread_id))
 
+    def commit_zeus_digest_and_advance_generation(
+        self,
+        *,
+        thread_id: str,
+        expected_generation: int,
+        expected_max_seq: int,
+        trigger: ZeusDigestTrigger,
+        summary_markdown: str,
+        decisions: Sequence[str] = (),
+        project_highlights: Mapping[str, Sequence[str]] | None = None,
+        open_loops: Sequence[str] = (),
+        message_count: int = 0,
+        first_message_at: datetime | None = None,
+        last_message_at: datetime | None = None,
+        digest_id: str | None = None,
+    ) -> ZeusDigest | None:
+        """Atomically persist digest + advance generation iff generation & max seq match (CAS)."""
+        did = digest_id or new_id("zdig")
+        now = utc_now().isoformat()
+        clean_decisions = [str(x).strip() for x in decisions if str(x).strip()]
+        clean_loops = [str(x).strip() for x in open_loops if str(x).strip()]
+        clean_highlights: dict[str, list[str]] = {}
+        for slug, items in (project_highlights or {}).items():
+            clean_items = [str(x).strip() for x in items if str(x).strip()]
+            if clean_items:
+                clean_highlights[str(slug).strip()] = clean_items
+
+        with self._tx() as conn:
+            t_row = conn.execute(
+                "SELECT generation FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if t_row is None or int(t_row["generation"]) != int(expected_generation):
+                return None
+            existing_dig = conn.execute(
+                "SELECT 1 FROM zeus_digests WHERE thread_id = ? AND generation = ? LIMIT 1",
+                (thread_id, int(expected_generation)),
+            ).fetchone()
+            if existing_dig is not None:
+                return None
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM zeus_messages "
+                "WHERE thread_id = ? AND generation = ?",
+                (thread_id, int(expected_generation)),
+            ).fetchone()
+            if seq_row is None or int(seq_row["max_seq"]) != int(expected_max_seq):
+                return None
+
+            conn.execute(
+                """
+                INSERT INTO zeus_digests (
+                    digest_id, thread_id, generation, trigger, summary_markdown,
+                    decisions_json, project_highlights_json, open_loops_json,
+                    message_count, first_message_at, last_message_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did,
+                    thread_id,
+                    int(expected_generation),
+                    trigger,
+                    summary_markdown,
+                    json.dumps(clean_decisions, ensure_ascii=False),
+                    json.dumps(clean_highlights, ensure_ascii=False),
+                    json.dumps(clean_loops, ensure_ascii=False),
+                    max(0, int(message_count)),
+                    first_message_at.isoformat() if first_message_at is not None else None,
+                    last_message_at.isoformat() if last_message_at is not None else None,
+                    now,
+                ),
+            )
+            cursor = conn.execute(
+                """
+                UPDATE zeus_threads
+                SET generation = generation + 1, updated_at = ?
+                WHERE thread_id = ? AND generation = ?
+                """,
+                (now, thread_id, int(expected_generation)),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM zeus_digests WHERE digest_id = ?",
+                (did,),
+            ).fetchone()
+            assert row is not None
+            return self._zeus_digest_from_row(row)
+
     def append_zeus_message(
         self,
         *,

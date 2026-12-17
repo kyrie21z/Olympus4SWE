@@ -1068,6 +1068,17 @@ def test_right_project_qa_drawer_auto_pull_digest_divider_and_routing_settings(
         expect(page.locator("[data-settings-idle-minutes='15']")).to_have_attribute(
             "aria-checked", "true", timeout=10_000
         )
+
+        # Carbon P1-5 regression: disabling auto_pull_project_drawer prevents first-paint auto-open.
+        page.locator("#settings-auto-pull-drawer").click()
+        expect(page.locator("#settings-auto-pull-drawer")).to_have_attribute(
+            "aria-checked", "false", timeout=10_000
+        )
+        page.goto(f"{url}/")
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Add multi-scale augmentation on top of that baseline", timeout=10_000
+        )
+        expect(page.locator("#zeus-project-context-rail")).to_have_count(0)
         page.close()
     finally:
         _stop_server(ctx)

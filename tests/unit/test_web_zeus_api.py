@@ -1038,6 +1038,59 @@ def test_zeus_project_qa_aliases_runtime_config_and_distill_api(tmp_path: Path) 
     assert rt2.status_code == 200
     assert rt2.json()["config"]["router_provider"] is None
 
+    # Carbon P1-6 regression: explicit null clears router_model & concurrent PATCH never errors.
+    rt_set = client.patch(
+        "/api/zeus/runtime-config",
+        json={"router_provider": "mock", "router_model": "mock-fast"},
+    )
+    assert rt_set.json()["config"]["router_model"] == "mock-fast"
+    rt_null = client.patch("/api/zeus/runtime-config", json={"router_model": None})
+    assert rt_null.status_code == 200
+    assert rt_null.json()["config"]["router_model"] is None
+    assert rt_null.json()["config"]["router_provider"] == "mock"
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _patch_idle(mins: int) -> int:
+        return client.patch(
+            "/api/zeus/runtime-config", json={"idle_distill_minutes": mins}
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(_patch_idle, [15, 20, 30, 15, 20, 30]))
+    assert all(code == 200 for code in statuses)
+    client.patch(
+        "/api/zeus/runtime-config",
+        json={"clear_router": True, "idle_distill_minutes": 15},
+    )
+
+    # Carbon P1-2 regression: heterogeneous router_provider never inherits main base_url.
+    seen_provider_calls: list[tuple[str | None, str | None, str | None]] = []
+    orig_resolve = app.zeus_bridge._resolve_live_provider
+
+    def _spy_resolve(
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+    ) -> Any:
+        seen_provider_calls.append((provider, model, base_url))
+        return MockLLMProvider(model_name=model or "spy-model")
+
+    app.zeus_bridge._resolve_live_provider = _spy_resolve  # type: ignore[method-assign]
+    try:
+        app.zeus_bridge._build_zeus_service(
+            provider="openai",
+            model="gpt-4o",
+            base_url="http://127.0.0.1:11434/v1",
+            router_provider_name="anthropic",
+            router_model="claude-haiku",
+        )
+    finally:
+        app.zeus_bridge._resolve_live_provider = orig_resolve  # type: ignore[method-assign]
+    assert seen_provider_calls[0] == ("openai", "gpt-4o", "http://127.0.0.1:11434/v1")
+    assert seen_provider_calls[1] == ("anthropic", "claude-haiku", None)
+
     # 4. Manual distill API + thread detail digests projection.
     distill_resp = client.post(f"/api/zeus/threads/{tid}/distill")
     assert distill_resp.status_code == 200

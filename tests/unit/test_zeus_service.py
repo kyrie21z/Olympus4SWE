@@ -944,3 +944,46 @@ def test_two_stage_voice_project_routing_and_idle_auto_distill(tmp_path: Path) -
     assert "Previous Episode Distilled Keypoints" in sent_msgs[0].content
     assert "ShipReID baseline 74.2%" in sent_msgs[0].content
     assert proj_a.slug == "olympus4swe"
+
+    # 4. Carbon P1-1 regression: CAS rejects stale distiller when generation or max_seq moved.
+    stale_cas = setup_service.store.commit_zeus_digest_and_advance_generation(
+        thread_id=t1.thread.thread_id,
+        expected_generation=1,
+        expected_max_seq=0,  # stale max_seq (gen#1 already has messages)
+        trigger="idle_auto",
+        summary_markdown="Should be fenced.",
+        message_count=1,
+    )
+    assert stale_cas is None
+    assert setup_service.store.get_zeus_thread(t1.thread.thread_id).generation == 1
+
+    # 5. Carbon P1-4 regression: Stage 1 bind_project_context('global') overrides Stage 0 pre-bind.
+    global_events: list[tuple[str | None, str]] = []
+    svc_global = ZeusService(
+        provider=MockLLMProvider(
+            responses=[
+                _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_glob",
+                            name="bind_project_context",
+                            arguments={"project_ref": "global", "reason": "Cross-project note"},
+                        ),
+                    )
+                ),
+                _resp("Handled as cross-project turn."),
+            ]
+        ),
+        provisioner=setup_service.provisioner,
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    t_glob = svc_global.send_message(
+        "顺便提一下 shipreid 和整体工作习惯",
+        thread_id=t1.thread.thread_id,
+        on_project_bound=lambda p, src, _r: global_events.append((p.slug if p else None, src)),
+    )
+    assert t_glob.resolved_project_slug is None
+    assert t_glob.routing_source == "tool_bind_global"
+    assert t_glob.user_message.project_slug is None
+    assert t_glob.assistant_message.project_slug is None
+    assert global_events[-1] == (None, "tool_bind_global")

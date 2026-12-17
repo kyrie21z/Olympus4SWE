@@ -10,7 +10,9 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import os
 import re
+import tempfile
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -268,9 +270,11 @@ class ZeusWebBridge:
         self.supervisor = supervisor
         self._zeus_service_factory = zeus_service_factory
         self._lock = threading.Lock()
+        self._runtime_config_lock = threading.Lock()
         self._escalation_locks: dict[str, threading.Lock] = {}
         self._turns: dict[str, ZeusTurnStatus] = {}
         self._active_turn_by_thread: dict[str, str] = {}
+        self._distilling_threads: set[str] = set()
         self._version = 0
         self._worker_threads: set[threading.Thread] = set()
         self._sweeper_stop = threading.Event()
@@ -295,30 +299,50 @@ class ZeusWebBridge:
     def update_runtime_config(
         self, req: UpdateZeusRuntimeConfigRequest
     ) -> ZeusRuntimeConfigResponse:
-        current = self.get_runtime_config()
-        updates: dict[str, Any] = {}
-        if req.idle_distill_minutes is not None:
-            updates["idle_distill_minutes"] = int(req.idle_distill_minutes)
-        if req.auto_pull_project_drawer is not None:
-            updates["auto_pull_project_drawer"] = bool(req.auto_pull_project_drawer)
-        if req.clear_router:
-            updates["router_provider"] = None
-            updates["router_model"] = None
-        else:
-            if req.router_provider is not None:
-                cleaned_p = req.router_provider.strip()
-                updates["router_provider"] = cleaned_p or None
-            if req.router_model is not None:
-                cleaned_m = req.router_model.strip()
-                updates["router_model"] = cleaned_m or None
-        updated = current.model_copy(update=updates)
-        self.olympus_home.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.runtime_config_path.with_suffix(".json.tmp")
-        tmp_path.write_text(
-            json.dumps(updated.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        tmp_path.replace(self.runtime_config_path)
+        with self._runtime_config_lock:
+            current = self.get_runtime_config()
+            fields_set = req.model_fields_set
+            updates: dict[str, Any] = {}
+            if "idle_distill_minutes" in fields_set and req.idle_distill_minutes is not None:
+                updates["idle_distill_minutes"] = int(req.idle_distill_minutes)
+            if (
+                "auto_pull_project_drawer" in fields_set
+                and req.auto_pull_project_drawer is not None
+            ):
+                updates["auto_pull_project_drawer"] = bool(req.auto_pull_project_drawer)
+            if req.clear_router:
+                updates["router_provider"] = None
+                updates["router_model"] = None
+            else:
+                if "router_provider" in fields_set:
+                    cleaned_p = (req.router_provider or "").strip()
+                    updates["router_provider"] = cleaned_p or None
+                if "router_model" in fields_set:
+                    cleaned_m = (req.router_model or "").strip()
+                    updates["router_model"] = cleaned_m or None
+            updated = current.model_copy(update=updates)
+            self.olympus_home.mkdir(parents=True, exist_ok=True)
+            payload = (
+                json.dumps(updated.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n"
+            )
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.olympus_home,
+                    prefix=".zeus_runtime.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    fh.write(payload)
+                    tmp_path = Path(fh.name)
+                os.replace(tmp_path, self.runtime_config_path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink()
         self._bump_version()
         return ZeusRuntimeConfigResponse(config=updated)
 
@@ -368,34 +392,45 @@ class ZeusWebBridge:
         created: list[ZeusDigestView] = []
         zeus: ZeusService | None = None
         for thread in threads:
-            if self._active_turn_for_thread(thread.thread_id) is not None:
-                continue
-            latest_msg = store.get_latest_zeus_message(
-                thread.thread_id, generation=thread.generation
-            )
-            if latest_msg is None:
-                continue
-            if store.find_zeus_digest(thread.thread_id, thread.generation) is not None:
-                continue
-            if zeus is None:
-                zeus = self._build_zeus_service(
-                    control_plane=True,
-                    router_provider_name=cfg.router_provider,
-                    router_model=cfg.router_model,
-                    idle_distill_minutes=cfg.idle_distill_minutes,
+            with self._lock:
+                active_tid = self._active_turn_by_thread.get(thread.thread_id)
+                active_t = self._turns.get(active_tid) if active_tid else None
+                if (
+                    (active_t is not None and active_t.status == "running")
+                    or thread.thread_id in self._distilling_threads
+                ):
+                    continue
+                self._distilling_threads.add(thread.thread_id)
+            try:
+                latest_msg = store.get_latest_zeus_message(
+                    thread.thread_id, generation=thread.generation
                 )
-            effective_use_llm = use_llm and not isinstance(
-                zeus.router_provider or zeus.provider, MockLLMProvider
-            )
-            digest = zeus.distill_if_idle(
-                thread_id=thread.thread_id,
-                idle_minutes=cfg.idle_distill_minutes,
-                trigger="idle_auto",
-                now=now,
-                use_llm=effective_use_llm,
-            )
-            if digest is not None:
-                created.append(self._project_digest(digest))
+                if latest_msg is None:
+                    continue
+                if store.find_zeus_digest(thread.thread_id, thread.generation) is not None:
+                    continue
+                if zeus is None:
+                    zeus = self._build_zeus_service(
+                        control_plane=True,
+                        router_provider_name=cfg.router_provider,
+                        router_model=cfg.router_model,
+                        idle_distill_minutes=cfg.idle_distill_minutes,
+                    )
+                effective_use_llm = use_llm and not isinstance(
+                    zeus.router_provider or zeus.provider, MockLLMProvider
+                )
+                digest = zeus.distill_if_idle(
+                    thread_id=thread.thread_id,
+                    idle_minutes=cfg.idle_distill_minutes,
+                    trigger="idle_auto",
+                    now=now,
+                    use_llm=effective_use_llm,
+                )
+                if digest is not None:
+                    created.append(self._project_digest(digest))
+            finally:
+                with self._lock:
+                    self._distilling_threads.discard(thread.thread_id)
         if created:
             self._bump_version()
         return created
@@ -520,11 +555,18 @@ class ZeusWebBridge:
 
         router_llm: LLMProvider | None = None
         if eff_router_provider or eff_router_model:
+            # Never leak main provider's custom base_url (e.g., local proxy/vLLM) to a
+            # heterogeneous router_provider whose API key comes from its own env var.
+            same_vendor = eff_router_provider is None or (
+                provider is not None
+                and eff_router_provider.strip().lower() == provider.strip().lower()
+            )
+            router_base_url = base_url if same_vendor else None
             with contextlib.suppress(Exception):
                 router_llm = self._resolve_live_provider(
                     provider=eff_router_provider,
                     model=eff_router_model,
-                    base_url=base_url,
+                    base_url=router_base_url,
                 )
 
         return ZeusService(
@@ -954,7 +996,9 @@ class ZeusWebBridge:
             for e in self._readonly_store().list_escalations(zeus_thread_id=thread_id)
         }
 
-        def _handle_project_bound(proj: ProjectRecord, source: str, reason: str) -> None:
+        def _handle_project_bound(
+            proj: ProjectRecord | None, source: str, reason: str
+        ) -> None:
             now_str = utc_now().isoformat()
             with self._lock:
                 cur = self._turns.get(turn_id)
@@ -963,8 +1007,8 @@ class ZeusWebBridge:
                 self._turns[turn_id] = cur.model_copy(
                     update={
                         "updated_at": now_str,
-                        "resolved_project_id": proj.project_id,
-                        "resolved_project_slug": proj.slug,
+                        "resolved_project_id": proj.project_id if proj is not None else None,
+                        "resolved_project_slug": proj.slug if proj is not None else None,
                         "routing_source": source,
                         "routing_reason": reason or None,
                     }
@@ -1007,14 +1051,10 @@ class ZeusWebBridge:
                         "assistant_message_id": result.assistant_message.message_id,
                         "delegation_ids": delegation_ids,
                         "escalation_ids": escalation_ids,
-                        "resolved_project_id": (
-                            result.resolved_project_id or cur.resolved_project_id
-                        ),
-                        "resolved_project_slug": (
-                            result.resolved_project_slug or cur.resolved_project_slug
-                        ),
-                        "routing_source": result.routing_source or cur.routing_source,
-                        "routing_reason": result.routing_reason or cur.routing_reason,
+                        "resolved_project_id": result.resolved_project_id,
+                        "resolved_project_slug": result.resolved_project_slug,
+                        "routing_source": result.routing_source,
+                        "routing_reason": result.routing_reason,
                     }
                 )
                 if self._active_turn_by_thread.get(thread_id) == turn_id:
@@ -1151,40 +1191,49 @@ class ZeusWebBridge:
         current = store.find_zeus_thread(thread_id)
         if current is None:
             raise NotFoundError(f"Zeus thread '{thread_id}' not found")
-        if self._active_turn_for_thread(thread_id) is not None:
-            raise ConcurrencyConflictError(
-                f"Zeus thread '{thread_id}' has an active turn; wait before distilling."
+        with self._lock:
+            active_tid = self._active_turn_by_thread.get(thread_id)
+            active_t = self._turns.get(active_tid) if active_tid else None
+            if (
+                (active_t is not None and active_t.status == "running")
+                or thread_id in self._distilling_threads
+            ):
+                raise ConcurrencyConflictError(
+                    f"Zeus thread '{thread_id}' is busy with an active turn or distillation."
+                )
+            self._distilling_threads.add(thread_id)
+        try:
+            cfg = self.get_runtime_config()
+            zeus = self._build_zeus_service(
+                control_plane=True,
+                router_provider_name=cfg.router_provider,
+                router_model=cfg.router_model,
+                idle_distill_minutes=cfg.idle_distill_minutes,
             )
-        cfg = self.get_runtime_config()
-        zeus = self._build_zeus_service(
-            control_plane=True,
-            router_provider_name=cfg.router_provider,
-            router_model=cfg.router_model,
-            idle_distill_minutes=cfg.idle_distill_minutes,
-        )
-        # Use LLM distillation only if a live provider (not MockLLMProvider) is configured;
-        # otherwise fall back cleanly to deterministic structured distillation.
-        has_live = not isinstance(zeus.router_provider or zeus.provider, MockLLMProvider)
-        digest = zeus.distill_generation(
-            thread_id=thread_id,
-            trigger="manual_handoff",
-            use_llm=has_live,
-        )
-        refreshed = self._readonly_store().get_zeus_thread(thread_id)
-        pending_count = sum(
-            1
-            for e in self._readonly_store().list_escalations(zeus_thread_id=thread_id)
-            if e.scope == "user_inbox" and e.status == "awaiting_user"
-        )
-        if digest is not None:
-            self._bump_version()
-        return ZeusDigestResponse(
-            digest=self._project_digest(digest) if digest is not None else None,
-            thread=self._project_thread_summary(
-                refreshed,
-                pending_escalation_count=pending_count,
-            ),
-        )
+            has_live = not isinstance(zeus.router_provider or zeus.provider, MockLLMProvider)
+            digest = zeus.distill_generation(
+                thread_id=thread_id,
+                trigger="manual_handoff",
+                use_llm=has_live,
+            )
+            refreshed = self._readonly_store().get_zeus_thread(thread_id)
+            pending_count = sum(
+                1
+                for e in self._readonly_store().list_escalations(zeus_thread_id=thread_id)
+                if e.scope == "user_inbox" and e.status == "awaiting_user"
+            )
+            if digest is not None:
+                self._bump_version()
+            return ZeusDigestResponse(
+                digest=self._project_digest(digest) if digest is not None else None,
+                thread=self._project_thread_summary(
+                    refreshed,
+                    pending_escalation_count=pending_count,
+                ),
+            )
+        finally:
+            with self._lock:
+                self._distilling_threads.discard(thread_id)
 
     def get_engine_status(self) -> ZeusEngineStatusResponse:
         runs = self.run_store.list_runs(limit=None, include_archived=True)

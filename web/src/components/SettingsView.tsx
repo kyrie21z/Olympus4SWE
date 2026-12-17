@@ -891,7 +891,10 @@ export function SettingsView({
                     onClick={() =>
                       void patchRuntime({
                         router_provider: provider.id,
-                        router_model: routerModelDraft.trim() || provider.defaultModel || null,
+                        router_model:
+                          provider.id === runtimeCfg.router_provider
+                            ? routerModelDraft.trim() || provider.defaultModel || null
+                            : provider.defaultModel || null,
                       })
                     }
                   >

@@ -390,10 +390,12 @@ export function ZeusShell({
     autoPulled?: boolean;
   } | null>(null);
   const [projectRailRefresh, setProjectRailRefresh] = useState(0);
-  const [autoPullDrawer, setAutoPullDrawer] = useState(true);
+  const [autoPullDrawer, setAutoPullDrawer] = useState<boolean | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [expandedDigests, setExpandedDigests] = useState<Record<string, boolean>>({});
-  const lastAutoPullKeyRef = useRef<string | null>(null);
+  const seenAutoPullKeysRef = useRef<Set<string>>(new Set());
+  const activeAutoPullTurnRef = useRef<{ turnId: string; slug: string } | null>(null);
+  const pendingFocusMessageIdRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
 
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -584,7 +586,10 @@ export function ZeusShell({
         })
         .join(";");
       const turnsPart = next.active_turns
-        .map((turn) => `${turn.thread_id}:${turn.turn_id}:${turn.status}`)
+        .map(
+          (turn) =>
+            `${turn.thread_id}:${turn.turn_id}:${turn.status}:${turn.resolved_project_slug ?? ""}:${turn.updated_at}`,
+        )
         .join(",");
       const escPart = next.pending_escalations
         .map((esc) => `${esc.escalation_id}:${esc.status}:${esc.updated_at}`)
@@ -618,6 +623,11 @@ export function ZeusShell({
               lastSubmittedRef.current = null;
             }
             void loadChapters(refreshIds, pollThreadId);
+          } else if (
+            res.turn.updated_at !== localTurn.updated_at ||
+            res.turn.resolved_project_slug !== localTurn.resolved_project_slug
+          ) {
+            setTrackedTurn(res.turn);
           }
         })
         .catch(() => {});
@@ -632,12 +642,26 @@ export function ZeusShell({
   const activeDetail = targetThreadId ? chaptersById[targetThreadId] ?? null : null;
 
   const activeTurn: ZeusTurnStatus | null = useMemo(() => {
-    if (activeDetail?.active_turn) return activeDetail.active_turn;
+    const candidates: ZeusTurnStatus[] = [];
+    if (activeDetail?.active_turn) candidates.push(activeDetail.active_turn);
     if (targetThreadId && snapshot?.active_turns) {
       const found = snapshot.active_turns.find((turn) => turn.thread_id === targetThreadId);
-      if (found) return found;
+      if (found) candidates.push(found);
     }
-    return localTurn;
+    if (localTurn && (!targetThreadId || localTurn.thread_id === targetThreadId)) {
+      candidates.push(localTurn);
+    }
+    if (candidates.length === 0) return null;
+    return candidates.reduce((best, cur) => {
+      if (cur.turn_id !== best.turn_id) {
+        return cur.created_at.localeCompare(best.created_at) >= 0 ? cur : best;
+      }
+      const timeCmp = cur.updated_at.localeCompare(best.updated_at);
+      if (timeCmp > 0) return cur;
+      if (timeCmp < 0) return best;
+      if (cur.resolved_project_slug && !best.resolved_project_slug) return cur;
+      return best;
+    });
   }, [activeDetail?.active_turn, targetThreadId, snapshot?.active_turns, localTurn]);
 
   const isTurnRunning = activeTurn?.status === "running" || sending;
@@ -669,7 +693,9 @@ export function ZeusShell({
           setAutoPullDrawer(Boolean(res.config.auto_pull_project_drawer));
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setAutoPullDrawer(true);
+      });
     return () => {
       active = false;
       if (highlightTimerRef.current !== null) {
@@ -690,19 +716,33 @@ export function ZeusShell({
     [],
   );
 
-  const handleFocusRailMessage = useCallback((messageId: string) => {
+  const highlightMessageInDom = useCallback((messageId: string): boolean => {
+    const targetEl = document.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+    if (!(targetEl instanceof HTMLElement)) return false;
     setHighlightedMessageId(messageId);
     if (highlightTimerRef.current !== null) {
       window.clearTimeout(highlightTimerRef.current);
     }
-    const targetEl = document.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
-    if (targetEl instanceof HTMLElement) {
-      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
+    targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
     highlightTimerRef.current = window.setTimeout(() => {
       setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
     }, 2200);
+    return true;
   }, []);
+
+  const handleFocusRailMessage = useCallback(
+    (messageId: string, msgThreadId?: string) => {
+      if (highlightMessageInDom(messageId)) {
+        pendingFocusMessageIdRef.current = null;
+        return;
+      }
+      if (msgThreadId) {
+        pendingFocusMessageIdRef.current = messageId;
+        onNavigate({ kind: "zeus", threadId: msgThreadId });
+      }
+    },
+    [highlightMessageInDom, onNavigate],
+  );
 
   const allChronologicalMessages = useMemo(() => {
     const collected: ZeusMessageView[] = [];
@@ -713,6 +753,31 @@ export function ZeusShell({
     }
     return collected;
   }, [renderedChapters]);
+
+  // Complete deferred scroll/highlight once a cross-chapter focus navigation finishes loading
+  useEffect(() => {
+    const pendingId = pendingFocusMessageIdRef.current;
+    if (!pendingId) return;
+    if (highlightMessageInDom(pendingId)) {
+      pendingFocusMessageIdRef.current = null;
+    }
+  }, [allChronologicalMessages, highlightMessageInDom]);
+
+  const handleCloseProjectRail = useCallback(() => {
+    const closedSlug = projectRailSlug;
+    if (closedSlug) {
+      if (activeTurn?.turn_id) {
+        seenAutoPullKeysRef.current.add(`turn:${activeTurn.turn_id}:${closedSlug}`);
+        activeAutoPullTurnRef.current = { turnId: activeTurn.turn_id, slug: closedSlug };
+      }
+      for (const msg of allChronologicalMessages.slice(-2)) {
+        if (msg.project_slug === closedSlug) {
+          seenAutoPullKeysRef.current.add(`msg:${msg.message_id}:${closedSlug}`);
+        }
+      }
+    }
+    setProjectRailSlug(null);
+  }, [projectRailSlug, activeTurn?.turn_id, allChronologicalMessages]);
 
   const isProjectContextBuried = useCallback(
     (slug: string, currentTurnMsgIds: Set<string> = new Set()): boolean => {
@@ -750,13 +815,14 @@ export function ZeusShell({
 
   // Auto-pull right Project Q&A Drawer mid-turn as soon as Step-0 Router or Step-1 Tool binds project
   useEffect(() => {
-    if (activeMode !== "zeus" || !autoPullDrawer) return;
+    if (activeMode !== "zeus" || autoPullDrawer !== true) return;
     const resolvedSlug = activeTurn?.resolved_project_slug;
     if (!resolvedSlug || !activeTurn?.turn_id) return;
     const key = `turn:${activeTurn.turn_id}:${resolvedSlug}`;
-    if (lastAutoPullKeyRef.current === key) return;
+    if (seenAutoPullKeysRef.current.has(key)) return;
     if (isProjectContextBuried(resolvedSlug)) {
-      lastAutoPullKeyRef.current = key;
+      seenAutoPullKeysRef.current.add(key);
+      activeAutoPullTurnRef.current = { turnId: activeTurn.turn_id, slug: resolvedSlug };
       openProjectRail(resolvedSlug, {
         source: activeTurn.routing_source,
         reason: activeTurn.routing_reason,
@@ -776,24 +842,41 @@ export function ZeusShell({
 
   // Also auto-pull right Project Q&A Drawer when a completed/loaded latest turn reveals buried context
   useEffect(() => {
-    if (activeMode !== "zeus" || !autoPullDrawer) return;
+    if (activeMode !== "zeus" || autoPullDrawer !== true) return;
     if (allChronologicalMessages.length === 0) return;
     const latest = allChronologicalMessages[allChronologicalMessages.length - 1];
     const slug = latest.project_slug;
     if (!slug) return;
     const key = `msg:${latest.message_id}:${slug}`;
-    if (lastAutoPullKeyRef.current === key) return;
+    if (seenAutoPullKeysRef.current.has(key)) return;
+
     const currentTurnIds = new Set<string>([latest.message_id]);
+    const relatedKeys = [key];
     if (
       latest.role === "assistant" &&
       allChronologicalMessages.length >= 2 &&
       allChronologicalMessages[allChronologicalMessages.length - 2].role === "user" &&
       allChronologicalMessages[allChronologicalMessages.length - 2].project_slug === slug
     ) {
-      currentTurnIds.add(allChronologicalMessages[allChronologicalMessages.length - 2].message_id);
+      const pairUser = allChronologicalMessages[allChronologicalMessages.length - 2];
+      currentTurnIds.add(pairUser.message_id);
+      relatedKeys.push(`msg:${pairUser.message_id}:${slug}`);
     }
+    // If this turn was already auto-pulled (or dismissed) mid-turn by Hook 1, don't reopen or wipe reason.
+    if (
+      activeAutoPullTurnRef.current?.slug === slug &&
+      (activeTurn?.status === "running" ||
+        relatedKeys.some((k) => seenAutoPullKeysRef.current.has(k)))
+    ) {
+      for (const k of relatedKeys) seenAutoPullKeysRef.current.add(k);
+      if (activeTurn?.status !== "running") {
+        activeAutoPullTurnRef.current = null;
+      }
+      return;
+    }
+
     if (isProjectContextBuried(slug, currentTurnIds)) {
-      lastAutoPullKeyRef.current = key;
+      for (const k of relatedKeys) seenAutoPullKeysRef.current.add(k);
       openProjectRail(slug, {
         source: "message_attribution",
         reason: null,
@@ -804,6 +887,7 @@ export function ZeusShell({
     activeMode,
     autoPullDrawer,
     allChronologicalMessages,
+    activeTurn?.status,
     isProjectContextBuried,
     openProjectRail,
   ]);
@@ -2234,7 +2318,7 @@ export function ZeusShell({
               routingReason={projectRailMeta?.reason}
               autoPulled={projectRailMeta?.autoPulled}
               refreshKey={projectRailRefresh}
-              onClose={() => setProjectRailSlug(null)}
+              onClose={handleCloseProjectRail}
               onFocusMessage={handleFocusRailMessage}
               onOpenRuns={(slug) => onNavigate({ kind: "runs", projectSlug: slug })}
               onContinueProject={(slug) => insertProjectMention(slug)}

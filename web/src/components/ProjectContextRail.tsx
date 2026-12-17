@@ -13,7 +13,7 @@ import {
   Tag,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   getZeusProjectMessages,
@@ -34,6 +34,7 @@ interface QAPair {
   createdAt: string;
   generation: number;
   anchorMessageId: string;
+  threadId: string;
 }
 
 function groupMessagesIntoQA(messages: ZeusMessageView[]): QAPair[] {
@@ -50,6 +51,7 @@ function groupMessagesIntoQA(messages: ZeusMessageView[]): QAPair[] {
         createdAt: cur.created_at,
         generation: cur.generation ?? 0,
         anchorMessageId: cur.message_id,
+        threadId: cur.thread_id,
       });
       idx += 2;
       continue;
@@ -61,6 +63,7 @@ function groupMessagesIntoQA(messages: ZeusMessageView[]): QAPair[] {
       createdAt: cur.created_at,
       generation: cur.generation ?? 0,
       anchorMessageId: cur.message_id,
+      threadId: cur.thread_id,
     });
     idx += 1;
   }
@@ -84,7 +87,7 @@ export interface ProjectContextRailProps {
   autoPulled?: boolean;
   refreshKey?: number;
   onClose: () => void;
-  onFocusMessage: (messageId: string) => void;
+  onFocusMessage: (messageId: string, threadId?: string) => void;
   onOpenRuns: (projectSlug: string) => void;
   onContinueProject: (projectSlug: string) => void;
   onAliasesUpdated?: () => void;
@@ -110,18 +113,36 @@ export function ProjectContextRail({
   const [aliasDraft, setAliasDraft] = useState("");
   const [savingAliases, setSavingAliases] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const editingAliasesRef = useRef(false);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    editingAliasesRef.current = editingAliases;
+  }, [editingAliases]);
+
+  useEffect(() => {
+    setEditingAliases(false);
+    setData(null);
+  }, [projectSlug]);
 
   const loadData = useCallback(async () => {
+    const reqSeq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await getZeusProjectMessages(projectSlug, 50);
+      if (reqSeq !== reqSeqRef.current) return;
       setData(res);
-      setAliasDraft((res.project.aliases ?? []).join(", "));
+      if (!editingAliasesRef.current) {
+        setAliasDraft((res.project.aliases ?? []).join(", "));
+      }
     } catch (err) {
+      if (reqSeq !== reqSeqRef.current) return;
       setError(err instanceof Error ? err.message : t("加载同项目历史问答失败"));
     } finally {
-      setLoading(false);
+      if (reqSeq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [projectSlug, t]);
 
@@ -318,7 +339,7 @@ export function ProjectContextRail({
                   key={pair.key}
                   type="button"
                   data-rail-qa-anchor={pair.anchorMessageId}
-                  onClick={() => onFocusMessage(pair.anchorMessageId)}
+                  onClick={() => onFocusMessage(pair.anchorMessageId, pair.threadId)}
                   className={cn(
                     "group flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition-colors",
                     isLatest

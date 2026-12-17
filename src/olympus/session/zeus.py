@@ -248,7 +248,7 @@ class ZeusHandoffResult(StrictModel):
     summary: str
 
 
-ProjectBoundCallback = Callable[[ProjectRecord, str, str], None]
+ProjectBoundCallback = Callable[[ProjectRecord | None, str, str], None]
 
 _MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 
@@ -1502,6 +1502,9 @@ class ZeusToolkit:
                 project_id=None,
                 project_slug=None,
             )
+            if self._on_project_bound is not None:
+                with contextlib.suppress(Exception):
+                    self._on_project_bound(None, self.routing_source, self.routing_reason)
             return {"ok": True, "scope": "global", "summary": "Bound turn to global scope."}
 
         proj = self._service.resolve_project_ref(ref)
@@ -3633,12 +3636,17 @@ class ZeusService:
             else:
                 reply_text = f"Zeus stopped ({outcome.stop_reason}) without a response."
 
-        # End-of-turn deterministic backfill: if project attribution was not yet bound but all
-        # project delegations in this turn point to a single registered project, stamp both turns.
+        # End-of-turn deterministic backfill: if project attribution was not yet bound (and not
+        # explicitly marked global by bind_project_context) and all delegations point to one
+        # registered project, stamp both user and assistant messages.
         final_project = toolkit.bound_project
         final_source = toolkit.routing_source
         final_reason = toolkit.routing_reason
-        if final_project is None and toolkit.delegations:
+        if (
+            final_project is None
+            and final_source != "tool_bind_global"
+            and toolkit.delegations
+        ):
             del_project_ids = {d.project_id for d in toolkit.delegations if d.project_id}
             if len(del_project_ids) == 1:
                 only_pid = next(iter(del_project_ids))
@@ -3661,6 +3669,10 @@ class ZeusService:
                 project_id=final_project.project_id,
                 project_slug=final_project.slug,
             )
+        elif final_project is None and (
+            user_msg.project_id is not None or user_msg.project_slug is not None
+        ):
+            user_msg = user_msg.model_copy(update={"project_id": None, "project_slug": None})
 
         # Fail-closed orphan guard: if Zeus exited its turn leaving a turn-created escalation
         # unresolved in open/zeus_internal, atomically promote it to user_inbox so it never gets
@@ -4046,9 +4058,11 @@ class ZeusService:
             )
 
         summary_md, decisions, project_highlights, open_loops = distilled
-        digest = self.store.record_zeus_digest(
+        expected_max_seq = gen_messages[-1].seq
+        digest = self.store.commit_zeus_digest_and_advance_generation(
             thread_id=thread.thread_id,
-            generation=gen,
+            expected_generation=gen,
+            expected_max_seq=expected_max_seq,
             trigger=trigger,
             summary_markdown=summary_md,
             decisions=decisions,
@@ -4058,9 +4072,10 @@ class ZeusService:
             first_message_at=gen_messages[0].created_at,
             last_message_at=gen_messages[-1].created_at,
         )
+        if digest is None:
+            return None
         with contextlib.suppress(GlobalContextError, OSError):
             self.context_store.write_handoff(summary_md, mode="replace")
-        self.store.increment_zeus_generation(thread.thread_id)
         return digest
 
     def distill_if_idle(

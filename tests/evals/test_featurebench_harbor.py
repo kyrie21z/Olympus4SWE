@@ -19,6 +19,7 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     parse_reward_text,
 )
 from tests.evals.benchmarks.featurebench_harbor import (
+    DEFAULT_TIER2_MANIFEST_PATH,
     FeatureBenchInstance,
     FeatureBenchRepoSettings,
     export_featurebench_harbor,
@@ -26,11 +27,14 @@ from tests.evals.benchmarks.featurebench_harbor import (
     fetch_featurebench_split,
     is_deletion_test_patch,
     load_featurebench_file,
+    load_featurebench_manifest,
     main,
     materialize_featurebench_task,
     parse_featurebench_record,
     run_materialized_verifier,
+    verify_featurebench_slice_matches_manifest,
 )
+from tests.evals.benchmarks.tier2_eval import main as tier2_main
 
 
 def _sample_record(
@@ -562,3 +566,94 @@ class TestExportAndCli:
         assert summary.tasks_written == 1
         assert summary.skipped_lv2 == 0
         assert summary.task_dirs[0].name == featurebench_task_slug("demo__b.2.lv1")
+
+
+class TestTier2FrozenManifest:
+    def test_frozen_featurebench_tier2_manifest_integrity(self) -> None:
+        manifest = load_featurebench_manifest(DEFAULT_TIER2_MANIFEST_PATH)
+        assert manifest.schema_version == "olympus.tier2_manifest.v1"
+        assert manifest.benchmark == "featurebench"
+        assert manifest.slice_id == "featurebench_tier2_v1"
+        assert manifest.dataset == "LiberCoders/FeatureBench"
+        assert manifest.split == "lite"
+        assert len(manifest.tasks) == 12
+
+        repos = {entry.repo for entry in manifest.tasks}
+        assert len(repos) == 12
+        assert "linkedin/Liger-Kernel" not in repos
+        difficulties = {entry.difficulty for entry in manifest.tasks}
+        assert difficulties == {"compact", "medium", "hard"}
+        for entry in manifest.tasks:
+            assert entry.level == 1
+            assert len(entry.base_commit) == 40
+            assert entry.task_slug == featurebench_task_slug(entry.instance_id)
+
+    def test_manifest_slice_verification_and_cli_dry_run(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        manifest = load_featurebench_manifest(DEFAULT_TIER2_MANIFEST_PATH)
+        first = manifest.tasks[0]
+        rec = parse_featurebench_record(
+            _sample_record(
+                instance_id=first.instance_id,
+                repo=first.repo,
+                base_commit=first.base_commit,
+                image_name=first.image_name,
+            )
+        )
+        matched = verify_featurebench_slice_matches_manifest([rec], manifest, strict=False)
+        assert len(matched) == 1
+
+        with pytest.raises(ValueError, match="missing 11 manifest task"):
+            verify_featurebench_slice_matches_manifest([rec], manifest, strict=True)
+
+        bad_img = parse_featurebench_record(
+            _sample_record(
+                instance_id=first.instance_id,
+                repo=first.repo,
+                base_commit=first.base_commit,
+                image_name="ghcr.io/wrong/image:v0",
+            )
+        )
+        with pytest.raises(ValueError, match="image_name"):
+            verify_featurebench_slice_matches_manifest([bad_img], manifest, strict=False)
+
+        rc = main(["--tier2-slice", "--dry-run"])
+        assert rc == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["dry_run"] is True
+        assert plan["slice_id"] == "featurebench_tier2_v1"
+        assert plan["task_count"] == 12
+
+        rc_t2 = tier2_main(["--suite", "featurebench", "--dry-run"])
+        assert rc_t2 == 0
+        t2_plan = json.loads(capsys.readouterr().out)
+        assert t2_plan["suites"][0]["task_count"] == 12
+        assert [arm["label"] for arm in t2_plan["arms"]] == ["pure_pi", "olympus"]
+
+    def test_verifier_emits_structured_benchmark_metrics(self, tmp_path: Path) -> None:
+        repo_dir, test_patch = _create_temp_featurebench_repo(
+            tmp_path,
+            impl_source=(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n"
+            ),
+        )
+        inst = parse_featurebench_record(_sample_record(test_patch=test_patch))
+        task_dir = materialize_featurebench_task(inst, tmp_path / "fb_task")
+        reward_file = tmp_path / "reward.txt"
+        result_file = tmp_path / "result.json"
+        proc = run_materialized_verifier(
+            task_dir,
+            repo_dir=repo_dir,
+            reward_file=reward_file,
+            result_file=result_file,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "OLYMPUS_BENCHMARK_METRICS=" in proc.stdout
+        payload = json.loads(result_file.read_text(encoding="utf-8"))
+        assert payload["metrics"]["benchmark"] == "featurebench"
+        assert payload["metrics"]["resolved"] is True
+        assert payload["metrics"]["fix_rate"] == 1.0
+        assert payload["metrics"]["f2p_pass_rate"] == 1.0
+        assert payload["metrics"]["p2p_pass_rate"] == 1.0

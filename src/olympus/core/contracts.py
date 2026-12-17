@@ -1951,3 +1951,107 @@ class ProjectProvisionResult(StrictModel):
     created_initial_commit: bool = False
     created_context_file: bool = False
     already_registered: bool = False
+
+
+WorkerRole = Literal["builder", "explorer", "verifier"]
+WorkerStatus = Literal[
+    "queued",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+    "timed_out",
+]
+WorkerIsolationMode = Literal["worktree", "shared"]
+ProjectSkillSource = Literal["olympus", "claude", "agents", "root_doc", "nyx"]
+
+
+class ProjectSkillEntry(StrictModel):
+    """Lightweight L0 index entry for a discovered project Markdown skill/playbook."""
+
+    name: str = Field(min_length=1)
+    display_path: str = Field(min_length=1)
+    abs_path: str = Field(min_length=1)
+    source: ProjectSkillSource
+    summary: str = ""
+    triggers: list[str] = Field(default_factory=list)
+
+
+class WorkerSpec(StrictModel):
+    """Typed spawn request for an external AgentDriver worker managed by Hermes."""
+
+    title: str = Field(min_length=1)
+    prompt: str = Field(min_length=1)
+    worker_role: WorkerRole = "builder"
+    workspace_isolation: WorkerIsolationMode = "worktree"
+    read_only: bool = False
+    write_scope: list[str] = Field(default_factory=list)
+    strict_scope: bool = True
+    forbidden_globs: list[str] = Field(default_factory=list)
+    driver: str | None = None
+    model: str | None = None
+    skill_refs: list[str] = Field(default_factory=list)
+    timeout_s: int = Field(default=600, ge=5, le=3600)
+    max_steps: int | None = Field(default=None, ge=1)
+    base_ref: str | None = None
+    acceptance_spec_hash: str | None = None
+    verification_round: int = Field(default=0, ge=0)
+
+
+class PromotionReceipt(StrictModel):
+    """Deterministic audit receipt produced by promote_worker_changes."""
+
+    worker_id: str = Field(min_length=1)
+    promoted: bool
+    dry_run: bool = False
+    base_commit: str | None = None
+    promoted_paths: list[str] = Field(default_factory=list)
+    deleted_paths: list[str] = Field(default_factory=list)
+    changed_files: list[str] = Field(default_factory=list)
+    diff_patch_path: str | None = None
+    diff_stat: str = ""
+    diff_gate_passed: bool = True
+    rejection_reason: str = ""
+    remediation_hint: str = ""
+    conflict_paths: list[str] = Field(default_factory=list)
+    acceptance_spec_hash: str | None = None
+    verification_round: int = Field(default=0, ge=0)
+    promoted_at: datetime = Field(default_factory=utc_now)
+
+
+class WorkerRecord(StrictModel):
+    """Persisted lifecycle record for one Hermes-orchestrated external worker."""
+
+    worker_id: str = Field(default_factory=lambda: new_id("wrk"), min_length=1)
+    thread_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    worker_role: WorkerRole = "builder"
+    status: WorkerStatus = "queued"
+    workspace_isolation: WorkerIsolationMode = "worktree"
+    read_only: bool = False
+    driver_name: str = ""
+    model: str | None = None
+    worktree_path: str | None = None
+    base_commit: str | None = None
+    write_scope: list[str] = Field(default_factory=list)
+    forbidden_globs: list[str] = Field(default_factory=list)
+    strict_scope: bool = True
+    skill_refs: list[str] = Field(default_factory=list)
+    depth: int = Field(default=1, ge=1)
+    timeout_s: int = Field(default=600, ge=5, le=3600)
+    steps_taken: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    changed_files: list[str] = Field(default_factory=list)
+    diff_stat: str = ""
+    diff_patch_path: str | None = None
+    final_summary: str = ""
+    error_message: str = ""
+    promoted: bool = False
+    promotion_receipt: PromotionReceipt | None = None
+    acceptance_spec_hash: str | None = None
+    verification_round: int = Field(default=0, ge=0)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    finished_at: datetime | None = None

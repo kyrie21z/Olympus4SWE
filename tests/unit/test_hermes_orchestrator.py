@@ -1,0 +1,358 @@
+"""End-to-end unit tests for Hermes in Project Orchestrator mode (Phase A)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from olympus.core.store import RunStore
+from olympus.harness.driver import (
+    ActiveTurnHandle,
+    DriverRegistry,
+    DriverTurnRequest,
+    ExecutionDriversConfig,
+    TurnOutcome,
+)
+from olympus.providers.base import LLMProvider, ToolSpec
+from olympus.providers.types import ChatMessage, LLMResponse, ToolCall, UsageStats
+from olympus.session.hermes import HermesConfig, HermesService
+from olympus.session.worker_orchestrator import WorkerOrchestrator
+
+
+def _init_repo_with_skill(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "hello.py").write_text("GREETING = 'hi'\n", encoding="utf-8")
+    (repo / ".olympus" / "skills").mkdir(parents=True)
+    (repo / ".olympus" / "skills" / "greeting_rule.md").write_text(
+        "# Greeting Convention\n\nAll greetings must end with an exclamation mark.\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+
+class _ScriptedProvider(LLMProvider):
+    def __init__(self, handler: Callable[[Sequence[ChatMessage], Sequence[ToolSpec]], LLMResponse]):
+        self._handler = handler
+        self.seen_system_prompts: list[str] = []
+        self.seen_tool_names: list[set[str]] = []
+
+    def complete(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        tools: Sequence[ToolSpec] = (),
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        if messages and messages[0].role == "system":
+            self.seen_system_prompts.append(messages[0].content)
+        self.seen_tool_names.append({t.name for t in tools})
+        return self._handler(messages, tools)
+
+
+class _FakeHandle:
+    def __init__(self, cancelled: threading.Event) -> None:
+        self._cancelled = cancelled
+
+    @property
+    def supports_steer(self) -> bool:
+        return False
+
+    def steer(self, guidance: str, *, source: str) -> bool:
+        return False
+
+    def cancel(self, *, reason: str) -> None:
+        self._cancelled.set()
+
+
+class _FakeDriver:
+    name = "fake_ext"
+
+    def __init__(self, fn: Callable[[DriverTurnRequest, threading.Event], TurnOutcome]) -> None:
+        self._fn = fn
+        self.requests: list[DriverTurnRequest] = []
+
+    def run_turn(
+        self,
+        request: DriverTurnRequest,
+        *,
+        on_event: object = None,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+    ) -> TurnOutcome:
+        self.requests.append(request)
+        cancelled = threading.Event()
+        if on_handle is not None:
+            on_handle(_FakeHandle(cancelled))
+        return self._fn(request, cancelled)
+
+
+def test_hermes_orchestrator_reads_skill_spawns_waits_and_promotes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo_with_skill(repo)
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+
+    def _worker_fn(req: DriverTurnRequest, _c: threading.Event) -> TurnOutcome:
+        assert "Greeting Convention" in req.system_prompt
+        (req.workspace_path / "src" / "hello.py").write_text(
+            "GREETING = 'hello!'\n", encoding="utf-8"
+        )
+        return TurnOutcome(
+            completed=True,
+            stop_reason="completed",
+            final_content="Updated GREETING to 'hello!' per Greeting Convention.",
+            steps_taken=2,
+            total_input_tokens=80,
+            total_output_tokens=30,
+            driver_name="fake_ext",
+        )
+
+    driver = _FakeDriver(_worker_fn)
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=state_dir,
+        execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
+        driver_registry=DriverRegistry(drivers={"fake_ext": driver}),
+    )
+
+    step = {"n": 0}
+    spawned_id = {"id": ""}
+
+    def _llm(messages: Sequence[ChatMessage], _tools: Sequence[ToolSpec]) -> LLMResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-1",
+                        name="list_workflows",
+                        arguments={},
+                    ),
+                    ToolCall(
+                        id="tc-2",
+                        name="spawn_worker",
+                        arguments={
+                            "title": "Update greeting",
+                            "prompt": "Update src/hello.py greeting per project convention",
+                            "write_scope": ["src/hello.py"],
+                            "skill_refs": [".olympus/skills/greeting_rule.md"],
+                        },
+                    ),
+                ),
+                usage=UsageStats(input_tokens=50, output_tokens=25),
+            )
+        if step["n"] == 2:
+            # Verify direct_agent is hidden from list_workflows and capture worker_id
+            wf_out = json.loads(messages[-2].content)
+            wf_names = [w["name"] for w in wf_out["workflows"]]
+            assert "direct_agent" not in wf_names
+            assert "repo_fast_patch" in wf_names
+            spawn_out = json.loads(messages[-1].content)
+            spawned_id["id"] = spawn_out["worker_id"]
+            return LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-3",
+                        name="check_workers",
+                        arguments={
+                            "worker_ids": [spawned_id["id"]],
+                            "wait": True,
+                            "wait_for": "all",
+                            "wait_timeout_s": 10,
+                        },
+                    ),
+                ),
+                usage=UsageStats(input_tokens=40, output_tokens=20),
+            )
+        if step["n"] == 3:
+            check_out = json.loads(messages[-1].content)
+            assert check_out["workers"][0]["status"] == "completed"
+            return LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-4",
+                        name="promote_worker_changes",
+                        arguments={"worker_id": spawned_id["id"]},
+                    ),
+                ),
+                usage=UsageStats(input_tokens=40, output_tokens=20),
+            )
+        promo_out = json.loads(messages[-1].content)
+        assert promo_out["promoted"] is True
+        return LLMResponse(
+            content=f"Done via worker {spawned_id['id']}; promoted src/hello.py.",
+            usage=UsageStats(input_tokens=30, output_tokens=15),
+        )
+
+    provider = _ScriptedProvider(_llm)
+    hermes = HermesService(
+        store=store,
+        provider=provider,
+        config=HermesConfig(workspace_root=repo, max_steps=10),
+        worker_orchestrator=orch,
+    )
+    try:
+        result, _ = hermes.send_message("Update the greeting following our project skill")
+        assert "promoted src/hello.py" in result.assistant_message.content
+        assert (repo / "src" / "hello.py").read_text(encoding="utf-8") == "GREETING = 'hello!'\n"
+
+        # Preamble injected L0 skill index and Orchestrator mode, hid direct_agent from catalog
+        sys_prompt = provider.seen_system_prompts[0]
+        assert "Greeting Convention" in sys_prompt
+        assert ".olympus/skills/greeting_rule.md" in sys_prompt
+        assert "Project Orchestrator Mode (Active)" in sys_prompt
+        assert "- `direct_agent`" not in sys_prompt
+        assert "Last-resort direct agent" not in sys_prompt
+
+        # Orchestrator tools present, write/shell tools still absent (strictly read-only Hermes)
+        tools = provider.seen_tool_names[0]
+        assert {
+            "spawn_worker",
+            "check_workers",
+            "cancel_worker",
+            "promote_worker_changes",
+        }.issubset(tools)
+        assert "write_file" not in tools
+        assert "edit_file" not in tools
+        assert "run_bash" not in tools
+    finally:
+        orch.shutdown()
+
+
+def test_hermes_escalation_cancels_active_workers_and_direct_agent_remains_compat(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo_with_skill(repo)
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+
+    release = threading.Event()
+
+    def _hanging_worker(_req: DriverTurnRequest, cancelled: threading.Event) -> TurnOutcome:
+        while not cancelled.is_set() and not release.is_set():
+            cancelled.wait(timeout=0.05)
+        return TurnOutcome(
+            completed=False, stop_reason="cancelled", final_content="", steps_taken=1
+        )
+
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=state_dir,
+        execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
+        driver_registry=DriverRegistry(drivers={"fake_ext": _FakeDriver(_hanging_worker)}),
+    )
+
+    step = {"n": 0}
+
+    def _llm(_messages: Sequence[ChatMessage], _tools: Sequence[ToolSpec]) -> LLMResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-1",
+                        name="spawn_worker",
+                        arguments={
+                            "title": "Risky edit",
+                            "prompt": "edit hello",
+                            "write_scope": ["src/hello.py"],
+                        },
+                    ),
+                ),
+                usage=UsageStats(input_tokens=20, output_tokens=10),
+            )
+        return LLMResponse(
+            content=(
+                '[ESCALATION]{"category":"decision","risk_tier":"high",'
+                '"question":"Confirm destructive migration?","options":['
+                '{"id":"a","label":"Proceed","summary":"Run migration","pros":[],"cons":[]},'
+                '{"id":"b","label":"Abort","summary":"Keep current schema","pros":[],"cons":[]}'
+                '],"evidence":["src/hello.py:1"]}[/ESCALATION]'
+            ),
+            usage=UsageStats(input_tokens=20, output_tokens=20),
+        )
+
+    hermes = HermesService(
+        store=store,
+        provider=_ScriptedProvider(_llm),
+        config=HermesConfig(
+            workspace_root=repo,
+            max_steps=6,
+            caller_mode="zeus_supervised",
+        ),
+        worker_orchestrator=orch,
+    )
+    try:
+        result, _ = hermes.send_message("Run risky migration")
+        assert "[ESCALATION]" in result.assistant_message.content
+        # Active worker must have been deterministically cancelled on escalation
+        assert orch.active_worker_ids(thread_id=result.thread.thread_id) == []
+        workers = store.list_hermes_workers(thread_id=result.thread.thread_id)
+        assert len(workers) == 1
+        assert workers[0].status == "cancelled"
+
+        # Legacy direct_agent explicit dispatch still works for backward compatibility
+        dispatched: list[str] = []
+
+        def _legacy_llm(
+            messages: Sequence[ChatMessage], _tools: Sequence[ToolSpec]
+        ) -> LLMResponse:
+            if not any(m.role == "tool" for m in messages):
+                return LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc-legacy",
+                            name="dispatch_run",
+                            arguments={
+                                "workflow_name": "direct_agent",
+                                "title": "Legacy direct run",
+                                "raw_input": "Run one-off legacy task",
+                            },
+                        ),
+                    ),
+                    usage=UsageStats(input_tokens=10, output_tokens=10),
+                )
+            dispatched.append(messages[-1].content)
+            return LLMResponse(
+                content="Dispatched legacy direct_agent.",
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            )
+
+        legacy_hermes = HermesService(
+            store=store,
+            provider=_ScriptedProvider(_legacy_llm),
+            config=HermesConfig(workspace_root=repo, max_steps=4),
+            worker_orchestrator=orch,
+        )
+        legacy_res, _ = legacy_hermes.send_message("Force legacy direct_agent")
+        assert len(legacy_res.dispatched_runs) == 1
+        assert legacy_res.dispatched_runs[0].workflow_name == "direct_agent"
+        assert dispatched
+    finally:
+        release.set()
+        orch.shutdown()

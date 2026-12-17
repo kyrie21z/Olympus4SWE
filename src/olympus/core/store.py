@@ -22,12 +22,17 @@ from olympus.core.contracts import (
     HermesDispatchedRun,
     HermesMessage,
     HermesThread,
+    PromotionReceipt,
     RunEvent,
     RunMode,
     RunStatus,
     TaskNode,
     TaskPlan,
     TaskStatus,
+    WorkerIsolationMode,
+    WorkerRecord,
+    WorkerRole,
+    WorkerStatus,
     new_id,
     utc_now,
 )
@@ -166,6 +171,48 @@ CREATE TABLE IF NOT EXISTS hermes_messages (
 
 CREATE INDEX IF NOT EXISTS idx_hermes_messages_thread
 ON hermes_messages (thread_id, seq);
+
+CREATE TABLE IF NOT EXISTS hermes_workers (
+    worker_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    worker_role TEXT NOT NULL DEFAULT 'builder',
+    status TEXT NOT NULL,
+    workspace_isolation TEXT NOT NULL DEFAULT 'worktree',
+    read_only INTEGER NOT NULL DEFAULT 0,
+    driver_name TEXT NOT NULL DEFAULT '',
+    model TEXT,
+    worktree_path TEXT,
+    base_commit TEXT,
+    write_scope_json TEXT NOT NULL DEFAULT '[]',
+    forbidden_globs_json TEXT NOT NULL DEFAULT '[]',
+    strict_scope INTEGER NOT NULL DEFAULT 1,
+    skill_refs_json TEXT NOT NULL DEFAULT '[]',
+    depth INTEGER NOT NULL DEFAULT 1,
+    timeout_s INTEGER NOT NULL DEFAULT 600,
+    steps_taken INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    diff_stat TEXT NOT NULL DEFAULT '',
+    diff_patch_path TEXT,
+    final_summary TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    promoted INTEGER NOT NULL DEFAULT 0,
+    promotion_receipt_json TEXT,
+    acceptance_spec_hash TEXT,
+    verification_round INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_hermes_workers_thread
+ON hermes_workers (thread_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_hermes_workers_run
+ON hermes_workers (run_id, created_at DESC);
 """
 
 
@@ -2109,3 +2156,227 @@ class RunStore:
                 (now, thread_id),
             )
             return int(cursor.rowcount)
+
+    @staticmethod
+    def _worker_from_row(row: sqlite3.Row) -> WorkerRecord:
+        receipt_raw = row["promotion_receipt_json"]
+        receipt = (
+            PromotionReceipt.model_validate_json(receipt_raw)
+            if receipt_raw
+            else None
+        )
+        return WorkerRecord.model_validate(
+            {
+                "worker_id": str(row["worker_id"]),
+                "thread_id": str(row["thread_id"]),
+                "run_id": str(row["run_id"]),
+                "title": str(row["title"]),
+                "worker_role": cast(WorkerRole, str(row["worker_role"])),
+                "status": cast(WorkerStatus, str(row["status"])),
+                "workspace_isolation": cast(
+                    WorkerIsolationMode, str(row["workspace_isolation"])
+                ),
+                "read_only": bool(row["read_only"]),
+                "driver_name": str(row["driver_name"] or ""),
+                "model": row["model"],
+                "worktree_path": row["worktree_path"],
+                "base_commit": row["base_commit"],
+                "write_scope": json.loads(row["write_scope_json"] or "[]"),
+                "forbidden_globs": json.loads(row["forbidden_globs_json"] or "[]"),
+                "strict_scope": bool(row["strict_scope"]),
+                "skill_refs": json.loads(row["skill_refs_json"] or "[]"),
+                "depth": int(row["depth"]),
+                "timeout_s": int(row["timeout_s"]),
+                "steps_taken": int(row["steps_taken"]),
+                "input_tokens": int(row["input_tokens"]),
+                "output_tokens": int(row["output_tokens"]),
+                "changed_files": json.loads(row["changed_files_json"] or "[]"),
+                "diff_stat": str(row["diff_stat"] or ""),
+                "diff_patch_path": row["diff_patch_path"],
+                "final_summary": str(row["final_summary"] or ""),
+                "error_message": str(row["error_message"] or ""),
+                "promoted": bool(row["promoted"]),
+                "promotion_receipt": receipt,
+                "acceptance_spec_hash": row["acceptance_spec_hash"],
+                "verification_round": int(row["verification_round"]),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "finished_at": row["finished_at"],
+            }
+        )
+
+    def create_hermes_worker(self, record: WorkerRecord) -> WorkerRecord:
+        """Persist a newly spawned Hermes worker record."""
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO hermes_workers (
+                    worker_id, thread_id, run_id, title, worker_role, status,
+                    workspace_isolation, read_only, driver_name, model,
+                    worktree_path, base_commit, write_scope_json,
+                    forbidden_globs_json, strict_scope, skill_refs_json,
+                    depth, timeout_s, steps_taken, input_tokens, output_tokens,
+                    changed_files_json, diff_stat, diff_patch_path,
+                    final_summary, error_message, promoted, promotion_receipt_json,
+                    acceptance_spec_hash, verification_round,
+                    created_at, updated_at, finished_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?,
+                    ?, ?, ?
+                )
+                """,
+                (
+                    record.worker_id,
+                    record.thread_id,
+                    record.run_id,
+                    record.title,
+                    record.worker_role,
+                    record.status,
+                    record.workspace_isolation,
+                    1 if record.read_only else 0,
+                    record.driver_name,
+                    record.model,
+                    record.worktree_path,
+                    record.base_commit,
+                    json.dumps(record.write_scope, ensure_ascii=False),
+                    json.dumps(record.forbidden_globs, ensure_ascii=False),
+                    1 if record.strict_scope else 0,
+                    json.dumps(record.skill_refs, ensure_ascii=False),
+                    record.depth,
+                    record.timeout_s,
+                    record.steps_taken,
+                    record.input_tokens,
+                    record.output_tokens,
+                    json.dumps(record.changed_files, ensure_ascii=False),
+                    record.diff_stat,
+                    record.diff_patch_path,
+                    record.final_summary,
+                    record.error_message,
+                    1 if record.promoted else 0,
+                    (
+                        record.promotion_receipt.model_dump_json()
+                        if record.promotion_receipt is not None
+                        else None
+                    ),
+                    record.acceptance_spec_hash,
+                    record.verification_round,
+                    record.created_at.isoformat(),
+                    record.updated_at.isoformat(),
+                    record.finished_at.isoformat() if record.finished_at else None,
+                ),
+            )
+            return record
+
+    def update_hermes_worker(self, record: WorkerRecord) -> WorkerRecord:
+        """Persist updated state for an existing Hermes worker record."""
+        updated = record.model_copy(update={"updated_at": utc_now()})
+        with self._tx() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE hermes_workers SET
+                    status = ?,
+                    driver_name = ?,
+                    model = ?,
+                    worktree_path = ?,
+                    base_commit = ?,
+                    steps_taken = ?,
+                    input_tokens = ?,
+                    output_tokens = ?,
+                    changed_files_json = ?,
+                    diff_stat = ?,
+                    diff_patch_path = ?,
+                    final_summary = ?,
+                    error_message = ?,
+                    promoted = ?,
+                    promotion_receipt_json = ?,
+                    acceptance_spec_hash = ?,
+                    verification_round = ?,
+                    updated_at = ?,
+                    finished_at = ?
+                WHERE worker_id = ?
+                """,
+                (
+                    updated.status,
+                    updated.driver_name,
+                    updated.model,
+                    updated.worktree_path,
+                    updated.base_commit,
+                    updated.steps_taken,
+                    updated.input_tokens,
+                    updated.output_tokens,
+                    json.dumps(updated.changed_files, ensure_ascii=False),
+                    updated.diff_stat,
+                    updated.diff_patch_path,
+                    updated.final_summary,
+                    updated.error_message,
+                    1 if updated.promoted else 0,
+                    (
+                        updated.promotion_receipt.model_dump_json()
+                        if updated.promotion_receipt is not None
+                        else None
+                    ),
+                    updated.acceptance_spec_hash,
+                    updated.verification_round,
+                    updated.updated_at.isoformat(),
+                    updated.finished_at.isoformat() if updated.finished_at else None,
+                    updated.worker_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise NotFoundError(f"Hermes worker '{updated.worker_id}' not found")
+            return updated
+
+    def get_hermes_worker(self, worker_id: str) -> WorkerRecord | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM hermes_workers WHERE worker_id = ?",
+                (worker_id,),
+            ).fetchone()
+            return self._worker_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_hermes_workers(
+        self,
+        *,
+        thread_id: str | None = None,
+        run_id: str | None = None,
+        statuses: Sequence[WorkerStatus] | None = None,
+        limit: int = 50,
+    ) -> list[WorkerRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if thread_id is not None:
+            clauses.append("thread_id = ?")
+            params.append(thread_id)
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            clauses.append(f"status IN ({placeholders})")
+            params.extend(statuses)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 500)))
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM hermes_workers
+                {where}
+                ORDER BY created_at DESC, worker_id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [self._worker_from_row(row) for row in rows]
+        finally:
+            conn.close()

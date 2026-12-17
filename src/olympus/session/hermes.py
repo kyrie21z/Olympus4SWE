@@ -35,6 +35,7 @@ from olympus.core.contracts import (
     RunStatus,
     StrictModel,
     TaskStatus,
+    WorkerSpec,
 )
 from olympus.core.global_context import GlobalContextError, GlobalContextStore
 from olympus.core.global_store import GlobalStore, GlobalStoreError, resolve_olympus_home
@@ -45,6 +46,7 @@ from olympus.graph.loader import (
     load_workflow,
     scope_entry_within_bounds,
 )
+from olympus.harness.driver import ExecutionDriversConfig
 from olympus.memory import (
     NyxMemoryError,
     NyxVault,
@@ -53,6 +55,12 @@ from olympus.memory import (
 )
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
+from olympus.session.skills import discover_project_skills, format_project_skills_index
+from olympus.session.worker_orchestrator import (
+    WorkerGuardrailError,
+    WorkerOrchestrator,
+    WorkerOrchestratorConfig,
+)
 from olympus.tools.aci import WorkspaceToolkit
 
 WorkspaceModeName = Literal["brownfield", "greenfield", "spec_only"]
@@ -76,7 +84,30 @@ _READ_ONLY_WORKSPACE_TOOLS: frozenset[str] = frozenset(
 _HERMES_CONTROL_TOOLS: frozenset[str] = frozenset(
     {"list_workflows", "dispatch_run", "list_runs", "get_run_receipt"}
 )
+_ORCHESTRATOR_CONTROL_TOOLS: frozenset[str] = frozenset(
+    {"spawn_worker", "check_workers", "cancel_worker", "promote_worker_changes"}
+)
 _ALLOWED_HERMES_TOOLS: frozenset[str] = _READ_ONLY_WORKSPACE_TOOLS | _HERMES_CONTROL_TOOLS
+_HERMES_ORCHESTRATOR_PROMPT_ADDENDUM = """## Project Orchestrator Mode (Active)
+You are the single project Orchestrator. You still NEVER edit files or run shell commands yourself.
+Instead, you have two complementary execution modes:
+1. **Default Primary — Free-form Worker Orchestration** (`spawn_worker`, `check_workers`,
+   `cancel_worker`, `promote_worker_changes`):
+   - Prefer this for strong models, bespoke project flows, multi-part tasks, or any task guided by
+     discovered project Markdown playbooks/skills.
+   - Decompose work into clear, disjoint `write_scope` tasks when parallelizing; spawn external
+     `AgentDriver` workers in isolated `worktree` sandboxes; use `check_workers(wait=true)` instead
+     of polling; verify & atomically apply completed changes with `promote_worker_changes`.
+   - Pass relevant discovered skill paths or names in `spawn_worker.skill_refs` when workers need
+     project-specific instructions.
+   - Do NOT use deprecated `dispatch_run("direct_agent")` when `spawn_worker` is available.
+2. **Optional Preset Pipelines — Deterministic Workflows** (`list_workflows`, `dispatch_run`):
+   - The 9 deterministic YAML workflows are optional preset plugins in your toolbox (best for
+     smaller/cheaper models, rigid recurring pipelines, or explicit user requests).
+3. **Safety & Escalation**:
+   - Deterministic guardrails enforce concurrency limits, recursion depth, write-scope mutual
+     exclusion, monotonic budget, timeouts, and DiffGate. If a guardrail or conflict cannot be
+     resolved safely, cancel/settle active workers and escalate clearly."""
 _MUTATING_STOP_AFTERS: frozenset[str] = frozenset({"execute", "verify"})
 _MUTATING_NODE_TYPES: frozenset[str] = frozenset(
     {
@@ -102,7 +133,24 @@ _FORBIDDEN_HILLCLIMB_BINARIES: frozenset[str] = frozenset(
     {"rm", "sudo", "curl", "wget", "chmod", "chown", "dd", "mkfs", "kill", "pkill", "shutdown"}
 )
 
-_HERMES_SYSTEM_PROMPT = """You are Hermes, the Project Chief of Staff (master intake and routing
+_HERMES_LEGACY_DIRECT_AGENT_BULLET = (
+    "   - **Last-resort direct agent (`direct_agent`)**: Match the 9 specialized workflows first, "
+    "and\n"
+    "     ask ONE concise clarifying question (`CLARIFY`) whenever read-only vs. code-mutation "
+    "intent\n"
+    "     is ambiguous. Dispatch `direct_agent` ONLY when (a) the user explicitly asks to bypass\n"
+    "     structured workflows/pipelines and run a raw/freeform coding agent directly, OR (b) the\n"
+    "     request is a non-SDLC ad-hoc chore, one-off script, data wrangling, environment "
+    "experiment,\n"
+    "     or open-ended scratchpad that fits none of the 9 specialized workflows. NEVER route bug "
+    "fixes,\n"
+    "     localized patches, scoped features/refactors, read-only Q&A, blueprints, greenfield "
+    "TDD,\n"
+    "     scalar benchmarks, or ambiguous read-only vs. mutation requests to `direct_agent`.\n"
+)
+
+_HERMES_SYSTEM_PROMPT_HEAD = """\
+You are Hermes, the Project Chief of Staff (master intake and routing
 agent) for Olympus4SWE.
 
 ## Hard Rules
@@ -142,27 +190,40 @@ agent) for Olympus4SWE.
    - **Competitive race (`pstack_arena`)**: Multi-worktree competitive race has very high cost.
      Dispatch ONLY when the user explicitly asks for competing approaches, architectural bake-offs,
      or grafting ideas across implementations; otherwise prefer `pstack_craft` or ask first.
-   - **Last-resort direct agent (`direct_agent`)**: Match the 9 specialized workflows first, and
-     ask ONE concise clarifying question (`CLARIFY`) whenever read-only vs. code-mutation intent
-     is ambiguous. Dispatch `direct_agent` ONLY when (a) the user explicitly asks to bypass
-     structured workflows/pipelines and run a raw/freeform coding agent directly, OR (b) the
-     request is a non-SDLC ad-hoc chore, one-off script, data wrangling, environment experiment,
-     or open-ended scratchpad that fits none of the 9 specialized workflows. NEVER route bug fixes,
-     localized patches, scoped features/refactors, read-only Q&A, blueprints, greenfield TDD,
-     scalar benchmarks, or ambiguous read-only vs. mutation requests to `direct_agent`.
-5. Dispatch modes come dynamically from each workflow's manifest (`mode=autonomous` vs
-   `mode=collaborative`):
-   - For `mode=autonomous` workflows: pack exact `scope_paths`, root-cause clues, and verification
-     criteria into `raw_input`, call `dispatch_run`, and summarize the dispatched run.
-   - For `mode=collaborative` (`autonomy=gated`) workflows: pack your read-only findings into
-     `raw_input`, call `dispatch_run`, and hand the run card back to the user to align directly
-     with the gated workflow's checkpoints.
-6. Use `get_run_receipt` (supports single `run_id`, batch `run_ids`, or `thread_only=true`) and
-   `list_runs` when the user asks about active or completed runs.
-7. Reply concisely in the user's language (Chinese if the user writes Chinese, English if the user
-   writes English). When you dispatch a run, clearly state the chosen workflow, scoped files,
-   acceptance expectations, and returned run ID.
 """
+
+_HERMES_SYSTEM_PROMPT_TAIL = (
+    "5. Dispatch modes come dynamically from each workflow's manifest (`mode=autonomous` vs\n"
+    "   `mode=collaborative`):\n"
+    "   - For `mode=autonomous` workflows: pack exact `scope_paths`, root-cause clues, and "
+    "verification\n"
+    "     criteria into `raw_input`, call `dispatch_run`, and summarize the dispatched run.\n"
+    "   - For `mode=collaborative` (`autonomy=gated`) workflows: pack your read-only findings "
+    "into\n"
+    "     `raw_input`, call `dispatch_run`, and hand the run card back to the user to align "
+    "directly\n"
+    "     with the gated workflow's checkpoints.\n"
+    "6. Use `get_run_receipt` (supports single `run_id`, batch `run_ids`, or `thread_only=true`) "
+    "and\n"
+    "   `list_runs` when the user asks about active or completed runs.\n"
+    "7. Reply concisely in the user's language (Chinese if the user writes Chinese, English if "
+    "the user\n"
+    "   writes English). When you dispatch a run, clearly state the chosen workflow, scoped "
+    "files,\n"
+    "   acceptance expectations, and returned run ID.\n"
+)
+
+_HERMES_SYSTEM_PROMPT = (
+    _HERMES_SYSTEM_PROMPT_HEAD
+    + _HERMES_LEGACY_DIRECT_AGENT_BULLET
+    + _HERMES_SYSTEM_PROMPT_TAIL
+)
+
+
+def _render_hermes_system_prompt(*, orchestrator_active: bool) -> str:
+    if orchestrator_active:
+        return (_HERMES_SYSTEM_PROMPT_HEAD + _HERMES_SYSTEM_PROMPT_TAIL).strip()
+    return _HERMES_SYSTEM_PROMPT.strip()
 
 
 class HermesDispatchRequest(StrictModel):
@@ -213,6 +274,11 @@ class HermesConfig:
     project_context_snippet: str = ""
     memory_lessons_snippet: str = ""
     caller_mode: Literal["standalone", "zeus_supervised"] = "standalone"
+    enable_worker_orchestration: bool = False
+    state_dir: Path | None = None
+    nyx_skills_dir: Path | None = None
+    orchestrator_config: WorkerOrchestratorConfig | None = None
+    include_deprecated_workflows: bool | None = None
 
 
 def resolve_hermes_context_snippets(
@@ -254,6 +320,29 @@ def resolve_hermes_context_snippets(
                 project_snippet = ""
 
     return profile_snippet, project_snippet
+
+
+def resolve_hermes_nyx_skills_dir(
+    workspace_root: Path | str | None,
+    *,
+    olympus_home: Path | str | None = None,
+) -> Path | None:
+    """Resolve optional out-of-repo Nyx project skills dir (read-only; never creates dirs)."""
+    if workspace_root is None:
+        return None
+    home = resolve_olympus_home(olympus_home)
+    global_db = home / "global.db"
+    if not global_db.is_file():
+        return None
+    try:
+        global_store = GlobalStore(global_db, read_only=True)
+        project = global_store.get_project_by_root(workspace_root)
+    except (GlobalStoreError, sqlite3.Error, OSError):
+        return None
+    if project is None or project.status != "active":
+        return None
+    skills_dir = home / "projects" / project.slug / "skills"
+    return skills_dir if skills_dir.is_dir() else None
 
 
 def resolve_hermes_memory_lessons(
@@ -402,6 +491,8 @@ def load_workflow_catalog(
 
 def summarize_workflow_catalog(
     catalog: Mapping[str, WorkflowDefinition],
+    *,
+    include_deprecated: bool = True,
 ) -> list[dict[str, Any]]:
     """Render deterministic manifest metadata exposed to Hermes and Web/CLI callers."""
     entries: list[dict[str, Any]] = []
@@ -411,6 +502,8 @@ def summarize_workflow_catalog(
     )
     for name in ordered_names:
         definition = catalog[name]
+        if not include_deprecated and definition.family == "direct":
+            continue
         entries.append(
             {
                 "name": definition.name,
@@ -779,6 +872,8 @@ class HermesToolkit:
         turn_fence: tuple[str, int, int] | None = None,
         thread_id: str | None = None,
         execution_tracker: RunExecutionTracker | None = None,
+        worker_orchestrator: WorkerOrchestrator | None = None,
+        include_deprecated_workflows: bool | None = None,
     ) -> None:
         self.store = store
         self.catalog = dict(catalog)
@@ -805,6 +900,17 @@ class HermesToolkit:
         self._turn_fence = turn_fence
         self.thread_id = thread_id
         self._execution_tracker = execution_tracker
+        self._worker_orchestrator = worker_orchestrator
+        self._include_deprecated_workflows = (
+            (worker_orchestrator is None)
+            if include_deprecated_workflows is None
+            else include_deprecated_workflows
+        )
+        self._allowed_tools: frozenset[str] = (
+            _ALLOWED_HERMES_TOOLS | _ORCHESTRATOR_CONTROL_TOOLS
+            if worker_orchestrator is not None
+            else _ALLOWED_HERMES_TOOLS
+        )
         self._workspace_toolkit: WorkspaceToolkit | None = None
         if self.workspace_root is not None and self.workspace_root.exists():
             self._workspace_toolkit = WorkspaceToolkit(
@@ -818,7 +924,7 @@ class HermesToolkit:
         self._control_specs = self._build_control_specs()
 
     def _build_control_specs(self) -> dict[str, ToolSpec]:
-        return {
+        specs: dict[str, ToolSpec] = {
             "list_workflows": ToolSpec(
                 name="list_workflows",
                 description=(
@@ -966,6 +1072,198 @@ class HermesToolkit:
                 },
             ),
         }
+        if self._worker_orchestrator is not None:
+            specs.update(self._build_orchestrator_specs())
+        return specs
+
+    def _build_orchestrator_specs(self) -> dict[str, ToolSpec]:
+        return {
+            "spawn_worker": ToolSpec(
+                name="spawn_worker",
+                description=(
+                    "Spawn an external AgentDriver worker in an isolated git worktree (default) "
+                    "or shared read-only workspace. Enforces deterministic concurrency, recursion, "
+                    "write-scope mutual exclusion, and monotonic budget guardrails."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "description": "Short task title for the worker.",
+                        },
+                        "prompt": {
+                            "type": "string",
+                            "description": (
+                                "Self-contained task instructions including target files, "
+                                "constraints, and verification expectations."
+                            ),
+                        },
+                        "worker_role": {
+                            "type": "string",
+                            "enum": ["builder", "explorer", "verifier"],
+                            "description": "Worker role (default 'builder').",
+                        },
+                        "workspace_isolation": {
+                            "type": "string",
+                            "enum": ["worktree", "shared"],
+                            "description": "Sandbox mode (default 'worktree').",
+                        },
+                        "read_only": {
+                            "type": "boolean",
+                            "description": "When true, worker inspects without modifying files.",
+                        },
+                        "write_scope": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Repo-relative files or directories this worker may modify. "
+                                "Required to be disjoint when running parallel write workers."
+                            ),
+                        },
+                        "strict_scope": {
+                            "type": "boolean",
+                            "description": (
+                                "Strictly enforce write_scope via DiffGate (default true)."
+                            ),
+                        },
+                        "forbidden_globs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional glob patterns the worker must never modify.",
+                        },
+                        "driver": {
+                            "type": "string",
+                            "description": (
+                                "Optional external driver override (e.g. 'pi', 'opencode', "
+                                "'codebuddy', or 'pi@model')."
+                            ),
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional model override for the external driver.",
+                        },
+                        "skill_refs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional project skill paths or names from the L0 skills index "
+                                "to inject into the worker's system prompt."
+                            ),
+                        },
+                        "timeout_s": {
+                            "type": "integer",
+                            "minimum": 5,
+                            "maximum": 3600,
+                            "description": "Wall-clock timeout in seconds (default 600).",
+                        },
+                        "max_steps": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Optional step cap for the external worker.",
+                        },
+                        "base_ref": {
+                            "type": "string",
+                            "description": "Optional git base ref for worktree checkout.",
+                        },
+                    },
+                    "required": ["title", "prompt"],
+                    "additionalProperties": False,
+                },
+            ),
+            "check_workers": ToolSpec(
+                name="check_workers",
+                description=(
+                    "Inspect status, diff_stat, changed files, and summaries of spawned workers "
+                    "in this thread. Set wait=true to block deterministically until any or all "
+                    "active workers finish instead of polling."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "worker_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional specific worker IDs (default: all in thread).",
+                        },
+                        "wait": {
+                            "type": "boolean",
+                            "description": "Block until workers finish or wait_timeout_s elapses.",
+                        },
+                        "wait_for": {
+                            "type": "string",
+                            "enum": ["any", "all"],
+                            "description": "When wait=true, wait for 'any' (default) or 'all'.",
+                        },
+                        "wait_timeout_s": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 120,
+                            "description": "Max seconds to block when wait=true (default 120).",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            "cancel_worker": ToolSpec(
+                name="cancel_worker",
+                description="Terminate a running external worker and free its concurrency slot.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "worker_id": {
+                            "type": "string",
+                            "description": "Target worker ID to cancel.",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short reason recorded in the worker audit trail.",
+                        },
+                    },
+                    "required": ["worker_id"],
+                    "additionalProperties": False,
+                },
+            ),
+            "promote_worker_changes": ToolSpec(
+                name="promote_worker_changes",
+                description=(
+                    "Run deterministic DiffGate scope checks, baseline conflict detection, and "
+                    "atomic transactional promotion of a completed worker's changes into the "
+                    "main workspace (with automatic rollback on failure)."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "worker_id": {
+                            "type": "string",
+                            "description": "Completed worker ID to verify and promote.",
+                        },
+                        "allowed_write_scope": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional narrower write_scope override for DiffGate.",
+                        },
+                        "forbidden_globs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional extra forbidden globs for DiffGate.",
+                        },
+                        "strict_scope": {
+                            "type": "boolean",
+                            "description": "Optional strict_scope override for DiffGate.",
+                        },
+                        "dry_run": {
+                            "type": "boolean",
+                            "description": (
+                                "When true, run DiffGate & conflict checks without writing."
+                            ),
+                        },
+                    },
+                    "required": ["worker_id"],
+                    "additionalProperties": False,
+                },
+            ),
+        }
 
     def tool_specs(self) -> list[ToolSpec]:
         specs: list[ToolSpec] = []
@@ -986,11 +1284,11 @@ class HermesToolkit:
         root_resolved = self.workspace_root
 
         def _hook(tool_name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
-            if tool_name not in _ALLOWED_HERMES_TOOLS:
+            if tool_name not in self._allowed_tools:
                 return (
                     False,
                     f"Hermes is strictly read-only and may not call '{tool_name}'. "
-                    f"Allowed tools: {', '.join(sorted(_ALLOWED_HERMES_TOOLS))}.",
+                    f"Allowed tools: {', '.join(sorted(self._allowed_tools))}.",
                 )
             if tool_name in _READ_ONLY_WORKSPACE_TOOLS:
                 if workspace_hook is None or root_resolved is None:
@@ -1035,10 +1333,10 @@ class HermesToolkit:
         return run_record.get("workspace_id") is None and not run_record.get("workspace_root")
 
     def execute(self, name: str, arguments: dict[str, Any]) -> str:
-        if name not in _ALLOWED_HERMES_TOOLS:
+        if name not in self._allowed_tools:
             output = (
                 f"Error: Hermes is strictly read-only and cannot execute '{name}'. "
-                f"Allowed tools: {', '.join(sorted(_ALLOWED_HERMES_TOOLS))}"
+                f"Allowed tools: {', '.join(sorted(self._allowed_tools))}"
             )
             self._record_trace(name, arguments, ok=False, summary=output)
             return output
@@ -1065,6 +1363,14 @@ class HermesToolkit:
             return self._exec_list_runs(arguments)
         if name == "get_run_receipt":
             return self._exec_get_run_receipt(arguments)
+        if name == "spawn_worker":
+            return self._exec_spawn_worker(arguments)
+        if name == "check_workers":
+            return self._exec_check_workers(arguments)
+        if name == "cancel_worker":
+            return self._exec_cancel_worker(arguments)
+        if name == "promote_worker_changes":
+            return self._exec_promote_worker_changes(arguments)
         return f"Error: unknown tool '{name}'."
 
     def _record_trace(
@@ -1156,13 +1462,17 @@ class HermesToolkit:
             err = f"Error: {arg_err}"
             self._record_trace("list_workflows", arguments, ok=False, summary=err)
             return err
-        payload = {"workflows": summarize_workflow_catalog(self.catalog)}
+        workflows = summarize_workflow_catalog(
+            self.catalog,
+            include_deprecated=self._include_deprecated_workflows,
+        )
+        payload = {"workflows": workflows}
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         self._record_trace(
             "list_workflows",
             arguments,
             ok=True,
-            summary=f"listed {len(self.catalog)} workflows",
+            summary=f"listed {len(workflows)} workflows",
         )
         return text
 
@@ -1659,6 +1969,231 @@ class HermesToolkit:
         )
         return json.dumps(aggregate, ensure_ascii=False, indent=2)
 
+    def _require_orchestrator(self, tool_name: str) -> WorkerOrchestrator | None:
+        if self._worker_orchestrator is None:
+            return None
+        return self._worker_orchestrator
+
+    def _exec_spawn_worker(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("spawn_worker", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("spawn_worker")
+        if orchestrator is None:
+            err = "Error: worker orchestration is not enabled for this Hermes session."
+            self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+            return err
+        if self._freshness_check is not None:
+            self._freshness_check()
+
+        raw_spec = dict(arguments)
+        if "write_scope" not in raw_spec and self.default_scope_paths:
+            raw_spec["write_scope"] = list(self.default_scope_paths)
+        if "base_ref" not in raw_spec and self.default_base_ref:
+            raw_spec["base_ref"] = self.default_base_ref
+        if (
+            "strict_scope" not in raw_spec
+            and self.default_scope_enforcement == "strict"
+        ):
+            raw_spec["strict_scope"] = True
+
+        try:
+            spec = WorkerSpec.model_validate(raw_spec)
+        except ValidationError as exc:
+            err = f"Error: invalid spawn_worker spec: {exc.errors()[0]['msg']}"
+            self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+            return err
+
+        thread_key = self.thread_id or "hermes-default"
+        try:
+            record = orchestrator.spawn_worker(spec, thread_id=thread_key)
+        except (WorkerGuardrailError, ValueError, RuntimeError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("spawn_worker", arguments, ok=False, summary=err)
+            return err
+
+        payload = {
+            "worker_id": record.worker_id,
+            "run_id": record.run_id,
+            "title": record.title,
+            "worker_role": record.worker_role,
+            "status": record.status,
+            "driver_name": record.driver_name,
+            "model": record.model,
+            "workspace_isolation": record.workspace_isolation,
+            "read_only": record.read_only,
+            "worktree_path": record.worktree_path,
+            "base_commit": record.base_commit,
+            "write_scope": record.write_scope,
+            "depth": record.depth,
+            "timeout_s": record.timeout_s,
+        }
+        self._record_trace(
+            "spawn_worker",
+            arguments,
+            ok=True,
+            summary=(
+                f"spawned {record.worker_id} "
+                f"({record.driver_name}, {record.workspace_isolation})"
+            ),
+        )
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def _exec_check_workers(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("check_workers", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("check_workers", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("check_workers")
+        if orchestrator is None:
+            err = "Error: worker orchestration is not enabled for this Hermes session."
+            self._record_trace("check_workers", arguments, ok=False, summary=err)
+            return err
+
+        thread_key = self.thread_id or "hermes-default"
+        worker_ids = arguments.get("worker_ids")
+        wait = bool(arguments.get("wait", False))
+        wait_for = str(arguments.get("wait_for") or "any")
+        wait_timeout = arguments.get("wait_timeout_s")
+        records = orchestrator.check_workers(
+            thread_id=thread_key,
+            worker_ids=worker_ids if isinstance(worker_ids, list) else None,
+            wait=wait,
+            wait_for=wait_for,
+            wait_timeout_s=float(wait_timeout) if isinstance(wait_timeout, int) else None,
+        )
+        items = [
+            {
+                "worker_id": rec.worker_id,
+                "title": rec.title,
+                "worker_role": rec.worker_role,
+                "status": rec.status,
+                "driver_name": rec.driver_name,
+                "read_only": rec.read_only,
+                "write_scope": rec.write_scope,
+                "steps_taken": rec.steps_taken,
+                "input_tokens": rec.input_tokens,
+                "output_tokens": rec.output_tokens,
+                "changed_files": rec.changed_files,
+                "diff_stat": rec.diff_stat,
+                "diff_patch_path": rec.diff_patch_path,
+                "promoted": rec.promoted,
+                "final_summary": rec.final_summary,
+                "error_message": rec.error_message,
+            }
+            for rec in records
+        ]
+        payload: dict[str, Any] = {
+            "workers": items,
+            "active_worker_ids": orchestrator.active_worker_ids(thread_id=thread_key),
+            "budget": orchestrator.budget_summary(thread_key),
+        }
+        self._record_trace(
+            "check_workers",
+            arguments,
+            ok=True,
+            summary=f"checked {len(items)} worker(s), active={len(payload['active_worker_ids'])}",
+        )
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def _exec_cancel_worker(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("cancel_worker", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("cancel_worker", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("cancel_worker")
+        if orchestrator is None:
+            err = "Error: worker orchestration is not enabled for this Hermes session."
+            self._record_trace("cancel_worker", arguments, ok=False, summary=err)
+            return err
+
+        worker_id = str(arguments.get("worker_id") or "").strip()
+        if not worker_id:
+            err = "Error: cancel_worker requires a non-empty 'worker_id'."
+            self._record_trace("cancel_worker", arguments, ok=False, summary=err)
+            return err
+        reason = str(arguments.get("reason") or "Cancelled by Hermes orchestrator").strip()
+        try:
+            record = orchestrator.cancel_worker(
+                worker_id,
+                thread_id=self.thread_id,
+                reason=reason,
+            )
+        except WorkerGuardrailError as exc:
+            err = f"Error: {exc}"
+            self._record_trace("cancel_worker", arguments, ok=False, summary=err)
+            return err
+
+        payload = {
+            "worker_id": record.worker_id,
+            "status": record.status,
+            "error_message": record.error_message,
+        }
+        self._record_trace(
+            "cancel_worker",
+            arguments,
+            ok=True,
+            summary=f"cancelled {record.worker_id} -> {record.status}",
+        )
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def _exec_promote_worker_changes(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("promote_worker_changes", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("promote_worker_changes", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("promote_worker_changes")
+        if orchestrator is None:
+            err = "Error: worker orchestration is not enabled for this Hermes session."
+            self._record_trace("promote_worker_changes", arguments, ok=False, summary=err)
+            return err
+        if self._freshness_check is not None:
+            self._freshness_check()
+
+        worker_id = str(arguments.get("worker_id") or "").strip()
+        if not worker_id:
+            err = "Error: promote_worker_changes requires a non-empty 'worker_id'."
+            self._record_trace("promote_worker_changes", arguments, ok=False, summary=err)
+            return err
+
+        allowed_scope = arguments.get("allowed_write_scope")
+        forbidden_globs = arguments.get("forbidden_globs")
+        strict_scope = arguments.get("strict_scope")
+        dry_run = bool(arguments.get("dry_run", False))
+        try:
+            receipt = orchestrator.promote_worker_changes(
+                worker_id,
+                thread_id=self.thread_id,
+                allowed_write_scope=allowed_scope if isinstance(allowed_scope, list) else None,
+                forbidden_globs=forbidden_globs if isinstance(forbidden_globs, list) else None,
+                strict_scope=strict_scope if isinstance(strict_scope, bool) else None,
+                dry_run=dry_run,
+            )
+        except (WorkerGuardrailError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("promote_worker_changes", arguments, ok=False, summary=err)
+            return err
+
+        ok = receipt.promoted or (
+            dry_run and receipt.diff_gate_passed and not receipt.conflict_paths
+        )
+        self._record_trace(
+            "promote_worker_changes",
+            arguments,
+            ok=ok,
+            summary=(
+                f"promoted {worker_id} ({len(receipt.promoted_paths)} files)"
+                if receipt.promoted
+                else (receipt.rejection_reason or f"dry_run {worker_id}")
+            ),
+        )
+        return receipt.model_dump_json(indent=2)
+
 
 class HermesService:
     """Workspace-scoped Hermes Project Chief-of-Staff orchestration service.
@@ -1675,12 +2210,52 @@ class HermesService:
         config: HermesConfig | None = None,
         run_dispatcher: HermesRunDispatcher | None = None,
         execution_tracker: RunExecutionTracker | None = None,
+        worker_orchestrator: WorkerOrchestrator | None = None,
     ) -> None:
         self.store = store
         self.provider = provider
         self.config = config or HermesConfig()
         self._run_dispatcher = run_dispatcher
         self._execution_tracker = execution_tracker
+        self._worker_orchestrator = worker_orchestrator
+        self._owns_worker_orchestrator = False
+
+    def _resolve_worker_orchestrator(
+        self, workspace_root: Path | None
+    ) -> WorkerOrchestrator | None:
+        if self._worker_orchestrator is not None:
+            return self._worker_orchestrator
+        if not self.config.enable_worker_orchestration or workspace_root is None:
+            return None
+        state_dir = (
+            self.config.state_dir.resolve()
+            if self.config.state_dir is not None
+            else self.store.db_path.parent.resolve()
+        )
+        exec_drivers = ExecutionDriversConfig.resolve(
+            stage_driver=self.config.stage_driver,
+            worker_driver=self.config.worker_driver,
+            reviewer_driver=self.config.reviewer_driver,
+            role_drivers=self.config.role_drivers or None,
+        )
+        self._worker_orchestrator = WorkerOrchestrator(
+            store=self.store,
+            workspace_root=workspace_root,
+            state_dir=state_dir,
+            execution_drivers=exec_drivers,
+            provider=self.provider,
+            nyx_skills_dir=self.config.nyx_skills_dir,
+            config=self.config.orchestrator_config,
+        )
+        self._owns_worker_orchestrator = True
+        return self._worker_orchestrator
+
+    def close(self) -> None:
+        """Release resources owned by this HermesService instance."""
+        if self._owns_worker_orchestrator and self._worker_orchestrator is not None:
+            self._worker_orchestrator.shutdown(wait=True)
+            self._worker_orchestrator = None
+            self._owns_worker_orchestrator = False
 
     def build_workflow_catalog(self) -> list[dict[str, Any]]:
         catalog = load_workflow_catalog(self.config.custom_workflows)
@@ -1862,6 +2437,18 @@ class HermesService:
         if lessons_snippet:
             sections.append(f"## Recalled Nyx Lessons (Read-Only)\n{lessons_snippet}")
 
+        ws_path = Path(thread.workspace_root).resolve() if thread.workspace_root else None
+        discovered_skills = discover_project_skills(
+            ws_path,
+            nyx_skills_dir=self.config.nyx_skills_dir,
+        )
+        skills_index = format_project_skills_index(discovered_skills)
+        if skills_index:
+            sections.append(f"## Project Playbooks & Skills (Read-Only)\n{skills_index}")
+
+        if self._worker_orchestrator is not None or self.config.enable_worker_orchestration:
+            sections.append(_HERMES_ORCHESTRATOR_PROMPT_ADDENDUM)
+
         if self.config.caller_mode == "zeus_supervised":
             sections.append(
                 "## Supervision Mode (Zeus-Supervised)\n"
@@ -2009,7 +2596,13 @@ class HermesService:
                 folded_lines.append(line)
                 folded_used += cost
 
-        system_parts = [_HERMES_SYSTEM_PROMPT.strip(), preamble]
+        orchestrator_active = (
+            self._worker_orchestrator is not None or self.config.enable_worker_orchestration
+        )
+        system_parts = [
+            _render_hermes_system_prompt(orchestrator_active=orchestrator_active),
+            preamble,
+        ]
         if dispatched_ledger:
             system_parts.append(ledger_header + "\n".join(dispatched_ledger))
         if folded_lines:
@@ -2061,10 +2654,18 @@ class HermesService:
             expected_prev_seq=expected_before_user,
         )
 
-        catalog = load_workflow_catalog(self.config.custom_workflows)
-        catalog_summary = summarize_workflow_catalog(catalog)
         effective_ws_root = (
             Path(thread.workspace_root).resolve() if thread.workspace_root else None
+        )
+        orchestrator = self._resolve_worker_orchestrator(effective_ws_root)
+        include_deprecated = (
+            (orchestrator is None)
+            if self.config.include_deprecated_workflows is None
+            else self.config.include_deprecated_workflows
+        )
+        catalog = load_workflow_catalog(self.config.custom_workflows)
+        catalog_summary = summarize_workflow_catalog(
+            catalog, include_deprecated=include_deprecated
         )
         dispatcher = (
             run_dispatcher
@@ -2097,6 +2698,8 @@ class HermesService:
             turn_fence=turn_fence,
             thread_id=thread.thread_id,
             execution_tracker=self._execution_tracker,
+            worker_orchestrator=orchestrator,
+            include_deprecated_workflows=include_deprecated,
         )
         initial_messages = self._build_turn_messages(
             thread=thread,
@@ -2113,6 +2716,15 @@ class HermesService:
             temperature=self.config.temperature,
         )
         reply_text = loop_result.final_content.strip()
+        if (
+            orchestrator is not None
+            and "[ESCALATION]" in reply_text
+            and orchestrator.active_worker_ids(thread_id=thread.thread_id)
+        ):
+            orchestrator.cancel_all_active(
+                thread_id=thread.thread_id,
+                reason="Stopped active workers before escalating to Zeus/user",
+            )
         if not reply_text:
             if toolkit.dispatched_runs:
                 latest = toolkit.dispatched_runs[-1]

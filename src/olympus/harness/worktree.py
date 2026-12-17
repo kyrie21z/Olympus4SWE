@@ -1169,3 +1169,260 @@ def remove_deleted_paths(
             if not ignore_errors:
                 raise
             continue
+
+
+@dataclass(frozen=True)
+class SandboxPromotionResult:
+    """Outcome of deterministically promoting sandbox changes into a target workspace."""
+
+    promoted: bool
+    dry_run: bool = False
+    promoted_paths: tuple[str, ...] = ()
+    deleted_paths: tuple[str, ...] = ()
+    conflict_paths: tuple[str, ...] = ()
+    error_message: str = ""
+
+
+def _path_content_digest(path: Path) -> tuple[str, str] | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            return ("link", os.readlink(path))
+        except OSError:
+            return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return ("file", digest.hexdigest())
+
+
+def _digest_from_fingerprint(fingerprint: str | None) -> tuple[str, str] | None:
+    if fingerprint is None:
+        return None
+    if fingerprint.startswith("link:"):
+        return ("link", fingerprint[5:])
+    if ":" in fingerprint:
+        _, hex_digest = fingerprint.split(":", 1)
+        return ("file", hex_digest)
+    return ("file", fingerprint)
+
+
+def _git_base_digest(
+    repo_root: Path, base_commit: str, rel: str
+) -> tuple[str, str] | None:
+    tree = _run_git(repo_root, "ls-tree", "-z", base_commit, "--", rel)
+    if tree.returncode != 0 or not tree.stdout:
+        return None
+    entry = tree.stdout.split("\0", 1)[0]
+    if not entry or "\t" not in entry:
+        return None
+    header = entry.split("\t", 1)[0].split()
+    if len(header) < 3:
+        return None
+    mode, obj_type, oid = header[0], header[1], header[2]
+    if obj_type != "blob":
+        return None
+    blob = subprocess.run(
+        ["git", "cat-file", "blob", oid],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    if blob.returncode != 0:
+        return None
+    if mode == "120000":
+        return ("link", blob.stdout.decode("utf-8", errors="replace"))
+    return ("file", hashlib.sha256(blob.stdout).hexdigest())
+
+
+def _validate_rel_containment(root: Path, rel: str) -> Path:
+    pure = PurePosixPath(rel)
+    if pure.is_absolute() or ".." in pure.parts:
+        raise ValueError(f"Refusing path outside workspace root: '{rel}'")
+    resolved_root = root.resolve()
+    candidate = root / rel
+    if not candidate.parent.resolve(strict=False).is_relative_to(resolved_root):
+        raise ValueError(f"Refusing path escaping workspace root: '{rel}'")
+    if not candidate.resolve(strict=False).is_relative_to(resolved_root):
+        raise ValueError(f"Refusing path escaping workspace root: '{rel}'")
+    return candidate
+
+
+def _backup_workspace_paths(
+    root: Path, rel_paths: Sequence[str]
+) -> dict[str, tuple[str, bytes | str, int] | None]:
+    backup: dict[str, tuple[str, bytes | str, int] | None] = {}
+    for rel in rel_paths:
+        target = root / rel
+        try:
+            info = os.lstat(target)
+        except OSError:
+            backup[rel] = None
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            backup[rel] = ("link", os.readlink(target), 0)
+        elif stat.S_ISREG(info.st_mode):
+            backup[rel] = ("file", target.read_bytes(), info.st_mode & 0o777)
+        else:
+            backup[rel] = None
+    return backup
+
+
+def _restore_workspace_paths(
+    root: Path,
+    backup: dict[str, tuple[str, bytes | str, int] | None],
+) -> None:
+    for rel, saved in backup.items():
+        target = root / rel
+        if saved is None:
+            if target.is_symlink() or target.is_file():
+                target.unlink(missing_ok=True)
+            continue
+        kind, payload, mode = saved
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink() or target.is_file():
+            target.unlink(missing_ok=True)
+        if kind == "link":
+            os.symlink(str(payload), target)
+        else:
+            assert isinstance(payload, bytes)
+            target.write_bytes(payload)
+            os.chmod(target, mode)
+
+
+def promote_sandbox_changes(
+    handle: SandboxHandle,
+    baseline: SandboxBaseline,
+    *,
+    changed_paths: Sequence[str],
+    target_root: Path | None = None,
+    forbidden_write_scope: Sequence[str] = (),
+    dry_run: bool = False,
+) -> SandboxPromotionResult:
+    """Deterministically promote verified sandbox changes with conflict detection & rollback.
+
+    Compares each target path against the sandbox's starting baseline to refuse overwriting
+    concurrent edits, then atomically applies additions, modifications, and deletions with
+    full rollback if any filesystem error occurs.
+    """
+    dst_root = (target_root or handle.repo_root).resolve()
+    src_root = handle.workspace_path.resolve()
+    if dst_root == src_root:
+        # Shared-workspace workers already wrote directly into target_root.
+        present = [
+            rel
+            for rel in changed_paths
+            if (src_root / rel).is_file() or (src_root / rel).is_symlink()
+        ]
+        deleted = [rel for rel in changed_paths if rel not in set(present)]
+        return SandboxPromotionResult(
+            promoted=not dry_run,
+            dry_run=dry_run,
+            promoted_paths=tuple(present),
+            deleted_paths=tuple(deleted),
+        )
+
+    policy = (
+        WorkspacePolicy(forbidden_write_scope=list(forbidden_write_scope))
+        if forbidden_write_scope
+        else None
+    )
+    baseline_map = baseline.mapping()
+    use_git_base = (
+        baseline.is_git
+        and baseline.base_commit is not None
+        and is_git_repo(dst_root)
+    )
+
+    promotion_paths: list[str] = []
+    deleted_paths: list[str] = []
+    conflict_paths: list[str] = []
+
+    for rel in sorted(set(changed_paths)):
+        if policy is not None and policy.forbidden_match(rel) is not None:
+            continue
+        dst_path = _validate_rel_containment(dst_root, rel)
+        src_path = _validate_rel_containment(src_root, rel)
+
+        src_digest = _path_content_digest(src_path)
+        dst_digest = _path_content_digest(dst_path)
+
+        if src_digest != dst_digest:
+            if rel in baseline_map:
+                base_digest = _digest_from_fingerprint(baseline_map[rel])
+            elif use_git_base and baseline.base_commit is not None:
+                base_digest = _git_base_digest(dst_root, baseline.base_commit, rel)
+            else:
+                base_digest = None
+            if dst_digest != base_digest:
+                conflict_paths.append(rel)
+                continue
+
+        if src_digest is None:
+            deleted_paths.append(rel)
+        else:
+            promotion_paths.append(rel)
+
+    if conflict_paths:
+        return SandboxPromotionResult(
+            promoted=False,
+            dry_run=dry_run,
+            promoted_paths=tuple(promotion_paths),
+            deleted_paths=tuple(deleted_paths),
+            conflict_paths=tuple(conflict_paths),
+            error_message=(
+                "Target workspace diverged since worker baseline on: "
+                + ", ".join(conflict_paths)
+            ),
+        )
+
+    if dry_run:
+        return SandboxPromotionResult(
+            promoted=False,
+            dry_run=True,
+            promoted_paths=tuple(promotion_paths),
+            deleted_paths=tuple(deleted_paths),
+        )
+
+    touched = [*promotion_paths, *deleted_paths]
+    backup = _backup_workspace_paths(dst_root, touched)
+    try:
+        if deleted_paths:
+            remove_deleted_paths(
+                dst_root,
+                deleted_paths,
+                forbidden_write_scope=forbidden_write_scope,
+                ignore_errors=False,
+            )
+        for rel in promotion_paths:
+            src_path = src_root / rel
+            dst_path = dst_root / rel
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            if dst_path.is_symlink() or dst_path.is_file():
+                dst_path.unlink()
+            if src_path.is_symlink():
+                os.symlink(os.readlink(src_path), dst_path)
+            else:
+                shutil.copy2(src_path, dst_path)
+    except OSError as exc:
+        try:
+            _restore_workspace_paths(dst_root, backup)
+        except OSError as rb_exc:
+            raise OSError(f"{exc} (rollback failed: {rb_exc})") from exc
+        raise
+
+    return SandboxPromotionResult(
+        promoted=True,
+        dry_run=False,
+        promoted_paths=tuple(promotion_paths),
+        deleted_paths=tuple(deleted_paths),
+    )

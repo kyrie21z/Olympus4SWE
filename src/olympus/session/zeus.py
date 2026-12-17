@@ -94,6 +94,7 @@ from olympus.session.hermes import (
     extract_hermes_escalation_draft,
     resolve_hermes_context_snippets,
     resolve_hermes_memory_lessons,
+    resolve_hermes_nyx_skills_dir,
 )
 from olympus.session.provisioning import (
     ProjectProvisioner,
@@ -441,6 +442,10 @@ def build_default_project_hermes_bridge(
             query=objective,
             olympus_home=config.olympus_home,
         )
+        nyx_skills_dir = resolve_hermes_nyx_skills_dir(
+            project_root,
+            olympus_home=config.olympus_home,
+        )
         wait = bool(config.wait or mode == "sync")
         executor = RunExecutionManager(
             mode="thread" if wait else "subprocess",
@@ -470,6 +475,7 @@ def build_default_project_hermes_bridge(
             provider=provider,
             config=HermesConfig(
                 workspace_root=project_root,
+                max_steps=20 if not config.record_only else HermesConfig().max_steps,
                 default_workspace_mode=project.default_workspace_mode,
                 stage_driver=config.stage_driver,
                 worker_driver=config.worker_driver,
@@ -478,6 +484,9 @@ def build_default_project_hermes_bridge(
                 project_context_snippet=project_ctx,
                 memory_lessons_snippet=lessons_ctx,
                 caller_mode="zeus_supervised",
+                enable_worker_orchestration=not config.record_only,
+                state_dir=project_state_dir,
+                nyx_skills_dir=nyx_skills_dir,
             ),
             run_dispatcher=dispatcher,
             execution_tracker=executor,
@@ -489,6 +498,7 @@ def build_default_project_hermes_bridge(
                 constraints=constraints,
             )
         finally:
+            hermes.close()
             executor.shutdown(wait=wait)
 
         dispatched_ids = [run.run_id for run in turn.dispatched_runs]

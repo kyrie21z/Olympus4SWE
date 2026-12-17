@@ -9,11 +9,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 import olympus.core.contracts as c
 import olympus.providers.base as pb
+from olympus.core.control import RunControl
 from olympus.core.store import RunStore
+from olympus.stages.align import _fuse_deliberation_into_spec
 from olympus.stages.deliberation import DeliberationStage
 from olympus.web.server import AriadneApp, create_fastapi_app
 from olympus.web.supervisor import RunSupervisor
@@ -886,3 +889,92 @@ def test_stage2_concurrent_commands_serialize_cas_and_block_active_run(tmp_path:
         assert not any(
             o.option_id == "opt-5" for o in stage.load_state(rid).options  # type: ignore[union-attr]
         )
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_stage1_web_projection_preserves_colliding_note_ids_and_independent_dispose(
+    tmp_path: Path, reverse_order: bool
+) -> None:
+    product = c.CritiqueNote(
+        id="N1",
+        perspective=c.CritiquePerspective.PRODUCT,
+        severity=c.CritiqueSeverity.WARNING,
+        summary="首页需要补充新用户引导",
+    )
+    qa = c.CritiqueNote(
+        id="N1",
+        perspective=c.CritiquePerspective.QA,
+        severity=c.CritiqueSeverity.BLOCKING,
+        summary="未发布的草稿不应出现在公开搜索结果中",
+    )
+    ordered = [qa, product] if reverse_order else [product, qa]
+    raw_summary = c.DeliberationSummary(
+        stage="align_deliberation",
+        merged_notes=ordered,
+        blocking_notes=[qa],
+    )
+    fused_spec = _fuse_deliberation_into_spec(_confirmed_spec(), raw_summary)
+
+    with _make_client(tmp_path, _scripted_responder(fused_spec)) as (store, client):
+        rid = store.create_run(title="s1-collision", workflow_name="deliberative_blueprint")
+        store.save_spec(rid, fused_spec, actor="align")
+        (tmp_path / "runs" / rid).mkdir(parents=True, exist_ok=True)
+        # Deliberately write raw colliding note IDs to disk to also verify projection resilience.
+        (tmp_path / "runs" / rid / "deliberation-align.json").write_text(
+            raw_summary.model_dump_json(), encoding="utf-8"
+        )
+
+        proj = client.get(f"/api/runs/{rid}").json()["projection"]
+        stage1 = proj["deliberation"]["stage1"]
+        notes_by_id = {n["id"]: n for n in stage1["merged_notes"]}
+        assert len(stage1["merged_notes"]) == 2
+        assert set(notes_by_id) == {"product:N1", "qa:N1"}
+        assert notes_by_id["product:N1"]["severity"] == "warning"
+        assert notes_by_id["qa:N1"]["severity"] == "blocking"
+        assert stage1["unresolved_blocking_ids"] == ["qa:N1"]
+
+        # Normal spec confirmation must fail while QA blocker is unresolved.
+        with pytest.raises(ValueError, match="unresolved blockers"):
+            RunControl(store).confirm_spec(run_id=rid, approver="offline-test")
+
+        # Disposing only the product warning leaves QA blocker unresolved.
+        disp_prod = client.post(
+            f"/api/runs/{rid}/command",
+            json={
+                "action": "dispose_dissent",
+                "note_id": "product:N1",
+                "disposition": "defer_out_of_scope",
+                "reason": "新用户引导排期到下一期",
+            },
+        )
+        assert disp_prod.status_code == 200, disp_prod.text
+        stage1_after_prod = disp_prod.json()["projection"]["deliberation"]["stage1"]
+        after_prod_by_id = {n["id"]: n for n in stage1_after_prod["merged_notes"]}
+        assert len(stage1_after_prod["merged_notes"]) == 2
+        assert after_prod_by_id["product:N1"]["resolved"] is True
+        assert after_prod_by_id["qa:N1"]["resolved"] is False
+        assert stage1_after_prod["unresolved_blocking_ids"] == ["qa:N1"]
+        with pytest.raises(ValueError, match="unresolved blockers"):
+            RunControl(store).confirm_spec(run_id=rid, approver="offline-test")
+
+        # Refreshing projection repeatedly never duplicates notes or drops QA blocker.
+        refreshed = client.get(f"/api/runs/{rid}").json()["projection"]["deliberation"]["stage1"]
+        assert len(refreshed["merged_notes"]) == 2
+        assert refreshed["unresolved_blocking_ids"] == ["qa:N1"]
+
+        # Disposing the QA blocker clears blockers and allows normal confirmation.
+        disp_qa = client.post(
+            f"/api/runs/{rid}/command",
+            json={
+                "action": "dispose_dissent",
+                "note_id": "qa:N1",
+                "disposition": "adopt",
+                "reason": "公开搜索仅返回 published 状态内容",
+            },
+        )
+        assert disp_qa.status_code == 200, disp_qa.text
+        stage1_after_qa = disp_qa.json()["projection"]["deliberation"]["stage1"]
+        assert len(stage1_after_qa["merged_notes"]) == 2
+        assert stage1_after_qa["unresolved_blocking_ids"] == []
+        confirmed = RunControl(store).confirm_spec(run_id=rid, approver="offline-test")
+        assert confirmed.status == c.SpecStatus.CONFIRMED

@@ -44,6 +44,11 @@ from urllib.parse import urlsplit
 from olympus.providers.auth import ExternalGatewayBinding
 from olympus.providers.factory import build_provider, resolve_external_gateway_from_env
 from olympus.providers.types import ProviderError
+from tests.evals.benchmarks.codebuddy_host_relay import (
+    DEFAULT_CODEBUDDY_ALLOWED_HOSTS,
+    CodeBuddyHostRelay,
+    normalize_allowed_hosts,
+)
 from tests.evals.benchmarks.harbor_together import (
     SessionEnvelopeView,
     build_install_script,
@@ -80,6 +85,13 @@ DEFAULT_HOST_UV_CONTAINER_PATH = "/opt/olympus-host-bin/uv"
 DEFAULT_HOST_PI_BIN_DIR_CONTAINER_PATH = "/opt/olympus-host-pi/bin"
 DEFAULT_HOST_PI_INSTALL_DIR_CONTAINER_PATH = "/opt/olympus-host-pi/install"
 DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH = "/opt/olympus-host-node/bin"
+DEFAULT_HOST_CODEBUDDY_ROOT_CONTAINER_PATH = "/opt/olympus-host-codebuddy"
+DEFAULT_CODEBUDDY_WRAPPER_CONTAINER_PATH = "/tmp/olympus-codebuddy/bin/codebuddy"
+DEFAULT_CODEBUDDY_NODE_SHIM_DIR = "/tmp/olympus-codebuddy/node-bin"
+DEFAULT_CODEBUDDY_AUTH_CONTAINER_PATH = "/run/olympus-codebuddy-auth/auth.info"
+DEFAULT_CODEBUDDY_AUTH_REL_DIR = ".local/share/CodeBuddyExtension/Data/Public/auth"
+DEFAULT_CODEBUDDY_AUTH_FILENAME = "Tencent-Cloud.coding-copilot.info"
+DEFAULT_CODEBUDDY_RELAY_AUDIT_FILENAME = "codebuddy_relay_audit.json"
 DEFAULT_PI_BUNDLE_CONTAINER_PATH = "/tmp/olympus-pi-bundle.tar.gz"
 DEFAULT_PI_WRAPPER_CONTAINER_PATH = "/tmp/olympus-pi/bin/pi"
 DEFAULT_PI_PACKAGE = "@mariozechner/pi-coding-agent"
@@ -93,10 +105,15 @@ DEFAULT_STALL_IDLE_THRESHOLD_SEC = 600.0
 DEFAULT_STALL_REPEAT_ERROR_THRESHOLD = 3
 PURE_PI_WORKFLOW = "pure_pi"
 PI_PSTACK_SKILL_WORKFLOW = "pi_pstack_skill"
+PURE_CODEBUDDY_WORKFLOW = "pure_codebuddy"
 BARE_PI_WORKFLOWS = frozenset({PURE_PI_WORKFLOW, PI_PSTACK_SKILL_WORKFLOW})
+BARE_WORKFLOWS = frozenset({PURE_PI_WORKFLOW, PI_PSTACK_SKILL_WORKFLOW, PURE_CODEBUDDY_WORKFLOW})
 DEFAULT_PURE_PI_CFG_DIR = "/tmp/olympus-pure-pi-cfg"
 DEFAULT_PURE_PI_EVENTS_PATH = "/tmp/olympus-pure-pi-events.jsonl"
 DEFAULT_PURE_PI_SKILLS_PROMPT_PATH = "/tmp/olympus-pstack-skills.md"
+DEFAULT_PURE_CODEBUDDY_CFG_DIR = "/tmp/olympus-pure-codebuddy-cfg"
+DEFAULT_PURE_CODEBUDDY_EVENTS_PATH = "/tmp/olympus-pure-codebuddy-events.jsonl"
+DEFAULT_CODEBUDDY_MODEL = "deepseek-v4.1-flash"
 PURE_PI_DEFAULT_TOOLS = "read,bash,edit,write,grep,find,ls"
 PURE_PI_PSTACK_SKILL_FILES: tuple[str, ...] = (
     "explore.md",
@@ -111,9 +128,11 @@ PURE_PI_PSTACK_SKILL_FILES: tuple[str, ...] = (
 _NODE_TRACE_MARKER = "# OLYMPUS_NODE_TRACE"
 _DRIVERS_USED_MARKER = "# OLYMPUS_DRIVERS_USED"
 _PI_PROVISION_MARKER = "# OLYMPUS_PI_PROVISION"
+_CODEBUDDY_PROVISION_MARKER = "# OLYMPUS_CODEBUDDY_PROVISION"
 _PATCH_CAPTURE_MARKER = "# OLYMPUS_PATCH_CAPTURE"
 _PURE_PI_RUN_MARKER = "# OLYMPUS_PURE_PI_RUN"
 _PURE_PI_EVENTS_MARKER = "# OLYMPUS_PURE_PI_EVENTS"
+_PURE_CODEBUDDY_RUN_MARKER = "# OLYMPUS_PURE_CODEBUDDY_RUN"
 _GIT_SANITIZE_MARKER = "# OLYMPUS_GIT_SANITIZE"
 _GATEWAY_RELAY_MARKER = "# OLYMPUS_GATEWAY_RELAY"
 _STALL_PROBE_MARKER = "# OLYMPUS_STALL_PROBE"
@@ -138,12 +157,28 @@ _PROXY_ENV_KEYS: tuple[str, ...] = (
     "all_proxy",
 )
 _PURE_PI_RUNNER_VERSION = "1"
+_PURE_CODEBUDDY_RUNNER_VERSION = "1"
 _NONEXISTENT_PROJECT_PROVIDERS_PATH = Path("/nonexistent-olympus-project-providers.json")
 _BARE_PI_ALLOWED_VALUE_FLAGS = frozenset(
     {"--thinking", "--tools", "-t", "--exclude-tools", "-xt"}
 )
 _BARE_PI_ALLOWED_BOOL_FLAGS = frozenset(
     {"--no-tools", "-nt", "--no-builtin-tools", "-nbt", "--verbose"}
+)
+_BARE_CODEBUDDY_ALLOWED_VALUE_FLAGS = frozenset(
+    {"--tools", "--context-window", "--max-turns", "--effort"}
+)
+_BARE_CODEBUDDY_ALLOWED_BOOL_FLAGS = frozenset({"--verbose"})
+_CODEBUDDY_SECRET_KEY_TOKENS = (
+    "token",
+    "secret",
+    "apikey",
+    "api_key",
+    "cookie",
+    "password",
+    "authorization",
+    "jwt",
+    "credential",
 )
 _UNTRACKED_DIFF_MAX_FILES = 64
 _TRACE_MAX_EVENTS = 80
@@ -463,7 +498,7 @@ def _arm_uses_opencode(
     arm: WorkflowArmSpec,
     extra_envs: Mapping[str, str] | None = None,
 ) -> bool:
-    if arm.is_bare_pi:
+    if arm.is_bare:
         return False
     stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
     for spec in (stage, worker, reviewer, *role_specs):
@@ -480,6 +515,8 @@ def _arm_requires_pi(
     """Return True when any role explicitly requests the ``pi`` driver."""
     if arm.is_bare_pi:
         return True
+    if arm.is_pure_codebuddy:
+        return False
     stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
     for spec in (stage, worker, reviewer, *role_specs):
         if spec.lower().partition("@")[0].strip() == "pi":
@@ -494,12 +531,68 @@ def _arm_needs_pi(
     """Return True whenever any arm role resolves to ``pi`` or ``auto``."""
     if arm.is_bare_pi:
         return True
+    if arm.is_pure_codebuddy:
+        return False
     stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
     for spec in (stage, worker, reviewer, *role_specs):
         name = spec.lower().partition("@")[0].strip()
         if name in ("", "auto", "pi"):
             return True
     return False
+
+
+def _arm_requires_codebuddy(
+    arm: WorkflowArmSpec,
+    extra_envs: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when the arm is ``pure_codebuddy`` or explicitly requests ``codebuddy``."""
+    if arm.is_pure_codebuddy:
+        return True
+    if arm.is_bare_pi:
+        return False
+    stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
+    for spec in (stage, worker, reviewer, *role_specs):
+        if spec.lower().partition("@")[0].strip() == "codebuddy":
+            return True
+    return False
+
+
+def _arm_needs_codebuddy(
+    arm: WorkflowArmSpec,
+    extra_envs: Mapping[str, str] | None = None,
+    *,
+    has_host_layout: bool = False,
+    has_higher_priority_driver: bool = False,
+) -> bool:
+    """Return True when the arm requires CodeBuddy or falls back to it via ``auto``."""
+    if _arm_requires_codebuddy(arm, extra_envs):
+        return True
+    if arm.is_bare_pi or not has_host_layout or has_higher_priority_driver:
+        return False
+    stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
+    for spec in (stage, worker, reviewer, *role_specs):
+        name = spec.lower().partition("@")[0].strip()
+        if name in ("", "auto", "codebuddy"):
+            return True
+    return False
+
+
+def _arm_inferred_driver_model(
+    arm: WorkflowArmSpec,
+    extra_envs: Mapping[str, str] | None = None,
+) -> str:
+    """Return explicit ``@model`` shared by external driver specs (e.g. ``codebuddy@model``)."""
+    if arm.is_bare:
+        return ""
+    stage, worker, reviewer, role_specs = _arm_driver_specs(arm, extra_envs)
+    models: list[str] = []
+    for spec in (stage, worker, reviewer, *role_specs):
+        _, sep, model_part = spec.partition("@")
+        if sep and model_part.strip():
+            cleaned = model_part.strip()
+            if cleaned not in models:
+                models.append(cleaned)
+    return models[0] if len(models) == 1 else ""
 
 
 def _dir_exposes_pi_secrets(directory: Path) -> bool:
@@ -601,6 +694,199 @@ def discover_host_pi_layout(
         pi_exec_name=candidate_pi.name,
         node_bin_dir=node_bin_dir,
         pi_install_dir=install_dir,
+    )
+
+
+def _dir_exposes_codebuddy_secrets(directory: Path) -> bool:
+    """Reject mounting directories that enclose host Pi or CodeBuddy credential stores."""
+    if _dir_exposes_pi_secrets(directory):
+        return True
+    resolved = directory.expanduser().resolve()
+    home = Path.home().resolve()
+    sensitive_roots = (
+        (home / ".codebuddy").resolve(),
+        (home / ".local" / "share" / "CodeBuddyExtension").resolve(),
+    )
+    for secret_root in sensitive_roots:
+        with suppress(ValueError):
+            secret_root.relative_to(resolved)
+            return True
+        with suppress(ValueError):
+            resolved.relative_to(secret_root)
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class HostCodeBuddyLayout:
+    """Validated read-only host CodeBuddy + Node layout safe to bind-mount into Docker."""
+
+    codebuddy_root_dir: Path
+    codebuddy_rel_exec: str
+    node_bin_dir: Path
+    auth_file: Path | None = None
+
+
+def _version_sort_key(path: Path) -> tuple[tuple[int, ...], str]:
+    parent_name = path.parent.parent.parent.name
+    parts: list[int] = []
+    for token in re.split(r"[^0-9]+", parent_name):
+        if token.isdigit():
+            parts.append(int(token))
+    return (tuple(parts), str(path))
+
+
+def _discover_host_node_bin(node_bin: Path | None = None) -> Path | None:
+    if node_bin is not None:
+        expanded = node_bin.expanduser()
+        return expanded.resolve() if expanded.is_file() else None
+    # Prefer isolated nvm / pi-node directories over system /usr/bin to avoid mounting OS bin dirs.
+    nvm_root = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_root.is_dir():
+        candidates = sorted(
+            (p for p in nvm_root.glob("*/bin/node") if p.is_file()),
+            key=lambda p: tuple(
+                int(tok) for tok in re.split(r"[^0-9]+", p.parent.parent.name) if tok.isdigit()
+            ),
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0].resolve()
+    pi_node = Path.home() / ".local" / "share" / "pi-node" / "current" / "bin" / "node"
+    if pi_node.is_file():
+        return pi_node.resolve()
+    found = shutil.which("node")
+    if found:
+        resolved = Path(found).expanduser().resolve()
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _discover_codebuddy_auth_file(auth_file: Path | None = None) -> Path | None:
+    """Locate the host CodeBuddy auth info file (never touches Pi/Google OAuth)."""
+    candidates: list[Path] = []
+    if auth_file is not None:
+        candidates.append(auth_file.expanduser())
+    else:
+        env_path = os.environ.get("CODEBUDDY_AUTH_FILE_PATH", "").strip()
+        if env_path:
+            candidates.append(Path(env_path).expanduser())
+        candidates.append(
+            Path.home()
+            / ".local"
+            / "share"
+            / "CodeBuddyExtension"
+            / "Data"
+            / "Public"
+            / "auth"
+            / "Tencent-Cloud.coding-copilot.info"
+        )
+    pi_agent_root = (Path.home() / ".pi" / "agent").resolve()
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        with suppress(ValueError):
+            resolved.relative_to(pi_agent_root)
+            continue
+        return resolved
+    return None
+
+
+def _extract_codebuddy_auth_secrets(auth_file: Path | None) -> tuple[str, ...]:
+    """Read auth token strings in-memory strictly for log/artifact redaction."""
+    if auth_file is None or not auth_file.is_file():
+        return ()
+    try:
+        payload = json.loads(auth_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return ()
+    secrets: list[str] = []
+
+    def _walk(node: Any, *, sensitive: bool = False) -> None:
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                key_low = str(k).lower()
+                is_sens = sensitive or any(tok in key_low for tok in _CODEBUDDY_SECRET_KEY_TOKENS)
+                _walk(v, sensitive=is_sens)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item, sensitive=sensitive)
+        elif isinstance(node, str) and sensitive:
+            cleaned = node.strip()
+            if len(cleaned) >= 8 and cleaned not in secrets:
+                secrets.append(cleaned)
+
+    _walk(payload)
+    return tuple(sorted(secrets, key=len, reverse=True))
+
+
+def _resolve_codebuddy_package_root(resolved_cb: Path) -> Path:
+    """Walk upward from the resolved CodeBuddy binary to find its minimal package root."""
+    for parent in resolved_cb.parents:
+        if (parent / "package.json").is_file():
+            return parent.resolve()
+        if parent.name == "node_modules":
+            break
+    return resolved_cb.parent.resolve()
+
+
+def discover_host_codebuddy_layout(
+    *,
+    codebuddy_bin: Path | None = None,
+    node_bin: Path | None = None,
+    auth_file: Path | None = None,
+) -> HostCodeBuddyLayout | None:
+    """Discover read-only host CodeBuddy package root, Node bin dir, and auth file."""
+    candidate_cb: Path | None = None
+    if codebuddy_bin is not None:
+        expanded = codebuddy_bin.expanduser()
+        if expanded.is_file():
+            candidate_cb = expanded
+    else:
+        env_bin = os.environ.get("OLYMPUS_CODEBUDDY_BIN", "").strip()
+        if env_bin:
+            expanded_env = Path(env_bin).expanduser()
+            if expanded_env.is_file():
+                candidate_cb = expanded_env
+        if candidate_cb is None:
+            found = shutil.which("codebuddy")
+            if found:
+                candidate_cb = Path(found).expanduser()
+        if candidate_cb is None:
+            t3_tools = Path.home() / ".t3" / "tools" / "codebuddy-code"
+            if t3_tools.is_dir():
+                matches = [p for p in t3_tools.glob("*/npm/bin/codebuddy") if p.is_file()]
+                if matches:
+                    matches.sort(key=_version_sort_key, reverse=True)
+                    candidate_cb = matches[0]
+    if candidate_cb is None or not candidate_cb.is_file():
+        return None
+
+    resolved_cb = candidate_cb.resolve()
+    package_root = _resolve_codebuddy_package_root(resolved_cb)
+    if _dir_exposes_codebuddy_secrets(package_root):
+        return None
+
+    try:
+        rel_exec = resolved_cb.relative_to(package_root).as_posix()
+    except ValueError:
+        return None
+
+    candidate_node = _discover_host_node_bin(node_bin)
+    if candidate_node is None:
+        return None
+    node_bin_dir = candidate_node.parent.resolve()
+    if _dir_exposes_codebuddy_secrets(node_bin_dir):
+        return None
+
+    discovered_auth = _discover_codebuddy_auth_file(auth_file)
+    return HostCodeBuddyLayout(
+        codebuddy_root_dir=package_root,
+        codebuddy_rel_exec=rel_exec,
+        node_bin_dir=node_bin_dir,
+        auth_file=discovered_auth,
     )
 
 
@@ -1906,21 +2192,27 @@ class WorkflowArmSpec:
             object.__setattr__(self, "workflow", normalized_wf)
             _validate_pure_pi_extra_cli_args(self.extra_cli_args)
             return
+        if normalized_wf == PURE_CODEBUDDY_WORKFLOW:
+            object.__setattr__(self, "workflow", normalized_wf)
+            _validate_pure_codebuddy_extra_cli_args(self.extra_cli_args)
+            return
         stage, worker, reviewer, extra_specs = _arm_driver_specs(self)
         for spec in (stage, worker, reviewer, *extra_specs):
             if spec.lower().partition("@")[0].strip() == "native":
                 raise ValueError(
                     "Custom native coding agent has been removed; configure an external driver "
-                    "('auto', 'pi', or 'opencode')."
+                    "('auto', 'pi', 'opencode', or 'codebuddy')."
                 )
 
     @property
-    def runner(self) -> Literal["olympus", "pure_pi", "pi_pstack_skill"]:
+    def runner(self) -> Literal["olympus", "pure_pi", "pi_pstack_skill", "pure_codebuddy"]:
         """Return the execution backend for this arm."""
         if self.workflow == PURE_PI_WORKFLOW:
             return "pure_pi"
         if self.workflow == PI_PSTACK_SKILL_WORKFLOW:
             return "pi_pstack_skill"
+        if self.workflow == PURE_CODEBUDDY_WORKFLOW:
+            return "pure_codebuddy"
         return "olympus"
 
     @property
@@ -1930,6 +2222,14 @@ class WorkflowArmSpec:
     @property
     def is_bare_pi(self) -> bool:
         return self.workflow in BARE_PI_WORKFLOWS
+
+    @property
+    def is_pure_codebuddy(self) -> bool:
+        return self.workflow == PURE_CODEBUDDY_WORKFLOW
+
+    @property
+    def is_bare(self) -> bool:
+        return self.workflow in BARE_WORKFLOWS
 
     @property
     def uses_pstack_skills(self) -> bool:
@@ -1968,16 +2268,16 @@ class WorkflowArmSpec:
             workflow = rhs.strip()
         if not workflow:
             raise ValueError(f"missing workflow name in arm spec {raw!r}")
-        if workflow.lower() in BARE_PI_WORKFLOWS:
+        if workflow.lower() in BARE_WORKFLOWS:
             workflow = workflow.lower()
         final_label = label or workflow
-        is_bare = workflow in BARE_PI_WORKFLOWS
+        is_bare = workflow in BARE_WORKFLOWS
         return cls(
             label=final_label,
             workflow=workflow,
-            provider=default_provider,
+            provider=None if workflow == PURE_CODEBUDDY_WORKFLOW else default_provider,
             model=model,
-            base_url=default_base_url,
+            base_url=None if workflow == PURE_CODEBUDDY_WORKFLOW else default_base_url,
             stage_driver=None if is_bare else default_stage_driver,
             worker_driver=None if is_bare else default_worker_driver,
             reviewer_driver=None if is_bare else default_reviewer_driver,
@@ -2005,6 +2305,8 @@ class EvalRunOptions:
     uv_python_dir: Path | None = None
     uv_bin: Path | None = None
     host_pi_layout: HostPiLayout | None = None
+    host_codebuddy_layout: HostCodeBuddyLayout | None = None
+    codebuddy_allowed_hosts: tuple[str, ...] = DEFAULT_CODEBUDDY_ALLOWED_HOSTS
     pi_bundle: Path | None = None
     pi_package: str = DEFAULT_PI_PACKAGE
     install_pi_fallback: bool = True
@@ -2036,6 +2338,11 @@ class EvalRunOptions:
             sorted({validate_gateway_port(p, name="gateway_ports") for p in self.gateway_ports})
         )
         object.__setattr__(self, "gateway_ports", normalized_ports)
+        object.__setattr__(
+            self,
+            "codebuddy_allowed_hosts",
+            normalize_allowed_hosts(self.codebuddy_allowed_hosts),
+        )
         object.__setattr__(
             self,
             "stall_check_interval_sec",
@@ -2544,6 +2851,8 @@ def build_session_start_command(
     hillclimb_config_container_path: str | None = None,
     pgid_file: str | None = DEFAULT_AGENT_PGID_FILE,
     pi_bin: str | None = None,
+    codebuddy_bin: str | None = None,
+    codebuddy_proxy_url: str | None = None,
 ) -> str:
     """Build the ``olympus session start`` shell command for one workflow arm."""
     args: list[str] = [
@@ -2575,6 +2884,15 @@ def build_session_start_command(
     prefix_parts = ["set -o pipefail"]
     if pi_bin:
         prefix_parts.append(f"export OLYMPUS_PI_BIN={shlex.quote(pi_bin)}")
+    if codebuddy_bin:
+        prefix_parts.append(f"export OLYMPUS_CODEBUDDY_BIN={shlex.quote(codebuddy_bin)}")
+    if codebuddy_proxy_url:
+        q_proxy = shlex.quote(codebuddy_proxy_url)
+        prefix_parts.append(
+            f"export HTTPS_PROXY={q_proxy} HTTP_PROXY={q_proxy} "
+            f"https_proxy={q_proxy} http_proxy={q_proxy} "
+            "NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1"
+        )
     if pgid_file:
         quoted_pgid = shlex.quote(pgid_file)
         prefix_parts.append(f"rm -f {quoted_pgid}")
@@ -3222,6 +3540,354 @@ def parse_pure_pi_jsonl(
         message=final_text,
         model=detected_model,
         stop_reason=last_stop_reason,
+        llm_calls=llm_calls,
+        tool_calls=tool_calls,
+        valid_events=valid_events,
+        token_usage=normalized_usage,
+        node_trace=numbered_trace,
+    )
+
+
+def _normalize_pure_codebuddy_extra_cli_args(args: Sequence[str]) -> list[str]:
+    """Validate and normalize ``--arm-cli-arg`` tokens forwarded to ``pure_codebuddy``."""
+    normalized: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx].strip()
+        if not token:
+            idx += 1
+            continue
+        if token == "--" or not token.startswith("-"):
+            raise ValueError(
+                f"pure_codebuddy extra_cli_args only accepts allowlisted flags, got {token!r}"
+            )
+        flag, eq, inline_val = token.partition("=")
+        if flag in _BARE_CODEBUDDY_ALLOWED_BOOL_FLAGS:
+            if eq:
+                raise ValueError(f"pure_codebuddy flag {flag!r} does not take a value")
+            normalized.append(flag)
+            idx += 1
+            continue
+        if flag in _BARE_CODEBUDDY_ALLOWED_VALUE_FLAGS:
+            if eq:
+                val = inline_val.strip()
+                if not val:
+                    raise ValueError(f"pure_codebuddy flag {flag!r} requires a non-empty value")
+                normalized.extend([flag, val])
+                idx += 1
+                continue
+            if idx + 1 >= len(args):
+                raise ValueError(f"pure_codebuddy flag {flag!r} requires a value")
+            val = args[idx + 1].strip()
+            if not val or val.startswith("-"):
+                raise ValueError(f"pure_codebuddy flag {flag!r} requires a value, got {val!r}")
+            normalized.extend([flag, val])
+            idx += 2
+            continue
+        raise ValueError(
+            f"unsupported pure_codebuddy extra_cli_arg {token!r}; allowed flags: "
+            + ", ".join(
+                sorted(_BARE_CODEBUDDY_ALLOWED_VALUE_FLAGS | _BARE_CODEBUDDY_ALLOWED_BOOL_FLAGS)
+            )
+        )
+    return normalized
+
+
+def _validate_pure_codebuddy_extra_cli_args(args: Sequence[str]) -> None:
+    _normalize_pure_codebuddy_extra_cli_args(args)
+
+
+def build_pure_codebuddy_command(
+    *,
+    codebuddy_bin: str,
+    arm: WorkflowArmSpec,
+    model: str | None = None,
+    codebuddy_proxy_url: str | None = None,
+    instruction_path: str = DEFAULT_INSTRUCTION_CONTAINER_PATH,
+    events_path: str = DEFAULT_PURE_CODEBUDDY_EVENTS_PATH,
+    pgid_file: str | None = DEFAULT_AGENT_PGID_FILE,
+) -> str:
+    """Build the bare ``codebuddy -p --output-format stream-json`` shell command."""
+    normalized_extras = _normalize_pure_codebuddy_extra_cli_args(arm.extra_cli_args)
+    args: list[str] = [
+        codebuddy_bin,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-mode",
+        "bypassPermissions",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "user",
+        "--no-session-persistence",
+    ]
+    resolved_model = (model or arm.model or "").strip()
+    if resolved_model:
+        args.extend(["--model", resolved_model])
+    if normalized_extras:
+        args.extend(normalized_extras)
+
+    quoted_events = shlex.quote(events_path)
+    q_cfg = shlex.quote(DEFAULT_PURE_CODEBUDDY_CFG_DIR)
+    lines = [
+        _PURE_CODEBUDDY_RUN_MARKER,
+        "set -o pipefail",
+        f"rm -rf {q_cfg} {quoted_events}",
+        f"mkdir -p {q_cfg}",
+        f"chmod 700 {q_cfg}",
+        f"export CODEBUDDY_CONFIG_DIR={q_cfg}",
+        f"export CODEBUDDY_CODE_DEBUG_LOGS_DIR="
+        f"{shlex.quote(DEFAULT_PURE_CODEBUDDY_CFG_DIR + '/logs')}",
+        "export CODEBUDDY_DISABLE_BACKGROUND_TASKS=1",
+        "export CODEBUDDY_DISABLE_PARENT_MEMORY=1",
+        "export CODEBUDDY_DISABLE_AUTO_MEMORY=1",
+        "export CODEBUDDY_MEMORY_ENABLED=0",
+        "export CODEBUDDY_SKIP_BUILTIN_MARKETPLACE=1",
+        "export CODEBUDDY_DISABLE_HOT_RELOAD=1",
+        'export CODEBUDDY_PLUGIN_DIRS=""',
+        "unset CODEBUDDY_ENV_FILE CODEBUDDY_CODE_SHELL_PREFIX",
+    ]
+    if codebuddy_proxy_url:
+        q_proxy = shlex.quote(codebuddy_proxy_url)
+        lines.append(
+            f"export HTTPS_PROXY={q_proxy} HTTP_PROXY={q_proxy} "
+            f"https_proxy={q_proxy} http_proxy={q_proxy} "
+            "NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1"
+        )
+    if pgid_file:
+        quoted_pgid = shlex.quote(pgid_file)
+        lines.append(f"rm -f {quoted_pgid}")
+        lines.append(f'printf "%s\\n" "$$" > {quoted_pgid}')
+    lines.append(f"MSG=$(cat {shlex.quote(instruction_path)})")
+    lines.append(f'{shlex.join(args)} -- "$MSG" > {quoted_events}')
+    return "\n".join(lines)
+
+
+def parse_pure_codebuddy_jsonl(
+    raw_jsonl: str | None,
+    *,
+    exit_code: int = 0,
+    timed_out: bool = False,
+    stderr: str = "",
+    actor: str = PURE_CODEBUDDY_WORKFLOW,
+) -> PurePiParsedOutput:
+    """Parse ``codebuddy -p --output-format stream-json`` JSONL into canonical telemetry."""
+    input_tokens = 0
+    output_tokens = 0
+    cache_read_tokens = 0
+    cache_write_tokens = 0
+    reasoning_tokens = 0
+    llm_calls = 0
+    tool_calls = 0
+    valid_events = 0
+    result_seen = False
+    result_is_error = False
+    result_subtype = ""
+    result_usage: Mapping[str, Any] | None = None
+    last_error_message = ""
+    final_text = ""
+    detected_model = ""
+    trace: list[dict[str, Any]] = []
+
+    for raw_line in (raw_jsonl or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, Mapping):
+            continue
+        record_type = record.get("type")
+        if not isinstance(record_type, str) or not record_type:
+            continue
+        valid_events += 1
+
+        if record_type == "system":
+            if record.get("subtype") == "init":
+                model_val = record.get("model")
+                if isinstance(model_val, str) and model_val.strip():
+                    detected_model = model_val.strip()
+            continue
+
+        if record_type == "assistant":
+            message = record.get("message")
+            if not isinstance(message, Mapping):
+                continue
+            model_val = message.get("model")
+            if isinstance(model_val, str) and model_val.strip():
+                detected_model = model_val.strip()
+
+            raw_content = message.get("content")
+            text_parts: list[str] = []
+            blocks: list[Mapping[str, Any]] = []
+            if isinstance(raw_content, str) and raw_content:
+                text_parts.append(raw_content)
+            elif isinstance(raw_content, list):
+                for block in raw_content:
+                    if not isinstance(block, Mapping):
+                        continue
+                    blocks.append(block)
+                    if block.get("type") == "text":
+                        text_val = block.get("text")
+                        if isinstance(text_val, str) and text_val:
+                            text_parts.append(text_val)
+            if text_parts:
+                final_text = "\n".join(text_parts)
+
+            usage_map = message.get("usage")
+            usage_dict = usage_map if isinstance(usage_map, Mapping) else {}
+            in_tok = _pi_non_negative_int(usage_dict.get("input_tokens"))
+            out_tok = _pi_non_negative_int(usage_dict.get("output_tokens"))
+            cache_r = _pi_non_negative_int(usage_dict.get("cache_read_input_tokens"))
+            cache_w = _pi_non_negative_int(usage_dict.get("cache_creation_input_tokens"))
+            reason_tok = _pi_non_negative_int(usage_dict.get("reasoning_tokens"))
+            if (in_tok + out_tok + cache_r + cache_w + reason_tok) > 0:
+                llm_calls += 1
+                input_tokens += in_tok
+                output_tokens += out_tok
+                cache_read_tokens += cache_r
+                cache_write_tokens += cache_w
+                reasoning_tokens += reason_tok
+                trace.append(
+                    {
+                        "stage": actor,
+                        "event_type": "llm.completed",
+                        "actor": actor,
+                        "created_at": "",
+                        "summary": {
+                            "step": llm_calls,
+                            "stop_reason": str(message.get("stop_reason") or "ok"),
+                        },
+                    }
+                )
+            for block in blocks:
+                if block.get("type") == "tool_use":
+                    tool_calls += 1
+                    tool_name = str(block.get("name") or "unknown")
+                    target = _pi_tool_target(block.get("input"))
+                    trace.append(
+                        {
+                            "stage": actor,
+                            "event_type": "tool.called",
+                            "actor": actor,
+                            "created_at": "",
+                            "summary": {
+                                "tool": tool_name,
+                                "target": target,
+                            },
+                        }
+                    )
+            continue
+
+        if record_type == "result":
+            result_seen = True
+            result_subtype = str(record.get("subtype") or "").strip()
+            result_is_error = bool(record.get("is_error")) or result_subtype.startswith("error")
+            if isinstance(record.get("usage"), Mapping):
+                result_usage = record["usage"]
+            model_usage = record.get("modelUsage")
+            if not detected_model and isinstance(model_usage, Mapping) and model_usage:
+                first_model = next(iter(model_usage.keys()), "")
+                if isinstance(first_model, str) and first_model.strip():
+                    detected_model = first_model.strip()
+            if result_is_error:
+                errors = record.get("errors")
+                if isinstance(errors, list) and errors:
+                    last_error_message = str(errors[0]).strip()
+                elif isinstance(record.get("result"), str) and record["result"].strip():
+                    last_error_message = str(record["result"]).strip()
+                elif record.get("error") is not None:
+                    last_error_message = str(record["error"]).strip()
+                else:
+                    last_error_message = f"codebuddy result error ({result_subtype or 'error'})"
+            else:
+                res_text = record.get("result")
+                if isinstance(res_text, str) and res_text.strip():
+                    final_text = res_text
+            continue
+
+        if record_type == "error":
+            err_msg = str(record.get("error") or record.get("message") or "").strip()
+            if err_msg:
+                last_error_message = err_msg
+
+    # Fall back to result.usage only when assistant messages did not report per-step usage.
+    if (
+        (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) == 0
+        and isinstance(result_usage, Mapping)
+    ):
+        input_tokens = _pi_non_negative_int(result_usage.get("input_tokens"))
+        output_tokens = _pi_non_negative_int(result_usage.get("output_tokens"))
+        cache_read_tokens = _pi_non_negative_int(result_usage.get("cache_read_input_tokens"))
+        cache_write_tokens = _pi_non_negative_int(result_usage.get("cache_creation_input_tokens"))
+        reasoning_tokens = _pi_non_negative_int(result_usage.get("reasoning_tokens"))
+        if (
+            (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) > 0
+            and llm_calls == 0
+        ):
+            llm_calls = 1
+
+    raw_usage_payload: dict[str, Any] = {
+        "llm_calls": llm_calls,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "by_actor": (
+            {
+                actor: {
+                    "calls": llm_calls,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "reasoning_tokens": reasoning_tokens,
+                    "cache_read_tokens": cache_read_tokens,
+                    "cache_write_tokens": cache_write_tokens,
+                }
+            }
+            if llm_calls > 0
+            or (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) > 0
+            else {}
+        ),
+    }
+    normalized_usage = normalize_token_usage(raw_usage_payload) or zero_token_usage()
+
+    stderr_tail = _tail(stderr, max_lines=10, max_chars=400)
+    if timed_out:
+        status = "timeout"
+        error = last_error_message or f"{actor} timed out"
+    elif result_is_error:
+        status = "failed"
+        error = last_error_message or f"codebuddy result error ({result_subtype or 'error'})"
+    elif exit_code != 0:
+        status = "failed"
+        error = last_error_message or stderr_tail or f"codebuddy exited with code {exit_code}"
+    elif valid_events == 0:
+        status = "failed"
+        error = stderr_tail or "codebuddy produced no stream-json events"
+    elif not result_seen:
+        status = "failed"
+        error = (
+            last_error_message
+            or stderr_tail
+            or "codebuddy stream-json ended without result event"
+        )
+    else:
+        status = "completed"
+        error = ""
+
+    trimmed_trace = trace[-_TRACE_MAX_EVENTS:]
+    numbered_trace = [{"seq": idx, **event} for idx, event in enumerate(trimmed_trace, start=1)]
+
+    return PurePiParsedOutput(
+        status=status,
+        error=error,
+        message=final_text,
+        model=detected_model,
+        stop_reason=result_subtype or ("success" if status == "completed" else status),
         llm_calls=llm_calls,
         tool_calls=tool_calls,
         valid_events=valid_events,
@@ -4079,7 +4745,30 @@ class DockerWorkflowEvaluator:
                     if ver_file.is_file():
                         host_pi_version = ver_file.read_text(encoding="utf-8").strip()
         proxy_envs = self._resolved_proxy_envs()
-        is_bare = arm.is_bare_pi
+        is_bare = arm.is_bare
+        is_bare_pi = arm.is_bare_pi
+        is_pure_cb = arm.is_pure_codebuddy
+        has_host_cb = self.options.host_codebuddy_layout is not None
+        has_higher_priority_driver = (
+            self.options.host_pi_layout is not None
+            or self.options.pi_bundle is not None
+            or bool(self.options.opencode_bin and self.options.opencode_bin.is_file())
+        )
+        arm_needs_cb = _arm_needs_codebuddy(
+            arm,
+            self.options.extra_envs,
+            has_host_layout=has_host_cb,
+            has_higher_priority_driver=has_higher_priority_driver,
+        )
+        host_cb_paths: dict[str, Any] = {}
+        if has_host_cb and self.options.host_codebuddy_layout is not None and arm_needs_cb:
+            cb_layout = self.options.host_codebuddy_layout
+            host_cb_paths = {
+                "codebuddy_root_dir": str(cb_layout.codebuddy_root_dir.expanduser().resolve()),
+                "codebuddy_rel_exec": cb_layout.codebuddy_rel_exec,
+                "node_bin_dir": str(cb_layout.node_bin_dir.expanduser().resolve()),
+                "auth_file_configured": bool(cb_layout.auth_file and cb_layout.auth_file.is_file()),
+            }
         payload: dict[str, Any] = {
             "task_id": task.task_id,
             "task_digest": _task_content_digest(task),
@@ -4088,9 +4777,11 @@ class DockerWorkflowEvaluator:
             "environment_digest": _environment_context_digest(task.task_dir / "environment"),
             "source_digest": "" if is_bare else source_digest,
             "arm_runner": arm.runner,
-            "pure_pi_runner_version": _PURE_PI_RUNNER_VERSION if is_bare else "",
-            "pure_pi_gateway_digest": gateway_digest if is_bare else "",
-            "providers_digest": _providers_config_digest(self.options.providers_file),
+            "pure_pi_runner_version": _PURE_PI_RUNNER_VERSION if is_bare_pi else "",
+            "pure_pi_gateway_digest": gateway_digest if is_bare_pi else "",
+            "providers_digest": (
+                "" if is_pure_cb else _providers_config_digest(self.options.providers_file)
+            ),
             "effective_model": self._resolve_effective_model(arm),
             "hillclimb_digest": "" if is_bare else _hillclimb_content_digest(task, arm),
             "allow_unsandboxed_repro": False if is_bare else self.options.allow_unsandboxed_repro,
@@ -4149,6 +4840,15 @@ class DockerWorkflowEvaluator:
         }
         if arm.uses_pstack_skills:
             payload["pstack_skills_digest"] = skills_digest
+        if arm_needs_cb:
+            payload["pure_codebuddy_runner_version"] = (
+                _PURE_CODEBUDDY_RUNNER_VERSION if is_pure_cb else ""
+            )
+            payload["arm_requires_codebuddy"] = _arm_requires_codebuddy(
+                arm, self.options.extra_envs
+            )
+            payload["host_codebuddy_paths"] = host_cb_paths
+            payload["codebuddy_allowed_hosts"] = list(self.options.codebuddy_allowed_hosts)
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -4165,10 +4865,13 @@ class DockerWorkflowEvaluator:
         arm: WorkflowArmSpec,
         envelope: SessionEnvelopeView | None = None,
     ) -> str:
-        if arm.is_bare_pi and envelope is not None:
+        if arm.is_bare and envelope is not None:
             raw_model = envelope.raw.get("model")
             if isinstance(raw_model, str) and raw_model.strip():
                 return raw_model.strip()
+        driver_model = _arm_inferred_driver_model(arm, self.options.extra_envs)
+        if driver_model:
+            return driver_model
         if arm.model:
             return arm.model
         if envelope is not None:
@@ -4446,6 +5149,99 @@ class DockerWorkflowEvaluator:
                     return resolved
         raise RuntimeError("Pi provisioning succeeded without reporting OLYMPUS_PI_BIN")
 
+    async def _provision_codebuddy(
+        self,
+        container: DockerWorkflowContainer,
+        *,
+        auth_container_path: str | None = None,
+        auth_filename: str = DEFAULT_CODEBUDDY_AUTH_FILENAME,
+    ) -> str:
+        """Ensure a working CodeBuddy CLI exists inside ``container`` and return its path."""
+        host_layout = self.options.host_codebuddy_layout
+        host_cb_exec = (
+            posixpath.join(
+                DEFAULT_HOST_CODEBUDDY_ROOT_CONTAINER_PATH, host_layout.codebuddy_rel_exec
+            )
+            if host_layout is not None
+            else ""
+        )
+        lines: list[str] = [
+            _CODEBUDDY_PROVISION_MARKER,
+            "set -eu",
+            'CB_BIN=""',
+            "check_cb() {",
+            '  cand="$1"',
+            '  [ -x "$cand" ] || return 1',
+            '  help_out=$("$cand" --help 2>&1) || return 1',
+            '  printf "%s\\n" "$help_out" | grep -q "stream-json" || return 1',
+            "}",
+            'if command -v codebuddy >/dev/null 2>&1 && check_cb "$(command -v codebuddy)"; then',
+            "  CB_BIN=$(command -v codebuddy)",
+        ]
+        if (
+            host_layout is not None
+            and not _dir_exposes_codebuddy_secrets(host_layout.codebuddy_root_dir)
+            and not _dir_exposes_codebuddy_secrets(host_layout.node_bin_dir)
+        ):
+            host_node_exec = posixpath.join(DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH, "node")
+            q_node_exec = shlex.quote(host_node_exec)
+            q_node_shim = shlex.quote(DEFAULT_CODEBUDDY_NODE_SHIM_DIR)
+            q_cb = shlex.quote(host_cb_exec)
+            q_wrap = shlex.quote(DEFAULT_CODEBUDDY_WRAPPER_CONTAINER_PATH)
+            # Expose ONLY the single `node` binary via a private shim dir so host binaries
+            # in `node_bin_dir` (e.g. /usr/bin or global CLIs) never hijack container PATH.
+            lines.extend(
+                [
+                    f"elif [ -x {q_node_exec} ] && {q_node_exec} --version >/dev/null 2>&1 "
+                    f"&& {q_node_exec} {q_cb} --help 2>&1 | grep -q 'stream-json'; then",
+                    f"  mkdir -p {q_node_shim} \"$(dirname {q_wrap})\"",
+                    f"  ln -sf {q_node_exec} {q_node_shim}/node",
+                    f"  printf '#!/bin/sh\\nexport PATH=\"%s:$PATH\"\\n"
+                    f"exec \"%s\" \"%s\" \"$@\"\\n' "
+                    f"{q_node_shim} {q_node_shim}/node {q_cb} > {q_wrap}",
+                    f"  chmod 755 {q_wrap}",
+                    f"  CB_BIN={q_wrap}",
+                ]
+            )
+        lines.extend(
+            [
+                "else",
+                '  echo "CodeBuddy CLI unavailable in container and no host layout mounted" >&2',
+                "  exit 1",
+                "fi",
+            ]
+        )
+        if auth_container_path:
+            # CodeBuddy CLI locates its session file strictly under
+            # $HOME/.local/share/CodeBuddyExtension/Data/Public/auth/<filename> and watches
+            # the parent directory; symlink to the read-only bind mount without copying secrets.
+            q_auth_src = shlex.quote(auth_container_path)
+            q_rel_dir = shlex.quote(DEFAULT_CODEBUDDY_AUTH_REL_DIR)
+            q_auth_name = shlex.quote(auth_filename or DEFAULT_CODEBUDDY_AUTH_FILENAME)
+            lines.extend(
+                [
+                    f'CB_AUTH_DIR="${{HOME:-/root}}/"{q_rel_dir}',
+                    'mkdir -p "$CB_AUTH_DIR"',
+                    'chmod 700 "$CB_AUTH_DIR"',
+                    f'ln -sf {q_auth_src} "$CB_AUTH_DIR/"{q_auth_name}',
+                ]
+            )
+        lines.append('printf "%s\\n" "$CB_BIN"')
+        res = await container.exec(
+            "\n".join(lines),
+            timeout=60,
+            shell="/bin/sh",
+        )
+        if res.exit_code != 0:
+            detail = _tail(_redact_text(res.stderr or res.stdout, self._known_secrets))
+            raise RuntimeError(
+                f"CodeBuddy CLI provisioning failed (exit={res.exit_code}): {detail}"
+            )
+        out_lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        if not out_lines:
+            raise RuntimeError("CodeBuddy CLI provisioning produced no executable path")
+        return out_lines[-1]
+
     async def _prepare_hillclimb_config(
         self,
         container: DockerWorkflowContainer,
@@ -4696,6 +5492,8 @@ class DockerWorkflowEvaluator:
         agent_timeout: float | None,
         secrets: Sequence[str],
         base_sha: str = "",
+        codebuddy_bin: str | None = None,
+        codebuddy_proxy_url: str | None = None,
     ) -> _AgentExecutionOutcome:
         session_cmd = build_session_start_command(
             olympus_bin=olympus_bin,
@@ -4706,6 +5504,8 @@ class DockerWorkflowEvaluator:
             hillclimb_config_container_path=hillclimb_path,
             pgid_file=DEFAULT_AGENT_PGID_FILE,
             pi_bin=pi_bin,
+            codebuddy_bin=codebuddy_bin,
+            codebuddy_proxy_url=codebuddy_proxy_url,
         )
         exec_timeout = effective_subprocess_timeout(agent_timeout)
         db_path = f"{DEFAULT_STATE_DIR}/olympus.db"
@@ -4891,6 +5691,97 @@ class DockerWorkflowEvaluator:
             stall_reason=stall_reason,
         )
 
+    async def _run_pure_codebuddy_agent(
+        self,
+        *,
+        container: DockerWorkflowContainer,
+        trial_dir: Path,
+        workspace: str,
+        codebuddy_bin: str,
+        arm: WorkflowArmSpec,
+        agent_timeout: float | None,
+        secrets: Sequence[str],
+        codebuddy_proxy_url: str | None = None,
+        base_sha: str = "",
+    ) -> _AgentExecutionOutcome:
+        cb_cmd = build_pure_codebuddy_command(
+            codebuddy_bin=codebuddy_bin,
+            arm=arm,
+            model=arm.model,
+            codebuddy_proxy_url=codebuddy_proxy_url,
+            instruction_path=DEFAULT_INSTRUCTION_CONTAINER_PATH,
+            events_path=DEFAULT_PURE_CODEBUDDY_EVENTS_PATH,
+            pgid_file=DEFAULT_AGENT_PGID_FILE,
+        )
+        exec_timeout = effective_subprocess_timeout(agent_timeout)
+        (
+            agent_res,
+            agent_duration,
+            timed_out,
+            stalled,
+            stall_reason,
+            termination_confirmed,
+        ) = await self._exec_agent_with_stall_monitor(
+            container=container,
+            cmd=cb_cmd,
+            workspace=workspace,
+            exec_timeout=exec_timeout,
+            events_path=DEFAULT_PURE_CODEBUDDY_EVENTS_PATH,
+            base_sha=base_sha,
+        )
+
+        events_res = await container.exec(
+            build_pure_pi_events_read_command(DEFAULT_PURE_CODEBUDDY_EVENTS_PATH),
+            timeout=30,
+            shell="/bin/sh",
+        )
+        raw_events = events_res.stdout if events_res.stdout.strip() else agent_res.stdout
+
+        _atomic_write_text(
+            trial_dir / "agent_stdout.log",
+            _redact_text(raw_events, secrets),
+        )
+        _atomic_write_text(
+            trial_dir / "agent_stderr.log",
+            _redact_text(agent_res.stderr, secrets),
+        )
+
+        parsed = parse_pure_codebuddy_jsonl(
+            raw_events,
+            exit_code=agent_res.exit_code,
+            timed_out=timed_out,
+            stderr=_redact_text(agent_res.stderr, secrets),
+            actor=arm.workflow,
+        )
+        envelope = parsed.to_envelope_view(
+            fallback_model=arm.model,
+            runner=arm.workflow,
+        )
+
+        safe_envelope = _redact_structure(dict(envelope.raw), secrets)
+        _atomic_write_text(
+            trial_dir / "envelope.json",
+            json.dumps(safe_envelope, indent=2, ensure_ascii=False) + "\n",
+        )
+        node_trace = _redact_structure(parsed.node_trace, secrets)
+        _atomic_write_text(
+            trial_dir / "node_trace.json",
+            json.dumps(node_trace, indent=2, ensure_ascii=False) + "\n",
+        )
+
+        return _AgentExecutionOutcome(
+            envelope=envelope,
+            usage=parsed.token_usage,
+            node_trace=node_trace,
+            drivers_used=["codebuddy"],
+            run_id="",
+            agent_duration_sec=agent_duration,
+            timed_out=timed_out,
+            termination_confirmed=termination_confirmed,
+            stalled=stalled,
+            stall_reason=stall_reason,
+        )
+
     async def run_trial(
         self,
         task: DockerBenchmarkTask,
@@ -4917,6 +5808,7 @@ class DockerWorkflowEvaluator:
         agent_timeout = self._resolve_agent_timeout(task)
         container: DockerWorkflowContainer | None = None
         gateway_relay: LocalGatewayRelay | None = None
+        codebuddy_relay: CodeBuddyHostRelay | None = None
         git_backup_dir: Path | None = None
         git_dir_container_path: str | None = None
         trial_secrets: tuple[str, ...] = self._known_secrets
@@ -4924,7 +5816,7 @@ class DockerWorkflowEvaluator:
         try:
             proxy_envs = self._resolved_proxy_envs()
             base_envs: dict[str, str] = {}
-            if not arm.is_bare_pi:
+            if not arm.is_bare:
                 base_envs["UV_LINK_MODE"] = "copy"
                 base_envs["OLYMPUS_NON_INTERACTIVE"] = "1"
                 if self.options.allow_unsandboxed_repro:
@@ -4965,6 +5857,9 @@ class DockerWorkflowEvaluator:
                     ).hexdigest()
                 if not effective_model and pure_pi_gateway.model_id:
                     effective_model = pure_pi_gateway.model_id
+            elif arm.is_pure_codebuddy:
+                if not effective_model:
+                    effective_model = DEFAULT_CODEBUDDY_MODEL
             else:
                 archive_path, source_digest = self._ensure_source_archive()
 
@@ -4997,7 +5892,7 @@ class DockerWorkflowEvaluator:
 
             mounts: list[tuple[Path, str, bool]] = []
             envs = dict(base_envs)
-            if not arm.is_bare_pi:
+            if not arm.is_bare:
                 if self.options.providers_file and self.options.providers_file.is_file():
                     mounts.append(
                         (
@@ -5035,6 +5930,7 @@ class DockerWorkflowEvaluator:
                     opencode_host = self.options.opencode_bin.expanduser().resolve()
                     mounts.append((opencode_host, "/usr/local/bin/opencode", True))
 
+            node_bin_mounted = False
             arm_needs_pi = _arm_needs_pi(arm, self.options.extra_envs)
             arm_requires_pi = _arm_requires_pi(arm, self.options.extra_envs)
             if (
@@ -5065,6 +5961,7 @@ class DockerWorkflowEvaluator:
                             True,
                         )
                     )
+                    node_bin_mounted = True
                     if layout.pi_install_dir and layout.pi_install_dir.is_dir():
                         install_dir = layout.pi_install_dir.expanduser().resolve()
                         if not _dir_exposes_pi_secrets(install_dir):
@@ -5076,17 +5973,93 @@ class DockerWorkflowEvaluator:
                                 )
                             )
 
+            arm_requires_cb = _arm_requires_codebuddy(arm, self.options.extra_envs)
+            has_higher_priority_driver = (
+                self.options.host_pi_layout is not None
+                or self.options.pi_bundle is not None
+                or bool(self.options.opencode_bin and self.options.opencode_bin.is_file())
+            )
+            arm_needs_cb = _arm_needs_codebuddy(
+                arm,
+                self.options.extra_envs,
+                has_host_layout=self.options.host_codebuddy_layout is not None,
+                has_higher_priority_driver=has_higher_priority_driver,
+            )
+            codebuddy_auth_container_path: str | None = None
+            codebuddy_auth_filename: str = DEFAULT_CODEBUDDY_AUTH_FILENAME
+            if arm_needs_cb and self.options.host_codebuddy_layout is not None:
+                cb_layout = self.options.host_codebuddy_layout
+                cb_root_dir = cb_layout.codebuddy_root_dir.expanduser().resolve()
+                cb_node_bin_dir = cb_layout.node_bin_dir.expanduser().resolve()
+                if (
+                    cb_root_dir.is_dir()
+                    and cb_node_bin_dir.is_dir()
+                    and not _dir_exposes_codebuddy_secrets(cb_root_dir)
+                    and not _dir_exposes_codebuddy_secrets(cb_node_bin_dir)
+                ):
+                    mounts.append(
+                        (
+                            cb_root_dir,
+                            DEFAULT_HOST_CODEBUDDY_ROOT_CONTAINER_PATH,
+                            True,
+                        )
+                    )
+                    if not node_bin_mounted:
+                        mounts.append(
+                            (
+                                cb_node_bin_dir,
+                                DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH,
+                                True,
+                            )
+                        )
+                        node_bin_mounted = True
+                    if cb_layout.auth_file is not None and cb_layout.auth_file.is_file():
+                        resolved_auth = cb_layout.auth_file.expanduser().resolve()
+                        mounts.append(
+                            (
+                                resolved_auth,
+                                DEFAULT_CODEBUDDY_AUTH_CONTAINER_PATH,
+                                True,
+                            )
+                        )
+                        codebuddy_auth_container_path = DEFAULT_CODEBUDDY_AUTH_CONTAINER_PATH
+                        codebuddy_auth_filename = resolved_auth.name
+                        cb_secrets = _extract_codebuddy_auth_secrets(resolved_auth)
+                        if cb_secrets:
+                            trial_secrets = tuple(
+                                sorted(
+                                    set(trial_secrets) | set(cb_secrets),
+                                    key=len,
+                                    reverse=True,
+                                )
+                            )
+
             gateway_targets: tuple[LocalGatewayTarget, ...] = ()
+            codebuddy_proxy_url: str | None = None
             if is_isolated_network(self.options.network):
                 gateway_targets, remote_gateway_urls = discover_local_gateway_targets(
-                    providers_file=self.options.providers_file,
-                    arm_base_url=arm.base_url,
+                    providers_file=(
+                        None if arm.is_pure_codebuddy else self.options.providers_file
+                    ),
+                    arm_base_url=None if arm.is_pure_codebuddy else arm.base_url,
                     pure_pi_models_json=(
                         pure_pi_gateway.models_json if pure_pi_gateway is not None else None
                     ),
                     container_envs=envs,
                     explicit_ports=self.options.gateway_ports,
                 )
+                if arm_needs_cb:
+                    codebuddy_relay = CodeBuddyHostRelay(
+                        allowed_hosts=self.options.codebuddy_allowed_hosts
+                    )
+                    cb_relay_port = await codebuddy_relay.start()
+                    codebuddy_proxy_url = codebuddy_relay.proxy_url
+                    gateway_targets = tuple(
+                        sorted(
+                            set(gateway_targets)
+                            | {LocalGatewayTarget(host="127.0.0.1", port=cb_relay_port)}
+                        )
+                    )
                 if gateway_targets:
                     gateway_relay = LocalGatewayRelay(gateway_targets)
                     relay_socket_dir = await gateway_relay.start()
@@ -5107,6 +6080,7 @@ class DockerWorkflowEvaluator:
             )
             olympus_bin = ""
             pi_bin: str | None = None
+            codebuddy_bin: str | None = None
             if arm.is_bare_pi:
                 pi_bin = await self._provision_pi(container)
                 if pure_pi_gateway is not None and pure_pi_gateway.models_json is not None:
@@ -5125,10 +6099,31 @@ class DockerWorkflowEvaluator:
                     await container.copy_bytes(
                         DEFAULT_PURE_PI_SKILLS_PROMPT_PATH, pstack_skills_prompt
                     )
+            elif arm.is_pure_codebuddy:
+                codebuddy_bin = await self._provision_codebuddy(
+                    container,
+                    auth_container_path=codebuddy_auth_container_path,
+                    auth_filename=codebuddy_auth_filename,
+                )
             else:
                 if archive_path is None:
                     raise RuntimeError("Olympus source archive was not prepared")
                 olympus_bin = await self._install_olympus(container, archive_path)
+                if arm_needs_cb:
+                    try:
+                        codebuddy_bin = await self._provision_codebuddy(
+                            container,
+                            auth_container_path=codebuddy_auth_container_path,
+                            auth_filename=codebuddy_auth_filename,
+                        )
+                    except RuntimeError:
+                        if arm_requires_cb:
+                            raise
+                        log.warning(
+                            "CodeBuddy CLI provisioning failed for auto arm %s; "
+                            "continuing without CodeBuddy",
+                            arm.label,
+                        )
                 if arm_needs_pi:
                     try:
                         pi_bin = await self._provision_pi(container)
@@ -5141,13 +6136,13 @@ class DockerWorkflowEvaluator:
                             timeout=15,
                             shell="/bin/sh",
                         )
-                        if oc_probe.exit_code != 0:
+                        if oc_probe.exit_code != 0 and codebuddy_bin is None:
                             raise
-                        # Disable any incompatible PATH `pi` so runtime `auto` selects opencode.
+                        # Disable incompatible PATH `pi` so runtime `auto` picks another driver.
                         pi_bin = "/nonexistent/olympus-pi-disabled"
                         log.warning(
-                            "Pi CLI provisioning failed for auto arm %s; falling back to container "
-                            "opencode",
+                            "Pi CLI provisioning failed for auto arm %s; "
+                            "falling back to available external driver",
                             arm.label,
                         )
             if gateway_relay is not None and gateway_targets:
@@ -5226,7 +6221,7 @@ class DockerWorkflowEvaluator:
             await container.copy_bytes(DEFAULT_INSTRUCTION_CONTAINER_PATH, task.instruction)
             hillclimb_path = (
                 None
-                if arm.is_bare_pi
+                if arm.is_bare
                 else await self._prepare_hillclimb_config(container, task, arm)
             )
             setup_duration = round(time.monotonic() - setup_start, 3)
@@ -5250,6 +6245,22 @@ class DockerWorkflowEvaluator:
                     ),
                     base_sha=base_sha,
                 )
+            elif arm.is_pure_codebuddy:
+                if codebuddy_bin is None:
+                    raise RuntimeError(
+                        "pure_codebuddy prerequisites (codebuddy_bin) were not prepared"
+                    )
+                outcome = await self._run_pure_codebuddy_agent(
+                    container=container,
+                    trial_dir=trial_dir,
+                    workspace=workspace,
+                    codebuddy_bin=codebuddy_bin,
+                    arm=arm,
+                    agent_timeout=agent_timeout,
+                    secrets=trial_secrets,
+                    codebuddy_proxy_url=codebuddy_proxy_url,
+                    base_sha=base_sha,
+                )
             else:
                 outcome = await self._run_olympus_agent(
                     container=container,
@@ -5262,7 +6273,28 @@ class DockerWorkflowEvaluator:
                     agent_timeout=agent_timeout,
                     secrets=trial_secrets,
                     base_sha=base_sha,
+                    codebuddy_bin=codebuddy_bin,
+                    codebuddy_proxy_url=codebuddy_proxy_url,
                 )
+
+            if codebuddy_relay is not None:
+                _atomic_write_text(
+                    trial_dir / DEFAULT_CODEBUDDY_RELAY_AUDIT_FILENAME,
+                    json.dumps(codebuddy_relay.audit_summary(), indent=2, ensure_ascii=False)
+                    + "\n",
+                )
+                with suppress(OSError, RuntimeError):
+                    await codebuddy_relay.stop()
+                codebuddy_relay = None
+            if codebuddy_auth_container_path:
+                q_rel = shlex.quote(DEFAULT_CODEBUDDY_AUTH_REL_DIR)
+                q_name = shlex.quote(codebuddy_auth_filename)
+                with suppress(OSError, RuntimeError):
+                    await container.exec(
+                        f'rm -f "${{HOME:-/root}}/"{q_rel}/{q_name}',
+                        timeout=15,
+                        shell="/bin/sh",
+                    )
 
             envelope = outcome.envelope
             usage = outcome.usage
@@ -5551,6 +6583,17 @@ class DockerWorkflowEvaluator:
             if container is not None and not self.options.keep_containers:
                 with suppress(RuntimeError):
                     await asyncio.shield(container.kill())
+            if codebuddy_relay is not None:
+                with suppress(OSError, RuntimeError):
+                    if trial_dir.is_dir():
+                        _atomic_write_text(
+                            trial_dir / DEFAULT_CODEBUDDY_RELAY_AUDIT_FILENAME,
+                            json.dumps(
+                                codebuddy_relay.audit_summary(), indent=2, ensure_ascii=False
+                            )
+                            + "\n",
+                        )
+                    await asyncio.shield(codebuddy_relay.stop())
             if gateway_relay is not None:
                 with suppress(OSError, RuntimeError):
                     await asyncio.shield(gateway_relay.stop())
@@ -6067,6 +7110,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable mounting host Pi and Node into containers (use --pi-bundle or fallback).",
     )
     parser.add_argument(
+        "--codebuddy-bin",
+        type=Path,
+        default=None,
+        help="Host CodeBuddy CLI executable mounted read-only into containers.",
+    )
+    parser.add_argument(
+        "--codebuddy-auth-file",
+        type=Path,
+        default=None,
+        help="Host CodeBuddy auth info file mounted read-only into containers.",
+    )
+    parser.add_argument(
+        "--no-host-codebuddy",
+        action="store_true",
+        help="Disable mounting host CodeBuddy CLI and Node into containers.",
+    )
+    parser.add_argument(
         "--pi-bundle",
         type=Path,
         default=None,
@@ -6273,6 +7333,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.no_host_pi
         else discover_host_pi_layout(pi_bin=args.pi_bin, node_bin=args.node_bin)
     )
+    host_codebuddy_layout = (
+        None
+        if args.no_host_codebuddy
+        else discover_host_codebuddy_layout(
+            codebuddy_bin=args.codebuddy_bin,
+            node_bin=args.node_bin,
+            auth_file=args.codebuddy_auth_file,
+        )
+    )
     pi_bundle: Path | None = None
     if args.pi_bundle is not None:
         candidate_bundle = args.pi_bundle.expanduser().resolve()
@@ -6292,6 +7361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         uv_python_dir=uv_python_dir,
         uv_bin=uv_bin,
         host_pi_layout=host_pi_layout,
+        host_codebuddy_layout=host_codebuddy_layout,
         pi_bundle=pi_bundle,
         pi_package=args.pi_package,
         forward_host_proxy=not args.no_forward_proxy,

@@ -29,18 +29,23 @@ from pathlib import Path
 from typing import Any, Literal
 
 from tests.evals.benchmarks.docker_workflow_eval import (
+    DEFAULT_CODEBUDDY_MODEL,
     DEFAULT_NETWORK_MODE,
     DEFAULT_STALL_CHECK_INTERVAL_SEC,
     DEFAULT_STALL_IDLE_THRESHOLD_SEC,
     DEFAULT_STALL_REPEAT_ERROR_THRESHOLD,
+    PURE_CODEBUDDY_WORKFLOW,
     PURE_PI_WORKFLOW,
     DockerWorkflowEvaluator,
     EvalRunOptions,
     TrialResult,
     WorkflowArmSpec,
+    _arm_requires_codebuddy,
+    discover_host_codebuddy_layout,
     discover_host_pi_layout,
     discover_tasks,
     format_agent_timeout,
+    load_key_ledger_pricing,
     validate_agent_timeout,
     write_scorecard_artifacts,
 )
@@ -71,6 +76,8 @@ OLYMPUS_BENCHMARK_METRICS_PREFIX = "OLYMPUS_BENCHMARK_METRICS="
 DEFAULT_OLYMPUS_WORKFLOW = "pstack_craft"
 Tier2SuiteName = Literal["featurebench", "swe_evo"]
 VALID_SUITES: tuple[Tier2SuiteName, ...] = ("featurebench", "swe_evo")
+Tier2DriverName = Literal["pi", "codebuddy"]
+VALID_DRIVERS: tuple[Tier2DriverName, ...] = ("pi", "codebuddy")
 
 
 @dataclass(frozen=True)
@@ -109,11 +116,33 @@ def load_tier2_manifest(
 def default_tier2_arms(
     *,
     olympus_workflow: str = DEFAULT_OLYMPUS_WORKFLOW,
+    driver: Tier2DriverName = "pi",
     provider: str | None = None,
     model: str | None = None,
     base_url: str | None = None,
+    control_model: str | None = None,
 ) -> list[WorkflowArmSpec]:
-    """Build default same-caliber comparison arms: ``pure_pi`` vs ``olympus``."""
+    """Build default same-caliber arms (``pure_pi`` or ``pure_codebuddy`` vs ``olympus``)."""
+    if driver == "codebuddy":
+        resolved_model = (model or DEFAULT_CODEBUDDY_MODEL).strip()
+        driver_spec = f"codebuddy@{resolved_model}" if resolved_model else "codebuddy"
+        return [
+            WorkflowArmSpec.parse(
+                f"pure_codebuddy={PURE_CODEBUDDY_WORKFLOW}",
+                default_model=resolved_model,
+            ),
+            WorkflowArmSpec.parse(
+                f"olympus={olympus_workflow}",
+                default_provider=provider,
+                default_model=control_model,
+                default_base_url=base_url,
+                default_stage_driver=driver_spec,
+                default_worker_driver=driver_spec,
+                default_reviewer_driver=driver_spec,
+            ),
+        ]
+    if driver != "pi":
+        raise ValueError(f"unsupported Tier 2 driver: {driver!r}")
     return [
         WorkflowArmSpec.parse(
             f"pure_pi={PURE_PI_WORKFLOW}",
@@ -597,9 +626,50 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OLYMPUS_WORKFLOW,
         help=f"Olympus workflow for the default olympus arm (default: {DEFAULT_OLYMPUS_WORKFLOW}).",
     )
+    parser.add_argument(
+        "--driver",
+        choices=VALID_DRIVERS,
+        default="pi",
+        help="External coding agent driver for default same-caliber arms (default: pi).",
+    )
     parser.add_argument("--provider", type=str, default=None, help="Default LLM provider.")
     parser.add_argument("--model", type=str, default=None, help="Default LLM model.")
+    parser.add_argument(
+        "--control-model",
+        type=str,
+        default=None,
+        help="Optional control-plane provider model for the olympus arm when --driver codebuddy.",
+    )
     parser.add_argument("--base-url", type=str, default=None, help="Default LLM base URL.")
+    parser.add_argument(
+        "--codebuddy-bin",
+        type=Path,
+        default=None,
+        help="Optional host CodeBuddy CLI executable mounted read-only into containers.",
+    )
+    parser.add_argument(
+        "--codebuddy-auth-file",
+        type=Path,
+        default=None,
+        help="Optional host CodeBuddy auth info file mounted read-only into containers.",
+    )
+    parser.add_argument(
+        "--node-bin",
+        type=Path,
+        default=None,
+        help="Optional host Node binary mounted read-only alongside host Pi/CodeBuddy.",
+    )
+    parser.add_argument(
+        "--no-host-codebuddy",
+        action="store_true",
+        help="Disable mounting host CodeBuddy CLI and Node into containers.",
+    )
+    parser.add_argument(
+        "--task",
+        action="append",
+        default=None,
+        help="Optional manifest task slug filter (repeatable).",
+    )
     parser.add_argument(
         "--providers-file",
         type=Path,
@@ -686,10 +756,42 @@ def _resolve_arms(args: argparse.Namespace) -> list[WorkflowArmSpec]:
     if not args.arm:
         return default_tier2_arms(
             olympus_workflow=args.olympus_workflow,
+            driver=args.driver,
             provider=args.provider,
             model=args.model,
             base_url=args.base_url,
+            control_model=args.control_model,
         )
+    if args.driver == "codebuddy":
+        resolved_model = (args.model or DEFAULT_CODEBUDDY_MODEL).strip()
+        driver_spec = f"codebuddy@{resolved_model}" if resolved_model else "codebuddy"
+        resolved_arms: list[WorkflowArmSpec] = []
+        for raw in args.arm:
+            parsed = WorkflowArmSpec.parse(
+                raw,
+                default_provider=args.provider,
+                default_model=resolved_model,
+                default_base_url=args.base_url,
+                default_stage_driver=driver_spec,
+                default_worker_driver=driver_spec,
+                default_reviewer_driver=driver_spec,
+            )
+            if not parsed.is_bare and "@" not in raw.split("=", 1)[-1]:
+                parsed = WorkflowArmSpec(
+                    label=parsed.label,
+                    workflow=parsed.workflow,
+                    provider=parsed.provider,
+                    model=args.control_model,
+                    base_url=parsed.base_url,
+                    gate_policy=parsed.gate_policy,
+                    stage_driver=parsed.stage_driver,
+                    worker_driver=parsed.worker_driver,
+                    reviewer_driver=parsed.reviewer_driver,
+                    hillclimb_config=parsed.hillclimb_config,
+                    extra_cli_args=parsed.extra_cli_args,
+                )
+            resolved_arms.append(parsed)
+        return resolved_arms
     return [
         WorkflowArmSpec.parse(
             raw,
@@ -699,6 +801,27 @@ def _resolve_arms(args: argparse.Namespace) -> list[WorkflowArmSpec]:
         )
         for raw in args.arm
     ]
+
+
+def _select_manifest_tasks(
+    manifest: FeatureBenchManifest | SweEvoManifest,
+    *,
+    requested_slugs: Sequence[str] | None,
+    limit: int | None,
+) -> tuple[list[str], list[str]]:
+    pairs = list(zip(manifest.instance_ids, manifest.task_slugs, strict=True))
+    if requested_slugs:
+        wanted = [s.strip() for s in requested_slugs if s.strip()]
+        by_slug = {slug: inst_id for inst_id, slug in pairs}
+        missing = [slug for slug in wanted if slug not in by_slug]
+        if missing:
+            raise ValueError(
+                f"requested --task slug(s) not in manifest {manifest.slice_id!r}: {missing}"
+            )
+        pairs = [(by_slug[slug], slug) for slug in wanted]
+    if limit is not None:
+        pairs = pairs[:limit]
+    return [inst_id for inst_id, _ in pairs], [slug for _, slug in pairs]
 
 
 def _materialize_suite(
@@ -799,11 +922,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         suite_plans: list[dict[str, Any]] = []
         for suite in suites:
             manifest = load_tier2_manifest(suite, manifest_path=args.manifest)
-            instance_ids = list(manifest.instance_ids)
-            task_slugs = list(manifest.task_slugs)
-            if args.limit is not None:
-                instance_ids = instance_ids[: args.limit]
-                task_slugs = task_slugs[: args.limit]
+            try:
+                instance_ids, task_slugs = _select_manifest_tasks(
+                    manifest,
+                    requested_slugs=args.task,
+                    limit=args.limit,
+                )
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
             suite_plans.append(
                 {
                     "suite": suite,
@@ -868,12 +995,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verifier_timeout_sec=args.verifier_timeout,
             )
 
-        selected_slugs = list(manifest.task_slugs)
-        if args.limit is not None:
-            selected_slugs = selected_slugs[: args.limit]
+        try:
+            _, selected_slugs = _select_manifest_tasks(
+                manifest,
+                requested_slugs=args.task,
+                limit=args.limit,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         tasks = discover_tasks(suite_tasks_root, task_ids=selected_slugs)
         discovered_uv = shutil.which("uv")
         discovered_opencode = shutil.which("opencode")
+        default_uv_cache = (Path.home() / ".cache" / "uv").expanduser()
+        default_uv_python = (Path.home() / ".local" / "share" / "uv" / "python").expanduser()
+        wants_codebuddy = not args.no_host_codebuddy and (
+            args.driver == "codebuddy" or any(_arm_requires_codebuddy(a) for a in arms)
+        )
         options = EvalRunOptions(
             output_dir=suite_output_dir,
             providers_file=(
@@ -883,14 +1021,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             network=args.network,
             strip_git_history=not args.no_strip_git_history,
+            uv_cache_dir=default_uv_cache.resolve() if default_uv_cache.is_dir() else None,
+            uv_python_dir=default_uv_python.resolve() if default_uv_python.is_dir() else None,
             uv_bin=Path(discovered_uv).resolve() if discovered_uv else None,
             opencode_bin=Path(discovered_opencode).resolve() if discovered_opencode else None,
-            host_pi_layout=discover_host_pi_layout(),
+            host_pi_layout=discover_host_pi_layout(node_bin=args.node_bin),
+            host_codebuddy_layout=(
+                discover_host_codebuddy_layout(
+                    codebuddy_bin=args.codebuddy_bin,
+                    node_bin=args.node_bin,
+                    auth_file=args.codebuddy_auth_file,
+                )
+                if wants_codebuddy
+                else None
+            ),
             agent_timeout_override_sec=agent_timeout,
             verifier_timeout_override_sec=args.verifier_timeout,
             stall_check_interval_sec=args.stall_check_interval,
             stall_idle_threshold_sec=args.stall_idle_threshold,
             stall_repeat_error_threshold=args.stall_repeat_error_threshold,
+            pricing_by_model=load_key_ledger_pricing(),
         )
         evaluator = DockerWorkflowEvaluator(options)
         results = asyncio.run(

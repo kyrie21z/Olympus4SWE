@@ -1051,3 +1051,105 @@ class TestCliAndTier2Comparison:
         assert bm.source == "trial_fallback"
         assert bm.fix_rate == 0.4
         assert bm.p2p_pass_rate == 1.0
+
+    def test_tier2_eval_mounts_host_uv_cache_and_python_dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.evals.benchmarks import tier2_eval as tier2_mod
+
+        fake_home = tmp_path / "home"
+        uv_cache = fake_home / ".cache" / "uv"
+        uv_python = fake_home / ".local" / "share" / "uv" / "python"
+        uv_cache.mkdir(parents=True)
+        uv_python.mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        tasks_root = tmp_path / "tasks"
+        out_dir = tmp_path / "out"
+        manifest = load_swe_evo_manifest()
+        first_slug = manifest.task_slugs[0]
+        task_dir = tasks_root / first_slug
+        (task_dir / "environment").mkdir(parents=True)
+        (task_dir / "tests").mkdir(parents=True)
+        (task_dir / "instruction.md").write_text("demo\n", encoding="utf-8")
+        (task_dir / "task.toml").write_text("[metadata]\n", encoding="utf-8")
+        (task_dir / "tests" / "test.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        captured: list[Any] = []
+
+        class _FakeEvaluator:
+            def __init__(self, options: Any) -> None:
+                captured.append(options)
+
+            async def run_matrix(self, tasks: Any, arms: Any, concurrency: int = 1) -> list[Any]:
+                return []
+
+        monkeypatch.setattr(tier2_mod, "DockerWorkflowEvaluator", _FakeEvaluator)
+        rc = tier2_main(
+            [
+                "--suite",
+                "swe_evo",
+                "--tasks-root",
+                str(tasks_root),
+                "--output",
+                str(out_dir),
+                "--limit",
+                "1",
+            ]
+        )
+        assert rc == 0
+        assert len(captured) == 1
+        assert captured[0].uv_cache_dir == uv_cache.resolve()
+        assert captured[0].uv_python_dir == uv_python.resolve()
+
+    def test_tier2_eval_driver_codebuddy_and_task_filter_dry_run(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        manifest = load_swe_evo_manifest()
+        target_slug = next(s for s in manifest.task_slugs if "pydantic" in s)
+        rc = tier2_main(
+            [
+                "--suite",
+                "swe_evo",
+                "--driver",
+                "codebuddy",
+                "--model",
+                "deepseek-v4.1-flash",
+                "--provider",
+                "bailian_qianwen",
+                "--control-model",
+                "qwen3.8-flash",
+                "--task",
+                target_slug,
+                "--dry-run",
+            ]
+        )
+        assert rc == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["suites"][0]["task_slugs"] == [target_slug]
+        arms = {arm["label"]: arm for arm in plan["arms"]}
+        assert set(arms) == {"pure_codebuddy", "olympus"}
+        assert arms["pure_codebuddy"]["workflow"] == "pure_codebuddy"
+        assert arms["pure_codebuddy"]["model"] == "deepseek-v4.1-flash"
+        assert arms["pure_codebuddy"]["provider"] is None
+        assert arms["olympus"]["workflow"] == "pstack_craft"
+        assert arms["olympus"]["provider"] == "bailian_qianwen"
+        assert arms["olympus"]["model"] == "qwen3.8-flash"
+        assert arms["olympus"]["stage_driver"] == "codebuddy@deepseek-v4.1-flash"
+        assert arms["olympus"]["worker_driver"] == "codebuddy@deepseek-v4.1-flash"
+        assert arms["olympus"]["reviewer_driver"] == "codebuddy@deepseek-v4.1-flash"
+
+    def test_tier2_eval_rejects_unknown_task_slug(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rc = tier2_main(
+            [
+                "--suite",
+                "swe_evo",
+                "--task",
+                "nonexistent-task-slug",
+                "--dry-run",
+            ]
+        )
+        assert rc == 2
+        assert "not in manifest" in capsys.readouterr().err

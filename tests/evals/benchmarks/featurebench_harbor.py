@@ -582,7 +582,11 @@ def _unwrap_hf_row(item: Any) -> Mapping[str, Any]:
     raise ValueError(f"expected record object, got {type(item).__name__}")
 
 
-def load_featurebench_file(path: Path | str) -> list[FeatureBenchInstance]:
+def load_featurebench_file(
+    path: Path | str,
+    *,
+    instance_ids: Sequence[str] | None = None,
+) -> list[FeatureBenchInstance]:
     """Load FeatureBench records from JSONL, JSON array, or HF datasets-server JSON."""
     source = Path(path).expanduser().resolve()
     text = source.read_text(encoding="utf-8")
@@ -624,12 +628,19 @@ def load_featurebench_file(path: Path | str) -> list[FeatureBenchInstance]:
                 raise ValueError(f"invalid JSONL at {source}:{line_no}: {exc}") from exc
             records.append(_unwrap_hf_row(decoded))
 
-    return [parse_featurebench_record(rec) for rec in records]
+    id_filter = set(instance_ids) if instance_ids is not None else None
+    parsed_instances: list[FeatureBenchInstance] = []
+    for rec in records:
+        if id_filter is not None and rec.get("instance_id") not in id_filter:
+            continue
+        parsed_instances.append(parse_featurebench_record(rec))
+    return parsed_instances
 
 
 def fetch_featurebench_split(
     split: str = "lite",
     *,
+    instance_ids: Sequence[str] | None = None,
     limit: int | None = None,
     offset: int = 0,
     timeout_sec: float = 30.0,
@@ -644,12 +655,15 @@ def fetch_featurebench_split(
     if limit == 0:
         return []
 
+    id_filter = set(instance_ids) if instance_ids is not None else None
     instances: list[FeatureBenchInstance] = []
     current_offset = offset
 
     while True:
-        remaining = HF_FETCH_BATCH_SIZE if limit is None else min(
-            HF_FETCH_BATCH_SIZE, limit - len(instances)
+        remaining = (
+            HF_FETCH_BATCH_SIZE
+            if (limit is None or id_filter is not None)
+            else min(HF_FETCH_BATCH_SIZE, limit - len(instances))
         )
         if remaining <= 0:
             break
@@ -675,7 +689,10 @@ def fetch_featurebench_split(
             break
 
         for row_item in rows:
-            instances.append(parse_featurebench_record(_unwrap_hf_row(row_item)))
+            raw = _unwrap_hf_row(row_item)
+            if id_filter is not None and raw.get("instance_id") not in id_filter:
+                continue
+            instances.append(parse_featurebench_record(raw))
             if limit is not None and len(instances) >= limit:
                 return instances
 
@@ -1544,6 +1561,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for exporting FeatureBench tasks to Harbor format."""
     args = build_arg_parser().parse_args(argv)
+    if args.limit is not None and args.limit < 0:
+        print(f"error: --limit must be >= 0, got {args.limit}", file=sys.stderr)
+        return 2
     manifest_path: Path | None = None
     if args.tier2_slice and args.manifest is not None:
         print("error: specify at most one of --tier2-slice or --manifest", file=sys.stderr)
@@ -1598,7 +1618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         selected_instance_ids = list(manifest.instance_ids)
 
     if args.input is not None:
-        instances = load_featurebench_file(args.input)
+        instances = load_featurebench_file(args.input, instance_ids=selected_instance_ids)
     else:
         fetch_split = (
             manifest.split if (manifest is not None and args.split == "lite") else args.split
@@ -1608,6 +1628,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         instances = fetch_featurebench_split(
             fetch_split,
+            instance_ids=selected_instance_ids,
             limit=fetch_limit,
             offset=args.offset,
         )

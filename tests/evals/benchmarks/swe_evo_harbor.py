@@ -33,7 +33,7 @@ import sys
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -180,23 +180,65 @@ def _validate_test_cmds(value: Any) -> str:
     return cleaned
 
 
+_DIFF_GIT_RE = re.compile(r"^diff --git a/(.+) b/(.+)$")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
 def _validate_patch_targets(patch_text: str, *, field_name: str) -> None:
     if not patch_text:
         return
+    old_rem = 0
+    new_rem = 0
+    in_hunk = False
     for line in patch_text.splitlines():
         if line.startswith("diff --git "):
-            parts = line.split()
-            if len(parts) < 4:
+            in_hunk = False
+            old_rem = 0
+            new_rem = 0
+            match = _DIFF_GIT_RE.match(line)
+            if not match:
                 raise ValueError(f"{field_name} has malformed diff header: {line!r}")
-            for raw_token in (parts[2], parts[3]):
-                rel = raw_token[2:] if raw_token.startswith(("a/", "b/")) else raw_token
+            for rel in (match.group(1), match.group(2)):
                 _validate_relative_posix_file(rel, field_name=field_name)
-        elif line.startswith(("--- ", "+++ ")):
+            continue
+
+        if in_hunk:
+            if line.startswith("\\ No newline at end of file"):
+                continue
+            if line.startswith(" "):
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+                if old_rem == 0 and new_rem == 0:
+                    in_hunk = False
+                continue
+            if line.startswith("-"):
+                old_rem = max(0, old_rem - 1)
+                if old_rem == 0 and new_rem == 0:
+                    in_hunk = False
+                continue
+            if line.startswith("+"):
+                new_rem = max(0, new_rem - 1)
+                if old_rem == 0 and new_rem == 0:
+                    in_hunk = False
+                continue
+            in_hunk = False
+
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match:
+            old_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            new_rem = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
+            in_hunk = old_rem > 0 or new_rem > 0
+            continue
+
+        if line.startswith(("--- ", "+++ ")):
             raw_path = line[4:].split("\t", 1)[0].strip()
             if raw_path == "/dev/null":
                 continue
             rel = raw_path[2:] if raw_path.startswith(("a/", "b/")) else raw_path
             _validate_relative_posix_file(rel, field_name=field_name)
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            raw_path = line.split(" ", 2)[2].strip()
+            _validate_relative_posix_file(raw_path, field_name=field_name)
 
 
 def parse_log_pytest(log: str) -> dict[str, str]:
@@ -625,7 +667,11 @@ def _unwrap_hf_row(item: Any) -> Mapping[str, Any]:
     raise ValueError(f"expected JSON object row, got {type(item).__name__}")
 
 
-def load_swe_evo_file(path: Path | str) -> list[SweEvoInstance]:
+def load_swe_evo_file(
+    path: Path | str,
+    *,
+    instance_ids: Sequence[str] | None = None,
+) -> list[SweEvoInstance]:
     """Load SWE-EVO instances from local JSONL, JSON array, or HF ``rows`` JSON."""
     file_path = Path(path).expanduser().resolve()
     raw_text = file_path.read_text(encoding="utf-8").strip()
@@ -647,7 +693,13 @@ def load_swe_evo_file(path: Path | str) -> list[SweEvoInstance]:
             records = [_unwrap_hf_row(decoded)]
         else:
             raise ValueError(f"unsupported SWE-EVO JSON payload in {file_path}")
-    return [parse_swe_evo_record(record) for record in records]
+    id_filter = set(instance_ids) if instance_ids is not None else None
+    parsed: list[SweEvoInstance] = []
+    for record in records:
+        if id_filter is not None and record.get("instance_id") not in id_filter:
+            continue
+        parsed.append(parse_swe_evo_record(record))
+    return parsed
 
 
 def fetch_swe_evo_split(
@@ -655,6 +707,7 @@ def fetch_swe_evo_split(
     *,
     dataset: str = HF_SWE_EVO_DATASET,
     config: str = HF_SWE_EVO_CONFIG,
+    instance_ids: Sequence[str] | None = None,
     limit: int | None = None,
     offset: int = 0,
     timeout_sec: float = 30.0,
@@ -668,6 +721,7 @@ def fetch_swe_evo_split(
     if limit == 0:
         return []
 
+    id_filter = set(instance_ids) if instance_ids is not None else None
     instances: list[SweEvoInstance] = []
     cursor = offset
     while True:
@@ -675,7 +729,9 @@ def fetch_swe_evo_split(
         if remaining is not None and remaining <= 0:
             break
         batch_len = (
-            HF_FETCH_BATCH_SIZE if remaining is None else min(HF_FETCH_BATCH_SIZE, remaining)
+            HF_FETCH_BATCH_SIZE
+            if (remaining is None or id_filter is not None)
+            else min(HF_FETCH_BATCH_SIZE, remaining)
         )
         query = urllib.parse.urlencode(
             {
@@ -697,7 +753,12 @@ def fetch_swe_evo_split(
         if not isinstance(rows, list) or not rows:
             break
         for row_item in rows:
-            instances.append(parse_swe_evo_record(_unwrap_hf_row(row_item)))
+            raw = _unwrap_hf_row(row_item)
+            if id_filter is not None and raw.get("instance_id") not in id_filter:
+                continue
+            instances.append(parse_swe_evo_record(raw))
+            if limit is not None and len(instances) >= limit:
+                return instances
         cursor += len(rows)
         if len(rows) < batch_len:
             break
@@ -776,6 +837,8 @@ def verify_swe_evo_slice_matches_manifest(
                 f"{entry.instance_id}: end_version_commit "
                 f"{instance.end_version_commit!r} != {entry.end_version_commit!r}"
             )
+        elif not instance.end_version_commit and entry.end_version_commit:
+            instance = replace(instance, end_version_commit=entry.end_version_commit)
         if instance.image != entry.image:
             mismatches.append(f"{entry.instance_id}: image {instance.image!r} != {entry.image!r}")
         if instance.log_parser != entry.log_parser:
@@ -1099,11 +1162,9 @@ def _render_test_sh(instance: SweEvoInstance) -> str:
 
 
 def render_verify_swe_evo_script() -> str:
-    """Return the standalone Python 3.10+ stdlib-only SWE-EVO container verifier script."""
+    """Return the standalone Python 3.6+ stdlib-only SWE-EVO container verifier script."""
     return '''#!/usr/bin/env python3
-"""Standalone SWE-EVO verifier executed inside the Harbor container."""
-
-from __future__ import annotations
+"""Standalone SWE-EVO verifier executed inside the Harbor container (Python 3.6+ compatible)."""
 
 import argparse
 import json
@@ -1114,7 +1175,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List, Optional, Tuple
 
 _SHELL_UNSAFE_CHARS = frozenset(";|&$`<>(){}\\\\'\\"!#~*?\\n\\r\\t\\x00")
 _TEST_STATUS_VALUES = ("PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS")
@@ -1128,7 +1189,17 @@ def _tail(text: str, *, max_chars: int = 4000) -> str:
     return text[-max_chars:]
 
 
-def _safe_repo_target(repo_dir: Path, raw_path: str) -> Path:
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _safe_repo_target(
+    repo_dir: Path, raw_path: str, *, allow_terminal_symlink: bool = False
+) -> Path:
     if not raw_path or raw_path.strip() != raw_path:
         raise ValueError(f"invalid test path: {raw_path!r}")
     if any(ch in _SHELL_UNSAFE_CHARS or ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
@@ -1139,14 +1210,19 @@ def _safe_repo_target(repo_dir: Path, raw_path: str) -> Path:
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError(f"test path contains invalid segment: {raw_path!r}")
     repo_root = repo_dir.resolve()
-    candidate = (repo_root / raw_path).resolve()
-    if not candidate.is_relative_to(repo_root):
+    lexical = repo_root / raw_path
+    if not _is_within(lexical.parent.resolve(), repo_root):
+        raise ValueError(f"test path parent escapes repo root: {raw_path!r}")
+    if allow_terminal_symlink and lexical.is_symlink():
+        return lexical
+    candidate = lexical.resolve()
+    if not _is_within(candidate, repo_root):
         raise ValueError(f"test path escapes repo root: {raw_path!r}")
     return candidate
 
 
-def _parse_log_pytest(log: str) -> dict[str, str]:
-    status_map: dict[str, str] = {}
+def _parse_log_pytest(log: str) -> Dict[str, str]:
+    status_map: Dict[str, str] = {}
     for line in log.splitlines():
         if any(line.startswith(status) for status in _TEST_STATUS_VALUES):
             if line.startswith("FAILED"):
@@ -1158,9 +1234,9 @@ def _parse_log_pytest(log: str) -> dict[str, str]:
     return status_map
 
 
-def _parse_log_pytest_options(log: str) -> dict[str, str]:
+def _parse_log_pytest_options(log: str) -> Dict[str, str]:
     option_pattern = re.compile(r"(.*?)\\[(.*)\\]")
-    status_map: dict[str, str] = {}
+    status_map: Dict[str, str] = {}
     for line in log.splitlines():
         if any(line.startswith(status) for status in _TEST_STATUS_VALUES):
             if line.startswith("FAILED"):
@@ -1180,8 +1256,8 @@ def _parse_log_pytest_options(log: str) -> dict[str, str]:
     return status_map
 
 
-def _parse_log_pytest_v2(log: str) -> dict[str, str]:
-    status_map: dict[str, str] = {}
+def _parse_log_pytest_v2(log: str) -> Dict[str, str]:
+    status_map: Dict[str, str] = {}
     escapes = "".join(chr(char) for char in range(1, 32))
     translator = str.maketrans("", "", escapes)
     for line in log.splitlines():
@@ -1199,8 +1275,8 @@ def _parse_log_pytest_v2(log: str) -> dict[str, str]:
     return status_map
 
 
-def _parse_log_pytest_pydantic(log: str) -> dict[str, str]:
-    status_map: dict[str, str] = {}
+def _parse_log_pytest_pydantic(log: str) -> Dict[str, str]:
+    status_map: Dict[str, str] = {}
     escapes = "".join(chr(char) for char in range(1, 32))
     translator = str.maketrans("", "", escapes)
     for line in log.splitlines():
@@ -1227,24 +1303,34 @@ _PARSERS = {
 }
 
 
-def _extract_patch_file_ops(patch_text: str) -> tuple[list[str], list[str]]:
+def _extract_patch_file_ops(patch_text: str) -> Tuple[List[str], List[str]]:
     hdr_re = re.compile(r"^diff --git a/(.*?) b/(.*?)$", re.M)
     matches = list(hdr_re.finditer(patch_text))
-    added_files: list[str] = []
-    modified_or_deleted: list[str] = []
+    paths_to_remove: List[str] = []
+    modified_or_deleted: List[str] = []
     for idx, match in enumerate(matches):
         apath, bpath = match.group(1), match.group(2)
         start = match.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(patch_text)
         block = patch_text[start:end]
-        if re.search(r"(?m)^new file mode \\d+", block) or re.search(r"(?m)^--- /dev/null", block):
-            added_files.append(bpath)
+        is_new = bool(
+            re.search(r"(?m)^new file mode \\d+", block)
+            or re.search(r"(?m)^--- /dev/null", block)
+        )
+        is_deleted = bool(
+            re.search(r"(?m)^deleted file mode \\d+", block)
+            or re.search(r"(?m)^\\+\\+\\+ /dev/null", block)
+        )
+        if is_new:
+            paths_to_remove.append(bpath)
         else:
             modified_or_deleted.append(apath)
-    return added_files, modified_or_deleted
+            if not is_deleted and bpath != apath:
+                paths_to_remove.append(bpath)
+    return paths_to_remove, modified_or_deleted
 
 
-def _build_test_argv(test_cmds: str, directives: list[str]) -> list[str]:
+def _build_test_argv(test_cmds: str, directives: List[str]) -> List[str]:
     tokens = shlex.split(test_cmds)
     if not tokens:
         raise ValueError("test_cmds is empty")
@@ -1257,7 +1343,7 @@ def _write_outputs(
     reward_file: Path,
     result_file: Path,
     reward: float,
-    payload: dict[str, Any],
+    payload: Dict[str, Any],
 ) -> None:
     reward_file.parent.mkdir(parents=True, exist_ok=True)
     result_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1271,10 +1357,10 @@ def _write_outputs(
 
 
 def _score(
-    status_map: dict[str, str],
-    fail_to_pass: list[str],
-    pass_to_pass: list[str],
-) -> dict[str, Any]:
+    status_map: Dict[str, str],
+    fail_to_pass: List[str],
+    pass_to_pass: List[str],
+) -> Dict[str, Any]:
     f2p_total = len(fail_to_pass)
     p2p_total = len(pass_to_pass)
     if f2p_total == 0:
@@ -1324,6 +1410,29 @@ def _score(
     }
 
 
+def _resolve_restore_ref(repo_dir: Path, base_commit: str) -> str:
+    if base_commit:
+        check = subprocess.run(
+            [
+                "git",
+                "-c",
+                f"safe.directory={repo_dir.resolve()}",
+                "cat-file",
+                "-e",
+                f"{base_commit}^{{commit}}",
+            ],
+            cwd=str(repo_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=30,
+            check=False,
+        )
+        if check.returncode == 0:
+            return base_commit
+    return "HEAD"
+
+
 def verify(
     *,
     spec_path: Path,
@@ -1334,6 +1443,7 @@ def verify(
 ) -> int:
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     instance_id = str(spec.get("instance_id") or "")
+    base_commit = str(spec.get("base_commit") or "").strip()
     fail_to_pass = [str(item) for item in (spec.get("fail_to_pass") or [])]
     pass_to_pass = [str(item) for item in (spec.get("pass_to_pass") or [])]
     test_directives = [str(item) for item in (spec.get("test_directives") or [])]
@@ -1342,7 +1452,7 @@ def verify(
     timeout_run = max(60, int(spec.get("timeout_run") or 1800))
 
     zero_metrics = _score({}, fail_to_pass, pass_to_pass)
-    result: dict[str, Any] = {
+    result: Dict[str, Any] = {
         "instance_id": instance_id,
         "reward": 0.0,
         "status": "failed",
@@ -1376,16 +1486,20 @@ def verify(
 
     patch_text = test_patch_path.read_text(encoding="utf-8") if test_patch_path.is_file() else ""
     if patch_text.strip():
-        added_files, modified_files = _extract_patch_file_ops(patch_text)
+        paths_to_remove, modified_files = _extract_patch_file_ops(patch_text)
         try:
-            for rel in added_files:
-                target = _safe_repo_target(repo_dir, rel)
+            for rel in paths_to_remove:
+                target = _safe_repo_target(repo_dir, rel, allow_terminal_symlink=True)
                 if target.is_symlink() or target.is_file():
                     target.unlink()
                 elif target.is_dir():
                     shutil.rmtree(target)
             for rel in modified_files:
-                _safe_repo_target(repo_dir, rel)
+                mod_target = _safe_repo_target(repo_dir, rel, allow_terminal_symlink=True)
+                if mod_target.is_symlink():
+                    mod_target.unlink()
+                else:
+                    _safe_repo_target(repo_dir, rel)
         except ValueError as exc:
             result["status"] = "invalid_patch_path"
             result["error"] = str(exc)
@@ -1394,19 +1508,21 @@ def verify(
             return 0
 
         if modified_files:
+            restore_ref = _resolve_restore_ref(repo_dir, base_commit)
             subprocess.run(
                 [
                     "git",
                     "-c",
                     f"safe.directory={repo_dir.resolve()}",
                     "checkout",
-                    "HEAD",
+                    restore_ref,
                     "--",
                     *modified_files,
                 ],
                 cwd=str(repo_dir),
-                capture_output=True,
-                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
                 timeout=60,
                 check=False,
             )
@@ -1422,8 +1538,9 @@ def verify(
         apply_proc = subprocess.run(
             apply_cmd,
             cwd=str(repo_dir),
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             timeout=120,
             check=False,
         )
@@ -1446,8 +1563,9 @@ def verify(
         proc = subprocess.run(
             argv,
             cwd=str(repo_dir),
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             timeout=timeout_run,
             check=False,
         )
@@ -1511,7 +1629,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     return verify(
         spec_path=args.spec,
@@ -1902,6 +2020,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for exporting SWE-EVO tasks to Harbor format."""
     args = build_arg_parser().parse_args(argv)
+    if args.limit is not None and args.limit < 0:
+        print(f"error: --limit must be >= 0, got {args.limit}", file=sys.stderr)
+        return 2
     if args.tier2_slice and args.manifest is not None:
         print("error: specify at most one of --tier2-slice or --manifest", file=sys.stderr)
         return 2
@@ -1955,7 +2076,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         selected_instance_ids = list(manifest.instance_ids)
 
     if args.input is not None:
-        instances = load_swe_evo_file(args.input)
+        instances = load_swe_evo_file(args.input, instance_ids=selected_instance_ids)
     else:
         fetch_split = (
             manifest.split
@@ -1965,6 +2086,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fetch_limit = args.limit if not selected_instance_ids else None
         instances = fetch_swe_evo_split(
             fetch_split,
+            instance_ids=selected_instance_ids,
             limit=fetch_limit,
             offset=args.offset,
         )

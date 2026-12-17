@@ -251,7 +251,11 @@ def extract_trial_benchmark_metrics(
         "timeout",
     ):
         fallback_fix = 0.0
-    fallback_p2p = 1.0 if trial.resolved else 0.0
+    fallback_p2p = (
+        1.0
+        if (trial.resolved or (suite == "swe_evo" and fallback_fix > 0.0))
+        else 0.0
+    )
     return TrialBenchmarkMetrics(
         benchmark=suite,
         resolved=bool(trial.resolved),
@@ -709,9 +713,9 @@ def _materialize_suite(
     if suite == "featurebench":
         assert isinstance(manifest, FeatureBenchManifest)
         instances = (
-            load_featurebench_file(materialize_from)
+            load_featurebench_file(materialize_from, instance_ids=manifest.instance_ids)
             if materialize_from is not None
-            else fetch_featurebench_split(manifest.split)
+            else fetch_featurebench_split(manifest.split, instance_ids=manifest.instance_ids)
         )
         matched = verify_featurebench_slice_matches_manifest(instances, manifest, strict=True)
         export_featurebench_harbor(
@@ -725,9 +729,9 @@ def _materialize_suite(
 
     assert isinstance(manifest, SweEvoManifest)
     instances_evo = (
-        load_swe_evo_file(materialize_from)
+        load_swe_evo_file(materialize_from, instance_ids=manifest.instance_ids)
         if materialize_from is not None
-        else fetch_swe_evo_split(manifest.split)
+        else fetch_swe_evo_split(manifest.split, instance_ids=manifest.instance_ids)
     )
     matched_evo = verify_swe_evo_slice_matches_manifest(instances_evo, manifest, strict=True)
     export_swe_evo_harbor(
@@ -743,6 +747,9 @@ def _materialize_suite(
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for Tier 2 benchmark dry-run, offline report generation, and live runs."""
     args = build_arg_parser().parse_args(argv)
+    if args.limit is not None and args.limit <= 0:
+        print(f"error: --limit must be a positive integer, got {args.limit}", file=sys.stderr)
+        return 2
     if args.suite == "all" and args.manifest is not None:
         print("error: --manifest cannot be used with --suite all", file=sys.stderr)
         return 2

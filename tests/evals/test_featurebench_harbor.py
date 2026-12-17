@@ -630,6 +630,8 @@ class TestTier2FrozenManifest:
         t2_plan = json.loads(capsys.readouterr().out)
         assert t2_plan["suites"][0]["task_count"] == 12
         assert [arm["label"] for arm in t2_plan["arms"]] == ["pure_pi", "olympus"]
+        assert main(["--tier2-slice", "--dry-run", "--limit", "-1"]) == 2
+        assert tier2_main(["--suite", "featurebench", "--dry-run", "--limit", "0"]) == 2
 
     def test_verifier_emits_structured_benchmark_metrics(self, tmp_path: Path) -> None:
         repo_dir, test_patch = _create_temp_featurebench_repo(

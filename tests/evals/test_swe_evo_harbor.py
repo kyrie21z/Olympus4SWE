@@ -263,8 +263,42 @@ class TestParseLoadAndScoring:
             parse_swe_evo_record(
                 _sample_record(test_patch="diff --git a/../escape.py b/../escape.py\n")
             )
+        with pytest.raises(ValueError, match="invalid path segment"):
+            parse_swe_evo_record(
+                _sample_record(
+                    test_patch=(
+                        "diff --git a/tests/a.py b/tests/a.py\n"
+                        "rename from tests/a.py\n"
+                        "rename to ../escaped_by_rename.py\n"
+                    )
+                )
+            )
+        with pytest.raises(ValueError, match="invalid path segment"):
+            parse_swe_evo_record(
+                _sample_record(
+                    test_patch=(
+                        "diff --git a/tests/a.py b/tests/a.py\n"
+                        "copy from tests/a.py\n"
+                        "copy to ../escaped_by_copy.py\n"
+                    )
+                )
+            )
         with pytest.raises(ValueError, match="invalid base_commit"):
             parse_swe_evo_record(_sample_record(base_commit="not-a-sha"))
+
+    def test_patch_validator_ignores_hunk_body_dashes_and_pluses(self) -> None:
+        hunk_patch = (
+            "diff --git a/pkg/query.py b/pkg/query.py\n"
+            "--- a/pkg/query.py\n"
+            "+++ b/pkg/query.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " SQL = '''\n"
+            "--- SELECT * FROM users; -- (unsafe chars in hunk body)\n"
+            "+++ /etc/passwd; echo hi\n"
+            " '''\n"
+        )
+        inst = parse_swe_evo_record(_sample_record(patch_text=hunk_patch))
+        assert inst.patch == hunk_patch
 
     def test_load_jsonl_json_and_hf_fetch(self, tmp_path: Path) -> None:
         r1 = _sample_record(instance_id="demo__a_1.0_1.1")
@@ -426,9 +460,14 @@ class TestAntiLeakageAndMaterialization:
         report = verify_swe_evo_task_anti_leakage(task_dir, inst)
         assert report.ok is True, report.violations
 
-        # Verifier script is valid standalone Python syntax & executable
+        # Verifier script is valid standalone Python 3.6+ syntax & executable
         verify_py = task_dir / "tests" / "verify_swe_evo.py"
-        ast.parse(verify_py.read_text(encoding="utf-8"))
+        verify_src = verify_py.read_text(encoding="utf-8")
+        ast.parse(verify_src, feature_version=(3, 6))
+        assert "from __future__ import annotations" not in verify_src
+        assert ".is_relative_to(" not in verify_src
+        assert "capture_output=" not in verify_src
+        assert "text=True" not in verify_src
         assert bool(verify_py.stat().st_mode & stat.S_IXUSR)
 
         task_toml = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
@@ -637,6 +676,106 @@ class TestVerifierEndToEnd:
         assert payload["test_run"]["timed_out"] is True
         assert payload["metrics"]["fix_rate"] == 0.0
 
+    def test_verifier_resets_committed_test_edits_renames_and_symlinks(
+        self, tmp_path: Path
+    ) -> None:
+        # (a) Agent modifies existing test file AND commits it; verifier restores base_commit.
+        repo_a, base_a, _, patch_a = _create_temp_evo_repo(
+            tmp_path / "committed",
+            impl_source=(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n\n"
+                "def divide(a: int, b: int) -> int:\n    return a // b\n"
+            ),
+        )
+        (repo_a / "tests" / "test_ops.py").write_text(
+            "def test_tampered():\n    assert True\n", encoding="utf-8"
+        )
+        _git(repo_a, "add", "-A")
+        _git(repo_a, "commit", "-m", "agent committed edited tests")
+        _, task_a = self._materialize_for_repo(tmp_path / "committed", base_a, patch_a)
+        proc_a = run_materialized_swe_evo_verifier(
+            task_a,
+            repo_dir=repo_a,
+            reward_file=tmp_path / "committed" / "reward.txt",
+            result_file=tmp_path / "committed" / "result.json",
+        )
+        assert proc_a.returncode == 0, proc_a.stderr
+        assert parse_reward_text((tmp_path / "committed" / "reward.txt").read_text()) == 1.0
+
+        # (b) test_patch adds a new file while agent planted a symlink pointing to pkg/ops.py.
+        repo_b, base_b, _, _ = _create_temp_evo_repo(
+            tmp_path / "symlink",
+            impl_source=(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n"
+            ),
+        )
+        new_test_patch = (
+            "diff --git a/tests/test_new.py b/tests/test_new.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/tests/test_new.py\n"
+            "@@ -0,0 +1,4 @@\n"
+            "+from pkg.ops import multiply\n"
+            "+\n"
+            "+def test_multiply():\n"
+            "+    assert multiply(3, 4) == 12\n"
+        )
+        (repo_b / "tests" / "test_new.py").symlink_to("../pkg/ops.py")
+        inst_b = parse_swe_evo_record(
+            _sample_record(
+                base_commit=base_b,
+                fail_to_pass=["tests/test_new.py::test_multiply"],
+                pass_to_pass=["tests/test_ops.py::test_add"],
+                test_patch=new_test_patch,
+                test_cmds="pytest -rA --tb=short --color=no",
+            )
+        )
+        task_b = materialize_swe_evo_task(inst_b, tmp_path / "symlink" / "task")
+        proc_b = run_materialized_swe_evo_verifier(
+            task_b,
+            repo_dir=repo_b,
+            reward_file=tmp_path / "symlink" / "reward.txt",
+            result_file=tmp_path / "symlink" / "result.json",
+        )
+        assert proc_b.returncode == 0, proc_b.stderr
+        assert (repo_b / "pkg" / "ops.py").is_file()
+        assert parse_reward_text((tmp_path / "symlink" / "reward.txt").read_text()) == 1.0
+
+        # (c) test_patch renames tests/test_ops.py -> tests/test_ops_v2.py with existing target.
+        repo_c, base_c, _, _ = _create_temp_evo_repo(
+            tmp_path / "rename",
+            impl_source="def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        rename_patch = (
+            "diff --git a/tests/test_ops.py b/tests/test_ops_v2.py\n"
+            "similarity index 100%\n"
+            "rename from tests/test_ops.py\n"
+            "rename to tests/test_ops_v2.py\n"
+        )
+        (repo_c / "tests" / "test_ops_v2.py").write_text(
+            "# conflicting agent file\n", encoding="utf-8"
+        )
+        inst_c = parse_swe_evo_record(
+            _sample_record(
+                base_commit=base_c,
+                fail_to_pass=["tests/test_ops_v2.py::test_add"],
+                pass_to_pass=[],
+                test_patch=rename_patch,
+                test_cmds="pytest -rA --tb=short --color=no",
+            )
+        )
+        task_c = materialize_swe_evo_task(inst_c, tmp_path / "rename" / "task")
+        proc_c = run_materialized_swe_evo_verifier(
+            task_c,
+            repo_dir=repo_c,
+            reward_file=tmp_path / "rename" / "reward.txt",
+            result_file=tmp_path / "rename" / "result.json",
+        )
+        assert proc_c.returncode == 0, proc_c.stderr
+        assert parse_reward_text((tmp_path / "rename" / "reward.txt").read_text()) == 1.0
+
 
 class TestCliAndTier2Comparison:
     def test_swe_evo_cli_dry_run_and_export(
@@ -838,3 +977,77 @@ class TestCliAndTier2Comparison:
         rep_meta = json.loads(capsys.readouterr().out)
         assert Path(rep_meta["comparison_json"]).is_file()
         assert Path(rep_meta["comparison_md"]).is_file()
+
+    def test_prefilter_skips_unselected_invalid_rows_limit_bounds_and_p2p_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        manifest = load_swe_evo_manifest(DEFAULT_TIER2_MANIFEST_PATH)
+        first = manifest.tasks[0]
+        good_row = _sample_record(
+            instance_id=first.instance_id,
+            repo=first.repo,
+            base_commit=first.base_commit,
+            end_version_commit="",  # verify manifest backfills end_version_commit
+            image=first.image,
+            log_parser=first.log_parser,
+            test_cmds=first.test_cmds,
+        )
+        bad_unselected_row = _sample_record(
+            instance_id="other__unselected_1.0_2.0",
+            fail_to_pass=[],
+            log_parser="non_pytest_parser",
+        )
+        split_jsonl = tmp_path / "full_split.jsonl"
+        split_jsonl.write_text(
+            json.dumps(bad_unselected_row) + "\n" + json.dumps(good_row) + "\n",
+            encoding="utf-8",
+        )
+
+        # Prefiltering skips unselected invalid row without raising.
+        loaded = load_swe_evo_file(split_jsonl, instance_ids=[first.instance_id])
+        assert len(loaded) == 1
+        matched = verify_swe_evo_slice_matches_manifest(loaded, manifest, strict=False)
+        assert matched[0].end_version_commit == first.end_version_commit
+
+        # Negative/zero --limit bounds fail closed with exit code 2.
+        assert main(["--tier2-slice", "--dry-run", "--limit", "-1"]) == 2
+        assert tier2_main(["--suite", "swe_evo", "--dry-run", "--limit", "0"]) == 2
+        assert tier2_main(["--suite", "swe_evo", "--dry-run", "--limit", "-2"]) == 2
+
+        # Fallback SWE-EVO partial fix (0 < reward < 1) preserves p2p_pass_rate == 1.0.
+        partial_trial = TrialResult(
+            task_id="t-partial",
+            category="release_evolution",
+            arm="pure_pi",
+            workflow="pure_pi",
+            model="demo",
+            image="demo:latest",
+            resolved=False,
+            reward=0.4,
+            status="completed",
+            failure_category="verifier_failed",
+            run_id="r1",
+            setup_duration_sec=1.0,
+            agent_duration_sec=10.0,
+            verifier_duration_sec=2.0,
+            total_duration_sec=13.0,
+            token_usage={
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "total_tokens": 150,
+                "cache_read_tokens": 0,
+            },
+            estimated_cost=None,
+            cost_currency=None,
+            patch_lines=10,
+            patch_files=["a.py"],
+            node_trace=[],
+            last_node="",
+            failure_excerpt="",
+            verifier_tail="",
+            artifact_dir="",
+        )
+        bm = extract_trial_benchmark_metrics(partial_trial, suite="swe_evo")
+        assert bm.source == "trial_fallback"
+        assert bm.fix_rate == 0.4
+        assert bm.p2p_pass_rate == 1.0

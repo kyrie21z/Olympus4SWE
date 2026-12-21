@@ -333,7 +333,7 @@ if __name__ == "__main__":
 
 def _install_fake_zcode(tmp_path: Path, name: str = "fake-zcode") -> Path:
     script = tmp_path / f"{name}.py"
-    script.write_text(_FAKE_ZCODE_SOURCE, encoding="utf-8")
+    script.write_text(f"#!{sys.executable}\n{_FAKE_ZCODE_SOURCE}", encoding="utf-8")
     _reset_zcode_availability_cache()
     if os.name == "nt":
         wrapper = tmp_path / f"{name}.cmd"

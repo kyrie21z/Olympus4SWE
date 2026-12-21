@@ -57,7 +57,7 @@ def _reject_native_spec(spec: str) -> str:
 
 
 _RESERVED_DRIVER_NAMES: frozenset[str] = frozenset(
-    {"native", "auto", "pi", "opencode", "codebuddy", "codex"}
+    {"native", "auto", "pi", "opencode", "codebuddy", "codex", "zcode"}
 )
 _EXTRA_DRIVERS_LOCK = threading.Lock()
 _EXTRA_EXTERNAL_DRIVERS: dict[
@@ -354,6 +354,7 @@ def resolve_driver_spec(
     2. ``pi`` (when ``pi_available()`` on an external-driver-eligible provider).
     3. ``opencode`` (when ``opencode_available()`` on an external-driver-eligible provider).
     4. ``codebuddy`` (when ``codebuddy_available()`` on an external-driver-eligible provider).
+    5. ``zcode`` (when ``zcode_available()`` on an external-driver-eligible provider).
     Raises :class:`ExternalDriverUnavailableError` if none is available.
     """
     cleaned = _reject_native_spec(spec)
@@ -372,6 +373,7 @@ def resolve_driver_spec(
         from olympus.harness.codebuddy import codebuddy_available
         from olympus.harness.opencode import opencode_available
         from olympus.harness.pi import pi_available
+        from olympus.harness.zcode import zcode_available
 
         if pi_available():
             return f"pi@{model}" if model else "pi"
@@ -379,12 +381,15 @@ def resolve_driver_spec(
             return f"opencode@{model}" if model else "opencode"
         if codebuddy_available():
             return f"codebuddy@{model}" if model else "codebuddy"
+        if zcode_available():
+            return f"zcode@{model}" if model else "zcode"
 
     raise ExternalDriverUnavailableError(
-        "No external coding agent driver is available (checked: pi, opencode, codebuddy). "
+        "No external coding agent driver is available (checked: pi, opencode, codebuddy, zcode). "
         "Install Pi (https://github.com/badlogic/pi-mono), OpenCode (https://opencode.ai), "
-        "or CodeBuddy (https://www.codebuddy.ai/docs/cli), or configure an explicit "
-        "registered external driver. Custom native coding agent fallback has been removed."
+        "CodeBuddy (https://www.codebuddy.ai/docs/cli), or ZCode (https://zcode.z.ai/), "
+        "or configure an explicit registered external driver. "
+        "Custom native coding agent fallback has been removed."
     )
 
 
@@ -460,6 +465,7 @@ def default_driver_factories(
     from olympus.harness.codex import CodexDriver
     from olympus.harness.opencode import OpenCodeDriver
     from olympus.harness.pi import PiDriver
+    from olympus.harness.zcode import ZCodeDriver
 
     settings = execution_drivers or ExecutionDriversConfig()
     pi_provider = settings.pi_provider
@@ -482,6 +488,11 @@ def default_driver_factories(
             context_window=context_window,
         ),
         "codebuddy": lambda: CodeBuddyDriver(
+            store=store,
+            run_id=run_id,
+            context_window=context_window,
+        ),
+        "zcode": lambda: ZCodeDriver(
             store=store,
             run_id=run_id,
             context_window=context_window,

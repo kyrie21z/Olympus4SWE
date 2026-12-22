@@ -167,7 +167,7 @@ def test_role_model_defaults_persistence_validation_and_corrupt_fallback(tmp_pat
         ModelSlotConfig(kind="driver", provider="pi", model="x/y", thinking_level="turbo")
     with pytest.raises(ValidationError):
         RoleModelDefaults(
-            worker=ModelSlotConfig(kind="api", provider="bailian", model="qwen3.8-flash")
+            worker=ModelSlotConfig(kind="api", provider="custom-compat", model="demo-flash")
         )
 
     desired = RoleModelDefaults(

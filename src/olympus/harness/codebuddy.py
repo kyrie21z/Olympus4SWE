@@ -382,6 +382,7 @@ class _CodeBuddyTurn:
         binary: str,
         store: RunStore | None,
         run_id: str | None,
+        thinking_level: str | None = None,
         context_window: int | None,
         cancel_grace_seconds: float,
         term_grace_seconds: float,
@@ -391,6 +392,10 @@ class _CodeBuddyTurn:
         self._binary = binary
         self._store = store
         self._run_id = run_id
+        self._thinking_level = (
+            (request.thinking_level if request.thinking_level is not None else thinking_level)
+            or ""
+        ).strip().lower() or None
         self._context_window = context_window
         self._cancel_grace_seconds = cancel_grace_seconds
         self._term_grace_seconds = term_grace_seconds
@@ -551,6 +556,8 @@ class _CodeBuddyTurn:
                 command += ["--resume", request.session_id.strip()]
         if request.model and request.model.strip():
             command += ["--model", request.model.strip()]
+        if self._thinking_level and self._thinking_level != "off":
+            command += ["--effort", self._thinking_level]
         effective_window = (
             request.context_window if request.context_window is not None else self._context_window
         )
@@ -1069,6 +1076,7 @@ class CodeBuddyDriver:
         binary: str | None = None,
         store: RunStore | None = None,
         run_id: str | None = None,
+        thinking_level: str | None = None,
         context_window: int | None = None,
         cancel_grace_seconds: float = 3.0,
         term_grace_seconds: float = 2.0,
@@ -1076,6 +1084,7 @@ class CodeBuddyDriver:
         self._binary = _resolve_binary(binary)
         self._store = store
         self._run_id = run_id
+        self._thinking_level = thinking_level
         self._context_window = context_window
         self._cancel_grace_seconds = cancel_grace_seconds
         self._term_grace_seconds = term_grace_seconds
@@ -1098,6 +1107,7 @@ class CodeBuddyDriver:
             binary=self._binary,
             store=self._store,
             run_id=self._run_id,
+            thinking_level=self._thinking_level,
             context_window=self._context_window,
             cancel_grace_seconds=self._cancel_grace_seconds,
             term_grace_seconds=self._term_grace_seconds,

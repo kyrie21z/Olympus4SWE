@@ -37,6 +37,12 @@ from olympus.core.contracts import (
     RunEvent,
     TaskPlan,
 )
+from olympus.harness.catalog import (
+    ModelCatalogItem,
+    ModelOptionSpec,
+    ModelSlotConfig,
+    RoleModelDefaults,
+)
 from olympus.web.zeus_schemas import (
     CreateZeusThreadRequest,
     EscalationListResponse,
@@ -268,8 +274,11 @@ class CreateRunRequest(StrictModel):
     title: str | None = None
     workflow_name: str | None = None
     provider_config: ProviderConfig = Field(default_factory=ProviderConfig)
+    stage_driver: str | None = None
     worker_driver: str | None = None
     reviewer_driver: str | None = None
+    thinking_level: str | None = None
+    pi_provider: str | None = None
     auto_approve: bool = False
     sync: bool = False
     constraints: list[str] | None = None
@@ -1153,15 +1162,31 @@ class CommandResponse(StrictModel):
 
 class ProviderStatus(StrictModel):
     id: str
-    dialect: str
-    default_model: str
-    configured: bool
-    env_vars: list[str]
+    dialect: str = ""
+    default_model: str = ""
+    configured: bool = False
+    env_vars: list[str] = Field(default_factory=list)
+    kind: Literal["api", "driver"] = "api"
+    label: str = ""
+    available: bool = False
+    models: list[ModelCatalogItem] = Field(default_factory=list)
+    error: str | None = None
 
 
 class ProvidersResponse(StrictModel):
     ok: Literal[True] = True
     providers: list[ProviderStatus]
+
+
+class UpdateModelDefaultsRequest(StrictModel):
+    primary: ModelSlotConfig | None = None
+    worker: ModelSlotConfig | None = None
+    reset: bool = False
+
+
+class ModelDefaultsResponse(StrictModel):
+    ok: Literal[True] = True
+    defaults: RoleModelDefaults
 
 
 class WorkflowSummary(StrictModel):
@@ -1288,6 +1313,12 @@ __all__ = [
     "RunSummary",
     "SeatState",
     "SeedDemoResponse",
+    "ModelCatalogItem",
+    "ModelDefaultsResponse",
+    "ModelOptionSpec",
+    "ModelSlotConfig",
+    "RoleModelDefaults",
+    "UpdateModelDefaultsRequest",
     "SelectDirectionCommand",
     "StagePipelineItem",
     "SwimlaneRow",

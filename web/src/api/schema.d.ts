@@ -276,6 +276,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/model-defaults": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Model Defaults */
+        get: operations["get_model_defaults_api_model_defaults_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Model Defaults */
+        patch: operations["update_model_defaults_api_model_defaults_patch"];
+        trace?: never;
+    };
     "/api/providers": {
         parameters: {
             query?: never;
@@ -1233,6 +1251,8 @@ export interface components {
              * @default false
              */
             init_git: boolean;
+            /** Pi Provider */
+            pi_provider?: string | null;
             provider_config?: components["schemas"]["ProviderConfig"];
             /** Raw Input */
             raw_input?: string | null;
@@ -1240,6 +1260,8 @@ export interface components {
             reviewer_driver?: string | null;
             /** Scope Paths */
             scope_paths?: string[] | null;
+            /** Stage Driver */
+            stage_driver?: string | null;
             /**
              * Sync
              * @default false
@@ -1247,6 +1269,8 @@ export interface components {
             sync: boolean;
             /** Task Type */
             task_type?: ("feature" | "fix" | "refactor" | "blueprint") | null;
+            /** Thinking Level */
+            thinking_level?: string | null;
             /** Title */
             title?: string | null;
             /** Worker Driver */
@@ -2325,6 +2349,69 @@ export interface components {
             /** Steer Count */
             steer_count: number;
         };
+        /**
+         * ModelCatalogItem
+         * @description One discovered or configured model exposed under a provider or external driver.
+         */
+        ModelCatalogItem: {
+            /** Context Window */
+            context_window?: string | null;
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Options */
+            options?: components["schemas"]["ModelOptionSpec"][];
+            /** Provider Prefix */
+            provider_prefix?: string | null;
+            /**
+             * Supports Thinking
+             * @default false
+             */
+            supports_thinking: boolean;
+        };
+        /** ModelDefaultsResponse */
+        ModelDefaultsResponse: {
+            defaults: components["schemas"]["RoleModelDefaults"];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+        };
+        /**
+         * ModelOptionSpec
+         * @description One selectable per-model parameter (e.g. Pi ``thinking`` or CodeBuddy ``effort``).
+         */
+        ModelOptionSpec: {
+            /** Default */
+            default?: string | null;
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Values */
+            values?: string[];
+        };
+        /**
+         * ModelSlotConfig
+         * @description Persisted provider/driver, model, and reasoning-level binding for one role tier.
+         */
+        ModelSlotConfig: {
+            /**
+             * Kind
+             * @default auto
+             * @enum {string}
+             */
+            kind: "auto" | "api" | "driver";
+            /** Model */
+            model?: string | null;
+            /** Provider */
+            provider?: string | null;
+            /** Thinking Level */
+            thinking_level?: string | null;
+        };
         /** NyxContextStatusResponse */
         NyxContextStatusResponse: {
             /** Active Lesson Count */
@@ -2790,16 +2877,45 @@ export interface components {
         };
         /** ProviderStatus */
         ProviderStatus: {
-            /** Configured */
+            /**
+             * Available
+             * @default false
+             */
+            available: boolean;
+            /**
+             * Configured
+             * @default false
+             */
             configured: boolean;
-            /** Default Model */
+            /**
+             * Default Model
+             * @default
+             */
             default_model: string;
-            /** Dialect */
+            /**
+             * Dialect
+             * @default
+             */
             dialect: string;
             /** Env Vars */
-            env_vars: string[];
+            env_vars?: string[];
+            /** Error */
+            error?: string | null;
             /** Id */
             id: string;
+            /**
+             * Kind
+             * @default api
+             * @enum {string}
+             */
+            kind: "api" | "driver";
+            /**
+             * Label
+             * @default
+             */
+            label: string;
+            /** Models */
+            models?: components["schemas"]["ModelCatalogItem"][];
         };
         /** ProviderTimeoutRetry */
         ProviderTimeoutRetry: {
@@ -3214,6 +3330,14 @@ export interface components {
             task_id: string;
             /** Verdict Id */
             verdict_id?: string;
+        };
+        /**
+         * RoleModelDefaults
+         * @description Out-of-repo dual-tier default model configuration persisted in ``$OLYMPUS_HOME``.
+         */
+        RoleModelDefaults: {
+            primary?: components["schemas"]["ModelSlotConfig"];
+            worker?: components["schemas"]["ModelSlotConfig"];
         };
         /** RunEvent */
         RunEvent: {
@@ -3793,6 +3917,16 @@ export interface components {
             tools: components["schemas"]["ReceiptTool"][];
             /** Turn Id */
             turn_id: string;
+        };
+        /** UpdateModelDefaultsRequest */
+        UpdateModelDefaultsRequest: {
+            primary?: components["schemas"]["ModelSlotConfig"] | null;
+            /**
+             * Reset
+             * @default false
+             */
+            reset: boolean;
+            worker?: components["schemas"]["ModelSlotConfig"] | null;
         };
         /** UpdateNyxProjectRequest */
         UpdateNyxProjectRequest: {
@@ -5133,9 +5267,91 @@ export interface operations {
             };
         };
     };
-    list_providers_api_providers_get: {
+    get_model_defaults_api_model_defaults_get: {
         parameters: {
             query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelDefaultsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_model_defaults_api_model_defaults_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateModelDefaultsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelDefaultsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    list_providers_api_providers_get: {
+        parameters: {
+            query?: {
+                refresh?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -5804,7 +6020,9 @@ export interface operations {
     };
     get_zeus_engine_api_zeus_engine_get: {
         parameters: {
-            query?: never;
+            query?: {
+                refresh?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;

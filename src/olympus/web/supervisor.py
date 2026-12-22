@@ -31,6 +31,11 @@ from olympus.graph import (
 )
 from olympus.graph.loader import WorkflowRuntime
 from olympus.graph.progress import resolve_resume_node
+from olympus.harness.catalog import (
+    ModelCatalogItem,
+    load_role_model_defaults,
+    probe_driver_catalog,
+)
 from olympus.harness.driver import (
     ActiveTurnHandle,
     DriverRegistry,
@@ -73,6 +78,7 @@ class RunSupervisor:
         store: RunStore,
         workspace_root: Path | str,
         artifacts_root: Path | None = None,
+        olympus_home: Path | str | None = None,
         provider_builder: ProviderBuilder | None = None,
         driver_registry: DriverRegistry | None = None,
         max_workers: int = 4,
@@ -83,6 +89,9 @@ class RunSupervisor:
             artifacts_root
             if artifacts_root is not None
             else self.workspace_root / ".olympus" / "runs"
+        )
+        self.olympus_home = (
+            Path(olympus_home).expanduser().resolve() if olympus_home is not None else None
         )
         self.provider_builder = provider_builder
         self.driver_registry = driver_registry or DriverRegistry()
@@ -158,8 +167,13 @@ class RunSupervisor:
         )
         return any(env.get(name, "").strip() for name in names)
 
-    def list_providers_status(self) -> list[dict[str, Any]]:
-        """Registry view with configuration booleans only — secrets never leave the process."""
+    def list_providers_status(
+        self,
+        *,
+        include_drivers: bool = True,
+        refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Unified provider & external-driver catalog — secrets never leave the process."""
         registry = ProviderRegistry.load(
             project_providers_path=self.workspace_root / ".olympus" / "providers.json"
         )
@@ -168,19 +182,56 @@ class RunSupervisor:
             spec = registry.get(provider_id)
             if spec is None:
                 continue
+            configured = self._configured(spec)
+            seen_models: set[str] = set()
+            model_items: list[dict[str, Any]] = []
+            for raw_model in (spec.default_model, *spec.models):
+                cleaned_model = (raw_model or "").strip()
+                if not cleaned_model or cleaned_model in seen_models:
+                    continue
+                seen_models.add(cleaned_model)
+                model_items.append(
+                    ModelCatalogItem(
+                        id=cleaned_model,
+                        label=cleaned_model,
+                        provider_prefix=spec.id,
+                    ).model_dump(mode="json")
+                )
             statuses.append(
                 {
                     "id": spec.id,
                     "dialect": spec.dialect,
                     "default_model": spec.default_model,
-                    "configured": self._configured(spec),
+                    "configured": configured,
                     "env_vars": [
                         name
                         for name in (spec.api_key_env, spec.api_keys_env)
                         if name is not None
                     ],
+                    "kind": "api",
+                    "label": spec.id,
+                    "available": configured,
+                    "models": model_items,
+                    "error": None,
                 }
             )
+        if include_drivers:
+            for driver_entry in probe_driver_catalog(refresh=refresh):
+                default_model = driver_entry.models[0].id if driver_entry.models else ""
+                statuses.append(
+                    {
+                        "id": driver_entry.id,
+                        "dialect": "external-driver",
+                        "default_model": default_model,
+                        "configured": driver_entry.available,
+                        "env_vars": [],
+                        "kind": "driver",
+                        "label": driver_entry.label,
+                        "available": driver_entry.available,
+                        "models": [m.model_dump(mode="json") for m in driver_entry.models],
+                        "error": driver_entry.error,
+                    }
+                )
         return statuses
 
     def _builder(self, config: dict[str, Any]) -> LLMProvider:
@@ -1021,8 +1072,11 @@ class RunSupervisor:
         raw_input: str,
         workflow_name: str = "product_blueprint",
         provider_config: dict[str, Any] | None = None,
+        stage_driver: str | None = None,
         worker_driver: str | None = None,
         reviewer_driver: str | None = None,
+        thinking_level: str | None = None,
+        pi_provider: str | None = None,
         monitor_model: str | None = None,
         auto_approve: bool = False,
         sync: bool = False,
@@ -1053,9 +1107,39 @@ class RunSupervisor:
                 f"Workflow '{definition.name}' requires a valid 'hillclimb_config' object"
             )
         config = dict(provider_config) if provider_config else {"provider": "auto"}
+        eff_stage = stage_driver
+        eff_worker = worker_driver
+        eff_reviewer = reviewer_driver
+        eff_thinking = thinking_level
+        eff_pi_provider = pi_provider
+        if self.olympus_home is not None:
+            role_defaults = load_role_model_defaults(self.olympus_home)
+            resolved_p, resolved_m = role_defaults.resolve_primary_api_provider(
+                provider=str(config.get("provider") or "") or None,
+                model=str(config.get("model") or "") or None,
+            )
+            if resolved_p:
+                config["provider"] = resolved_p
+            if resolved_m:
+                config["model"] = resolved_m
+            overrides = role_defaults.resolve_driver_overrides(
+                stage_driver=eff_stage,
+                worker_driver=eff_worker,
+                reviewer_driver=eff_reviewer,
+                thinking_level=eff_thinking,
+                pi_provider=eff_pi_provider,
+            )
+            eff_stage = overrides["stage_driver"]
+            eff_worker = overrides["worker_driver"]
+            eff_reviewer = overrides["reviewer_driver"]
+            eff_thinking = overrides["thinking_level"]
+            eff_pi_provider = overrides["pi_provider"]
         driver_config = ExecutionDriversConfig.resolve(
-            worker_driver=worker_driver,
-            reviewer_driver=reviewer_driver,
+            stage_driver=eff_stage,
+            worker_driver=eff_worker,
+            reviewer_driver=eff_reviewer,
+            thinking_level=eff_thinking,
+            pi_provider=eff_pi_provider,
             monitor_model=monitor_model,
         )
         normalized_scope = [str(item) for item in (scope_paths or [])]

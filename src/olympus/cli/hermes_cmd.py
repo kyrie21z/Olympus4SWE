@@ -340,11 +340,29 @@ def cmd_ask(
         typer.echo("Error: hermes ask requires a non-empty message.", err=True)
         raise typer.Exit(code=1)
 
+    from olympus.harness.catalog import load_role_model_defaults
+
+    role_defaults = load_role_model_defaults(home)
+    eff_provider, eff_model = role_defaults.resolve_primary_api_provider(
+        provider=provider,
+        model=model,
+    )
+    driver_overrides = role_defaults.resolve_driver_overrides(
+        stage_driver=stage_driver,
+        worker_driver=worker_driver,
+        reviewer_driver=reviewer_driver,
+    )
+    eff_stage_driver = driver_overrides["stage_driver"]
+    eff_worker_driver = driver_overrides["worker_driver"]
+    eff_reviewer_driver = driver_overrides["reviewer_driver"]
+
     try:
         root, resolved_state, store, default_ws_mode = _open_store(
             workspace, state_dir, project=project, home=home
         )
-        llm = build_session_provider(provider=provider, model=model, base_url=base_url)
+        llm = build_session_provider(
+            provider=eff_provider, model=eff_model, base_url=base_url
+        )
     except (GlobalStoreError, ProviderError, ValueError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -373,12 +391,12 @@ def cmd_ask(
             state_dir=resolved_state,
             gate_policy=gate_policy,
             step_mode=step_mode,
-            provider=provider or "auto",
-            model=model,
+            provider=eff_provider or "auto",
+            model=eff_model,
             base_url=base_url,
-            stage_driver=stage_driver,
-            worker_driver=worker_driver,
-            reviewer_driver=reviewer_driver,
+            stage_driver=eff_stage_driver,
+            worker_driver=eff_worker_driver,
+            reviewer_driver=eff_reviewer_driver,
             scope_enforcement=scope_enforcement or "advisory",
             provider_builder=build_session_provider,
         )
@@ -395,9 +413,10 @@ def cmd_ask(
             workspace_root=root,
             default_workspace_mode=default_ws_mode,
             default_scope_enforcement=scope_enforcement,
-            stage_driver=stage_driver,
-            worker_driver=worker_driver,
-            reviewer_driver=reviewer_driver,
+            stage_driver=eff_stage_driver,
+            worker_driver=eff_worker_driver,
+            reviewer_driver=eff_reviewer_driver,
+            olympus_home=home,
             max_dispatches_per_turn=max_dispatches,
             global_context_snippet=global_ctx,
             project_context_snippet=project_ctx,

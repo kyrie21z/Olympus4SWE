@@ -1185,6 +1185,17 @@
             "title": "Init Git",
             "type": "boolean"
           },
+          "pi_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pi Provider"
+          },
           "provider_config": {
             "$ref": "#/components/schemas/ProviderConfig"
           },
@@ -1224,6 +1235,17 @@
             ],
             "title": "Scope Paths"
           },
+          "stage_driver": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage Driver"
+          },
           "sync": {
             "default": false,
             "title": "Sync",
@@ -1245,6 +1267,17 @@
               }
             ],
             "title": "Task Type"
+          },
+          "thinking_level": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thinking Level"
           },
           "title": {
             "anyOf": [
@@ -4297,6 +4330,168 @@
         "title": "LiveProgress",
         "type": "object"
       },
+      "ModelCatalogItem": {
+        "additionalProperties": false,
+        "description": "One discovered or configured model exposed under a provider or external driver.",
+        "properties": {
+          "context_window": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Window"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/ModelOptionSpec"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "provider_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Prefix"
+          },
+          "supports_thinking": {
+            "default": false,
+            "title": "Supports Thinking",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "title": "ModelCatalogItem",
+        "type": "object"
+      },
+      "ModelDefaultsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "defaults": {
+            "$ref": "#/components/schemas/RoleModelDefaults"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "defaults"
+        ],
+        "title": "ModelDefaultsResponse",
+        "type": "object"
+      },
+      "ModelOptionSpec": {
+        "additionalProperties": false,
+        "description": "One selectable per-model parameter (e.g. Pi ``thinking`` or CodeBuddy ``effort``).",
+        "properties": {
+          "default": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Values",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "title": "ModelOptionSpec",
+        "type": "object"
+      },
+      "ModelSlotConfig": {
+        "additionalProperties": false,
+        "description": "Persisted provider/driver, model, and reasoning-level binding for one role tier.",
+        "properties": {
+          "kind": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "api",
+              "driver"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "thinking_level": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thinking Level"
+          }
+        },
+        "title": "ModelSlotConfig",
+        "type": "object"
+      },
       "NyxContextStatusResponse": {
         "additionalProperties": false,
         "properties": {
@@ -5563,15 +5758,23 @@
       "ProviderStatus": {
         "additionalProperties": false,
         "properties": {
+          "available": {
+            "default": false,
+            "title": "Available",
+            "type": "boolean"
+          },
           "configured": {
+            "default": false,
             "title": "Configured",
             "type": "boolean"
           },
           "default_model": {
+            "default": "",
             "title": "Default Model",
             "type": "string"
           },
           "dialect": {
+            "default": "",
             "title": "Dialect",
             "type": "string"
           },
@@ -5582,17 +5785,45 @@
             "title": "Env Vars",
             "type": "array"
           },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "kind": {
+            "default": "api",
+            "enum": [
+              "api",
+              "driver"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "default": "",
+            "title": "Label",
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ModelCatalogItem"
+            },
+            "title": "Models",
+            "type": "array"
           }
         },
         "required": [
-          "id",
-          "dialect",
-          "default_model",
-          "configured",
-          "env_vars"
+          "id"
         ],
         "title": "ProviderStatus",
         "type": "object"
@@ -6738,6 +6969,20 @@
           "summary"
         ],
         "title": "ReviewVerdict",
+        "type": "object"
+      },
+      "RoleModelDefaults": {
+        "additionalProperties": false,
+        "description": "Out-of-repo dual-tier default model configuration persisted in ``$OLYMPUS_HOME``.",
+        "properties": {
+          "primary": {
+            "$ref": "#/components/schemas/ModelSlotConfig"
+          },
+          "worker": {
+            "$ref": "#/components/schemas/ModelSlotConfig"
+          }
+        },
+        "title": "RoleModelDefaults",
         "type": "object"
       },
       "RunEvent": {
@@ -8419,6 +8664,38 @@
           "one_line"
         ],
         "title": "TurnReceipt",
+        "type": "object"
+      },
+      "UpdateModelDefaultsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "primary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelSlotConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reset": {
+            "default": false,
+            "title": "Reset",
+            "type": "boolean"
+          },
+          "worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelSlotConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "UpdateModelDefaultsRequest",
         "type": "object"
       },
       "UpdateNyxProjectRequest": {
@@ -11248,9 +11525,105 @@
         "summary": "Browse Filesystem"
       }
     },
+    "/api/model-defaults": {
+      "get": {
+        "operationId": "get_model_defaults_api_model_defaults_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelDefaultsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "Get Model Defaults"
+      },
+      "patch": {
+        "operationId": "update_model_defaults_api_model_defaults_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateModelDefaultsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelDefaultsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Update Model Defaults"
+      }
+    },
     "/api/providers": {
       "get": {
         "operationId": "list_providers_api_providers_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -12310,6 +12683,18 @@
     "/api/zeus/engine": {
       "get": {
         "operationId": "get_zeus_engine_api_zeus_engine_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

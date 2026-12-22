@@ -490,6 +490,7 @@ def default_driver_factories(
         "codebuddy": lambda: CodeBuddyDriver(
             store=store,
             run_id=run_id,
+            thinking_level=thinking_level,
             context_window=context_window,
         ),
         "zcode": lambda: ZCodeDriver(

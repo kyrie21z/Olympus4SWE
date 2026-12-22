@@ -31,6 +31,11 @@ from olympus.core.global_contracts import EscalationScope, EscalationStatus
 from olympus.core.global_store import resolve_olympus_home
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.loader import load_workflow
+from olympus.harness.catalog import (
+    RoleModelDefaults,
+    load_role_model_defaults,
+    save_role_model_defaults,
+)
 from olympus.stages.align import has_pending_resynthesis
 from olympus.web.demos import list_benchmark_presets, materialize_benchmark_demo, seed_demo_runs
 from olympus.web.projection import (
@@ -56,12 +61,14 @@ from olympus.web.schemas import (
     FilesystemBrowseQuery,
     FilesystemBrowseResponse,
     HealthResponse,
+    ModelDefaultsResponse,
     ProvidersResponse,
     RunListResponse,
     RunProjection,
     RunProjectionResponse,
     SeedDemoResponse,
     TaskType,
+    UpdateModelDefaultsRequest,
     WorkflowsResponse,
     WorkspaceListResponse,
     WorkspaceMode,
@@ -341,6 +348,7 @@ class AriadneApp:
                 store=self.store,
                 workspace_root=self.workspace_root,
                 artifacts_root=self.artifacts_root,
+                olympus_home=self.olympus_home,
             )
         )
         self.zeus_bridge = ZeusWebBridge(
@@ -1506,8 +1514,42 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         )
 
     @api.get("/api/providers", response_model=ProvidersResponse, responses=error_responses)
-    def list_providers() -> dict[str, Any]:
-        return {"ok": True, "providers": service.supervisor.list_providers_status()}
+    def list_providers(refresh: bool = False) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "providers": service.supervisor.list_providers_status(refresh=refresh),
+        }
+
+    @api.get(
+        "/api/model-defaults",
+        response_model=ModelDefaultsResponse,
+        responses=error_responses,
+    )
+    def get_model_defaults() -> ModelDefaultsResponse:
+        return ModelDefaultsResponse(
+            defaults=load_role_model_defaults(service.olympus_home)
+        )
+
+    @api.patch(
+        "/api/model-defaults",
+        response_model=ModelDefaultsResponse,
+        responses=write_responses,
+    )
+    def update_model_defaults(
+        payload: UpdateModelDefaultsRequest,
+    ) -> ModelDefaultsResponse:
+        if payload.reset:
+            updated = RoleModelDefaults()
+        else:
+            current = load_role_model_defaults(service.olympus_home)
+            updates: dict[str, Any] = {}
+            if "primary" in payload.model_fields_set and payload.primary is not None:
+                updates["primary"] = payload.primary
+            if "worker" in payload.model_fields_set and payload.worker is not None:
+                updates["worker"] = payload.worker
+            updated = current.model_copy(update=updates)
+        saved = save_role_model_defaults(updated, olympus_home=service.olympus_home)
+        return ModelDefaultsResponse(defaults=saved)
 
     @api.get("/api/workflows", response_model=WorkflowsResponse, responses=error_responses)
     def list_workflows() -> dict[str, Any]:
@@ -1763,8 +1805,11 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
             raw_input=raw_input,
             workflow_name=resolved_workflow,
             provider_config=payload.provider_config.model_dump(exclude_none=True),
+            stage_driver=payload.stage_driver,
             worker_driver=payload.worker_driver,
             reviewer_driver=payload.reviewer_driver,
+            thinking_level=payload.thinking_level,
+            pi_provider=payload.pi_provider,
             auto_approve=payload.auto_approve,
             sync=payload.sync,
             constraints=constraints,
@@ -2005,8 +2050,8 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         response_model=ZeusEngineStatusResponse,
         responses=error_responses,
     )
-    def get_zeus_engine() -> ZeusEngineStatusResponse:
-        return service.zeus_bridge.get_engine_status()
+    def get_zeus_engine(refresh: bool = False) -> ZeusEngineStatusResponse:
+        return service.zeus_bridge.get_engine_status(refresh=refresh)
 
     @api.get(
         "/api/zeus/stream",

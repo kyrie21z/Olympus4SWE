@@ -162,6 +162,7 @@ export interface NewRunForm {
   workflow: string;
   provider: string;
   model: string;
+  stageDriver?: string;
   workerDriver: string;
   reviewerDriver: string;
   input: string;
@@ -1722,6 +1723,7 @@ export class Workbench {
     }
 
     const overrides = [
+      ["stage_driver", form.stageDriver ?? ""],
       ["worker_driver", form.workerDriver],
       ["reviewer_driver", form.reviewerDriver],
     ] as const;

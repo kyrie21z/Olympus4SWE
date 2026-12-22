@@ -213,8 +213,9 @@ export async function listZeusProjects(): Promise<ZeusProjectListResponse> {
   return parseResponse<ZeusProjectListResponse>(res, tr("加载项目列表失败"));
 }
 
-export async function getZeusEngineStatus(): Promise<ZeusEngineStatusResponse> {
-  const res = await fetch("/api/zeus/engine", { cache: "no-store" });
+export async function getZeusEngineStatus(refresh = false): Promise<ZeusEngineStatusResponse> {
+  const url = refresh ? "/api/zeus/engine?refresh=1" : "/api/zeus/engine";
+  const res = await fetch(url, { cache: "no-store" });
   return parseResponse<ZeusEngineStatusResponse>(res, tr("加载引擎状态失败"));
 }
 

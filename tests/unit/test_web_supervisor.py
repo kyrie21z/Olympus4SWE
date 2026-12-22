@@ -269,14 +269,22 @@ def test_provider_and_workflow_discovery_endpoints(
         assert {"openai", "anthropic"} <= ids
         for provider in payload["providers"]:
             assert isinstance(provider["configured"], bool)
-            # Only metadata is exposed: identifiers, dialect, model, and env var NAMES.
+            # Only metadata is exposed: identifiers, dialect, model, env var NAMES, and catalog.
             assert set(provider) == {
                 "id",
                 "dialect",
                 "default_model",
                 "configured",
                 "env_vars",
+                "kind",
+                "label",
+                "available",
+                "models",
+                "error",
             }
+            assert provider["kind"] in {"api", "driver"}
+            assert isinstance(provider["available"], bool)
+            assert isinstance(provider["models"], list)
             # env_vars are variable NAMES only, never the configured secret values.
             assert all(
                 name.isupper() and name.replace("_", "").isalnum()

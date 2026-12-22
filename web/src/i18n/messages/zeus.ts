@@ -394,6 +394,48 @@ export const EN: Record<string, string> = {
   "加载对话要点失败": "Failed to load conversation digests",
   "加载智能路由配置失败": "Failed to load runtime routing config",
   "保存智能路由配置失败": "Failed to save runtime routing config",
+
+  // Unified Provider/Driver Model Picker & Dual-Tier Defaults
+  "加载模型目录失败": "Failed to load model catalog",
+  "加载默认模型配置失败": "Failed to load default model configuration",
+  "保存默认模型配置失败": "Failed to save default model configuration",
+  "已持久化": "Saved",
+  "刷新模型目录": "Refresh Models",
+  "探测中…": "Probing…",
+  "按角色配置双档默认模型（驱动/提供方 → 模型列表 → 思考档位），持久化保存于 $OLYMPUS_HOME/model_defaults.json，不污染业务仓库；新建 Run、Zeus 与 Hermes 默认继承，且允许单次内联覆盖。":
+    "Configure dual-tier default models (Driver/Provider → Model List → Thinking Level), persisted to $OLYMPUS_HOME/model_defaults.json outside your repo; inherited by new runs, Zeus, and Hermes with inline overrides.",
+  "高级模型（主控 / 规划 / 审校）": "Primary Model (Orchestration / Planning / Review)",
+  "用于需求对齐、架构设计、代码审校以及 Zeus / Hermes 主控推理":
+    "Used for spec alignment, design, code review, and Zeus / Hermes orchestration.",
+  "执行模型（低级 / 编码 Worker）": "Worker Model (Execution / Coding Worker)",
+  "用于隔离 Worktree 中的编码实现、单测修复与高频执行 Worker":
+    "Used for coding, test fixes, and execution workers in isolated worktrees.",
+  "1. 选择驱动或提供方": "1. Choose Driver or Provider",
+  "驱动可用": "drivers ready",
+  "API 已配置": "API configured",
+  "未安装": "Not installed",
+  "API": "API",
+  "当前跟随服务端环境变量与默认可用外部驱动自动路由；点击上方任意驱动（如 pi / opencode / codebuddy）或已配置 API 提供方以锁定具体模型。":
+    "Following server environment and available external drivers automatically; choose a driver (pi / opencode / codebuddy) or configured API provider above to pin a model.",
+  "2. 选择模型": "2. Choose Model",
+  "搜索模型或前缀…": "Filter models or provider prefix…",
+  "搜索模型或提供方前缀…": "Filter models or provider prefix…",
+  "思考": "Thinking",
+  "没有匹配的模型，请调整关键词或在下方展开自定义模型 ID。":
+    "No matching models. Try another keyword or expand Custom Model ID below.",
+  "该驱动暂未上报内置模型列表，可在下方展开自定义模型 ID 或保持驱动默认。":
+    "This driver did not report a built-in model list. Use Custom Model ID below or keep the driver default.",
+  "3. 思考档位": "3. Thinking Level",
+  "思考档位": "Thinking Level",
+  "高级：自定义模型 ID（兜底覆盖）": "Advanced: Custom Model ID (Fallback)",
+  "自定义模型 ID（兜底覆盖）": "Custom Model ID (Fallback)",
+  "输入任意自定义模型 ID…": "Enter any custom model ID…",
+  "暂无可用模型列表": "No discovered models available",
+  "配置双档默认模型": "Configure Dual-Tier Models",
+  "执行": "Worker",
+  "主控 / 规划驱动（可选）": "Primary / Stage Driver (optional)",
+  "继承默认：{spec}": "Inherits default: {spec}",
+  "留空继承默认设置": "Leave blank to inherit defaults",
 };
 
 export const ZH: Record<string, string> = {};

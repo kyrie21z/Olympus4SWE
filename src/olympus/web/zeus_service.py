@@ -547,9 +547,16 @@ class ZeusWebBridge:
             except Exception:  # noqa: BLE001 - unconfigured provider is expected in offline mode
                 llm_provider = MockLLMProvider()
         else:
-            llm_provider = self._resolve_live_provider(
+            from olympus.harness.catalog import load_role_model_defaults
+
+            role_defaults = load_role_model_defaults(self.olympus_home)
+            eff_provider, eff_model = role_defaults.resolve_primary_api_provider(
                 provider=provider,
                 model=model,
+            )
+            llm_provider = self._resolve_live_provider(
+                provider=eff_provider,
+                model=eff_model,
                 base_url=base_url,
             )
 
@@ -1235,7 +1242,7 @@ class ZeusWebBridge:
             with self._lock:
                 self._distilling_threads.discard(thread_id)
 
-    def get_engine_status(self) -> ZeusEngineStatusResponse:
+    def get_engine_status(self, *, refresh: bool = False) -> ZeusEngineStatusResponse:
         runs = self.run_store.list_runs(limit=None, include_archived=True)
         total_runs = len(runs)
         active_runs = sum(1 for r in runs if str(r.get("status") or "") in _ACTIVE_RUN_STATUSES)
@@ -1251,7 +1258,7 @@ class ZeusWebBridge:
         return ZeusEngineStatusResponse(
             olympus_home=str(self.olympus_home),
             drivers=_probe_drivers(),
-            providers=self.supervisor.list_providers_status(),
+            providers=self.supervisor.list_providers_status(refresh=refresh),
             budget=ZeusBudgetSummary(
                 total_runs=total_runs,
                 active_runs=active_runs,

@@ -8,18 +8,22 @@ import {
   Clock,
   Cpu,
   Globe,
+  Layers,
   Moon,
   Palette,
   PanelRightOpen,
+  RefreshCw,
   RotateCcw,
-  Server,
   Sparkles,
   Sun,
   Type,
   Wallet,
+  Wrench,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { fetchProviders, getModelDefaults, updateModelDefaults } from "../api/client";
+import type { ModelSlotConfig, ProviderStatus, RoleModelDefaults } from "../api/types";
 import {
   distillZeusThread,
   getZeusEngineStatus,
@@ -38,29 +42,24 @@ import {
   type FontPreset,
   type FontSizePreset,
 } from "../state/preferences";
+import { formatModelSlotSummary, ModelSlotPicker } from "./ModelSlotPicker";
 import { OlympusMark } from "./OlympusMark";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
 
-interface ProviderRow {
-  id: string;
-  dialect: string;
-  defaultModel: string;
-  configured: boolean;
-  envVars: string[];
-}
+const DEFAULT_SLOT: ModelSlotConfig = {
+  kind: "auto",
+  provider: null,
+  model: null,
+  thinking_level: null,
+};
 
-function parseProviders(raw: Record<string, unknown>[]): ProviderRow[] {
-  return raw.map((item, idx) => ({
-    id: String(item.id ?? item.name ?? `provider-${idx}`),
-    dialect: String(item.dialect ?? ""),
-    defaultModel: String(item.default_model ?? item.model ?? ""),
-    configured: Boolean(item.configured ?? item.available ?? false),
-    envVars: Array.isArray(item.env_vars) ? item.env_vars.map(String) : [],
-  }));
-}
+const DEFAULT_ROLE_MODELS: RoleModelDefaults = {
+  primary: DEFAULT_SLOT,
+  worker: DEFAULT_SLOT,
+};
 
 function formatTokens(count: number): string {
   if (!Number.isFinite(count) || count <= 0) return "0";
@@ -173,8 +172,12 @@ export function SettingsView({
   const { locale, setLocale, t } = useI18n();
   const prefs = usePreferences();
   const [engine, setEngine] = useState<ZeusEngineStatusResponse | null>(null);
-  const [modelDraft, setModelDraft] = useState(prefs.defaultModel ?? "");
-  const [savedModelNotice, setSavedModelNotice] = useState(false);
+  const [catalog, setCatalog] = useState<ProviderStatus[]>([]);
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  const [roleDefaults, setRoleDefaults] = useState<RoleModelDefaults>(DEFAULT_ROLE_MODELS);
+  const [savingDefaults, setSavingDefaults] = useState(false);
+  const [savedDefaultsNotice, setSavedDefaultsNotice] = useState(false);
+  const [defaultsError, setDefaultsError] = useState<string | null>(null);
 
   const [runtimeCfg, setRuntimeCfg] = useState<ZeusRuntimeConfig>({
     idle_distill_minutes: 20,
@@ -188,37 +191,92 @@ export function SettingsView({
   const [distillingNow, setDistillingNow] = useState(false);
   const [distillFeedback, setDistillFeedback] = useState<string | null>(null);
 
-  const loadEngine = useCallback(async () => {
+  const loadEngine = useCallback(async (refresh = false) => {
+    if (refresh) setRefreshingCatalog(true);
     try {
-      const [next, rt] = await Promise.all([
-        getZeusEngineStatus(),
+      const [provRes, defaultsRes, nextEngine, rt] = await Promise.all([
+        fetchProviders(refresh).catch(() => null),
+        getModelDefaults().catch(() => null),
+        getZeusEngineStatus(refresh).catch(() => null),
         getZeusRuntimeConfig().catch(() => null),
       ]);
-      setEngine(next);
+      if (provRes?.providers) {
+        setCatalog(provRes.providers);
+      }
+      if (defaultsRes?.defaults) {
+        setRoleDefaults(defaultsRes.defaults);
+      }
+      if (nextEngine) {
+        setEngine(nextEngine);
+      }
       if (rt?.config) {
         setRuntimeCfg(rt.config);
         setRouterModelDraft(rt.config.router_model ?? "");
       }
     } catch {
       // Keep page interactive offline.
+    } finally {
+      if (refresh) setRefreshingCatalog(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadEngine();
+    void loadEngine(false);
   }, [loadEngine]);
 
-  useEffect(() => {
-    setModelDraft(prefs.defaultModel ?? "");
-  }, [prefs.defaultModel]);
+  const apiProviders = useMemo(
+    () =>
+      catalog
+        .filter((entry) => entry.kind !== "driver")
+        .sort((a, b) => Number(Boolean(b.configured)) - Number(Boolean(a.configured))),
+    [catalog],
+  );
 
-  const providers = engine ? parseProviders(engine.providers) : [];
-  const selectedProviderRow = providers.find((p) => p.id === prefs.defaultProvider) ?? null;
+  const primarySlot: ModelSlotConfig = roleDefaults.primary ?? DEFAULT_SLOT;
+  const workerSlot: ModelSlotConfig = roleDefaults.worker ?? DEFAULT_SLOT;
 
-  function handleSaveModel() {
-    updatePreferences({ defaultModel: modelDraft.trim() || null });
-    setSavedModelNotice(true);
-    window.setTimeout(() => setSavedModelNotice(false), 1800);
+  async function saveRoleSlot(slot: "primary" | "worker", nextValue: ModelSlotConfig) {
+    setSavingDefaults(true);
+    setDefaultsError(null);
+    const optimistic: RoleModelDefaults = { ...roleDefaults, [slot]: nextValue };
+    setRoleDefaults(optimistic);
+    try {
+      const res = await updateModelDefaults({ [slot]: nextValue });
+      setRoleDefaults(res.defaults);
+      if (slot === "primary") {
+        const savedPrimary = res.defaults.primary ?? DEFAULT_SLOT;
+        if (savedPrimary.kind === "api" && savedPrimary.provider) {
+          updatePreferences({
+            defaultProvider: savedPrimary.provider,
+            defaultModel: savedPrimary.model ?? null,
+          });
+        } else {
+          updatePreferences({ defaultProvider: null, defaultModel: null });
+        }
+      }
+      setSavedDefaultsNotice(true);
+      window.setTimeout(() => setSavedDefaultsNotice(false), 2000);
+    } catch (err) {
+      setDefaultsError(err instanceof Error ? err.message : t("保存默认模型配置失败"));
+    } finally {
+      setSavingDefaults(false);
+    }
+  }
+
+  async function resetRoleDefaults() {
+    setSavingDefaults(true);
+    setDefaultsError(null);
+    try {
+      const res = await updateModelDefaults({ reset: true });
+      setRoleDefaults(res.defaults);
+      updatePreferences({ defaultProvider: null, defaultModel: null });
+      setSavedDefaultsNotice(true);
+      window.setTimeout(() => setSavedDefaultsNotice(false), 2000);
+    } catch (err) {
+      setDefaultsError(err instanceof Error ? err.message : t("保存默认模型配置失败"));
+    } finally {
+      setSavingDefaults(false);
+    }
   }
 
   async function patchRuntime(
@@ -544,182 +602,163 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* ── Models & External Harnesses ── */}
-      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs">
-        <div className="flex items-center justify-between gap-2 border-b border-border/80 px-5 py-3.5">
+      {/* ── Models & External Harnesses (Dual-Tier Role Defaults) ── */}
+      <section
+        id="settings-models-section"
+        className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Cpu className="size-4 text-primary" />
             <h2 className="text-sm font-semibold tracking-tight text-foreground">
               {t("默认模型与外部驱动")}
             </h2>
+            {savedDefaultsNotice && (
+              <span className="inline-flex items-center gap-1 text-2xs font-medium text-primary">
+                <Check className="size-3" />
+                {t("已持久化")}
+              </span>
+            )}
           </div>
-          <UiBadge size="sm" variant="muted">
-            {prefs.defaultProvider
-              ? `${prefs.defaultProvider}${prefs.defaultModel ? ` · ${prefs.defaultModel}` : ""}`
-              : t("自动选择")}
-          </UiBadge>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              id="settings-refresh-models"
+              variant="ghost"
+              size="xs"
+              disabled={refreshingCatalog}
+              onClick={() => void loadEngine(true)}
+            >
+              <RefreshCw className={cn("size-3", refreshingCatalog && "animate-spin")} />
+              <span>{refreshingCatalog ? t("探测中…") : t("刷新模型目录")}</span>
+            </Button>
+            <Button
+              type="button"
+              id="settings-reset-models"
+              variant="ghost"
+              size="xs"
+              disabled={savingDefaults}
+              onClick={() => void resetRoleDefaults()}
+            >
+              <RotateCcw className="size-3" />
+              <span>{t("恢复默认")}</span>
+            </Button>
+          </div>
         </div>
 
         <div className="flex flex-col gap-5 p-5">
-          {/* Provider selector */}
-          <div className="flex flex-col gap-2.5">
-            <div>
-              <div className="text-sm font-medium text-foreground">{t("默认推理提供方")}</div>
-              <div className="text-xs text-muted-foreground">
-                {t("输入框左下角也可随时临时切换模型；此处设定跨会话默认项")}
-              </div>
-            </div>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {t(
+              "按角色配置双档默认模型（驱动/提供方 → 模型列表 → 思考档位），持久化保存于 $OLYMPUS_HOME/model_defaults.json，不污染业务仓库；新建 Run、Zeus 与 Hermes 默认继承，且允许单次内联覆盖。",
+            )}
+          </p>
 
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <button
-                type="button"
-                data-settings-provider="auto"
-                className={cn(
-                  "flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left transition-all",
-                  !prefs.defaultProvider
-                    ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
-                    : "border-border bg-background hover:border-input hover:bg-accent/50",
-                )}
-                onClick={() => updatePreferences({ defaultProvider: null, defaultModel: null })}
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <Sparkles className="size-3.5 shrink-0 text-primary" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-foreground">{t("自动选择")}</div>
-                    <div className="truncate text-2xs text-muted-foreground">
-                      {t("跟随服务端环境配置")}
-                    </div>
+          {defaultsError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
+            >
+              {defaultsError}
+            </div>
+          )}
+
+          {/* Tier 1: Primary (Orchestration / Planning / Design / Review) */}
+          <div
+            id="settings-tier-primary"
+            className="flex flex-col gap-3.5 rounded-xl border border-border bg-background/40 p-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary">
+                  <Layers className="size-3.5" />
+                </span>
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h3 className="text-sm font-semibold text-foreground">
+                      {t("高级模型（主控 / 规划 / 审校）")}
+                    </h3>
+                    <UiBadge size="sm" variant="muted">
+                      stage · reviewer · Zeus
+                    </UiBadge>
                   </div>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {t("用于需求对齐、架构设计、代码审校以及 Zeus / Hermes 主控推理")}
+                  </p>
                 </div>
-                {!prefs.defaultProvider && <Check className="size-3.5 shrink-0 text-primary" />}
-              </button>
-
-              {providers.map((provider) => {
-                const active = prefs.defaultProvider === provider.id;
-                return (
-                  <button
-                    key={provider.id}
-                    type="button"
-                    data-settings-provider={provider.id}
-                    className={cn(
-                      "flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left transition-all",
-                      active
-                        ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
-                        : "border-border bg-background hover:border-input hover:bg-accent/50",
-                    )}
-                    onClick={() =>
-                      updatePreferences({
-                        defaultProvider: provider.id,
-                        defaultModel: provider.defaultModel || null,
-                      })
-                    }
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <StatusDot tone={provider.configured ? "ok" : "muted"} />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono text-xs font-semibold text-foreground">
-                            {provider.id}
-                          </span>
-                          <UiBadge
-                            size="sm"
-                            variant={provider.configured ? "success" : "muted"}
-                          >
-                            {provider.configured ? t("已配置") : t("未配置")}
-                          </UiBadge>
-                        </div>
-                        <div className="truncate font-mono text-2xs text-muted-foreground">
-                          {provider.defaultModel || provider.dialect}
-                        </div>
-                      </div>
-                    </div>
-                    {active && <Check className="size-3.5 shrink-0 text-primary" />}
-                  </button>
-                );
-              })}
+              </div>
+              <UiBadge size="sm" variant={primarySlot.kind === "auto" ? "muted" : "success"}>
+                <span className="max-w-[380px] truncate font-mono">
+                  {formatModelSlotSummary(primarySlot, t("自动选择"))}
+                </span>
+              </UiBadge>
             </div>
+
+            <ModelSlotPicker
+              slotKey="primary"
+              value={primarySlot}
+              catalog={catalog}
+              disabled={savingDefaults}
+              onChange={(nextSlot) => void saveRoleSlot("primary", nextSlot)}
+            />
           </div>
 
-          {/* Custom Model ID Override */}
-          <div className="flex flex-col gap-2">
-            <label
-              htmlFor="settings-default-model"
-              className="text-xs font-medium text-foreground"
-            >
-              {t("指定模型 ID（可选覆盖）")}
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id="settings-default-model"
-                type="text"
-                className="h-9 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
-                placeholder={
-                  selectedProviderRow?.defaultModel
-                    ? `${t("默认")}: ${selectedProviderRow.defaultModel}`
-                    : t("例如 gpt-5 / claude-sonnet-4-5 / deepseek-chat")
-                }
-                value={modelDraft}
-                onChange={(e) => setModelDraft(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") handleSaveModel();
-                }}
-              />
-              <Button
-                type="button"
-                id="settings-save-model"
-                variant="default"
-                size="sm"
-                onClick={handleSaveModel}
-              >
-                {savedModelNotice ? (
-                  <>
-                    <Check className="size-3.5" />
-                    <span>{t("已保存")}</span>
-                  </>
-                ) : (
-                  <span>{t("应用模型")}</span>
-                )}
-              </Button>
+          {/* Tier 2: Worker (Execution / Coding Worker) */}
+          <div
+            id="settings-tier-worker"
+            className="flex flex-col gap-3.5 rounded-xl border border-border bg-background/40 p-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-secondary text-foreground">
+                  <Wrench className="size-3.5" />
+                </span>
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h3 className="text-sm font-semibold text-foreground">
+                      {t("执行模型（低级 / 编码 Worker）")}
+                    </h3>
+                    <UiBadge size="sm" variant="muted">
+                      worker_driver
+                    </UiBadge>
+                  </div>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {t("用于隔离 Worktree 中的编码实现、单测修复与高频执行 Worker")}
+                  </p>
+                </div>
+              </div>
+              <UiBadge size="sm" variant={workerSlot.kind === "auto" ? "muted" : "success"}>
+                <span className="max-w-[380px] truncate font-mono">
+                  {formatModelSlotSummary(workerSlot, t("自动选择"))}
+                </span>
+              </UiBadge>
             </div>
+
+            <ModelSlotPicker
+              slotKey="worker"
+              value={workerSlot}
+              catalog={catalog}
+              disabled={savingDefaults}
+              onChange={(nextSlot) => void saveRoleSlot("worker", nextSlot)}
+            />
           </div>
 
           {engine && (
             <>
               <Separator />
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    <Server className="size-3 text-primary" />
-                    <span>{t("外部编码驱动")}</span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {engine.drivers.map((driver) => (
-                      <UiBadge
-                        key={driver.name}
-                        size="sm"
-                        variant={driver.available ? "success" : "muted"}
-                      >
-                        <StatusDot tone={driver.available ? "ok" : "muted"} className="size-1.5" />
-                        <span className="font-mono">{driver.name}</span>
-                      </UiBadge>
-                    ))}
-                  </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+                <div className="flex items-center gap-2 font-mono text-2xs">
+                  <span className="text-muted-foreground">OLYMPUS_HOME:</span>
+                  <span className="truncate text-foreground">{engine.olympus_home}</span>
                 </div>
-
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    <Wallet className="size-3 text-primary" />
-                    <span>{t("累计用量")}</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-foreground tabular-nums">
-                    <span>
-                      {t("总运行")} {engine.budget.total_runs}
-                    </span>
-                    <span className="text-muted-foreground">·</span>
-                    <span>
-                      {t("累计 Token")} {formatTokens(engine.budget.total_tokens)}
-                    </span>
-                  </div>
+                <div className="flex items-center gap-3 font-mono text-xs text-foreground tabular-nums">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Wallet className="size-3.5 text-primary" />
+                    {t("总运行")} {engine.budget.total_runs}
+                  </span>
+                  <span className="text-muted-foreground">·</span>
+                  <span>
+                    {t("累计 Token")} {formatTokens(engine.budget.total_tokens)}
+                  </span>
                 </div>
               </div>
             </>
@@ -874,8 +913,9 @@ export function SettingsView({
                 <Sparkles className="size-3 text-primary" />
                 <span>{t("自动（主模型工具判定）")}</span>
               </button>
-              {providers.map((provider) => {
+              {apiProviders.map((provider) => {
                 const active = runtimeCfg.router_provider === provider.id;
+                const defaultModel = provider.default_model || provider.models?.[0]?.id || null;
                 return (
                   <button
                     key={provider.id}
@@ -893,8 +933,8 @@ export function SettingsView({
                         router_provider: provider.id,
                         router_model:
                           provider.id === runtimeCfg.router_provider
-                            ? routerModelDraft.trim() || provider.defaultModel || null
-                            : provider.defaultModel || null,
+                            ? routerModelDraft.trim() || defaultModel
+                            : defaultModel,
                       })
                     }
                   >

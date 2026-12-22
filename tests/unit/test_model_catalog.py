@@ -1,0 +1,358 @@
+"""Unit tests for unified provider/driver model discovery and dual-tier role defaults."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from olympus.core.store import RunStore
+from olympus.harness import catalog
+from olympus.harness.catalog import (
+    DriverCatalogEntry,
+    ModelCatalogItem,
+    ModelOptionSpec,
+    ModelSlotConfig,
+    RoleModelDefaults,
+    load_role_model_defaults,
+    model_defaults_path,
+    parse_codebuddy_help_output,
+    parse_opencode_models_output,
+    parse_pi_models_output,
+    probe_driver_catalog,
+    reset_driver_catalog_cache,
+    sanitize_probe_error,
+    save_role_model_defaults,
+)
+from olympus.harness.codebuddy import _CodeBuddyTurn
+from olympus.harness.driver import DriverTurnRequest
+from olympus.providers.base import MockLLMProvider
+from olympus.web.server import AriadneApp, create_fastapi_app
+from olympus.web.supervisor import RunSupervisor
+
+
+def test_parse_pi_models_output() -> None:
+    sample = """
+provider         model                  context  max-out  thinking  images
+google-ai-ultra  gemini-helium          1.0M     65.5K    yes       yes
+google-ai-ultra  gemini-4-neon          1.0M     65.5K    yes       yes
+xai              grok-4.6               500K     500K     no        yes
+"""
+    items = parse_pi_models_output(sample)
+    assert [m.id for m in items] == [
+        "google-ai-ultra/gemini-helium",
+        "google-ai-ultra/gemini-4-neon",
+        "xai/grok-4.6",
+    ]
+    assert items[0].label == "gemini-helium"
+    assert items[0].provider_prefix == "google-ai-ultra"
+    assert items[0].context_window == "1.0M"
+    assert items[0].supports_thinking is True
+    assert items[0].options[0].id == "thinking"
+    assert "high" in items[0].options[0].values
+    assert items[2].supports_thinking is False
+    assert items[2].options == []
+
+
+def test_parse_opencode_models_output() -> None:
+    sample = """
+\x1b[32mopencode/deepseek-v4.1-flash-free\x1b[0m
+opencode/hy4-flash-free
+ignored informational line with spaces
+opencode/deepseek-v4.1-flash-free
+"""
+    items = parse_opencode_models_output(sample)
+    assert [m.id for m in items] == [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode/hy4-flash-free",
+    ]
+    assert items[0].provider_prefix == "opencode"
+    assert items[0].label == "deepseek-v4.1-flash-free"
+
+
+def test_parse_codebuddy_help_output() -> None:
+    sample = """
+  --model <model>   Currently supported: (qwen4-max, deepseek-v4.1-flash, glm-5.4)
+  --effort <level>  Reasoning effort level (minimal, low, medium, high, xhigh, max)
+"""
+    items = parse_codebuddy_help_output(sample)
+    assert [m.id for m in items] == ["qwen4-max", "deepseek-v4.1-flash", "glm-5.4"]
+    assert items[0].supports_thinking is True
+    assert items[0].options[0].id == "effort"
+    assert items[0].options[0].values == ["minimal", "low", "medium", "high", "xhigh", "max"]
+
+
+def test_sanitize_probe_error_redacts_secrets_and_env() -> None:
+    secret_env = {"MY_API_TOKEN": "super-secret-oauth-token-12345"}
+    raw = (
+        "Auth failed: Bearer tok_abcdef123456 "
+        "key=sk-live1234567890 "
+        "val=super-secret-oauth-token-12345"
+    )
+    cleaned = sanitize_probe_error(raw, env=secret_env)
+    assert cleaned is not None
+    assert "tok_abcdef123456" not in cleaned
+    assert "sk-live1234567890" not in cleaned
+    assert "super-secret-oauth-token-12345" not in cleaned
+    assert "[REDACTED]" in cleaned
+
+
+def test_probe_driver_catalog_timeout_redaction_and_caching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_driver_catalog_cache()
+    calls: list[list[str]] = []
+
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: True)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: True)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr(
+        catalog,
+        "_resolve_cli_binary",
+        lambda env_var, default_name: f"/fake/bin/{default_name}"
+        if default_name in {"pi", "opencode"}
+        else None,
+    )
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[0].endswith("pi"):
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=4.0)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=1,
+            stdout="",
+            stderr="fatal error Bearer secret_token_xyz987654",
+        )
+
+    monkeypatch.setattr(catalog.subprocess, "run", _fake_run)
+
+    first = probe_driver_catalog(refresh=True, timeout_seconds=1.0, cache_ttl_seconds=60.0)
+    by_id = {entry.id: entry for entry in first}
+    assert by_id["pi"].available is True
+    assert by_id["pi"].models == []
+    assert by_id["pi"].error == "model probe timed out"
+    assert by_id["opencode"].available is True
+    assert by_id["opencode"].models == []
+    assert by_id["opencode"].error is not None
+    assert "secret_token_xyz987654" not in by_id["opencode"].error
+    assert "[REDACTED]" in by_id["opencode"].error
+    assert by_id["codebuddy"].available is False
+    assert by_id["codebuddy"].error == "not found on PATH"
+
+    # Cached second call must not invoke subprocess again.
+    call_count = len(calls)
+    second = probe_driver_catalog(refresh=False, timeout_seconds=1.0, cache_ttl_seconds=60.0)
+    assert len(calls) == call_count
+    assert [e.id for e in second] == [e.id for e in first]
+    reset_driver_catalog_cache()
+
+
+def test_role_model_defaults_persistence_validation_and_corrupt_fallback(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    # Missing file falls back cleanly to auto.
+    initial = load_role_model_defaults(home)
+    assert initial.primary.kind == "auto"
+    assert initial.worker.kind == "auto"
+
+    # Rejects removed native driver and invalid thinking levels.
+    with pytest.raises(ValidationError):
+        ModelSlotConfig(kind="driver", provider="native")
+    with pytest.raises(ValidationError):
+        ModelSlotConfig(kind="driver", provider="pi", model="x/y", thinking_level="turbo")
+
+    desired = RoleModelDefaults(
+        primary=ModelSlotConfig(
+            kind="driver",
+            provider="pi",
+            model="google-ai-ultra/gemini-helium",
+            thinking_level="high",
+        ),
+        worker=ModelSlotConfig(
+            kind="driver",
+            provider="codebuddy",
+            model="qwen4-max",
+            thinking_level="medium",
+        ),
+    )
+    save_role_model_defaults(desired, olympus_home=home)
+    loaded = load_role_model_defaults(home)
+    assert loaded == desired
+    assert model_defaults_path(home).is_file()
+
+    # Corrupt JSON degrades gracefully to safe auto defaults.
+    model_defaults_path(home).write_text("{corrupt json", encoding="utf-8")
+    degraded = load_role_model_defaults(home)
+    assert degraded.primary.kind == "auto"
+    assert degraded.worker.kind == "auto"
+
+
+def test_codebuddy_turn_passes_effort_when_thinking_level_set(tmp_path: Path) -> None:
+    req = DriverTurnRequest(
+        workspace_path=tmp_path,
+        env_root=tmp_path,
+        system_prompt="sys",
+        user_prompt="hi",
+        actor="worker",
+        model="qwen4-max",
+        thinking_level="high",
+    )
+    turn = _CodeBuddyTurn(
+        request=req,
+        binary="/usr/bin/codebuddy",
+        store=None,
+        run_id=None,
+        thinking_level=None,
+        context_window=None,
+        cancel_grace_seconds=1.0,
+        term_grace_seconds=1.0,
+        on_event=None,
+    )
+    cmd = turn._build_command()
+    assert "--model" in cmd and "qwen4-max" in cmd
+    assert "--effort" in cmd and "high" in cmd
+
+
+def test_web_providers_and_model_defaults_roundtrip_and_run_inheritance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+    home = tmp_path / "olympus-home"
+
+    fake_drivers = [
+        DriverCatalogEntry(
+            id="pi",
+            label="Pi",
+            available=True,
+            models=[
+                ModelCatalogItem(
+                    id="google-ai-ultra/gemini-helium",
+                    label="gemini-helium",
+                    provider_prefix="google-ai-ultra",
+                    context_window="1.0M",
+                    supports_thinking=True,
+                    options=[
+                        ModelOptionSpec(
+                            id="thinking",
+                            label="Thinking",
+                            values=["off", "low", "medium", "high"],
+                        )
+                    ],
+                )
+            ],
+            error=None,
+        )
+    ]
+    monkeypatch.setattr("olympus.web.supervisor.probe_driver_catalog", lambda **_kw: fake_drivers)
+
+    store = RunStore(ws / ".olympus" / "olympus.db")
+    sup = RunSupervisor(
+        store=store,
+        workspace_root=ws,
+        olympus_home=home,
+        provider_builder=lambda **_kwargs: MockLLMProvider(),
+    )
+    monkeypatch.setattr(
+        sup,
+        "_launch",
+        lambda run_id, **_kw: {"run_id": run_id, "status": "queued"},
+    )
+    app_service = AriadneApp(
+        store=store,
+        workspace_root=ws,
+        olympus_home=home,
+        supervisor=sup,
+    )
+    api = create_fastapi_app(app_service)
+
+    try:
+        with TestClient(api) as client:
+            res = client.get("/api/providers")
+            assert res.status_code == 200
+            entries = {item["id"]: item for item in res.json()["providers"]}
+            assert entries["pi"]["kind"] == "driver"
+            assert entries["pi"]["available"] is True
+            assert entries["pi"]["models"][0]["id"] == "google-ai-ultra/gemini-helium"
+            assert entries["openai"]["kind"] == "api"
+
+            # Persist dual-tier defaults via PATCH /api/model-defaults
+            patch_res = client.patch(
+                "/api/model-defaults",
+                json={
+                    "primary": {
+                        "kind": "driver",
+                        "provider": "pi",
+                        "model": "google-ai-ultra/gemini-helium",
+                        "thinking_level": "high",
+                    },
+                    "worker": {
+                        "kind": "driver",
+                        "provider": "codebuddy",
+                        "model": "qwen4-max",
+                    },
+                },
+            )
+            assert patch_res.status_code == 200
+            defaults = patch_res.json()["defaults"]
+            assert defaults["primary"]["provider"] == "pi"
+            assert defaults["primary"]["thinking_level"] == "high"
+            assert defaults["worker"]["provider"] == "codebuddy"
+            # Verify out-of-repo storage (nothing created under workspace repo)
+            assert (home / "model_defaults.json").is_file()
+            assert not (ws / "model_defaults.json").exists()
+
+            # Create a run without explicit driver overrides -> inherits saved dual-tier defaults.
+            run_res = client.post(
+                "/api/runs",
+                json={
+                    "title": "Inherited defaults run",
+                    "raw_input": "Build an inventory service",
+                    "workflow_name": "product_blueprint",
+                    "provider_config": {"provider": "mock"},
+                    "sync": False,
+                },
+            )
+            assert run_res.status_code == 200, run_res.text
+            run_id = run_res.json()["run_id"]
+            snap = store.get_run(run_id)
+            drivers = snap["execution_drivers"]
+            assert drivers["stage_driver"] == "pi@google-ai-ultra/gemini-helium"
+            assert drivers["reviewer_driver"] == "pi@google-ai-ultra/gemini-helium"
+            assert drivers["worker_driver"] == "codebuddy@qwen4-max"
+            assert drivers["thinking_level"] == "high"
+            assert drivers["pi_provider"] == "google-ai-ultra"
+
+            # Explicit inline override wins over persisted defaults.
+            override_res = client.post(
+                "/api/runs",
+                json={
+                    "title": "Inline override run",
+                    "raw_input": "Build an inventory service",
+                    "workflow_name": "product_blueprint",
+                    "provider_config": {"provider": "mock"},
+                    "worker_driver": "opencode@opencode/hy4-flash-free",
+                    "sync": False,
+                },
+            )
+            assert override_res.status_code == 200
+            snap2 = store.get_run(override_res.json()["run_id"])
+            assert snap2["execution_drivers"]["worker_driver"] == "opencode@opencode/hy4-flash-free"
+            assert (
+                snap2["execution_drivers"]["stage_driver"] == "pi@google-ai-ultra/gemini-helium"
+            )
+
+            # Reset clears defaults back to auto.
+            reset_res = client.patch("/api/model-defaults", json={"reset": True})
+            assert reset_res.status_code == 200
+            assert reset_res.json()["defaults"]["primary"]["kind"] == "auto"
+            assert reset_res.json()["defaults"]["worker"]["kind"] == "auto"
+    finally:
+        sup.shutdown()

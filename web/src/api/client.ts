@@ -13,13 +13,16 @@ import type {
   ErrorResponse,
   EventsResponse,
   FilesystemBrowseResponse,
+  ModelDefaultsResponse,
   ProvidersResponse,
   RecordedAttemptArtifacts,
+  RoleModelDefaults,
   RunEvent,
   RunListResponse,
   RunProjection,
   RunProjectionResponse,
   TaskType,
+  UpdateModelDefaultsRequest,
   WorkflowsResponse,
   WorkspaceListResponse,
   WorkspaceMode,
@@ -238,6 +241,41 @@ export interface WorkbenchOptions {
   defaultWorkflows: Record<string, string>;
   providers: ProvidersResponse["providers"];
   demos: DemosResponse["demos"];
+  modelDefaults?: RoleModelDefaults;
+}
+
+export async function fetchProviders(refresh = false): Promise<ProvidersResponse> {
+  const url = refresh ? "/api/providers?refresh=1" : "/api/providers";
+  const response = await fetch(url, { cache: "no-store" });
+  const data = await json<ProvidersResponse | ErrorResponse>(response);
+  if (!response.ok || !data.ok) {
+    throw new ApiError((!data.ok && data.error) || tr("加载模型目录失败"), response.status);
+  }
+  return data;
+}
+
+export async function getModelDefaults(): Promise<ModelDefaultsResponse> {
+  const response = await fetch("/api/model-defaults", { cache: "no-store" });
+  const data = await json<ModelDefaultsResponse | ErrorResponse>(response);
+  if (!response.ok || !data.ok) {
+    throw new ApiError((!data.ok && data.error) || tr("加载默认模型配置失败"), response.status);
+  }
+  return data;
+}
+
+export async function updateModelDefaults(
+  body: Partial<UpdateModelDefaultsRequest>,
+): Promise<ModelDefaultsResponse> {
+  const response = await fetch("/api/model-defaults", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await json<ModelDefaultsResponse | ErrorResponse>(response);
+  if (!response.ok || !data.ok) {
+    throw new ApiError((!data.ok && data.error) || tr("保存默认模型配置失败"), response.status);
+  }
+  return data;
 }
 
 export async function runExists(runId: string): Promise<boolean> {
@@ -256,16 +294,18 @@ export async function fetchWorkflowCatalog(signal?: AbortSignal): Promise<Workfl
 }
 
 export async function fetchWorkbenchOptions(): Promise<WorkbenchOptions> {
-  const [workflows, providers, demos] = await Promise.all([
+  const [workflows, providers, demos, modelDefaults] = await Promise.all([
     fetchWorkflowCatalog(),
     fetch("/api/providers").then((response) => json<ProvidersResponse>(response)),
     fetch("/api/demos").then((response) => json<DemosResponse>(response)),
+    getModelDefaults().catch(() => null),
   ]);
   return {
     workflows: workflows.workflows || [],
     defaultWorkflows: workflows.default_workflows || {},
     providers: providers.providers || [],
     demos: demos.demos || [],
+    modelDefaults: modelDefaults?.defaults,
   };
 }
 

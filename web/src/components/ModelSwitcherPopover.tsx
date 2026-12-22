@@ -1,13 +1,14 @@
 /*
  * Inline Composer Model & Engine Switcher Popover
- * Adapted from T3 Code / Magpie model-picker craft (@base-ui/react + lucide-react).
- * Lives directly inside the Zeus composer bar for 1-click provider/model switching,
- * while surfacing external driver availability and budget telemetry.
+ * Linked Provider/Driver -> Model List -> Thinking Level quick switcher inside Zeus composer,
+ * synchronized with persisted dual-tier role defaults ($OLYMPUS_HOME/model_defaults.json).
  */
 import {
   AlertCircle,
+  Brain,
   Check,
   ChevronDown,
+  ChevronRight,
   Cpu,
   Search,
   Server,
@@ -18,31 +19,23 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { fetchProviders, getModelDefaults, updateModelDefaults } from "../api/client";
+import type {
+  ModelCatalogItem,
+  ModelSlotConfig,
+  ProviderStatus,
+  RoleModelDefaults,
+} from "../api/types";
 import { getZeusEngineStatus, type ZeusEngineStatusResponse } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
 import { updatePreferences, usePreferences } from "../state/preferences";
+import { formatModelSlotSummary } from "./ModelSlotPicker";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "./ui/popover";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
-
-interface ProviderItem {
-  id: string;
-  dialect: string;
-  defaultModel: string;
-  configured: boolean;
-}
-
-function normalizeProviders(raw: Record<string, unknown>[]): ProviderItem[] {
-  return raw.map((item, idx) => ({
-    id: String(item.id ?? item.name ?? `provider-${idx}`),
-    dialect: String(item.dialect ?? ""),
-    defaultModel: String(item.default_model ?? item.model ?? ""),
-    configured: Boolean(item.configured ?? item.available ?? false),
-  }));
-}
 
 function formatUsd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "$0.00";
@@ -66,6 +59,9 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
   const prefs = usePreferences();
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<ZeusEngineStatusResponse | null>(null);
+  const [catalog, setCatalog] = useState<ProviderStatus[]>([]);
+  const [roleDefaults, setRoleDefaults] = useState<RoleModelDefaults | null>(null);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -78,8 +74,18 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
     setLoading(true);
     setError(null);
     try {
-      const next = await getZeusEngineStatus();
-      setStatus(next);
+      const [nextStatus, provRes, defaultsRes] = await Promise.all([
+        getZeusEngineStatus(),
+        fetchProviders().catch(() => null),
+        getModelDefaults().catch(() => null),
+      ]);
+      setStatus(nextStatus);
+      if (provRes?.providers) {
+        setCatalog(provRes.providers);
+      }
+      if (defaultsRes?.defaults) {
+        setRoleDefaults(defaultsRes.defaults);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : t("加载引擎状态失败"));
     } finally {
@@ -92,31 +98,56 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
     void refresh();
   }, [refresh]);
 
+  const primarySlot = roleDefaults?.primary ?? null;
+  const workerSlot = roleDefaults?.worker ?? null;
+
   useEffect(() => {
     if (open) {
       void refresh();
-      setCustomModel(prefs.defaultModel ?? "");
+      setCustomModel(prefs.defaultModel ?? primarySlot?.model ?? "");
     }
-  }, [open, prefs.defaultModel, refresh]);
+  }, [open, prefs.defaultModel, primarySlot?.model, refresh]);
 
-  const providers = useMemo(
-    () => (status ? normalizeProviders(status.providers) : []),
-    [status],
+  const drivers = useMemo(
+    () =>
+      catalog
+        .filter((item) => item.kind === "driver")
+        .sort((a, b) => Number(Boolean(b.available)) - Number(Boolean(a.available))),
+    [catalog],
   );
 
-  const filteredProviders = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return providers;
-    return providers.filter(
-      (p) =>
-        p.id.toLowerCase().includes(q) ||
-        p.defaultModel.toLowerCase().includes(q) ||
-        p.dialect.toLowerCase().includes(q),
-    );
-  }, [providers, query]);
+  const apiProviders = useMemo(
+    () =>
+      catalog
+        .filter((item) => item.kind !== "driver")
+        .sort((a, b) => Number(Boolean(b.configured)) - Number(Boolean(a.configured))),
+    [catalog],
+  );
 
-  const primaryDriver = status?.drivers.find((d) => d.available)?.name ?? null;
-  const activeConfigured = providers.find((p) => p.configured) ?? null;
+  const activeEntry = useMemo(() => {
+    const id =
+      selectedGroupId ??
+      (prefs.defaultProvider
+        ? prefs.defaultProvider
+        : primarySlot?.provider ?? drivers.find((d) => d.available)?.id ?? null);
+    if (!id) return null;
+    return catalog.find((item) => item.id === id) ?? null;
+  }, [catalog, drivers, prefs.defaultProvider, primarySlot?.provider, selectedGroupId]);
+
+  const filteredModels = useMemo(() => {
+    const models = activeEntry?.models ?? [];
+    const q = query.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (item) =>
+        item.id.toLowerCase().includes(q) ||
+        item.label.toLowerCase().includes(q) ||
+        (item.provider_prefix ?? "").toLowerCase().includes(q),
+    );
+  }, [activeEntry, query]);
+
+  const primaryDriver = drivers.find((d) => d.available)?.id ?? status?.drivers.find((d) => d.available)?.name ?? null;
+  const activeConfigured = apiProviders.find((p) => p.configured) ?? null;
 
   const triggerLabel = useMemo(() => {
     if (prefs.defaultModel) {
@@ -125,33 +156,81 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
         : prefs.defaultModel;
     }
     if (prefs.defaultProvider) {
-      const matched = providers.find((p) => p.id === prefs.defaultProvider);
-      return matched?.defaultModel
-        ? `${prefs.defaultProvider} · ${matched.defaultModel}`
+      const matched = apiProviders.find((p) => p.id === prefs.defaultProvider);
+      return matched?.default_model
+        ? `${prefs.defaultProvider} · ${matched.default_model}`
         : prefs.defaultProvider;
     }
-    if (activeConfigured?.defaultModel) {
-      return `${t("自动")} · ${activeConfigured.defaultModel}`;
+    if (primarySlot && primarySlot.kind !== "auto") {
+      return formatModelSlotSummary(primarySlot, t("自动选择"));
+    }
+    if (activeConfigured?.default_model) {
+      return `${t("自动")} · ${activeConfigured.default_model}`;
     }
     if (primaryDriver) {
       return `${t("自动模型")} · ${primaryDriver}`;
     }
     return t("切换模型");
-  }, [activeConfigured, prefs.defaultModel, prefs.defaultProvider, primaryDriver, providers, t]);
+  }, [
+    activeConfigured,
+    apiProviders,
+    prefs.defaultModel,
+    prefs.defaultProvider,
+    primaryDriver,
+    primarySlot,
+    t,
+  ]);
 
-  function selectAuto() {
+  async function selectAuto() {
     updatePreferences({ defaultProvider: null, defaultModel: null });
     setCustomModel("");
+    try {
+      const res = await updateModelDefaults({
+        primary: { kind: "auto", provider: null, model: null, thinking_level: null },
+      });
+      setRoleDefaults(res.defaults);
+    } catch {
+      // Keep local preference updated even if offline.
+    }
     setOpen(false);
   }
 
-  function selectProvider(item: ProviderItem) {
-    updatePreferences({
-      defaultProvider: item.id,
-      defaultModel: item.defaultModel || null,
-    });
-    setCustomModel(item.defaultModel);
+  async function selectModelFromEntry(entry: ProviderStatus, model: ModelCatalogItem) {
+    const kind: "api" | "driver" = entry.kind === "driver" ? "driver" : "api";
+    const currentThinking =
+      primarySlot?.provider === entry.id ? primarySlot.thinking_level ?? null : null;
+    const supported = model.options?.[0]?.values ?? [];
+    const nextThinking = currentThinking && supported.includes(currentThinking) ? currentThinking : null;
+    const nextSlot: ModelSlotConfig = {
+      kind,
+      provider: entry.id,
+      model: model.id,
+      thinking_level: nextThinking,
+    };
+    if (kind === "api") {
+      updatePreferences({ defaultProvider: entry.id, defaultModel: model.id });
+    } else {
+      updatePreferences({ defaultProvider: null, defaultModel: null });
+    }
+    try {
+      const res = await updateModelDefaults({ primary: nextSlot });
+      setRoleDefaults(res.defaults);
+    } catch {
+      // Non-blocking fallback.
+    }
     setOpen(false);
+  }
+
+  async function selectThinking(level: string | null) {
+    if (!primarySlot || primarySlot.kind === "auto") return;
+    try {
+      const res = await updateModelDefaults({
+        primary: { ...primarySlot, thinking_level: level },
+      });
+      setRoleDefaults(res.defaults);
+    } catch {
+      // Ignore offline errors.
+    }
   }
 
   function applyCustomModel() {
@@ -159,6 +238,15 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
     updatePreferences({ defaultModel: trimmed || null });
     setOpen(false);
   }
+
+  const activePrimaryModelObj = useMemo(() => {
+    const p = primarySlot;
+    if (!p || p.kind === "auto" || !p.provider || !p.model) return null;
+    const entry = catalog.find((c) => c.id === p.provider);
+    return entry?.models?.find((m) => m.id === p.model) ?? null;
+  }, [catalog, primarySlot]);
+
+  const activeThinkingOption = activePrimaryModelObj?.options?.[0] ?? null;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -169,7 +257,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
             id="zeus-engine-pill"
             variant="ghost"
             size="compact"
-            className="max-w-[175px] gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground sm:max-w-[260px]"
+            className="max-w-[190px] gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground sm:max-w-[290px]"
             aria-expanded={open}
             aria-haspopup="dialog"
             title={t("切换对话模型与查看外部驱动")}
@@ -188,7 +276,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
         sideOffset={10}
         role="dialog"
         aria-label={t("切换模型与引擎状态")}
-        className="w-[min(370px,calc(100vw-1.5rem))] overflow-hidden p-0"
+        className="w-[min(410px,calc(100vw-1.5rem))] overflow-hidden p-0"
       >
         <header className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-2.5">
           <div className="flex items-center gap-2">
@@ -219,14 +307,14 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
               type="search"
               id="model-picker-search"
               className="h-8 w-full rounded-lg border border-border bg-background pr-2.5 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
-              placeholder={t("筛选提供方或模型名…")}
+              placeholder={t("搜索模型或提供方前缀…")}
               value={query}
               onChange={(e) => setQuery(e.currentTarget.value)}
             />
           </div>
         </div>
 
-        <div className="flex max-h-[340px] flex-col gap-3 overflow-y-auto p-3">
+        <div className="flex max-h-[440px] flex-col gap-3 overflow-y-auto p-3">
           {loading && !status && (
             <p className="text-xs text-muted-foreground">{t("正在探测模型提供方与外部驱动…")}</p>
           )}
@@ -241,79 +329,185 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
             </div>
           )}
 
-          {/* Auto + Providers */}
-          <section className="flex flex-col gap-1">
+          {/* Auto + Provider/Driver Chips */}
+          <section className="flex flex-wrap gap-1.5">
             <button
               type="button"
               data-model-option="auto"
               className={cn(
-                "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
-                !prefs.defaultProvider && !prefs.defaultModel
-                  ? "bg-primary/10 text-foreground"
-                  : "text-foreground hover:bg-accent",
+                "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-2xs font-medium transition-colors",
+                !prefs.defaultProvider &&
+                  !prefs.defaultModel &&
+                  (!primarySlot || primarySlot.kind === "auto")
+                  ? "border-primary bg-primary/10 text-foreground"
+                  : "border-border bg-background text-muted-foreground hover:text-foreground",
               )}
-              onClick={selectAuto}
+              onClick={() => void selectAuto()}
             >
-              <span className="inline-flex min-w-0 items-center gap-2">
-                <Sparkles className="size-3.5 shrink-0 text-primary" />
-                <span className="truncate font-medium">{t("自动选择（推荐）")}</span>
-              </span>
-              {!prefs.defaultProvider && !prefs.defaultModel && (
-                <Check className="size-3.5 shrink-0 text-primary" />
-              )}
+              <Sparkles className="size-3 text-primary" />
+              <span>{t("自动选择")}</span>
             </button>
 
-            {filteredProviders.map((provider) => {
-              const selected = prefs.defaultProvider === provider.id;
+            {[...drivers, ...apiProviders].map((entry) => {
+              const isSelectedTab = activeEntry?.id === entry.id;
+              const isOk = entry.kind === "driver" ? Boolean(entry.available) : Boolean(entry.configured);
               return (
                 <button
-                  key={provider.id}
+                  key={`${entry.kind}:${entry.id}`}
                   type="button"
-                  data-model-option={provider.id}
+                  data-model-option={entry.id}
                   className={cn(
-                    "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
-                    selected
-                      ? "bg-primary/10 text-foreground"
-                      : "text-foreground hover:bg-accent",
+                    "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 font-mono text-2xs transition-colors",
+                    isSelectedTab
+                      ? "border-primary bg-primary/10 font-medium text-foreground"
+                      : isOk
+                        ? "border-border bg-background text-foreground hover:bg-accent"
+                        : "border-border/60 bg-background/50 text-muted-foreground opacity-65 hover:opacity-100",
                   )}
-                  onClick={() => selectProvider(provider)}
+                  onClick={() => setSelectedGroupId(entry.id)}
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <StatusDot tone={provider.configured ? "ok" : "muted"} />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-xs font-medium text-foreground">
-                          {provider.id}
-                        </span>
-                        {!provider.configured && (
-                          <span className="text-3xs text-muted-foreground">{t("未配置")}</span>
-                        )}
-                      </div>
-                      <div className="truncate font-mono text-2xs text-muted-foreground">
-                        {provider.defaultModel || provider.dialect}
-                      </div>
-                    </div>
-                  </div>
-                  {selected && <Check className="size-3.5 shrink-0 text-primary" />}
+                  <StatusDot tone={isOk ? "ok" : "muted"} className="size-1.5" />
+                  <span>{entry.label || entry.id}</span>
+                  {(entry.models?.length ?? 0) > 0 && (
+                    <span className="text-3xs text-muted-foreground tabular-nums">
+                      {entry.models?.length}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </section>
 
-          {/* Custom model input */}
-          <section className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-background p-2.5">
-            <label
-              htmlFor="model-picker-custom"
-              className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground"
-            >
-              {t("自定义模型 ID")}
-            </label>
-            <div className="flex items-center gap-1.5">
+          {/* Models inside selected Provider / Driver */}
+          {activeEntry && (
+            <section className="flex flex-col gap-1">
+              <div className="flex items-center justify-between px-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <span className="inline-flex items-center gap-1">
+                  {activeEntry.kind === "driver" ? (
+                    <Server className="size-3 text-primary" />
+                  ) : (
+                    <Cpu className="size-3 text-primary" />
+                  )}
+                  <span>{activeEntry.label || activeEntry.id}</span>
+                </span>
+                <span>
+                  {activeEntry.kind === "driver"
+                    ? activeEntry.available
+                      ? t("外部驱动")
+                      : t("未安装")
+                    : activeEntry.configured
+                      ? t("已配置")
+                      : t("未配置")}
+                </span>
+              </div>
+
+              {filteredModels.length > 0 ? (
+                <div className="flex max-h-[175px] flex-col gap-1 overflow-y-auto">
+                  {filteredModels.map((model) => {
+                    const isActive =
+                      (prefs.defaultProvider === activeEntry.id && prefs.defaultModel === model.id) ||
+                      (primarySlot?.provider === activeEntry.id &&
+                        primarySlot?.model === model.id);
+                    return (
+                      <button
+                        key={model.id}
+                        type="button"
+                        className={cn(
+                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                          isActive
+                            ? "bg-primary/10 text-foreground"
+                            : "text-foreground hover:bg-accent",
+                        )}
+                        onClick={() => void selectModelFromEntry(activeEntry, model)}
+                      >
+                        <div className="flex min-w-0 flex-col">
+                          <span className="truncate font-mono text-xs font-medium">
+                            {model.label}
+                          </span>
+                          <span className="flex items-center gap-1.5 text-3xs text-muted-foreground">
+                            {model.provider_prefix && (
+                              <span className="font-mono">{model.provider_prefix}</span>
+                            )}
+                            {model.context_window && (
+                              <span className="font-mono tabular-nums">{model.context_window}</span>
+                            )}
+                            {model.supports_thinking && (
+                              <span className="inline-flex items-center gap-0.5 text-primary/90">
+                                <Brain className="size-2.5" />
+                                {t("思考")}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        {isActive && <Check className="size-3.5 shrink-0 text-primary" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="rounded-lg border border-dashed border-border/70 px-2.5 py-2 text-2xs text-muted-foreground">
+                  {activeEntry.error || t("暂无可用模型列表")}
+                </p>
+              )}
+            </section>
+          )}
+
+          {/* Quick thinking level pills for active primary model */}
+          {activeThinkingOption && activeThinkingOption.values && activeThinkingOption.values.length > 0 && (
+            <section className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-background/70 p-2">
+              <div className="flex items-center justify-between text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <span className="inline-flex items-center gap-1">
+                  <Brain className="size-3 text-primary" />
+                  <span>{t("思考档位")}</span>
+                </span>
+                <span className="font-mono text-foreground">
+                  {primarySlot?.thinking_level || t("默认")}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  className={cn(
+                    "cursor-pointer rounded border px-1.5 py-0.5 font-mono text-3xs transition-colors",
+                    !primarySlot?.thinking_level
+                      ? "border-primary bg-primary/10 text-foreground"
+                      : "border-border text-muted-foreground hover:text-foreground",
+                  )}
+                  onClick={() => void selectThinking(null)}
+                >
+                  {t("默认")}
+                </button>
+                {activeThinkingOption.values.map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    className={cn(
+                      "cursor-pointer rounded border px-1.5 py-0.5 font-mono text-3xs transition-colors",
+                      primarySlot?.thinking_level === lvl
+                        ? "border-primary bg-primary/10 text-foreground"
+                        : "border-border text-muted-foreground hover:text-foreground",
+                    )}
+                    onClick={() => void selectThinking(lvl)}
+                  >
+                    {lvl}
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Collapsed custom model fallback */}
+          <details className="group rounded-lg border border-border/70 bg-background px-2.5 py-2">
+            <summary className="flex cursor-pointer list-none items-center gap-1 text-2xs font-medium text-muted-foreground hover:text-foreground">
+              <ChevronRight className="size-3 transition-transform group-open:rotate-90" />
+              <span>{t("自定义模型 ID（兜底覆盖）")}</span>
+            </summary>
+            <div className="mt-2 flex items-center gap-1.5">
               <input
                 id="model-picker-custom"
                 type="text"
                 className="h-7 flex-1 rounded-md border border-border bg-card px-2 font-mono text-2xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
-                placeholder={t("例如 claude-sonnet-4-5")}
+                placeholder={t("输入任意自定义模型 ID…")}
                 value={customModel}
                 onChange={(e) => setCustomModel(e.currentTarget.value)}
                 onKeyDown={(e) => {
@@ -324,36 +518,16 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                 {t("应用")}
               </Button>
             </div>
-          </section>
+          </details>
 
           {status && (
             <>
               <Separator />
-              <section className="flex flex-col gap-1.5">
-                <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  <Server className="size-3 text-primary" />
-                  <span>{t("外部驱动")}</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {status.drivers.map((driver) => (
-                    <UiBadge
-                      key={driver.name}
-                      size="sm"
-                      variant={driver.available ? "success" : "muted"}
-                      data-available={driver.available ? "true" : "false"}
-                    >
-                      <StatusDot tone={driver.available ? "ok" : "muted"} className="size-1.5" />
-                      <span className="font-mono">{driver.name}</span>
-                    </UiBadge>
-                  ))}
-                </div>
-              </section>
-
               <section className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
                 <span className="inline-flex items-center gap-1 font-mono tabular-nums">
                   <Wallet className="size-3 text-primary" />
-                  {formatUsd(status.budget.total_cost_usd)} · {formatTokens(status.budget.total_tokens)}{" "}
-                  tok
+                  {formatUsd(status.budget.total_cost_usd)} ·{" "}
+                  {formatTokens(status.budget.total_tokens)} tok
                 </span>
                 {onOpenSettings && (
                   <button
@@ -365,10 +539,17 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                     }}
                   >
                     <Settings className="size-3" />
-                    <span>{t("完整模型设置")}</span>
+                    <span>{t("配置双档默认模型")}</span>
                   </button>
                 )}
               </section>
+              {workerSlot && (
+                <div className="flex flex-wrap items-center gap-1.5 text-3xs text-muted-foreground">
+                  <UiBadge size="sm" variant="muted">
+                    {t("执行")}: {formatModelSlotSummary(workerSlot, t("自动选择"))}
+                  </UiBadge>
+                </div>
+              )}
             </>
           )}
         </div>

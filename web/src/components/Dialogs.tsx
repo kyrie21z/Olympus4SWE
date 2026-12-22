@@ -12,6 +12,7 @@ import {
 } from "../lib/workflowCatalog";
 import { WorkflowAdvice } from "./WorkflowAdvice";
 import type { LibraryOptions } from "./WorkflowLibrary";
+import { formatDriverSpecFromSlot } from "./ModelSlotPicker";
 import type { NewRunForm, Workbench, WorkbenchState } from "../state/workbench";
 import { DirectoryPicker } from "./DirectoryPicker";
 
@@ -107,6 +108,7 @@ const EMPTY_FORM: NewRunForm = {
   workflow: "",
   provider: "auto",
   model: "",
+  stageDriver: "",
   workerDriver: "",
   reviewerDriver: "",
   input: "",
@@ -133,6 +135,15 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
   const workflows = options?.workflows || [];
   const demos = options?.demos || [];
   const providers = options?.providers || [];
+  const apiProviders = providers.filter((p) => p.kind !== "driver");
+  const driverCatalog = providers.filter((p) => p.kind === "driver" && p.available);
+  const driverSpecSuggestions = driverCatalog.flatMap((driver) =>
+    (driver.models?.length ?? 0) > 0
+      ? (driver.models || []).map((m) => `${driver.id}@${m.id}`)
+      : [driver.id],
+  );
+  const inheritedPrimarySpec = formatDriverSpecFromSlot(options?.modelDefaults?.primary);
+  const inheritedWorkerSpec = formatDriverSpecFromSlot(options?.modelDefaults?.worker);
   const workspaces = state.workspaces || [];
 
   useEffect(() => {
@@ -670,7 +681,7 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
                     {options ? (
                       <>
                         <option value="auto">{t("auto · 自动选择已配置提供方")}</option>
-                        {providers.map((provider) => (
+                        {apiProviders.map((provider) => (
                           <option value={provider.id} key={provider.id}>
                             {`${provider.id} ${
                               provider.configured ? t("(已配置)") : t("(未配置->Mock)")
@@ -696,6 +707,24 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
                   />
                 </div>
                 <div className="form-field">
+                  <label className="dialog-label" htmlFor="new-run-stage-driver">
+                    {t("主控 / 规划驱动（可选）")}
+                  </label>
+                  <input
+                    id="new-run-stage-driver"
+                    className="field"
+                    type="text"
+                    list="new-run-driver-specs"
+                    placeholder={
+                      inheritedPrimarySpec
+                        ? t("继承默认：{spec}", { spec: inheritedPrimarySpec })
+                        : t("留空继承默认设置")
+                    }
+                    value={form.stageDriver ?? ""}
+                    onChange={(event) => set({ stageDriver: event.target.value })}
+                  />
+                </div>
+                <div className="form-field">
                   <label className="dialog-label" htmlFor="new-run-worker-driver">
                     {t("执行驱动（可选）")}
                   </label>
@@ -703,7 +732,12 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
                     id="new-run-worker-driver"
                     className="field"
                     type="text"
-                    placeholder={t("留空使用环境配置")}
+                    list="new-run-driver-specs"
+                    placeholder={
+                      inheritedWorkerSpec
+                        ? t("继承默认：{spec}", { spec: inheritedWorkerSpec })
+                        : t("留空继承默认设置")
+                    }
                     value={form.workerDriver}
                     onChange={(event) => set({ workerDriver: event.target.value })}
                   />
@@ -716,11 +750,21 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
                     id="new-run-reviewer-driver"
                     className="field"
                     type="text"
-                    placeholder={t("留空使用环境配置")}
+                    list="new-run-driver-specs"
+                    placeholder={
+                      inheritedPrimarySpec
+                        ? t("继承默认：{spec}", { spec: inheritedPrimarySpec })
+                        : t("留空继承默认设置")
+                    }
                     value={form.reviewerDriver}
                     onChange={(event) => set({ reviewerDriver: event.target.value })}
                   />
                 </div>
+                <datalist id="new-run-driver-specs">
+                  {driverSpecSuggestions.map((spec) => (
+                    <option value={spec} key={spec} />
+                  ))}
+                </datalist>
               </div>
             </div>
           </details>

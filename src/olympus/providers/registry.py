@@ -38,6 +38,7 @@ class ProviderSpec(BaseModel):
     dialect: Literal["openai-chat", "anthropic-messages"] = "openai-chat"
     aliases: list[str] = Field(default_factory=list)
     default_model: str
+    models: list[str] = Field(default_factory=list)
     base_url: str | None = None
     base_url_env: str | None = None
     api_key_env: str | None = None

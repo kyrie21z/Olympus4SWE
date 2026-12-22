@@ -181,11 +181,34 @@ class ModelSlotConfig(StrictModel):
         return None
 
 
+def _extract_pi_prefix_from_spec(spec: str | None) -> str | None:
+    """Extract Pi's ``<provider>`` prefix from a ``pi@<provider>/<model>`` spec."""
+    if not spec:
+        return None
+    cleaned = spec.strip()
+    driver_name, sep, raw_model = cleaned.partition("@")
+    if not sep or driver_name.strip().lower() != "pi":
+        return None
+    prefix, slash, rest = raw_model.strip().partition("/")
+    if slash and prefix.strip() and rest.strip():
+        return prefix.strip()
+    return None
+
+
 class RoleModelDefaults(StrictModel):
     """Out-of-repo dual-tier default model configuration persisted in ``$OLYMPUS_HOME``."""
 
     primary: ModelSlotConfig = Field(default_factory=ModelSlotConfig)
     worker: ModelSlotConfig = Field(default_factory=ModelSlotConfig)
+
+    @model_validator(mode="after")
+    def _validate_worker_slot(self) -> RoleModelDefaults:
+        if self.worker.kind == "api":
+            raise ValueError(
+                "worker slot must use 'auto' or an external 'driver' "
+                "(coding workers execute strictly via external drivers)"
+            )
+        return self
 
     def resolve_driver_overrides(
         self,
@@ -202,31 +225,48 @@ class RoleModelDefaults(StrictModel):
         primary_spec = self.primary.to_driver_spec()
         worker_spec = self.worker.to_driver_spec()
 
+        env_stage = environ.get("OLYMPUS_STAGE_DRIVER", "").strip()
+        env_reviewer = environ.get("OLYMPUS_REVIEWER_DRIVER", "").strip()
+        env_worker = environ.get("OLYMPUS_WORKER_DRIVER", "").strip()
+
+        inherited_primary = False
         eff_stage = stage_driver
-        if eff_stage is None and not environ.get("OLYMPUS_STAGE_DRIVER", "").strip():
+        if eff_stage is None and not env_stage:
             eff_stage = primary_spec
+            if primary_spec is not None:
+                inherited_primary = True
 
         eff_reviewer = reviewer_driver
-        if eff_reviewer is None and not environ.get("OLYMPUS_REVIEWER_DRIVER", "").strip():
+        if eff_reviewer is None and not env_reviewer:
             eff_reviewer = primary_spec
+            if primary_spec is not None:
+                inherited_primary = True
 
+        inherited_worker = False
         eff_worker = worker_driver
-        if eff_worker is None and not environ.get("OLYMPUS_WORKER_DRIVER", "").strip():
+        if eff_worker is None and not env_worker:
             eff_worker = worker_spec
+            if worker_spec is not None:
+                inherited_worker = True
 
         eff_thinking = thinking_level
         if eff_thinking is None and not environ.get("OLYMPUS_THINKING_LEVEL", "").strip():
-            eff_thinking = self.primary.thinking_level or self.worker.thinking_level
+            if inherited_primary and self.primary.thinking_level:
+                eff_thinking = self.primary.thinking_level
+            elif inherited_worker and self.worker.thinking_level:
+                eff_thinking = self.worker.thinking_level
 
         eff_pi_provider = pi_provider
         if eff_pi_provider is None and not environ.get("OLYMPUS_PI_PROVIDER", "").strip():
+            active_specs = (
+                eff_stage or env_stage or None,
+                eff_reviewer or env_reviewer or None,
+                eff_worker or env_worker or None,
+            )
             pi_prefixes = {
                 prefix
-                for prefix in (
-                    self.primary.effective_pi_provider(),
-                    self.worker.effective_pi_provider(),
-                )
-                if prefix is not None
+                for spec in active_specs
+                if (prefix := _extract_pi_prefix_from_spec(spec)) is not None
             }
             if len(pi_prefixes) == 1:
                 eff_pi_provider = next(iter(pi_prefixes))

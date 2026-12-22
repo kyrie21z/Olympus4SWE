@@ -160,11 +160,15 @@ def test_role_model_defaults_persistence_validation_and_corrupt_fallback(tmp_pat
     assert initial.primary.kind == "auto"
     assert initial.worker.kind == "auto"
 
-    # Rejects removed native driver and invalid thinking levels.
+    # Rejects removed native driver, invalid thinking levels, and API worker slot.
     with pytest.raises(ValidationError):
         ModelSlotConfig(kind="driver", provider="native")
     with pytest.raises(ValidationError):
         ModelSlotConfig(kind="driver", provider="pi", model="x/y", thinking_level="turbo")
+    with pytest.raises(ValidationError):
+        RoleModelDefaults(
+            worker=ModelSlotConfig(kind="api", provider="bailian", model="qwen3.8-flash")
+        )
 
     desired = RoleModelDefaults(
         primary=ModelSlotConfig(
@@ -184,6 +188,22 @@ def test_role_model_defaults_persistence_validation_and_corrupt_fallback(tmp_pat
     loaded = load_role_model_defaults(home)
     assert loaded == desired
     assert model_defaults_path(home).is_file()
+
+    # Inline driver override derives pi_provider from effective specs and scopes thinking_level.
+    overridden = loaded.resolve_driver_overrides(
+        stage_driver="pi@xai/grok-4.6",
+        reviewer_driver="pi@xai/grok-4.6",
+        env={},
+    )
+    assert overridden["pi_provider"] == "xai"
+    assert overridden["thinking_level"] == "medium"
+
+    from_auto = RoleModelDefaults().resolve_driver_overrides(
+        stage_driver="pi@google-ai-ultra/gemini-helium",
+        env={},
+    )
+    assert from_auto["pi_provider"] == "google-ai-ultra"
+    assert from_auto["thinking_level"] is None
 
     # Corrupt JSON degrades gracefully to safe auto defaults.
     model_defaults_path(home).write_text("{corrupt json", encoding="utf-8")
@@ -348,6 +368,25 @@ def test_web_providers_and_model_defaults_roundtrip_and_run_inheritance(
             assert (
                 snap2["execution_drivers"]["stage_driver"] == "pi@google-ai-ultra/gemini-helium"
             )
+
+            # Reject API provider for coding worker slot with 422.
+            bad_worker = client.patch(
+                "/api/model-defaults",
+                json={
+                    "worker": {
+                        "kind": "api",
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                    }
+                },
+            )
+            assert bad_worker.status_code == 422
+
+            # ZeusWebBridge forwards persisted dual-tier drivers into ZeusConfig.
+            zeus_svc = app_service.zeus_bridge._build_zeus_service(control_plane=True)
+            assert zeus_svc.config.stage_driver == "pi@google-ai-ultra/gemini-helium"
+            assert zeus_svc.config.reviewer_driver == "pi@google-ai-ultra/gemini-helium"
+            assert zeus_svc.config.worker_driver == "codebuddy@qwen4-max"
 
             # Reset clears defaults back to auto.
             reset_res = client.patch("/api/model-defaults", json={"reset": True})

@@ -340,9 +340,11 @@ def cmd_ask(
         typer.echo("Error: hermes ask requires a non-empty message.", err=True)
         raise typer.Exit(code=1)
 
+    from olympus.core.global_store import resolve_olympus_home
     from olympus.harness.catalog import load_role_model_defaults
 
-    role_defaults = load_role_model_defaults(home)
+    resolved_home = resolve_olympus_home(home)
+    role_defaults = load_role_model_defaults(resolved_home)
     eff_provider, eff_model = role_defaults.resolve_primary_api_provider(
         provider=provider,
         model=model,
@@ -355,6 +357,8 @@ def cmd_ask(
     eff_stage_driver = driver_overrides["stage_driver"]
     eff_worker_driver = driver_overrides["worker_driver"]
     eff_reviewer_driver = driver_overrides["reviewer_driver"]
+    eff_thinking_level = driver_overrides["thinking_level"]
+    eff_pi_provider = driver_overrides["pi_provider"]
 
     try:
         root, resolved_state, store, default_ws_mode = _open_store(
@@ -397,6 +401,8 @@ def cmd_ask(
             stage_driver=eff_stage_driver,
             worker_driver=eff_worker_driver,
             reviewer_driver=eff_reviewer_driver,
+            thinking_level=eff_thinking_level,
+            pi_provider=eff_pi_provider,
             scope_enforcement=scope_enforcement or "advisory",
             provider_builder=build_session_provider,
         )
@@ -416,7 +422,7 @@ def cmd_ask(
             stage_driver=eff_stage_driver,
             worker_driver=eff_worker_driver,
             reviewer_driver=eff_reviewer_driver,
-            olympus_home=home,
+            olympus_home=resolved_home,
             max_dispatches_per_turn=max_dispatches,
             global_context_snippet=global_ctx,
             project_context_snippet=project_ctx,

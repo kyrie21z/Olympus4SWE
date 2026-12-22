@@ -540,20 +540,26 @@ class ZeusWebBridge:
             router_model if router_model is not None else runtime_cfg.router_model
         )
 
+        from olympus.harness.catalog import load_role_model_defaults
+
+        role_defaults = load_role_model_defaults(self.olympus_home)
+        eff_provider, eff_model = role_defaults.resolve_primary_api_provider(
+            provider=provider,
+            model=model,
+        )
+        driver_overrides = role_defaults.resolve_driver_overrides()
+
         llm_provider: LLMProvider
         if control_plane:
             try:
-                llm_provider = self._resolve_live_provider()
+                llm_provider = self._resolve_live_provider(
+                    provider=eff_provider,
+                    model=eff_model,
+                    base_url=base_url,
+                )
             except Exception:  # noqa: BLE001 - unconfigured provider is expected in offline mode
                 llm_provider = MockLLMProvider()
         else:
-            from olympus.harness.catalog import load_role_model_defaults
-
-            role_defaults = load_role_model_defaults(self.olympus_home)
-            eff_provider, eff_model = role_defaults.resolve_primary_api_provider(
-                provider=provider,
-                model=model,
-            )
             llm_provider = self._resolve_live_provider(
                 provider=eff_provider,
                 model=eff_model,
@@ -565,8 +571,8 @@ class ZeusWebBridge:
             # Never leak main provider's custom base_url (e.g., local proxy/vLLM) to a
             # heterogeneous router_provider whose API key comes from its own env var.
             same_vendor = eff_router_provider is None or (
-                provider is not None
-                and eff_router_provider.strip().lower() == provider.strip().lower()
+                eff_provider is not None
+                and eff_router_provider.strip().lower() == eff_provider.strip().lower()
             )
             router_base_url = base_url if same_vendor else None
             with contextlib.suppress(Exception):
@@ -583,6 +589,9 @@ class ZeusWebBridge:
                 olympus_home=self.olympus_home,
                 record_only=record_only,
                 idle_distill_minutes=eff_idle,
+                stage_driver=driver_overrides["stage_driver"],
+                worker_driver=driver_overrides["worker_driver"],
+                reviewer_driver=driver_overrides["reviewer_driver"],
             ),
         )
 

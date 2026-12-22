@@ -13,6 +13,7 @@ Hermes mirrors the T3 Chief-of-Staff workflow natively inside Olympus4SWE:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import sqlite3
@@ -2648,12 +2649,12 @@ class HermesService:
         eff_reviewer = self.config.reviewer_driver
         eff_thinking: str | None = None
         eff_pi_provider: str | None = None
-        if self.config.olympus_home is not None:
+        env_home = os.getenv("OLYMPUS_HOME", "").strip()
+        effective_home = self.config.olympus_home or (Path(env_home) if env_home else None)
+        if effective_home is not None:
             from olympus.harness.catalog import load_role_model_defaults
 
-            overrides = load_role_model_defaults(
-                self.config.olympus_home
-            ).resolve_driver_overrides(
+            overrides = load_role_model_defaults(effective_home).resolve_driver_overrides(
                 stage_driver=eff_stage,
                 worker_driver=eff_worker,
                 reviewer_driver=eff_reviewer,

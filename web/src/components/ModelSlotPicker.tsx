@@ -94,6 +94,8 @@ export function ModelSlotPicker({
     setCustomDraft(value.model ?? "");
   }, [value.model, value.provider, value.kind]);
 
+  const allowApiProviders = slotKey === "primary";
+
   const drivers = useMemo(
     () =>
       catalog
@@ -104,10 +106,12 @@ export function ModelSlotPicker({
 
   const apiProviders = useMemo(
     () =>
-      catalog
-        .filter((entry) => entry.kind !== "driver")
-        .sort((a, b) => Number(Boolean(b.configured)) - Number(Boolean(a.configured))),
-    [catalog],
+      allowApiProviders
+        ? catalog
+            .filter((entry) => entry.kind !== "driver")
+            .sort((a, b) => Number(Boolean(b.configured)) - Number(Boolean(a.configured)))
+        : [],
+    [allowApiProviders, catalog],
   );
 
   const selectedEntry = useMemo(() => {
@@ -226,11 +230,13 @@ export function ModelSlotPicker({
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-            {t("1. 选择驱动或提供方")}
+            {allowApiProviders ? t("1. 选择驱动或提供方") : t("1. 选择外部编码驱动")}
           </span>
           <span className="font-mono text-3xs text-muted-foreground">
-            {drivers.filter((d) => d.available).length} {t("驱动可用")} ·{" "}
-            {apiProviders.filter((p) => p.configured).length} {t("API 已配置")}
+            {drivers.filter((d) => d.available).length} {t("驱动可用")}
+            {allowApiProviders
+              ? ` · ${apiProviders.filter((p) => p.configured).length} ${t("API 已配置")}`
+              : ""}
           </span>
         </div>
 
@@ -327,7 +333,13 @@ export function ModelSlotPicker({
       {/* Step 2: Searchable Model List for selected provider/driver */}
       {value.kind === "auto" ? (
         <div className="rounded-xl border border-dashed border-border/80 bg-background/50 px-3.5 py-2.5 text-xs text-muted-foreground">
-          {t("当前跟随服务端环境变量与默认可用外部驱动自动路由；点击上方任意驱动（如 pi / opencode / codebuddy）或已配置 API 提供方以锁定具体模型。")}
+          {allowApiProviders
+            ? t(
+                "当前跟随服务端环境变量与默认可用外部驱动自动路由；点击上方任意驱动（如 pi / opencode / codebuddy）或已配置 API 提供方以锁定具体模型。",
+              )
+            : t(
+                "编码 Worker 严格通过外部驱动执行；自动模式将按环境选择可用驱动并复用已配置 API 提供方，或直接点击上方外部驱动（如 pi / opencode / codebuddy）锁定具体模型。",
+              )}
         </div>
       ) : (
         <div className="flex flex-col gap-2.5 rounded-xl border border-border/80 bg-background/70 p-3">

@@ -1542,12 +1542,15 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
             updated = RoleModelDefaults()
         else:
             current = load_role_model_defaults(service.olympus_home)
-            updates: dict[str, Any] = {}
+            merged = current.model_dump(mode="python")
             if "primary" in payload.model_fields_set and payload.primary is not None:
-                updates["primary"] = payload.primary
+                merged["primary"] = payload.primary.model_dump(mode="python")
             if "worker" in payload.model_fields_set and payload.worker is not None:
-                updates["worker"] = payload.worker
-            updated = current.model_copy(update=updates)
+                merged["worker"] = payload.worker.model_dump(mode="python")
+            try:
+                updated = RoleModelDefaults.model_validate(merged)
+            except ValidationError as exc:
+                raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc
         saved = save_role_model_defaults(updated, olympus_home=service.olympus_home)
         return ModelDefaultsResponse(defaults=saved)
 

@@ -367,7 +367,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                   onClick={() => setSelectedGroupId(entry.id)}
                 >
                   <StatusDot tone={isOk ? "ok" : "muted"} className="size-1.5" />
-                  <span>{entry.label || entry.id}</span>
+                  <span>{entry.id}</span>
                   {(entry.models?.length ?? 0) > 0 && (
                     <span className="text-3xs text-muted-foreground tabular-nums">
                       {entry.models?.length}
@@ -496,8 +496,8 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
             </section>
           )}
 
-          {/* Collapsed custom model fallback */}
-          <details className="group rounded-lg border border-border/70 bg-background px-2.5 py-2">
+          {/* Custom model fallback (kept open for direct inline override & keyboard access) */}
+          <details open className="group rounded-lg border border-border/70 bg-background px-2.5 py-2">
             <summary className="flex cursor-pointer list-none items-center gap-1 text-2xs font-medium text-muted-foreground hover:text-foreground">
               <ChevronRight className="size-3 transition-transform group-open:rotate-90" />
               <span>{t("自定义模型 ID（兜底覆盖）")}</span>

@@ -324,6 +324,110 @@ def _normalize_thinking_level(value: str | None) -> str | None:
     return normalized
 
 
+_KNOWN_NATIVE_PI_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "amazon-bedrock",
+        "anthropic",
+        "azure-openai-responses",
+        "cerebras",
+        "deepseek",
+        "github-copilot",
+        "google",
+        "google-ai-ultra",
+        "google-antigravity",
+        "google-gemini-cli",
+        "google-vertex",
+        "groq",
+        "huggingface",
+        "kimi-coding",
+        "minimax",
+        "mistral",
+        "openai",
+        "openai-codex",
+        "openrouter",
+        "xai",
+        "zai",
+    }
+)
+
+
+def _ambient_pi_provider_names(env: Mapping[str, str]) -> set[str]:
+    """Read known provider names from ambient ``~/.pi/agent/{auth,models-store}.json``."""
+    home_raw = (env.get("HOME") or "").strip()
+    agent_dir = (Path(home_raw) if home_raw else Path.home()) / ".pi" / "agent"
+    names: set[str] = set()
+    for filename in ("auth.json", "models-store.json"):
+        path = agent_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        if filename == "models-store.json" and isinstance(raw.get("providers"), dict):
+            candidates = raw["providers"].keys()
+        else:
+            candidates = raw.keys()
+        for key in candidates:
+            if isinstance(key, str) and key.strip():
+                names.add(key.strip().lower())
+    return names
+
+
+def _infer_native_pi_provider(
+    model: str | None,
+    *,
+    env: Mapping[str, str],
+    provider: LLMProvider | None,
+) -> str | None:
+    """Infer a Pi native provider from ``<vendor>/<model_id>`` when unambiguous.
+
+    Never hijacks an explicit custom-gateway provider whose own configured
+    ``model_name`` literally matches ``model`` (e.g. OpenRouter or vLLM serving
+    ``openai/gpt-4o`` or ``Qwen/Qwen2.5-Coder``).
+    """
+    cleaned = (model or "").strip()
+    prefix, sep, rest = cleaned.partition("/")
+    if not sep or not prefix.strip() or not rest.strip():
+        return None
+    provider_model = str(getattr(provider, "model_name", "") or "").strip()
+    provider_name = str(getattr(provider, "provider_name", "") or "").strip().lower()
+    if provider_model and provider_model == cleaned and provider_name not in ("", "mock"):
+        return None
+    candidate = prefix.strip()
+    lowered = candidate.lower()
+    if lowered in {"openai", "openai-completions"} and (env.get("OPENAI_BASE_URL") or "").strip():
+        return None
+    if lowered in {"anthropic", "anthropic-messages"} and (
+        env.get("ANTHROPIC_BASE_URL") or ""
+    ).strip():
+        return None
+    if lowered in _KNOWN_NATIVE_PI_PROVIDERS or lowered in _ambient_pi_provider_names(env):
+        return candidate
+    return None
+
+
+def _gateway_matches_pi_provider(
+    pi_provider: str,
+    *,
+    provider: LLMProvider | None,
+    binding: ExternalGatewayBinding,
+    from_env: bool,
+) -> bool:
+    """Return True only when a custom gateway endpoint legitimately targets ``pi_provider``."""
+    target = pi_provider.strip().lower()
+    if from_env:
+        if binding.api == "anthropic-messages":
+            return target in {"anthropic", "anthropic-messages"}
+        return target in {"openai", "openai-codex", "openai-completions", "openrouter"}
+    provider_name = str(getattr(provider, "provider_name", "") or "").strip().lower()
+    if not provider_name:
+        return True
+    return provider_name == target
+
+
 def _strip_provider_prefix(model: str | None, pi_provider: str | None) -> str:
     """Drop a leading ``<pi_provider>/`` prefix while preserving catalog IDs verbatim.
 
@@ -450,16 +554,39 @@ def _prepare_gateway_config(
         # The caller owns the entire config dir: never overwrite it.
         return effective_pi_provider, model, None, ()
 
+    if effective_pi_provider is None:
+        effective_pi_provider = _infer_native_pi_provider(
+            model, env=env, provider=provider
+        )
+
     if effective_pi_provider is not None:
         binding: ExternalGatewayBinding | None = None
         binder = getattr(provider, "external_gateway_binding", None)
         if callable(binder):
             maybe = binder(model)
-            if isinstance(maybe, ExternalGatewayBinding) and maybe.is_custom_endpoint:
+            if (
+                isinstance(maybe, ExternalGatewayBinding)
+                and maybe.is_custom_endpoint
+                and _gateway_matches_pi_provider(
+                    effective_pi_provider,
+                    provider=provider,
+                    binding=maybe,
+                    from_env=False,
+                )
+            ):
                 binding = maybe
         if binding is None:
             env_binding = resolve_external_gateway_from_env(env, model)
-            if env_binding is not None and env_binding.is_custom_endpoint:
+            if (
+                env_binding is not None
+                and env_binding.is_custom_endpoint
+                and _gateway_matches_pi_provider(
+                    effective_pi_provider,
+                    provider=None,
+                    binding=env_binding,
+                    from_env=True,
+                )
+            ):
                 binding = env_binding
         raw_model = (
             (model or "").strip()
@@ -527,6 +654,25 @@ def _prepare_gateway_config(
         legacy_binding = resolve_external_gateway_from_env(env, model)
     if legacy_binding is None:
         return None, model, None, ()
+
+    # Fail closed if a caller explicitly passed a provider-prefixed Pi model
+    # (e.g. ``vendor/model``) that does not belong to the fallback legacy gateway.
+    requested_model = (model or "").strip()
+    if "/" in requested_model:
+        prefix, _, _ = requested_model.partition("/")
+        provider_name = str(getattr(provider, "provider_name", "") or "").strip().lower()
+        provider_model = str(getattr(provider, "model_name", "") or "").strip()
+        if (
+            provider_name
+            and provider_name != "mock"
+            and prefix.strip().lower() != provider_name
+            and requested_model != provider_model
+        ):
+            raise ValueError(
+                f"Refusing to route provider-prefixed model {requested_model!r} through "
+                f"unrelated olympus-gateway provider {provider_name!r}; pass an explicit "
+                f"pi_provider={prefix.strip()!r} or configure a matching provider."
+            )
 
     legacy_secrets: list[str] = _binding_secrets(legacy_binding, env)
     if legacy_binding.api_key_env:
@@ -1544,6 +1690,8 @@ class PiDriver:
         provider: LLMProvider | None = None,
         pi_provider: str | None = None,
         thinking_level: str | None = None,
+        model_thinking_levels: Mapping[str, str | None] | None = None,
+        model_pi_providers: Mapping[str, str] | None = None,
         context_window: int | None = None,
         cancel_grace_seconds: float = 3.0,
         term_grace_seconds: float = 2.0,
@@ -1555,6 +1703,15 @@ class PiDriver:
         self._provider = provider
         self._pi_provider = (pi_provider or "").strip() or None
         self._thinking_level = _normalize_thinking_level(thinking_level)
+        self._model_thinking_levels = {
+            k: _normalize_thinking_level(v)
+            for k, v in (model_thinking_levels or {}).items()
+        }
+        self._model_pi_providers = {
+            k: v.strip()
+            for k, v in (model_pi_providers or {}).items()
+            if v and v.strip()
+        }
         self._context_window = context_window
         self._cancel_grace_seconds = cancel_grace_seconds
         self._term_grace_seconds = term_grace_seconds
@@ -1569,6 +1726,16 @@ class PiDriver:
     ) -> TurnOutcome:
         env = _build_pi_env(request)
         supports_rpc = _probe_rpc_support(self._binary, env)
+        eff_pi_provider = (
+            self._model_pi_providers[request.model]
+            if request.model and request.model in self._model_pi_providers
+            else self._pi_provider
+        )
+        eff_thinking = (
+            self._model_thinking_levels[request.model]
+            if request.model and request.model in self._model_thinking_levels
+            else self._thinking_level
+        )
         turn = _PiTurn(
             request=request,
             binary=self._binary,
@@ -1576,8 +1743,8 @@ class PiDriver:
             store=self._store,
             run_id=self._run_id,
             provider=self._provider,
-            pi_provider=self._pi_provider,
-            thinking_level=self._thinking_level,
+            pi_provider=eff_pi_provider,
+            thinking_level=eff_thinking,
             context_window=self._context_window,
             cancel_grace_seconds=self._cancel_grace_seconds,
             term_grace_seconds=self._term_grace_seconds,

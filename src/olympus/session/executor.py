@@ -364,6 +364,12 @@ class RunExecutionManager:
             argv.extend(["--worker-driver", config.worker_driver])
         if config.reviewer_driver:
             argv.extend(["--reviewer-driver", config.reviewer_driver])
+        if config.pi_provider:
+            argv.extend(["--pi-provider", config.pi_provider])
+        if config.thinking_level:
+            argv.extend(["--thinking-level", config.thinking_level])
+        if config.context_window is not None:
+            argv.extend(["--context-window", str(config.context_window)])
         argv.extend(["--scope-enforcement", config.scope_enforcement])
 
         if self._subprocess_launcher is not None:
@@ -776,6 +782,9 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage-driver", default=None)
     parser.add_argument("--worker-driver", default=None)
     parser.add_argument("--reviewer-driver", default=None)
+    parser.add_argument("--pi-provider", default=None)
+    parser.add_argument("--thinking-level", default=None)
+    parser.add_argument("--context-window", type=int, default=None)
     parser.add_argument(
         "--scope-enforcement",
         choices=("advisory", "strict"),
@@ -820,6 +829,9 @@ def _main(argv: list[str] | None = None) -> int:
         stage_driver=args.stage_driver,
         worker_driver=args.worker_driver,
         reviewer_driver=args.reviewer_driver,
+        pi_provider=args.pi_provider,
+        thinking_level=args.thinking_level,
+        context_window=args.context_window,
         scope_enforcement=scope_enforcement,
         on_driver_handle=_on_handle,
     )

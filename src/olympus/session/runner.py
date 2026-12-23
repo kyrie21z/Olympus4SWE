@@ -153,6 +153,7 @@ class SessionConfig:
     pi_provider: str | None = None
     thinking_level: str | None = None
     context_window: int | None = None
+    execution_drivers: ExecutionDriversConfig | None = None
     worker_max_steps: int | None = 40
     workspace_id: str | None = None
     workspace_mode: str = "brownfield"
@@ -542,6 +543,9 @@ class SessionRunner:
                 stage_driver=self.config.stage_driver,
                 worker_driver=self.config.worker_driver,
                 reviewer_driver=self.config.reviewer_driver,
+                pi_provider=self.config.pi_provider,
+                thinking_level=self.config.thinking_level,
+                execution_drivers=self.config.execution_drivers,
                 max_dispatches_per_turn=1,
             ),
             run_dispatcher=_dispatch_and_create,
@@ -1072,15 +1076,29 @@ class SessionRunner:
     # ------------------------------------------------------------------ internals
 
     def _drivers_config(self) -> ExecutionDriversConfig:
+        base = self.config.execution_drivers
         return ExecutionDriversConfig.resolve(
-            stage_driver=self.config.stage_driver,
-            worker_driver=self.config.worker_driver,
-            reviewer_driver=self.config.reviewer_driver,
-            role_drivers=self.config.role_drivers or None,
-            monitor_model=self.config.monitor_model,
-            pi_provider=self.config.pi_provider,
-            thinking_level=self.config.thinking_level,
-            context_window=self.config.context_window,
+            stage_driver=self.config.stage_driver or (base.stage_driver if base else None),
+            worker_driver=self.config.worker_driver or (base.worker_driver if base else None),
+            reviewer_driver=(
+                self.config.reviewer_driver or (base.reviewer_driver if base else None)
+            ),
+            role_drivers=(
+                self.config.role_drivers
+                or (base.role_drivers if base and base.role_drivers else None)
+            ),
+            stage_target=base.stage_target if base else None,
+            worker_target=base.worker_target if base else None,
+            reviewer_target=base.reviewer_target if base else None,
+            role_targets=base.role_targets if base and base.role_targets else None,
+            monitor_model=self.config.monitor_model or (base.monitor_model if base else None),
+            pi_provider=self.config.pi_provider or (base.pi_provider if base else None),
+            thinking_level=(
+                self.config.thinking_level or (base.thinking_level if base else None)
+            ),
+            context_window=(
+                self.config.context_window or (base.context_window if base else None)
+            ),
         )
 
     def _resolved_gate_policy(self, run_id: str | None) -> GatePolicyName:
@@ -1139,6 +1157,20 @@ class SessionRunner:
             )
         if (provider or "").strip().lower() == "mock":
             return MockLLMProvider(model_name=model) if model else MockLLMProvider()
+        cleaned_provider = (provider or "").strip()
+        if cleaned_provider.lower().startswith("driver:"):
+            from olympus.harness.driver import DriverTarget
+            from olympus.harness.driver_provider import DriverLLMProvider
+
+            driver_name = cleaned_provider.split(":", 1)[1].strip()
+            target = DriverTarget(
+                driver=driver_name,
+                model=model,
+                pi_provider=self.config.pi_provider,
+                thinking_level=self.config.thinking_level,
+                context_window=self.config.context_window,
+            )
+            return DriverLLMProvider(target=target, workspace_root=self.workspace_root)
         return build_provider(
             provider=provider or "auto",
             model=model,

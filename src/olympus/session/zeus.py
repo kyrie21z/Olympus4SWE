@@ -70,6 +70,7 @@ from olympus.core.global_store import (
 )
 from olympus.core.provisioning_rules import ProvisioningValidationError
 from olympus.core.store import RunStore
+from olympus.harness.driver import ExecutionDriversConfig
 from olympus.memory import (
     DEFAULT_LESSONS_MAP_MAX_CHARS,
     RECALL_DEFAULT_MAX_CHARS,
@@ -203,8 +204,20 @@ class ZeusConfig:
     stage_driver: str | None = None
     worker_driver: str | None = None
     reviewer_driver: str | None = None
+    pi_provider: str | None = None
+    thinking_level: str | None = None
+    execution_drivers: ExecutionDriversConfig | None = None
     idle_distill_minutes: int = 20
     auto_distill_on_gap: bool = True
+
+
+def _provider_session_overrides(provider: LLMProvider) -> dict[str, Any]:
+    """Propagate driver-backed control-plane identity into subprocess ``SessionConfig``."""
+    provider_name = str(getattr(provider, "provider_name", "") or "").strip()
+    if provider_name.lower().startswith("driver:"):
+        model_name = str(getattr(provider, "model_name", "") or "").strip() or None
+        return {"provider": provider_name, "model": model_name}
+    return {}
 
 
 class ZeusProjectDelegationResult(StrictModel):
@@ -459,9 +472,13 @@ def build_default_project_hermes_bridge(
                 workspace_root=project_root,
                 state_dir=project_state_dir,
                 workspace_mode=project.default_workspace_mode,
+                **_provider_session_overrides(provider),
                 stage_driver=config.stage_driver,
                 worker_driver=config.worker_driver,
                 reviewer_driver=config.reviewer_driver,
+                pi_provider=config.pi_provider,
+                thinking_level=config.thinking_level,
+                execution_drivers=config.execution_drivers,
                 provider_builder=lambda **_kwargs: provider,
             )
             dispatcher = executor.as_dispatcher(
@@ -480,6 +497,9 @@ def build_default_project_hermes_bridge(
                 stage_driver=config.stage_driver,
                 worker_driver=config.worker_driver,
                 reviewer_driver=config.reviewer_driver,
+                pi_provider=config.pi_provider,
+                thinking_level=config.thinking_level,
+                execution_drivers=config.execution_drivers,
                 global_context_snippet=global_ctx,
                 project_context_snippet=project_ctx,
                 memory_lessons_snippet=lessons_ctx,
@@ -487,6 +507,8 @@ def build_default_project_hermes_bridge(
                 enable_worker_orchestration=not config.record_only,
                 state_dir=project_state_dir,
                 nyx_skills_dir=nyx_skills_dir,
+                project_slug=project.slug,
+                olympus_home=config.olympus_home,
             ),
             run_dispatcher=dispatcher,
             execution_tracker=executor,
@@ -569,9 +591,13 @@ def build_default_escalation_resume_bridge(
                 workspace_root=project_root,
                 state_dir=project_state_dir,
                 workspace_mode=project.default_workspace_mode,
+                **_provider_session_overrides(provider),
                 stage_driver=config.stage_driver,
                 worker_driver=config.worker_driver,
                 reviewer_driver=config.reviewer_driver,
+                pi_provider=config.pi_provider,
+                thinking_level=config.thinking_level,
+                execution_drivers=config.execution_drivers,
                 provider_builder=lambda **_kwargs: provider,
             )
             runner = SessionRunner(session_cfg)
@@ -648,9 +674,13 @@ def build_default_escalation_resume_bridge(
                     workspace_root=project_root,
                     state_dir=project_state_dir,
                     workspace_mode=project.default_workspace_mode,
+                    **_provider_session_overrides(provider),
                     stage_driver=config.stage_driver,
                     worker_driver=config.worker_driver,
                     reviewer_driver=config.reviewer_driver,
+                    pi_provider=config.pi_provider,
+                    thinking_level=config.thinking_level,
+                    execution_drivers=config.execution_drivers,
                     provider_builder=lambda **_kwargs: provider,
                 )
                 dispatcher = executor.as_dispatcher(
@@ -672,6 +702,9 @@ def build_default_escalation_resume_bridge(
                     stage_driver=config.stage_driver,
                     worker_driver=config.worker_driver,
                     reviewer_driver=config.reviewer_driver,
+                    pi_provider=config.pi_provider,
+                    thinking_level=config.thinking_level,
+                    execution_drivers=config.execution_drivers,
                     global_context_snippet=global_ctx,
                     project_context_snippet=project_ctx,
                     memory_lessons_snippet=lessons_ctx,
@@ -679,6 +712,8 @@ def build_default_escalation_resume_bridge(
                     enable_worker_orchestration=not config.record_only,
                     state_dir=project_state_dir,
                     nyx_skills_dir=nyx_skills_dir,
+                    project_slug=project.slug,
+                    olympus_home=config.olympus_home,
                 ),
                 run_dispatcher=dispatcher,
                 execution_tracker=executor,
@@ -822,9 +857,13 @@ def build_default_scratch_runner(
             state_dir=st,
             workspace_mode="greenfield",
             scope_enforcement="strict",
+            **_provider_session_overrides(provider),
             stage_driver=config.stage_driver,
             worker_driver=config.worker_driver,
             reviewer_driver=config.reviewer_driver,
+            pi_provider=config.pi_provider,
+            thinking_level=config.thinking_level,
+            execution_drivers=config.execution_drivers,
             provider_builder=lambda **_kwargs: provider,
         )
         req = HermesDispatchRequest(

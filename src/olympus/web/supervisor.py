@@ -1122,26 +1122,26 @@ class RunSupervisor:
                 config["provider"] = resolved_p
             if resolved_m:
                 config["model"] = resolved_m
-            overrides = role_defaults.resolve_driver_overrides(
+            driver_config = role_defaults.resolve_execution_drivers(
                 stage_driver=eff_stage,
                 worker_driver=eff_worker,
                 reviewer_driver=eff_reviewer,
                 thinking_level=eff_thinking,
                 pi_provider=eff_pi_provider,
             )
-            eff_stage = overrides["stage_driver"]
-            eff_worker = overrides["worker_driver"]
-            eff_reviewer = overrides["reviewer_driver"]
-            eff_thinking = overrides["thinking_level"]
-            eff_pi_provider = overrides["pi_provider"]
-        driver_config = ExecutionDriversConfig.resolve(
-            stage_driver=eff_stage,
-            worker_driver=eff_worker,
-            reviewer_driver=eff_reviewer,
-            thinking_level=eff_thinking,
-            pi_provider=eff_pi_provider,
-            monitor_model=monitor_model,
-        )
+            if monitor_model is not None:
+                driver_config = driver_config.model_copy(
+                    update={"monitor_model": monitor_model}
+                )
+        else:
+            driver_config = ExecutionDriversConfig.resolve(
+                stage_driver=eff_stage,
+                worker_driver=eff_worker,
+                reviewer_driver=eff_reviewer,
+                thinking_level=eff_thinking,
+                pi_provider=eff_pi_provider,
+                monitor_model=monitor_model,
+            )
         normalized_scope = [str(item) for item in (scope_paths or [])]
         run_id = self.store.create_run(
             title=title,

@@ -1077,6 +1077,7 @@ class CodeBuddyDriver:
         store: RunStore | None = None,
         run_id: str | None = None,
         thinking_level: str | None = None,
+        model_thinking_levels: Mapping[str, str | None] | None = None,
         context_window: int | None = None,
         cancel_grace_seconds: float = 3.0,
         term_grace_seconds: float = 2.0,
@@ -1085,6 +1086,7 @@ class CodeBuddyDriver:
         self._store = store
         self._run_id = run_id
         self._thinking_level = thinking_level
+        self._model_thinking_levels = dict(model_thinking_levels or {})
         self._context_window = context_window
         self._cancel_grace_seconds = cancel_grace_seconds
         self._term_grace_seconds = term_grace_seconds
@@ -1102,12 +1104,17 @@ class CodeBuddyDriver:
             tmp_dir=_read_only_tmp_dir(request),
         )
         _probe_stream_json_support(self._binary, probe_env)
+        eff_thinking = (
+            self._model_thinking_levels[request.model]
+            if request.model and request.model in self._model_thinking_levels
+            else self._thinking_level
+        )
         turn = _CodeBuddyTurn(
             request=request,
             binary=self._binary,
             store=self._store,
             run_id=self._run_id,
-            thinking_level=self._thinking_level,
+            thinking_level=eff_thinking,
             context_window=self._context_window,
             cancel_grace_seconds=self._cancel_grace_seconds,
             term_grace_seconds=self._term_grace_seconds,

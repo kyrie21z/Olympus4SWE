@@ -342,6 +342,8 @@ def cmd_ask(
 
     from olympus.core.global_store import resolve_olympus_home
     from olympus.harness.catalog import load_role_model_defaults
+    from olympus.harness.driver import ExternalDriverUnavailableError
+    from olympus.harness.driver_provider import resolve_control_plane_provider
 
     resolved_home = resolve_olympus_home(home)
     role_defaults = load_role_model_defaults(resolved_home)
@@ -349,25 +351,36 @@ def cmd_ask(
         provider=provider,
         model=model,
     )
-    driver_overrides = role_defaults.resolve_driver_overrides(
+    exec_drivers = role_defaults.resolve_execution_drivers(
         stage_driver=stage_driver,
         worker_driver=worker_driver,
         reviewer_driver=reviewer_driver,
     )
-    eff_stage_driver = driver_overrides["stage_driver"]
-    eff_worker_driver = driver_overrides["worker_driver"]
-    eff_reviewer_driver = driver_overrides["reviewer_driver"]
-    eff_thinking_level = driver_overrides["thinking_level"]
-    eff_pi_provider = driver_overrides["pi_provider"]
+    eff_stage_driver = exec_drivers.stage_driver
+    eff_worker_driver = exec_drivers.worker_driver
+    eff_reviewer_driver = exec_drivers.reviewer_driver
+    eff_thinking_level = exec_drivers.thinking_level
+    eff_pi_provider = exec_drivers.pi_provider
 
     try:
         root, resolved_state, store, default_ws_mode = _open_store(
             workspace, state_dir, project=project, home=home
         )
-        llm = build_session_provider(
-            provider=eff_provider, model=eff_model, base_url=base_url
+        llm = resolve_control_plane_provider(
+            role_defaults,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            workspace_root=root,
+            api_provider_builder=build_session_provider,
         )
-    except (GlobalStoreError, ProviderError, ValueError, OSError) as exc:
+    except (
+        ExternalDriverUnavailableError,
+        GlobalStoreError,
+        ProviderError,
+        ValueError,
+        OSError,
+    ) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -395,14 +408,23 @@ def cmd_ask(
             state_dir=resolved_state,
             gate_policy=gate_policy,
             step_mode=step_mode,
-            provider=eff_provider or "auto",
-            model=eff_model,
+            provider=(
+                str(getattr(llm, "provider_name", "") or "").strip()
+                if str(getattr(llm, "provider_name", "") or "").lower().startswith("driver:")
+                else (eff_provider or "auto")
+            ),
+            model=(
+                str(getattr(llm, "model_name", "") or "").strip() or None
+                if str(getattr(llm, "provider_name", "") or "").lower().startswith("driver:")
+                else eff_model
+            ),
             base_url=base_url,
             stage_driver=eff_stage_driver,
             worker_driver=eff_worker_driver,
             reviewer_driver=eff_reviewer_driver,
             thinking_level=eff_thinking_level,
             pi_provider=eff_pi_provider,
+            execution_drivers=exec_drivers,
             scope_enforcement=scope_enforcement or "advisory",
             provider_builder=build_session_provider,
         )
@@ -422,6 +444,9 @@ def cmd_ask(
             stage_driver=eff_stage_driver,
             worker_driver=eff_worker_driver,
             reviewer_driver=eff_reviewer_driver,
+            pi_provider=eff_pi_provider,
+            thinking_level=eff_thinking_level,
+            execution_drivers=exec_drivers,
             olympus_home=resolved_home,
             max_dispatches_per_turn=max_dispatches,
             global_context_snippet=global_ctx,

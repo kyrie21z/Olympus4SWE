@@ -541,29 +541,36 @@ class ZeusWebBridge:
         )
 
         from olympus.harness.catalog import load_role_model_defaults
+        from olympus.harness.driver_provider import resolve_control_plane_provider
 
         role_defaults = load_role_model_defaults(self.olympus_home)
         eff_provider, eff_model = role_defaults.resolve_primary_api_provider(
             provider=provider,
             model=model,
         )
-        driver_overrides = role_defaults.resolve_driver_overrides()
+        exec_drivers = role_defaults.resolve_execution_drivers()
 
         llm_provider: LLMProvider
         if control_plane:
             try:
-                llm_provider = self._resolve_live_provider(
-                    provider=eff_provider,
-                    model=eff_model,
+                llm_provider = resolve_control_plane_provider(
+                    role_defaults,
+                    provider=provider,
+                    model=model,
                     base_url=base_url,
+                    workspace_root=self.workspace_root,
+                    api_provider_builder=self._resolve_live_provider,
                 )
             except Exception:  # noqa: BLE001 - unconfigured provider is expected in offline mode
                 llm_provider = MockLLMProvider()
         else:
-            llm_provider = self._resolve_live_provider(
-                provider=eff_provider,
-                model=eff_model,
+            llm_provider = resolve_control_plane_provider(
+                role_defaults,
+                provider=provider,
+                model=model,
                 base_url=base_url,
+                workspace_root=self.workspace_root,
+                api_provider_builder=self._resolve_live_provider,
             )
 
         router_llm: LLMProvider | None = None
@@ -589,9 +596,12 @@ class ZeusWebBridge:
                 olympus_home=self.olympus_home,
                 record_only=record_only,
                 idle_distill_minutes=eff_idle,
-                stage_driver=driver_overrides["stage_driver"],
-                worker_driver=driver_overrides["worker_driver"],
-                reviewer_driver=driver_overrides["reviewer_driver"],
+                stage_driver=exec_drivers.stage_driver,
+                worker_driver=exec_drivers.worker_driver,
+                reviewer_driver=exec_drivers.reviewer_driver,
+                pi_provider=exec_drivers.pi_provider,
+                thinking_level=exec_drivers.thinking_level,
+                execution_drivers=exec_drivers,
             ),
         )
 

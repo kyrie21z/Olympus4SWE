@@ -26,7 +26,11 @@ from pydantic import Field, field_validator, model_validator
 
 from olympus.core.contracts import StrictModel
 from olympus.core.global_store import resolve_olympus_home
-from olympus.harness.driver import VALID_THINKING_LEVELS
+from olympus.harness.driver import (
+    VALID_THINKING_LEVELS,
+    DriverTarget,
+    ExecutionDriversConfig,
+)
 
 _PI_THINKING_VALUES: tuple[str, ...] = (
     "off",
@@ -171,6 +175,17 @@ class ModelSlotConfig(StrictModel):
             return f"{self.provider}@{self.model}"
         return self.provider
 
+    def to_driver_target(self) -> DriverTarget | None:
+        """Build an atomic :class:`DriverTarget` when this slot targets an external driver."""
+        if self.kind != "driver" or not self.provider:
+            return None
+        return DriverTarget(
+            driver=self.provider,
+            model=self.model,
+            pi_provider=self.effective_pi_provider(),
+            thinking_level=self.thinking_level,
+        )
+
     def effective_pi_provider(self) -> str | None:
         """Extract Pi's ``<provider>`` prefix from ``<provider>/<model>`` when applicable."""
         if self.kind != "driver" or self.provider != "pi" or not self.model:
@@ -251,9 +266,16 @@ class RoleModelDefaults(StrictModel):
 
         eff_thinking = thinking_level
         if eff_thinking is None and not environ.get("OLYMPUS_THINKING_LEVEL", "").strip():
-            if inherited_primary and self.primary.thinking_level:
+            matched_primary = inherited_primary or (
+                primary_spec is not None
+                and (eff_stage == primary_spec or eff_reviewer == primary_spec)
+            )
+            matched_worker = inherited_worker or (
+                worker_spec is not None and eff_worker == worker_spec
+            )
+            if matched_primary and self.primary.thinking_level:
                 eff_thinking = self.primary.thinking_level
-            elif inherited_worker and self.worker.thinking_level:
+            elif matched_worker and self.worker.thinking_level:
                 eff_thinking = self.worker.thinking_level
 
         eff_pi_provider = pi_provider
@@ -278,6 +300,85 @@ class RoleModelDefaults(StrictModel):
             "thinking_level": eff_thinking,
             "pi_provider": eff_pi_provider,
         }
+
+    def resolve_execution_drivers(
+        self,
+        *,
+        stage_driver: str | None = None,
+        worker_driver: str | None = None,
+        reviewer_driver: str | None = None,
+        role_drivers: Mapping[str, str] | None = None,
+        thinking_level: str | None = None,
+        pi_provider: str | None = None,
+        context_window: int | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> ExecutionDriversConfig:
+        """Build an :class:`ExecutionDriversConfig` preserving atomic per-slot targets."""
+        environ = os.environ if env is None else env
+        overrides = self.resolve_driver_overrides(
+            stage_driver=stage_driver,
+            worker_driver=worker_driver,
+            reviewer_driver=reviewer_driver,
+            thinking_level=thinking_level,
+            pi_provider=pi_provider,
+            env=environ,
+        )
+        primary_spec = self.primary.to_driver_spec()
+        worker_spec = self.worker.to_driver_spec()
+        primary_target = self.primary.to_driver_target()
+        worker_target = self.worker.to_driver_target()
+        explicit_thinking = (
+            thinking_level or environ.get("OLYMPUS_THINKING_LEVEL", "").strip() or None
+        )
+        explicit_pi_provider = (
+            pi_provider or environ.get("OLYMPUS_PI_PROVIDER", "").strip() or None
+        )
+
+        def _slot_target(
+            spec: str | None,
+            default_spec: str | None,
+            default_target: DriverTarget | None,
+        ) -> DriverTarget | None:
+            if spec is None:
+                return None
+            if default_target is not None and spec == default_spec:
+                return DriverTarget(
+                    driver=default_target.driver,
+                    model=default_target.model,
+                    pi_provider=(
+                        explicit_pi_provider
+                        if default_target.driver == "pi" and explicit_pi_provider is not None
+                        else default_target.pi_provider
+                    ),
+                    thinking_level=(
+                        explicit_thinking
+                        if explicit_thinking is not None
+                        else default_target.thinking_level
+                    ),
+                    context_window=context_window or default_target.context_window,
+                )
+            return DriverTarget.from_spec(
+                spec,
+                pi_provider=explicit_pi_provider,
+                thinking_level=explicit_thinking,
+                context_window=context_window,
+            )
+
+        stage_t = _slot_target(overrides["stage_driver"], primary_spec, primary_target)
+        reviewer_t = _slot_target(overrides["reviewer_driver"], primary_spec, primary_target)
+        worker_t = _slot_target(overrides["worker_driver"], worker_spec, worker_target)
+        return ExecutionDriversConfig.resolve(
+            stage_driver=overrides["stage_driver"],
+            worker_driver=overrides["worker_driver"],
+            reviewer_driver=overrides["reviewer_driver"],
+            role_drivers=role_drivers,
+            stage_target=stage_t,
+            worker_target=worker_t,
+            reviewer_target=reviewer_t,
+            thinking_level=overrides["thinking_level"],
+            pi_provider=overrides["pi_provider"],
+            context_window=context_window,
+        )
 
     def resolve_primary_api_provider(
         self,

@@ -290,6 +290,9 @@ class HermesConfig:
     stage_driver: str | None = None
     worker_driver: str | None = None
     reviewer_driver: str | None = None
+    pi_provider: str | None = None
+    thinking_level: str | None = None
+    execution_drivers: ExecutionDriversConfig | None = None
     role_drivers: dict[str, str] = field(default_factory=dict)
     temperature: float = 0.0
     max_dispatches_per_turn: int | None = None
@@ -2644,34 +2647,54 @@ class HermesService:
             if self.config.state_dir is not None
             else self.store.db_path.parent.resolve()
         )
-        eff_stage = self.config.stage_driver
-        eff_worker = self.config.worker_driver
-        eff_reviewer = self.config.reviewer_driver
-        eff_thinking: str | None = None
-        eff_pi_provider: str | None = None
-        env_home = os.getenv("OLYMPUS_HOME", "").strip()
-        effective_home = self.config.olympus_home or (Path(env_home) if env_home else None)
-        if effective_home is not None:
-            from olympus.harness.catalog import load_role_model_defaults
-
-            overrides = load_role_model_defaults(effective_home).resolve_driver_overrides(
-                stage_driver=eff_stage,
-                worker_driver=eff_worker,
-                reviewer_driver=eff_reviewer,
+        if self.config.execution_drivers is not None:
+            base = self.config.execution_drivers
+            exec_drivers = ExecutionDriversConfig.resolve(
+                stage_driver=self.config.stage_driver or base.stage_driver,
+                worker_driver=self.config.worker_driver or base.worker_driver,
+                reviewer_driver=self.config.reviewer_driver or base.reviewer_driver,
+                role_drivers=self.config.role_drivers or base.role_drivers or None,
+                stage_target=base.stage_target,
+                worker_target=base.worker_target,
+                reviewer_target=base.reviewer_target,
+                role_targets=base.role_targets or None,
+                monitor_model=base.monitor_model,
+                thinking_level=self.config.thinking_level or base.thinking_level,
+                pi_provider=self.config.pi_provider or base.pi_provider,
+                context_window=base.context_window,
             )
-            eff_stage = overrides["stage_driver"]
-            eff_worker = overrides["worker_driver"]
-            eff_reviewer = overrides["reviewer_driver"]
-            eff_thinking = overrides["thinking_level"]
-            eff_pi_provider = overrides["pi_provider"]
-        exec_drivers = ExecutionDriversConfig.resolve(
-            stage_driver=eff_stage,
-            worker_driver=eff_worker,
-            reviewer_driver=eff_reviewer,
-            thinking_level=eff_thinking,
-            pi_provider=eff_pi_provider,
-            role_drivers=self.config.role_drivers or None,
-        )
+        else:
+            eff_stage = self.config.stage_driver
+            eff_worker = self.config.worker_driver
+            eff_reviewer = self.config.reviewer_driver
+            eff_thinking = self.config.thinking_level
+            eff_pi_provider = self.config.pi_provider
+            env_home = os.getenv("OLYMPUS_HOME", "").strip()
+            effective_home = self.config.olympus_home or (
+                Path(env_home) if env_home else None
+            )
+            if effective_home is not None:
+                from olympus.harness.catalog import load_role_model_defaults
+
+                exec_drivers = load_role_model_defaults(
+                    effective_home
+                ).resolve_execution_drivers(
+                    stage_driver=eff_stage,
+                    worker_driver=eff_worker,
+                    reviewer_driver=eff_reviewer,
+                    role_drivers=self.config.role_drivers or None,
+                    thinking_level=eff_thinking,
+                    pi_provider=eff_pi_provider,
+                )
+            else:
+                exec_drivers = ExecutionDriversConfig.resolve(
+                    stage_driver=eff_stage,
+                    worker_driver=eff_worker,
+                    reviewer_driver=eff_reviewer,
+                    thinking_level=eff_thinking,
+                    pi_provider=eff_pi_provider,
+                    role_drivers=self.config.role_drivers or None,
+                )
         self._worker_orchestrator = WorkerOrchestrator(
             store=self.store,
             workspace_root=workspace_root,

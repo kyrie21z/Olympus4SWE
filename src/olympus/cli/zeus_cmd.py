@@ -121,18 +121,39 @@ def cmd_ask(
         typer.echo("Error: zeus ask requires a non-empty message.", err=True)
         raise typer.Exit(code=1)
 
+    from olympus.core.global_store import resolve_olympus_home
+    from olympus.harness.catalog import load_role_model_defaults
+    from olympus.harness.driver import ExternalDriverUnavailableError
+    from olympus.harness.driver_provider import resolve_control_plane_provider
+
+    resolved_home = resolve_olympus_home(home)
+    role_defaults = load_role_model_defaults(resolved_home)
+    exec_drivers = role_defaults.resolve_execution_drivers()
+
     try:
-        llm = build_session_provider(provider=provider, model=model, base_url=base_url)
+        llm = resolve_control_plane_provider(
+            role_defaults,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_provider_builder=build_session_provider,
+        )
         service = ZeusService(
             provider=llm,
             config=ZeusConfig(
                 olympus_home=home,
                 record_only=record_only,
                 wait=wait,
+                stage_driver=exec_drivers.stage_driver,
+                worker_driver=exec_drivers.worker_driver,
+                reviewer_driver=exec_drivers.reviewer_driver,
+                pi_provider=exec_drivers.pi_provider,
+                thinking_level=exec_drivers.thinking_level,
+                execution_drivers=exec_drivers,
             ),
         )
         turn = service.send_message(text, thread_id=thread_id)
-    except _CLI_ERRORS as exc:
+    except (*_CLI_ERRORS, ExternalDriverUnavailableError) as exc:
         _fail(exc)
 
     if as_json:

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
 
-from pydantic import Field, StringConstraints, field_validator
+from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from olympus.core.contracts import StrictModel
 from olympus.providers.base import LLMProvider, MockLLMProvider
@@ -196,11 +196,107 @@ def _omit_empty_mapping(value: object) -> bool:
     return not value
 
 
+class DriverTarget(StrictModel):
+    """Atomic external-driver binding (driver + model + provider + reasoning options)."""
+
+    driver: NonEmptySetting = "auto"
+    model: NonEmptySetting | None = None
+    pi_provider: NonEmptySetting | None = None
+    thinking_level: NonEmptySetting | None = None
+    context_window: int | None = Field(default=None, ge=1024)
+
+    @field_validator("driver", mode="before")
+    @classmethod
+    def _validate_driver(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip():
+            cleaned = _reject_native_spec(value)
+            if "@" in cleaned:
+                raise ValueError(
+                    f"DriverTarget.driver must be a bare driver name, got {value!r}"
+                )
+            return cleaned.lower()
+        return value
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _normalize_target_thinking(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"thinking_level must be a string, got {type(value).__name__}")
+        normalized = value.strip().lower()
+        if not normalized:
+            return None
+        if normalized not in VALID_THINKING_LEVELS:
+            raise ValueError(
+                f"Invalid thinking_level {value!r}; expected one of "
+                f"{', '.join(sorted(VALID_THINKING_LEVELS))}"
+            )
+        return normalized
+
+    @model_validator(mode="after")
+    def _derive_pi_provider(self) -> DriverTarget:
+        if self.driver == "pi" and self.pi_provider is None and self.model:
+            prefix, sep, rest = self.model.partition("/")
+            if sep and prefix.strip() and rest.strip():
+                self.pi_provider = prefix.strip()
+        return self
+
+    def to_driver_spec(self) -> str:
+        """Render as a legacy ``driver[@model]`` spec string."""
+        if self.model:
+            return f"{self.driver}@{self.model}"
+        return self.driver
+
+    def effective_pi_provider(self) -> str | None:
+        """Return the Pi provider name when targeting Pi."""
+        if self.driver != "pi":
+            return None
+        if self.pi_provider:
+            return self.pi_provider
+        if self.model:
+            prefix, sep, rest = self.model.partition("/")
+            if sep and prefix.strip() and rest.strip():
+                return prefix.strip()
+        return None
+
+    @classmethod
+    def from_spec(
+        cls,
+        spec: str,
+        *,
+        pi_provider: str | None = None,
+        thinking_level: str | None = None,
+        context_window: int | None = None,
+    ) -> DriverTarget:
+        cleaned = _reject_native_spec(spec)
+        driver_name, sep, raw_model = cleaned.partition("@")
+        model = raw_model.strip() or None
+        if sep and model is None:
+            raise ValueError(f"Missing model override in driver spec {spec!r}")
+        normalized_driver = driver_name.strip().lower()
+        eff_pi_provider = pi_provider if normalized_driver == "pi" else None
+        return cls(
+            driver=normalized_driver,
+            model=model,
+            pi_provider=eff_pi_provider,
+            thinking_level=thinking_level,
+            context_window=context_window,
+        )
+
+
 class ExecutionDriversConfig(StrictModel):
     stage_driver: NonEmptySetting = "auto"
     worker_driver: NonEmptySetting = "auto"
     reviewer_driver: NonEmptySetting = "auto"
     role_drivers: dict[NonEmptySetting, NonEmptySetting] = Field(
+        default_factory=dict,
+        exclude_if=_omit_empty_mapping,
+    )
+    stage_target: DriverTarget | None = Field(default=None, exclude_if=lambda v: v is None)
+    worker_target: DriverTarget | None = Field(default=None, exclude_if=lambda v: v is None)
+    reviewer_target: DriverTarget | None = Field(default=None, exclude_if=lambda v: v is None)
+    role_targets: dict[NonEmptySetting, DriverTarget] = Field(
         default_factory=dict,
         exclude_if=_omit_empty_mapping,
     )
@@ -258,16 +354,140 @@ class ExecutionDriversConfig(StrictModel):
         if role is not None:
             normalized = role.strip().lower()
             if normalized:
+                explicit_target = self.role_targets.get(normalized)
+                if explicit_target is not None:
+                    return explicit_target.to_driver_spec()
                 explicit = self.role_drivers.get(normalized)
                 if explicit is not None:
                     return explicit
                 if normalized in _REVIEWER_ROLES:
-                    return self.reviewer_driver
+                    return (
+                        self.reviewer_target.to_driver_spec()
+                        if self.reviewer_target is not None
+                        else self.reviewer_driver
+                    )
                 if normalized in _STAGE_ROLES:
-                    return self.stage_driver
+                    return (
+                        self.stage_target.to_driver_spec()
+                        if self.stage_target is not None
+                        else self.stage_driver
+                    )
                 if normalized in _WORKER_ROLES:
-                    return self.worker_driver
-        return self.worker_driver
+                    return (
+                        self.worker_target.to_driver_spec()
+                        if self.worker_target is not None
+                        else self.worker_driver
+                    )
+        return (
+            self.worker_target.to_driver_spec()
+            if self.worker_target is not None
+            else self.worker_driver
+        )
+
+    def resolve_target_for_role(self, role: str | None) -> DriverTarget:
+        """Return the atomic :class:`DriverTarget` for ``role`` without cross-slot leakage."""
+        if role is not None:
+            normalized = role.strip().lower()
+            if normalized:
+                if normalized in self.role_targets:
+                    return self.role_targets[normalized]
+                if normalized in self.role_drivers:
+                    return DriverTarget.from_spec(
+                        self.role_drivers[normalized],
+                        pi_provider=self.pi_provider,
+                        thinking_level=self.thinking_level,
+                        context_window=self.context_window,
+                    )
+                if normalized in _REVIEWER_ROLES:
+                    if self.reviewer_target is not None:
+                        return self.reviewer_target
+                    return DriverTarget.from_spec(
+                        self.reviewer_driver,
+                        pi_provider=self.pi_provider,
+                        thinking_level=self.thinking_level,
+                        context_window=self.context_window,
+                    )
+                if normalized in _STAGE_ROLES:
+                    if self.stage_target is not None:
+                        return self.stage_target
+                    return DriverTarget.from_spec(
+                        self.stage_driver,
+                        pi_provider=self.pi_provider,
+                        thinking_level=self.thinking_level,
+                        context_window=self.context_window,
+                    )
+                if normalized in _WORKER_ROLES:
+                    if self.worker_target is not None:
+                        return self.worker_target
+                    return DriverTarget.from_spec(
+                        self.worker_driver,
+                        pi_provider=self.pi_provider,
+                        thinking_level=self.thinking_level,
+                        context_window=self.context_window,
+                    )
+        if self.worker_target is not None:
+            return self.worker_target
+        return DriverTarget.from_spec(
+            self.worker_driver,
+            pi_provider=self.pi_provider,
+            thinking_level=self.thinking_level,
+            context_window=self.context_window,
+        )
+
+    def _slot_targets(self) -> tuple[DriverTarget, ...]:
+        targets: list[DriverTarget] = []
+        for candidate in (
+            self.stage_target,
+            self.reviewer_target,
+            self.worker_target,
+            *self.role_targets.values(),
+        ):
+            if candidate is not None:
+                targets.append(candidate)
+        return tuple(targets)
+
+    def default_thinking_for_driver(self, driver_name: str) -> str | None:
+        """Return default thinking_level scoped to ``driver_name`` when slot targets exist."""
+        normalized = driver_name.strip().lower()
+        targets = self._slot_targets()
+        if not targets:
+            return self.thinking_level
+        matching = [t for t in targets if t.driver == normalized]
+        if not matching:
+            return self.thinking_level
+        levels = {t.thinking_level for t in matching}
+        if len(levels) == 1:
+            return next(iter(levels))
+        return None
+
+    def default_pi_provider_for_driver(self) -> str | None:
+        """Return default Pi provider scoped to Pi slot targets when unambiguous."""
+        targets = [t for t in self._slot_targets() if t.driver == "pi"]
+        if not targets:
+            return self.pi_provider
+        providers = {p for t in targets if (p := t.effective_pi_provider()) is not None}
+        if len(providers) == 1:
+            return next(iter(providers))
+        return self.pi_provider
+
+    def model_thinking_map_for_driver(self, driver_name: str) -> dict[str, str | None]:
+        """Map exact model IDs to per-slot ``thinking_level`` for ``driver_name``."""
+        normalized = driver_name.strip().lower()
+        result: dict[str, str | None] = {}
+        for target in self._slot_targets():
+            if target.driver == normalized and target.model:
+                result[target.model] = target.thinking_level
+        return result
+
+    def model_pi_provider_map(self) -> dict[str, str]:
+        """Map exact Pi model IDs to per-slot ``pi_provider``."""
+        result: dict[str, str] = {}
+        for target in self._slot_targets():
+            if target.driver == "pi" and target.model:
+                eff = target.effective_pi_provider()
+                if eff:
+                    result[target.model] = eff
+        return result
 
     @classmethod
     def resolve(
@@ -277,15 +497,22 @@ class ExecutionDriversConfig(StrictModel):
         worker_driver: str | None = None,
         reviewer_driver: str | None = None,
         role_drivers: Mapping[str, str] | None = None,
+        stage_target: DriverTarget | None = None,
+        worker_target: DriverTarget | None = None,
+        reviewer_target: DriverTarget | None = None,
+        role_targets: Mapping[str, DriverTarget] | None = None,
         monitor_model: str | None = None,
         pi_provider: str | None = None,
         thinking_level: str | None = None,
         context_window: int | None = None,
     ) -> ExecutionDriversConfig:
         explicit = {
-            "stage_driver": stage_driver,
-            "worker_driver": worker_driver,
-            "reviewer_driver": reviewer_driver,
+            "stage_driver": stage_driver
+            or (stage_target.to_driver_spec() if stage_target is not None else None),
+            "worker_driver": worker_driver
+            or (worker_target.to_driver_spec() if worker_target is not None else None),
+            "reviewer_driver": reviewer_driver
+            or (reviewer_target.to_driver_spec() if reviewer_target is not None else None),
             "monitor_model": monitor_model,
             "pi_provider": pi_provider,
             "thinking_level": thinking_level,
@@ -296,6 +523,16 @@ class ExecutionDriversConfig(StrictModel):
                 values[field_name] = value
             elif setting := os.getenv(f"OLYMPUS_{field_name.upper()}", "").strip():
                 values[field_name] = setting
+        if stage_target is not None:
+            values["stage_target"] = stage_target
+        if worker_target is not None:
+            values["worker_target"] = worker_target
+        if reviewer_target is not None:
+            values["reviewer_target"] = reviewer_target
+        if role_targets:
+            values["role_targets"] = {
+                key.strip().lower(): target for key, target in role_targets.items()
+            }
         merged_roles: dict[str, str] = {}
         raw_roles_env = os.getenv("OLYMPUS_ROLE_DRIVERS", "").strip()
         if raw_roles_env:
@@ -468,8 +705,12 @@ def default_driver_factories(
     from olympus.harness.zcode import ZCodeDriver
 
     settings = execution_drivers or ExecutionDriversConfig()
-    pi_provider = settings.pi_provider
-    thinking_level = settings.thinking_level
+    pi_provider = settings.default_pi_provider_for_driver()
+    pi_thinking = settings.default_thinking_for_driver("pi")
+    pi_model_thinking = settings.model_thinking_map_for_driver("pi")
+    pi_model_providers = settings.model_pi_provider_map()
+    codebuddy_thinking = settings.default_thinking_for_driver("codebuddy")
+    codebuddy_model_thinking = settings.model_thinking_map_for_driver("codebuddy")
     context_window = settings.context_window
     factories: dict[str, DriverFactory] = {
         "codex": lambda: CodexDriver(store=store, run_id=run_id),
@@ -478,7 +719,9 @@ def default_driver_factories(
             run_id=run_id,
             provider=provider,
             pi_provider=pi_provider,
-            thinking_level=thinking_level,
+            thinking_level=pi_thinking,
+            model_thinking_levels=pi_model_thinking or None,
+            model_pi_providers=pi_model_providers or None,
             context_window=context_window,
         ),
         "opencode": lambda: OpenCodeDriver(
@@ -490,7 +733,8 @@ def default_driver_factories(
         "codebuddy": lambda: CodeBuddyDriver(
             store=store,
             run_id=run_id,
-            thinking_level=thinking_level,
+            thinking_level=codebuddy_thinking,
+            model_thinking_levels=codebuddy_model_thinking or None,
             context_window=context_window,
         ),
         "zcode": lambda: ZCodeDriver(

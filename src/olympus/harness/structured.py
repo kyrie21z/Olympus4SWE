@@ -97,6 +97,8 @@ def run_structured_turn[T: BaseModel](
     user_prompt: str,
     model_cls: type[T],
     trace_path: Path | None = None,
+    pi_provider: str | None = None,
+    thinking_level: str | None = None,
     max_steps: int | None = None,
     disable_tools: bool = False,
     max_parse_retries: int = 2,
@@ -145,6 +147,8 @@ def run_structured_turn[T: BaseModel](
                 max_steps=turn_max_steps,
                 trace_path=trace_path,
                 model=driver_model,
+                pi_provider=pi_provider,
+                thinking_level=thinking_level,
             ),
             on_event=on_event,
         )

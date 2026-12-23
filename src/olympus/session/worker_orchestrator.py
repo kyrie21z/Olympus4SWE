@@ -361,16 +361,43 @@ class WorkerOrchestrator:
     def _resolve_driver(
         self, spec: WorkerSpec, *, run_id: str
     ) -> tuple[AgentDriver, str | None]:
+        driver, resolved_model, _ = self._resolve_driver_target(spec, run_id=run_id)
+        return driver, resolved_model
+
+    def _resolve_driver_target(
+        self, spec: WorkerSpec, *, run_id: str
+    ) -> tuple[AgentDriver, str | None, Any]:
+        from olympus.harness.driver import DriverTarget
+
         registry = self._driver_registry_for(run_id)
         if spec.driver and spec.driver.strip():
             raw_spec = spec.driver.strip()
+            target = DriverTarget.from_spec(
+                raw_spec,
+                pi_provider=self.execution_drivers.pi_provider,
+                thinking_level=self.execution_drivers.thinking_level,
+                context_window=self.execution_drivers.context_window,
+            )
         else:
             role_slot = "reviewer" if spec.worker_role == "verifier" else "worker"
-            raw_spec = self.execution_drivers.resolve_driver_for_role(role_slot)
+            target = self.execution_drivers.resolve_target_for_role(role_slot)
+            raw_spec = target.to_driver_spec()
         driver_spec = resolve_driver_spec(raw_spec, provider=self._provider)
         driver, model_override = registry.resolve(driver_spec)
         resolved_model = spec.model.strip() if spec.model and spec.model.strip() else model_override
-        return driver, resolved_model
+        if resolved_model != target.model or driver.name != target.driver:
+            target = DriverTarget(
+                driver=driver.name,
+                model=resolved_model,
+                pi_provider=(
+                    target.effective_pi_provider()
+                    if driver.name == "pi" and resolved_model == target.model
+                    else None
+                ),
+                thinking_level=target.thinking_level,
+                context_window=target.context_window,
+            )
+        return driver, resolved_model, target
 
     def _emit_event(
         self,
@@ -511,7 +538,9 @@ class WorkerOrchestrator:
                             "the active worker first."
                         )
 
-            driver, resolved_model = self._resolve_driver(spec, run_id=target_run_id)
+            driver, resolved_model, resolved_target = self._resolve_driver_target(
+                spec, run_id=target_run_id
+            )
             self._hydrate_verification_state(thread_id)
 
             # Pre-flight holdout isolation & integrity check BEFORE reserving budget,
@@ -705,9 +734,11 @@ class WorkerOrchestrator:
                 max_steps=spec.max_steps,
                 trace_path=trace_dir / "trace.jsonl",
                 model=resolved_model,
-                pi_provider=self.execution_drivers.pi_provider,
-                thinking_level=self.execution_drivers.thinking_level,
-                context_window=self.execution_drivers.context_window,
+                pi_provider=resolved_target.effective_pi_provider(),
+                thinking_level=resolved_target.thinking_level,
+                context_window=(
+                    resolved_target.context_window or self.execution_drivers.context_window
+                ),
                 masked_host_paths=masked_host_paths,
                 strip_olympus_home=strip_olympus_home,
                 isolation_profile="hermetic",
@@ -1741,7 +1772,9 @@ class WorkerOrchestrator:
             acceptance_spec_hash=spec.content_hash if spec is not None else acceptance_spec_hash,
             verification_round=next_round,
         )
-        verifier_driver, resolved_model = self._resolve_driver(verifier_spec, run_id=run_id)
+        verifier_driver, resolved_model, verifier_target = self._resolve_driver_target(
+            verifier_spec, run_id=run_id
+        )
 
         self._emit_event(
             run_id,
@@ -1803,9 +1836,11 @@ class WorkerOrchestrator:
                 forbidden_globs=[],
                 trace_path=artifacts_dir / "verifier_trace.jsonl",
                 model=resolved_model,
-                pi_provider=self.execution_drivers.pi_provider,
-                thinking_level=self.execution_drivers.thinking_level,
-                context_window=self.execution_drivers.context_window,
+                pi_provider=verifier_target.effective_pi_provider(),
+                thinking_level=verifier_target.thinking_level,
+                context_window=(
+                    verifier_target.context_window or self.execution_drivers.context_window
+                ),
                 masked_host_paths=[],
                 strip_olympus_home=False,
             )

@@ -38,7 +38,7 @@ from olympus.harness.driver import (
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
 from olympus.providers.auth import ExternalGatewayBinding
-from olympus.providers.base import LLMProvider
+from olympus.providers.base import LLMProvider, MockLLMProvider
 from olympus.providers.factory import resolve_external_gateway_from_env
 from olympus.tools.aci import build_sandbox_env
 
@@ -394,7 +394,13 @@ def _infer_native_pi_provider(
         return None
     provider_model = str(getattr(provider, "model_name", "") or "").strip()
     provider_name = str(getattr(provider, "provider_name", "") or "").strip().lower()
-    if provider_model and provider_model == cleaned and provider_name not in ("", "mock"):
+    if (
+        provider is not None
+        and not isinstance(provider, MockLLMProvider)
+        and provider_name != "mock"
+        and provider_model
+        and provider_model == cleaned
+    ):
         return None
     candidate = prefix.strip()
     lowered = candidate.lower()
@@ -415,6 +421,8 @@ def _gateway_matches_pi_provider(
     provider: LLMProvider | None,
     binding: ExternalGatewayBinding,
     from_env: bool,
+    env: Mapping[str, str],
+    requested_model: str | None = None,
 ) -> bool:
     """Return True only when a custom gateway endpoint legitimately targets ``pi_provider``."""
     target = pi_provider.strip().lower()
@@ -423,9 +431,19 @@ def _gateway_matches_pi_provider(
             return target in {"anthropic", "anthropic-messages"}
         return target in {"openai", "openai-codex", "openai-completions", "openrouter"}
     provider_name = str(getattr(provider, "provider_name", "") or "").strip().lower()
-    if not provider_name:
+    if provider_name:
+        return provider_name == target
+    # Real ``PooledProvider`` instances from providers.json carry no ``provider_name``.
+    # Never let an unnamed custom gateway hijack a native Pi provider (e.g. google-ai-ultra)
+    # unless the provider's own configured model explicitly matches the requested model.
+    req_model = (requested_model or "").strip()
+    provider_model = str(getattr(provider, "model_name", "") or "").strip()
+    if req_model and provider_model and req_model == provider_model:
         return True
-    return provider_name == target
+    is_native_pi_target = (
+        target in _KNOWN_NATIVE_PI_PROVIDERS or target in _ambient_pi_provider_names(env)
+    )
+    return not is_native_pi_target
 
 
 def _strip_provider_prefix(model: str | None, pi_provider: str | None) -> str:
@@ -572,6 +590,8 @@ def _prepare_gateway_config(
                     provider=provider,
                     binding=maybe,
                     from_env=False,
+                    env=env,
+                    requested_model=model,
                 )
             ):
                 binding = maybe
@@ -585,6 +605,8 @@ def _prepare_gateway_config(
                     provider=None,
                     binding=env_binding,
                     from_env=True,
+                    env=env,
+                    requested_model=model,
                 )
             ):
                 binding = env_binding
@@ -660,19 +682,23 @@ def _prepare_gateway_config(
     requested_model = (model or "").strip()
     if "/" in requested_model:
         prefix, _, _ = requested_model.partition("/")
+        prefix_lower = prefix.strip().lower()
         provider_name = str(getattr(provider, "provider_name", "") or "").strip().lower()
         provider_model = str(getattr(provider, "model_name", "") or "").strip()
-        if (
-            provider_name
-            and provider_name != "mock"
-            and prefix.strip().lower() != provider_name
-            and requested_model != provider_model
-        ):
-            raise ValueError(
-                f"Refusing to route provider-prefixed model {requested_model!r} through "
-                f"unrelated olympus-gateway provider {provider_name!r}; pass an explicit "
-                f"pi_provider={prefix.strip()!r} or configure a matching provider."
-            )
+        if requested_model != provider_model and provider_name != "mock":
+            if provider_name:
+                allowed = prefix_lower == provider_name
+            elif legacy_binding.api == "anthropic-messages":
+                allowed = prefix_lower in {"anthropic", "anthropic-messages"}
+            else:
+                allowed = prefix_lower in {"openai", "openai-completions"}
+            if not allowed:
+                gw_label = provider_name or legacy_binding.api
+                raise ValueError(
+                    f"Refusing to route provider-prefixed model {requested_model!r} through "
+                    f"unrelated olympus-gateway provider {gw_label!r}; pass an explicit "
+                    f"pi_provider={prefix.strip()!r} or configure a matching provider."
+                )
 
     legacy_secrets: list[str] = _binding_secrets(legacy_binding, env)
     if legacy_binding.api_key_env:

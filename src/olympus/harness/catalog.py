@@ -364,9 +364,20 @@ class RoleModelDefaults(StrictModel):
                 context_window=context_window,
             )
 
-        stage_t = _slot_target(overrides["stage_driver"], primary_spec, primary_target)
-        reviewer_t = _slot_target(overrides["reviewer_driver"], primary_spec, primary_target)
-        worker_t = _slot_target(overrides["worker_driver"], worker_spec, worker_target)
+        eff_stage_spec = (
+            overrides["stage_driver"] or environ.get("OLYMPUS_STAGE_DRIVER", "").strip() or None
+        )
+        eff_reviewer_spec = (
+            overrides["reviewer_driver"]
+            or environ.get("OLYMPUS_REVIEWER_DRIVER", "").strip()
+            or None
+        )
+        eff_worker_spec = (
+            overrides["worker_driver"] or environ.get("OLYMPUS_WORKER_DRIVER", "").strip() or None
+        )
+        stage_t = _slot_target(eff_stage_spec, primary_spec, primary_target)
+        reviewer_t = _slot_target(eff_reviewer_spec, primary_spec, primary_target)
+        worker_t = _slot_target(eff_worker_spec, worker_spec, worker_target)
         return ExecutionDriversConfig.resolve(
             stage_driver=overrides["stage_driver"],
             worker_driver=overrides["worker_driver"],
@@ -378,6 +389,7 @@ class RoleModelDefaults(StrictModel):
             thinking_level=overrides["thinking_level"],
             pi_provider=overrides["pi_provider"],
             context_window=context_window,
+            env=environ,
         )
 
     def resolve_primary_api_provider(

@@ -818,6 +818,16 @@ def _main(argv: list[str] | None = None) -> int:
     scope_enforcement: Literal["advisory", "strict"] = (
         "strict" if args.scope_enforcement == "strict" else "advisory"
     )
+    from olympus.harness.driver import ExecutionDriversConfig
+
+    recorded_exec_drivers: ExecutionDriversConfig | None = None
+    with suppress(NotFoundError, ValueError):
+        raw_recorded = RunStore(state_dir / "olympus.db").get_run(args.run_id).get(
+            "execution_drivers"
+        )
+        if isinstance(raw_recorded, dict):
+            recorded_exec_drivers = ExecutionDriversConfig.model_validate(raw_recorded)
+
     config = SessionConfig(
         workspace_root=workspace,
         state_dir=state_dir,
@@ -832,6 +842,7 @@ def _main(argv: list[str] | None = None) -> int:
         pi_provider=args.pi_provider,
         thinking_level=args.thinking_level,
         context_window=args.context_window,
+        execution_drivers=recorded_exec_drivers,
         scope_enforcement=scope_enforcement,
         on_driver_handle=_on_handle,
     )

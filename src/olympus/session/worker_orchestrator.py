@@ -370,17 +370,20 @@ class WorkerOrchestrator:
         from olympus.harness.driver import DriverTarget
 
         registry = self._driver_registry_for(run_id)
+        role_slot = "reviewer" if spec.worker_role == "verifier" else "worker"
+        slot_target = self.execution_drivers.resolve_target_for_role(role_slot)
         if spec.driver and spec.driver.strip():
             raw_spec = spec.driver.strip()
             target = DriverTarget.from_spec(
                 raw_spec,
-                pi_provider=self.execution_drivers.pi_provider,
-                thinking_level=self.execution_drivers.thinking_level,
-                context_window=self.execution_drivers.context_window,
+                pi_provider=slot_target.effective_pi_provider(),
+                thinking_level=slot_target.thinking_level,
+                context_window=(
+                    slot_target.context_window or self.execution_drivers.context_window
+                ),
             )
         else:
-            role_slot = "reviewer" if spec.worker_role == "verifier" else "worker"
-            target = self.execution_drivers.resolve_target_for_role(role_slot)
+            target = slot_target
             raw_spec = target.to_driver_spec()
         driver_spec = resolve_driver_spec(raw_spec, provider=self._provider)
         driver, model_override = registry.resolve(driver_spec)

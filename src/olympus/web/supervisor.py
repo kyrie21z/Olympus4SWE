@@ -234,7 +234,12 @@ class RunSupervisor:
                 )
         return statuses
 
-    def _builder(self, config: dict[str, Any]) -> LLMProvider:
+    def _builder(
+        self,
+        config: dict[str, Any],
+        *,
+        execution_drivers: ExecutionDriversConfig | None = None,
+    ) -> LLMProvider:
         requested = str(config.get("provider") or "").strip().lower()
         if requested == "mock" and self.provider_builder is None:
             return (
@@ -242,6 +247,34 @@ class RunSupervisor:
                 if config.get("model")
                 else MockLLMProvider()
             )
+        if self.provider_builder is None:
+            from olympus.harness.driver_provider import build_driver_provider_if_prefixed
+
+            stage_t = (
+                execution_drivers.stage_target
+                if execution_drivers is not None
+                else None
+            )
+            driver_prov = build_driver_provider_if_prefixed(
+                str(config.get("provider") or ""),
+                model=str(config.get("model") or "") or None,
+                workspace_root=self.workspace_root,
+                pi_provider=(
+                    stage_t.effective_pi_provider()
+                    if stage_t is not None
+                    else (execution_drivers.pi_provider if execution_drivers else None)
+                ),
+                thinking_level=(
+                    stage_t.thinking_level
+                    if stage_t is not None
+                    else (execution_drivers.thinking_level if execution_drivers else None)
+                ),
+                context_window=(
+                    execution_drivers.context_window if execution_drivers else None
+                ),
+            )
+            if driver_prov is not None:
+                return driver_prov
         kwargs: dict[str, Any] = {
             key: value
             for key, value in config.items()
@@ -265,6 +298,12 @@ class RunSupervisor:
         snap = self.store.get_run(run_id)
         raw_cfg = snap.get("provider_config")
         config = dict(raw_cfg or {})
+        raw_exec = snap.get("execution_drivers")
+        exec_drivers = (
+            ExecutionDriversConfig.model_validate(raw_exec)
+            if isinstance(raw_exec, dict)
+            else None
+        )
         provider: LLMProvider
         if self.provider_builder is not None:
             # An injected builder is authoritative (tests, custom routers, replays).
@@ -280,8 +319,12 @@ class RunSupervisor:
         elif raw_cfg is None or str(config.get("provider") or "").strip().lower() == "mock":
             provider = MockLLMProvider()
         else:
+            from olympus.harness.driver import ExternalDriverUnavailableError
+
             try:
-                provider = self._builder(config)
+                provider = self._builder(config, execution_drivers=exec_drivers)
+            except ExternalDriverUnavailableError:
+                raise
             except Exception:  # noqa: BLE001 - unconfigured provider => deterministic mock
                 provider = MockLLMProvider()
         with self._guard:

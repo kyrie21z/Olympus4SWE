@@ -399,4 +399,34 @@ def resolve_control_plane_provider(
     )
 
 
-__all__ = ["DriverLLMProvider", "resolve_control_plane_provider"]
+def build_driver_provider_if_prefixed(
+    provider: str | None,
+    *,
+    model: str | None = None,
+    workspace_root: Path | None = None,
+    pi_provider: str | None = None,
+    thinking_level: str | None = None,
+    context_window: int | None = None,
+) -> DriverLLMProvider | None:
+    """Return a :class:`DriverLLMProvider` when ``provider`` uses ``driver:<name>`` syntax."""
+    cleaned = (provider or "").strip()
+    if not cleaned.lower().startswith("driver:"):
+        return None
+    driver_name = cleaned.split(":", 1)[1].strip()
+    if not driver_name:
+        raise ExternalDriverUnavailableError("Missing driver name in 'driver:' provider spec.")
+    target = DriverTarget(
+        driver=driver_name,
+        model=(model or "").strip() or None,
+        pi_provider=pi_provider if driver_name.lower() == "pi" else None,
+        thinking_level=thinking_level,
+        context_window=context_window,
+    )
+    return DriverLLMProvider(target=target, workspace_root=workspace_root)
+
+
+__all__ = [
+    "DriverLLMProvider",
+    "build_driver_provider_if_prefixed",
+    "resolve_control_plane_provider",
+]

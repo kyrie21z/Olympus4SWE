@@ -275,7 +275,15 @@ class DriverTarget(StrictModel):
         if sep and model is None:
             raise ValueError(f"Missing model override in driver spec {spec!r}")
         normalized_driver = driver_name.strip().lower()
-        eff_pi_provider = pi_provider if normalized_driver == "pi" else None
+        eff_pi_provider: str | None = None
+        if normalized_driver == "pi":
+            if model and "/" in model:
+                prefix, _, rest = model.partition("/")
+                eff_pi_provider = (
+                    prefix.strip() if prefix.strip() and rest.strip() else pi_provider
+                )
+            else:
+                eff_pi_provider = pi_provider
         return cls(
             driver=normalized_driver,
             model=model,
@@ -349,6 +357,30 @@ class ExecutionDriversConfig(StrictModel):
             )
         return normalized
 
+    @model_validator(mode="after")
+    def _reconcile_slot_targets(self) -> ExecutionDriversConfig:
+        """Drop stale atomic slot targets when string overrides diverge."""
+        if (
+            self.stage_target is not None
+            and self.stage_target.to_driver_spec() != self.stage_driver
+        ):
+            self.stage_target = None
+        if (
+            self.worker_target is not None
+            and self.worker_target.to_driver_spec() != self.worker_driver
+        ):
+            self.worker_target = None
+        if (
+            self.reviewer_target is not None
+            and self.reviewer_target.to_driver_spec() != self.reviewer_driver
+        ):
+            self.reviewer_target = None
+        for role_key, spec in self.role_drivers.items():
+            existing = self.role_targets.get(role_key)
+            if existing is not None and existing.to_driver_spec() != spec:
+                self.role_targets.pop(role_key, None)
+        return self
+
     def resolve_driver_for_role(self, role: str | None) -> str:
         """Return the driver spec for ``role``, falling back cleanly to coarse slots."""
         if role is not None:
@@ -386,16 +418,29 @@ class ExecutionDriversConfig(StrictModel):
 
     def resolve_target_for_role(self, role: str | None) -> DriverTarget:
         """Return the atomic :class:`DriverTarget` for ``role`` without cross-slot leakage."""
+        has_slot_targets = bool(self._slot_targets())
         if role is not None:
             normalized = role.strip().lower()
             if normalized:
                 if normalized in self.role_targets:
                     return self.role_targets[normalized]
                 if normalized in self.role_drivers:
+                    fallback_slot = (
+                        self.reviewer_target
+                        if normalized in _REVIEWER_ROLES
+                        else self.stage_target
+                        if normalized in _STAGE_ROLES
+                        else self.worker_target
+                    )
+                    fallback_thinking = (
+                        fallback_slot.thinking_level
+                        if fallback_slot is not None
+                        else (None if has_slot_targets else self.thinking_level)
+                    )
                     return DriverTarget.from_spec(
                         self.role_drivers[normalized],
-                        pi_provider=self.pi_provider,
-                        thinking_level=self.thinking_level,
+                        pi_provider=None if has_slot_targets else self.pi_provider,
+                        thinking_level=fallback_thinking,
                         context_window=self.context_window,
                     )
                 if normalized in _REVIEWER_ROLES:
@@ -421,16 +466,16 @@ class ExecutionDriversConfig(StrictModel):
                         return self.worker_target
                     return DriverTarget.from_spec(
                         self.worker_driver,
-                        pi_provider=self.pi_provider,
-                        thinking_level=self.thinking_level,
+                        pi_provider=None if has_slot_targets else self.pi_provider,
+                        thinking_level=None if has_slot_targets else self.thinking_level,
                         context_window=self.context_window,
                     )
         if self.worker_target is not None:
             return self.worker_target
         return DriverTarget.from_spec(
             self.worker_driver,
-            pi_provider=self.pi_provider,
-            thinking_level=self.thinking_level,
+            pi_provider=None if has_slot_targets else self.pi_provider,
+            thinking_level=None if has_slot_targets else self.thinking_level,
             context_window=self.context_window,
         )
 
@@ -454,7 +499,7 @@ class ExecutionDriversConfig(StrictModel):
             return self.thinking_level
         matching = [t for t in targets if t.driver == normalized]
         if not matching:
-            return self.thinking_level
+            return None
         levels = {t.thinking_level for t in matching}
         if len(levels) == 1:
             return next(iter(levels))
@@ -505,7 +550,9 @@ class ExecutionDriversConfig(StrictModel):
         pi_provider: str | None = None,
         thinking_level: str | None = None,
         context_window: int | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> ExecutionDriversConfig:
+        environ = os.environ if env is None else env
         explicit = {
             "stage_driver": stage_driver
             or (stage_target.to_driver_spec() if stage_target is not None else None),
@@ -521,7 +568,7 @@ class ExecutionDriversConfig(StrictModel):
         for field_name, value in explicit.items():
             if value is not None:
                 values[field_name] = value
-            elif setting := os.getenv(f"OLYMPUS_{field_name.upper()}", "").strip():
+            elif setting := environ.get(f"OLYMPUS_{field_name.upper()}", "").strip():
                 values[field_name] = setting
         if stage_target is not None:
             values["stage_target"] = stage_target
@@ -534,7 +581,7 @@ class ExecutionDriversConfig(StrictModel):
                 key.strip().lower(): target for key, target in role_targets.items()
             }
         merged_roles: dict[str, str] = {}
-        raw_roles_env = os.getenv("OLYMPUS_ROLE_DRIVERS", "").strip()
+        raw_roles_env = environ.get("OLYMPUS_ROLE_DRIVERS", "").strip()
         if raw_roles_env:
             try:
                 parsed_roles = json.loads(raw_roles_env)
@@ -553,7 +600,7 @@ class ExecutionDriversConfig(StrictModel):
                 merged_roles[key] = raw_spec
         if merged_roles:
             values["role_drivers"] = merged_roles
-        raw_window = os.getenv("OLYMPUS_CONTEXT_WINDOW", "").strip()
+        raw_window = environ.get("OLYMPUS_CONTEXT_WINDOW", "").strip()
         if context_window is not None:
             values["context_window"] = context_window
         elif raw_window:

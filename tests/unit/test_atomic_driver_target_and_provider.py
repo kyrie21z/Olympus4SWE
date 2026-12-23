@@ -403,3 +403,210 @@ def test_web_zeus_service_and_executor_preserve_atomic_targets_and_driver_provid
         execution_drivers=exec_cfg,
     )
     assert "pi" in factories and "codebuddy" in factories
+
+
+def test_real_pooled_provider_cannot_hijack_native_pi_or_bypass_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """P0-1 regression: real PooledProvider has no provider_name attribute."""
+    from olympus.providers.factory import build_provider
+
+    providers_cfg = tmp_path / "providers.json"
+    providers_cfg.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "relay-gateway",
+                        "dialect": "openai-chat",
+                        "default_model": "relay-flash-v1",
+                        "default": True,
+                        "endpoints": [
+                            {
+                                "base_url": "http://127.0.0.1:8788/p/relay/v1",
+                                "api_key_env": "RELAY_TEST_KEY",
+                            }
+                        ],
+                    },
+                    {
+                        "id": "slash-gateway",
+                        "dialect": "openai-chat",
+                        "default_model": "openai/gpt-4o",
+                        "endpoints": [
+                            {
+                                "base_url": "http://127.0.0.1:8788/p/slash/v1",
+                                "api_key_env": "RELAY_TEST_KEY",
+                            }
+                        ],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    real_relay = build_provider(
+        provider="relay-gateway",
+        providers_file=providers_cfg,
+        environ={"RELAY_TEST_KEY": "sk-relay-secret"},
+    )
+    assert not hasattr(real_relay, "provider_name")
+
+    # 1) Native Pi provider (both explicit and inferred) must NOT be hijacked by real_relay.
+    env1: dict[str, str] = {}
+    gw1, model1, cfg_dir1, _ = _prepare_gateway_config(
+        env1,
+        "google-ai-ultra/gemini-helium",
+        provider=real_relay,
+        pi_provider="google-ai-ultra",
+    )
+    assert gw1 == "google-ai-ultra"
+    assert model1 == "gemini-helium"
+    assert cfg_dir1 is None
+
+    env2: dict[str, str] = {}
+    gw2, model2, cfg_dir2, _ = _prepare_gateway_config(
+        env2,
+        "google-ai-ultra/gemini-helium",
+        provider=real_relay,
+        pi_provider=None,
+    )
+    assert gw2 == "google-ai-ultra"
+    assert model2 == "gemini-helium"
+    assert cfg_dir2 is None
+
+    # 2) Unknown vendor/model prefix with real_relay must fail closed.
+    with pytest.raises(ValueError, match="Refusing to route provider-prefixed model"):
+        _prepare_gateway_config(
+            {},
+            "unknown-vendor/secret-model",
+            provider=real_relay,
+            pi_provider=None,
+        )
+
+    # 3) Explicit slash-model gateway whose own default_model matches still uses olympus-gateway.
+    real_slash = build_provider(
+        provider="slash-gateway",
+        providers_file=providers_cfg,
+        environ={"RELAY_TEST_KEY": "sk-relay-secret"},
+    )
+    env3: dict[str, str] = {}
+    gw3, model3, cfg_dir3, _ = _prepare_gateway_config(
+        env3,
+        "openai/gpt-4o",
+        provider=real_slash,
+        pi_provider=None,
+    )
+    assert gw3 == "olympus-gateway"
+    assert model3 == "gpt-4o"
+    assert cfg_dir3 is not None
+
+
+def test_env_and_role_overrides_reconcile_targets_without_cross_slot_leakage() -> None:
+    """P1-1 & P1-2 regressions: env/role/string overrides never leak primary thinking/provider."""
+    defaults = RoleModelDefaults(
+        primary=ModelSlotConfig(
+            kind="driver",
+            provider="pi",
+            model="google-ai-ultra/gemini-helium",
+            thinking_level="high",
+        ),
+        worker=ModelSlotConfig(
+            kind="driver",
+            provider="codebuddy",
+            model="hy4flash-free",
+            thinking_level=None,
+        ),
+    )
+    # P1-1: OLYMPUS_WORKER_DRIVER via custom env dict stays isolated from primary thinking.
+    env_cfg = defaults.resolve_execution_drivers(
+        env={"OLYMPUS_WORKER_DRIVER": "codebuddy@other-model"}
+    )
+    assert env_cfg.worker_driver == "codebuddy@other-model"
+    assert env_cfg.resolve_target_for_role("worker").thinking_level is None
+    assert env_cfg.default_thinking_for_driver("codebuddy") is None
+
+    # P1-1: role_drivers with distinct Pi prefix derives xai (not google-ai-ultra) and no leak.
+    role_cfg = defaults.resolve_execution_drivers(
+        role_drivers={"builder": "pi@xai/grok-4.6"},
+        env={},
+    )
+    builder_t = role_cfg.resolve_target_for_role("builder")
+    assert builder_t.driver == "pi"
+    assert builder_t.effective_pi_provider() == "xai"
+    assert builder_t.thinking_level is None
+
+    # P1-2: string override on merged ExecutionDriversConfig invalidates stale worker_target.
+    dumped = defaults.resolve_execution_drivers(env={}).model_dump(mode="json")
+    merged = ExecutionDriversConfig.model_validate(
+        {**dumped, "worker_driver": "pi@xai/grok-4.6"}
+    )
+    assert merged.worker_target is None
+    assert merged.resolve_driver_for_role("worker") == "pi@xai/grok-4.6"
+    worker_t = merged.resolve_target_for_role("worker")
+    assert worker_t.effective_pi_provider() == "xai"
+    assert worker_t.thinking_level is None
+
+
+def test_driver_prefixed_provider_works_in_session_runner_and_supervisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-3 regression: driver:<name> resolves in _model_provider and RunSupervisor."""
+    from olympus.session.runner import SessionRunner
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    fake_pi = tmp_path / "fake-pi"
+    fake_pi.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_pi.chmod(0o755)
+    import olympus.harness.pi as pi_mod
+
+    monkeypatch.setenv("OLYMPUS_PI_BIN", str(fake_pi))
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: True)
+
+    runner = SessionRunner(
+        SessionConfig(
+            workspace_root=workspace,
+            state_dir=tmp_path / "state",
+            provider="driver:pi",
+            model="google-ai-ultra/gemini-helium",
+            pi_provider="google-ai-ultra",
+            thinking_level="high",
+        )
+    )
+    mod_prov = runner._model_provider("google-ai-ultra/gemini-helium")
+    assert isinstance(mod_prov, DriverLLMProvider)
+    assert mod_prov.pi_provider == "google-ai-ultra"
+    assert mod_prov.thinking_level == "high"
+
+    store = RunStore(tmp_path / "web.db")
+    run_id = store.create_run(
+        title="driver-backed run",
+        workflow_name="direct_agent",
+        provider_config={"provider": "driver:pi", "model": "google-ai-ultra/gemini-helium"},
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_target=DriverTarget(
+                driver="pi",
+                model="google-ai-ultra/gemini-helium",
+                thinking_level="high",
+            )
+        ).model_dump(mode="json"),
+        workspace_root=workspace,
+    )
+    sup = RunSupervisor(
+        store=store,
+        workspace_root=workspace,
+        artifacts_root=tmp_path / "runs",
+    )
+    resolved = sup.resolve_provider(run_id)
+    assert isinstance(resolved, DriverLLMProvider)
+    assert resolved.thinking_level == "high"
+
+    # Fail-closed in RunSupervisor when configured driver binary is unavailable.
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
+    sup2 = RunSupervisor(
+        store=store,
+        workspace_root=workspace,
+        artifacts_root=tmp_path / "runs",
+    )
+    with pytest.raises(ExternalDriverUnavailableError):
+        sup2.resolve_provider(run_id)

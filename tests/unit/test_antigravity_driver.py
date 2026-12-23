@@ -25,9 +25,19 @@ if "--help" in sys.argv:
 msg = json.loads(sys.stdin.readline())
 assert msg["event"] == "user"
 prompt = msg["message"]["content"]
-Path("command.json").write_text(json.dumps([sys.argv[1:],prompt]))
+Path(__file__).with_name("command.json").write_text(json.dumps([sys.argv[1:],prompt]))
 def emit(event, **data):
     print(json.dumps({"event":event,event:data}),flush=True)
+if prompt == "diagnostic":
+    print("auth " + os.environ["GOOGLE_API_KEY"] + "x"*200000, file=sys.stderr)
+    sys.exit(1)
+if prompt == "scope":
+    Path("forbidden.txt").write_text("changed")
+if prompt == "short":
+    text = "1 4096 no " + os.environ["GOOGLE_API_KEY"]
+    emit("step_update",step_index=1,state="DONE",step_type="agent_response",text_delta=text)
+    emit("result",status="SUCCESS",response=text)
+    sys.exit()
 if prompt == "sleep":
     time.sleep(30)
 if prompt == "broken":
@@ -45,6 +55,14 @@ emit("step_update",step_index=2,state="DONE",step_type="tool",tool_name="run_com
      duration_seconds=0.07,tool_info={"parameters":{"CommandLine":"echo hi"},"output":"hi"})
 if prompt == "many":
     emit("step_update",step_index=3,state="ACTIVE",step_type="agent_response",text_delta="more")
+if prompt == "nullable":
+    emit("result",status="SUCCESS",num_turns=None,response=None,usage=usage)
+    emit("step_update",step_index=5,state="DONE",step_type="agent_response",text_delta="late")
+    sys.exit()
+if prompt == "extra":
+    emit("step_update",step_index=3,state="ERROR",step_type="tool",tool_name="a")
+    emit("step_update",step_index=4,state="DONE",step_type="tool",tool_info={"error":"bad"})
+    usage.update(input_tokens=15,output_tokens=7)
 emit("result",status="SUCCESS",num_turns=1,response="hi!",usage=usage)
 """
 
@@ -64,8 +82,10 @@ def agy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def request_for(root: Path, prompt: str = "hello") -> DriverTurnRequest:
+    workspace = root / "workspace"
+    workspace.mkdir(exist_ok=True)
     return DriverTurnRequest(
-        workspace_path=root,
+        workspace_path=workspace,
         env_root=root,
         actor="worker",
         system_prompt="",
@@ -154,3 +174,80 @@ def test_restricted_turn_never_launches(agy: Path, flag: str) -> None:
     result = AntigravityDriver().run_turn(request_for(agy.parent).model_copy(update={flag: True}))
     assert result.stop_reason == "unsupported_isolation"
     assert not (agy.parent / "command.json").exists()
+
+
+def test_short_values_and_real_secret(agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in {
+        "ENABLE_KEY": "1",
+        "MAX_TOKENS": "4096",
+        "USE_PASSWORD": "no",
+        "GOOGLE_API_KEY": "secret-12345678",
+    }.items():
+        monkeypatch.setenv(key, value)
+    result = AntigravityDriver().run_turn(request_for(agy.parent, "short"))
+    assert result.final_content == "1 4096 no [REDACTED]"
+    trace = (agy.parent / "trace.jsonl").read_text()
+    assert result.final_content in trace and "secret-12345678" not in trace
+
+
+def test_diagnostics(agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "secret-12345678")
+    result = AntigravityDriver().run_turn(request_for(agy.parent, "diagnostic"))
+    assert "auth [REDACTED]" in result.stop_reason
+    assert "secret-12345678" not in result.stop_reason and len(result.stop_reason) < 600
+
+
+def test_nullable_and_late_cancel(agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    handles = []
+    req = request_for(agy.parent, "nullable").model_copy(update={"session_id": "session-42"})
+    result = AntigravityDriver().run_turn(req, on_handle=handles.append)
+    assert result.completed and result.final_content == "hi!" and result.steps_taken == 1
+    args, _ = json.loads((agy.parent / "command.json").read_text())
+    assert args[args.index("--conversation") + 1] == "session-42"
+    assert args[args.index("--input-format") + 1] == "stream-json"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("signalled an exited process")
+
+    monkeypatch.setattr("subprocess.run", unexpected)
+    monkeypatch.setattr(os, "killpg", unexpected, raising=False)
+    handles[0].cancel(reason="late")
+
+
+def test_delta_and_failed_tools(agy: Path) -> None:
+    store = RunStore(agy.parent / "run.db")
+    run = store.create_run(title="delta", mode=RunMode.SIMULATION, budget_policy=BudgetPolicy())
+    result = AntigravityDriver(store=store, run_id=run).run_turn(request_for(agy.parent, "extra"))
+    assert result.completed
+    assert [t["status"] for t in result.receipt["tools"]] == ["ok", "error", "error"]
+    ledger = store.get_run(run)["budget_ledger"]
+    assert (ledger.input_tokens, ledger.output_tokens, ledger.cache_read_tokens) == (13, 7, 2)
+
+
+def test_direct_gate_and_masked_paths(agy: Path) -> None:
+    req = request_for(agy.parent, "scope")
+    driver = AntigravityDriver()
+    masked = req.model_copy(update={"masked_host_paths": ["private"]})
+    assert driver.run_turn(masked).stop_reason == "unsupported_isolation"
+    assert not (agy.parent / "command.json").exists()
+    result = driver.run_turn(req.model_copy(update={"write_scope": ["allowed.txt"]}))
+    assert not result.completed and "forbidden.txt" in result.stop_reason
+
+
+def test_budget_preflight_and_receipt_failure(agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = RunStore(agy.parent / "run.db")
+    run = store.create_run(
+        title="budget", mode=RunMode.SIMULATION, budget_policy=BudgetPolicy(max_llm_calls=1)
+    )
+    driver = AntigravityDriver(store=store, run_id=run)
+
+    def fail_receipt(**kwargs):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(store, "append_event", fail_receipt)
+    result = driver.run_turn(request_for(agy.parent))
+    assert result.completed and result.receipt
+    assert "receipt.persist_error" in (agy.parent / "trace.jsonl").read_text()
+    result = driver.run_turn(request_for(agy.parent, "blocked"))
+    assert result.stop_reason.startswith("budget_exhausted")
+    assert json.loads((agy.parent / "command.json").read_text())[1] == "hello"

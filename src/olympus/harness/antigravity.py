@@ -18,8 +18,10 @@ from typing import Any
 
 from olympus.core.contracts import new_id
 from olympus.core.store import RunStore
+from olympus.harness.diff_gate import run_diff_gate
 from olympus.harness.driver import ActiveTurnHandle, DriverEvent, DriverTurnRequest, TurnOutcome
 from olympus.harness.receipt import build_turn_receipt
+from olympus.harness.worktree import SandboxHandle, snapshot_sandbox_state
 from olympus.tools.aci import build_sandbox_env
 
 
@@ -83,11 +85,16 @@ class _Handle:
         return False
 
     def cancel(self, *, reason: str) -> None:
-        self.stop("cancelled")
+        self.stop("cancelled", only_running=True)
 
-    def stop(self, reason: str) -> None:
+    def stop(self, reason: str, *, only_running: bool = False) -> None:
         with self.lock:
             if self.reason:
+                return
+            if self.process.poll() is not None:
+                # A buffered usage or protocol error still invalidates the result.
+                if not only_running:
+                    self.reason = reason
                 return
             self.reason = reason
             with suppress(OSError, subprocess.SubprocessError):
@@ -137,6 +144,12 @@ class AntigravityDriver:
         # Print mode has no enforceable read-only or no-tools switch.
         if request.read_only or request.disable_tools or request.masked_host_paths:
             return turn.finish("unsupported_isolation")
+        if self.store and self.run_id:
+            run = self.store.get_run(self.run_id)
+            if not run["budget_ledger"].can_reserve(run["budget_policy"]):
+                return turn.finish("budget_exhausted: antigravity")
+        # Google's headless "Stream prompts from stdin" mode uses a user event, not -p.
+        # https://antigravity.google/docs/cli/headless/
         command = [
             _resolve(self.binary),
             "--input-format",
@@ -152,20 +165,27 @@ class AntigravityDriver:
         if request.session_id:
             command.extend(["--conversation", request.session_id])
         prompt = "\n\n".join(filter(None, (request.system_prompt, request.user_prompt)))
+        sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
+        baseline = snapshot_sandbox_state(sandbox)
         with subprocess.Popen(
             command,
             cwd=request.workspace_path,
             env=turn.env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
             start_new_session=os.name != "nt",
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         ) as proc:
             handle = _Handle(proc)
-            timer = threading.Timer(self.timeout, handle.stop, args=("timeout",))
+            assert proc.stderr
+            reader = threading.Thread(target=turn.drain_stderr, args=(proc.stderr,), daemon=True)
+            reader.start()
+            timer = threading.Timer(
+                self.timeout, handle.stop, args=("timeout",), kwargs={"only_running": True}
+            )
             timer.start()
             try:
                 if on_handle:
@@ -193,9 +213,21 @@ class AntigravityDriver:
                 if proc.poll() is None:
                     handle.stop("cancelled")
                 timer.join()
+                reader.join(timeout=2)
         reason = handle.reason or turn.error
         if not reason and (proc.returncode or not turn.success):
             reason = f"antigravity_error: exit {proc.returncode}, no successful result"
+        if reason.startswith("antigravity_error") and turn.diagnostic:
+            reason += ": " + turn.clean(turn.diagnostic).strip()[:500]
+        gate = run_diff_gate(
+            sandbox,
+            baseline,
+            allowed_write_scope=request.write_scope,
+            forbidden_globs=request.forbidden_globs,
+            strict_scope=request.strict_scope,
+        )
+        if gate.rejected:
+            reason = turn.clean(gate.rejection_message())
         return turn.finish(reason)
 
 
@@ -215,7 +247,7 @@ class _Turn:
             {
                 v
                 for k, v in self.env.items()
-                if v and re.search(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", k, re.I)
+                if len(v) >= 8 and re.search(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", k, re.I)
             },
             key=len,
             reverse=True,
@@ -229,6 +261,14 @@ class _Turn:
         self.content = ""
         self.error = ""
         self.success = False
+        self.diagnostic = ""
+
+    def drain_stderr(self, stream: Any) -> None:
+        # Drain even after the preview fills so the child cannot block on a full pipe.
+        limit = 500 + max(map(len, self.secrets), default=0)
+        while chunk := stream.read(4096):
+            if len(self.diagnostic) < limit:
+                self.diagnostic += chunk[: limit - len(self.diagnostic)]
 
     def clean(self, value: Any) -> str:
         text = str(value)
@@ -279,17 +319,20 @@ class _Turn:
         if event not in ("result", "step_update"):
             return
         data = record.get(event)
+        if event == "step_update" and (self.success or self.error):
+            return
         if not isinstance(data, dict) or self.success or self.error:
             raise ValueError
         if event == "result":
             self.success = data.get("status") == "SUCCESS"
             if not self.success:
                 self.error = "antigravity_error: " + self.clean(data.get("error") or "failed")[:500]
-            self.steps = max(self.steps, int(data.get("num_turns", int(self.success))))
+            self.steps = max(self.steps, int(data.get("num_turns") or int(self.success)))
             self.account(data, handle, final=True)
             if self.request.max_steps and self.steps > self.request.max_steps:
                 handle.stop("max_steps_exceeded")
-            self.content = self.clean(data.get("response", self.content))
+            if data.get("response") is not None:
+                self.content = self.clean(data["response"])
             return
         index = int(data["step_index"]) if "step_index" in data else -1
         if index < 0 or index in self.done:
@@ -346,13 +389,16 @@ class _Turn:
             events=self.events,
         )
         if self.driver.store and self.driver.run_id:
-            self.driver.store.append_event(
-                run_id=self.driver.run_id,
-                stage="orchestrate",
-                actor=self.request.actor,
-                event_type="turn.receipt",
-                payload=receipt,
-            )
+            try:
+                self.driver.store.append_event(
+                    run_id=self.driver.run_id,
+                    stage="orchestrate",
+                    actor=self.request.actor,
+                    event_type="turn.receipt",
+                    payload=receipt,
+                )
+            except Exception as exc:
+                self.emit("receipt.persist_error", {"error": self.clean(str(exc))[:300]})
         self.emit("receipt", receipt)
         return TurnOutcome(
             completed=not reason,

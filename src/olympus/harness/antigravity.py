@@ -1,0 +1,368 @@
+"""Single-turn Google Antigravity CLI adapter (https://antigravity.google/docs/cli/headless/)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
+from contextlib import suppress
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from olympus.core.contracts import new_id
+from olympus.core.store import RunStore
+from olympus.harness.driver import ActiveTurnHandle, DriverEvent, DriverTurnRequest, TurnOutcome
+from olympus.harness.receipt import build_turn_receipt
+from olympus.tools.aci import build_sandbox_env
+
+
+class AntigravityNotAvailableError(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=32)
+def _probe(path: str, mtime_ns: int, size: int) -> bool:
+    result = subprocess.run(
+        [path, "--help"],
+        capture_output=True,
+        timeout=10,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    help_text = result.stdout + result.stderr
+    return result.returncode == 0 and all(
+        flag in help_text
+        for flag in (
+            "--input-format",
+            "--output-format",
+            "--print-timeout",
+            "--disable-slash-commands",
+        )
+    )
+
+
+def _resolve(binary: str | None) -> str:
+    path = shutil.which(binary or os.getenv("OLYMPUS_AGY_BIN") or "agy")
+    if path:
+        try:
+            resolved = Path(path).resolve()
+            stat = resolved.stat()
+            if _probe(str(resolved), stat.st_mtime_ns, stat.st_size):
+                return str(resolved)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AntigravityNotAvailableError("agy probe failed") from exc
+    raise AntigravityNotAvailableError("Install a compatible agy CLI or set OLYMPUS_AGY_BIN")
+
+
+def antigravity_available(*, binary: str | None = None) -> bool:
+    try:
+        _resolve(binary)
+    except AntigravityNotAvailableError:
+        return False
+    return True
+
+
+class _Handle:
+    supports_steer = False
+
+    def __init__(self, process: subprocess.Popen[str]) -> None:
+        self.process = process
+        self.lock = threading.Lock()
+        self.reason = ""
+
+    def steer(self, guidance: str, *, source: str) -> bool:
+        return False
+
+    def cancel(self, *, reason: str) -> None:
+        self.stop("cancelled")
+
+    def stop(self, reason: str) -> None:
+        with self.lock:
+            if self.reason:
+                return
+            self.reason = reason
+            with suppress(OSError, subprocess.SubprocessError):
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(self.process.pid)],
+                        capture_output=True,
+                        timeout=5,
+                    )
+                else:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+            if self.process.poll() is None:
+                with suppress(OSError):
+                    self.process.kill()
+
+
+_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens")
+
+
+class AntigravityDriver:
+    name = "antigravity"
+    records_usage_internally = True
+
+    def __init__(
+        self,
+        *,
+        binary: str | None = None,
+        store: RunStore | None = None,
+        run_id: str | None = None,
+        print_timeout: float = 600,
+    ) -> None:
+        if not 0 < print_timeout < float("inf"):
+            raise ValueError("print_timeout must be positive and finite")
+        self.binary = binary
+        self.store = store
+        self.run_id = run_id
+        self.timeout = print_timeout
+
+    def run_turn(
+        self,
+        request: DriverTurnRequest,
+        *,
+        on_event: DriverEvent | None = None,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+    ) -> TurnOutcome:
+        turn = _Turn(self, request, on_event)
+        # Print mode has no enforceable read-only or no-tools switch.
+        if request.read_only or request.disable_tools or request.masked_host_paths:
+            return turn.finish("unsupported_isolation")
+        command = [
+            _resolve(self.binary),
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--print-timeout",
+            f"{self.timeout:g}s",
+        ]
+        if request.model:
+            command.extend(["--model", request.model])
+        if request.session_id:
+            command.extend(["--conversation", request.session_id])
+        prompt = "\n\n".join(filter(None, (request.system_prompt, request.user_prompt)))
+        with subprocess.Popen(
+            command,
+            cwd=request.workspace_path,
+            env=turn.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=os.name != "nt",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        ) as proc:
+            handle = _Handle(proc)
+            timer = threading.Timer(self.timeout, handle.stop, args=("timeout",))
+            timer.start()
+            try:
+                if on_handle:
+                    on_handle(handle)
+                assert proc.stdin and proc.stdout
+                with suppress(OSError):
+                    proc.stdin.write(
+                        json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+                    )
+                    proc.stdin.close()
+                for line in proc.stdout:
+                    if handle.reason:
+                        break
+                    try:
+                        record = json.loads(line)
+                        if not isinstance(record, dict):
+                            raise ValueError
+                        turn.consume(record, handle)
+                    except (ValueError, TypeError, OverflowError):
+                        handle.stop("antigravity_error: invalid stream")
+                        break
+                proc.wait()
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    handle.stop("cancelled")
+                timer.join()
+        reason = handle.reason or turn.error
+        if not reason and (proc.returncode or not turn.success):
+            reason = f"antigravity_error: exit {proc.returncode}, no successful result"
+        return turn.finish(reason)
+
+
+class _Turn:
+    def __init__(
+        self, driver: AntigravityDriver, request: DriverTurnRequest, callback: DriverEvent | None
+    ) -> None:
+        self.driver = driver
+        self.request = request
+        self.callback = callback
+        self.env = build_sandbox_env(
+            request.workspace_path,
+            host_root=request.env_root,
+            strip_olympus_home=request.strip_olympus_home,
+        )
+        self.secrets = sorted(
+            {
+                v
+                for k, v in self.env.items()
+                if v and re.search(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", k, re.I)
+            },
+            key=len,
+            reverse=True,
+        )
+        self.events: list[dict[str, Any]] = []
+        self.totals = dict.fromkeys(_FIELDS, 0)
+        self.done: set[int] = set()
+        self.started: set[int] = set()
+        self.steps = 0
+        self.calls = 0
+        self.content = ""
+        self.error = ""
+        self.success = False
+
+    def clean(self, value: Any) -> str:
+        text = str(value)
+        for secret in self.secrets:
+            text = text.replace(secret, "[REDACTED]")
+        return text
+
+    def emit(self, kind: str, payload: dict[str, Any], **trace: Any) -> None:
+        if self.request.trace_path:
+            path = self.request.trace_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"event": kind, **payload, **trace}) + "\n")
+        if self.callback:
+            with suppress(Exception):
+                self.callback(kind, payload)
+
+    def account(self, data: dict[str, Any], handle: _Handle, *, final: bool) -> None:
+        usage = data.get("usage") or {}
+        if not isinstance(usage, dict):
+            raise ValueError
+        tokens = {}
+        for field in _FIELDS:
+            key = "thinking_tokens" if field == "reasoning_tokens" else field
+            count = int(usage.get(key, 0))
+            # agy includes cache hits in input. Olympus sums them separately.
+            if field == "input_tokens":
+                count -= max(0, int(usage.get("cache_read_tokens", 0)))
+            tokens[field] = max(0, count - (self.totals[field] if final else 0))
+        if not any(tokens.values()) and (self.calls or not final or not self.success):
+            return
+        for field, count in tokens.items():
+            self.totals[field] += count
+        self.calls += 1
+        self.events.append({"kind": "llm", **tokens})
+        store, run_id = self.driver.store, self.driver.run_id
+        if (
+            store
+            and run_id
+            and store.record_external_llm_usage(
+                run_id, actor=self.request.actor, purpose=f"antigravity_step_{self.calls}", **tokens
+            )
+        ):
+            handle.stop("budget_exhausted: antigravity")
+
+    def consume(self, record: dict[str, Any], handle: _Handle) -> None:
+        event = record.get("event")
+        if event not in ("result", "step_update"):
+            return
+        data = record.get(event)
+        if not isinstance(data, dict) or self.success or self.error:
+            raise ValueError
+        if event == "result":
+            self.success = data.get("status") == "SUCCESS"
+            if not self.success:
+                self.error = "antigravity_error: " + self.clean(data.get("error") or "failed")[:500]
+            self.steps = max(self.steps, int(data.get("num_turns", int(self.success))))
+            self.account(data, handle, final=True)
+            if self.request.max_steps and self.steps > self.request.max_steps:
+                handle.stop("max_steps_exceeded")
+            self.content = self.clean(data.get("response", self.content))
+            return
+        index = int(data["step_index"]) if "step_index" in data else -1
+        if index < 0 or index in self.done:
+            return
+        kind = data.get("step_type")
+        done = data.get("state") in ("DONE", "ERROR", "FAILED")
+        if done:
+            self.done.add(index)
+            self.account(data, handle, final=False)
+        if kind == "agent_response":
+            if index not in self.started:
+                self.started.add(index)
+                self.steps += 1
+                if self.request.max_steps and self.steps > self.request.max_steps:
+                    handle.stop("max_steps_exceeded")
+                    return
+            if data.get("text_delta"):
+                delta = self.clean(data["text_delta"])
+                self.content += delta
+                self.emit("text_delta", {"text": delta})
+        elif kind == "tool":
+            info = data.get("tool_info") or {}
+            if not isinstance(info, dict):
+                raise ValueError
+            name = self.clean(data.get("tool_name") or info.get("name") or "tool")
+            payload = {"tool": name, "step": index}
+            if index not in self.started:
+                self.started.add(index)
+                self.emit("agent.tool_started", payload)
+            if done:
+                failed = bool(info.get("error") or data.get("error") or data["state"] != "DONE")
+                ms = max(0, int(float(data.get("duration_seconds", 0)) * 1000))
+                self.events.append(
+                    {"kind": "tool_end", **payload, "duration_ms": ms, "is_error": failed}
+                )
+                self.emit(
+                    "agent.tool_finished",
+                    {
+                        **payload,
+                        "duration_ms": ms,
+                        "status": "error" if failed else "ok",
+                        "error_signature": "tool_error" if failed else "",
+                    },
+                    event="tool_end",
+                    arguments=self.clean(info.get("parameters", {}))[:2000],
+                    output=self.clean(info.get("output", ""))[:2000],
+                )
+
+    def finish(self, reason: str) -> TurnOutcome:
+        receipt = build_turn_receipt(
+            turn_id=new_id("turn"),
+            actor=self.request.actor,
+            task_id=self.request.task_id,
+            events=self.events,
+        )
+        if self.driver.store and self.driver.run_id:
+            self.driver.store.append_event(
+                run_id=self.driver.run_id,
+                stage="orchestrate",
+                actor=self.request.actor,
+                event_type="turn.receipt",
+                payload=receipt,
+            )
+        self.emit("receipt", receipt)
+        return TurnOutcome(
+            completed=not reason,
+            stop_reason=reason or "final_response",
+            final_content="" if reason else self.content,
+            steps_taken=self.steps,
+            total_input_tokens=self.totals["input_tokens"],
+            total_output_tokens=self.totals["output_tokens"],
+            total_cache_read_tokens=self.totals["cache_read_tokens"],
+            total_reasoning_tokens=self.totals["reasoning_tokens"],
+            receipt=receipt,
+            driver_name=self.driver.name,
+        )

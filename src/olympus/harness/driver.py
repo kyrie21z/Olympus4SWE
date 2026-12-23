@@ -57,7 +57,7 @@ def _reject_native_spec(spec: str) -> str:
 
 
 _RESERVED_DRIVER_NAMES: frozenset[str] = frozenset(
-    {"native", "auto", "pi", "opencode", "codebuddy", "codex", "zcode"}
+    {"native", "auto", "pi", "opencode", "codebuddy", "codex", "zcode", "antigravity", "agy"}
 )
 _EXTRA_DRIVERS_LOCK = threading.Lock()
 _EXTRA_EXTERNAL_DRIVERS: dict[
@@ -764,6 +764,7 @@ def default_driver_factories(
     model_provider: ModelProviderFactory | None = None,
 ) -> dict[str, DriverFactory]:
     """Lazily build the external drivers shipped with Olympus (never at import time)."""
+    from olympus.harness.antigravity import AntigravityDriver
     from olympus.harness.codebuddy import CodeBuddyDriver
     from olympus.harness.codex import CodexDriver
     from olympus.harness.opencode import OpenCodeDriver
@@ -779,6 +780,8 @@ def default_driver_factories(
     codebuddy_model_thinking = settings.model_thinking_map_for_driver("codebuddy")
     context_window = settings.context_window
     factories: dict[str, DriverFactory] = {
+        "antigravity": lambda: AntigravityDriver(store=store, run_id=run_id),
+        "agy": lambda: AntigravityDriver(store=store, run_id=run_id),
         "codex": lambda: CodexDriver(store=store, run_id=run_id),
         "pi": lambda: PiDriver(
             store=store,

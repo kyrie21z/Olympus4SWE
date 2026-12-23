@@ -113,8 +113,21 @@ def test_federated_runs_api_resolves_project_scoped_runs_and_artifacts(tmp_path:
     assert r_root.status_code == 200
     assert r_root.json()["projection"]["run_id"] == root_run_id
 
-    # 3. Missing run returns 404 without creating olympus.db in proj-empty.
-    r_missing = client.get("/api/runs/run-does-not-exist")
-    assert r_missing.status_code == 404
+    # 3. Missing run returns 404 without creating olympus.db in proj-empty
+    #    or holding open WAL/SHM reader handles on active project stores (P1-1 regression).
+    wconn = proj_store._connect()
+    try:
+        wconn.execute("BEGIN IMMEDIATE")
+        wconn.execute(
+            "UPDATE runs SET title = title WHERE run_id = ?",
+            (proj_run_id,),
+        )
+        wconn.commit()
+        r_missing = client.get("/api/runs/run-does-not-exist")
+        assert r_missing.status_code == 404
+    finally:
+        wconn.close()
     assert not (empty_state / "olympus.db").exists()
     assert not (empty_state / "olympus.db-wal").exists()
+    assert not (proj_state / "olympus.db-wal").exists()
+    assert not (proj_state / "olympus.db-shm").exists()

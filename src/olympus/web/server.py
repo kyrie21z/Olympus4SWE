@@ -822,7 +822,7 @@ class AriadneApp:
             raise NotFoundError(f"Run '{run_id}' not found")
 
         try:
-            with open_sqlite_readonly(global_db) as conn:
+            with contextlib.closing(open_sqlite_readonly(global_db)) as conn:
                 rows = conn.execute(
                     "SELECT state_dir, root_path FROM projects ORDER BY updated_at DESC"
                 ).fetchall()
@@ -841,7 +841,7 @@ class AriadneApp:
                 continue
             found = False
             try:
-                with open_sqlite_readonly(proj_db) as pconn:
+                with contextlib.closing(open_sqlite_readonly(proj_db)) as pconn:
                     hit = pconn.execute(
                         "SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (run_id,)
                     ).fetchone()
@@ -877,8 +877,9 @@ class AriadneApp:
         )
         return RunProjection.model_validate(proj).model_dump(mode="json", by_alias=True)
 
-    def get_run_payload(self, run_id: str) -> dict[str, Any]:
-        ctx = self._resolve_run_context(run_id)
+    def _run_payload_from_context(
+        self, ctx: _ResolvedRunContext, run_id: str
+    ) -> dict[str, Any]:
         proj = build_run_projection(
             ctx.store,
             ctx.workspace_root,
@@ -894,6 +895,10 @@ class AriadneApp:
                 if task["status"] == "running" and entry and entry["attempt"] == task["attempt"]:
                     task["live_progress"]["preview"] = entry["preview"]
         return {"ok": True, "projection": payload}
+
+    def get_run_payload(self, run_id: str) -> dict[str, Any]:
+        ctx = self._resolve_run_context(run_id)
+        return self._run_payload_from_context(ctx, run_id)
 
     def get_events_payload(self, run_id: str, *, after_seq: int = 0) -> dict[str, Any]:
         ctx = self._resolve_run_context(run_id)
@@ -1689,7 +1694,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     )
     def get_delivery_log(run_id: str, event_seq: str, position: str) -> Response:
         ctx = service._resolve_run_context(run_id)
-        projection = service.get_run_payload(run_id)["projection"]
+        projection = service._run_payload_from_context(ctx, run_id)["projection"]
         review = projection["delivery_acceptance"] or {}
         for row in review.get("criteria", []):
             evidence = row["evidence"]

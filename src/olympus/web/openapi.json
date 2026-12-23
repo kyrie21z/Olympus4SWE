@@ -3451,6 +3451,7 @@
               "approval",
               "blocked",
               "failed",
+              "infra_error",
               "gate_timeout",
               "emergency"
             ],

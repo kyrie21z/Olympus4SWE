@@ -112,6 +112,13 @@ Instead, you have two complementary execution modes:
    - Pass relevant discovered skill paths or names in `spawn_worker.skill_refs` when workers need
      project-specific instructions.
    - Do NOT use deprecated `dispatch_run("direct_agent")` when `spawn_worker` is available.
+   - **Lightweight Local Ops & Diagnostics Fast Lane** (`worker_role="ops"`,
+     `workspace_isolation="shared"`, `read_only=False`): for git commit/branch/status, starting or
+     probing a local dev server, DB inspection/seeding, or login debugging, spawn a single short
+     `ops` worker and await it with `check_workers(wait=true)`. NEVER route local ops/diagnostics
+     to `dispatch_run("repo_fast_patch")` or `pstack_craft`, and NEVER claim an action succeeded
+     (commit SHA, PID, running server, dispatched workflow) without calling an execution tool and
+     reporting its real output.
 2. **Optional Preset Pipelines — Deterministic Workflows** (`list_workflows`, `dispatch_run`):
    - The 9 deterministic YAML workflows are optional preset plugins in your toolbox (best for
      smaller/cheaper models, rigid recurring pipelines, or explicit user requests).
@@ -1130,8 +1137,12 @@ class HermesToolkit:
                         },
                         "worker_role": {
                             "type": "string",
-                            "enum": ["builder", "explorer", "verifier"],
-                            "description": "Worker role (default 'builder').",
+                            "enum": ["builder", "explorer", "verifier", "ops"],
+                            "description": (
+                                "Worker role (default 'builder'; use 'ops' with "
+                                "workspace_isolation='shared' for git commits, dev server "
+                                "start/probe, or local diagnostics)."
+                            ),
                         },
                         "workspace_isolation": {
                             "type": "string",
@@ -3175,6 +3186,60 @@ class HermesService:
             temperature=self.config.temperature,
         )
         reply_text = loop_result.final_content.strip()
+        stop_reason = loop_result.stop_reason
+        total_in = loop_result.total_input_tokens
+        total_out = loop_result.total_output_tokens
+        total_steps = loop_result.steps_taken
+
+        unverified_claims = _detect_unverified_action_claims(
+            reply_text,
+            tool_trace=toolkit.tool_trace,
+            dispatched_runs=toolkit.dispatched_runs,
+        )
+        if unverified_claims and not stop_reason.startswith("provider_error"):
+            correction_messages = [
+                *initial_messages,
+                ChatMessage(role="assistant", content=reply_text),
+                ChatMessage(
+                    role="user",
+                    content=(
+                        "[UNVERIFIED CLAIM BLOCKED] Your reply asserted side-effect completion "
+                        f"({', '.join(unverified_claims)}), but no execution tool "
+                        "(spawn_worker / dispatch_run / promote_worker_changes) succeeded in this "
+                        "turn. Either call the required tool now (use spawn_worker with "
+                        "worker_role='ops' and workspace_isolation='shared' for git commits, "
+                        "starting servers, or local diagnostics) or honestly state that the "
+                        "action has NOT been executed."
+                    ),
+                ),
+            ]
+            retry_result = _run_hermes_router_turn(
+                provider=self.provider,
+                toolkit=toolkit,
+                initial_messages=correction_messages,
+                max_steps=min(4, self.config.max_steps),
+                temperature=self.config.temperature,
+            )
+            total_in += retry_result.total_input_tokens
+            total_out += retry_result.total_output_tokens
+            total_steps += retry_result.steps_taken
+            retry_text = retry_result.final_content.strip()
+            still_unverified = _detect_unverified_action_claims(
+                retry_text,
+                tool_trace=toolkit.tool_trace,
+                dispatched_runs=toolkit.dispatched_runs,
+            )
+            if still_unverified:
+                stop_reason = "unverified_claim_blocked"
+                reply_text = (
+                    "[UNVERIFIED — NOT EXECUTED] Hermes attempted to report completed "
+                    f"actions ({', '.join(still_unverified)}) without any verified execution "
+                    "tool call in this turn. No commit, service launch, or workflow run was "
+                    "performed."
+                )
+            else:
+                reply_text = retry_text
+                stop_reason = retry_result.stop_reason
         if orchestrator is not None:
             pending_escalation = orchestrator.pop_pending_escalation_draft(thread.thread_id)
             if pending_escalation is not None:
@@ -3208,11 +3273,11 @@ class HermesService:
                     f"Dispatched {latest.workflow_name} ({latest.run_id}): {latest.title}"
                 )
             else:
-                reply_text = f"Hermes stopped ({loop_result.stop_reason}) without a response."
+                reply_text = f"Hermes stopped ({stop_reason}) without a response."
 
         usage = {
-            "input_tokens": loop_result.total_input_tokens,
-            "output_tokens": loop_result.total_output_tokens,
+            "input_tokens": total_in,
+            "output_tokens": total_out,
         }
         assistant_msg = self.store.append_hermes_message(
             thread.thread_id,
@@ -3230,10 +3295,10 @@ class HermesService:
             user_message=user_msg,
             assistant_message=assistant_msg,
             dispatched_runs=list(toolkit.dispatched_runs),
-            steps_taken=loop_result.steps_taken,
-            stop_reason=loop_result.stop_reason,
-            input_tokens=loop_result.total_input_tokens,
-            output_tokens=loop_result.total_output_tokens,
+            steps_taken=total_steps,
+            stop_reason=stop_reason,
+            input_tokens=total_in,
+            output_tokens=total_out,
         )
         return turn_result, list(toolkit.dispatch_requests)
 
@@ -3365,6 +3430,68 @@ def _is_transient_timeout(exc: BaseException) -> bool:
         if cur.__context__ is not None:
             pending.append(cur.__context__)
     return False
+
+
+_ACTION_HERMES_TOOLS: frozenset[str] = frozenset(
+    {
+        "dispatch_run",
+        "spawn_worker",
+        "promote_worker_changes",
+        "cancel_worker",
+        "run_local_fast_checks",
+        "run_independent_verification",
+    }
+)
+
+_UNVERIFIED_CLAIM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "git_commit_claim",
+        re.compile(
+            r"(?:已提交|提交完成|committed\s+(?:changes|to)|"
+            r"\bcommit\s+[`'\"]?[0-9a-f]{7,40}[`'\"]?)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "service_started_claim",
+        re.compile(
+            r"(?:服务已启动|server\s+(?:is\s+)?(?:started|running|listening)|"
+            r"\bPID\s*[:：=]?\s*[`'\"]?\d{2,}[`'\"]?|"
+            r"https?://(?:localhost|127\.0\.0\.1):\d+[^\n]{0,40}(?:已启动|running|200\s*OK))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "workflow_dispatched_claim",
+        re.compile(
+            r"(?:已启动\s*[`'\"]?(?:pstack_|repo_fast_patch|full_sdlc|direct_agent)|"
+            r"dispatched\s+[`'\"]?(?:run-[a-z0-9]+|pstack_|repo_fast_patch))",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _detect_unverified_action_claims(
+    reply_text: str,
+    *,
+    tool_trace: Sequence[Mapping[str, Any]],
+    dispatched_runs: Sequence[Any],
+) -> list[str]:
+    """Return violated claim tags when Hermes asserts side effects with zero action execution."""
+    if dispatched_runs:
+        return []
+    executed_action = any(
+        str(entry.get("tool") or "") in _ACTION_HERMES_TOOLS and bool(entry.get("ok"))
+        for entry in tool_trace
+    )
+    if executed_action:
+        return []
+    hits: list[str] = []
+    for label, pattern in _UNVERIFIED_CLAIM_PATTERNS:
+        if pattern.search(reply_text):
+            hits.append(label)
+    return hits
 
 
 def _run_hermes_router_turn(

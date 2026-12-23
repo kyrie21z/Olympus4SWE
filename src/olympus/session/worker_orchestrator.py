@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from olympus.core.contracts import (
+    BudgetLedger,
     BudgetPolicy,
     PromotionReceipt,
     RunMode,
@@ -31,7 +32,7 @@ from olympus.core.contracts import (
 )
 from olympus.core.provisioning_rules import validate_project_slug
 from olympus.core.scope_paths import normalize_scope_path, scopes_overlap
-from olympus.core.store import RunStore
+from olympus.core.store import NotFoundError, RunStore
 from olympus.core.verification_contracts import (
     MAX_VERIFICATION_ROUNDS,
     VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
@@ -127,7 +128,7 @@ class WorkerOrchestratorConfig:
     budget_policy: BudgetPolicy = field(
         default_factory=lambda: BudgetPolicy(
             max_llm_calls=40,
-            max_total_tokens=2_000_000,
+            max_total_tokens=20_000_000,
         )
     )
     default_forbidden_globs: tuple[str, ...] = ()
@@ -330,8 +331,27 @@ class WorkerOrchestrator:
                 return existing
             persisted = self._find_persisted_run_id(thread_id)
             if persisted is not None:
-                self._thread_runs[thread_id] = persisted
-                return persisted
+                # Never permanently brick future delegations by reusing an already-exhausted
+                # historical backing run once all prior workers have finished; within an active
+                # orchestrator instance ``self._thread_runs`` keeps monotonic enforcement intact.
+                rotate = False
+                has_active = any(w.thread_id == thread_id for w in self._active.values())
+                if not has_active:
+                    try:
+                        snap = self.store.get_run(persisted)
+                        ledger = snap.get("budget_ledger")
+                        policy = snap.get("budget_policy")
+                        if (
+                            isinstance(ledger, BudgetLedger)
+                            and isinstance(policy, BudgetPolicy)
+                            and not ledger.can_reserve(policy)
+                        ):
+                            rotate = True
+                    except NotFoundError:
+                        rotate = True
+                if not rotate:
+                    self._thread_runs[thread_id] = persisted
+                    return persisted
             run_id = new_id("orch")
             self.store.create_run(
                 title=f"Hermes orchestration ({thread_id})",
@@ -481,10 +501,14 @@ class WorkerOrchestrator:
             raise WorkerGuardrailError(
                 f"Workspace root does not exist: '{self.workspace_root}'."
             )
-        if spec.workspace_isolation == "shared" and not spec.read_only:
+        if (
+            spec.workspace_isolation == "shared"
+            and not spec.read_only
+            and spec.worker_role != "ops"
+        ):
             raise WorkerGuardrailError(
-                "workspace_isolation='shared' is only permitted when read_only=True; "
-                "writable workers must use 'worktree' isolation."
+                "workspace_isolation='shared' is only permitted when read_only=True "
+                "or worker_role='ops'; writable code workers must use 'worktree' isolation."
             )
 
         # 2. Validate write_scope & skill_refs deterministically
@@ -552,7 +576,7 @@ class WorkerOrchestrator:
             strip_olympus_home = False
             frozen_spec: AcceptanceSpec | None = None
             pre_flight_vault_hash: str | None = None
-            if spec.worker_role != "verifier":
+            if spec.worker_role not in ("verifier", "ops"):
                 strip_olympus_home = True
                 if spec.acceptance_spec_hash:
                     frozen_spec = self._resolve_acceptance_spec(
@@ -628,7 +652,11 @@ class WorkerOrchestrator:
             eff_strict_spawn = (
                 True
                 if spec.read_only
-                else (spec.strict_scope if normalized_scope else False)
+                else (
+                    False
+                    if spec.worker_role == "ops"
+                    else (spec.strict_scope if normalized_scope else False)
+                )
             )
             record = WorkerRecord(
                 worker_id=worker_id,
@@ -696,7 +724,7 @@ class WorkerOrchestrator:
                 loaded_skills=loaded_skills,
                 next_depth=next_depth,
             )
-            if spec.worker_role != "verifier":
+            if spec.worker_role not in ("verifier", "ops"):
                 if frozen_spec is not None:
                     criteria_lines = "\n".join(
                         f"- [{c.criterion_id}] {c.title}: {c.description}"
@@ -734,7 +762,11 @@ class WorkerOrchestrator:
                 strict_scope=eff_strict_spawn,
                 write_scope=normalized_scope,
                 forbidden_globs=merged_forbidden,
-                max_steps=spec.max_steps,
+                max_steps=(
+                    spec.max_steps
+                    if spec.max_steps is not None
+                    else (12 if spec.worker_role == "ops" else None)
+                ),
                 trace_path=trace_dir / "trace.jsonl",
                 model=resolved_model,
                 pi_provider=resolved_target.effective_pi_provider(),

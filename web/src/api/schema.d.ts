@@ -2040,7 +2040,7 @@ export interface components {
              * Category
              * @enum {string}
              */
-            category: "decision" | "clarification" | "approval" | "blocked" | "failed" | "gate_timeout" | "emergency";
+            category: "decision" | "clarification" | "approval" | "blocked" | "failed" | "infra_error" | "gate_timeout" | "emergency";
             /** Created At */
             created_at: string;
             /** Delegation Id */

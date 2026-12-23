@@ -18,6 +18,7 @@ EscalationCategory = Literal[
     "approval",
     "blocked",
     "failed",
+    "infra_error",
     "gate_timeout",
     "emergency",
 ]
@@ -67,6 +68,30 @@ _HIGH_RISK_KEYWORDS: tuple[str, ...] = (
     "merge to main",
     "schema drop",
 )
+
+_INFRA_ERROR_KEYWORDS: tuple[str, ...] = (
+    "model_not_found",
+    "model not exist",
+    "budget_exhausted",
+    "budget exhausted",
+    "externaldriverunavailableerror",
+    "no external coding agent driver",
+    "provider_error",
+    "pi_error",
+    "unverified_claim_blocked",
+    "connection refused",
+    "rate limit",
+    "http 404",
+    "404:",
+    "502 bad gateway",
+    "503 service unavailable",
+)
+
+
+def is_infra_error_text(text: str) -> bool:
+    """Return True when ``text`` describes a platform/driver/budget infrastructure failure."""
+    lower = (text or "").lower()
+    return any(token in lower for token in _INFRA_ERROR_KEYWORDS)
 
 
 def _utcnow() -> datetime:
@@ -148,17 +173,23 @@ def classify_escalation_risk_and_category(
 
     if explicit_category is not None:
         category: EscalationCategory = explicit_category
+    elif pause_kind == "infra_error":
+        category = "infra_error"
     elif pause_kind == "approval" or gate in ("spec", "direction", "design", "plan"):
         category = "approval"
-    elif pause_kind == "blocked":
-        category = "blocked"
     elif pause_kind in ("requirement_selection", "plan_handoff"):
         category = "decision"
+    elif is_infra_error_text(question_summary):
+        return "infra_error", "low"
+    elif pause_kind == "blocked":
+        category = "blocked"
     else:
         category = "clarification"
 
     if category == "emergency":
         return "emergency", "high"
+    if category == "infra_error" and explicit_risk_tier is None:
+        return "infra_error", "low"
 
     if explicit_risk_tier is not None:
         risk_tier: EscalationRiskTier = explicit_risk_tier
@@ -240,6 +271,8 @@ def check_auto_resolve_allowed(
 
 def check_bounce_allowed(packet: EscalationPacket) -> tuple[bool, str | None]:
     """Deterministically gate whether Zeus may bounce an escalation back to Hermes."""
+    if packet.category == "infra_error":
+        return True, None
     if packet.status == "awaiting_user" or packet.scope == "user_inbox":
         return False, "awaiting_user_locked"
     if packet.category == "emergency":

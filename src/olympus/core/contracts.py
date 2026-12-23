@@ -1953,7 +1953,7 @@ class ProjectProvisionResult(StrictModel):
     already_registered: bool = False
 
 
-WorkerRole = Literal["builder", "explorer", "verifier"]
+WorkerRole = Literal["builder", "explorer", "verifier", "ops"]
 WorkerStatus = Literal[
     "queued",
     "running",
@@ -1999,10 +1999,14 @@ class WorkerSpec(StrictModel):
 
     @model_validator(mode="after")
     def _validate_shared_isolation_read_only(self) -> WorkerSpec:
-        if self.workspace_isolation == "shared" and not self.read_only:
+        if (
+            self.workspace_isolation == "shared"
+            and not self.read_only
+            and self.worker_role != "ops"
+        ):
             raise ValueError(
-                "workspace_isolation='shared' is only permitted when read_only=True; "
-                "writable workers must use 'worktree' isolation."
+                "workspace_isolation='shared' is only permitted when read_only=True "
+                "or worker_role='ops'; writable code workers must use 'worktree' isolation."
             )
         return self
 

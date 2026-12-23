@@ -442,6 +442,7 @@ export const EN: Record<string, string> = {
   "复制": "Copy",
   "已复制": "Copied",
   "复制代码": "Copy code",
+  "任务项": "Task item",
 };
 
 export const ZH: Record<string, string> = {};

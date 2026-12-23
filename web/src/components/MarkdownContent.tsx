@@ -9,6 +9,7 @@ import {
   useState,
   type ComponentProps,
   type ComponentPropsWithoutRef,
+  type CSSProperties,
   type ReactElement,
   type ReactNode,
 } from "react";
@@ -30,26 +31,46 @@ const REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
 
-const SAFE_RELATIVE_RE = /^(?:#|\/(?!\/)|\.\/|\.\.\/)/;
-const SAFE_PROTOCOL_RE = /^(?:https?:|mailto:)/i;
+const HTTP_URL_RE = /^https?:\/\/[^\s\\]/i;
+const MAILTO_URL_RE = /^mailto:[^\s]+$/i;
+const LEADING_UNSAFE_SLASH_RE = /^(?:\\|\/[\\/])/;
+const SCHEME_PREFIX_RE = /^[^/?#]*:/;
 const LANGUAGE_CLASS_RE = /\blanguage-([\w#+.-]+)/i;
 
 /**
- * Strip ASCII control characters and whitespace before checking URL protocol
- * so obfuscated schemes like `java\tscript:` cannot bypass the allowlist.
+ * Strip ASCII control characters before checking URL scheme/prefix so obfuscated
+ * schemes (`java\tscript:`, `https:\t//`) and backslash-relative URLs (`/\evil.com`)
+ * cannot bypass the allowlist or external-link isolation.
  */
 export function safeUrlTransform(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed) return "";
-  const normalized = trimmed.replace(/[\u0000-\u001f\u007f\s]+/g, "");
-  if (SAFE_RELATIVE_RE.test(normalized) || SAFE_PROTOCOL_RE.test(normalized)) {
-    return trimmed;
+  const cleaned = url.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+  if (!cleaned) return "";
+  if (HTTP_URL_RE.test(cleaned) || MAILTO_URL_RE.test(cleaned)) {
+    return cleaned;
   }
-  return "";
+  if (LEADING_UNSAFE_SLASH_RE.test(cleaned) || SCHEME_PREFIX_RE.test(cleaned)) {
+    return "";
+  }
+  return cleaned;
 }
 
 function isExternalHref(href: string): boolean {
-  return /^https?:\/\//i.test(href.trim());
+  return HTTP_URL_RE.test(href);
+}
+
+function safeImageSrc(src: string | undefined): string {
+  if (typeof src !== "string") return "";
+  const safe = safeUrlTransform(src);
+  if (!safe || MAILTO_URL_RE.test(safe)) return "";
+  return safe;
+}
+
+function pickTextAlign(style?: CSSProperties): CSSProperties | undefined {
+  const align = style?.textAlign;
+  if (align === "left" || align === "center" || align === "right") {
+    return { textAlign: align };
+  }
+  return undefined;
 }
 
 function extractNodeText(node: ReactNode): string {
@@ -191,7 +212,7 @@ function CodeBlock({
   );
 }
 
-function buildMarkdownComponents(compact: boolean): Components {
+function buildMarkdownComponents(compact: boolean, taskItemLabel: string): Components {
   return {
     h1({ children }) {
       return (
@@ -288,12 +309,14 @@ function buildMarkdownComponents(compact: boolean): Components {
         </ul>
       );
     },
-    ol({ children }) {
+    ol({ children, className, start }) {
+      const isTaskList = typeof className === "string" && className.includes("contains-task-list");
       return (
         <ol
+          start={start}
           className={cn(
-            "list-decimal pl-5 [&_ol]:my-1 [&_ul]:my-1",
             compact ? "my-1.5 space-y-0.5" : "my-2 space-y-1",
+            isTaskList ? "list-none pl-0.5" : "list-decimal pl-5 [&_ol]:my-1 [&_ul]:my-1",
           )}
         >
           {children}
@@ -321,7 +344,7 @@ function buildMarkdownComponents(compact: boolean): Components {
             checked={Boolean(props.checked)}
             readOnly
             disabled
-            aria-label={props["aria-label"] ?? "Task item"}
+            aria-label={props["aria-label"] ?? taskItemLabel}
             className="mr-2 inline-block size-3.5 align-[-2px] rounded border-border accent-primary opacity-90"
           />
         );
@@ -343,6 +366,23 @@ function buildMarkdownComponents(compact: boolean): Components {
         >
           {children}
         </a>
+      );
+    },
+    img({ src, alt, title }) {
+      const safeSrc = safeImageSrc(src);
+      if (!safeSrc) {
+        return alt ? (
+          <span className="text-xs text-muted-foreground">[{alt}]</span>
+        ) : null;
+      }
+      return (
+        <img
+          src={safeSrc}
+          alt={alt ?? ""}
+          title={title}
+          loading="lazy"
+          className="my-2 max-w-full rounded-lg border border-border/70"
+        />
       );
     },
     strong({ children }) {
@@ -412,13 +452,22 @@ function buildMarkdownComponents(compact: boolean): Components {
     tr({ children }) {
       return <tr className="transition-colors hover:bg-secondary/35">{children}</tr>;
     },
-    th({ children }) {
+    th({ children, style }) {
       return (
-        <th className="whitespace-nowrap px-3 py-2 font-semibold text-foreground">{children}</th>
+        <th
+          style={pickTextAlign(style)}
+          className="whitespace-nowrap px-3 py-2 font-semibold text-foreground"
+        >
+          {children}
+        </th>
       );
     },
-    td({ children }) {
-      return <td className="px-3 py-2 align-top text-foreground/90">{children}</td>;
+    td({ children, style }) {
+      return (
+        <td style={pickTextAlign(style)} className="px-3 py-2 align-top text-foreground/90">
+          {children}
+        </td>
+      );
     },
   };
 }
@@ -430,7 +479,12 @@ export const MarkdownContent = memo(function MarkdownContent({
   compact = false,
   className,
 }: MarkdownContentProps) {
-  const components = useMemo(() => buildMarkdownComponents(compact), [compact]);
+  const t = useT();
+  const taskItemLabel = t("任务项");
+  const components = useMemo(
+    () => buildMarkdownComponents(compact, taskItemLabel),
+    [compact, taskItemLabel],
+  );
 
   return (
     <div

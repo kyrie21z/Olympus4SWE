@@ -28,7 +28,7 @@ import olympus.web.acceptance as delivery_review
 from olympus.core.contracts import ApprovalTarget, DissentDispositionRecord, new_id, utc_now
 from olympus.core.control import RunControl, has_unfulfilled_revision
 from olympus.core.global_contracts import EscalationScope, EscalationStatus
-from olympus.core.global_store import resolve_olympus_home
+from olympus.core.global_store import open_sqlite_readonly, resolve_olympus_home
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.loader import load_workflow
 from olympus.harness.catalog import (
@@ -315,6 +315,16 @@ def default_workflow_matrix() -> dict[str, str]:
 
 
 
+@dataclass(frozen=True)
+class _ResolvedRunContext:
+    """Resolved store and filesystem roots for either a root or project-scoped run."""
+
+    store: RunStore
+    workspace_root: Path
+    artifacts_root: Path
+    is_root: bool
+
+
 class AriadneApp:
     """Pure-Python request dispatcher backing the Ariadne HTTP/SSE console."""
 
@@ -362,6 +372,7 @@ class AriadneApp:
         self._retry_locks: dict[str, threading.Lock] = {}
         self._deliberation_locks: dict[str, threading.Lock] = {}
         self._clone_locks: dict[str, threading.Lock] = {}
+        self._project_stores: dict[Path, RunStore] = {}
         self.default_workspace_id: str | None = None
         self.ensure_default_workspace()
 
@@ -784,31 +795,111 @@ class AriadneApp:
     def _workspace_for(self, run_id: str) -> Path:
         return self.supervisor.resolve_workspace(run_id)
 
+    def _project_store_for(self, db_path: Path) -> RunStore:
+        resolved = db_path.resolve()
+        with self._retry_guard:
+            cached = self._project_stores.get(resolved)
+            if cached is None:
+                cached = RunStore(resolved)
+                self._project_stores[resolved] = cached
+            return cached
+
+    def _resolve_run_context(self, run_id: str) -> _ResolvedRunContext:
+        """Locate ``run_id`` in the root store first, then across registered project DBs."""
+        try:
+            self.store.get_run(run_id)
+            return _ResolvedRunContext(
+                store=self.store,
+                workspace_root=self._workspace_for(run_id),
+                artifacts_root=self.artifacts_root,
+                is_root=True,
+            )
+        except NotFoundError:
+            pass
+
+        global_db = self.olympus_home / "global.db"
+        if not global_db.is_file():
+            raise NotFoundError(f"Run '{run_id}' not found")
+
+        try:
+            with open_sqlite_readonly(global_db) as conn:
+                rows = conn.execute(
+                    "SELECT state_dir, root_path FROM projects ORDER BY updated_at DESC"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise NotFoundError(f"Run '{run_id}' not found") from exc
+
+        root_db = self.store.db_path.resolve()
+        for row in rows:
+            state_dir_raw = str(row[0] or "").strip()
+            root_path_raw = str(row[1] or "").strip()
+            if not state_dir_raw:
+                continue
+            state_dir = Path(state_dir_raw).expanduser().resolve()
+            proj_db = state_dir / "olympus.db"
+            if proj_db == root_db or not proj_db.is_file():
+                continue
+            found = False
+            try:
+                with open_sqlite_readonly(proj_db) as pconn:
+                    hit = pconn.execute(
+                        "SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (run_id,)
+                    ).fetchone()
+                    found = hit is not None
+            except sqlite3.Error:
+                continue
+            if not found:
+                continue
+            proj_store = self._project_store_for(proj_db)
+            snap = proj_store.get_run(run_id)
+            raw_ws = str(snap.get("workspace_root") or root_path_raw or "").strip()
+            ws_root = (
+                Path(raw_ws).expanduser().resolve() if raw_ws else self.workspace_root
+            )
+            return _ResolvedRunContext(
+                store=proj_store,
+                workspace_root=ws_root,
+                artifacts_root=state_dir / "runs",
+                is_root=False,
+            )
+
+        raise NotFoundError(f"Run '{run_id}' not found")
+
     def _projection_payload(self, run_id: str) -> dict[str, Any]:
         """Build and validate one projection before it crosses the HTTP seam."""
+        ctx = self._resolve_run_context(run_id)
         proj = build_run_projection(
-            self.store,
-            self._workspace_for(run_id),
+            ctx.store,
+            ctx.workspace_root,
             run_id,
-            artifacts_root=self.artifacts_root,
-            supervised=self.supervisor.is_supervised(run_id),
+            artifacts_root=ctx.artifacts_root,
+            supervised=self.supervisor.is_supervised(run_id) if ctx.is_root else False,
         )
         return RunProjection.model_validate(proj).model_dump(mode="json", by_alias=True)
 
     def get_run_payload(self, run_id: str) -> dict[str, Any]:
-        proj = self._projection_payload(run_id)
-        if proj["status"] == "running":
+        ctx = self._resolve_run_context(run_id)
+        proj = build_run_projection(
+            ctx.store,
+            ctx.workspace_root,
+            run_id,
+            artifacts_root=ctx.artifacts_root,
+            supervised=self.supervisor.is_supervised(run_id) if ctx.is_root else False,
+        )
+        payload = RunProjection.model_validate(proj).model_dump(mode="json", by_alias=True)
+        if ctx.is_root and payload["status"] == "running":
             previews = self.supervisor.live_activity.snapshot(run_id)
-            for task in proj["dag"]["nodes"]:
+            for task in payload["dag"]["nodes"]:
                 entry = previews.get(task["task_id"])
                 if task["status"] == "running" and entry and entry["attempt"] == task["attempt"]:
                     task["live_progress"]["preview"] = entry["preview"]
-        return {"ok": True, "projection": proj}
+        return {"ok": True, "projection": payload}
 
     def get_events_payload(self, run_id: str, *, after_seq: int = 0) -> dict[str, Any]:
-        snap = self.store.get_run(run_id)
+        ctx = self._resolve_run_context(run_id)
+        snap = ctx.store.get_run(run_id)
         events = [
-            e.model_dump(mode="json") for e in self.store.list_events(run_id, after_seq=after_seq)
+            e.model_dump(mode="json") for e in ctx.store.list_events(run_id, after_seq=after_seq)
         ]
         return {
             "ok": True,
@@ -819,8 +910,9 @@ class AriadneApp:
         }
 
     def get_attempt_payload(self, run_id: str, task_id: str, attempt: int) -> dict[str, Any]:
-        plan = self.store.get_run(run_id)["plan"]
-        artifacts = read_recorded_attempt(self.artifacts_root / run_id, plan, task_id, attempt)
+        ctx = self._resolve_run_context(run_id)
+        plan = ctx.store.get_run(run_id)["plan"]
+        artifacts = read_recorded_attempt(ctx.artifacts_root / run_id, plan, task_id, attempt)
         if artifacts is None:
             raise NotFoundError("Recorded task attempt not found")
         return {"ok": True, "artifacts": artifacts}
@@ -1596,6 +1688,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         responses=read_responses,
     )
     def get_delivery_log(run_id: str, event_seq: str, position: str) -> Response:
+        ctx = service._resolve_run_context(run_id)
         projection = service.get_run_payload(run_id)["projection"]
         review = projection["delivery_acceptance"] or {}
         for row in review.get("criteria", []):
@@ -1605,7 +1698,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
                 and str(evidence["event_seq"]) == event_seq
                 and str(evidence["check_position"]) == position
             ):
-                log = delivery_review.read_delivery_log(service.artifacts_root / run_id, evidence)
+                log = delivery_review.read_delivery_log(ctx.artifacts_root / run_id, evidence)
                 if log is not None:
                     return Response(
                         content=log,
@@ -1639,9 +1732,10 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         v: int | None = None,
         sha: str | None = None,
     ) -> Response:
-        service.store.get_run(run_id)
+        ctx = service._resolve_run_context(run_id)
+        ctx.store.get_run(run_id)
         expected_sha = sha.strip().lower() if isinstance(sha, str) and sha.strip() else None
-        events = service.store.list_events(run_id)
+        events = ctx.store.list_events(run_id)
         if kind in ("report", "boot_log"):
             latest = next((e for e in reversed(events) if e.event_type == "product.verified"), None)
             hashes = latest.payload.get("evidence_hashes") if latest is not None else None
@@ -1653,8 +1747,8 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         if v is not None or kind == "screenshot":
             pv = delivery_review.latest_product_verification(
                 events,
-                service.artifacts_root / run_id,
-                artifacts_root=service.artifacts_root,
+                ctx.artifacts_root / run_id,
+                artifacts_root=ctx.artifacts_root,
             )
             if v is not None and (pv is None or pv["event_seq"] != v):
                 raise NotFoundError("Product verification artifact does not match requested event")
@@ -1667,9 +1761,9 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
                         raise NotFoundError("Product verification screenshot has changed")
                     expected_sha = recorded_sha
         artifact = delivery_review.read_product_artifact(
-            service.artifacts_root / run_id,
+            ctx.artifacts_root / run_id,
             kind,
-            artifacts_root=service.artifacts_root,
+            artifacts_root=ctx.artifacts_root,
             expected_sha256=expected_sha,
         )
         if artifact is None:

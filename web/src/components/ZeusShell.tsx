@@ -29,7 +29,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError } from "../api/client";
 import { useZeusStream } from "../api/useZeusStream";
@@ -59,6 +59,7 @@ import { usePreferences } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
 import { EscalationRulingCard } from "./EscalationRulingCard";
+import { MarkdownContent } from "./MarkdownContent";
 import { ModelSwitcherPopover } from "./ModelSwitcherPopover";
 import { NyxContextBoard } from "./NyxContextBoard";
 import { OlympusMark } from "./OlympusMark";
@@ -160,65 +161,6 @@ function formatChapterDate(iso: string | undefined): string {
   } catch {
     return iso.slice(0, 10);
   }
-}
-
-function renderInlineMarkdown(line: string): ReactNode[] {
-  const parts: ReactNode[] = [];
-  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
-  while ((match = tokenRe.exec(line)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(line.slice(lastIndex, match.index));
-    }
-    const token = match[0];
-    if (token.startsWith("**") && token.endsWith("**")) {
-      parts.push(
-        <strong key={key++} className="font-semibold text-foreground">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (token.startsWith("`") && token.endsWith("`")) {
-      parts.push(
-        <code
-          key={key++}
-          className="rounded border border-border/70 bg-secondary/70 px-1 py-0.5 font-mono text-[0.88em] text-foreground"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    }
-    lastIndex = match.index + token.length;
-  }
-  if (lastIndex < line.length) {
-    parts.push(line.slice(lastIndex));
-  }
-  return parts;
-}
-
-function renderAssistantMarkdown(content: string): ReactNode {
-  const lines = content.split("\n");
-  return (
-    <div className="flex flex-col gap-1.5">
-      {lines.map((line, idx) => {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          return <div key={idx} className="h-1" aria-hidden="true" />;
-        }
-        const bulletMatch = /^[-*]\s+(.*)$/.exec(trimmed);
-        if (bulletMatch) {
-          return (
-            <div key={idx} className="flex items-start gap-2 pl-1">
-              <span className="mt-2 size-1 shrink-0 rounded-full bg-primary/70" aria-hidden="true" />
-              <span className="min-w-0 flex-1">{renderInlineMarkdown(bulletMatch[1])}</span>
-            </div>
-          );
-        }
-        return <p key={idx}>{renderInlineMarkdown(line)}</p>;
-      })}
-    </div>
-  );
 }
 
 function chapterDisplayTitle(
@@ -1963,7 +1905,7 @@ export function ZeusShell({
                               data-message-id={msg.message_id}
                               data-role={msg.role}
                               className={cn(
-                                "flex flex-col gap-2 rounded-xl transition-shadow",
+                                "flex min-w-0 flex-col gap-2 rounded-xl transition-shadow",
                                 isHighlighted && "p-2 ring-2 ring-primary/50",
                               )}
                             >
@@ -1993,8 +1935,8 @@ export function ZeusShell({
                                 )}
                               </div>
 
-                              <div className="zeus-assistant-text pl-6 text-sm leading-relaxed break-words text-foreground">
-                                {renderAssistantMarkdown(msg.content)}
+                              <div className="zeus-assistant-text min-w-0 pl-6 text-sm leading-relaxed break-words text-foreground">
+                                <MarkdownContent content={msg.content} />
                               </div>
 
                               {msg.tool_calls && msg.tool_calls.length > 0 && (
@@ -2133,9 +2075,7 @@ export function ZeusShell({
                                   {(!dig.decisions || dig.decisions.length === 0) &&
                                     projectKeys.length === 0 &&
                                     (!dig.open_loops || dig.open_loops.length === 0) && (
-                                      <div className="whitespace-pre-wrap">
-                                        {dig.summary_markdown}
-                                      </div>
+                                      <MarkdownContent content={dig.summary_markdown} compact />
                                     )}
                                 </div>
                               )}

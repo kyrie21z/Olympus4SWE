@@ -27,3 +27,4 @@
 @import "./picker.css" layer(ariadne);
 @import "./workbench.css" layer(ariadne);
 @import "./responsive.css" layer(ariadne);
+@import "./markdown.css" layer(components);

@@ -1,0 +1,63 @@
+/*
+ * Syntax highlighting token bindings for MarkdownContent fenced code blocks.
+ * All colors come strictly from tokens.css so light/dark themes stay synchronized.
+ */
+
+.zeus-markdown .hljs-comment,
+.zeus-markdown .hljs-quote {
+  color: var(--syntax-comment);
+  font-style: italic;
+}
+
+.zeus-markdown .hljs-keyword,
+.zeus-markdown .hljs-selector-tag,
+.zeus-markdown .hljs-subst,
+.zeus-markdown .hljs-meta {
+  color: var(--syntax-keyword);
+}
+
+.zeus-markdown .hljs-string,
+.zeus-markdown .hljs-regexp,
+.zeus-markdown .hljs-doctag,
+.zeus-markdown .hljs-template-tag,
+.zeus-markdown .hljs-template-variable {
+  color: var(--syntax-string);
+}
+
+.zeus-markdown .hljs-number,
+.zeus-markdown .hljs-literal,
+.zeus-markdown .hljs-variable,
+.zeus-markdown .hljs-symbol,
+.zeus-markdown .hljs-bullet {
+  color: var(--syntax-number);
+}
+
+.zeus-markdown .hljs-title,
+.zeus-markdown .hljs-section,
+.zeus-markdown .hljs-selector-id,
+.zeus-markdown .hljs-selector-class {
+  color: var(--syntax-title);
+}
+
+.zeus-markdown .hljs-attr,
+.zeus-markdown .hljs-attribute,
+.zeus-markdown .hljs-property,
+.zeus-markdown .hljs-name,
+.zeus-markdown .hljs-tag {
+  color: var(--syntax-attr);
+}
+
+.zeus-markdown .hljs-built_in,
+.zeus-markdown .hljs-type,
+.zeus-markdown .hljs-class .hljs-title,
+.zeus-markdown .hljs-params {
+  color: var(--syntax-built-in);
+}
+
+.zeus-markdown .hljs-addition {
+  color: var(--syntax-addition);
+}
+
+.zeus-markdown .hljs-deletion {
+  color: var(--syntax-deletion);
+}

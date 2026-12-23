@@ -439,6 +439,9 @@ export const EN: Record<string, string> = {
   "主控 / 规划驱动（可选）": "Primary / Stage Driver (optional)",
   "继承默认：{spec}": "Inherits default: {spec}",
   "留空继承默认设置": "Leave blank to inherit defaults",
+  "复制": "Copy",
+  "已复制": "Copied",
+  "复制代码": "Copy code",
 };
 
 export const ZH: Record<string, string> = {};

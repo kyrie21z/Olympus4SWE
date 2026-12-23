@@ -244,6 +244,20 @@
   --code-bg: #18181b;
   --code-fg: #f4f4f5;
 
+  /* ── Markdown Fenced Code & Syntax Tokens (Light) ── */
+  --md-code-bg: #f6f6f8;
+  --md-code-header: #ededf1;
+  --md-code-fg: #18181b;
+  --syntax-comment: #6e7781;
+  --syntax-keyword: #9a3412;
+  --syntax-string: #0f766e;
+  --syntax-number: #1d4ed8;
+  --syntax-title: #6d28d9;
+  --syntax-attr: #b45309;
+  --syntax-built-in: #0369a1;
+  --syntax-addition: #15803d;
+  --syntax-deletion: #b91c1c;
+
   --scrollbar-thumb: var(--app-scrollbar-thumb);
   --scrollbar-track: transparent;
 
@@ -390,6 +404,20 @@
   --live-soft: rgba(96, 165, 250, 0.15);
   --code-bg: #050507;
   --code-fg: #e4e4e7;
+
+  /* ── Markdown Fenced Code & Syntax Tokens (Dark) ── */
+  --md-code-bg: #121216;
+  --md-code-header: #18181d;
+  --md-code-fg: #e4e4e7;
+  --syntax-comment: #71717a;
+  --syntax-keyword: #f59e0b;
+  --syntax-string: #34d399;
+  --syntax-number: #60a5fa;
+  --syntax-title: #c084fc;
+  --syntax-attr: #fbbf24;
+  --syntax-built-in: #38bdf8;
+  --syntax-addition: #4ade80;
+  --syntax-deletion: #f87171;
 
   --scrollbar-thumb: var(--app-scrollbar-thumb);
   --scrollbar-track: transparent;

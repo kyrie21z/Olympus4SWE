@@ -188,8 +188,8 @@ def classify_escalation_risk_and_category(
 
     if category == "emergency":
         return "emergency", "high"
-    if category == "infra_error" and explicit_risk_tier is None:
-        return "infra_error", "low"
+    if category == "infra_error":
+        return "infra_error", explicit_risk_tier or "low"
 
     if explicit_risk_tier is not None:
         risk_tier: EscalationRiskTier = explicit_risk_tier
@@ -271,10 +271,10 @@ def check_auto_resolve_allowed(
 
 def check_bounce_allowed(packet: EscalationPacket) -> tuple[bool, str | None]:
     """Deterministically gate whether Zeus may bounce an escalation back to Hermes."""
-    if packet.category == "infra_error":
-        return True, None
     if packet.status == "awaiting_user" or packet.scope == "user_inbox":
         return False, "awaiting_user_locked"
+    if packet.category == "infra_error":
+        return True, None
     if packet.category == "emergency":
         return False, "emergency_bypass_to_user"
     if packet.risk_tier == "high":

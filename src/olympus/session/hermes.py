@@ -3442,13 +3442,19 @@ _ACTION_HERMES_TOOLS: frozenset[str] = frozenset(
         "run_independent_verification",
     }
 )
+_STATUS_RECEIPT_HERMES_TOOLS: frozenset[str] = frozenset(
+    {
+        "check_workers",
+        "get_run_receipt",
+    }
+)
 
 _UNVERIFIED_CLAIM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "git_commit_claim",
         re.compile(
             r"(?:已提交|提交完成|committed\s+(?:changes|to)|"
-            r"\bcommit\s+[`'\"]?[0-9a-f]{7,40}[`'\"]?)",
+            r"(?:created|made|pushed|创建了|生成了|已生成)\s+commit\s+[`'\"]?[0-9a-f]{7,40}[`'\"]?)",
             re.IGNORECASE,
         ),
     ),
@@ -3456,7 +3462,7 @@ _UNVERIFIED_CLAIM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "service_started_claim",
         re.compile(
             r"(?:服务已启动|server\s+(?:is\s+)?(?:started|running|listening)|"
-            r"\bPID\s*[:：=]?\s*[`'\"]?\d{2,}[`'\"]?|"
+            r"(?:已启动|启动了|started|launched|listening)[^\n]{0,40}\bPID\s*[:：=]?\s*[`'\"]?\d{2,}[`'\"]?|"
             r"https?://(?:localhost|127\.0\.0\.1):\d+[^\n]{0,40}(?:已启动|running|200\s*OK))",
             re.IGNORECASE,
         ),
@@ -3471,6 +3477,32 @@ _UNVERIFIED_CLAIM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_NEGATION_CLAUSE_RE = re.compile(
+    r"(?:\b(?:not|no|never|haven't|hasn't|didn't|wasn't|weren't|without)\b|"
+    r"未(?:执行|提交|启动|派发)|尚未|没有(?:执行|提交|启动|派发)|并未|并未执行)",
+    re.IGNORECASE,
+)
+
+
+def _clause_around(text: str, start: int, end: int) -> str:
+    """Return the single line/sentence clause containing ``[start, end)``."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    line = text[line_start:line_end]
+    rel_start = start - line_start
+    rel_end = end - line_start
+    left = max(
+        (line.rfind(sep, 0, rel_start) for sep in (". ", "。", ";", "；", "!", "！")),
+        default=-1,
+    )
+    right_candidates = [
+        pos for sep in (". ", "。", ";", "；", "!", "！") if (pos := line.find(sep, rel_end)) != -1
+    ]
+    right = min(right_candidates) if right_candidates else len(line)
+    return line[left + 1 : right]
+
 
 def _detect_unverified_action_claims(
     reply_text: str,
@@ -3481,16 +3513,21 @@ def _detect_unverified_action_claims(
     """Return violated claim tags when Hermes asserts side effects with zero action execution."""
     if dispatched_runs:
         return []
-    executed_action = any(
-        str(entry.get("tool") or "") in _ACTION_HERMES_TOOLS and bool(entry.get("ok"))
+    executed_or_inspected = any(
+        str(entry.get("tool") or "") in (_ACTION_HERMES_TOOLS | _STATUS_RECEIPT_HERMES_TOOLS)
+        and bool(entry.get("ok"))
         for entry in tool_trace
     )
-    if executed_action:
+    if executed_or_inspected:
         return []
     hits: list[str] = []
     for label, pattern in _UNVERIFIED_CLAIM_PATTERNS:
-        if pattern.search(reply_text):
+        for match in pattern.finditer(reply_text):
+            clause = _clause_around(reply_text, match.start(), match.end())
+            if _NEGATION_CLAUSE_RE.search(clause):
+                continue
             hits.append(label)
+            break
     return hits
 
 
@@ -3758,6 +3795,7 @@ def extract_hermes_escalation_draft(
             "approval",
             "blocked",
             "failed",
+            "infra_error",
             "gate_timeout",
             "emergency",
         }

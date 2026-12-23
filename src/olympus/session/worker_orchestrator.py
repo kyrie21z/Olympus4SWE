@@ -301,28 +301,44 @@ class WorkerOrchestrator:
         )
         return root / worker_id
 
-    def _find_persisted_run_id(self, thread_id: str) -> str | None:
-        existing_workers = self.store.list_hermes_workers(thread_id=thread_id, limit=1)
-        if existing_workers:
-            candidate = existing_workers[0].run_id
-            try:
-                self.store.get_run(candidate)
-                return candidate
-            except Exception:  # noqa: BLE001
-                pass
+    def _list_persisted_run_ids(self, thread_id: str) -> list[str]:
+        """Return all persisted backing ``hermes_orchestrator`` run IDs in chronological order."""
         expected_title = f"Hermes orchestration ({thread_id})"
+        ordered: list[str] = []
+        seen: set[str] = set()
         try:
             runs = self.store.list_runs(limit=100, workspace_root=self.workspace_root)
         except Exception:  # noqa: BLE001
-            return None
-        for row in runs:
+            runs = []
+        # list_runs returns newest-first; reverse so event replay runs oldest -> newest.
+        for row in reversed(runs):
             if (
                 row.get("workflow_name") == "hermes_orchestrator"
                 and row.get("title") == expected_title
                 and row.get("run_id")
             ):
-                return str(row["run_id"])
-        return None
+                rid = str(row["run_id"])
+                if rid not in seen:
+                    seen.add(rid)
+                    ordered.append(rid)
+        try:
+            existing_workers = self.store.list_hermes_workers(thread_id=thread_id, limit=200)
+        except Exception:  # noqa: BLE001
+            existing_workers = []
+        for worker in reversed(existing_workers):
+            rid = worker.run_id
+            if rid and rid not in seen:
+                try:
+                    self.store.get_run(rid)
+                except Exception:  # noqa: BLE001
+                    continue
+                seen.add(rid)
+                ordered.append(rid)
+        return ordered
+
+    def _find_persisted_run_id(self, thread_id: str) -> str | None:
+        persisted = self._list_persisted_run_ids(thread_id)
+        return persisted[-1] if persisted else None
 
     def _ensure_backing_run(self, thread_id: str) -> str:
         with self._lock:
@@ -535,7 +551,7 @@ class WorkerOrchestrator:
         # Lock hierarchy invariant: ALWAYS acquire _promotion_lock before _lock.
         promo_guard = (
             self._promotion_lock
-            if spec.workspace_isolation == "worktree"
+            if (spec.workspace_isolation == "worktree" or not spec.read_only)
             else nullcontext()
         )
         with promo_guard, self._lock:
@@ -573,11 +589,10 @@ class WorkerOrchestrator:
             # Pre-flight holdout isolation & integrity check BEFORE reserving budget,
             # creating a git worktree, or writing a 'running' record (zero leak on fail-closed).
             masked_host_paths: list[str] = []
-            strip_olympus_home = False
+            strip_olympus_home = spec.worker_role != "verifier"
             frozen_spec: AcceptanceSpec | None = None
             pre_flight_vault_hash: str | None = None
             if spec.worker_role not in ("verifier", "ops"):
-                strip_olympus_home = True
                 if spec.acceptance_spec_hash:
                     frozen_spec = self._resolve_acceptance_spec(
                         thread_id, spec.acceptance_spec_hash
@@ -1363,36 +1378,42 @@ class WorkerOrchestrator:
         with self._lock:
             if thread_id in self._hydrated_threads:
                 return
-            run_id = self._thread_runs.get(thread_id) or self._find_persisted_run_id(thread_id)
-            if run_id is None:
+            run_ids = self._list_persisted_run_ids(thread_id)
+            active_run = self._thread_runs.get(thread_id)
+            if active_run and active_run not in run_ids:
+                run_ids.append(active_run)
+            if not run_ids:
                 self._hydrated_threads.add(thread_id)
                 return
-            self._thread_runs[thread_id] = run_id
-            events = self.store.list_events(run_id)
             max_round = self._thread_verification_rounds.get(thread_id, 0)
             extra_total = 0
             latest_spec_hash: str | None = None
-            for evt in events:
-                payload = evt.payload if isinstance(evt.payload, Mapping) else {}
-                ev_type = evt.event_type
-                if ev_type == VERIFICATION_EVENT_SPEC_FROZEN:
-                    spec_hash = payload.get("spec_hash")
-                    if isinstance(spec_hash, str) and spec_hash.strip():
-                        latest_spec_hash = spec_hash.strip()
-                elif ev_type in (
-                    VERIFICATION_EVENT_ROUND_STARTED,
-                    VERIFICATION_EVENT_ROUND_COMPLETED,
-                ):
-                    rnd = int(payload.get("round", 0) or 0)
-                    if rnd > max_round:
-                        max_round = rnd
-                elif ev_type == VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED:
-                    extra_total += int(payload.get("extra_rounds", 0) or 0)
-                elif ev_type == "hermes.worker_vault_baseline":
-                    wid = payload.get("worker_id")
-                    vhash = payload.get("vault_manifest_hash")
-                    if isinstance(wid, str) and isinstance(vhash, str) and wid and vhash:
-                        self._worker_vault_baselines.setdefault(wid, vhash)
+            for run_id in run_ids:
+                try:
+                    events = self.store.list_events(run_id)
+                except Exception:  # noqa: BLE001
+                    continue
+                for evt in events:
+                    payload = evt.payload if isinstance(evt.payload, Mapping) else {}
+                    ev_type = evt.event_type
+                    if ev_type == VERIFICATION_EVENT_SPEC_FROZEN:
+                        spec_hash = payload.get("spec_hash")
+                        if isinstance(spec_hash, str) and spec_hash.strip():
+                            latest_spec_hash = spec_hash.strip()
+                    elif ev_type in (
+                        VERIFICATION_EVENT_ROUND_STARTED,
+                        VERIFICATION_EVENT_ROUND_COMPLETED,
+                    ):
+                        rnd = int(payload.get("round", 0) or 0)
+                        if rnd > max_round:
+                            max_round = rnd
+                    elif ev_type == VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED:
+                        extra_total += int(payload.get("extra_rounds", 0) or 0)
+                    elif ev_type == "hermes.worker_vault_baseline":
+                        wid = payload.get("worker_id")
+                        vhash = payload.get("vault_manifest_hash")
+                        if isinstance(wid, str) and isinstance(vhash, str) and wid and vhash:
+                            self._worker_vault_baselines.setdefault(wid, vhash)
 
             if max_round > 0:
                 self._thread_verification_rounds[thread_id] = max_round

@@ -246,12 +246,29 @@ _INTERNAL_ID_INLINE_RE = re.compile(
 )
 
 
+_ESCALATION_CARD_HEADER_RE = re.compile(r"\[Escalation\s+esc-[a-z0-9]{6,}\]", re.IGNORECASE)
+
+
 def _sanitize_user_facing_ids(text: str) -> str:
-    """Strip leaked internal control-plane IDs from user-facing Zeus prose."""
+    """Strip leaked internal control-plane IDs from user-facing Zeus prose.
+
+    Preserves explicit system ``[Escalation esc-...]`` card headers emitted by
+    ``format_symmetric_user_card``.
+    """
     if not text:
         return text
-    cleaned = _INTERNAL_ID_PAREN_RE.sub("", text)
+    preserved: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(preserved)
+        preserved.append(match.group(0))
+        return f"__OLYMPUS_ESC_HDR_{idx}__"
+
+    working = _ESCALATION_CARD_HEADER_RE.sub(_stash, text)
+    cleaned = _INTERNAL_ID_PAREN_RE.sub("", working)
     cleaned = _INTERNAL_ID_INLINE_RE.sub("", cleaned)
+    for idx, original in enumerate(preserved):
+        cleaned = cleaned.replace(f"__OLYMPUS_ESC_HDR_{idx}__", original)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\s+([,.;:，。；：])", r"\1", cleaned)
     return cleaned.strip()
@@ -815,17 +832,19 @@ def build_default_escalation_resume_bridge(
                     refreshed_run_snap["hermes_evidence"] = merged_ev[:5]
                     next_esc = refreshed_run_snap
             run_ids = [run.run_id for run in turn.dispatched_runs]
-            resumed_status: DelegationStatus = (
-                "awaiting_human"
-                if next_esc is not None
-                else (
-                    aggregate_delegation_status(
-                        [r.status for r in turn.dispatched_runs], fallback="dispatched"
-                    )
-                    if run_ids
-                    else "completed"
+            resumed_status: DelegationStatus
+            if next_esc is not None:
+                resumed_status = "awaiting_human"
+            elif turn.stop_reason == "unverified_claim_blocked" or turn.stop_reason.startswith(
+                "provider_error"
+            ):
+                resumed_status = "failed"
+            elif run_ids:
+                resumed_status = aggregate_delegation_status(
+                    [r.status for r in turn.dispatched_runs], fallback="dispatched"
                 )
-            )
+            else:
+                resumed_status = "completed"
             return ZeusEscalationResumeResult(
                 outcome="applied",
                 status=resumed_status,
@@ -2969,6 +2988,7 @@ class ZeusService:
             "approval",
             "blocked",
             "failed",
+            "infra_error",
             "gate_timeout",
             "emergency",
         }
@@ -3021,7 +3041,7 @@ class ZeusService:
             ).encode()
             artifact_hash = hashlib.sha256(hash_src).hexdigest()[:16]
 
-        force_user = (
+        force_user = category != "infra_error" and (
             category == "emergency"
             or risk_tier == "high"
             or round_index >= MAX_ESCALATION_ROUNDS

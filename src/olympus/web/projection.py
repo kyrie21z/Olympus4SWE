@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -2482,7 +2484,7 @@ def _resolve_workspace_meta(
         if workspace is None:
             workspace = store.get_workspace(workspace_id)
         if workspace is not None:
-            return workspace_id, str(workspace["name"])
+            return str(workspace["workspace_id"]), str(workspace["name"])
     root = snap.get("workspace_root")
     if isinstance(root, str) and root.strip():
         canonical = store.canonical_root(root)
@@ -2569,6 +2571,108 @@ def aggregate_pantheon(runs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     return seats
 
 
+@dataclass(frozen=True)
+class FederatedWorkspaceIndex:
+    """Canonical workspace directory merged across root and federated project stores."""
+
+    workspaces: tuple[dict[str, Any], ...]
+    by_id: dict[str, dict[str, Any]]
+    by_root: dict[str, dict[str, Any]]
+    aliases_by_canonical_id: dict[str, frozenset[str]]
+
+
+def build_federated_workspace_index(
+    stores: Sequence[RunStore],
+    *,
+    fallback_workspaces: Sequence[Mapping[str, Any]] = (),
+) -> FederatedWorkspaceIndex:
+    """Merge workspaces across stores by canonical ``root_path`` (earlier store wins)."""
+    canonical_list: list[dict[str, Any]] = []
+    by_root: dict[str, dict[str, Any]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    aliases: dict[str, set[str]] = {}
+
+    def _ingest(item: Mapping[str, Any]) -> None:
+        ws_id = str(item.get("workspace_id") or "").strip()
+        raw_root = str(item.get("root_path") or "").strip()
+        if not ws_id or not raw_root:
+            return
+        canonical_root = RunStore.canonical_root(raw_root)
+        existing = by_root.get(canonical_root)
+        if existing is None:
+            if ws_id in by_id:
+                return
+            entry: dict[str, Any] = {
+                "workspace_id": ws_id,
+                "name": str(item.get("name") or Path(canonical_root).name or "workspace"),
+                "root_path": canonical_root,
+                "is_git_repo": bool(item.get("is_git_repo", False)),
+                "default_branch": item.get("default_branch"),
+                "created_at": str(item.get("created_at") or ""),
+                "updated_at": str(item.get("updated_at") or ""),
+            }
+            canonical_list.append(entry)
+            by_root[canonical_root] = entry
+            by_id[ws_id] = entry
+            aliases[ws_id] = {ws_id}
+            return
+        canonical_id = str(existing["workspace_id"])
+        by_id.setdefault(ws_id, existing)
+        aliases[canonical_id].add(ws_id)
+
+    for idx, current_store in enumerate(stores):
+        try:
+            workspace_rows = current_store.list_workspaces()
+        except sqlite3.Error:
+            if idx == 0:
+                raise
+            continue
+        for item in workspace_rows:
+            _ingest(item)
+
+    for fallback_item in fallback_workspaces:
+        _ingest(fallback_item)
+
+    return FederatedWorkspaceIndex(
+        workspaces=tuple(canonical_list),
+        by_id=by_id,
+        by_root=by_root,
+        aliases_by_canonical_id={k: frozenset(v) for k, v in aliases.items()},
+    )
+
+
+def _iso_sort_timestamp(value: Any) -> float:
+    if not isinstance(value, str) or not value.strip():
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _row_matches_workspace_filter(
+    row: Mapping[str, Any],
+    *,
+    requested_workspace_id: str,
+    target_workspace: Mapping[str, Any] | None,
+    accepted_ids: frozenset[str],
+) -> bool:
+    row_ws_id = row.get("workspace_id")
+    if isinstance(row_ws_id, str) and row_ws_id:
+        if target_workspace is None:
+            return row_ws_id == requested_workspace_id
+        return row_ws_id in accepted_ids
+    if target_workspace is None:
+        return False
+    row_root = row.get("workspace_root")
+    if not isinstance(row_root, str) or not row_root.strip():
+        return False
+    return RunStore.canonical_root(row_root) == str(target_workspace["root_path"])
+
+
 def build_board_payload(
     store: RunStore,
     *,
@@ -2578,30 +2682,82 @@ def build_board_payload(
     task_type: str | None = None,
     ball_holder: str | None = None,
     include_archived: bool = False,
+    extra_stores: Sequence[RunStore] = (),
+    fallback_workspaces: Sequence[Mapping[str, Any]] = (),
+    workspace_index: FederatedWorkspaceIndex | None = None,
 ) -> dict[str, Any]:
-    workspace_list = store.list_workspaces()
-    workspaces = {str(item["workspace_id"]): item for item in workspace_list}
-    workspaces_by_root = {str(item["root_path"]): item for item in workspace_list}
-    rows = store.list_runs(
-        limit=None,
-        workspace_id=workspace_id,
-        workspace_mode=workspace_mode,
-        task_type=task_type,
-        include_archived=include_archived,
+    all_stores: tuple[RunStore, ...] = (store, *extra_stores)
+    ws_index = (
+        workspace_index
+        if workspace_index is not None
+        else build_federated_workspace_index(
+            all_stores, fallback_workspaces=fallback_workspaces
+        )
     )
-    summaries: list[dict[str, Any]] = []
-    for row in rows:
+    target_ws = ws_index.by_id.get(workspace_id) if workspace_id is not None else None
+    accepted_ids: frozenset[str] = (
+        ws_index.aliases_by_canonical_id.get(str(target_ws["workspace_id"]), frozenset())
+        if target_ws is not None
+        else frozenset()
+    )
+    active_workspace_id = (
+        str(target_ws["workspace_id"]) if target_ws is not None else workspace_id
+    )
+
+    seen_run_ids: set[str] = set()
+    ordered_entries: list[tuple[int, int, dict[str, Any]]] = []
+    for store_idx, current_store in enumerate(all_stores):
         try:
-            summaries.append(
-                build_run_summary(
-                    store,
-                    str(row["run_id"]),
-                    workspaces=workspaces,
-                    workspaces_by_root=workspaces_by_root,
-                )
+            rows = current_store.list_runs(
+                limit=None,
+                workspace_id=workspace_id if len(all_stores) == 1 and target_ws is None else None,
+                workspace_mode=workspace_mode,
+                task_type=task_type,
+                include_archived=include_archived,
             )
-        except NotFoundError:
+        except sqlite3.Error:
+            if store_idx == 0:
+                raise
             continue
+        for row_idx, row in enumerate(rows):
+            run_id = str(row["run_id"])
+            if run_id in seen_run_ids:
+                continue
+            seen_run_ids.add(run_id)
+            if workspace_id is not None and not _row_matches_workspace_filter(
+                row,
+                requested_workspace_id=workspace_id,
+                target_workspace=target_ws,
+                accepted_ids=accepted_ids,
+            ):
+                continue
+            try:
+                summary = build_run_summary(
+                    current_store,
+                    run_id,
+                    workspaces=ws_index.by_id,
+                    workspaces_by_root=ws_index.by_root,
+                )
+            except NotFoundError:
+                continue
+            except sqlite3.Error:
+                if store_idx == 0:
+                    raise
+                continue
+            ordered_entries.append((store_idx, row_idx, summary))
+
+    if len(all_stores) > 1:
+        ordered_entries.sort(
+            key=lambda item: (
+                _iso_sort_timestamp(item[2].get("updated_at")),
+                _iso_sort_timestamp(item[2].get("created_at")),
+                -item[0],
+                -item[1],
+            ),
+            reverse=True,
+        )
+
+    summaries = [item[2] for item in ordered_entries]
     pending_ruling_total = sum(
         1 for summary in summaries if summary["ball_holder"] == "human"
     )
@@ -2625,20 +2781,42 @@ def build_board_payload(
         "default_run_id": runs[0]["run_id"] if runs else None,
         "pantheon": aggregate_pantheon(summaries),
         "pending_ruling_total": pending_ruling_total,
-        "active_workspace_id": workspace_id,
+        "active_workspace_id": active_workspace_id,
     }
 
 
-def build_workspace_counts(store: RunStore) -> dict[str, dict[str, int]]:
-    """Count active/waiting Oracles per registered workspace via the same classifier."""
+def build_workspace_counts(
+    store: RunStore,
+    *,
+    extra_stores: Sequence[RunStore] = (),
+    fallback_workspaces: Sequence[Mapping[str, Any]] = (),
+    workspace_index: FederatedWorkspaceIndex | None = None,
+) -> dict[str, dict[str, int]]:
+    """Count active/waiting Oracles per canonical workspace via the same classifier."""
+    all_stores: tuple[RunStore, ...] = (store, *extra_stores)
+    ws_index = (
+        workspace_index
+        if workspace_index is not None
+        else build_federated_workspace_index(
+            all_stores, fallback_workspaces=fallback_workspaces
+        )
+    )
     counts = {
         str(workspace["workspace_id"]): {
             "active_oracle_count": 0,
             "pending_ruling_count": 0,
         }
-        for workspace in store.list_workspaces()
+        for workspace in ws_index.workspaces
     }
-    for run in build_board_payload(store, limit=None, include_archived=False)["runs"]:
+    board = build_board_payload(
+        store,
+        limit=None,
+        include_archived=False,
+        extra_stores=extra_stores,
+        fallback_workspaces=fallback_workspaces,
+        workspace_index=ws_index,
+    )
+    for run in board["runs"]:
         workspace_id = run["workspace_id"]
         if not isinstance(workspace_id, str) or workspace_id not in counts:
             continue

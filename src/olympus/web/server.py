@@ -39,7 +39,9 @@ from olympus.harness.catalog import (
 from olympus.stages.align import has_pending_resynthesis
 from olympus.web.demos import list_benchmark_presets, materialize_benchmark_demo, seed_demo_runs
 from olympus.web.projection import (
+    FederatedWorkspaceIndex,
     build_board_payload,
+    build_federated_workspace_index,
     build_run_projection,
     build_workspace_counts,
     read_recorded_attempt,
@@ -325,6 +327,86 @@ class _ResolvedRunContext:
     is_root: bool
 
 
+@dataclass(frozen=True)
+class _FederatedProjectSource:
+    """Discovered project-scoped ``olympus.db`` eligible for read federation."""
+
+    db_path: Path
+    state_dir: Path
+    project_root: str | None = None
+    fallback_workspace: dict[str, Any] | None = None
+
+
+def _probe_readonly_board_state(db_path: Path) -> tuple[tuple[Any, ...], tuple[str, ...]]:
+    """Read lightweight board fingerprint and active worktree paths without write locks."""
+    try:
+        with contextlib.closing(open_sqlite_readonly(db_path)) as conn:
+            run_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(MAX(rowid), 0) AS max_rowid,
+                       COALESCE(SUM(state_revision), 0) AS rev_sum,
+                       COALESCE(MAX(updated_at), '') AS max_updated
+                FROM runs
+                """
+            ).fetchone()
+            ev_row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rowid FROM events"
+            ).fetchone()
+            ap_row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(rowid), 0) AS max_rowid FROM approvals"
+            ).fetchone()
+            ws_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(MAX(rowid), 0) AS max_rowid,
+                       COALESCE(MAX(updated_at), '') AS max_updated
+                FROM workspaces
+                """
+            ).fetchone()
+            plan_rows = conn.execute(
+                "SELECT plan_json FROM runs WHERE status != 'cancelled' AND plan_json IS NOT NULL"
+            ).fetchall()
+    except sqlite3.Error:
+        try:
+            st = db_path.stat()
+            return (("stat", st.st_mtime_ns, st.st_size), ())
+        except OSError:
+            return (("missing",), ())
+
+    worktrees: list[str] = []
+    seen_wt: set[str] = set()
+    for plan_row in plan_rows:
+        try:
+            data = json.loads(plan_row["plan_json"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for task in data.get("tasks") or ():
+            if not isinstance(task, dict):
+                continue
+            raw = task.get("worktree_path")
+            if isinstance(raw, str) and raw.strip() and raw not in seen_wt:
+                seen_wt.add(raw)
+                worktrees.append(raw)
+
+    fingerprint = (
+        int(run_row["cnt"]),
+        int(run_row["max_rowid"]),
+        int(run_row["rev_sum"]),
+        str(run_row["max_updated"]),
+        int(ev_row["cnt"]),
+        int(ev_row["max_rowid"]),
+        int(ap_row["cnt"]),
+        int(ap_row["max_rowid"]),
+        int(ws_row["cnt"]),
+        int(ws_row["max_rowid"]),
+        str(ws_row["max_updated"]),
+    )
+    return fingerprint, tuple(worktrees)
+
+
 class AriadneApp:
     """Pure-Python request dispatcher backing the Ariadne HTTP/SSE console."""
 
@@ -401,10 +483,20 @@ class AriadneApp:
         return workspace
 
     def list_workspaces_payload(self) -> dict[str, Any]:
-        counts = build_workspace_counts(self.store)
+        extra_stores, fallback_workspaces = self._federated_store_inputs()
+        ws_index = build_federated_workspace_index(
+            (self.store, *extra_stores),
+            fallback_workspaces=fallback_workspaces,
+        )
+        counts = build_workspace_counts(
+            self.store,
+            extra_stores=extra_stores,
+            fallback_workspaces=fallback_workspaces,
+            workspace_index=ws_index,
+        )
         workspaces = [
             {**workspace, **counts.get(str(workspace["workspace_id"]), {})}
-            for workspace in self.store.list_workspaces()
+            for workspace in ws_index.workspaces
         ]
         return {"ok": True, "workspaces": workspaces}
 
@@ -652,11 +744,22 @@ class AriadneApp:
         workspace_source: Literal["explicit", "server_default", "none"] = "none"
         if workspace_id:
             workspace = self.store.get_workspace(workspace_id)
-            if workspace is None:
-                raise ValueError(f"Unknown workspace_id: {workspace_id}")
-            bound_id = str(workspace["workspace_id"])
-            target = Path(str(workspace["root_path"]))
-            workspace_source = "explicit"
+            if workspace is not None:
+                bound_id = str(workspace["workspace_id"])
+                target = Path(str(workspace["root_path"]))
+                workspace_source = "explicit"
+            else:
+                fed_workspace = self._federated_workspace_index().by_id.get(workspace_id)
+                if fed_workspace is None:
+                    raise ValueError(f"Unknown workspace_id: {workspace_id}")
+                target = Path(str(fed_workspace["root_path"]))
+                existing_root_ws = self.store.get_workspace_by_root(target)
+                bound_id = (
+                    str(existing_root_ws["workspace_id"])
+                    if existing_root_ws is not None
+                    else None
+                )
+                workspace_source = "explicit"
         if workspace_root:
             candidate = _expand_user_path(workspace_root).resolve()
             if target is not None and target.resolve() != candidate:
@@ -770,6 +873,7 @@ class AriadneApp:
         ball_holder: str | None = None,
         include_archived: bool = False,
     ) -> dict[str, Any]:
+        extra_stores, fallback_workspaces = self._federated_store_inputs()
         return build_board_payload(
             self.store,
             limit=limit,
@@ -778,6 +882,8 @@ class AriadneApp:
             task_type=task_type,
             ball_holder=ball_holder,
             include_archived=include_archived,
+            extra_stores=extra_stores,
+            fallback_workspaces=fallback_workspaces,
         )
 
     def validated_board_payload(self, *, workspace_id: str | None = None) -> dict[str, Any]:
@@ -786,11 +892,36 @@ class AriadneApp:
         return RunListResponse.model_validate(payload).model_dump(mode="json")
 
     def board_change_token(self, *, workspace_id: str | None = None) -> tuple[Any, ...]:
-        """Combine SQLite board state with active worktree Git HEAD states for SSE polling."""
+        """Combine root + federated SQLite board state with active worktree Git HEAD states."""
+        projects = self._discover_federated_projects()
+        worktree_paths: list[str] = list(self.store.active_worktree_paths())
+        seen_wt = set(worktree_paths)
+        project_fingerprints: list[tuple[Any, ...]] = []
+        for src in sorted(projects, key=lambda item: str(item.db_path)):
+            fp, proj_wts = _probe_readonly_board_state(src.db_path)
+            fallback = src.fallback_workspace
+            meta_sig = (
+                (
+                    str(fallback.get("workspace_id") or ""),
+                    str(fallback.get("name") or ""),
+                    str(fallback.get("root_path") or ""),
+                )
+                if fallback is not None
+                else None
+            )
+            project_fingerprints.append((str(src.db_path), meta_sig, fp))
+            for wt in proj_wts:
+                if wt not in seen_wt:
+                    seen_wt.add(wt)
+                    worktree_paths.append(wt)
         head_states = tuple(
-            (wt, _read_git_head_state(wt)) for wt in self.store.active_worktree_paths()
+            (wt, _read_git_head_state(wt)) for wt in sorted(worktree_paths)
         )
-        return (self.store.board_fingerprint(workspace_id=workspace_id), head_states)
+        return (
+            self.store.board_fingerprint(workspace_id=workspace_id),
+            tuple(project_fingerprints),
+            head_states,
+        )
 
     def _workspace_for(self, run_id: str) -> Path:
         return self.supervisor.resolve_workspace(run_id)
@@ -804,8 +935,100 @@ class AriadneApp:
                 self._project_stores[resolved] = cached
             return cached
 
+    def _discover_federated_projects(self) -> tuple[_FederatedProjectSource, ...]:
+        """Discover existing project-scoped ``olympus.db`` files without creating any files."""
+        root_db = self.store.db_path.resolve()
+        seen_dbs: set[Path] = {root_db}
+        sources: list[_FederatedProjectSource] = []
+
+        global_db = self.olympus_home / "global.db"
+        if global_db.is_file():
+            try:
+                with contextlib.closing(open_sqlite_readonly(global_db)) as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT project_id, name, root_path, state_dir, is_git_repo,
+                               default_branch, created_at, updated_at
+                        FROM projects
+                        ORDER BY updated_at DESC
+                        """
+                    ).fetchall()
+            except sqlite3.Error:
+                rows = []
+            for row in rows:
+                state_dir_raw = str(row["state_dir"] or "").strip()
+                if not state_dir_raw:
+                    continue
+                state_dir = Path(state_dir_raw).expanduser().resolve()
+                proj_db = (state_dir / "olympus.db").resolve()
+                if proj_db in seen_dbs or not proj_db.is_file():
+                    continue
+                seen_dbs.add(proj_db)
+                raw_root = str(row["root_path"] or "").strip()
+                fallback_ws: dict[str, Any] | None = None
+                if raw_root:
+                    fallback_ws = {
+                        "workspace_id": str(row["project_id"] or "").strip(),
+                        "name": str(row["name"] or Path(raw_root).name or "workspace"),
+                        "root_path": raw_root,
+                        "is_git_repo": bool(row["is_git_repo"]),
+                        "default_branch": row["default_branch"],
+                        "created_at": str(row["created_at"] or ""),
+                        "updated_at": str(row["updated_at"] or ""),
+                    }
+                sources.append(
+                    _FederatedProjectSource(
+                        db_path=proj_db,
+                        state_dir=state_dir,
+                        project_root=raw_root or None,
+                        fallback_workspace=fallback_ws,
+                    )
+                )
+
+        projects_dir = self.olympus_home / "projects"
+        if projects_dir.is_dir():
+            try:
+                children = sorted(projects_dir.iterdir(), key=lambda child: child.name)
+            except OSError:
+                children = []
+            for child in children:
+                if not child.is_dir():
+                    continue
+                proj_db = (child / "olympus.db").resolve()
+                if proj_db in seen_dbs or not proj_db.is_file():
+                    continue
+                seen_dbs.add(proj_db)
+                sources.append(
+                    _FederatedProjectSource(
+                        db_path=proj_db,
+                        state_dir=child.resolve(),
+                    )
+                )
+
+        return tuple(sources)
+
+    def _federated_store_inputs(self) -> tuple[tuple[RunStore, ...], tuple[dict[str, Any], ...]]:
+        """Open discovered project stores lazily and collect fallback workspace metadata."""
+        extra_stores: list[RunStore] = []
+        fallback_workspaces: list[dict[str, Any]] = []
+        for src in self._discover_federated_projects():
+            try:
+                extra_stores.append(self._project_store_for(src.db_path))
+            except sqlite3.Error:
+                continue
+            if src.fallback_workspace is not None:
+                fallback_workspaces.append(src.fallback_workspace)
+        return tuple(extra_stores), tuple(fallback_workspaces)
+
+    def _federated_workspace_index(self) -> FederatedWorkspaceIndex:
+        extra_stores, fallback_workspaces = self._federated_store_inputs()
+        return build_federated_workspace_index(
+            (self.store, *extra_stores),
+            fallback_workspaces=fallback_workspaces,
+        )
+
     def _resolve_run_context(self, run_id: str) -> _ResolvedRunContext:
-        """Locate ``run_id`` in the root store first, then across registered project DBs."""
+        """Locate ``run_id`` in the root store first, then across federated project DBs."""
         try:
             self.store.get_run(run_id)
             return _ResolvedRunContext(
@@ -817,31 +1040,10 @@ class AriadneApp:
         except NotFoundError:
             pass
 
-        global_db = self.olympus_home / "global.db"
-        if not global_db.is_file():
-            raise NotFoundError(f"Run '{run_id}' not found")
-
-        try:
-            with contextlib.closing(open_sqlite_readonly(global_db)) as conn:
-                rows = conn.execute(
-                    "SELECT state_dir, root_path FROM projects ORDER BY updated_at DESC"
-                ).fetchall()
-        except sqlite3.Error as exc:
-            raise NotFoundError(f"Run '{run_id}' not found") from exc
-
-        root_db = self.store.db_path.resolve()
-        for row in rows:
-            state_dir_raw = str(row[0] or "").strip()
-            root_path_raw = str(row[1] or "").strip()
-            if not state_dir_raw:
-                continue
-            state_dir = Path(state_dir_raw).expanduser().resolve()
-            proj_db = state_dir / "olympus.db"
-            if proj_db == root_db or not proj_db.is_file():
-                continue
+        for src in self._discover_federated_projects():
             found = False
             try:
-                with contextlib.closing(open_sqlite_readonly(proj_db)) as pconn:
+                with contextlib.closing(open_sqlite_readonly(src.db_path)) as pconn:
                     hit = pconn.execute(
                         "SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (run_id,)
                     ).fetchone()
@@ -850,16 +1052,16 @@ class AriadneApp:
                 continue
             if not found:
                 continue
-            proj_store = self._project_store_for(proj_db)
+            proj_store = self._project_store_for(src.db_path)
             snap = proj_store.get_run(run_id)
-            raw_ws = str(snap.get("workspace_root") or root_path_raw or "").strip()
+            raw_ws = str(snap.get("workspace_root") or src.project_root or "").strip()
             ws_root = (
                 Path(raw_ws).expanduser().resolve() if raw_ws else self.workspace_root
             )
             return _ResolvedRunContext(
                 store=proj_store,
                 workspace_root=ws_root,
-                artifacts_root=state_dir / "runs",
+                artifacts_root=src.state_dir / "runs",
                 is_root=False,
             )
 

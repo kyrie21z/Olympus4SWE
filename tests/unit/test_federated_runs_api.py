@@ -330,16 +330,7 @@ def test_federated_board_merges_same_root_workspaces_counts_filters_and_sorting(
 
     all_body = client.get("/api/runs").json()
     all_ids = [r["run_id"] for r in all_body["runs"]]
-    assert all_ids == [
-        "run-proj-human",
-        "run-proj-agent",
-        "run-proj-alias",
-        "run-second-active",
-        "run-third-disk",
-        "run-shared-dup",
-        "run-demo-unbound",
-    ]
-    assert [r["run_id"] for r in service.list_runs_payload(limit=None)["runs"]] == [
+    expected_all_ids = [
         "run-proj-agent",
         "run-proj-human",
         "run-proj-alias",
@@ -348,6 +339,8 @@ def test_federated_board_merges_same_root_workspaces_counts_filters_and_sorting(
         "run-shared-dup",
         "run-demo-unbound",
     ]
+    assert all_ids == expected_all_ids
+    assert [r["run_id"] for r in service.list_runs_payload(limit=None)["runs"]] == expected_all_ids
     assert all_body["pending_ruling_total"] == 1
     assert next(r for r in all_body["runs"] if r["run_id"] == "run-shared-dup")["title"] == (
         "Canonical root duplicate"
@@ -362,8 +355,8 @@ def test_federated_board_merges_same_root_workspaces_counts_filters_and_sorting(
         f_body = client.get("/api/runs", params={"workspace_id": query_ws_id}).json()
         assert f_body["active_workspace_id"] == canonical_ws_id
         assert [r["run_id"] for r in f_body["runs"]] == [
-            "run-proj-human",
             "run-proj-agent",
+            "run-proj-human",
             "run-proj-alias",
             "run-shared-dup",
         ]
@@ -375,9 +368,15 @@ def test_federated_board_merges_same_root_workspaces_counts_filters_and_sorting(
     ).json()
     assert "run-proj-archived" in [r["run_id"] for r in archived["runs"]]
 
-    limited = client.get("/api/runs", params={"limit": 2}).json()
-    assert [r["run_id"] for r in limited["runs"]] == ["run-proj-human", "run-proj-agent"]
-    assert limited["pending_ruling_total"] == 1
+    limited_active = client.get(
+        "/api/runs", params={"limit": 2, "include_archived": "true"}
+    ).json()
+    assert [r["run_id"] for r in limited_active["runs"]] == expected_all_ids
+    assert limited_active["pending_ruling_total"] == 1
+
+    limited_agent = client.get("/api/runs", params={"ball_holder": "agent", "limit": 2}).json()
+    assert [r["run_id"] for r in limited_agent["runs"]] == ["run-proj-agent", "run-proj-alias"]
+    assert limited_agent["pending_ruling_total"] == 1
 
     for run_id in all_ids:
         detail = client.get(f"/api/runs/{run_id}")

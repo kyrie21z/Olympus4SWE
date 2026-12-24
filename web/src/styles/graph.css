@@ -157,8 +157,13 @@
   font-weight: var(--font-weight-medium);
 }
 
+.ag-task-card {
+  padding-inline: var(--space-2);
+}
+
 .ag-task-heading {
   display: flex;
+  flex: 1 1 auto;
   align-items: baseline;
   gap: var(--space-1);
   min-inline-size: 0;
@@ -170,11 +175,11 @@
 }
 
 .ag-task-title {
+  flex: 1 1 auto;
   min-inline-size: 0;
-  max-inline-size: 10em;
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

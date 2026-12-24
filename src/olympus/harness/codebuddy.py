@@ -271,8 +271,8 @@ def _codebuddy_secrets(env: Mapping[str, str]) -> tuple[str, ...]:
 
 def _prepare_codebuddy_runtime(
     request: DriverTurnRequest,
-) -> tuple[dict[str, str], Path | None, bool, tuple[str, ...]]:
-    """Build isolated env, private config dir, ownership flag, and redaction secrets."""
+) -> tuple[dict[str, str], Path | None, bool, Path | None, tuple[str, ...]]:
+    """Build isolated env, private config dir, ownership flag, ephemeral MCP file, and secrets."""
     env = build_sandbox_env(
         request.workspace_path,
         host_root=request.env_root,
@@ -285,14 +285,15 @@ def _prepare_codebuddy_runtime(
     is_native = request.isolation_profile == "native"
     config_dir: Path | None = None
     owns_config_dir = False
-    if request.session_dir is not None:
-        request.session_dir.mkdir(parents=True, exist_ok=True)
-        config_dir = request.session_dir / "codebuddy_config"
-        config_dir.mkdir(mode=0o700, exist_ok=True)
-    elif not is_native:
-        config_dir = Path(tempfile.mkdtemp(prefix="olympus-codebuddy-cfg-"))
-        os.chmod(config_dir, 0o700)
-        owns_config_dir = True
+    if not is_native:
+        if request.session_dir is not None:
+            request.session_dir.mkdir(parents=True, exist_ok=True)
+            config_dir = request.session_dir / "codebuddy_config"
+            config_dir.mkdir(mode=0o700, exist_ok=True)
+        else:
+            config_dir = Path(tempfile.mkdtemp(prefix="olympus-codebuddy-cfg-"))
+            os.chmod(config_dir, 0o700)
+            owns_config_dir = True
     if config_dir is not None:
         env["CODEBUDDY_CONFIG_DIR"] = str(config_dir)
         env["CODEBUDDY_CODE_DEBUG_LOGS_DIR"] = str(config_dir / "logs")
@@ -310,11 +311,10 @@ def _prepare_codebuddy_runtime(
     for env_key, env_val in request.extra_env.items():
         env[str(env_key)] = str(env_val)
 
+    mcp_config_path: Path | None = None
     if request.mcp_servers:
-        if config_dir is None:
-            config_dir = Path(tempfile.mkdtemp(prefix="olympus-codebuddy-cfg-"))
-            os.chmod(config_dir, 0o700)
-            owns_config_dir = True
+        mcp_dir = Path(tempfile.mkdtemp(prefix="olympus-codebuddy-mcp-"))
+        os.chmod(mcp_dir, 0o700)
         mcp_servers_doc: dict[str, Any] = {}
         for spec in request.mcp_servers:
             if spec.transport == "http" and spec.url:
@@ -335,12 +335,12 @@ def _prepare_codebuddy_runtime(
                 if spec.env:
                     entry["env"] = dict(spec.env)
                 mcp_servers_doc[spec.name] = entry
-        mcp_file = config_dir / "olympus-mcp.json"
-        mcp_file.write_text(
+        mcp_config_path = mcp_dir / "olympus-mcp.json"
+        mcp_config_path.write_text(
             json.dumps({"mcpServers": mcp_servers_doc}, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        os.chmod(mcp_file, 0o600)
+        os.chmod(mcp_config_path, 0o600)
 
     extra_env_secrets = [
         v
@@ -348,7 +348,7 @@ def _prepare_codebuddy_runtime(
         if any(tok in k.upper() for tok in ("TOKEN", "SECRET", "KEY", "PASS")) and v
     ]
     secrets = _collect_redaction_secrets(env, (*_codebuddy_secrets(env), *extra_env_secrets))
-    return env, config_dir, owns_config_dir, secrets
+    return env, config_dir, owns_config_dir, mcp_config_path, secrets
 
 
 def _safe_argv(command: list[str]) -> list[str]:
@@ -449,6 +449,7 @@ class _CodeBuddyTurn:
         self._stderr_reader: threading.Thread | None = None
         self._config_dir: Path | None = None
         self._owns_config_dir = False
+        self._mcp_config_path: Path | None = None
         self._captured_session_id = False
         self._redaction_secrets: tuple[str, ...] = ()
 
@@ -544,11 +545,14 @@ class _CodeBuddyTurn:
         )
 
     def _spawn(self) -> None:
-        env, config_dir, owns_config_dir, secrets = _prepare_codebuddy_runtime(self._request)
+        env, config_dir, owns_config_dir, mcp_config_path, secrets = (
+            _prepare_codebuddy_runtime(self._request)
+        )
         if self._request.strip_olympus_home:
             env.pop("OLYMPUS_HOME", None)
         self._config_dir = config_dir
         self._owns_config_dir = owns_config_dir
+        self._mcp_config_path = mcp_config_path
         self._redaction_secrets = secrets
         self._trace.set_secrets(secrets)
         command = self._build_command()
@@ -586,10 +590,8 @@ class _CodeBuddyTurn:
         ]
         if request.isolation_profile != "native":
             command += ["--strict-mcp-config", "--setting-sources", "user"]
-        if request.mcp_servers and self._config_dir is not None:
-            mcp_file = self._config_dir / "olympus-mcp.json"
-            if mcp_file.is_file():
-                command += ["--mcp-config", str(mcp_file)]
+        if self._mcp_config_path is not None and self._mcp_config_path.is_file():
+            command += ["--mcp-config", str(self._mcp_config_path)]
         if request.session_dir is None:
             command.append("--no-session-persistence")
         else:
@@ -597,7 +599,7 @@ class _CodeBuddyTurn:
             if saved_id:
                 command += ["--resume", saved_id]
             elif request.session_id and request.session_id.strip():
-                command += ["--resume", request.session_id.strip()]
+                command += ["--resume", request.session_id.strip(), "--resume-create-missing"]
         if request.model and request.model.strip():
             command += ["--model", request.model.strip()]
         if self._thinking_level and self._thinking_level != "off":
@@ -697,6 +699,10 @@ class _CodeBuddyTurn:
                 with suppress(OSError):
                     shutil.rmtree(self._config_dir, ignore_errors=True)
             self._config_dir = None
+            if self._mcp_config_path is not None:
+                with suppress(OSError):
+                    shutil.rmtree(self._mcp_config_path.parent, ignore_errors=True)
+            self._mcp_config_path = None
 
     def _pump_stderr(self) -> None:
         proc = self._process

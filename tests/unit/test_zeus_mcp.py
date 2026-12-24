@@ -450,7 +450,7 @@ def test_driver_mcp_config_generation_across_pi_opencode_codebuddy_codex(tmp_pat
     # Original user ambient mcp.json must be untouched
     assert "olympus_zeus" not in ambient_mcp.read_text(encoding="utf-8")
 
-    # 2. OpenCode: declarative destructive bash denies + remote MCP injection
+    # 2. OpenCode: declarative destructive bash denies + remote MCP injection with ms timeout
     oc_req = DriverTurnRequest(
         workspace_path=tmp_path,
         env_root=tmp_path,
@@ -475,19 +475,22 @@ def test_driver_mcp_config_generation_across_pi_opencode_codebuddy_codex(tmp_pat
     oc_cfg = json.loads(oc_env["OPENCODE_CONFIG_CONTENT"])
     assert oc_cfg["mcp"]["olympus_zeus"]["type"] == "remote"
     assert oc_cfg["mcp"]["olympus_zeus"]["url"] == "http://127.0.0.1:45678/mcp"
+    assert oc_cfg["mcp"]["olympus_zeus"]["timeout"] == 930_000
     assert (
         oc_cfg["mcp"]["olympus_zeus"]["headers"]["Authorization"]
         == "Bearer {env:OLYMPUS_ZEUS_MCP_TOKEN}"
     )
 
-    # 3. CodeBuddy: ephemeral olympus-mcp.json
-    cb_env, cb_dir, _, _ = _prepare_codebuddy_runtime(oc_req)
-    assert cb_dir is not None
-    cb_mcp = json.loads((cb_dir / "olympus-mcp.json").read_text(encoding="utf-8"))
+    # 3. CodeBuddy: ephemeral olympus-mcp.json without overriding native CODEBUDDY_CONFIG_DIR
+    cb_env, cb_dir, _, cb_mcp_path, _ = _prepare_codebuddy_runtime(oc_req)
+    assert cb_dir is None
+    assert "CODEBUDDY_CONFIG_DIR" not in cb_env
+    assert cb_mcp_path is not None and cb_mcp_path.is_file()
+    cb_mcp = json.loads(cb_mcp_path.read_text(encoding="utf-8"))
     assert cb_mcp["mcpServers"]["olympus_zeus"]["url"] == "http://127.0.0.1:45678/mcp"
     assert cb_env["OLYMPUS_ZEUS_MCP_TOKEN"] == "tok-secret"
 
-    # 4. Codex: [mcp_servers.olympus_zeus] in config.toml
+    # 4. Codex: [mcp_servers.olympus_zeus] in config.toml and danger-full-access in host_exec_mode
     codex_state = tmp_path / "codex_state"
     codex_state.mkdir()
     _prepare_codex_runtime(oc_req, codex_state, api_key=None)
@@ -495,6 +498,160 @@ def test_driver_mcp_config_generation_across_pi_opencode_codebuddy_codex(tmp_pat
     assert "[mcp_servers.olympus_zeus]" in codex_toml
     assert 'url = "http://127.0.0.1:45678/mcp"' in codex_toml
     assert 'bearer_token_env_var = "OLYMPUS_ZEUS_MCP_TOKEN"' in codex_toml
+
+
+def test_write_confirmation_via_action_hash_and_cancel_fences_orphan(tmp_path: Path) -> None:
+    broker = HostApprovalBroker()
+    zeus = _make_zeus(tmp_path, approval_broker=broker)
+    thread = zeus.get_or_create_thread()
+    user_msg = zeus.store.append_zeus_message(
+        thread_id=thread.thread_id,
+        role="user",
+        content="update .env",
+    )
+    toolkit = ZeusToolkit(
+        service=zeus,
+        thread_id=thread.thread_id,
+        user_message_id=user_msg.message_id,
+    )
+
+    # 1. Sensitive write blocked by /policy/check -> confirmed via action_hash -> unlocked once
+    with ZeusMcpBridge(
+        toolkit=toolkit,
+        store=zeus.store,
+        zeus_thread_id=thread.thread_id,
+        user_message_id=user_msg.message_id,
+        olympus_home=zeus.olympus_home,
+        default_cwd=tmp_path,
+        broker=broker,
+        approval_timeout_seconds=15,
+    ) as bridge:
+        write_args = {"path": str(tmp_path / ".env"), "content": "PORT=8080\n"}
+        _, verdict = _http_post(
+            f"{bridge.base_url}/policy/check",
+            {
+                "tool_name": "write",
+                "arguments": write_args,
+                "cwd": str(tmp_path),
+                "consume_approval": True,
+            },
+            token=bridge.token,
+        )
+        assert verdict["decision"] == "confirm"
+        action_hash = verdict["action_hash"]
+
+        box: dict[str, Any] = {}
+
+        def _confirm() -> None:
+            _, resp = _http_post(
+                bridge.mcp_url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": REQUEST_USER_CONFIRMATION_TOOL,
+                        "arguments": {
+                            "action_hash": action_hash,
+                            "tool_name": "write",
+                            "path": str(tmp_path / ".env"),
+                            "action_summary": "Write PORT=8080 to .env",
+                            "risk_reason": "Modifies .env file",
+                        },
+                    },
+                },
+                token=bridge.token,
+            )
+            box["resp"] = resp
+
+        t = threading.Thread(target=_confirm, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not zeus.list_user_inbox(thread_id=thread.thread_id):
+            time.sleep(0.02)
+        card = zeus.list_user_inbox(thread_id=thread.thread_id)[0]
+        assert card.artifact_hash == action_hash
+        res = zeus.resolve_user_escalation(
+            card.escalation_id,
+            ruling_message="ok",
+            selected_option_id="approve",
+        )
+        assert res["ok"] is True
+        t.join(timeout=5.0)
+        body = json.loads(box["resp"]["result"]["content"][0]["text"])
+        assert body["approved"] is True
+        assert body["action_hash"] == action_hash
+
+        # Retry with exact write payload succeeds once; altered content stays blocked
+        _, mutated = _http_post(
+            f"{bridge.base_url}/policy/check",
+            {
+                "tool_name": "write",
+                "arguments": {"path": str(tmp_path / ".env"), "content": "PORT=9999\n"},
+                "cwd": str(tmp_path),
+                "consume_approval": True,
+            },
+            token=bridge.token,
+        )
+        assert mutated["decision"] == "confirm"
+
+        _, allowed = _http_post(
+            f"{bridge.base_url}/policy/check",
+            {
+                "tool_name": "write",
+                "arguments": write_args,
+                "cwd": str(tmp_path),
+                "consume_approval": True,
+            },
+            token=bridge.token,
+        )
+        assert allowed["decision"] == "allow"
+        assert allowed["category"] == "user_approved"
+
+    # 2. Closing bridge mid-confirmation fences the escalation instead of leaving awaiting_user
+    bridge2 = ZeusMcpBridge(
+        toolkit=toolkit,
+        store=zeus.store,
+        zeus_thread_id=thread.thread_id,
+        user_message_id=user_msg.message_id,
+        olympus_home=zeus.olympus_home,
+        default_cwd=tmp_path,
+        broker=broker,
+        approval_timeout_seconds=15,
+    ).start()
+    cancel_box: dict[str, Any] = {}
+
+    def _confirm_cancelled() -> None:
+        _, resp = _http_post(
+            bridge2.mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": REQUEST_USER_CONFIRMATION_TOOL,
+                    "arguments": {
+                        "tool_name": "bash",
+                        "command": "rm -rf /tmp/cancel_me",
+                        "action_summary": "Delete /tmp/cancel_me",
+                        "risk_reason": "Recursive delete",
+                    },
+                },
+            },
+            token=bridge2.token,
+        )
+        cancel_box["resp"] = resp
+
+    t2 = threading.Thread(target=_confirm_cancelled, daemon=True)
+    t2.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not zeus.list_user_inbox(thread_id=thread.thread_id):
+        time.sleep(0.02)
+    pending_card = zeus.list_user_inbox(thread_id=thread.thread_id)[0]
+    bridge2.close()
+    t2.join(timeout=5.0)
+    assert zeus.list_user_inbox(thread_id=thread.thread_id) == []
+    assert zeus.store.get_escalation(pending_card.escalation_id).status == "fenced"
 
 
 def test_stdio_mcp_proxy_roundtrip(tmp_path: Path) -> None:

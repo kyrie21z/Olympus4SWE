@@ -1062,6 +1062,11 @@ class _PiTurn:
             mcp_servers=self._request.mcp_servers,
             isolation_profile=self._request.isolation_profile,
         )
+        if self._request.mcp_servers:
+            max_mcp_timeout_ms = (
+                max(spec.timeout_seconds for spec in self._request.mcp_servers) * 1000 + 5000
+            )
+            env.setdefault("OLYMPUS_PI_READ_TIMEOUT_MS", str(max_mcp_timeout_ms))
         extra_env_secrets = tuple(
             v
             for k, v in self._request.extra_env.items()

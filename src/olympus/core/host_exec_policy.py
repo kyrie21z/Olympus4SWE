@@ -22,13 +22,23 @@ from typing import Any, Literal
 HostExecDecision = Literal["allow", "confirm", "deny"]
 
 _READ_TOOL_ALIASES: frozenset[str] = frozenset(
-    {"read", "read_file", "view", "view_file", "cat"}
+    {"read", "read_file", "view", "view_file", "cat", "grep"}
 )
 _WRITE_TOOL_ALIASES: frozenset[str] = frozenset(
     {"write", "write_file", "edit", "edit_file", "patch", "apply_patch", "create_file"}
 )
 _SHELL_TOOL_ALIASES: frozenset[str] = frozenset(
-    {"bash", "run_bash", "run_shell", "shell", "exec", "terminal", "run_command"}
+    {
+        "bash",
+        "run_bash",
+        "run_shell",
+        "shell",
+        "exec",
+        "terminal",
+        "run_command",
+        "powershell",
+        "pwsh",
+    }
 )
 
 _PEM_BLOCK_RE = re.compile(
@@ -252,11 +262,43 @@ def compute_host_action_hash(
     arguments: Mapping[str, Any],
     cwd: str | None = None,
 ) -> str:
-    """Compute a deterministic SHA-256 hash binding tool name, arguments, and cwd."""
+    """Compute a deterministic SHA-256 hash binding normalized tool target and cwd.
+
+    Normalizes tool-specific non-target metadata (e.g. bash timeout/whitespace,
+    read offset/limit/file_path alias, and un-resolved cwd symlinks) so policy
+    checks and confirmation cards produce identical hashes, while still hashing
+    full write/edit payloads so approved content cannot be swapped.
+    """
+    normalized_tool = tool_name.strip().lower()
+    resolved_cwd = str(Path(cwd).expanduser().resolve(strict=False)) if cwd else ""
+    normalized_args: Any
+    if normalized_tool in _SHELL_TOOL_ALIASES:
+        cmd = str(arguments.get("command") or arguments.get("cmd") or "").strip()
+        normalized_args = {"command": cmd}
+    elif normalized_tool in _READ_TOOL_ALIASES:
+        raw_path = _extract_path_arg(arguments)
+        normalized_args = (
+            {"path": str(_resolve_target_path(raw_path, resolved_cwd or None))}
+            if raw_path
+            else _canonicalize_value(arguments)
+        )
+    elif normalized_tool in _WRITE_TOOL_ALIASES:
+        raw_path = _extract_path_arg(arguments)
+        cleaned = {
+            str(k): _canonicalize_value(v)
+            for k, v in sorted(arguments.items(), key=lambda kv: str(kv[0]))
+            if str(k) not in {"path", "file_path", "target_path", "filename"}
+        }
+        if raw_path:
+            cleaned["path"] = str(_resolve_target_path(raw_path, resolved_cwd or None))
+        normalized_args = cleaned
+    else:
+        normalized_args = _canonicalize_value(arguments)
+
     payload = {
-        "tool": tool_name.strip().lower(),
-        "arguments": _canonicalize_value(arguments),
-        "cwd": str(Path(cwd).expanduser()) if cwd else "",
+        "tool": normalized_tool,
+        "arguments": normalized_args,
+        "cwd": resolved_cwd,
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -345,13 +387,13 @@ def _extract_path_arg(arguments: Mapping[str, Any]) -> str | None:
 
 
 def _split_shell_segments(command: str) -> tuple[list[list[str]], bool]:
-    """Tokenize a shell command and split on unquoted control operators.
+    """Tokenize a shell command and split on unquoted control operators and subshells.
 
     Returns ``(segments, parse_ok)``. On syntax/quoting errors returns ``([], False)``
     so callers fail closed to ``confirm``.
     """
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
@@ -359,9 +401,9 @@ def _split_shell_segments(command: str) -> tuple[list[list[str]], bool]:
 
     segments: list[list[str]] = []
     current: list[str] = []
-    separators = {";", "&&", "||", "|", "&", "\n"}
+    separators = {";", "&&", "||", "|", "&", "(", ")", "\n"}
     for tok in tokens:
-        if tok in separators or (set(tok) <= {";", "&", "|", "\n"}):
+        if tok in separators or (set(tok) <= {";", "&", "|", "(", ")", "\n"}):
             if current:
                 segments.append(current)
                 current = []
@@ -372,15 +414,138 @@ def _split_shell_segments(command: str) -> tuple[list[list[str]], bool]:
     return segments, True
 
 
-def _strip_leading_env_assignments(tokens: list[str]) -> list[str]:
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "env":
-            idx += 1
+def _extract_unquoted_command_substitutions(command: str) -> list[str]:
+    """Extract inner bodies of unquoted ``$(...)`` and backtick command substitutions."""
+    results: list[str] = []
+    in_single = False
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            escaped = False
+            i += 1
             continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = not in_single
+            i += 1
+            continue
+        if not in_single:
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                depth = 1
+                start = i + 2
+                j = start
+                sub_single = False
+                sub_esc = False
+                while j < n and depth > 0:
+                    c = command[j]
+                    if sub_esc:
+                        sub_esc = False
+                    elif c == "\\" and not sub_single:
+                        sub_esc = True
+                    elif c == "'":
+                        sub_single = not sub_single
+                    elif not sub_single:
+                        if c == "(":
+                            depth += 1
+                        elif c == ")":
+                            depth -= 1
+                    j += 1
+                results.append(command[start : max(start, j - 1)])
+                i = j
+                continue
+            if ch == "`":
+                start = i + 1
+                j = start
+                while j < n and command[j] != "`":
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    j += 1
+                results.append(command[start:j])
+                i = j + 1
+                continue
+        i += 1
+    return results
+
+
+def _expand_shell_vars(raw: str, olympus_home: Path | None) -> str:
+    expanded = raw
+    if olympus_home is not None:
+        home_str = str(olympus_home.expanduser().resolve(strict=False))
+        expanded = expanded.replace("${OLYMPUS_HOME}", home_str).replace(
+            "$OLYMPUS_HOME", home_str
+        )
+    user_home = str(Path.home().resolve(strict=False))
+    expanded = expanded.replace("${HOME}", user_home).replace("$HOME", user_home)
+    return expanded
+
+
+def _strip_leading_env_assignments(tokens: list[str]) -> list[str]:
+    """Strip leading env vars and transparent command wrappers (env/timeout/nohup/xargs/etc.)."""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
             idx += 1
+            continue
+        base = Path(tok).name.lower()
+        if base in {"command", "builtin", "nohup", "time"}:
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if base == "env":
+            idx += 1
+            while idx < n:
+                cur = tokens[idx]
+                if cur in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+                    idx += 2
+                    continue
+                if cur.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", cur):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] in {"-n", "--adjustment"}:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "stdbuf":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] in {"-i", "-o", "-e"}:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] in {"-k", "--kill-after", "-s", "--signal"}:
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < n:
+                idx += 1  # skip duration argument
+            continue
+        if base == "xargs":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] in {"-I", "-L", "-n", "-P", "-d", "-E", "-s", "-a"}:
+                    idx += 2
+                else:
+                    idx += 1
             continue
         break
     return tokens[idx:]
@@ -414,14 +579,28 @@ def _check_shell_command(
             summary=summary,
         )
 
+    # ---- Tier C: recursive check on unquoted command substitutions $(...) / `...` ----
+    substitutions = _extract_unquoted_command_substitutions(command)
+    for sub_cmd in substitutions:
+        if sub_cmd.strip():
+            sub_verdict = _check_shell_command(
+                sub_cmd,
+                cwd=cwd,
+                olympus_home=olympus_home,
+                action_hash=action_hash,
+            )
+            if sub_verdict.decision == "deny":
+                return sub_verdict
+
     if olympus_home is not None:
         resolved_home = str(olympus_home.expanduser().resolve(strict=False))
+        expanded_cmd = _expand_shell_vars(command, olympus_home)
         if (
-            resolved_home in command
-            and any(ext in command.lower() for ext in _DB_FILE_SUFFIXES)
+            resolved_home in expanded_cmd
+            and any(ext in expanded_cmd.lower() for ext in _DB_FILE_SUFFIXES)
             and re.search(
                 r"(?i)\b(rm|mv|cp|truncate|shred|unlink|sqlite3|python3?|tee)\b|[>]",
-                command,
+                expanded_cmd,
             )
         ):
             return HostExecVerdict(
@@ -445,13 +624,50 @@ def _check_shell_command(
             summary=summary,
         )
 
-    # Check catastrophic Tier C per segment first (so rm -rf / always denies, never confirms)
+    # Check catastrophic Tier C and control-plane DB tamper per segment first
+    _db_mutating_cmds = frozenset(
+        {
+            "rm",
+            "mv",
+            "cp",
+            "tee",
+            "truncate",
+            "shred",
+            "unlink",
+            "sqlite3",
+            "python",
+            "python3",
+            "node",
+            "perl",
+            "ruby",
+            "dd",
+            "chmod",
+            "chown",
+        }
+    )
     for raw_seg in segments:
         seg = _strip_leading_env_assignments(raw_seg)
         if not seg:
             continue
         cmd = Path(seg[0]).name.lower()
         args = seg[1:]
+        if olympus_home is not None and cmd in _db_mutating_cmds:
+            for tok in args:
+                if tok.startswith("-"):
+                    continue
+                expanded_tok = _expand_shell_vars(tok, olympus_home)
+                resolved_tok = _resolve_target_path(expanded_tok, cwd)
+                if _is_olympus_db_path(resolved_tok, olympus_home):
+                    return HostExecVerdict(
+                        decision="deny",
+                        category="control_plane_db_tamper",
+                        reason=(
+                            f"Refused direct shell access to Olympus control-plane database "
+                            f"'{resolved_tok}'."
+                        ),
+                        action_hash=action_hash,
+                        summary=summary,
+                    )
         if (
             cmd in {"mkfs", "mkfs.ext4", "mkfs.xfs", "mkfs.btrfs", "mkfs.vfat", "wipefs"}
             or cmd.startswith("mkfs.")
@@ -489,6 +705,25 @@ def _check_shell_command(
                 )
 
     # ---- Tier B: whole-command patterns ----
+    if substitutions:
+        for sub_cmd in substitutions:
+            if sub_cmd.strip():
+                sub_verdict = _check_shell_command(
+                    sub_cmd,
+                    cwd=cwd,
+                    olympus_home=olympus_home,
+                    action_hash=action_hash,
+                )
+                if sub_verdict.decision != "allow":
+                    return sub_verdict
+        return HostExecVerdict(
+            decision="confirm",
+            category="shell_obfuscation",
+            reason="Command substitution (`$(...)` or backticks) requires confirmation.",
+            action_hash=action_hash,
+            summary=summary,
+        )
+
     if _PIPE_TO_INTERPRETER_RE.search(command):
         return HostExecVerdict(
             decision="confirm",
@@ -515,7 +750,8 @@ def _check_shell_command(
 
     # Check shell redirections targeting sensitive paths or olympus DB
     for redir_match in re.finditer(r"(?:>>?|1>|2>)\s*([^\s;&|]+)", command):
-        redir_target = _resolve_target_path(redir_match.group(1), cwd)
+        redir_raw = _expand_shell_vars(redir_match.group(1), olympus_home)
+        redir_target = _resolve_target_path(redir_raw, cwd)
         if _is_olympus_db_path(redir_target, olympus_home):
             return HostExecVerdict(
                 decision="deny",

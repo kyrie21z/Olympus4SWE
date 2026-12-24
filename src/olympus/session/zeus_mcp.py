@@ -36,6 +36,7 @@ from olympus.core.global_contracts import (
 )
 from olympus.core.global_store import GlobalStore
 from olympus.core.host_exec_policy import (
+    HostExecVerdict,
     classify_host_tool_call,
     redact_secrets,
 )
@@ -69,6 +70,16 @@ class PendingHostApproval:
     cancelled: bool = False
 
 
+@dataclass(frozen=True)
+class ApprovalWaitResult:
+    """Outcome returned by ``HostApprovalBroker.wait``."""
+
+    approved: bool
+    ruling_message: str
+    timed_out: bool
+    cancelled: bool
+
+
 class HostApprovalBroker:
     """Process-local thread-safe coordinator bridging blocking MCP cards to user rulings."""
 
@@ -86,23 +97,40 @@ class HostApprovalBroker:
         escalation_id: str,
         *,
         timeout_seconds: float,
-    ) -> tuple[bool, str, bool]:
-        """Block until resolved, cancelled, or timed out.
-
-        Returns ``(approved, ruling_message, timed_out)``.
-        """
+    ) -> ApprovalWaitResult:
+        """Block until resolved, cancelled, or timed out."""
         with self._lock:
             pending = self._waiters.get(escalation_id)
         if pending is None:
-            return False, "Approval waiter not found.", True
+            return ApprovalWaitResult(
+                approved=False,
+                ruling_message="Approval waiter not found.",
+                timed_out=True,
+                cancelled=False,
+            )
         signaled = pending.event.wait(timeout=max(0.1, float(timeout_seconds)))
         with self._lock:
             self._waiters.pop(escalation_id, None)
         if not signaled:
-            return False, "Confirmation timed out (fail-closed).", True
+            return ApprovalWaitResult(
+                approved=False,
+                ruling_message="Confirmation timed out (fail-closed).",
+                timed_out=True,
+                cancelled=False,
+            )
         if pending.cancelled:
-            return False, pending.ruling_message or "Confirmation cancelled.", False
-        return pending.approved, pending.ruling_message, False
+            return ApprovalWaitResult(
+                approved=False,
+                ruling_message=pending.ruling_message or "Confirmation cancelled.",
+                timed_out=False,
+                cancelled=True,
+            )
+        return ApprovalWaitResult(
+            approved=pending.approved,
+            ruling_message=pending.ruling_message,
+            timed_out=False,
+            cancelled=False,
+        )
 
     def resolve(
         self,
@@ -164,9 +192,16 @@ def _confirmation_tool_spec() -> dict[str, Any]:
                     "type": "string",
                     "description": "Why this action is potentially destructive or sensitive.",
                 },
+                "action_hash": {
+                    "type": "string",
+                    "description": (
+                        "Optional exact action_hash returned by Olympus host guard when "
+                        "a native tool call was blocked; binds confirmation to that exact payload."
+                    ),
+                },
                 "tool_name": {
                     "type": "string",
-                    "description": "Host tool to authorize (bash, write, edit, read).",
+                    "description": "Host tool to authorize (bash, write, edit, read, grep).",
                     "default": "bash",
                 },
                 "command": {
@@ -234,6 +269,9 @@ class ZeusMcpBridge:
         self._token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
         self._approved_hashes: set[str] = set()
+        self._pending_confirm_actions: dict[
+            str, tuple[str, dict[str, Any], str, HostExecVerdict]
+        ] = {}
         self._active_escalation_ids: list[str] = []
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -420,6 +458,17 @@ class ZeusMcpBridge:
         if consume_approval and verdict.category == "user_approved":
             with self._lock:
                 self._approved_hashes.discard(verdict.action_hash)
+        elif verdict.decision == "confirm":
+            with self._lock:
+                if len(self._pending_confirm_actions) >= 64:
+                    oldest_key = next(iter(self._pending_confirm_actions))
+                    self._pending_confirm_actions.pop(oldest_key, None)
+                self._pending_confirm_actions[verdict.action_hash] = (
+                    tool_name,
+                    dict(arguments),
+                    cwd,
+                    verdict,
+                )
         return verdict.to_dict()
 
     # ---- MCP JSON-RPC 2.0 handling -----------------------------------------
@@ -521,26 +570,34 @@ class ZeusMcpBridge:
                 "error": "action_summary and risk_reason must be non-empty strings.",
             }
 
-        tool_name = str(args.get("tool_name") or "bash").strip().lower() or "bash"
-        cwd = str(args.get("cwd") or "").strip() or str(self._default_cwd)
+        requested_hash = str(args.get("action_hash") or "").strip()
+        cached_action: tuple[str, dict[str, Any], str, HostExecVerdict] | None = None
+        if requested_hash:
+            with self._lock:
+                cached_action = self._pending_confirm_actions.get(requested_hash)
+
+        if cached_action is not None:
+            tool_name, target_args, cwd, verdict = cached_action
+        else:
+            tool_name = str(args.get("tool_name") or "bash").strip().lower() or "bash"
+            cwd = str(args.get("cwd") or "").strip() or str(self._default_cwd)
+            target_args = {}
+            if isinstance(args.get("command"), str) and args["command"].strip():
+                target_args["command"] = args["command"].strip()
+            if isinstance(args.get("path"), str) and args["path"].strip():
+                target_args["path"] = args["path"].strip()
+            verdict = classify_host_tool_call(
+                tool_name=tool_name,
+                arguments=target_args,
+                cwd=cwd,
+                olympus_home=self._olympus_home,
+            )
+
         raw_timeout = args.get("timeout_seconds")
         timeout = (
             max(5, min(int(raw_timeout), DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS))
             if isinstance(raw_timeout, int)
             else self._approval_timeout_seconds
-        )
-
-        target_args: dict[str, Any] = {}
-        if isinstance(args.get("command"), str) and args["command"].strip():
-            target_args["command"] = args["command"].strip()
-        if isinstance(args.get("path"), str) and args["path"].strip():
-            target_args["path"] = args["path"].strip()
-
-        verdict = classify_host_tool_call(
-            tool_name=tool_name,
-            arguments=target_args,
-            cwd=cwd,
-            olympus_home=self._olympus_home,
         )
         if verdict.decision == "deny":
             return {
@@ -605,7 +662,7 @@ class ZeusMcpBridge:
         with self._lock:
             self._active_escalation_ids.append(created.escalation_id)
 
-        approved, ruling_message, timed_out = self._broker.wait(
+        wait_res = self._broker.wait(
             created.escalation_id,
             timeout_seconds=timeout,
         )
@@ -613,32 +670,41 @@ class ZeusMcpBridge:
         with self._lock:
             if created.escalation_id in self._active_escalation_ids:
                 self._active_escalation_ids.remove(created.escalation_id)
-            if approved:
+            if wait_res.approved:
                 self._approved_hashes.add(verdict.action_hash)
 
-        if timed_out:
+        if wait_res.timed_out or wait_res.cancelled:
+            fence_reason = "approval_timeout" if wait_res.timed_out else "turn_cancelled"
             self._store.mark_escalation_applied(
                 created.escalation_id,
                 status="fenced",
-                ruling_payload_patch={"resume_outcome": "fenced", "reason": "approval_timeout"},
+                ruling_payload_patch={"resume_outcome": "fenced", "reason": fence_reason},
+            )
+            cancel_prefix = (
+                "Timed out awaiting user confirmation"
+                if wait_res.timed_out
+                else "Cancelled awaiting user confirmation"
             )
             self._store.update_delegation(
                 delegation.delegation_id,
                 status="cancelled",
-                summary=f"Timed out awaiting user confirmation: {redacted_summary[:160]}",
+                summary=f"{cancel_prefix}: {redacted_summary[:160]}",
             )
             return {
                 "ok": True,
                 "approved": False,
-                "timed_out": True,
+                "timed_out": wait_res.timed_out,
+                "cancelled": wait_res.cancelled,
                 "escalation_id": created.escalation_id,
                 "message": (
                     "Confirmation timed out (fail-closed). "
                     "Do not execute the blocked action."
+                    if wait_res.timed_out
+                    else "Turn ended before confirmation completed (fail-closed)."
                 ),
             }
 
-        if not approved:
+        if not wait_res.approved:
             self._store.update_delegation(
                 delegation.delegation_id,
                 status="cancelled",
@@ -648,8 +714,9 @@ class ZeusMcpBridge:
                 "ok": True,
                 "approved": False,
                 "timed_out": False,
+                "cancelled": False,
                 "escalation_id": created.escalation_id,
-                "ruling_message": ruling_message,
+                "ruling_message": wait_res.ruling_message,
                 "message": "User rejected this host action. Do not execute it.",
             }
 
@@ -662,9 +729,10 @@ class ZeusMcpBridge:
             "ok": True,
             "approved": True,
             "timed_out": False,
+            "cancelled": False,
             "escalation_id": created.escalation_id,
             "action_hash": verdict.action_hash,
-            "ruling_message": ruling_message,
+            "ruling_message": wait_res.ruling_message,
             "message": (
                 "User approved this exact action once. You may now proceed with "
                 "the exact command/path authorized."
@@ -736,6 +804,7 @@ def run_stdio_mcp_proxy() -> int:
 
 
 __all__ = [
+    "ApprovalWaitResult",
     "HostApprovalBroker",
     "MCP_PROTOCOL_VERSION",
     "PendingHostApproval",

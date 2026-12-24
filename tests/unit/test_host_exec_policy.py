@@ -106,6 +106,14 @@ def test_tier_b_high_risk_shell_commands_require_confirmation(
         "mkfs.ext4 /dev/sdb1",
         "dd if=/dev/zero of=/dev/sda bs=1M",
         ":(){ :|:& };:",
+        "(rm -rf /)",
+        "echo $(rm -rf /)",
+        "echo `rm -rf /`",
+        "timeout 5 rm -rf /",
+        "nohup rm -rf /",
+        "command rm -rf /",
+        "env -i rm -rf /",
+        "xargs rm -rf / < /tmp/list",
     ],
 )
 def test_tier_c_catastrophic_commands_hard_deny_even_with_approval_hash(
@@ -151,6 +159,27 @@ def test_control_plane_db_tamper_hard_denies_write_and_shell(tmp_path: Path) -> 
     assert shell_verdict.decision == "deny"
     assert shell_verdict.category == "control_plane_db_tamper"
 
+    # Relative path, $OLYMPUS_HOME, and ~ expansions cannot bypass DB tamper protection
+    rel_verdict = classify_host_tool_call(
+        tool_name="bash",
+        arguments={
+            "command": 'sqlite3 olympus_home/global.db "UPDATE escalations SET status=\'applied\';"'
+        },
+        cwd=str(tmp_path),
+        olympus_home=olympus_home,
+    )
+    assert rel_verdict.decision == "deny"
+    assert rel_verdict.category == "control_plane_db_tamper"
+
+    env_verdict = classify_host_tool_call(
+        tool_name="bash",
+        arguments={"command": 'sqlite3 $OLYMPUS_HOME/global.db "DELETE FROM escalations;"'},
+        cwd=str(tmp_path),
+        olympus_home=olympus_home,
+    )
+    assert env_verdict.decision == "deny"
+    assert env_verdict.category == "control_plane_db_tamper"
+
     # Even supplying the exact hash cannot override Tier C deny.
     override_attempt = classify_host_tool_call(
         tool_name="write",
@@ -181,15 +210,16 @@ def test_file_read_and_write_path_classification(tmp_path: Path) -> None:
         == "allow"
     )
 
-    # Reading private keys requires confirmation
-    for key_path in ("~/.ssh/id_rsa", "~/.ssh/id_ed25519", str(tmp_path / "server.pem")):
-        v = classify_host_tool_call(
-            tool_name="read",
-            arguments={"path": key_path},
-            cwd=str(tmp_path),
-        )
-        assert v.decision == "confirm"
-        assert v.category == "private_key_read"
+    # Reading private keys via read or grep requires confirmation
+    for tool_name in ("read", "grep"):
+        for key_path in ("~/.ssh/id_rsa", "~/.ssh/id_ed25519", str(tmp_path / "server.pem")):
+            v = classify_host_tool_call(
+                tool_name=tool_name,
+                arguments={"path": key_path},
+                cwd=str(tmp_path),
+            )
+            assert v.decision == "confirm"
+            assert v.category == "private_key_read"
 
     # Writing regular files is allowed; writing .env or /etc requires confirmation
     assert (

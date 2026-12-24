@@ -591,6 +591,7 @@ def _prepare_opencode_runtime(
                     "type": "remote",
                     "url": spec.url,
                     "enabled": True,
+                    "timeout": int(spec.timeout_seconds) * 1000,
                 }
                 if headers:
                     entry["headers"] = headers
@@ -600,6 +601,7 @@ def _prepare_opencode_runtime(
                     "type": "local",
                     "command": list(spec.command),
                     "enabled": True,
+                    "timeout": int(spec.timeout_seconds) * 1000,
                 }
                 if spec.env:
                     entry["environment"] = dict(spec.env)

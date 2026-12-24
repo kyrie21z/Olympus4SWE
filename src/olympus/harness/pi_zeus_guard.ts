@@ -17,8 +17,24 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const POLICY_BASE_URL = (process.env.OLYMPUS_ZEUS_POLICY_URL ?? "").replace(/\/+$/, "");
 const POLICY_TOKEN = process.env.OLYMPUS_ZEUS_POLICY_TOKEN ?? "";
 
-const GUARDED_NATIVE_TOOLS = new Set(["bash", "write", "edit", "read"]);
-const REDACTED_NATIVE_TOOLS = new Set(["bash", "read", "grep", "find", "ls"]);
+const GUARDED_NATIVE_TOOLS = new Set([
+  "bash",
+  "powershell",
+  "pwsh",
+  "write",
+  "edit",
+  "read",
+  "grep",
+]);
+const REDACTED_NATIVE_TOOLS = new Set([
+  "bash",
+  "powershell",
+  "pwsh",
+  "read",
+  "grep",
+  "find",
+  "ls",
+]);
 
 interface PolicyVerdict {
   decision: "allow" | "confirm" | "deny";
@@ -92,8 +108,8 @@ export default function (pi: ExtensionAPI) {
           block: true,
           reason:
             `High-risk host action requires user confirmation (${verdict.category}): ${verdict.reason} ` +
-            `Call MCP tool \`request_user_confirmation\` with tool_name="${toolName}", ` +
-            `the exact command/path, action_summary, and risk_reason. ` +
+            `Call MCP tool \`request_user_confirmation\` with action_hash="${verdict.action_hash}", ` +
+            `tool_name="${toolName}", action_summary, and risk_reason (plus the exact command/path). ` +
             `Wait for user approval, then retry this exact call once approved.`,
         };
       }

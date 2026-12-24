@@ -480,6 +480,12 @@ class _CodexTurn:
         writable = not (request.read_only or request.disable_tools) and (
             not request.strict_scope or bool(request.write_scope)
         )
+        if request.host_exec_mode and request.isolation_profile == "native":
+            sandbox_mode = "danger-full-access"
+        elif writable:
+            sandbox_mode = "workspace-write"
+        else:
+            sandbox_mode = "read-only"
         return [
             str(self.binary),
             "--ask-for-approval",
@@ -488,7 +494,7 @@ class _CodexTurn:
             "--json",
             "--ephemeral",
             "--sandbox",
-            "workspace-write" if writable else "read-only",
+            sandbox_mode,
             "--skip-git-repo-check",
             "-",
         ]

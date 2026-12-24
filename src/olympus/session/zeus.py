@@ -3826,14 +3826,23 @@ class ZeusService:
             if initial_project is not None and Path(initial_project.root_path).is_dir()
             else Path.home().resolve()
         )
+        raw_driver_name = str(getattr(driver, "name", "") or "external").strip().lower()
+        driver_label = "".join(
+            ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in raw_driver_name
+        ) or "external"
         session_dir: Path | None = (
-            self.olympus_home / "zeus_sessions" / thread.thread_id
+            self.olympus_home
+            / "zeus_sessions"
+            / thread.thread_id
+            / f"g{thread.generation}"
+            / driver_label
             if self.config.host_session_persistence
             else None
         )
         session_id = f"{thread.thread_id}-g{thread.generation}" if session_dir is not None else None
+        session_ready_marker = session_dir / ".session_ready" if session_dir is not None else None
         has_native_session = bool(
-            session_dir is not None and session_dir.is_dir() and any(session_dir.iterdir())
+            session_ready_marker is not None and session_ready_marker.is_file()
         )
 
         system_parts = [
@@ -3914,6 +3923,15 @@ class ZeusService:
                     total_input_tokens=0,
                     total_output_tokens=0,
                 )
+
+        if (
+            session_ready_marker is not None
+            and turn_outcome.completed
+            and turn_outcome.native_session_persisted
+        ):
+            with contextlib.suppress(OSError):
+                session_ready_marker.parent.mkdir(parents=True, exist_ok=True)
+                session_ready_marker.write_text(f"{session_id}\n", encoding="utf-8")
 
         return _ZeusLoopOutcome(
             final_content=redact_host_secrets(turn_outcome.final_content),

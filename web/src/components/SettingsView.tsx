@@ -139,11 +139,11 @@ const FONT_OPTIONS: {
   },
 ];
 
-const SIZE_OPTIONS: { id: FontSizePreset; label: string; px: string }[] = [
-  { id: "sm", label: "紧凑", px: "13px" },
-  { id: "md", label: "标准", px: "14px" },
-  { id: "lg", label: "舒适", px: "15px" },
-  { id: "xl", label: "宽松", px: "16px" },
+const SIZE_OPTIONS: { id: FontSizePreset; label: string; scale: string }[] = [
+  { id: "sm", label: "紧凑", scale: "94%" },
+  { id: "md", label: "标准", scale: "100%" },
+  { id: "lg", label: "舒适", scale: "112%" },
+  { id: "xl", label: "宽松", scale: "125%" },
 ];
 
 const IDLE_DISTILL_OPTIONS: { minutes: number; label: string }[] = [
@@ -578,7 +578,7 @@ export function SettingsView({
                     onClick={() => updatePreferences({ fontSize: opt.id })}
                   >
                     <span>{t(opt.label)}</span>
-                    <span className="font-mono text-3xs text-muted-foreground">{opt.px}</span>
+                    <span className="font-mono text-3xs text-muted-foreground">{opt.scale}</span>
                   </button>
                 );
               })}

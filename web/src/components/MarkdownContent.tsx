@@ -243,7 +243,7 @@ function buildMarkdownComponents(compact: boolean, taskItemLabel: string): Compo
         <h3
           className={cn(
             "font-display font-semibold tracking-tight text-foreground",
-            compact ? "mt-2 mb-1 text-xs" : "mt-3.5 mb-1.5 text-[0.95rem] leading-snug",
+            compact ? "mt-2 mb-1 text-xs" : "mt-3.5 mb-1.5 text-[0.9375rem] leading-snug",
           )}
         >
           {children}

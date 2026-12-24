@@ -25,12 +25,34 @@
     "Liberation Mono", monospace;
 }
 
-@theme inline {
-  --text-2xs: 0.6875rem;
-  --text-2xs--line-height: calc(1 / 0.6875);
-  --text-3xs: 0.625rem;
-  --text-3xs--line-height: calc(0.875 / 0.625);
+/*
+ * Single-track rem typography scale shared by Tailwind v4 utilities (.text-*)
+ * and Ariadne CSS stylesheets (var(--text-*)). Declared via `@theme static`
+ * so every token is always emitted on :root and scales uniformly with
+ * html[data-font-size] without fixed-px overrides or hierarchy inversions.
+ */
+@theme static {
+  --text-3xs: 0.6875rem;
+  --text-3xs--line-height: 1rem;
+  --text-2xs: 0.75rem;
+  --text-2xs--line-height: 1.0625rem;
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.25rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.375rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.625rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: 2rem;
+  --text-3xl: 1.875rem;
+  --text-3xl--line-height: 2.25rem;
+}
 
+@theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -129,7 +151,7 @@
 
   /* ── Layout & Elevation Geometry ── */
   --control-radius: 0.5rem;
-  --workspace-topbar-height: 52px;
+  --workspace-topbar-height: max(52px, 3.25rem);
   --chat-content-max-width: 48rem;
   --z-sheet: 60;
   --z-popover: 70;
@@ -266,12 +288,6 @@
   --face-mono: var(--font-stack-mono);
   --face-display: var(--font-stack-serif);
 
-  --text-xs: 11px;
-  --text-sm: 12.5px;
-  --text-base: 14px;
-  --text-lg: 16px;
-  --text-xl: 20px;
-  --text-2xl: 26px;
   --font-weight-normal: 400;
   --font-weight-medium: 500;
   --tracking-label: 0.08em;
@@ -515,25 +531,21 @@
   --font-sans: var(--font-stack-mono);
 }
 
-/* ── Font Size Scale Presets ── */
+/* ── Font Size Scale Presets (Single-track rem root scaling) ── */
 html[data-font-size="sm"] {
-  font-size: 14.5px;
-  --text-base: 13px;
+  font-size: 15px;
 }
 
 html[data-font-size="md"] {
   font-size: 16px;
-  --text-base: 14px;
 }
 
 html[data-font-size="lg"] {
-  font-size: 17px;
-  --text-base: 15px;
+  font-size: 18px;
 }
 
 html[data-font-size="xl"] {
-  font-size: 18px;
-  --text-base: 16px;
+  font-size: 20px;
 }
 
 @layer utilities {

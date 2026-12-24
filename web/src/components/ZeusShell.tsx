@@ -1114,7 +1114,7 @@ export function ZeusShell({
         onMouseEnter={openHoverPeek}
         onMouseLeave={scheduleCloseHoverPeek}
         className={cn(
-          "h-full w-[264px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar",
+          "h-full w-[clamp(248px,16.5rem,308px)] shrink-0 flex-col border-r border-sidebar-border bg-sidebar",
           sidebarPinned
             ? "relative z-30 flex"
             : isSidebarPeek
@@ -1133,7 +1133,7 @@ export function ZeusShell({
             }}
           >
             <OlympusMark size={20} className="shrink-0" />
-            <span className="truncate font-display text-[15px] font-medium tracking-tight text-sidebar-foreground">
+            <span className="truncate font-display text-[0.9375rem] font-medium tracking-tight text-sidebar-foreground">
               Olympus4SWE
             </span>
           </button>
@@ -1313,32 +1313,34 @@ export function ZeusShell({
 
             {/* Collapsible Auto-Titled Chapter Archive */}
             <section className="flex flex-col gap-1">
-              <div className="flex items-center justify-between gap-1 px-2">
+              <div className="flex items-center justify-between gap-1.5 px-2">
                 <button
                   type="button"
                   id="zeus-chapters-toggle"
-                  className="inline-flex cursor-pointer items-center gap-1 rounded px-0.5 py-0.5 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground hover:text-sidebar-foreground"
+                  className="inline-flex min-w-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded px-0.5 py-0.5 text-3xs font-semibold uppercase tracking-wide text-sidebar-muted-foreground hover:text-sidebar-foreground"
                   onClick={() => setChaptersOpen((prev) => !prev)}
                 >
                   {chaptersOpen ? (
-                    <ChevronDown className="size-3" />
+                    <ChevronDown className="size-3 shrink-0" />
                   ) : (
-                    <ChevronRight className="size-3" />
+                    <ChevronRight className="size-3 shrink-0" />
                   )}
-                  <span>{t("过往章节")}</span>
+                  <span className="truncate">{t("过往章节")}</span>
                   {threads.length > 0 && (
-                    <span className="font-mono text-3xs opacity-75">({threads.length})</span>
+                    <span className="shrink-0 font-mono text-3xs opacity-75">
+                      ({threads.length})
+                    </span>
                   )}
                 </button>
                 {canHandoff && (
                   <button
                     type="button"
-                    className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-3xs font-medium text-primary hover:bg-sidebar-row-hover"
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-3xs font-medium text-primary hover:bg-sidebar-row-hover"
                     title={t("保存交接摘要并轻装进入下一阶段")}
                     onClick={() => void handleHandoffChapter()}
                     disabled={handingOff}
                   >
-                    <RefreshCw className={cn("size-2.5", handingOff && "animate-spin")} />
+                    <RefreshCw className={cn("size-2.5 shrink-0", handingOff && "animate-spin")} />
                     <span>{t("交接")}</span>
                   </button>
                 )}
@@ -1697,7 +1699,7 @@ export function ZeusShell({
               <div className="mb-7 flex flex-col items-center text-center">
                 <div className="mb-3 flex items-center gap-3">
                   <OlympusMark size={34} className="shrink-0" />
-                  <h2 className="font-display text-3xl font-normal tracking-tight text-foreground sm:text-[34px]">
+                  <h2 className="font-display text-3xl font-normal tracking-tight text-foreground sm:text-[2.125rem]">
                     {t("今天要推进什么？")}
                   </h2>
                 </div>

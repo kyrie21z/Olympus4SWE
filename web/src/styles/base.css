@@ -21,7 +21,7 @@ body {
   background: var(--surface-bg);
   color: var(--text-ink);
   font-family: var(--face-sans);
-  font-size: var(--text-base);
+  font-size: var(--text-sm);
   font-weight: var(--font-weight-normal);
   line-height: 1.55;
   overflow-x: hidden;

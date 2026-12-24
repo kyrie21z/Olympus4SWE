@@ -1082,3 +1082,128 @@ def test_right_project_qa_drawer_auto_pull_digest_divider_and_routing_settings(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_typography_single_track_scale_and_hierarchy_monotonicity(
+    tmp_path: Path, browser
+) -> None:
+    """Issue #427: fontSize presets (sm/md/lg/xl) scale all typography tokens monotonically
+    with zero fixed-px overrides, strict Markdown heading hierarchy, and zero xl overflow."""
+    markdown_reply = "\n".join(
+        [
+            "# Heading One",
+            "",
+            "Body paragraph explaining unified typography scale.",
+            "",
+            "## Heading Two",
+            "",
+            "### Heading Three",
+            "",
+            "| Col A | Col B |",
+            "| --- | --- |",
+            "| alpha | beta |",
+            "",
+            "```python",
+            "print('olympus')",
+            "```",
+        ]
+    )
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        return ZeusService(
+            provider=MockLLMProvider(
+                responses=[
+                    LLMResponse(
+                        content=markdown_reply,
+                        usage=UsageStats(input_tokens=20, output_tokens=30),
+                    )
+                ]
+            ),
+            config=ZeusConfig(olympus_home=kwargs["olympus_home"]),
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.goto(f"{url}/")
+        page.locator("#zeus-sidebar-toggle").click()
+        expect(page.locator("#zeus-sidebar")).to_have_attribute("data-state", "pinned")
+
+        page.locator("#zeus-composer-input").fill("Verify typography presets")
+        page.locator("#zeus-composer-send").click()
+        expect(page.locator(".zeus-assistant-text table")).to_be_visible(timeout=10_000)
+
+        measured: dict[str, dict[str, float]] = {}
+        for preset in ("sm", "md", "lg", "xl"):
+            page.evaluate(
+                "preset => { document.documentElement.dataset.fontSize = preset; }",
+                preset,
+            )
+            measured[preset] = page.evaluate(
+                """() => {
+                    const fs = (sel) => {
+                        const el = document.querySelector(sel);
+                        return parseFloat(getComputedStyle(el).fontSize);
+                    };
+                    return {
+                        root: fs("html"),
+                        prose: fs(".zeus-assistant-text p"),
+                        composer: fs("#zeus-composer-input"),
+                        sidebarBrand: fs("#zeus-sidebar span.font-display"),
+                        sidebarZeus: fs("#zeus-nav-agent span.font-display"),
+                        section3xs: fs("#zeus-sidebar .uppercase"),
+                        h1: fs(".zeus-assistant-text h1"),
+                        h2: fs(".zeus-assistant-text h2"),
+                        h3: fs(".zeus-assistant-text h3"),
+                        codePre: fs(".zeus-assistant-text [data-md-code-block] pre"),
+                        codeHeader: fs(".zeus-assistant-text [data-md-code-block] span"),
+                        tableCell: fs(".zeus-assistant-text table td"),
+                        overflow: document.documentElement.scrollWidth
+                            > document.documentElement.clientWidth + 1 ? 1 : 0,
+                    };
+                }"""
+            )
+
+        # Every measured element must strictly scale across sm < md < lg < xl.
+        for key in (
+            "root",
+            "prose",
+            "composer",
+            "sidebarBrand",
+            "sidebarZeus",
+            "section3xs",
+            "h1",
+            "h2",
+            "h3",
+            "codePre",
+            "codeHeader",
+            "tableCell",
+        ):
+            values = [measured[p][key] for p in ("sm", "md", "lg", "xl")]
+            assert values[0] < values[1] < values[2] < values[3], (
+                f"{key} failed monotonic scaling: {values}"
+            )
+
+        # Strict hierarchy and readability floor at both default md and max xl.
+        for preset in ("md", "xl"):
+            m = measured[preset]
+            assert (
+                m["h1"]
+                > m["h2"]
+                > m["h3"]
+                > m["prose"]
+                > m["codePre"]
+                > m["codeHeader"]
+                > m["section3xs"]
+            ), f"Hierarchy inversion at {preset}: {m}"
+            assert m["codePre"] == m["tableCell"]
+            assert m["overflow"] == 0, f"Horizontal overflow at 1280x800 in {preset}"
+
+        assert measured["md"]["prose"] >= 14.0
+        assert measured["md"]["codePre"] >= 13.0
+        assert measured["xl"]["prose"] >= 17.0
+        page.close()
+    finally:
+        _stop_server(ctx)

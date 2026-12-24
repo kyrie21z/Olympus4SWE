@@ -2769,10 +2769,14 @@ def build_board_payload(
     if limit is not None:
         cap = max(limit, 0)
         if ball_holder is None and cap > 0:
-            human_runs = [item for item in runs if item["ball_holder"] == "human"]
-            other_runs = [item for item in runs if item["ball_holder"] != "human"]
-            remaining = max(cap - len(human_runs), 0)
-            runs = [*human_runs, *other_runs[:remaining]]
+            active_runs = [
+                item for item in runs if item["ball_holder"] in ("human", "agent")
+            ]
+            done_runs = [
+                item for item in runs if item["ball_holder"] not in ("human", "agent")
+            ]
+            remaining = max(cap - len(active_runs), 0)
+            runs = [*active_runs, *done_runs[:remaining]]
         else:
             runs = runs[:cap]
     return {

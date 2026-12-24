@@ -40,6 +40,8 @@ EscalationRulingAction = Literal["auto_resolve", "escalate_user", "bounce_hermes
 MAX_ESCALATION_ROUNDS = 2
 MAX_BOUNCE_ROUNDS = 1
 DEFAULT_STALE_AFTER_SECONDS = 14_400
+HOST_EXEC_APPROVAL_PAUSE_KIND = "host_exec_approval"
+DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS = 900
 
 _EMERGENCY_KEYWORDS: tuple[str, ...] = (
     "credential",
@@ -173,6 +175,8 @@ def classify_escalation_risk_and_category(
 
     if explicit_category is not None:
         category: EscalationCategory = explicit_category
+    elif pause_kind == HOST_EXEC_APPROVAL_PAUSE_KIND:
+        return "approval", "high"
     elif pause_kind == "infra_error":
         category = "infra_error"
     elif pause_kind == "approval" or gate in ("spec", "direction", "design", "plan"):
@@ -347,7 +351,35 @@ def format_symmetric_user_card(packet: EscalationPacket) -> str:
     return "\n".join(lines)
 
 
+def build_host_exec_approval_options(
+    *,
+    action_summary: str,
+    risk_reason: str,
+) -> list[SymmetricOption]:
+    """Build symmetric approve/reject options for a host-execution confirmation card."""
+    return [
+        SymmetricOption(
+            option_id="approve",
+            label="Approve & Execute",
+            summary=f"Authorize this exact host action once: {action_summary}",
+            failure_cost=risk_reason,
+            is_do_nothing_baseline=False,
+        ),
+        SymmetricOption(
+            option_id="reject",
+            label="Reject & Block",
+            summary="Refuse this host action without executing it.",
+            failure_cost=(
+                "The requested operation does not run; Zeus will report the block "
+                "or ask for a safer alternative."
+            ),
+            is_do_nothing_baseline=True,
+        ),
+    ]
+
+
 __all__ = [
+    "DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS",
     "DEFAULT_STALE_AFTER_SECONDS",
     "EscalationCategory",
     "EscalationPacket",
@@ -357,10 +389,12 @@ __all__ = [
     "EscalationRulingAction",
     "EscalationScope",
     "EscalationStatus",
+    "HOST_EXEC_APPROVAL_PAUSE_KIND",
     "MAX_BOUNCE_ROUNDS",
     "MAX_ESCALATION_ROUNDS",
     "SymmetricOption",
     "build_effective_ruling_message",
+    "build_host_exec_approval_options",
     "check_auto_resolve_allowed",
     "check_bounce_allowed",
     "classify_escalation_risk_and_category",

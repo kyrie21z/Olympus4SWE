@@ -17,6 +17,8 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
 }) {
   const t = useT();
   const dialog = useRef<HTMLDialogElement>(null);
+  const overview = useRef<HTMLElement>(null);
+  const historyPanel = useRef<HTMLElement>(null);
   const eventHeading = useRef<HTMLHeadingElement>(null);
   const focusSelected = useRef(initialSeq !== undefined);
   const [index, setIndex] = useState<ReturnType<typeof indexReplay> | null>(null);
@@ -38,25 +40,26 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); });
     return () => abort.abort();
   }, [runId, horizon, initialSeq, request]);
-  const tasks = useMemo(() => index?.tasksAt(cursor) ?? [], [index, cursor]);
   const exportThrough = raw ? cursor : horizon;
+  const tasks = useMemo(() => index?.tasksAt(exportThrough) ?? [], [index, exportThrough]);
+  const taskHeading = t(raw ? "已观测任务" : "回放终点的任务记录");
   const versions = useMemo(() => index?.specVersionsAt(exportThrough), [index, exportThrough]);
   const groups = useMemo(() => index?.categoriesAt(horizon), [index, horizon]);
   const incidents = useMemo(() => index?.incidentsAt(horizon) ?? [], [index, horizon]);
+  function focusEvent() {
+    historyPanel.current?.scrollTo({ top: 0 });
+    historyPanel.current?.scrollIntoView({ block: "start" });
+    eventHeading.current?.focus();
+    focusSelected.current = false;
+  }
   function openSource(seq: number) {
     focusSelected.current = true;
     setCursor(seq);
     setRaw(true);
-    if (raw && cursor === seq) {
-      eventHeading.current?.focus();
-      focusSelected.current = false;
-    }
+    if (raw && cursor === seq) focusEvent();
   }
   useEffect(() => {
-    if (raw && focusSelected.current && eventHeading.current) {
-      eventHeading.current.focus();
-      focusSelected.current = false;
-    }
+    if (raw && focusSelected.current && eventHeading.current) focusEvent();
   }, [raw, cursor, index]);
   const source = index?.events[cursor - 1];
   const event = source && eventEvidence(source).record;
@@ -81,15 +84,15 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
         }
       }}>
       <header className="replay-head">
-        <div><span className="badge" data-variant="live">{t("只读回放")}</span>
-          <h2 id="replay-title" className="dialog-title">{t("故障复盘")}</h2><code>{runId}</code></div>
+        <div className="replay-row"><h2 id="replay-title" className="dialog-title">{t("故障复盘")}</h2>
+          <span className="badge" data-variant="live">{t("只读回放")}</span><code>{runId}</code></div>
         <button type="button" className="btn" onClick={() => dialog.current?.close()}>{t("回到实时")}</button>
       </header>
       {failed ? <div role="alert">{t("未能读取完整历史。")}
         <button type="button" className="btn" onClick={() => setRequest(n => n + 1)}>{t("重试")}</button></div>
         : !index ? <p role="status">{t("正在读取事件…")}</p>
-        : <>
-          <section aria-label={t("整体概览")}>
+        : <div className="replay-body scroller">
+          <section ref={overview} tabIndex={-1} className="replay-overview scroller" aria-label={t("整体概览")}>
           <div className="replay-row replay-summary">
             <strong>{t("涉及 {n} 个故障任务", { n: incidents.length })}</strong>
             <small>{t("概览截至事件 {n}", { n: horizon })}</small>
@@ -107,34 +110,48 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
             <h3>{item.reason ?? t(item.failure.label)}</h3>
             <p>{publicActor(item.failure.actor)}{item.attempt && <> · {t("第 {n} 次尝试", { n: item.attempt })}</>}</p>
             <dl>
-              <dt>{t("故障证据")}</dt><dd><button className="btn" onClick={() => openSource(item.failure.seq)}>
+              <dt>{t("故障证据")}</dt><dd><button className="btn"
+                aria-current={raw && item.failure.seq === cursor ? "step" : undefined}
+                onClick={() => openSource(item.failure.seq)}>
                 {t(item.failure.label)} · #{item.failure.seq}</button></dd>
               <dt>{t("后续处理")}</dt><dd>{!item.intervention && !item.restart && t("暂无重试或改派记录")}
-                {[item.intervention, item.restart].map(note => note && <button key={note.seq} className="btn" onClick={() => {
-                  openSource(note.seq);
-                }}>{t(note.label)}{publicActor(note.actor) && ` · ${note.actor}`} · #{note.seq}</button>)}</dd>
-              <dt>{t("验证结果")}</dt><dd>{item.result ? <button className="btn" onClick={() => {
-                openSource(item.result!.seq);
-              }}>{t(item.result.label)} · #{item.result.seq}</button> : t("尚未记录该任务后续通过验收")}</dd>
+                {[item.intervention, item.restart].map(note => note && <button key={note.seq} className="btn"
+                  aria-current={raw && note.seq === cursor ? "step" : undefined}
+                  onClick={() => openSource(note.seq)}>{t(note.label)}{publicActor(note.actor) && ` · ${note.actor}`} · #{note.seq}</button>)}</dd>
+              <dt>{t("验证结果")}</dt><dd>{item.result ? <button className="btn"
+                aria-current={raw && item.result.seq === cursor ? "step" : undefined}
+                onClick={() => openSource(item.result!.seq)}>{t(item.result.label)} · #{item.result.seq}</button> : t("尚未记录该任务后续通过验收")}</dd>
             </dl>
             {publicId(item.id) && <AttemptEvidence runId={runId} incident={item} onEvent={openSource} />}
           </article>)}
           </section>
-          <section className="replay-history" aria-labelledby="replay-history-heading">
-          <h3 id="replay-history-heading">{t("历史详情")}</h3>
+          <section ref={historyPanel} className="replay-history scroller" aria-labelledby="replay-history-heading">
           <div className="replay-row replay-history-actions">
+            <h3 id="replay-history-heading">{t("历史详情")}</h3>
+            <button type="button" className="btn replay-back" onClick={() => {
+              overview.current?.focus({ preventScroll: true });
+              overview.current?.scrollIntoView({ block: "start" });
+            }}>{t("返回故障摘要")}</button>
             <button type="button" className="btn" aria-expanded={raw} aria-controls="replay-source"
               onClick={() => setRaw(value => !value)}>{t(raw ? "收起原始事件" : "查看原始事件")}</button>
-            <div className="replay-row replay-downloads" role="group" aria-label={t("导出复盘")}>
-              <small>{t("报告截至事件 {n}", { n: exportThrough })}</small>
-              {(["md", "json"] as const).map(format => <button className="btn" key={format} type="button"
-                onClick={() => downloadReplayReport(buildReplayReport(runId, exportThrough, index, t), format, t)}>
-                {t(format === "md" ? "下载 Markdown" : "下载 JSON")}
-              </button>)}
-            </div>
           </div>
-          {versions && <SpecVersionHistory history={versions} through={exportThrough} onEvent={openSource} />}
+          <div className="replay-row replay-downloads" role="group" aria-label={t("导出复盘")}>
+            <small>{t("报告截至事件 {n}", { n: exportThrough })}</small>
+            {(["md", "json"] as const).map(format => <button className="btn" key={format} type="button"
+              onClick={() => downloadReplayReport(buildReplayReport(runId, exportThrough, index, t), format, t)}>
+              {t(format === "md" ? "下载 Markdown" : "下载 JSON")}
+            </button>)}
+          </div>
+          {!raw && <p className="replay-hint">{t("选择关键节点、故障证据或任务事件，查看当时的任务状态。")}</p>}
           <div id="replay-source" hidden={!raw}>{raw && <>
+          <section className="replay-event" aria-label={t("当前事件")}>
+            {event ? <><h3 ref={eventHeading} tabIndex={-1} aria-live="polite">{t(currentStop?.label ?? "当前事件")} <code>#{event.event_seq}</code></h3>
+              <code>{event.event_type ?? t("事件类型未显示")}</code>
+              <p>{[event.stage, event.actor].filter(Boolean).join(" · ")}
+                {event.created_at && <> · <time dateTime={event.created_at}>{event.created_at}</time></>}</p>
+              {(currentStop?.target || event.task_id) && <code>{currentStop?.target ?? event.task_id}</code>}
+            </> : <p>{t("尚无事件记录")}</p>}
+          </section>
           <section className="replay-controls" aria-label={t("回放位置")}>
             <div className="replay-row">
               <strong>{t("事件序号")} <output>#{cursor}</output> / {horizon}</strong>
@@ -160,16 +177,10 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
               <button className="btn" type="button" disabled={cursor >= horizon} onClick={() => step(1)}>{t("下一步")}</button>
             </div>
           </section>
-          <section className="replay-event" aria-label={t("当前事件")}>
-            {event ? <><h3 ref={eventHeading} tabIndex={-1} aria-live="polite">{t(currentStop?.label ?? "当前事件")} <code>#{event.event_seq}</code></h3>
-              <code>{event.event_type ?? t("事件类型未显示")}</code>
-              <p>{[event.stage, event.actor].filter(Boolean).join(" · ")}
-                {event.created_at && <> · <time dateTime={event.created_at}>{event.created_at}</time></>}</p>
-              {(currentStop?.target || event.task_id) && <code>{currentStop?.target ?? event.task_id}</code>}
-            </> : <p>{t("尚无事件记录")}</p>}
-          </section>
-          <section aria-label={t("已观测任务")}>
-            <h3>{t("已观测任务")} · {tasks.length}</h3>
+          </>}</div>
+          {versions && <SpecVersionHistory history={versions} through={exportThrough} onEvent={openSource} />}
+          <section aria-label={taskHeading}>
+            <h3>{taskHeading} · {tasks.length}</h3>
             {!tasks.length ? <p>{t("此时尚无任务状态记录。")}</p> :
               <ul className="replay-tasks">{tasks.map(task => {
                 const meta = statusMeta(task.status, task.status === "accepted_with_risk" ? "risk" : null);
@@ -178,13 +189,12 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
                     <small>{publicActor(task.actor)}{task.attempt && <> · {t("第 {n} 次尝试", { n: task.attempt })}</>}</small></div>
                   <span className="badge" data-variant={meta.variant}>{meta.glyph} {meta.label}</span>
                   <button type="button" className="btn" aria-label={t("查看事件 {n}", { n: task.seq })}
-                    onClick={() => setCursor(task.seq)}>#{task.seq}</button>
+                    onClick={() => openSource(task.seq)}>#{task.seq}</button>
                 </li>;
               })}</ul>}
           </section>
-          </>}</div>
           </section>
-        </>}
+        </div>}
     </dialog>
   );
 }

@@ -47,6 +47,8 @@ from olympus.core.global_context import (
     GlobalContextStore,
 )
 from olympus.core.global_contracts import (
+    DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS,
+    HOST_EXEC_APPROVAL_PAUSE_KIND,
     MAX_ESCALATION_ROUNDS,
     EscalationCategory,
     EscalationPacket,
@@ -68,9 +70,17 @@ from olympus.core.global_store import (
     open_sqlite_readonly,
     resolve_olympus_home,
 )
+from olympus.core.host_exec_policy import redact_secrets as redact_host_secrets
 from olympus.core.provisioning_rules import ProvisioningValidationError
 from olympus.core.store import RunStore
-from olympus.harness.driver import ExecutionDriversConfig
+from olympus.harness.driver import (
+    AgentDriver,
+    DriverRegistry,
+    DriverTurnRequest,
+    ExecutionDriversConfig,
+    McpServerSpec,
+    default_driver_factories,
+)
 from olympus.memory import (
     DEFAULT_LESSONS_MAP_MAX_CHARS,
     RECALL_DEFAULT_MAX_CHARS,
@@ -108,6 +118,11 @@ from olympus.session.runner import (
     extract_run_pause_snapshot,
     extract_run_pause_snapshot_readonly,
 )
+from olympus.session.zeus_mcp import (
+    HostApprovalBroker,
+    ZeusMcpBridge,
+    get_host_approval_broker,
+)
 
 ZEUS_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -143,11 +158,17 @@ _ZEUS_SYSTEM_PROMPT = (
     "You are Olympus Zeus (Global Chief of Staff), the user's fast, direct second self "
     "across all registered projects.\n\n"
     "Hard rules:\n"
-    "1. Never inspect single-project source code and never directly run the 9 engineering "
-    "workflows (you have no file-reading or workflow-dispatch tools).\n"
-    "2. For any task targeting a registered project, call "
-    "`delegate_to_project(project_ref, objective, constraints, depends_on, mode)` so that "
-    "project's own Hermes inspects the repo and routes the right engineering workflow.\n"
+    "1. You have direct local host execution access via your external agent's native file "
+    "and shell tools (read, write, edit, bash). Use them directly to inspect local ports, "
+    "processes, `/tmp` logs, arbitrary host files, and perform quick lightweight host ops. "
+    "Before any high-risk or destructive action (such as `rm -rf`, database DROP/TRUNCATE, "
+    "`git push --force`, `git reset --hard`, `sudo`/`systemctl`, reading private keys, or "
+    "overwriting `.env`/system configs), call the MCP tool `request_user_confirmation` and "
+    "wait for explicit user approval. Never invoke raw project engineering workflows directly "
+    "(you have no workflow-dispatch tools).\n"
+    "2. For multi-file feature work, TDD, refactors, or PR delivery targeting a registered "
+    "project, call `delegate_to_project(project_ref, objective, constraints, depends_on, mode)` "
+    "so that project's own Hermes works in an isolated worktree with verification.\n"
     "3. For tasks spanning multiple registered projects, call `delegate_to_project` once per "
     "affected project and express ordering via `depends_on`.\n"
     "4. For creating a brand-new (greenfield) project, call `create_project` with "
@@ -212,6 +233,10 @@ class ZeusConfig:
     execution_drivers: ExecutionDriversConfig | None = None
     idle_distill_minutes: int = 20
     auto_distill_on_gap: bool = True
+    host_driver_spec: str | None = None
+    host_session_persistence: bool = True
+    host_approval_timeout_seconds: int = DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS
+    use_external_host_driver: bool = True
 
 
 def _provider_session_overrides(provider: LLMProvider) -> dict[str, Any]:
@@ -2586,10 +2611,14 @@ class ZeusService:
         escalation_resume_bridge: EscalationResumeBridge | None = None,
         scratch_runner: ScratchDirectRunner | None = None,
         embedding_provider: EmbeddingProvider | None = None,
+        host_driver: AgentDriver | None = None,
+        approval_broker: HostApprovalBroker | None = None,
     ) -> None:
         self.provider = provider
         self.router_provider = router_provider
         self.config = config or ZeusConfig()
+        self.host_driver = host_driver
+        self.approval_broker = approval_broker or get_host_approval_broker()
         if provisioner is not None:
             self.provisioner = provisioner
             self.olympus_home = provisioner.olympus_home
@@ -3544,11 +3573,62 @@ class ZeusService:
                 "summary": f"Idempotent replay for {recorded.escalation_id}.",
             }
 
-        res = self._push_ruling_downward(
-            packet=recorded,
-            ruling=ruling,
-            zeus_thread_id=recorded.zeus_thread_id,
-        )
+        if recorded.pause_kind == HOST_EXEC_APPROVAL_PAUSE_KIND:
+            if selected_option_id == "reject" or approve_gate is False:
+                approved = False
+            elif selected_option_id == "approve" or approve_gate is True:
+                approved = True
+            else:
+                approved = False
+            woken = self.approval_broker.resolve(
+                recorded.escalation_id,
+                approved=approved,
+                ruling_message=clean_msg,
+            )
+            if not woken:
+                fenced = self.store.mark_escalation_applied(
+                    recorded.escalation_id,
+                    status="fenced",
+                    ruling_payload_patch={
+                        "resume_outcome": "fenced",
+                        "reason": "approval_waiter_expired",
+                        "approved": approved,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "fenced": True,
+                    "approved": False,
+                    "escalation": fenced.model_dump(mode="json"),
+                    "summary": (
+                        f"Host confirmation {recorded.escalation_id} expired or "
+                        "server restarted before approval (fenced)."
+                    ),
+                }
+            applied = self.store.mark_escalation_applied(
+                recorded.escalation_id,
+                status="applied",
+                ruling_payload_patch={
+                    "resume_outcome": "applied",
+                    "approved": approved,
+                },
+            )
+            res: dict[str, Any] = {
+                "ok": True,
+                "fenced": False,
+                "approved": approved,
+                "escalation": applied.model_dump(mode="json"),
+                "summary": (
+                    f"Host confirmation {recorded.escalation_id} "
+                    f"{'approved' if approved else 'rejected'}."
+                ),
+            }
+        else:
+            res = self._push_ruling_downward(
+                packet=recorded,
+                ruling=ruling,
+                zeus_thread_id=recorded.zeus_thread_id,
+            )
         rule_text = (persist_profile_rule or "").strip()
         if not rule_text and apply_suggested_rule and recorded.profile_rule_suggestion:
             rule_text = recorded.profile_rule_suggestion.strip()
@@ -3682,6 +3762,185 @@ class ZeusService:
         messages.append(ChatMessage(role="user", content=user_message))
         return messages
 
+    def _resolve_host_driver(self) -> tuple[AgentDriver, dict[str, Any]] | None:
+        """Resolve the external AgentDriver used for native host-execution Zeus turns."""
+        if not self.config.use_external_host_driver:
+            return None
+        if self.host_driver is not None:
+            return self.host_driver, {
+                "model": None,
+                "pi_provider": self.config.pi_provider,
+                "thinking_level": self.config.thinking_level,
+                "context_window": None,
+            }
+        if getattr(self.provider, "supports_external_driver", False):
+            unwrapped = getattr(self.provider, "driver", None)
+            if unwrapped is not None:
+                target = getattr(self.provider, "target", None)
+                effective_pi = (
+                    target.effective_pi_provider()
+                    if target is not None and hasattr(target, "effective_pi_provider")
+                    else self.config.pi_provider
+                )
+                return unwrapped, {
+                    "model": getattr(target, "model", None),
+                    "pi_provider": effective_pi,
+                    "thinking_level": getattr(target, "thinking_level", None)
+                    or self.config.thinking_level,
+                    "context_window": getattr(target, "context_window", None),
+                }
+        spec = (self.config.host_driver_spec or "").strip()
+        if spec:
+            registry = DriverRegistry(
+                factories=default_driver_factories(
+                    store=None,
+                    run_id=None,
+                    provider=None,
+                    execution_drivers=self.config.execution_drivers,
+                )
+            )
+            resolved, _ = registry.resolve(spec)
+            return resolved, {
+                "model": None,
+                "pi_provider": self.config.pi_provider,
+                "thinking_level": self.config.thinking_level,
+                "context_window": None,
+            }
+        return None
+
+    def _run_zeus_driver_turn(
+        self,
+        *,
+        driver: AgentDriver,
+        driver_opts: Mapping[str, Any],
+        toolkit: ZeusToolkit,
+        thread: ZeusThread,
+        user_message_id: str,
+        initial_messages: Sequence[ChatMessage],
+        clean_message: str,
+        initial_project: ProjectRecord | None,
+    ) -> _ZeusLoopOutcome:
+        """Execute a Zeus turn natively on an external AgentDriver with Olympus MCP attached."""
+        workspace_cwd = (
+            Path(initial_project.root_path).resolve()
+            if initial_project is not None and Path(initial_project.root_path).is_dir()
+            else Path.home().resolve()
+        )
+        raw_driver_name = str(getattr(driver, "name", "") or "external").strip().lower()
+        driver_label = "".join(
+            ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in raw_driver_name
+        ) or "external"
+        session_dir: Path | None = (
+            self.olympus_home
+            / "zeus_sessions"
+            / thread.thread_id
+            / f"g{thread.generation}"
+            / driver_label
+            if self.config.host_session_persistence
+            else None
+        )
+        session_id = f"{thread.thread_id}-g{thread.generation}" if session_dir is not None else None
+        session_ready_marker = session_dir / ".session_ready" if session_dir is not None else None
+        has_native_session = bool(
+            session_ready_marker is not None and session_ready_marker.is_file()
+        )
+
+        system_parts = [
+            msg.content.strip()
+            for msg in initial_messages
+            if msg.role == "system" and msg.content.strip()
+        ]
+        system_prompt = "\n\n".join(system_parts)
+        if has_native_session:
+            user_prompt = clean_message
+        else:
+            history_parts: list[str] = []
+            for msg in initial_messages:
+                if msg.role == "system":
+                    continue
+                if msg.role == "user":
+                    history_parts.append(f"[USER]\n{msg.content}")
+                elif msg.role == "assistant":
+                    history_parts.append(f"[ASSISTANT]\n{msg.content}")
+            user_prompt = "\n\n".join(history_parts) if history_parts else clean_message
+
+        with ZeusMcpBridge(
+            toolkit=toolkit,
+            store=self.store,
+            zeus_thread_id=thread.thread_id,
+            user_message_id=user_message_id,
+            olympus_home=self.olympus_home,
+            active_project_id=initial_project.project_id if initial_project is not None else None,
+            default_cwd=workspace_cwd,
+            broker=self.approval_broker,
+            approval_timeout_seconds=self.config.host_approval_timeout_seconds,
+        ) as bridge:
+            mcp_spec = McpServerSpec(
+                name="olympus_zeus",
+                transport="http",
+                url=bridge.mcp_url,
+                bearer_token_env_var="OLYMPUS_ZEUS_MCP_TOKEN",
+                description=(
+                    "Olympus Zeus global control-plane tools (project management, "
+                    "delegation, Nyx memory, escalations) and blocking user confirmation cards."
+                ),
+                exposure="direct",
+                timeout_seconds=self.config.host_approval_timeout_seconds + 30,
+            )
+            extra_env = {
+                "OLYMPUS_ZEUS_MCP_TOKEN": bridge.token,
+                "OLYMPUS_ZEUS_MCP_URL": bridge.mcp_url,
+                "OLYMPUS_ZEUS_POLICY_URL": bridge.base_url,
+                "OLYMPUS_ZEUS_POLICY_TOKEN": bridge.token,
+            }
+            request = DriverTurnRequest(
+                workspace_path=workspace_cwd,
+                env_root=workspace_cwd,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                actor="zeus",
+                read_only=False,
+                disable_tools=False,
+                strict_scope=False,
+                isolation_profile="native",
+                session_dir=session_dir,
+                session_id=session_id,
+                mcp_servers=[mcp_spec],
+                extra_env=extra_env,
+                host_exec_mode=True,
+                model=driver_opts.get("model"),
+                pi_provider=driver_opts.get("pi_provider"),
+                thinking_level=driver_opts.get("thinking_level"),
+                context_window=driver_opts.get("context_window"),
+            )
+            try:
+                turn_outcome = driver.run_turn(request)
+            except Exception as exc:  # noqa: BLE001 - surface driver failure cleanly
+                return _ZeusLoopOutcome(
+                    final_content="",
+                    steps_taken=1,
+                    stop_reason=f"driver_error: {exc}",
+                    total_input_tokens=0,
+                    total_output_tokens=0,
+                )
+
+        if (
+            session_ready_marker is not None
+            and turn_outcome.completed
+            and turn_outcome.native_session_persisted
+        ):
+            with contextlib.suppress(OSError):
+                session_ready_marker.parent.mkdir(parents=True, exist_ok=True)
+                session_ready_marker.write_text(f"{session_id}\n", encoding="utf-8")
+
+        return _ZeusLoopOutcome(
+            final_content=redact_host_secrets(turn_outcome.final_content),
+            steps_taken=max(1, turn_outcome.steps_taken),
+            stop_reason=turn_outcome.stop_reason,
+            total_input_tokens=turn_outcome.total_input_tokens,
+            total_output_tokens=turn_outcome.total_output_tokens,
+        )
+
     def send_message(
         self,
         message: str,
@@ -3757,13 +4016,27 @@ class ZeusService:
             user_message=clean_message,
             resolved_project=initial_project,
         )
-        outcome = _run_zeus_turn_loop(
-            provider=self.provider,
-            toolkit=toolkit,
-            initial_messages=initial_messages,
-            max_steps=self.config.max_steps,
-            temperature=self.config.temperature,
-        )
+        resolved_host = self._resolve_host_driver()
+        if resolved_host is not None:
+            host_driver, host_driver_opts = resolved_host
+            outcome = self._run_zeus_driver_turn(
+                driver=host_driver,
+                driver_opts=host_driver_opts,
+                toolkit=toolkit,
+                thread=thread,
+                user_message_id=user_msg.message_id,
+                initial_messages=initial_messages,
+                clean_message=clean_message,
+                initial_project=initial_project,
+            )
+        else:
+            outcome = _run_zeus_turn_loop(
+                provider=self.provider,
+                toolkit=toolkit,
+                initial_messages=initial_messages,
+                max_steps=self.config.max_steps,
+                temperature=self.config.temperature,
+            )
         reply_text = outcome.final_content.strip()
         if not reply_text:
             if toolkit.delegations:

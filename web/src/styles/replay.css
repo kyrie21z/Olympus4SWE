@@ -1,43 +1,80 @@
 #run-replay {
-  inline-size: min(680px, calc(100vw - var(--space-6)));
+  margin: auto;
+  inline-size: min(1440px, calc(100vw - var(--space-6)));
   max-inline-size: none;
   max-block-size: calc(100dvh - var(--space-6));
   overflow: auto;
   overflow-wrap: anywhere;
 }
-#run-replay::backdrop { background: var(--surface-bg); }
+#run-replay[open] {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+#run-replay > :is(p, [role="alert"]) { padding: var(--space-5); }
+#run-replay .btn { white-space: normal; max-inline-size: 100%; }
+.replay-body { min-block-size: 0; overflow: auto; }
+.replay-overview, .replay-history { min-inline-size: 0; padding: var(--space-4) var(--space-5); }
+.replay-history { border-block-start: 1px solid var(--rule); }
+@media (min-width: 960px) and (min-height: 500px) {
+  #run-replay[open]:has(.replay-body) { block-size: min(940px, calc(100dvh - var(--space-6))); }
+  .replay-body {
+    display: grid;
+    grid-template-columns: minmax(0, 47fr) minmax(0, 53fr);
+    grid-template-rows: minmax(0, 1fr);
+    flex: 1;
+    overflow: hidden;
+  }
+  .replay-overview, .replay-history { overflow: auto; overscroll-behavior: contain; }
+  .replay-history { border-block-start: 0; border-inline-start: 1px solid var(--rule); }
+  .replay-history .replay-back { display: none; }
+}
 .replay-head, .replay-row, .replay-tasks li {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
 }
-.replay-head { justify-content: space-between; align-items: start; margin-block-end: var(--space-4); }
-.replay-head h2 { margin-block: var(--space-2) var(--space-1); }
+.replay-head {
+  flex: none;
+  justify-content: space-between;
+  padding: var(--space-4) var(--space-5);
+  border-block-end: 1px solid var(--rule);
+}
+.replay-head > div { flex: 1; min-inline-size: 0; }
+.replay-head h2 { margin: 0; font-weight: var(--font-weight-medium); }
 .replay-head code, .replay-event p, .replay-tasks small { color: var(--text-muted); font-size: var(--text-sm); }
 .replay-controls { background: var(--surface-sunk); padding: var(--space-3); border-radius: var(--radius); }
 .replay-controls input { inline-size: 100%; accent-color: var(--accent); margin-block: var(--space-3); }
 .replay-milestones { margin-block-end: var(--space-2); }
 .replay-milestones small { color: var(--text-muted); }
 .milestone-overview { border-block-start: 1px solid var(--rule); padding-block: var(--space-2) var(--space-3); }
-.milestone-categories .btn[aria-pressed="true"], .milestone-overview .btn[aria-current="step"] {
+.milestone-categories .btn[aria-pressed="true"], .replay-overview .btn[aria-current="step"] {
   border-color: var(--accent);
+  color: var(--accent-fg);
   background: var(--surface-sunk);
 }
 .milestone-categories span, .milestone-overview small, .milestone-overview p { color: var(--text-muted); }
 .milestone-overview ul { display: grid; gap: var(--space-1); list-style: none; margin: var(--space-2) 0 0; padding: 0; }
-.milestone-overview li .btn { text-align: start; white-space: normal; }
-.replay-summary { justify-content: space-between; padding-block-end: var(--space-2); }
-.replay-history { border-block-start: 1px solid var(--rule); }
-.replay-history-actions { justify-content: space-between; margin-block-end: var(--space-3); }
-.replay-downloads small { color: var(--text-muted); }
+.milestone-overview li .btn { text-align: start; justify-content: flex-start; inline-size: 100%; }
+.milestone-overview li code { flex: none; }
+.replay-summary { justify-content: space-between; padding-block: var(--space-2) var(--space-3); }
+.replay-history-actions { justify-content: space-between; margin-block-end: var(--space-2); }
+.replay-downloads small { color: var(--text-muted); margin-inline-end: auto; }
+.replay-hint { margin-block-start: var(--space-4); color: var(--text-secondary); }
+.replay-history .version-history { margin-block: var(--space-4); }
 .incident-card { border-block-start: 1px solid var(--rule); padding-block: var(--space-4); }
 .incident-card header strong { font-family: var(--face-mono); }
 #run-replay .incident-card h3 { font-size: var(--text-xl); }
 .incident-card p, .replay-summary small, .incident-card dt { color: var(--text-muted); }
-.incident-card dl { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: var(--space-2) var(--space-3); }
-.incident-card dd { margin: 0; }
-.incident-card dd button { margin-inline-end: var(--space-1); }
+.incident-card dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+  margin-block-start: var(--space-2);
+}
+.incident-card dd { display: flex; flex-wrap: wrap; gap: var(--space-1); margin: 0; }
 .attempt-evidence { margin-block-start: var(--space-3); }
 .attempt-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: var(--space-2); }
 .attempt-column { margin-block-start: var(--space-2); padding: var(--space-3); border: 1px solid var(--rule); border-radius: var(--radius); }
@@ -45,8 +82,8 @@
 .attempt-column h4 { margin: var(--space-3) 0 var(--space-1); }
 .attempt-column ul { list-style: none; margin: 0; padding: 0; }
 .attempt-column li { padding-block: var(--space-1); }
-.replay-event { margin-block: var(--space-4); padding-inline-start: var(--space-3); border-inline-start: 2px solid var(--accent); }
-#run-replay h3 { font-size: var(--text-base); margin-block: var(--space-2); }
+.replay-event { margin-block: var(--space-4); padding-inline-start: var(--space-3); border-inline-start: 3px solid var(--accent); }
+#run-replay h3 { font-size: var(--text-base); font-weight: var(--font-weight-medium); margin-block: var(--space-2); }
 .replay-event p { margin-block: var(--space-1); }
 .replay-tasks { list-style: none; padding: 0; margin: 0; }
 .replay-tasks li { border-block-start: 1px solid var(--rule); padding-block: var(--space-2); }
@@ -71,3 +108,12 @@
 }
 .version-context { display: flex; gap: var(--space-2); flex-wrap: wrap; }
 .version-source { margin-block: var(--space-1); }
+@media (max-width: 640px) {
+  #run-replay { inline-size: calc(100vw - var(--space-4)); max-block-size: calc(100dvh - var(--space-4)); }
+  .replay-head, .replay-overview, .replay-history { padding: var(--space-3); }
+  .replay-head code { flex-basis: 100%; font-size: var(--text-xs); }
+  .replay-downloads small { flex-basis: 100%; }
+  .incident-card dl { grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+  .incident-card dd { margin-block-end: var(--space-2); }
+  .replay-tasks li > div { flex-basis: 100%; }
+}

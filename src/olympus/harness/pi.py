@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,7 @@ from olympus.harness.driver import (
     DriverEvent,
     DriverTurnRequest,
     IsolationProfile,
+    McpServerSpec,
     TurnOutcome,
 )
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
@@ -61,6 +62,7 @@ _LENGTH_CONTINUE_NO_TOOLS_PROMPT = (
     "Do not repeat prior analysis; emit the concise final response now."
 )
 _SCOPE_GUARD_PATH = Path(__file__).with_name("pi_scope_guard.ts")
+_ZEUS_GUARD_PATH = Path(__file__).with_name("pi_zeus_guard.ts")
 _NET_KEEPALIVE_PATH = Path(__file__).with_name("pi_net_keepalive.cjs")
 _TRACE_MILESTONE_TYPES = frozenset(
     {
@@ -543,6 +545,65 @@ def _link_native_pi_assets(cfg_dir: Path, env: Mapping[str, str]) -> None:
             target.symlink_to(entry)
 
 
+def _write_pi_mcp_config(
+    *,
+    env: dict[str, str],
+    cfg_dir: Path | None,
+    mcp_servers: Sequence[McpServerSpec],
+    isolation_profile: str,
+) -> Path | None:
+    """Write an ephemeral ``mcp.json`` inside ``PI_CODING_AGENT_DIR`` without mutating user cfg."""
+    if not mcp_servers:
+        return cfg_dir
+
+    created_dir = cfg_dir
+    if created_dir is None:
+        created_dir = Path(tempfile.mkdtemp(prefix="olympus-pi-cfg-"))
+        os.chmod(created_dir, 0o700)
+        if isolation_profile == "native":
+            _link_native_pi_assets(created_dir, env)
+        env["PI_CODING_AGENT_DIR"] = str(created_dir)
+
+    mcp_file = created_dir / "mcp.json"
+    merged_servers: dict[str, Any] = {}
+    if isolation_profile == "native" and mcp_file.exists():
+        with suppress(OSError, json.JSONDecodeError):
+            existing = json.loads(mcp_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and isinstance(existing.get("mcpServers"), dict):
+                merged_servers.update(existing["mcpServers"])
+    if mcp_file.is_symlink():
+        mcp_file.unlink()
+
+    for spec in mcp_servers:
+        entry: dict[str, Any] = {
+            "exposure": spec.exposure,
+            "timeout": spec.timeout_seconds,
+        }
+        if spec.description:
+            entry["description"] = spec.description
+        if spec.transport == "http" and spec.url:
+            entry["url"] = spec.url
+            headers = dict(spec.headers)
+            if spec.bearer_token_env_var:
+                headers["Authorization"] = f"Bearer ${{{spec.bearer_token_env_var}}}"
+            if headers:
+                entry["headers"] = headers
+        elif spec.transport == "stdio" and spec.command:
+            entry["command"] = spec.command[0]
+            if len(spec.command) > 1:
+                entry["args"] = list(spec.command[1:])
+            if spec.env:
+                entry["env"] = dict(spec.env)
+        merged_servers[spec.name] = entry
+
+    mcp_file.write_text(
+        json.dumps({"mcpServers": merged_servers}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(mcp_file, 0o600)
+    return created_dir
+
+
 def _prepare_gateway_config(
     env: dict[str, str],
     model: str | None,
@@ -981,6 +1042,8 @@ class _PiTurn:
         env = _build_pi_env(self._request)
         if self._request.strip_olympus_home:
             env.pop("OLYMPUS_HOME", None)
+        for env_key, env_val in self._request.extra_env.items():
+            env[str(env_key)] = str(env_val)
         env["OLYMPUS_PI_WRITE_SCOPE"] = json.dumps(self._request.write_scope)
         env["OLYMPUS_PI_FORBIDDEN_GLOBS"] = json.dumps(self._request.forbidden_globs)
         env["OLYMPUS_PI_FORBIDDEN_ABS_PATHS"] = json.dumps(self._request.masked_host_paths)
@@ -993,10 +1056,28 @@ class _PiTurn:
             context_window=self._context_window,
             isolation_profile=self._request.isolation_profile,
         )
+        cfg_dir = _write_pi_mcp_config(
+            env=env,
+            cfg_dir=cfg_dir,
+            mcp_servers=self._request.mcp_servers,
+            isolation_profile=self._request.isolation_profile,
+        )
+        if self._request.mcp_servers:
+            max_mcp_timeout_ms = (
+                max(spec.timeout_seconds for spec in self._request.mcp_servers) * 1000 + 5000
+            )
+            env.setdefault("OLYMPUS_PI_READ_TIMEOUT_MS", str(max_mcp_timeout_ms))
+        extra_env_secrets = tuple(
+            v
+            for k, v in self._request.extra_env.items()
+            if any(tok in k.upper() for tok in ("TOKEN", "SECRET", "KEY", "PASS")) and v
+        )
         self._gateway_provider = provider_name
         self._gateway_model = model_id
         self._gateway_config_dir = cfg_dir
-        self._redaction_secrets = _collect_redaction_secrets(env, extra_secrets)
+        self._redaction_secrets = _collect_redaction_secrets(
+            env, (*extra_secrets, *extra_env_secrets)
+        )
         self._trace.set_secrets(self._redaction_secrets)
         command = self._build_command()
         if self._request.masked_host_paths:
@@ -1048,11 +1129,12 @@ class _PiTurn:
         else:
             command += [
                 "--no-approve",
-                "--no-mcp",
                 "--no-extensions",
                 "--no-context-files",
                 "--no-skills",
             ]
+            if not request.mcp_servers:
+                command += ["--no-mcp"]
         if request.system_prompt.strip():
             command += ["--append-system-prompt", request.system_prompt]
         if self._gateway_provider:
@@ -1063,6 +1145,9 @@ class _PiTurn:
             command += ["--thinking", self._thinking_level]
         if request.disable_tools:
             command += ["--no-tools"]
+        elif request.host_exec_mode:
+            if _ZEUS_GUARD_PATH.is_file():
+                command += ["--extension", str(_ZEUS_GUARD_PATH)]
         elif request.read_only:
             command += ["--tools", _READ_ONLY_TOOLS, "--exclude-tools", _FORBIDDEN_WRITE_TOOLS]
             if request.masked_host_paths and self._scope_guard_path.is_file():
@@ -1082,6 +1167,10 @@ class _PiTurn:
                 self._trace.append(
                     {"event": "pi.scope_guard_missing", "path": str(self._scope_guard_path)}
                 )
+        for ext_path in request.extra_extensions:
+            ext_str = str(ext_path)
+            if ext_str not in command:
+                command += ["--extension", ext_str]
         if not self._supports_rpc:
             command += ["--", request.user_prompt]
         return command

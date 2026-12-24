@@ -755,3 +755,40 @@ def test_product_evidence_hashes_are_rechecked_on_read(tmp_path: Path) -> None:
             assert product["checks"][-1]["status"] == "unverified"
             assert product["checks"][-1]["name"] == f"artifact_integrity:{kind}"
             (verify_dir / name).write_bytes(b"original")
+
+
+def test_board_payload_preserves_active_agent_runs_when_human_runs_exceed_limit(
+    tmp_path: Path,
+) -> None:
+    from olympus.web.projection import build_board_payload
+
+    store = RunStore(tmp_path / "runs.db")
+    human_ids: list[str] = []
+    for idx in range(4):
+        rid = store.create_run(title=f"human-{idx}", workflow_name="product_blueprint")
+        store.set_run_status(rid, RunStatus.AWAITING_HUMAN, actor="test", stage="align")
+        human_ids.append(rid)
+
+    done_ids: list[str] = []
+    for idx in range(2):
+        rid = store.create_run(title=f"done-{idx}", workflow_name="product_blueprint")
+        store.set_run_status(rid, RunStatus.COMPLETED, actor="test", stage="graph")
+        done_ids.append(rid)
+
+    agent_id = store.create_run(title="active-agent-run", workflow_name="product_blueprint")
+    store.set_run_status(agent_id, RunStatus.ALIGNING, actor="test", stage="align")
+
+    # limit=3 is smaller than len(human_ids)=4; both human and active agent runs must survive
+    # in recency order (newest active agent run appears first), while done runs are truncated to 0.
+    payload = build_board_payload(store, limit=3)
+    returned_ids = [item["run_id"] for item in payload["runs"]]
+    assert returned_ids[0] == agent_id
+    assert set(human_ids).issubset(returned_ids)
+    assert all(did not in returned_ids for did in done_ids)
+
+    # When cap has spare room beyond active (human + agent), done runs fill remaining slots.
+    expanded = build_board_payload(store, limit=6)
+    expanded_ids = [item["run_id"] for item in expanded["runs"]]
+    assert set(human_ids).issubset(expanded_ids)
+    assert agent_id in expanded_ids
+    assert sum(1 for did in done_ids if did in expanded_ids) == 1

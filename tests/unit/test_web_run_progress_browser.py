@@ -1029,6 +1029,49 @@ def test_milestone_overview_exposes_campus_evidence_by_category(workbench, brows
     expect(history.get_by_role("region", name="已观测任务")).to_contain_text("T03-R1")
 
 
+def test_replay_keeps_history_beside_overview_and_stacks_on_mobile(workbench, browser):
+    _, run_id, url = workbench
+    page = browser.new_page(viewport={"width": 1440, "height": 800})
+    page.goto(f"{url}/?run={run_id}&lang=zh")
+    page.get_by_role("button", name="故障复盘").click()
+    dialog = page.get_by_role("dialog", name="故障复盘")
+    overview = dialog.get_by_role("region", name="整体概览")
+    history = dialog.get_by_role("region", name="历史详情")
+    expect = playwright.expect
+    records = history.get_by_role("region", name="回放终点的任务记录")
+    expect(records).to_contain_text("T03-R1")
+    left, right = overview.bounding_box(), history.bounding_box()
+    assert left["x"] + left["width"] <= right["x"]
+    assert left["y"] == right["y"]
+    records.get_by_role("button").first.click()
+    event = history.get_by_role("region", name="当前事件")
+    expect(event).to_be_in_viewport()
+    failure = overview.get_by_role("article", name="T03-R1").get_by_role(
+        "button", name=re.compile(r"任务执行受阻 · #9")
+    )
+    failure.scroll_into_view_if_needed()
+    before = overview.evaluate("el => el.scrollTop")
+    failure.click()
+    expect(failure).to_have_attribute("aria-current", "step")
+    expect(event).to_contain_text("任务执行受阻 #9")
+    assert overview.evaluate("el => el.scrollTop") == before
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    approval = overview.get_by_role("button", name=re.compile(r"#5.*任务计划已批准"))
+    approval.click()
+    expect(event.get_by_role("heading")).to_be_focused()
+    expect(event).to_be_in_viewport()
+    expect(history.get_by_role("slider")).to_have_value("5")
+    top, bottom = overview.bounding_box(), history.bounding_box()
+    assert top["y"] + top["height"] <= bottom["y"] + 1
+    assert dialog.locator(".replay-body").evaluate("el => el.scrollWidth <= el.clientWidth")
+    expect(dialog.get_by_role("button", name="回到实时")).to_be_in_viewport()
+    history.get_by_role("button", name="返回故障摘要").click()
+    expect(overview).to_be_focused()
+    expect(approval).to_be_in_viewport()
+    expect(approval).to_have_attribute("aria-current", "step")
+
+
 def test_replay_downloads_share_cursor_bounded_evidence_and_omit_private_fields(workbench, browser):
     store, run_id, url = workbench
     fake_key = "sk-fixture-000000012345"

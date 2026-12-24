@@ -84,6 +84,8 @@ export const EN: Record<string, string> = {
   "整体概览": "Run overview",
   "概览截至事件 {n}": "Overview through event #{n}",
   "历史详情": "Historical details",
+  "回放终点的任务记录": "Task records at the end of replay",
+  "选择关键节点、故障证据或任务事件，查看当时的任务状态。": "Select a milestone, failure, or task event to see task states at that point.",
   "报告截至事件 {n}": "Report through event #{n}",
   "这段历史中没有记录到任务故障。": "No task failures recorded in this history.",
   "尚无验收结果": "No acceptance recorded",

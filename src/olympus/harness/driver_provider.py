@@ -253,6 +253,11 @@ class DriverLLMProvider:
             resolved_driver, _ = registry.resolve(target.to_driver_spec())
             self._driver = resolved_driver
 
+    @property
+    def driver(self) -> AgentDriver:
+        """Return the underlying external ``AgentDriver`` backing this provider."""
+        return self._driver
+
     def complete(
         self,
         *,

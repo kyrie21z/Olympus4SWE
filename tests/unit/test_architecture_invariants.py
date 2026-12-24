@@ -555,3 +555,29 @@ def test_zeus_tool_surface_is_strictly_bounded_to_11_control_tools() -> None:
     assert expected == ZEUS_TOOL_NAMES
     assert len(ZEUS_TOOL_NAMES) == 11
     assert ZEUS_TOOL_NAMES.isdisjoint(forbidden)
+
+
+def test_zeus_mcp_module_stays_isolated_from_tools_and_presentation() -> None:
+    """Zeus MCP bridge must never import olympus.tools, WorkspaceToolkit, web, CLI, or SDKs."""
+    mcp_path = OLYMPUS_SRC / "session" / "zeus_mcp.py"
+    assert mcp_path.is_file(), "expected src/olympus/session/zeus_mcp.py to exist"
+    source = mcp_path.read_text(encoding="utf-8")
+    edges = collect_imports_from_source(
+        source,
+        file_path=mcp_path,
+        current_module="olympus.session.zeus_mcp",
+    )
+    forbidden_subpackages = frozenset({"tools", "web", "cli"})
+    forbidden_top_levels = WEB_AND_CLI_FRAMEWORKS | VENDOR_LLM_SDKS
+    offenders = [
+        f"src/olympus/session/zeus_mcp.py:{edge.lineno}: imports {edge.target}"
+        for edge in edges
+        if (
+            edge.olympus_subpackage in forbidden_subpackages
+            or edge.top_level in forbidden_top_levels
+        )
+    ]
+    assert not offenders, (
+        "Zeus MCP bridge must never import olympus.tools, web, CLI, or vendor SDKs:\n"
+        + "\n".join(offenders)
+    )

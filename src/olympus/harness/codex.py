@@ -245,6 +245,8 @@ def _prepare_runtime(request: DriverTurnRequest, state: Path, api_key: str) -> d
     )
     if api_key:
         env["CODEX_API_KEY"] = api_key
+    for env_key, env_val in request.extra_env.items():
+        env[str(env_key)] = str(env_val)
 
     developer_instructions = request.system_prompt
     if not (request.read_only or request.disable_tools):
@@ -288,6 +290,20 @@ def _prepare_runtime(request: DriverTurnRequest, state: Path, api_key: str) -> d
             "[tools.experimental_request_user_input]",
             "enabled = false",
         ]
+    if request.mcp_servers:
+        for spec in request.mcp_servers:
+            config.append(f"[mcp_servers.{spec.name}]")
+            if spec.transport == "http" and spec.url:
+                config.append(f"url = {json.dumps(spec.url, ensure_ascii=False)}")
+                if spec.bearer_token_env_var:
+                    tok_var = json.dumps(spec.bearer_token_env_var, ensure_ascii=False)
+                    config.append(f"bearer_token_env_var = {tok_var}")
+            elif spec.transport == "stdio" and spec.command:
+                config.append(f"command = {json.dumps(spec.command[0], ensure_ascii=False)}")
+                if len(spec.command) > 1:
+                    args_json = json.dumps(list(spec.command[1:]), ensure_ascii=False)
+                    config.append(f"args = {args_json}")
+            config.append(f"tool_timeout_sec = {int(spec.timeout_seconds)}")
     (state / "config.toml").write_text("\n".join(config) + "\n", encoding="utf-8")
     return env
 

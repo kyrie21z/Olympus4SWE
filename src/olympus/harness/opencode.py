@@ -419,6 +419,26 @@ def _build_agent_permissions(request: DriverTurnRequest) -> dict[str, Any]:
             "list": "allow",
             "external_directory": "deny",
         }
+    if request.host_exec_mode:
+        return {
+            "*": "allow",
+            "bash": {
+                "*": "allow",
+                "*rm -rf*": "deny",
+                "*rm -fr*": "deny",
+                "*git push*--force*": "deny",
+                "*git push* -f*": "deny",
+                "*git reset --hard*": "deny",
+                "*sudo *": "deny",
+                "*systemctl *": "deny",
+                "*DROP TABLE*": "deny",
+                "*DROP DATABASE*": "deny",
+                "*TRUNCATE *": "deny",
+                "*mkfs*": "deny",
+                "*curl*|*sh*": "deny",
+                "*wget*|*sh*": "deny",
+            },
+        }
     if (
         request.isolation_profile == "native"
         and not request.strict_scope
@@ -545,6 +565,8 @@ def _prepare_opencode_runtime(
     )
     for override_key in override_keys:
         env.pop(override_key, None)
+    for env_key, env_val in request.extra_env.items():
+        env[str(env_key)] = str(env_val)
 
     agent_doc: dict[str, Any] = {
         "mode": "primary",
@@ -558,8 +580,31 @@ def _prepare_opencode_runtime(
     config_doc: dict[str, Any] = {
         "agent": {_AGENT_ID: agent_doc},
     }
-    if not is_native:
-        config_doc["mcp"] = {}
+    if not is_native or request.mcp_servers:
+        mcp_doc: dict[str, Any] = {}
+        for spec in request.mcp_servers:
+            if spec.transport == "http" and spec.url:
+                headers = dict(spec.headers)
+                if spec.bearer_token_env_var:
+                    headers["Authorization"] = f"Bearer {{env:{spec.bearer_token_env_var}}}"
+                entry: dict[str, Any] = {
+                    "type": "remote",
+                    "url": spec.url,
+                    "enabled": True,
+                }
+                if headers:
+                    entry["headers"] = headers
+                mcp_doc[spec.name] = entry
+            elif spec.transport == "stdio" and spec.command:
+                entry = {
+                    "type": "local",
+                    "command": list(spec.command),
+                    "enabled": True,
+                }
+                if spec.env:
+                    entry["environment"] = dict(spec.env)
+                mcp_doc[spec.name] = entry
+        config_doc["mcp"] = mcp_doc
 
     requested_model = (request.model or "").strip()
     effective_model: str | None = None

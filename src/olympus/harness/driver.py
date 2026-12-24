@@ -99,6 +99,21 @@ _VALID_THINKING_LEVELS = VALID_THINKING_LEVELS
 IsolationProfile = Literal["hermetic", "native"]
 
 
+class McpServerSpec(StrictModel):
+    """Driver-agnostic MCP server attachment passed to an external AgentDriver."""
+
+    name: str = Field(..., min_length=1)
+    transport: Literal["http", "stdio"] = "http"
+    url: str | None = None
+    bearer_token_env_var: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    command: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    description: str = ""
+    exposure: Literal["direct", "deferred", "codemode"] = "direct"
+    timeout_seconds: int = Field(default=930, ge=5)
+
+
 class DriverTurnRequest(StrictModel):
     workspace_path: Path
     env_root: Path
@@ -123,6 +138,10 @@ class DriverTurnRequest(StrictModel):
     session_id: str | None = None
     masked_host_paths: list[str] = Field(default_factory=list)
     strip_olympus_home: bool = False
+    mcp_servers: list[McpServerSpec] = Field(default_factory=list)
+    extra_extensions: list[Path] = Field(default_factory=list)
+    extra_env: dict[str, str] = Field(default_factory=dict)
+    host_exec_mode: bool = False
 
 
 @dataclass(frozen=True)

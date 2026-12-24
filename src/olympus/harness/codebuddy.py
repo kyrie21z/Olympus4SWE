@@ -307,7 +307,47 @@ def _prepare_codebuddy_runtime(
         env.pop("CODEBUDDY_ENV_FILE", None)
         env.pop("CODEBUDDY_CODE_SHELL_PREFIX", None)
 
-    secrets = _collect_redaction_secrets(env, _codebuddy_secrets(env))
+    for env_key, env_val in request.extra_env.items():
+        env[str(env_key)] = str(env_val)
+
+    if request.mcp_servers:
+        if config_dir is None:
+            config_dir = Path(tempfile.mkdtemp(prefix="olympus-codebuddy-cfg-"))
+            os.chmod(config_dir, 0o700)
+            owns_config_dir = True
+        mcp_servers_doc: dict[str, Any] = {}
+        for spec in request.mcp_servers:
+            if spec.transport == "http" and spec.url:
+                headers = dict(spec.headers)
+                if spec.bearer_token_env_var:
+                    token_val = env.get(spec.bearer_token_env_var, "")
+                    if token_val:
+                        headers["Authorization"] = f"Bearer {token_val}"
+                entry: dict[str, Any] = {"type": "http", "url": spec.url}
+                if headers:
+                    entry["headers"] = headers
+                mcp_servers_doc[spec.name] = entry
+            elif spec.transport == "stdio" and spec.command:
+                entry = {
+                    "command": spec.command[0],
+                    "args": list(spec.command[1:]),
+                }
+                if spec.env:
+                    entry["env"] = dict(spec.env)
+                mcp_servers_doc[spec.name] = entry
+        mcp_file = config_dir / "olympus-mcp.json"
+        mcp_file.write_text(
+            json.dumps({"mcpServers": mcp_servers_doc}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(mcp_file, 0o600)
+
+    extra_env_secrets = [
+        v
+        for k, v in request.extra_env.items()
+        if any(tok in k.upper() for tok in ("TOKEN", "SECRET", "KEY", "PASS")) and v
+    ]
+    secrets = _collect_redaction_secrets(env, (*_codebuddy_secrets(env), *extra_env_secrets))
     return env, config_dir, owns_config_dir, secrets
 
 
@@ -546,6 +586,10 @@ class _CodeBuddyTurn:
         ]
         if request.isolation_profile != "native":
             command += ["--strict-mcp-config", "--setting-sources", "user"]
+        if request.mcp_servers and self._config_dir is not None:
+            mcp_file = self._config_dir / "olympus-mcp.json"
+            if mcp_file.is_file():
+                command += ["--mcp-config", str(mcp_file)]
         if request.session_dir is None:
             command.append("--no-session-persistence")
         else:

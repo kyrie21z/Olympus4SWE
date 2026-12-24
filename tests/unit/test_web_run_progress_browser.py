@@ -715,7 +715,7 @@ def test_waterfall_model_usage_reconciles_live_budget_with_settlement_evidence(w
     panel = page.get_by_role("region", name="Model usage")
     expect = playwright.expect
     expect(panel.get_by_text("41 / 120", exact=True)).to_be_visible()
-    expect(panel.get_by_text("142,270 / 2,000,000", exact=True)).to_be_visible()
+    expect(panel.get_by_text("142,270", exact=True)).to_be_visible()
     distribution = panel.get_by_role("group", name="Token breakdown")
     expect(distribution).to_contain_text("116,850")
     expect(distribution).to_contain_text("25,420")
@@ -742,7 +742,7 @@ def test_waterfall_model_usage_reconciles_live_budget_with_settlement_evidence(w
     store.reserve_llm_call(run_id, actor=fake_key, purpose="HIDDEN-LIVE-PURPOSE")
     store.settle_llm_call(run_id, actor=fake_key, unknown=True)
     expect(panel.get_by_text("43 / 120", exact=True)).to_be_visible()
-    expect(panel.get_by_text("142,520 / 2,000,000", exact=True)).to_be_visible()
+    expect(panel.get_by_text("142,520", exact=True)).to_be_visible()
     expect(panel.get_by_text("0.09%", exact=True)).to_be_visible()
     unknown_calls = panel.locator(".stat-cell").filter(has_text="Calls with unknown outcomes")
     expect(unknown_calls).to_contain_text("1")

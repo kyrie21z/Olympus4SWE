@@ -213,8 +213,13 @@ def test_store_accounts_cache_tokens_and_reads_legacy_ledger_json(tmp_path: Path
     db_path = tmp_path / "olympus.db"
     store = RunStore(db_path)
     rid = store.create_run(
-        title="Cache ledger", budget_policy=BudgetPolicy(max_total_tokens=500)
+        title="Cache ledger", budget_policy=BudgetPolicy(max_llm_calls=1)
     )
+    legacy_policy = {
+        "max_llm_calls": 1,
+        "max_total_tokens": 500,
+        "max_concurrent_tasks": 3,
+    }
     legacy_ledger = {
         "llm_calls_used": 0,
         "llm_calls_reserved": 0,
@@ -224,8 +229,8 @@ def test_store_accounts_cache_tokens_and_reads_legacy_ledger_json(tmp_path: Path
     }
     with sqlite3.connect(db_path) as conn:
         conn.execute(
-            "UPDATE runs SET budget_ledger_json = ? WHERE run_id = ?",
-            (json.dumps(legacy_ledger), rid),
+            "UPDATE runs SET budget_policy_json = ?, budget_ledger_json = ? WHERE run_id = ?",
+            (json.dumps(legacy_policy), json.dumps(legacy_ledger), rid),
         )
 
     assert store.get_run(rid)["budget_ledger"].total_tokens == 15
@@ -241,7 +246,6 @@ def test_store_accounts_cache_tokens_and_reads_legacy_ledger_json(tmp_path: Path
     )
     assert (ledger.cache_read_tokens, ledger.cache_write_tokens) == (300, 100)
     assert ledger.total_tokens == 445
-    assert ledger.can_reserve(BudgetPolicy(max_total_tokens=445)) is False
 
     over_budget = store.record_external_llm_usage(
         rid,
@@ -257,6 +261,46 @@ def test_store_accounts_cache_tokens_and_reads_legacy_ledger_json(tmp_path: Path
     assert ledger.llm_calls_used == 2
     assert (ledger.cache_read_tokens, ledger.cache_write_tokens) == (360, 110)
     assert ledger.total_tokens == 555
+
+
+def test_store_auto_unblocks_legacy_run_exceeding_removed_token_cap(tmp_path: Path) -> None:
+    db_path = tmp_path / "olympus.db"
+    store = RunStore(db_path)
+    rid = store.create_run(title="Legacy token-capped run")
+    legacy_policy = {
+        "max_llm_calls": 40,
+        "max_total_tokens": 2_000_000,
+        "max_concurrent_tasks": 3,
+    }
+    heavy_ledger = {
+        "llm_calls_used": 1,
+        "llm_calls_reserved": 0,
+        "input_tokens": 4_223_834,
+        "output_tokens": 23_914,
+        "cache_read_tokens": 4_130_880,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "unknown_outcome_calls": 0,
+    }
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE runs SET budget_policy_json = ?, budget_ledger_json = ? WHERE run_id = ?",
+            (json.dumps(legacy_policy), json.dumps(heavy_ledger), rid),
+        )
+
+    snap = store.get_run(rid)
+    assert snap["budget_ledger"].total_tokens == 8_378_628
+    assert snap["budget_ledger"].can_reserve(snap["budget_policy"]) is True
+    reserved = store.reserve_llm_call(rid, actor="ops", purpose="read_only_check")
+    assert reserved.llm_calls_reserved == 1
+    over_budget = store.record_external_llm_usage(
+        rid,
+        actor="ops",
+        purpose="extra_step",
+        input_tokens=5_000_000,
+        output_tokens=10_000,
+    )
+    assert over_budget is False
 
 
 def test_workspace_registry_roundtrip_and_unregister_is_metadata_only(tmp_path: Path) -> None:

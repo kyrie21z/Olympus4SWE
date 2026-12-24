@@ -1055,8 +1055,14 @@ class RunStatus(StrEnum):
 
 class BudgetPolicy(StrictModel):
     max_llm_calls: int | None = Field(default=None, ge=1)
-    max_total_tokens: int | None = Field(default=None, ge=1)
     max_concurrent_tasks: int = Field(default=3, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_max_total_tokens(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "max_total_tokens" in data:
+            return {k: v for k, v in data.items() if k != "max_total_tokens"}
+        return data
 
 
 class BudgetLedger(StrictModel):
@@ -1088,14 +1094,10 @@ class BudgetLedger(StrictModel):
         return round(self.cache_read_tokens / denominator, 4)
 
     def can_reserve(self, policy: BudgetPolicy) -> bool:
-        calls_ok = (
+        return (
             policy.max_llm_calls is None
             or self.llm_calls_used + self.llm_calls_reserved < policy.max_llm_calls
         )
-        tokens_ok = (
-            policy.max_total_tokens is None or self.total_tokens < policy.max_total_tokens
-        )
-        return calls_ok and tokens_ok
 
     def reserve(self, policy: BudgetPolicy) -> BudgetLedger:
         if not self.can_reserve(policy):

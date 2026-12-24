@@ -510,7 +510,7 @@ def test_reassign_task_human_uses_default_note_and_guards_status(tmp_path: Path)
 def test_promote_to_execute_uplifts_budget_and_gates_approvals(tmp_path: Path) -> None:
     store, control, run_id, spec, plan = _seeded(
         tmp_path,
-        budget_policy=BudgetPolicy(max_llm_calls=50, max_total_tokens=10_000),
+        budget_policy=BudgetPolicy(max_llm_calls=50),
     )
 
     with pytest.raises(ValueError, match="must be approved before execution"):
@@ -544,7 +544,7 @@ def test_promote_to_execute_uplifts_budget_and_gates_approvals(tmp_path: Path) -
     assert snap["status"] == RunStatus.AWAITING_HUMAN
     assert snap["workflow_name"] == "full_sdlc_tdd"
     assert snap["budget_policy"].max_llm_calls == 250
-    assert snap["budget_policy"].max_total_tokens == max(len(plan.tasks) * 250_000, 500_000)
+    assert "max_total_tokens" not in snap["budget_policy"].model_dump()
 
     replay = control.promote_to_execute(
         run_id,

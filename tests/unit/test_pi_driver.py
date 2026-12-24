@@ -488,16 +488,16 @@ def test_pi_driver_streams_rpc_events_usage_receipt_and_steer(
     assert env["cwd"] == str(tmp_path)
 
 
-def test_pi_driver_settles_cache_tokens_and_enforces_true_total_budget(
+def test_pi_driver_settles_cache_tokens_and_enforces_call_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FAKE_PI_CACHE_READ", "50")
     monkeypatch.setenv("FAKE_PI_CACHE_WRITE", "10")
     store = RunStore(tmp_path / "run.db")
     run_id = store.create_run(
-        title="cache-token-cap",
+        title="cache-token-accounting-and-call-cap",
         mode=RunMode.SIMULATION,
-        budget_policy=BudgetPolicy(max_total_tokens=50),
+        budget_policy=BudgetPolicy(max_llm_calls=1),
     )
     fake = _write_fake_pi(tmp_path, rpc=True)
     trace_path = tmp_path / "trace.jsonl"
@@ -521,8 +521,7 @@ def test_pi_driver_settles_cache_tokens_and_enforces_true_total_budget(
     assert outcome.steps_taken == ledger.llm_calls_used == 2
     assert (ledger.input_tokens, ledger.output_tokens) == (18, 8)
     assert (ledger.cache_read_tokens, ledger.cache_write_tokens) == (100, 20)
-    # The same run stays under the cap without cache tokens; cached reads/writes trip it.
-    assert ledger.total_tokens == 146 > 50
+    assert ledger.total_tokens == 146
 
     llm_events = [payload for kind, payload in events if kind == "llm"]
     assert all(
@@ -2366,7 +2365,7 @@ def test_pi_driver_propagates_reasoning_and_cache_totals_to_receipt_and_ledger(
     run_id = store.create_run(
         title="reasoning-accounting",
         mode=RunMode.SIMULATION,
-        budget_policy=BudgetPolicy(max_total_tokens=10_000),
+        budget_policy=BudgetPolicy(),
     )
     fake = _write_fake_pi(tmp_path, rpc=True)
     trace_path = tmp_path / "trace.jsonl"

@@ -656,7 +656,6 @@ class CodexDriver:
     ) -> TurnOutcome:
         turn = _CodexTurn(request, _checked_binary(self._binary), on_event)
         store, run_id = self._store, self._run_id
-        over_budget = False
         reason = ""
         if store is not None and run_id is not None:
             try:
@@ -689,19 +688,14 @@ class CodexDriver:
             finally:
                 if store is not None and run_id is not None:
                     if turn.usage is None:
-                        ledger = store.settle_llm_call(
+                        store.settle_llm_call(
                             run_id,
                             actor=request.actor,
                             unknown=turn.launched,
                             cancelled=not turn.launched,
                         )
                     else:
-                        ledger = store.settle_llm_call(run_id, actor=request.actor, **turn.usage)
-                    policy = store.get_run(run_id)["budget_policy"]
-                    over_budget = (
-                        policy.max_total_tokens is not None
-                        and ledger.total_tokens > policy.max_total_tokens
-                    )
+                        store.settle_llm_call(run_id, actor=request.actor, **turn.usage)
 
         if turn.usage is not None:
             usage_event = {
@@ -715,8 +709,6 @@ class CodexDriver:
             turn.emit("llm", usage_event)
         if turn.cancelled:
             reason = "cancelled"
-        elif not reason and over_budget:
-            reason = "budget_exhausted: Codex exceeded configured token budget"
         elif not reason and (turn.failed or turn.returncode != 0 or not turn.completed):
             if turn.blocked_tool is not None:
                 detail = f"unexpected {turn.blocked_tool} tool event while tools are disabled"

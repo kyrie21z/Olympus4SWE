@@ -1150,11 +1150,6 @@ class RunStore:
                     "reasoning_tokens": ledger.reasoning_tokens + max(0, reasoning_tokens),
                 }
             )
-            if (
-                policy.max_total_tokens is not None
-                and updated.total_tokens > policy.max_total_tokens
-            ):
-                over_budget = True
             new_rev = self._bump_run_field(
                 conn,
                 run_id=run_id,

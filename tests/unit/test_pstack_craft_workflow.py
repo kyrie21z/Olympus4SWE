@@ -1554,7 +1554,7 @@ def test_craft_assumptions_non_blocking_and_architect_verification_plan_repair(
         mode=RunMode.EXECUTION,
         workflow_name="pstack_craft",
         workspace_root=repo,
-        budget_policy=BudgetPolicy(max_llm_calls=2, max_total_tokens=60),
+        budget_policy=BudgetPolicy(max_llm_calls=2),
     )
     pi_like_driver = _SelfAccountingDriver(
         pi_like_run, [bad_sketch, "not valid json", repaired_sketch]

@@ -584,7 +584,7 @@ def test_opencode_pstack_craft_e2e_repair_diff_gate_and_budget_guard(
         mode=RunMode.EXECUTION,
         workflow_name="pstack_craft",
         workspace_root=repo,
-        budget_policy=BudgetPolicy(max_llm_calls=2, max_total_tokens=100),
+        budget_policy=BudgetPolicy(max_llm_calls=2),
     )
     capped_stage = CraftStage(
         store=store,

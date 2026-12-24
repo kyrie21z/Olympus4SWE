@@ -945,7 +945,6 @@ def run_swe_interact_e2e(
             mode=RunMode.EXECUTION,
             budget_policy=BudgetPolicy(
                 max_llm_calls=150,
-                max_total_tokens=4_000_000,
                 max_concurrent_tasks=3,
             ),
         )

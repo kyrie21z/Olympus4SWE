@@ -244,10 +244,12 @@ def test_codex_failed_or_unknown_usage(
     assert (ledger.llm_calls_reserved, ledger.unknown_outcome_calls) == (0, 1)
 
 
-def test_codex_read_only_and_budget_crossing(tmp_path: Path, fake_cli: CodexDriver) -> None:
+def test_codex_read_only_and_call_budget_exhaustion(
+    tmp_path: Path, fake_cli: CodexDriver
+) -> None:
     capture = tmp_path / "child.json"
     request = _request(tmp_path, {"capture": str(capture)}, disable_tools=True)
-    store, run_id = _store(tmp_path, max_total_tokens=42)
+    store, run_id = _store(tmp_path, max_llm_calls=1)
     result = CodexDriver(store=store, run_id=run_id).run_turn(request)
     child = json.loads(capture.read_text(encoding="utf-8"))
     assert "read-only" in child["argv"]
@@ -258,14 +260,18 @@ def test_codex_read_only_and_budget_crossing(tmp_path: Path, fake_cli: CodexDriv
         "goals",
     ):
         assert features[key] is False
-    assert result.stop_reason.startswith("budget_exhausted")
+    assert result.completed
     assert store.get_run(run_id)["budget_ledger"].total_tokens == 43
 
+    exhausted = CodexDriver(store=store, run_id=run_id).run_turn(request)
+    assert not exhausted.completed
+    assert exhausted.stop_reason.startswith("budget_exhausted")
 
-def test_codex_preserves_diff_rejection_when_over_budget(
+
+def test_codex_preserves_diff_rejection_and_settles_usage(
     tmp_path: Path, fake_cli: CodexDriver
 ) -> None:
-    store, run_id = _store(tmp_path, max_total_tokens=42)
+    store, run_id = _store(tmp_path, max_llm_calls=1)
     request = _request(tmp_path, {"edit": "out-of-scope.txt"}, strict_scope=True)
     result = CodexDriver(store=store, run_id=run_id).run_turn(request)
     assert not result.completed

@@ -353,7 +353,6 @@ def seed_demo_runs(
             mode=RunMode.EXECUTION,
             budget_policy=BudgetPolicy(
                 max_llm_calls=120,
-                max_total_tokens=2_000_000,
                 max_concurrent_tasks=3,
             ),
             run_id=demo_id,

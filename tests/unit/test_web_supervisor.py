@@ -614,7 +614,7 @@ def test_promote_completed_blueprint_to_execute_and_blocked_status(tmp_path: Pat
             assert exec_proj["status"] == "completed"
             # Default budget is now unlimited (no implicit global cap).
             assert exec_proj["budget"]["max_calls"] is None
-            assert exec_proj["budget"]["max_tokens"] is None
+            assert "max_tokens" not in exec_proj["budget"]
             assert [s["status"] for s in exec_proj["stage_pipeline"]] == ["done"] * 5
             assert all(n["status"] == "accepted" for n in exec_proj["dag"]["nodes"])
 

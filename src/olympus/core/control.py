@@ -1396,15 +1396,9 @@ class RunControl:
             else:
                 min_calls = ledger.llm_calls_used + max(60, len(plan.tasks) * 25)
                 new_max_calls = max(policy.max_llm_calls or 0, min_calls, max_llm_calls or 0)
-            if policy.max_total_tokens is None:
-                new_max_tokens: int | None = None
-            else:
-                min_tokens = ledger.total_tokens + max(500_000, len(plan.tasks) * 250_000)
-                new_max_tokens = max(policy.max_total_tokens, min_tokens)
             updated_policy = policy.model_copy(
                 update={
                     "max_llm_calls": new_max_calls,
-                    "max_total_tokens": new_max_tokens,
                 }
             )
             target_status = RunStatus.RUNNING if auto_advance else RunStatus.AWAITING_HUMAN
@@ -1422,7 +1416,6 @@ class RunControl:
                     "from_workflow": from_workflow,
                     "to_workflow": target_workflow,
                     "budget_max_calls": updated_policy.max_llm_calls,
-                    "budget_max_tokens": updated_policy.max_total_tokens,
                 },
             )
             return {

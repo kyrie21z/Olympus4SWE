@@ -765,17 +765,6 @@
             ],
             "title": "Max Calls"
           },
-          "max_tokens": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Max Tokens"
-          },
           "output_tokens": {
             "title": "Output Tokens",
             "type": "integer"

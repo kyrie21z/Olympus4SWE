@@ -226,7 +226,6 @@ def _budget_responder(*, file_name: str = "feature.py") -> Responder:
 def test_budget_policy_defaults_are_unlimited() -> None:
     policy = BudgetPolicy()
     assert policy.max_llm_calls is None
-    assert policy.max_total_tokens is None
     assert policy.max_concurrent_tasks == 3
 
 
@@ -234,20 +233,16 @@ def test_can_reserve_unlimited_dimensions_ignore_usage() -> None:
     policy = BudgetPolicy()
     ledger = BudgetLedger(llm_calls_used=10_000, llm_calls_reserved=5, input_tokens=9_000_000)
     assert ledger.can_reserve(policy) is True
-    # An explicit cap on one dimension still binds even when the other is unlimited.
     capped_calls = BudgetPolicy(max_llm_calls=10_005)
     assert ledger.can_reserve(capped_calls) is False
-    capped_tokens = BudgetPolicy(max_total_tokens=9_000_000)
-    assert ledger.can_reserve(capped_tokens) is False
 
 
 def test_can_reserve_enforces_explicit_caps_strictly() -> None:
     ledger = BudgetLedger(llm_calls_used=4, llm_calls_reserved=1)
     assert ledger.can_reserve(BudgetPolicy(max_llm_calls=6)) is True
     assert ledger.can_reserve(BudgetPolicy(max_llm_calls=5)) is False
-    tokens = BudgetLedger(input_tokens=300, output_tokens=200)
-    assert tokens.can_reserve(BudgetPolicy(max_total_tokens=501)) is True
-    assert tokens.can_reserve(BudgetPolicy(max_total_tokens=500)) is False
+    tokens = BudgetLedger(input_tokens=300_000_000, output_tokens=200_000_000)
+    assert tokens.can_reserve(BudgetPolicy()) is True
 
 
 def test_promote_keeps_unlimited_budget_when_no_explicit_cap(tmp_path: Path) -> None:
@@ -264,7 +259,6 @@ def test_promote_keeps_unlimited_budget_when_no_explicit_cap(tmp_path: Path) -> 
     assert promoted["budget_max_calls"] is None
     policy = store.get_run(run_id)["budget_policy"]
     assert policy.max_llm_calls is None
-    assert policy.max_total_tokens is None
 
 
 def test_promote_uplifts_when_caller_supplies_cap_on_unlimited_policy(tmp_path: Path) -> None:
@@ -283,8 +277,6 @@ def test_promote_uplifts_when_caller_supplies_cap_on_unlimited_policy(tmp_path: 
     assert promoted["budget_max_calls"] == max(0, min_calls, 250)
     policy = store.get_run(run_id)["budget_policy"]
     assert policy.max_llm_calls == max(0, min_calls, 250)
-    # Token dimension stays unlimited because the policy never set an explicit token cap.
-    assert policy.max_total_tokens is None
 
 
 # --------------------------------------------------------------------------- 2. no retry spiral

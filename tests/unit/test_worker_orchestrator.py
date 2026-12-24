@@ -293,7 +293,7 @@ def test_monotonic_budget_exhaustion_blocks_next_spawn(tmp_path: Path) -> None:
         tmp_path,
         driver,
         config=WorkerOrchestratorConfig(
-            budget_policy=BudgetPolicy(max_llm_calls=1, max_total_tokens=10_000)
+            budget_policy=BudgetPolicy(max_llm_calls=1)
         ),
     )
     try:
@@ -598,7 +598,7 @@ def test_parallel_budget_accounting_no_race_and_persists_across_restarts(
         tmp_path,
         driver,
         config=WorkerOrchestratorConfig(
-            budget_policy=BudgetPolicy(max_llm_calls=2, max_total_tokens=10_000)
+            budget_policy=BudgetPolicy(max_llm_calls=2)
         ),
     )
     try:
@@ -626,7 +626,7 @@ def test_parallel_budget_accounting_no_race_and_persists_across_restarts(
         execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
         driver_registry=DriverRegistry(drivers={"fake_ext": driver}),
         config=WorkerOrchestratorConfig(
-            budget_policy=BudgetPolicy(max_llm_calls=2, max_total_tokens=10_000)
+            budget_policy=BudgetPolicy(max_llm_calls=2)
         ),
     )
     try:

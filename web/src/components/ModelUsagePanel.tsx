@@ -44,7 +44,7 @@ export function ModelUsagePanel({ projection }: { projection: RunProjection }) {
     <div className="model-usage-stats">
       <StatCells items={[
         { label: t("已结算调用"), value: withLimit(budget.calls_used, budget.max_calls) },
-        { label: t("总 Token"), value: withLimit(budget.total_tokens, budget.max_tokens) },
+        { label: t("总 Token"), value: number.format(budget.total_tokens) },
         { label: t("缓存命中率"), value: hitRate },
         { label: t("预留调用"), value: number.format(budget.calls_reserved) },
         { label: t("结果未知的调用"), value: number.format(budget.unknown_outcome_calls) },

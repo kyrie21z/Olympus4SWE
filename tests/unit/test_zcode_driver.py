@@ -346,13 +346,10 @@ def _install_fake_zcode(tmp_path: Path, name: str = "fake-zcode") -> Path:
 def _new_store_and_run(
     tmp_path: Path,
     *,
-    max_tokens: int | None = None,
     max_llm_calls: int | None = None,
 ) -> tuple[RunStore, str]:
     store = RunStore(tmp_path / "olympus.db")
     policy_kwargs: dict[str, Any] = {}
-    if max_tokens is not None:
-        policy_kwargs["max_total_tokens"] = max_tokens
     if max_llm_calls is not None:
         policy_kwargs["max_llm_calls"] = max_llm_calls
     run_id = store.create_run(
@@ -610,7 +607,7 @@ def test_zcode_driver_budget_and_max_steps(
     workspace = tmp_path / "ws"
     workspace.mkdir()
 
-    store, run_id = _new_store_and_run(tmp_path, max_tokens=500)
+    store, run_id = _new_store_and_run(tmp_path, max_llm_calls=1)
     monkeypatch.setenv("FAKE_ZCODE_SCENARIO", "budget_and_steps")
     budget_outcome = ZCodeDriver(binary=str(fake_bin), store=store, run_id=run_id).run_turn(
         _request(workspace, user_prompt="loop")

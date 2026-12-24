@@ -1263,7 +1263,7 @@ class _OpenCodeTurn:
             slots_left = self._reserved_slots
         try:
             if had_reservation:
-                updated = self._store.settle_llm_call(
+                self._store.settle_llm_call(
                     self._run_id,
                     actor=self._request.actor,
                     input_tokens=input_tokens,
@@ -1272,11 +1272,7 @@ class _OpenCodeTurn:
                     cache_write_tokens=cache_write_tokens,
                     reasoning_tokens=reasoning_tokens,
                 )
-                policy = self._store.get_run(self._run_id)["budget_policy"]
-                over_budget = (
-                    policy.max_total_tokens is not None
-                    and updated.total_tokens > policy.max_total_tokens
-                )
+                over_budget = False
             else:
                 over_budget = self._store.record_external_llm_usage(
                     self._run_id,

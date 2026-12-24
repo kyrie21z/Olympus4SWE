@@ -379,13 +379,10 @@ class _GatewayProvider(MockLLMProvider):
 def _new_store_and_run(
     tmp_path: Path,
     *,
-    max_tokens: int | None = None,
     max_llm_calls: int | None = None,
 ) -> tuple[RunStore, str]:
     store = RunStore(tmp_path / "olympus.db")
     policy_kwargs: dict[str, Any] = {}
-    if max_tokens is not None:
-        policy_kwargs["max_total_tokens"] = max_tokens
     if max_llm_calls is not None:
         policy_kwargs["max_llm_calls"] = max_llm_calls
     policy = BudgetPolicy(**policy_kwargs)
@@ -735,30 +732,6 @@ def test_opencode_driver_enforces_budget_and_max_steps(
     fake_bin = _install_fake_opencode(tmp_path)
     workspace = tmp_path / "ws"
     workspace.mkdir()
-
-    # Budget exhaustion stops on step 1 (500+100+200 = 800 > 500)
-    store, run_id = _new_store_and_run(tmp_path, max_tokens=500)
-    monkeypatch.setenv("FAKE_OC_SCENARIO", "multi_step_loop")
-    driver = OpenCodeDriver(
-        binary=str(fake_bin),
-        store=store,
-        run_id=run_id,
-        term_grace_seconds=0.3,
-        cancel_grace_seconds=0.5,
-    )
-    budget_outcome = driver.run_turn(
-        DriverTurnRequest(
-            workspace_path=workspace,
-            env_root=workspace,
-            system_prompt="",
-            user_prompt="loop",
-            actor="hephaestus",
-            model="opencode/fake-model",
-        )
-    )
-    assert budget_outcome.completed is False
-    assert budget_outcome.stop_reason.startswith("budget_exhausted:")
-    assert budget_outcome.steps_taken == 1
 
     # max_llm_calls=1 cancels on step 1 when reason="tool-calls" and wires agent.steps=1
     call_cap_dir = tmp_path / "callcap"

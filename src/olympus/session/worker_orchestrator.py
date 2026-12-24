@@ -128,7 +128,6 @@ class WorkerOrchestratorConfig:
     budget_policy: BudgetPolicy = field(
         default_factory=lambda: BudgetPolicy(
             max_llm_calls=40,
-            max_total_tokens=20_000_000,
         )
     )
     default_forbidden_globs: tuple[str, ...] = ()
@@ -1485,19 +1484,13 @@ class WorkerOrchestrator:
         summary = self.budget_summary(thread_id)
         if not summary:
             return None
-        ratios: list[float] = []
         max_calls = int(summary.get("max_llm_calls") or 0)
-        if max_calls > 0:
-            used_calls = int(summary.get("llm_calls_used") or 0) + int(
-                summary.get("llm_calls_reserved") or 0
-            )
-            ratios.append(used_calls / max_calls)
-        max_tokens = int(summary.get("max_total_tokens") or 0)
-        if max_tokens > 0:
-            ratios.append(int(summary.get("total_tokens") or 0) / max_tokens)
-        if not ratios:
+        if max_calls <= 0:
             return None
-        return round(min(1.0, max(0.0, max(ratios))), 4)
+        used_calls = int(summary.get("llm_calls_used") or 0) + int(
+            summary.get("llm_calls_reserved") or 0
+        )
+        return round(min(1.0, max(0.0, used_calls / max_calls)), 4)
 
     def unlock_extra_verification_round(self, thread_id: str, *, extra_rounds: int = 1) -> int:
         """Grant explicit human-approved extra verification round(s) after 2-round stop-loss."""
@@ -2172,7 +2165,6 @@ class WorkerOrchestrator:
             "llm_calls_reserved": ledger.llm_calls_reserved,
             "max_llm_calls": policy.max_llm_calls,
             "total_tokens": ledger.total_tokens,
-            "max_total_tokens": policy.max_total_tokens,
         }
 
     def shutdown(self, *, wait: bool = True) -> None:

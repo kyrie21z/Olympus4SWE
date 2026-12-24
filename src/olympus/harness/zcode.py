@@ -1162,7 +1162,7 @@ class _ZCodeTurn:
         )
         if over_budget and not self._budget_exhausted_reason:
             self._budget_exhausted_reason = (
-                "budget_exhausted: ZCode exceeded configured token budget"
+                "budget_exhausted: ZCode exceeded configured budget"
             )
         llm_payload = {
             "actor": self._request.actor,

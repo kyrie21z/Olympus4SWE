@@ -627,7 +627,6 @@ class BudgetSummary(StrictModel):
     cache_write_tokens: int = 0
     cache_hit_rate: float = 0.0
     total_tokens: int
-    max_tokens: int | None = None
     unknown_outcome_calls: int
 
 

@@ -201,7 +201,7 @@ def test_approval_accept_risk_requires_non_empty_reason() -> None:
 
 
 def test_budget_ledger_is_monotonic_and_enforces_limit() -> None:
-    policy = BudgetPolicy(max_llm_calls=2, max_total_tokens=1000)
+    policy = BudgetPolicy(max_llm_calls=2)
     ledger = BudgetLedger()
 
     ledger = ledger.reserve(policy)
@@ -218,12 +218,25 @@ def test_budget_ledger_is_monotonic_and_enforces_limit() -> None:
         ledger.reserve(policy)
 
 
+def test_budget_policy_drops_legacy_max_total_tokens_and_keeps_strict_extra() -> None:
+    legacy = BudgetPolicy.model_validate_json(
+        '{"max_llm_calls": 40, "max_total_tokens": 2000000, "max_concurrent_tasks": 3}'
+    )
+    assert legacy.max_llm_calls == 40
+    assert legacy.max_concurrent_tasks == 3
+    assert "max_total_tokens" not in legacy.model_dump()
+    assert not hasattr(legacy, "max_total_tokens")
+
+    with pytest.raises(ValidationError):
+        BudgetPolicy.model_validate_json('{"max_llm_calls": 40, "unknown_field": 1}')
+
+
 def test_budget_ledger_accounts_cache_tokens_and_reads_legacy_json() -> None:
     legacy = BudgetLedger.model_validate_json('{"input_tokens": 300, "output_tokens": 200}')
     assert (legacy.cache_read_tokens, legacy.cache_write_tokens) == (0, 0)
     assert legacy.total_tokens == 500
 
-    settled = legacy.reserve(BudgetPolicy(max_total_tokens=2000)).settle(
+    settled = legacy.reserve(BudgetPolicy()).settle(
         input_tokens=100,
         output_tokens=50,
         cache_read_tokens=250,
@@ -231,13 +244,11 @@ def test_budget_ledger_accounts_cache_tokens_and_reads_legacy_json() -> None:
     )
     assert settled.total_tokens == 1050
     assert (settled.cache_read_tokens, settled.cache_write_tokens) == (250, 150)
-    # Cached tokens count against the true total even when input/output stay small.
-    assert settled.can_reserve(BudgetPolicy(max_total_tokens=1050)) is False
-    assert settled.can_reserve(BudgetPolicy(max_total_tokens=1051)) is True
+    assert settled.can_reserve(BudgetPolicy()) is True
 
 
 def test_budget_ledger_reasoning_tokens_are_non_additive_subset_of_output() -> None:
-    ledger = BudgetLedger().reserve(BudgetPolicy(max_total_tokens=10_000)).settle(
+    ledger = BudgetLedger().reserve(BudgetPolicy()).settle(
         input_tokens=100,
         output_tokens=400,
         cache_read_tokens=300,
@@ -250,7 +261,7 @@ def test_budget_ledger_reasoning_tokens_are_non_additive_subset_of_output() -> N
     assert ledger.total_tokens == 1000
     assert ledger.reasoning_tokens <= ledger.output_tokens
 
-    more = ledger.reserve(BudgetPolicy(max_total_tokens=10_000)).settle(
+    more = ledger.reserve(BudgetPolicy()).settle(
         input_tokens=10, output_tokens=20, reasoning_tokens=15
     )
     assert more.reasoning_tokens == 365
@@ -267,7 +278,7 @@ def test_budget_ledger_cache_hit_rate() -> None:
 
     settled = (
         BudgetLedger()
-        .reserve(BudgetPolicy(max_total_tokens=10_000))
+        .reserve(BudgetPolicy())
         .settle(input_tokens=60, output_tokens=10, cache_read_tokens=140)
     )
     assert settled.cache_hit_rate == round(140 / (60 + 140), 4)

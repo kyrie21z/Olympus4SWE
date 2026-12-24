@@ -1079,8 +1079,6 @@ export interface components {
             input_tokens: number;
             /** Max Calls */
             max_calls?: number | null;
-            /** Max Tokens */
-            max_tokens?: number | null;
             /** Output Tokens */
             output_tokens: number;
             /**

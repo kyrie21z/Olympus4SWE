@@ -2300,7 +2300,7 @@ def build_run_projection(
                 "tone": "warn",
                 "task_id": None,
                 "headline": "已达到本轮显式预算上限，任务派发已暂停",
-                "detail": "当前运行已耗尽显式配置的调用或 Token 上限，未继续消耗任务重试次数。",
+                "detail": "当前运行已耗尽显式配置的调用次数上限，未继续消耗任务重试次数。",
                 "actions": [],
             }
         elif tasks and all(
@@ -2430,7 +2430,6 @@ def build_run_projection(
             "cache_write_tokens": ledger.cache_write_tokens,
             "cache_hit_rate": ledger.cache_hit_rate,
             "total_tokens": ledger.total_tokens,
-            "max_tokens": policy.max_total_tokens,
             "unknown_outcome_calls": ledger.unknown_outcome_calls,
         },
         "progress": {

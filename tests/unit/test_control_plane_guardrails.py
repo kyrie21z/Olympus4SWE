@@ -188,7 +188,7 @@ def test_exhausted_historical_backing_run_rotates_on_new_orchestrator_instance(
     repo = tmp_path / "repo"
     repo.mkdir()
     store = RunStore(tmp_path / "olympus.db")
-    tight_policy = BudgetPolicy(max_llm_calls=1, max_total_tokens=10_000)
+    tight_policy = BudgetPolicy(max_llm_calls=1)
 
     driver1 = _RecordingOpsDriver(reply="done 1")
     orch1 = WorkerOrchestrator(
@@ -401,7 +401,7 @@ def test_r1_review_regressions_claim_negation_infra_card_and_hydration_rotation(
     repo = tmp_path / "repo-rot"
     repo.mkdir()
     store = RunStore(tmp_path / "rot.db")
-    tight = BudgetPolicy(max_llm_calls=1, max_total_tokens=10_000)
+    tight = BudgetPolicy(max_llm_calls=1)
 
     orch1 = WorkerOrchestrator(
         store=store,

@@ -312,13 +312,10 @@ def _install_fake_codebuddy(tmp_path: Path, name: str = "fake-codebuddy") -> Pat
 def _new_store_and_run(
     tmp_path: Path,
     *,
-    max_tokens: int | None = None,
     max_llm_calls: int | None = None,
 ) -> tuple[RunStore, str]:
     store = RunStore(tmp_path / "olympus.db")
     policy_kwargs: dict[str, Any] = {}
-    if max_tokens is not None:
-        policy_kwargs["max_total_tokens"] = max_tokens
     if max_llm_calls is not None:
         policy_kwargs["max_llm_calls"] = max_llm_calls
     policy = BudgetPolicy(**policy_kwargs)
@@ -541,7 +538,7 @@ def test_codebuddy_driver_enforces_budget_and_max_steps(
     workspace = tmp_path / "ws"
     workspace.mkdir()
 
-    store, run_id = _new_store_and_run(tmp_path, max_tokens=500)
+    store, run_id = _new_store_and_run(tmp_path, max_llm_calls=1)
     monkeypatch.setenv("FAKE_CBC_SCENARIO", "multi_step_loop")
     budget_outcome = CodeBuddyDriver(
         binary=str(fake_bin),
@@ -552,10 +549,10 @@ def test_codebuddy_driver_enforces_budget_and_max_steps(
     ).run_turn(_request(workspace, user_prompt="loop"))
     assert budget_outcome.completed is False
     assert budget_outcome.stop_reason.startswith("budget_exhausted:")
-    assert budget_outcome.steps_taken == 1
+    assert budget_outcome.steps_taken == 2
     ledger = store.get_run(run_id)["budget_ledger"]
-    assert ledger.llm_calls_used == 1
-    assert ledger.input_tokens == 500
+    assert ledger.llm_calls_used == 2
+    assert ledger.input_tokens >= 500
 
     monkeypatch.setenv("FAKE_CBC_SCENARIO", "multi_step_loop")
     step_outcome = CodeBuddyDriver(

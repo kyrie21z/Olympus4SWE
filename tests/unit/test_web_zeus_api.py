@@ -1611,3 +1611,86 @@ def test_patch_zeus_project_rename_syncs_workspaces_and_handles_errors(tmp_path:
     # 404 on unknown slug
     missing_resp = client.patch("/api/zeus/projects/no-such-project", json={"name": "Valid Name"})
     assert missing_resp.status_code == 404
+
+
+def test_zeus_chat_and_bridge_project_rename_sync_primary_run_store(tmp_path: Path) -> None:
+    from olympus.providers.types import LLMResponse, ToolCall
+    from olympus.session.provisioning import ProjectProvisioner
+    from olympus.session.zeus import ZeusConfig, ZeusService
+    from olympus.web.zeus_schemas import RenameProjectRequest
+
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    created = provisioner.create_project(name="RedNode", slug="rednode", init_git=False)
+
+    class _RenameScriptProvider:
+        provider_name = "fake"
+        model_name = "fake-zeus"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, *args: Any, **kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="call_rename_1",
+                            name="manage_project",
+                            arguments={
+                                "action": "rename",
+                                "project_ref": "rednode",
+                                "name": "Blacknote",
+                            },
+                        )
+                    ],
+                )
+            return LLMResponse(content="Renamed RedNode to Blacknote.")
+
+    def _factory(olympus_home: Path, **_: Any) -> ZeusService:
+        return ZeusService(
+            provider=_RenameScriptProvider(),  # type: ignore[arg-type]
+            config=ZeusConfig(olympus_home=olympus_home, use_external_host_driver=False),
+        )
+
+    app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+    app.store.register_workspace(
+        name="RedNode",
+        root_path=created.project.root_path,
+        is_git_repo=False,
+    )
+
+    tid = client.post("/api/zeus/threads", json={"title": "Rename"}).json()["thread"]["thread_id"]
+    send = client.post(
+        f"/api/zeus/threads/{tid}/messages",
+        json={"message": "Rename RedNode to Blacknote"},
+    )
+    assert send.status_code == 200, send.text
+    done = _wait_turn_terminal(client, send.json()["turn"]["turn_id"])
+    assert done["status"] == "completed", done
+
+    ws_after_chat = [
+        ws
+        for ws in client.get("/api/workspaces").json()["workspaces"]
+        if ws["root_path"] == created.project.root_path
+    ]
+    assert len(ws_after_chat) == 1
+    assert ws_after_chat[0]["name"] == "Blacknote"
+
+    bridge_resp = app.zeus_bridge.rename_project(
+        "rednode",
+        RenameProjectRequest(name="Blacknote Studio", keep_old_alias=False),
+    )
+    assert bridge_resp.project.name == "Blacknote Studio"
+    ws_after_bridge = [
+        ws
+        for ws in client.get("/api/workspaces").json()["workspaces"]
+        if ws["root_path"] == created.project.root_path
+    ]
+    assert len(ws_after_bridge) == 1
+    assert ws_after_bridge[0]["name"] == "Blacknote Studio"

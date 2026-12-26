@@ -241,6 +241,7 @@ class ZeusConfig:
     host_session_persistence: bool = True
     host_approval_timeout_seconds: int = DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS
     use_external_host_driver: bool = True
+    extra_run_stores: tuple[RunStore, ...] = ()
 
 
 def _provider_session_overrides(provider: LLMProvider) -> dict[str, Any]:
@@ -2040,6 +2041,7 @@ class ZeusToolkit:
                 ref,
                 raw_name,
                 keep_old_alias=raw_keep_old_alias,
+                extra_run_stores=self._service.extra_run_stores,
             )
             return {
                 "ok": True,
@@ -2769,6 +2771,7 @@ class ZeusService:
         self.provider = provider
         self.router_provider = router_provider
         self.config = config or ZeusConfig()
+        self.extra_run_stores: tuple[RunStore, ...] = tuple(self.config.extra_run_stores)
         self.host_driver = host_driver
         self.approval_broker = approval_broker or get_host_approval_broker()
         if provisioner is not None:

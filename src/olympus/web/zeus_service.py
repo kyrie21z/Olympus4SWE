@@ -524,6 +524,9 @@ class ZeusWebBridge:
         else:
             filtered = {k: v for k, v in available_kwargs.items() if k in params}
             svc = self._zeus_service_factory(**filtered)
+        existing_stores = getattr(svc, "extra_run_stores", None)
+        if isinstance(existing_stores, tuple) and self.run_store not in existing_stores:
+            svc.extra_run_stores = (self.run_store, *existing_stores)
         return svc  # type: ignore[no-any-return]
 
     def _resolve_live_provider(
@@ -643,6 +646,7 @@ class ZeusWebBridge:
                 pi_provider=exec_drivers.pi_provider,
                 thinking_level=exec_drivers.thinking_level,
                 execution_drivers=exec_drivers,
+                extra_run_stores=(self.run_store,),
             ),
         )
 
@@ -1571,7 +1575,7 @@ class ZeusWebBridge:
                 slug,
                 req.name,
                 keep_old_alias=req.keep_old_alias,
-                extra_run_stores=extra_run_stores,
+                extra_run_stores=(self.run_store, *extra_run_stores),
             )
         except ProjectNotFoundError as exc:
             raise NotFoundError(f"Project '{slug}' not found") from exc

@@ -6954,6 +6954,26 @@
         "title": "RecordedAttemptArtifacts",
         "type": "object"
       },
+      "RenameProjectRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "keep_old_alias": {
+            "default": true,
+            "title": "Keep Old Alias",
+            "type": "boolean"
+          },
+          "name": {
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "RenameProjectRequest",
+        "type": "object"
+      },
       "ReopenRunCommand": {
         "additionalProperties": false,
         "properties": {
@@ -13921,6 +13941,75 @@
           }
         },
         "summary": "List Zeus Projects"
+      }
+    },
+    "/api/zeus/projects/{slug}": {
+      "patch": {
+        "operationId": "rename_zeus_project_api_zeus_projects__slug__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameProjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Rename Zeus Project"
       }
     },
     "/api/zeus/projects/{slug}/aliases": {

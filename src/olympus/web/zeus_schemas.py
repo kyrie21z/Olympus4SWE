@@ -343,6 +343,11 @@ class UpdateProjectAliasesRequest(StrictModel):
     aliases: list[str] = Field(default_factory=list)
 
 
+class RenameProjectRequest(StrictModel):
+    name: str = Field(min_length=1)
+    keep_old_alias: bool = True
+
+
 class ZeusProjectMessagesResponse(StrictModel):
     ok: Literal[True] = True
     project: ZeusProjectView
@@ -553,6 +558,7 @@ __all__ = [
     "NyxSearchSource",
     "NyxVerifySummary",
     "OverrideEscalationRequest",
+    "RenameProjectRequest",
     "ResolveEscalationRequest",
     "SendZeusMessageRequest",
     "SteerZeusThreadRequest",

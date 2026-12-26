@@ -14,7 +14,7 @@ import os
 import re
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,6 +59,7 @@ from olympus.memory.vault import NyxVault
 from olympus.memory.verify import verify_vault
 from olympus.providers.factory import build_provider
 from olympus.providers.types import LLMProvider, MockLLMProvider
+from olympus.session.provisioning import ProjectProvisioner
 from olympus.session.zeus import ZeusConfig, ZeusService, ZeusTurnCancelledError
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_schemas import (
@@ -81,6 +82,7 @@ from olympus.web.zeus_schemas import (
     NyxSearchResponse,
     NyxVerifySummary,
     OverrideEscalationRequest,
+    RenameProjectRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
     SteerZeusThreadRequest,
@@ -1554,6 +1556,39 @@ class ZeusWebBridge:
             summary_excerpt=summary_excerpt,
             active_delegations=active_dels,
             total_count=msg_counts.get(project.project_id, len(messages)),
+        )
+
+    def rename_project(
+        self,
+        slug: str,
+        req: RenameProjectRequest,
+        *,
+        extra_run_stores: Sequence[RunStore] = (),
+    ) -> ZeusProjectResponse:
+        provisioner = ProjectProvisioner(olympus_home=self.olympus_home)
+        try:
+            result = provisioner.rename_project(
+                slug,
+                req.name,
+                keep_old_alias=req.keep_old_alias,
+                extra_run_stores=extra_run_stores,
+            )
+        except ProjectNotFoundError as exc:
+            raise NotFoundError(f"Project '{slug}' not found") from exc
+        store = provisioner.store
+        vault = self._vault()
+        delegations = store.list_delegations()
+        escalations = store.list_escalations()
+        msg_counts = store.count_project_zeus_messages()
+        self._bump_version()
+        return ZeusProjectResponse(
+            project=self._project_project_view(
+                result.project,
+                vault=vault,
+                delegations=delegations,
+                escalations=escalations,
+                message_counts=msg_counts,
+            )
         )
 
     def update_project_aliases(

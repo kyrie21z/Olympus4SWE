@@ -438,6 +438,40 @@ class RunStore:
                 "updated_at": now,
             }
 
+    def update_workspace_name_by_root(
+        self,
+        root_path: Path | str,
+        name: str,
+    ) -> dict[str, Any] | None:
+        """Update a registered workspace's display name by canonical root_path; idempotent."""
+        canonical = self.canonical_root(root_path)
+        with self._tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT workspace_id, name, root_path, is_git_repo, default_branch,
+                       created_at, updated_at
+                FROM workspaces WHERE root_path = ?
+                """,
+                (canonical,),
+            ).fetchone()
+            if existing is None:
+                return None
+            now = utc_now().isoformat()
+            conn.execute(
+                "UPDATE workspaces SET name = ?, updated_at = ? WHERE root_path = ?",
+                (name, now, canonical),
+            )
+            updated = conn.execute(
+                """
+                SELECT workspace_id, name, root_path, is_git_repo, default_branch,
+                       created_at, updated_at
+                FROM workspaces WHERE root_path = ?
+                """,
+                (canonical,),
+            ).fetchone()
+            assert updated is not None
+            return self._workspace_from_row(updated)
+
     def delete_workspace(self, workspace_id: str) -> bool:
         """Remove a workspace registry row only; disk files and runs stay untouched."""
         with self._tx() as conn:

@@ -233,3 +233,78 @@ def test_project_cli_end_to_end_create_list_status_archive_and_context(
         ],
     )
     assert conflict_ctx.exit_code == 1
+
+
+def test_project_cli_rename_default_no_alias_json_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    monkeypatch.setenv("OLYMPUS_PROJECT_ROOTS", str(allowed))
+
+    created = runner.invoke(
+        app,
+        [
+            "project",
+            "create",
+            "Orion Core",
+            "--slug",
+            "orion-core",
+            "--parent-dir",
+            str(allowed),
+            "--no-git",
+            "--home",
+            str(home),
+        ],
+    )
+    assert created.exit_code == 0, created.output
+
+    # Default rename (human output, keeps old alias)
+    renamed = runner.invoke(
+        app,
+        ["project", "rename", "orion-core", "Orion Engine", "--home", str(home)],
+    )
+    assert renamed.exit_code == 0, renamed.output
+    assert "Orion Engine" in renamed.stdout
+    assert "kept 'Orion Core'" in renamed.stdout
+
+    # --no-keep-old-alias + --json
+    renamed_json = runner.invoke(
+        app,
+        [
+            "project",
+            "rename",
+            "orion-core",
+            "Orion Runtime",
+            "--no-keep-old-alias",
+            "--home",
+            str(home),
+            "--json",
+        ],
+    )
+    assert renamed_json.exit_code == 0, renamed_json.output
+    payload = json.loads(renamed_json.stdout)
+    assert payload["previous_name"] == "Orion Engine"
+    assert payload["changed"] is True
+    assert payload["added_old_name_alias"] is False
+    assert payload["synced_workspace_db"] is True
+    assert payload["workspace_sync_error"] is None
+    assert payload["updated_context_heading"] is True
+    assert payload["project"]["slug"] == "orion-core"
+    assert payload["project"]["name"] == "Orion Runtime"
+    assert payload["project"]["aliases"] == ["Orion Core"]
+
+    # Invalid name -> non-zero exit
+    invalid = runner.invoke(
+        app,
+        ["project", "rename", "orion-core", "Bad\nName", "--home", str(home)],
+    )
+    assert invalid.exit_code == 1
+
+    # Missing project -> non-zero exit
+    missing = runner.invoke(
+        app,
+        ["project", "rename", "no-such-proj", "Valid Name", "--home", str(home)],
+    )
+    assert missing.exit_code == 1

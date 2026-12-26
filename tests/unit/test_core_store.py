@@ -422,3 +422,34 @@ def test_legacy_database_migrates_workspace_scope_columns(tmp_path: Path) -> Non
     assert created["task_type"] == "fix"
     assert created["base_ref"] == "main"
     assert created["scope_paths"] == ["src/app.py"]
+
+
+def test_update_workspace_name_by_root_is_canonical_and_idempotent(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "state.db")
+    root = tmp_path / "repos" / "alpha"
+    root.mkdir(parents=True)
+
+    assert store.update_workspace_name_by_root(root, "Alpha") is None
+
+    registered = store.register_workspace(
+        name="Alpha",
+        root_path=root,
+        is_git_repo=True,
+        default_branch="main",
+    )
+
+    unnormalized = root / "sub" / ".."
+    updated = store.update_workspace_name_by_root(unnormalized, "Alpha Renamed")
+    assert updated is not None
+    assert updated["workspace_id"] == registered["workspace_id"]
+    assert updated["name"] == "Alpha Renamed"
+    assert updated["root_path"] == registered["root_path"]
+    assert updated["is_git_repo"] is True
+    assert updated["default_branch"] == "main"
+    assert updated["created_at"] == registered["created_at"]
+
+    replayed = store.update_workspace_name_by_root(root, "Alpha Renamed")
+    assert replayed is not None
+    assert replayed["workspace_id"] == registered["workspace_id"]
+    assert replayed["name"] == "Alpha Renamed"
+    assert store.get_workspace_by_root(root) == replayed

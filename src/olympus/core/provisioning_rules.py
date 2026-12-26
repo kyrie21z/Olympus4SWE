@@ -28,6 +28,7 @@ RESERVED_SLUGS: frozenset[str] = frozenset(
 )
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+PROJECT_NAME_MAX_CHARS = 120
 
 _SENSITIVE_EXACT_ROOTS: tuple[Path, ...] = (
     Path("/"),
@@ -44,6 +45,24 @@ _SENSITIVE_TREE_ROOTS: tuple[Path, ...] = (
     Path("/sys"),
     Path("/dev"),
 )
+
+
+def validate_project_name(name: str) -> str:
+    """Validate and normalize a human-readable project display name."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise ProvisioningValidationError(
+            "Project name must not contain control characters."
+        )
+    cleaned = name.strip()
+    if not cleaned:
+        raise ProvisioningValidationError(
+            "Project name must be non-empty."
+        )
+    if len(cleaned) > PROJECT_NAME_MAX_CHARS:
+        raise ProvisioningValidationError(
+            f"Project name exceeds maximum length of {PROJECT_NAME_MAX_CHARS} characters."
+        )
+    return cleaned
 
 
 def validate_project_slug(slug: str) -> str:

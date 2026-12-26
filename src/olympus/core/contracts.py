@@ -2062,6 +2062,18 @@ class ProjectProvisionResult(StrictModel):
     already_registered: bool = False
 
 
+class ProjectRenameResult(StrictModel):
+    """Outcome summary for deterministic project rename."""
+
+    project: ProjectRecord
+    previous_name: str
+    changed: bool
+    added_old_name_alias: bool = False
+    synced_workspace_db: bool = False
+    workspace_sync_error: str | None = None
+    updated_context_heading: bool = False
+
+
 WorkerRole = Literal["builder", "explorer", "verifier", "ops"]
 WorkerStatus = Literal[
     "queued",

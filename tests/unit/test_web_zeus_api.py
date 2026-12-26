@@ -1551,3 +1551,63 @@ def test_zeus_cancel_turn_before_handle_idempotent_and_clear_queue(tmp_path: Pat
 
     settled = _wait_thread_idle(client, tid)
     assert settled["queued_messages"] == []
+
+
+def test_patch_zeus_project_rename_syncs_workspaces_and_handles_errors(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+
+    from olympus.session.provisioning import ProjectProvisioner
+
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    created = provisioner.create_project(name="RedNode", slug="rednode", init_git=False)
+
+    app, client = _make_client(tmp_path, olympus_home=home)
+    # Also register the same workspace root in the web server's primary RunStore
+    app.store.register_workspace(
+        name="RedNode",
+        root_path=created.project.root_path,
+        is_git_repo=False,
+    )
+
+    resp = client.patch(
+        "/api/zeus/projects/rednode",
+        json={"name": "  RedNode Platform  ", "keep_old_alias": True},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["project"]["slug"] == "rednode"
+    assert body["project"]["name"] == "RedNode Platform"
+    assert body["project"]["root_path"] == created.project.root_path
+    assert body["project"]["aliases"] == ["RedNode"]
+
+    # /api/workspaces reflects the renamed display name (both sub-DB and main store synced)
+    ws_resp = client.get("/api/workspaces")
+    assert ws_resp.status_code == 200
+    matched = [
+        ws
+        for ws in ws_resp.json()["workspaces"]
+        if ws["root_path"] == created.project.root_path
+    ]
+    assert len(matched) == 1
+    assert matched[0]["name"] == "RedNode Platform"
+
+    # keep_old_alias=False preserves existing aliases without adding the previous name
+    resp2 = client.patch(
+        "/api/zeus/projects/rednode",
+        json={"name": "RedNode Studio", "keep_old_alias": False},
+    )
+    assert resp2.status_code == 200
+    assert resp2.json()["project"]["name"] == "RedNode Studio"
+    assert resp2.json()["project"]["aliases"] == ["RedNode"]
+
+    # 400 on invalid names (whitespace-only, control characters, >120 chars)
+    for bad_name in ("   ", "Bad\nName", "x" * 121):
+        bad_resp = client.patch("/api/zeus/projects/rednode", json={"name": bad_name})
+        assert bad_resp.status_code == 400, bad_resp.text
+
+    # 404 on unknown slug
+    missing_resp = client.patch("/api/zeus/projects/no-such-project", json={"name": "Valid Name"})
+    assert missing_resp.status_code == 404

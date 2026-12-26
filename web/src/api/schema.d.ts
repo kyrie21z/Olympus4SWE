@@ -585,6 +585,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zeus/projects/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Rename Zeus Project */
+        patch: operations["rename_zeus_project_api_zeus_projects__slug__patch"];
+        trace?: never;
+    };
     "/api/zeus/projects/{slug}/aliases": {
         parameters: {
             query?: never;
@@ -3429,6 +3446,16 @@ export interface components {
             manifest_md: string;
             /** Verdicts */
             verdicts: components["schemas"]["ReviewVerdict"][];
+        };
+        /** RenameProjectRequest */
+        RenameProjectRequest: {
+            /**
+             * Keep Old Alias
+             * @default true
+             */
+            keep_old_alias: boolean;
+            /** Name */
+            name: string;
         };
         /** ReopenRunCommand */
         ReopenRunCommand: {
@@ -6582,6 +6609,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rename_zeus_project_api_zeus_projects__slug__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
                 };
             };
         };

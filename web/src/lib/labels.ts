@@ -237,6 +237,10 @@ export function statusMeta(status: string | null | undefined, riskReason?: strin
     case "failed":
     case "error":
       return { label: tr("失败"), variant: "bad", glyph: "✕" };
+    case "timed_out":
+      return { label: tr("超时"), variant: "bad", glyph: "◷" };
+    case "queued":
+      return { label: tr("排队中"), variant: "warn", glyph: "◷" };
     case "paused":
       return { label: tr("已暂停"), variant: "warn", glyph: "◷" };
     case "ready":

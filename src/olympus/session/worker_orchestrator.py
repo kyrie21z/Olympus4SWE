@@ -113,6 +113,7 @@ _TERMINAL_STATUSES: frozenset[WorkerStatus] = frozenset(
 )
 _MAX_SUMMARY_CHARS = 4_000
 _MAX_LAST_ACTION_CHARS = 160
+_TEXT_DELTA_BUFFER_CHARS = 512
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _TOOL_NAME_RE = re.compile(r"^[a-zA-Z][\w.-]{0,63}$", re.ASCII)
 _TOOL_ACTION_HINTS: dict[str, str] = {
@@ -132,13 +133,27 @@ _TOOL_ACTION_HINTS: dict[str, str] = {
 }
 
 
+def _redact_worker_text(text: str) -> str:
+    """Scrub API keys, credential assignments, URL passwords, PEM keys, and Bearer tokens."""
+    return _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", redact_secrets(text))
+
+
 def _sanitize_worker_action(text: str, *, max_chars: int = _MAX_LAST_ACTION_CHARS) -> str:
     """Redact secrets, flatten whitespace, and bound length for live worker previews."""
-    cleaned = _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", redact_secrets(text))
+    cleaned = _redact_worker_text(text)
     cleaned = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split()).strip()
     if len(cleaned) <= max_chars:
         return cleaned
     return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _extract_last_action_line(text: str) -> str | None:
+    """Redact full accumulated text first, then return the bounded last non-empty line."""
+    redacted = _redact_worker_text(text)
+    lines = [line.strip() for line in redacted.splitlines() if line.strip()]
+    if not lines:
+        return None
+    return _sanitize_worker_action(lines[-1])
 
 
 def _summarize_worker_activity(
@@ -189,9 +204,7 @@ def _summarize_worker_activity(
     if kind == "text_delta":
         raw_text = payload.get("text")
         if isinstance(raw_text, str) and raw_text.strip():
-            lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-            if lines:
-                return _sanitize_worker_action(lines[-1]), step_hint, False
+            return _extract_last_action_line(raw_text), step_hint, False
         return None, step_hint, False
 
     if kind == "llm":
@@ -968,6 +981,7 @@ class WorkerOrchestrator:
 
         live_steps = 0
         tool_starts = 0
+        text_buffer = ""
         last_action_text = ""
         last_flush_mono = 0.0
         last_flushed_action = ""
@@ -977,14 +991,30 @@ class WorkerOrchestrator:
         structural_min_interval_s = min(0.25, flush_interval_s)
 
         def _on_event(kind: str, payload: dict[str, Any]) -> None:
-            nonlocal live_steps, tool_starts, last_action_text
+            nonlocal live_steps, tool_starts, text_buffer, last_action_text
             nonlocal last_flush_mono, last_flushed_action, last_flushed_steps
-            action, step_hint, is_structural = _summarize_worker_activity(kind, payload)
             now_mono = time.monotonic()
             should_flush = False
             steps_to_write = 0
             action_to_write: str | None = None
             with activity_lock:
+                if kind == "text_delta":
+                    raw_step = payload.get("step")
+                    step_hint = raw_step if type(raw_step) is int and raw_step > 0 else None
+                    is_structural = False
+                    raw_text = payload.get("text")
+                    if isinstance(raw_text, str):
+                        if payload.get("replace") is True:
+                            text_buffer = raw_text[-_TEXT_DELTA_BUFFER_CHARS:]
+                        else:
+                            text_buffer = (text_buffer + raw_text)[-_TEXT_DELTA_BUFFER_CHARS:]
+                        action = _extract_last_action_line(text_buffer)
+                    else:
+                        action = None
+                else:
+                    action, step_hint, is_structural = _summarize_worker_activity(kind, payload)
+                    if is_structural:
+                        text_buffer = ""
                 if step_hint is not None:
                     live_steps = max(live_steps, step_hint)
                 if kind == "agent.tool_started":

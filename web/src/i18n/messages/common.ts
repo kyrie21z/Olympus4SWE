@@ -126,6 +126,8 @@ export const EN: Record<string, string> = {
   "待验收": "Verifying",
   "阻塞": "Blocked",
   "失败": "Failed",
+  "超时": "Timed out",
+  "排队中": "Queued",
   "已暂停": "Paused",
   "就绪": "Ready",
   "已取消": "Cancelled",

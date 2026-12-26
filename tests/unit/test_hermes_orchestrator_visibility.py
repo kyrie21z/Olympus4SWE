@@ -332,3 +332,69 @@ def test_projection_exposes_hermes_workers_recent_progress_and_legacy_db_fallbac
         conn.close()
     legacy_projection = build_run_projection(store, repo, run_id)
     assert legacy_projection["hermes_workers"] == []
+
+
+def test_streaming_text_delta_accumulates_lines_and_redacts_split_token_secrets(
+    tmp_path: Path,
+) -> None:
+    mid_secret_checked = threading.Event()
+    proceed_to_summary = threading.Event()
+
+    def _run(_req: DriverTurnRequest, on_event: DriverEvent | None) -> TurnOutcome:
+        assert on_event is not None
+        # Split Bearer token and API key across incremental replace=False text_delta chunks.
+        on_event("text_delta", {"text": "Authorization: Bearer ", "replace": False})
+        on_event("text_delta", {"text": "supersecrettoken987654321", "replace": False})
+        on_event("text_delta", {"text": " api_key=sk-ant-", "replace": False})
+        on_event("text_delta", {"text": "secretvalue1234567890", "replace": False})
+        mid_secret_checked.set()
+        proceed_to_summary.wait(timeout=5.0)
+
+        # Structural tool event clears the prior text_delta buffer.
+        on_event("agent.tool_started", {"step": 1, "tool": "run_bash"})
+        # Incremental BPE tokens ending in punctuation must accumulate, not end as ".".
+        on_event("text_delta", {"text": "Tests", "replace": False})
+        on_event("text_delta", {"text": " pass", "replace": False})
+        on_event("text_delta", {"text": ".", "replace": False})
+        return TurnOutcome(
+            completed=True,
+            stop_reason="completed",
+            final_content="Tests pass.",
+            steps_taken=1,
+        )
+
+    _repo, store, orch = _make_orchestrator(
+        tmp_path, _EventEmittingDriver(_run), flush_interval_s=0.0
+    )
+    try:
+        worker = orch.spawn_worker(
+            thread_id="hermes-stream",
+            spec=WorkerSpec(
+                title="Stream verification",
+                prompt="Run tests",
+                worker_role="builder",
+                read_only=True,
+                workspace_isolation="shared",
+            ),
+        )
+        assert mid_secret_checked.wait(timeout=5.0)
+        mid_row = store.get_hermes_worker(worker.worker_id)
+        assert mid_row is not None
+        assert "supersecrettoken987654321" not in mid_row.last_action
+        assert "secretvalue1234567890" not in mid_row.last_action
+        assert "[REDACTED]" in mid_row.last_action
+        assert "[REDACTED:" in mid_row.last_action
+
+        proceed_to_summary.set()
+        done = orch.check_workers(
+            thread_id="hermes-stream",
+            worker_ids=[worker.worker_id],
+            wait=True,
+            wait_for="all",
+        )
+        assert done[0].status == "completed"
+        assert done[0].last_action == "Tests pass."
+    finally:
+        proceed_to_summary.set()
+        orch.shutdown()
+

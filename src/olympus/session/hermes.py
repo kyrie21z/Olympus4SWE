@@ -265,6 +265,25 @@ _HERMES_SYSTEM_PROMPT = (
 )
 
 
+_HERMES_ORCHESTRATOR_DIRECT_AGENT_DISABLED = (
+    '   - `dispatch_run("direct_agent")` is deprecated and disabled when worker orchestration is '
+    "active;\n     use a specialized workflow or `spawn_worker` instead."
+)
+_HERMES_ORCHESTRATOR_DIRECT_AGENT_COMPAT = (
+    '   - Prefer specialized workflows or `spawn_worker` over deprecated '
+    '`dispatch_run("direct_agent")`\n     unless explicitly requested.'
+)
+
+
+def _render_hermes_orchestrator_addendum(*, include_deprecated: bool) -> str:
+    if include_deprecated:
+        return _HERMES_ORCHESTRATOR_PROMPT_ADDENDUM.replace(
+            _HERMES_ORCHESTRATOR_DIRECT_AGENT_DISABLED,
+            _HERMES_ORCHESTRATOR_DIRECT_AGENT_COMPAT,
+        )
+    return _HERMES_ORCHESTRATOR_PROMPT_ADDENDUM
+
+
 def _render_hermes_system_prompt(
     *,
     orchestrator_active: bool,
@@ -2907,6 +2926,8 @@ class HermesService:
         thread: HermesThread,
         catalog_summary: Sequence[Mapping[str, Any]],
         constraints: Sequence[str],
+        orchestrator_active: bool | None = None,
+        include_deprecated: bool | None = None,
     ) -> str:
         sections: list[str] = []
         ws_lines = [
@@ -2981,8 +3002,23 @@ class HermesService:
         if skills_index:
             sections.append(f"## Project Playbooks & Skills (Read-Only)\n{skills_index}")
 
-        if self._worker_orchestrator is not None or self.config.enable_worker_orchestration:
-            sections.append(_HERMES_ORCHESTRATOR_PROMPT_ADDENDUM)
+        effective_orchestrator_active = (
+            self._worker_orchestrator is not None
+            or (self.config.enable_worker_orchestration and bool(thread.workspace_root))
+            if orchestrator_active is None
+            else orchestrator_active
+        )
+        effective_include_deprecated = (
+            (not effective_orchestrator_active)
+            if include_deprecated is None
+            else include_deprecated
+        )
+        if effective_orchestrator_active:
+            sections.append(
+                _render_hermes_orchestrator_addendum(
+                    include_deprecated=effective_include_deprecated
+                )
+            )
 
         if self.config.caller_mode == "zeus_supervised":
             sections.append(
@@ -3017,12 +3053,26 @@ class HermesService:
         user_message: str,
         catalog_summary: Sequence[Mapping[str, Any]],
         constraints: Sequence[str],
+        orchestrator_active: bool | None = None,
         include_deprecated: bool | None = None,
     ) -> list[ChatMessage]:
+        effective_orchestrator_active = (
+            self._worker_orchestrator is not None
+            or (self.config.enable_worker_orchestration and bool(thread.workspace_root))
+            if orchestrator_active is None
+            else orchestrator_active
+        )
+        effective_include_deprecated = (
+            (not effective_orchestrator_active)
+            if include_deprecated is None
+            else include_deprecated
+        )
         preamble = self._build_context_preamble(
             thread=thread,
             catalog_summary=catalog_summary,
             constraints=constraints,
+            orchestrator_active=effective_orchestrator_active,
+            include_deprecated=effective_include_deprecated,
         )
         # Group cleaned history into complete (user, assistant) turn pairs so Q&A pairs are
         # never split or orphaned when sliced by history_limit, and enforce one unified
@@ -3132,15 +3182,9 @@ class HermesService:
                 folded_lines.append(line)
                 folded_used += cost
 
-        orchestrator_active = (
-            self._worker_orchestrator is not None or self.config.enable_worker_orchestration
-        )
-        effective_include_deprecated = (
-            (not orchestrator_active) if include_deprecated is None else include_deprecated
-        )
         system_parts = [
             _render_hermes_system_prompt(
-                orchestrator_active=orchestrator_active,
+                orchestrator_active=effective_orchestrator_active,
                 include_deprecated=effective_include_deprecated,
             ),
             preamble,
@@ -3249,6 +3293,7 @@ class HermesService:
             user_message=clean_message,
             catalog_summary=catalog_summary,
             constraints=constraints,
+            orchestrator_active=orchestrator is not None,
             include_deprecated=include_deprecated,
         )
         loop_result = _run_hermes_router_turn(

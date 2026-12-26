@@ -387,9 +387,10 @@ def test_hermes_escalation_cancels_active_workers_and_gates_direct_agent(
                 usage=UsageStats(input_tokens=10, output_tokens=10),
             )
 
+        legacy_provider = _ScriptedProvider(_legacy_llm)
         legacy_hermes = HermesService(
             store=store,
-            provider=_ScriptedProvider(_legacy_llm),
+            provider=legacy_provider,
             config=HermesConfig(
                 workspace_root=repo,
                 max_steps=4,
@@ -401,6 +402,34 @@ def test_hermes_escalation_cancels_active_workers_and_gates_direct_agent(
         assert len(legacy_res.dispatched_runs) == 1
         assert legacy_res.dispatched_runs[0].workflow_name == "direct_agent"
         assert dispatched
+        legacy_sys_prompt = legacy_provider.seen_system_prompts[0]
+        assert "Last-resort direct agent" in legacy_sys_prompt
+        assert "deprecated and disabled" not in legacy_sys_prompt
+        assert "Prefer specialized workflows or `spawn_worker` over deprecated" in legacy_sys_prompt
+
+        # Unbound spec_only thread with enable_worker_orchestration=True has no orchestrator tool,
+        # so it must not inject Project Orchestrator Mode or claim direct_agent is disabled.
+        unbound_provider = _ScriptedProvider(
+            lambda _m, _t: LLMResponse(
+                content="Spec-only ready.",
+                usage=UsageStats(input_tokens=10, output_tokens=5),
+            )
+        )
+        unbound_hermes = HermesService(
+            store=store,
+            provider=unbound_provider,
+            config=HermesConfig(
+                workspace_root=None,
+                default_workspace_mode="spec_only",
+                enable_worker_orchestration=True,
+                max_steps=4,
+            ),
+        )
+        unbound_hermes.send_message("Draft an architecture blueprint")
+        unbound_sys_prompt = unbound_provider.seen_system_prompts[0]
+        assert "Project Orchestrator Mode (Active)" not in unbound_sys_prompt
+        assert "deprecated and disabled" not in unbound_sys_prompt
+        assert "spawn_worker" not in unbound_provider.seen_tool_names[0]
     finally:
         release.set()
         orch.shutdown()

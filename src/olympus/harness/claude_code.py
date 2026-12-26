@@ -156,7 +156,9 @@ def _safe_argv(command: list[str]) -> list[str]:
 def _allowed_tools_for(request: DriverTurnRequest) -> tuple[str, ...]:
     if request.disable_tools:
         return ()
-    return _READ_ONLY_TOOLS if request.read_only else _MAIN_TOOLS
+    if request.read_only or (request.strict_scope and not request.write_scope):
+        return _READ_ONLY_TOOLS
+    return _MAIN_TOOLS
 
 
 def _prepare_runtime(
@@ -204,9 +206,10 @@ class _Turn:
         self.baseline: Any = None
         self.secrets: tuple[str, ...] = ()
         self.owns_config = self.cancelled = self.max_steps_exceeded = False
-        self.saw_error_result = False
+        self.saw_error_result = self.session_id_observed = False
         self.steps = 0
         self.cancel_reason = self.budget_reason = self.last_error = ""
+        self.policy_violation = ""
         self.last_stderr_line = self.content = self.captured_session_id = ""
         self.returncode: int | None = None
         self.total_input_tokens = self.total_output_tokens = 0
@@ -333,10 +336,8 @@ class _Turn:
         if not resume_id and _is_safe_session_id(caller):
             resume_id = caller
         if resume_id:
-            self.captured_session_id = resume_id
             return ["--resume", resume_id]
-        self.captured_session_id = str(uuid.uuid4())
-        return ["--session-id", self.captured_session_id]
+        return ["--session-id", str(uuid.uuid4())]
 
     def _build_command(self, step_cap: int | None) -> list[str]:
         request = self.request
@@ -351,7 +352,7 @@ class _Turn:
             command += ["--allowedTools", ",".join(allowed)]
         if request.disable_tools:
             command += ["--disallowedTools", _DISABLED_TOOLS]
-        elif request.read_only:
+        elif request.read_only or (request.strict_scope and not request.write_scope):
             command += ["--disallowedTools", _READ_ONLY_DISALLOWED]
         if step_cap is not None:
             command += ["--max-turns", str(step_cap)]
@@ -390,6 +391,7 @@ class _Turn:
         raw_sid = record.get("session_id")
         if isinstance(raw_sid, str) and _is_safe_session_id(raw_sid):
             self.captured_session_id = raw_sid.strip()
+            self.session_id_observed = True
         kind = str(record.get("type") or "")
         if kind == "assistant":
             self._on_assistant(record)
@@ -438,6 +440,8 @@ class _Turn:
             return False, f"Path '{raw}' escapes workspace root '{workspace}'."
         if self.policy.read_only:
             return False, f"Toolkit is read-only; {tool} is disabled."
+        if self.request.disable_tools:
+            return False, f"Tools are disabled; {tool} is not allowed."
         matched = self.policy.forbidden_match(rel)
         if matched is not None:
             return False, (
@@ -456,19 +460,6 @@ class _Turn:
         raw_args = block.get("input")
         arguments = raw_args if isinstance(raw_args, dict) else {}
         allowed, reason = self._authorize_write(tool, arguments)
-        if not allowed:
-            output = self._clean_str(reason)[:240]
-            self.receipt_events.append({"kind": "pre_tool_blocked", "tool": tool})
-            self._emit(
-                "agent.tool_finished",
-                {"actor": self.request.actor, "task_id": self.request.task_id,
-                 "step": self.steps + 1, "tool": tool, "status": "error", "is_error": True,
-                 "duration_ms": 0,
-                 "error_signature": content_hash({"tool": tool, "output": output})},
-                event="tool_end", arguments=self._clean_obj(arguments), output=output,
-                gate="olympus_pre_tool",
-            )
-            return
         with self.lock:
             step = self.steps + 1
             emit_started = not call_id or call_id not in self.started_ids
@@ -480,6 +471,14 @@ class _Turn:
                 "actor": self.request.actor, "task_id": self.request.task_id,
                 "step": step, "tool": tool,
             })
+        if not allowed:
+            output = self._clean_str(reason)[:240]
+            if not self.policy_violation:
+                self.policy_violation = output
+            self._trace(
+                {"event": "claude_code.policy_violation", "tool": tool, "reason": output}
+            )
+            self.cancel(reason="write_scope_violation")
 
     def _on_user(self, record: dict[str, Any]) -> None:
         message = record.get("message")
@@ -503,9 +502,14 @@ class _Turn:
         )
         output = self._clean_str(joined)[:240]
         duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
-        self.receipt_events.append({
-            "kind": "tool_end", "tool": tool, "is_error": is_error, "duration_ms": duration_ms,
-        })
+        is_permission_denied = is_error and output.lower().startswith("permission denied")
+        if is_permission_denied:
+            self.receipt_events.append({"kind": "pre_tool_blocked", "tool": tool})
+        else:
+            self.receipt_events.append({
+                "kind": "tool_end", "tool": tool, "is_error": is_error,
+                "duration_ms": duration_ms,
+            })
         signature = content_hash({"tool": tool, "output": output}) if is_error else ""
         self._emit(
             "agent.tool_finished",
@@ -528,10 +532,11 @@ class _Turn:
         )
         result_text, terminal = record.get("result"), str(record.get("terminal_reason") or "")
         subtype = str(record.get("subtype") or "")
+        turns = max(1, _non_negative_int(record.get("num_turns")))
         is_error_result = bool(record.get("is_error")) or terminal == "error_during_execution"
         hit_max_turns = terminal == "max_turn_requests" or subtype == "error_max_turns"
         with self.lock:
-            self.steps += 1
+            self.steps += turns
             step = self.steps
             self.total_input_tokens += input_tokens
             self.total_output_tokens += output_tokens
@@ -541,20 +546,35 @@ class _Turn:
                 self.content = self._clean_str(result_text)
             if is_error_result:
                 self.saw_error_result = True
-                detail = result_text or terminal or "failed"
-                self.last_error = self._clean_str(str(detail))[:300]
+                detail = result_text or terminal
+                errors = record.get("errors")
+                if not detail and isinstance(errors, list):
+                    detail = " ".join(
+                        str(item.get("message") if isinstance(item, dict) else item)
+                        for item in errors[:3]
+                    )
+                self.last_error = self._clean_str(str(detail or "failed"))[:300]
         self.receipt_events.append({
-            "kind": "llm", "input_tokens": input_tokens, "output_tokens": output_tokens,
-            "cache_read_tokens": cache_read, "cache_write_tokens": cache_write,
-            "reasoning_tokens": 0,
+            "kind": "llm", "calls": turns, "input_tokens": input_tokens,
+            "output_tokens": output_tokens, "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write, "reasoning_tokens": 0,
         })
         self._emit("llm", {
             "actor": self.request.actor, "task_id": self.request.task_id, "step": step,
             "input_tokens": input_tokens, "output_tokens": output_tokens,
             "cache_read_tokens": cache_read, "cache_write_tokens": cache_write,
             "reasoning_tokens": 0,
-        }, num_turns=_non_negative_int(record.get("num_turns")))
-        if self._record_usage(input_tokens, output_tokens, cache_read, cache_write):
+        }, num_turns=turns)
+        over_budget = False
+        for index in range(turns):
+            first = index == 0
+            if self._record_usage(
+                input_tokens if first else 0, output_tokens if first else 0,
+                cache_read if first else 0, cache_write if first else 0,
+            ):
+                over_budget = True
+                break
+        if over_budget:
             self.budget_reason = "budget_exhausted: Claude Code exceeded configured budget"
             self.cancel(reason="budget_exhausted")
         elif hit_max_turns:
@@ -562,7 +582,11 @@ class _Turn:
             self.cancel(reason="max_steps_exceeded")
 
     def _persist_session_id(self) -> None:
-        if self.request.session_dir is None or not self.captured_session_id:
+        if (
+            self.request.session_dir is None
+            or not self.session_id_observed
+            or not self.captured_session_id
+        ):
             return
         with suppress(OSError):
             self.request.session_dir.mkdir(parents=True, exist_ok=True)
@@ -607,8 +631,6 @@ class _Turn:
                     line = raw_line.strip()
                     if not line:
                         continue
-                    if self.cancelled:
-                        break
                     try:
                         record = json.loads(line)
                     except json.JSONDecodeError:
@@ -623,7 +645,9 @@ class _Turn:
                 self._reap()
                 self._persist_session_id()
         request = self.request
-        if self.budget_reason:
+        if self.policy_violation:
+            reason, final_content = f"write_scope_violation: {self.policy_violation}", ""
+        elif self.budget_reason:
             reason, final_content = self.budget_reason, ""
         elif self.max_steps_exceeded:
             reason, final_content = "max_steps_exceeded", self.content
@@ -675,7 +699,7 @@ class _Turn:
             total_reasoning_tokens=self.total_reasoning_tokens, receipt=receipt,
             driver_name=self.driver.name,
             native_session_persisted=bool(
-                self.request.session_dir is not None and self.captured_session_id
+                self.request.session_dir is not None and self.session_id_observed
             ),
         )
 

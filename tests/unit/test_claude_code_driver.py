@@ -27,7 +27,9 @@ from olympus.harness.driver import (
     DriverRegistry,
     DriverTurnRequest,
     ExecutionDriversConfig,
+    ExternalDriverUnavailableError,
     default_driver_factories,
+    resolve_driver_spec,
 )
 
 _FAKE = r"""
@@ -58,9 +60,24 @@ if scenario == "happy":
          "content": [{"type": "text", "text": "hi"}]}]}})
     emit({"type": "assistant", "session_id": sid, "message": {"content": [
         {"type": "text", "text": "Final answer OK"}]}})
-    result(num_turns=2, result="Final answer OK", usage={
+    result(num_turns=1, result="Final answer OK", usage={
         "input_tokens": 120, "output_tokens": 34, "cache_read_input_tokens": 40,
         "cache_creation": {"cache_creation_input_tokens": 7}})
+elif scenario == "multi_turn":
+    result(num_turns=3, usage={"input_tokens": 30, "output_tokens": 15})
+elif scenario == "permission_denied":
+    emit({"type": "assistant", "session_id": sid, "message": {"content": [
+        {"type": "tool_use", "id": "tp", "name": "Write",
+         "input": {"file_path": "allowed.txt", "content": "x"}}]}})
+    emit({"type": "user", "session_id": sid, "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "tp", "is_error": True,
+         "content": "Permission denied: blocked by CLI"}]}})
+    result()
+elif scenario == "errors_list":
+    emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
+          "session_id": sid, "errors": [{"message": "quota exceeded"}],
+          "usage": {"input_tokens": 1, "output_tokens": 1}})
+    sys.exit(1)
 elif scenario in ("in_scope", "out_of_scope", "empty_scope", "forbidden_scope"):
     target = {"in_scope": "src/ok.py", "out_of_scope": "outside/leak.py",
               "empty_scope": "src/blocked.py", "forbidden_scope": "src/secret.py"}[scenario]
@@ -197,21 +214,35 @@ def test_scope_gate_allows_legal_write_and_denies_empty_outside_forbidden(
     claude: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workspace = tmp_path / "ws"
-    cases = [
-        ("in_scope", ["src/**"], [], "ok"),
-        ("out_of_scope", ["src/**"], [], "denied"),
-        ("empty_scope", [], [], "denied"),
-        ("forbidden_scope", ["src/**"], ["src/secret.py"], "denied"),
-    ]
-    for scenario, scope, forbidden, expected_status in cases:
+    capture = tmp_path / "capture.json"
+    monkeypatch.setenv("FAKE_CC_CAPTURE", str(capture))
+    monkeypatch.setenv("FAKE_CC_SCENARIO", "in_scope")
+    (workspace / "src").mkdir(parents=True)
+    allowed = ClaudeCodeDriver().run_turn(_request(workspace, write_scope=["src/**"]))
+    assert allowed.completed and allowed.receipt["tools"][-1]["status"] == "ok"
+    for scenario, scope, forbidden in [
+        ("out_of_scope", ["src/**"], []),
+        ("empty_scope", [], []),
+        ("forbidden_scope", ["src/**"], ["src/secret.py"]),
+    ]:
         monkeypatch.setenv("FAKE_CC_SCENARIO", scenario)
-        (workspace / "src").mkdir(parents=True, exist_ok=True)
         outcome = ClaudeCodeDriver().run_turn(
-            _request(
-                workspace, write_scope=scope, forbidden_globs=forbidden, strict_scope=True
-            )
+            _request(workspace, write_scope=scope, forbidden_globs=forbidden)
         )
-        assert outcome.completed and outcome.receipt["tools"][-1]["status"] == expected_status
+        assert not outcome.completed
+        assert outcome.stop_reason.startswith("write_scope_violation:")
+        assert all(t["status"] != "denied" for t in outcome.receipt["tools"])
+        if scenario == "empty_scope":
+            argv = json.loads(capture.read_text(encoding="utf-8"))["argv"]
+            assert argv[argv.index("--allowedTools") + 1].split(",") == [
+                "Read", "Glob", "Grep"
+            ]
+            assert "Edit" in argv[argv.index("--disallowedTools") + 1]
+    monkeypatch.setenv("FAKE_CC_SCENARIO", "permission_denied")
+    denied = ClaudeCodeDriver().run_turn(
+        _request(workspace, write_scope=["allowed.txt"])
+    )
+    assert denied.receipt["tools"][-1]["status"] == "denied"
 
 
 def test_read_only_disable_tools_redaction_short_env_and_disk_gate(
@@ -239,6 +270,9 @@ def test_read_only_disable_tools_redaction_short_env_and_disk_gate(
         failed = ClaudeCodeDriver().run_turn(_request(workspace))
         assert not failed.completed and failed.stop_reason.startswith("claude_code_error:")
         assert secret not in failed.stop_reason
+    monkeypatch.setenv("FAKE_CC_SCENARIO", "errors_list")
+    listed = ClaudeCodeDriver().run_turn(_request(workspace))
+    assert not listed.completed and "quota exceeded" in listed.stop_reason
     monkeypatch.setenv("FAKE_CC_SCENARIO", "disk_write")
     rejected = ClaudeCodeDriver().run_turn(_request(workspace, write_scope=["allowed.txt"]))
     assert not rejected.completed and "Diff Gate rejected" in rejected.stop_reason
@@ -275,6 +309,14 @@ def test_budget_caps_max_turns_and_session_resume(
     steps = ClaudeCodeDriver().run_turn(_request(workspace, max_steps=3))
     assert not steps.completed and steps.stop_reason == "max_steps_exceeded"
     assert steps.final_content == "partial work"
+    multi_store, multi_run = _store(tmp_path / "multi")
+    monkeypatch.setenv("FAKE_CC_SCENARIO", "multi_turn")
+    multi = ClaudeCodeDriver(store=multi_store, run_id=multi_run).run_turn(
+        _request(workspace)
+    )
+    assert multi.completed and multi.steps_taken == 3
+    assert multi_store.get_run(multi_run)["budget_ledger"].llm_calls_used == 3
+    assert multi.receipt["llm"]["calls"] == 3
     session_dir = tmp_path / "sessions"
     monkeypatch.setenv("FAKE_CC_SCENARIO", "happy")
     resumed = ClaudeCodeDriver()
@@ -290,6 +332,23 @@ def test_budget_caps_max_turns_and_session_resume(
     assert malformed.completed
     argv = json.loads(capture.read_text(encoding="utf-8"))["argv"]
     assert "--session-id" in argv and "../../etc/passwd" not in argv
+
+
+def test_session_id_not_persisted_without_observed_id_or_spawn(
+    claude: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "ws"
+    monkeypatch.setenv("FAKE_CC_SCENARIO", "stderr")
+    failed_dir = tmp_path / "failed_session"
+    failed = ClaudeCodeDriver().run_turn(_request(workspace, session_dir=failed_dir))
+    assert not failed.completed and failed.native_session_persisted is False
+    assert not (failed_dir / "session_id.txt").exists()
+    driver = ClaudeCodeDriver()
+    claude.unlink()
+    spawn_dir = tmp_path / "spawn_session"
+    with pytest.raises(ClaudeCodeNotAvailableError):
+        driver.run_turn(_request(workspace, session_dir=spawn_dir))
+    assert not (spawn_dir / "session_id.txt").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group semantics only")
@@ -353,7 +412,6 @@ def test_availability_registry_and_auto_resolution(
         "claude_code@claude-sonnet-4-5"
     )
     assert isinstance(driver, ClaudeCodeDriver) and model == "claude-sonnet-4-5"
-    from olympus.harness.driver import resolve_driver_spec
 
     class _Provider:
         provider_name = "remote"
@@ -363,6 +421,18 @@ def test_availability_registry_and_auto_resolution(
     assert resolve_driver_spec("claude_code@demo-model", provider=_Provider()) == (
         "claude_code@demo-model"
     )
+    import olympus.harness.claude_code as cc_mod
+    import olympus.harness.codebuddy as cb_mod
+    import olympus.harness.opencode as oc_mod
+    import olympus.harness.pi as pi_mod
+    import olympus.harness.zcode as zc_mod
+
+    for mod, name in ((pi_mod, "pi_available"), (oc_mod, "opencode_available"),
+                      (cb_mod, "codebuddy_available"), (zc_mod, "zcode_available")):
+        monkeypatch.setattr(mod, name, lambda: False)
+    monkeypatch.setattr(cc_mod, "claude_code_available", lambda: True)
+    with pytest.raises(ExternalDriverUnavailableError):
+        resolve_driver_spec("auto", provider=_Provider())
     assert _safe_argv(["claude", "-p", "--", "secret prompt"]) == [
         "-p", "--", "<prompt: 13 chars>"
     ]

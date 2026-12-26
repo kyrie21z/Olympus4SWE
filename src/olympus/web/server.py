@@ -91,6 +91,7 @@ from olympus.web.zeus_schemas import (
     NyxSearchRequest,
     NyxSearchResponse,
     OverrideEscalationRequest,
+    RenameProjectRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
     SteerZeusThreadRequest,
@@ -2333,6 +2334,21 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     )
     def get_zeus_project_messages(slug: str, limit: int = 40) -> ZeusProjectMessagesResponse:
         return service.zeus_bridge.get_project_messages(slug, limit=limit)
+
+    @api.patch(
+        "/api/zeus/projects/{slug}",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def rename_zeus_project(
+        slug: str,
+        payload: RenameProjectRequest,
+    ) -> ZeusProjectResponse:
+        return service.zeus_bridge.rename_project(
+            slug,
+            payload,
+            extra_run_stores=(service.store,),
+        )
 
     @api.patch(
         "/api/zeus/projects/{slug}/aliases",

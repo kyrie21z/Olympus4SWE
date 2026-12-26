@@ -12,13 +12,15 @@ from pathlib import Path
 import pytest
 
 from olympus.core.contracts import RunStatus
-from olympus.core.global_store import ProjectConflictError
+from olympus.core.global_store import GlobalStoreError, ProjectConflictError, ProjectNotFoundError
 from olympus.core.provisioning_rules import (
+    PROJECT_NAME_MAX_CHARS,
     RESERVED_SLUGS,
     ProvisioningValidationError,
     resolve_allowed_roots,
     slugify_project_name,
     validate_project_create_target,
+    validate_project_name,
     validate_project_register_target,
     validate_project_slug,
 )
@@ -744,3 +746,159 @@ def test_active_write_lock_on_project_a_does_not_block_project_b(tmp_path: Path)
     finally:
         lock_conn.execute("ROLLBACK;")
         lock_conn.close()
+
+
+def test_validate_project_name_rules() -> None:
+    assert PROJECT_NAME_MAX_CHARS == 120
+    assert validate_project_name("  Atlas Core  ") == "Atlas Core"
+    assert validate_project_name("红节点") == "红节点"
+    assert validate_project_name("a" * 120) == "a" * 120
+    assert validate_project_name(" " + ("b" * 120) + " ") == "b" * 120
+
+    for bad in [
+        "",
+        "   ",
+        "Line1\nLine2",
+        "Trailing\n",
+        "Carriage\rReturn",
+        "Tab\tName",
+        "Null\x00Byte",
+        "Del\x7fChar",
+        "x" * 121,
+    ]:
+        with pytest.raises(ProvisioningValidationError):
+            validate_project_name(bad)
+
+
+def test_rename_project_syncs_global_subdb_extra_store_aliases_and_heading(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    created = provisioner.create_project(
+        name="Alpha Service",
+        slug="alpha-service",
+        init_git=False,
+        description="Initial architecture summary.",
+    )
+    proj = created.project
+    extra_store = RunStore(tmp_path / "web-main.db")
+    extra_store.register_workspace(
+        name="Alpha Service",
+        root_path=proj.root_path,
+        is_git_repo=False,
+    )
+
+    renamed = provisioner.rename_project(
+        proj.slug,
+        "  Atlas Gateway  ",
+        extra_run_stores=(extra_store,),
+    )
+    assert renamed.previous_name == "Alpha Service"
+    assert renamed.changed is True
+    assert renamed.added_old_name_alias is True
+    assert renamed.synced_workspace_db is True
+    assert renamed.workspace_sync_error is None
+    assert renamed.updated_context_heading is True
+
+    # Identity fields are strictly preserved
+    assert renamed.project.project_id == proj.project_id
+    assert renamed.project.slug == proj.slug
+    assert renamed.project.root_path == proj.root_path
+    assert renamed.project.state_dir == proj.state_dir
+    assert renamed.project.context_path == proj.context_path
+    assert renamed.project.name == "Atlas Gateway"
+    assert renamed.project.aliases == ["Alpha Service"]
+
+    # Sub-DB and extra_run_stores both synced
+    sub_ws = RunStore(Path(proj.state_dir) / "olympus.db").get_workspace_by_root(proj.root_path)
+    assert sub_ws is not None and sub_ws["name"] == "Atlas Gateway"
+    extra_ws = extra_store.get_workspace_by_root(proj.root_path)
+    assert extra_ws is not None and extra_ws["name"] == "Atlas Gateway"
+
+    # Context heading updated while body stays intact
+    ctx_text = Path(proj.context_path).read_text(encoding="utf-8")
+    assert ctx_text.splitlines()[0] == "# Atlas Gateway"
+    assert "Initial architecture summary." in ctx_text
+    assert f"- Slug: `{proj.slug}`" in ctx_text
+
+    # Idempotent re-run with same name
+    replay = provisioner.rename_project(proj.slug, "Atlas Gateway")
+    assert replay.changed is False
+    assert replay.previous_name == "Atlas Gateway"
+    assert replay.added_old_name_alias is False
+    assert replay.updated_context_heading is False
+    assert replay.project.aliases == ["Alpha Service"]
+
+    # Case-insensitive alias deduplication: renaming back to Alpha Service (different case)
+    # and then away again should not duplicate 'Alpha Service'
+    back = provisioner.rename_project(proj.slug, "alpha service", keep_old_alias=False)
+    assert back.changed is True
+    assert back.added_old_name_alias is False
+    assert back.project.aliases == ["Alpha Service"]
+
+    again = provisioner.rename_project(proj.slug, "Atlas v2", keep_old_alias=True)
+    assert again.changed is True
+    assert again.added_old_name_alias is False
+    assert again.project.aliases == ["Alpha Service"]
+
+    # Case-only rename does not add previous_name as an alias
+    case_only = provisioner.rename_project(proj.slug, "atlas v2", keep_old_alias=True)
+    assert case_only.changed is True
+    assert case_only.added_old_name_alias is False
+    assert case_only.project.aliases == ["Alpha Service"]
+
+
+def test_rename_project_context_heading_preserves_custom_title(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    proj = provisioner.create_project(name="Old Name", init_git=False).project
+
+    custom_body = "# Hand-Crafted Custom Title\n\nCustom notes stay untouched.\n"
+    Path(proj.context_path).write_text(custom_body, encoding="utf-8")
+
+    result = provisioner.rename_project(proj.slug, "New Name")
+    assert result.changed is True
+    assert result.updated_context_heading is False
+    assert Path(proj.context_path).read_text(encoding="utf-8") == custom_body
+
+
+def test_rename_project_corrupt_subdb_and_missing_subdb_and_errors(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    proj = provisioner.create_project(name="Corrupt SubDB", init_git=False).project
+
+    # Corrupt sub-DB is reported non-fatally while global.db rename succeeds
+    db_path = Path(proj.state_dir) / "olympus.db"
+    db_path.write_bytes(b"not a valid sqlite database")
+
+    res = provisioner.rename_project(proj.slug, "Recovered Name")
+    assert res.project.name == "Recovered Name"
+    assert res.synced_workspace_db is False
+    assert res.workspace_sync_error is not None
+    assert "olympus.db" in res.workspace_sync_error
+
+    # Missing sub-DB is never created on rename
+    db_path.unlink()
+    res2 = provisioner.rename_project(proj.slug, "No SubDB Name")
+    assert res2.project.name == "No SubDB Name"
+    assert res2.synced_workspace_db is False
+    assert res2.workspace_sync_error is None
+    assert not db_path.exists()
+
+    # Errors: missing project, invalid name, read-only provisioner
+    with pytest.raises(ProjectNotFoundError):
+        provisioner.rename_project("missing-slug", "Valid Name")
+
+    with pytest.raises(ProvisioningValidationError):
+        provisioner.rename_project(proj.slug, "Bad\nName")
+
+    ro_provisioner = ProjectProvisioner(olympus_home=home, read_only=True)
+    with pytest.raises(GlobalStoreError, match="read-only"):
+        ro_provisioner.rename_project(proj.slug, "Blocked Name")

@@ -987,3 +987,108 @@ def test_two_stage_voice_project_routing_and_idle_auto_distill(tmp_path: Path) -
     assert t_glob.user_message.project_slug is None
     assert t_glob.assistant_message.project_slug is None
     assert global_events[-1] == (None, "tool_bind_global")
+
+
+def test_zeus_manage_project_rename_tool_execution(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+
+    provider = MockLLMProvider(
+        responses=[
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc_ren_1",
+                        name="manage_project",
+                        arguments={
+                            "action": "rename",
+                            "project_ref": "rednode",
+                            "name": "RedNode Control",
+                        },
+                    ),
+                )
+            ),
+            _resp("Renamed rednode to RedNode Control."),
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc_ren_2",
+                        name="manage_project",
+                        arguments={
+                            "action": "rename",
+                            "project_ref": "rednode",
+                            "name": "RedNode Ops",
+                            "keep_old_alias": False,
+                        },
+                    ),
+                )
+            ),
+            _resp("Renamed again without keeping alias."),
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc_ren_bad",
+                        name="manage_project",
+                        arguments={
+                            "action": "rename",
+                            "project_ref": "rednode",
+                            "name": "Invalid\nName",
+                        },
+                    ),
+                )
+            ),
+            _resp("Rejected invalid name."),
+        ]
+    )
+    svc = ZeusService(
+        provider=provider,
+        config=ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True),
+    )
+    created = svc.provisioner.create_project(name="RedNode", slug="rednode", init_git=False)
+
+    # Tool surface remains bounded to 11 tools with rename wired into manage_project
+    assert len(ZEUS_TOOL_NAMES) == 11
+
+    turn1 = svc.send_message("Rename rednode to RedNode Control")
+    assert turn1.assistant_message.content == "Renamed rednode to RedNode Control."
+    sent_tools = provider.recorded_requests[0][1]
+    assert sent_tools is not None
+    tool_specs = {spec.name: spec for spec in sent_tools}
+    assert len(tool_specs) == 11
+    manage_spec = tool_specs["manage_project"]
+    assert "rename" in manage_spec.parameters["properties"]["action"]["enum"]
+    assert "keep_old_alias" in manage_spec.parameters["properties"]
+    tool_msgs_1 = [
+        json.loads(m.content)
+        for m in provider.recorded_requests[1][0]
+        if m.role == "tool" and m.tool_call_id == "tc_ren_1"
+    ]
+    assert len(tool_msgs_1) == 1
+    res1 = tool_msgs_1[0]
+    assert res1["ok"] is True
+    assert res1["action"] == "rename"
+    assert res1["previous_name"] == "RedNode"
+    assert res1["changed"] is True
+    assert res1["added_old_name_alias"] is True
+    assert res1["synced_workspace_db"] is True
+    assert res1["workspace_sync_error"] is None
+    assert res1["updated_context_heading"] is True
+    assert res1["project"]["slug"] == "rednode"
+    assert res1["project"]["name"] == "RedNode Control"
+    assert res1["project"]["root_path"] == created.project.root_path
+    assert res1["project"]["aliases"] == ["RedNode"]
+
+    svc.send_message("Rename to RedNode Ops without alias", thread_id=turn1.thread.thread_id)
+    updated = svc.store.get_project("rednode")
+    assert updated.name == "RedNode Ops"
+    assert updated.aliases == ["RedNode"]
+
+    svc.send_message("Try invalid newline name", thread_id=turn1.thread.thread_id)
+    tool_msgs_bad = [
+        json.loads(m.content)
+        for m in provider.recorded_requests[-1][0]
+        if m.role == "tool" and m.tool_call_id == "tc_ren_bad"
+    ]
+    assert tool_msgs_bad[0]["ok"] is False
+    assert "control" in tool_msgs_bad[0]["error"].lower()

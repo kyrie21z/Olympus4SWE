@@ -241,6 +241,7 @@ class ZeusConfig:
     host_session_persistence: bool = True
     host_approval_timeout_seconds: int = DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS
     use_external_host_driver: bool = True
+    extra_run_stores: tuple[RunStore, ...] = ()
 
 
 def _provider_session_overrides(provider: LLMProvider) -> dict[str, Any]:
@@ -1203,29 +1204,46 @@ class ZeusToolkit:
             ToolSpec(
                 name="manage_project",
                 description=(
-                    "Register an existing local repo, archive a registered project, or update a "
-                    "project's Markdown summary."
+                    "Register an existing local repo, rename a registered project's display name "
+                    "(preserving slug and root_path), archive a registered project, or update a "
+                    "project's Markdown summary. Use manage_project(action='rename', "
+                    "project_ref=..., name=...) when asked to rename a project."
                 ),
                 parameters={
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["register", "archive", "update_summary"],
+                            "enum": ["register", "rename", "archive", "update_summary"],
                         },
                         "project_ref": {
                             "type": "string",
-                            "description": "Required for 'archive' and 'update_summary'.",
+                            "description": (
+                                "Required for 'rename', 'archive', and 'update_summary'."
+                            ),
                         },
                         "root_path": {
                             "type": "string",
                             "description": "Required for 'register': path to existing directory.",
                         },
-                        "name": {"type": "string", "description": "Optional name for 'register'."},
+                        "name": {
+                            "type": "string",
+                            "description": (
+                                "Required new display name for 'rename'; "
+                                "optional name for 'register'."
+                            ),
+                        },
                         "slug": {"type": "string", "description": "Optional slug for 'register'."},
                         "description": {
                             "type": "string",
                             "description": "Optional initial summary for 'register'.",
+                        },
+                        "keep_old_alias": {
+                            "type": "boolean",
+                            "description": (
+                                "For 'rename': keep the previous display name as an alias "
+                                "(default true)."
+                            ),
                         },
                         "content": {
                             "type": "string",
@@ -2006,6 +2024,45 @@ class ZeusToolkit:
                 "already_registered": result.already_registered,
                 "summary": f"Registered project '{result.project.slug}'",
             }
+        if action == "rename":
+            ref = str(args.get("project_ref") or "").strip()
+            if not ref:
+                return {"ok": False, "error": "manage_project(rename) requires project_ref."}
+            raw_name = args.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                return {"ok": False, "error": "manage_project(rename) requires non-empty name."}
+            raw_keep_old_alias = args.get("keep_old_alias", True)
+            if not isinstance(raw_keep_old_alias, bool):
+                return {
+                    "ok": False,
+                    "error": "manage_project(rename) keep_old_alias must be a boolean.",
+                }
+            rename_result = self._service.provisioner.rename_project(
+                ref,
+                raw_name,
+                keep_old_alias=raw_keep_old_alias,
+                extra_run_stores=self._service.extra_run_stores,
+            )
+            return {
+                "ok": True,
+                "action": "rename",
+                "project": rename_result.project.model_dump(mode="json"),
+                "previous_name": rename_result.previous_name,
+                "changed": rename_result.changed,
+                "added_old_name_alias": rename_result.added_old_name_alias,
+                "synced_workspace_db": rename_result.synced_workspace_db,
+                "workspace_sync_error": rename_result.workspace_sync_error,
+                "updated_context_heading": rename_result.updated_context_heading,
+                "summary": (
+                    f"Renamed project '{rename_result.project.slug}' from "
+                    f"{rename_result.previous_name!r} to {rename_result.project.name!r}"
+                    if rename_result.changed
+                    else (
+                        f"Project '{rename_result.project.slug}' is already named "
+                        f"{rename_result.project.name!r}"
+                    )
+                ),
+            }
         if action == "archive":
             ref = str(args.get("project_ref") or "").strip()
             if not ref:
@@ -2053,7 +2110,7 @@ class ZeusToolkit:
             "ok": False,
             "error": (
                 f"Invalid manage_project action {action!r}; "
-                "expected 'register', 'archive', or 'update_summary'."
+                "expected 'register', 'rename', 'archive', or 'update_summary'."
             ),
         }
 
@@ -2714,6 +2771,7 @@ class ZeusService:
         self.provider = provider
         self.router_provider = router_provider
         self.config = config or ZeusConfig()
+        self.extra_run_stores: tuple[RunStore, ...] = tuple(self.config.extra_run_stores)
         self.host_driver = host_driver
         self.approval_broker = approval_broker or get_host_approval_broker()
         if provisioner is not None:

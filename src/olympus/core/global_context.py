@@ -341,3 +341,35 @@ class GlobalContextStore:
                 backup_prev=False,
             )
             return path, True
+
+    def sync_project_context_heading(
+        self,
+        slug: str,
+        *,
+        old_name: str,
+        new_name: str,
+    ) -> bool:
+        """Update the first H1 heading only when it exactly matches ``# <old_name>``."""
+        path = self.project_context_path(slug)
+        with self._document_lock(path):
+            self._assert_no_symlinks(path)
+            if not path.exists() or not path.is_file():
+                return False
+            content = path.read_text(encoding="utf-8")
+            lines = content.splitlines(keepends=True)
+            if not lines:
+                return False
+            first_line = lines[0]
+            stripped_first = first_line.rstrip("\r\n")
+            if stripped_first != f"# {old_name}" or new_name == old_name:
+                return False
+            line_ending = first_line[len(stripped_first) :]
+            lines[0] = f"# {new_name}{line_ending}"
+            self._write_file_unlocked(
+                path,
+                "".join(lines),
+                mode="replace",
+                max_chars=self.project_max_chars,
+                backup_prev=False,
+            )
+            return True

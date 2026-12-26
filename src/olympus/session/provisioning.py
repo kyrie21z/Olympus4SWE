@@ -20,14 +20,16 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 from olympus.core.contracts import (
     ProjectProvisionResult,
     ProjectRecord,
+    ProjectRenameResult,
     ProjectRunCounts,
     ProjectStatusDigest,
     WorkspaceModeName,
     new_id,
 )
-from olympus.core.global_context import GlobalContextStore
+from olympus.core.global_context import GlobalContextError, GlobalContextStore
 from olympus.core.global_store import (
     GlobalStore,
+    GlobalStoreError,
     ProjectConflictError,
     open_sqlite_readonly,
     resolve_olympus_home,
@@ -37,6 +39,7 @@ from olympus.core.provisioning_rules import (
     resolve_allowed_roots,
     slugify_project_name,
     validate_project_create_target,
+    validate_project_name,
     validate_project_register_target,
     validate_project_slug,
 )
@@ -691,6 +694,108 @@ class ProjectProvisioner:
                 raise ProjectProvisionError(
                     f"Failed to register project {validated_slug!r}: {exc}"
                 ) from exc
+
+    def rename_project(
+        self,
+        project_ref: str,
+        new_name: str,
+        *,
+        keep_old_alias: bool = True,
+        sync_context_heading: bool = True,
+        extra_run_stores: Sequence[RunStore] = (),
+    ) -> ProjectRenameResult:
+        """Deterministically rename a project's display name while preserving identity."""
+        cleaned_name = validate_project_name(new_name)
+        if self.read_only:
+            raise GlobalStoreError("ProjectProvisioner is read-only and cannot rename projects.")
+
+        with self._provision_lock():
+            project = self.store.get_project(project_ref)
+            previous_name = project.name
+            changed = cleaned_name != previous_name
+
+            next_aliases: list[str] | None = None
+            if (
+                keep_old_alias
+                and changed
+                and previous_name.strip()
+                and previous_name.strip().lower() != cleaned_name.lower()
+            ):
+                next_aliases = [*project.aliases, previous_name]
+
+            if changed:
+                updated = self.store.update_project(
+                    project.project_id,
+                    name=cleaned_name,
+                    aliases=next_aliases,
+                )
+            else:
+                updated = project
+
+            added_old_name_alias = (
+                next_aliases is not None and len(updated.aliases) > len(project.aliases)
+            )
+
+            synced_workspace_db = False
+            sync_errors: list[str] = []
+            seen_db_paths: set[Path] = set()
+
+            db_path = Path(updated.state_dir) / "olympus.db"
+            if db_path.is_file():
+                with suppress(OSError):
+                    seen_db_paths.add(db_path.resolve())
+                try:
+                    project_store = RunStore(db_path)
+                    updated_ws = project_store.update_workspace_name_by_root(
+                        updated.root_path,
+                        cleaned_name,
+                    )
+                    if updated_ws is not None:
+                        synced_workspace_db = True
+                except (sqlite3.Error, OSError, ValueError) as exc:
+                    sync_errors.append(f"{db_path}: {exc}")
+
+            for extra_store in extra_run_stores:
+                extra_path = Path(extra_store.db_path)
+                if not extra_path.is_file():
+                    continue
+                try:
+                    resolved_extra = extra_path.resolve()
+                except OSError:
+                    resolved_extra = extra_path
+                if resolved_extra in seen_db_paths:
+                    continue
+                seen_db_paths.add(resolved_extra)
+                try:
+                    updated_ws = extra_store.update_workspace_name_by_root(
+                        updated.root_path,
+                        cleaned_name,
+                    )
+                    if updated_ws is not None:
+                        synced_workspace_db = True
+                except (sqlite3.Error, OSError, ValueError) as exc:
+                    sync_errors.append(f"{extra_path}: {exc}")
+
+            workspace_sync_error = "; ".join(sync_errors) if sync_errors else None
+
+            updated_context_heading = False
+            if sync_context_heading and changed:
+                with suppress(GlobalContextError, OSError):
+                    updated_context_heading = self.context.sync_project_context_heading(
+                        updated.slug,
+                        old_name=previous_name,
+                        new_name=cleaned_name,
+                    )
+
+            return ProjectRenameResult(
+                project=updated,
+                previous_name=previous_name,
+                changed=changed,
+                added_old_name_alias=added_old_name_alias,
+                synced_workspace_db=synced_workspace_db,
+                workspace_sync_error=workspace_sync_error,
+                updated_context_heading=updated_context_heading,
+            )
 
     def archive_project(self, project_ref: str) -> ProjectRecord:
         """Archive a project without deleting its repository or isolated state directory."""

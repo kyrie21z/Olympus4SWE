@@ -264,6 +264,64 @@ def cmd_archive(
     typer.echo(f"Archived project {record.slug} ({record.project_id})")
 
 
+@project_app.command("rename")
+def cmd_rename(
+    project_ref: Annotated[
+        str,
+        typer.Argument(help="Project slug, project_id, or root path."),
+    ],
+    new_name: Annotated[
+        str,
+        typer.Argument(help="New human-readable project display name."),
+    ],
+    keep_old_alias: Annotated[
+        bool,
+        typer.Option(
+            "--keep-old-alias/--no-keep-old-alias",
+            help="Keep the previous display name as an alias (default: enabled).",
+        ),
+    ] = True,
+    home: HomeOpt = None,
+    as_json: JsonOpt = False,
+) -> None:
+    """Rename a project's display name while preserving slug, root_path, and history."""
+    try:
+        provisioner = ProjectProvisioner(olympus_home=home)
+        result = provisioner.rename_project(
+            project_ref,
+            new_name,
+            keep_old_alias=keep_old_alias,
+        )
+    except _CLI_ERRORS as exc:
+        _fail(exc)
+
+    if as_json:
+        typer.echo(result.model_dump_json(indent=2))
+        return
+
+    proj = result.project
+    if result.changed:
+        typer.echo(
+            f"Renamed project {proj.slug} ({proj.project_id}): "
+            f"{result.previous_name!r} -> {proj.name!r}"
+        )
+    else:
+        typer.echo(
+            f"Project {proj.slug} ({proj.project_id}) is already named {proj.name!r}"
+        )
+    if result.added_old_name_alias:
+        typer.echo(f"  alias:   kept {result.previous_name!r}")
+    if result.synced_workspace_db:
+        typer.echo("  store:   workspace name synced")
+    if result.updated_context_heading:
+        typer.echo(f"  context: updated heading at {proj.context_path}")
+    if result.workspace_sync_error:
+        typer.echo(
+            f"Warning: workspace DB sync failed: {result.workspace_sync_error}",
+            err=True,
+        )
+
+
 @project_app.command("context")
 def cmd_context(
     target: Annotated[

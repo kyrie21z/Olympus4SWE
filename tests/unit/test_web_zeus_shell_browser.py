@@ -1316,8 +1316,10 @@ def test_zeus_running_steer_queue_cancel_and_composer_shortcuts(
         page.goto(f"{url}/")
 
         composer = page.locator("#zeus-composer-input")
-        toggle = page.locator("#zeus-send-shortcut-toggle")
-        expect(toggle).to_have_attribute("data-shortcut", "enter")
+
+        # 0. Main composer footer stays clean: no inline send-shortcut toggle button.
+        expect(page.locator("#zeus-send-shortcut-toggle")).to_have_count(0)
+        expect(page.locator("#zeus-composer")).not_to_contain_text("⇧↑")
 
         # 1. Default Enter sends; Shift+Enter inserts newline.
         composer.click()
@@ -1328,19 +1330,26 @@ def test_zeus_running_steer_queue_cancel_and_composer_shortcuts(
         composer.press("Enter")
         expect(page.locator("#zeus-timeline")).to_contain_text("Echo: Line 2", timeout=10_000)
 
-        # 2. Toggle to mod_enter -> persisted in localStorage across reload;
-        #    Enter inserts newline, Ctrl+Enter sends.
-        toggle.click()
-        expect(toggle).to_have_attribute("data-shortcut", "mod_enter")
+        # 2. Switch send shortcut to mod_enter in Settings -> persisted in localStorage across
+        #    reload; back in Zeus, Enter inserts newline and Ctrl+Enter sends.
+        page.goto(f"{url}/settings")
+        enter_opt = page.locator('[data-settings-send-shortcut="enter"]')
+        mod_opt = page.locator('[data-settings-send-shortcut="mod_enter"]')
+        expect(enter_opt).to_have_attribute("aria-checked", "true")
+        expect(mod_opt).to_have_attribute("aria-checked", "false")
+        mod_opt.click()
+        expect(mod_opt).to_have_attribute("aria-checked", "true")
         stored_shortcut = page.evaluate(
             "() => localStorage.getItem('olympus.zeus.sendShortcut')"
         )
         assert stored_shortcut == "mod_enter"
         page.reload()
-        expect(page.locator("#zeus-send-shortcut-toggle")).to_have_attribute(
-            "data-shortcut", "mod_enter"
+        expect(page.locator('[data-settings-send-shortcut="mod_enter"]')).to_have_attribute(
+            "aria-checked", "true"
         )
 
+        page.goto(f"{url}/")
+        expect(page.locator("#zeus-send-shortcut-toggle")).to_have_count(0)
         composer.click()
         composer.type("Second prompt")
         composer.press("Enter")
@@ -1351,25 +1360,91 @@ def test_zeus_running_steer_queue_cancel_and_composer_shortcuts(
             "Echo: Second prompt", timeout=10_000
         )
 
-        # 3. Shift+Up / Shift+Down recalls user history and restores unsent draft; Esc restores.
+        # 3a. Bare ArrowUp / ArrowDown does NOT hijack multiline editing on middle line.
+        multiline_draft = "Draft line 1\nDraft line 2\nDraft line 3"
+        composer.fill(multiline_draft)
+        page.evaluate(
+            """() => {
+                const el = document.querySelector('#zeus-composer-input');
+                const pos = 'Draft line 1\\nDraft'.length;
+                el.focus();
+                el.setSelectionRange(pos, pos);
+            }"""
+        )
+        composer.press("ArrowUp")
+        expect(composer).to_have_value(multiline_draft)
+        composer.press("ArrowDown")
+        expect(composer).to_have_value(multiline_draft)
+
+        # 3b. Bare ArrowUp / ArrowDown recalls user history from first/last line and Esc restores.
         composer.fill("Unsent WIP draft")
-        composer.press("Shift+ArrowUp")
+        composer.press("ArrowUp")
         expect(composer).to_have_value("Second prompt")
-        composer.press("Shift+ArrowUp")
+        composer.press("ArrowUp")
         expect(composer).to_have_value("Line 1\nLine 2")
-        composer.press("Shift+ArrowDown")
+        composer.press("ArrowDown")
         expect(composer).to_have_value("Second prompt")
-        composer.press("Shift+ArrowDown")
+        composer.press("ArrowDown")
         expect(composer).to_have_value("Unsent WIP draft")
-        composer.press("Shift+ArrowUp")
+        composer.press("ArrowUp")
         expect(composer).to_have_value("Second prompt")
         composer.press("Escape")
         expect(composer).to_have_value("Unsent WIP draft")
 
-        # Switch back to default Enter mode for steer/queue test.
-        page.locator("#zeus-send-shortcut-toggle").click()
-        expect(page.locator("#zeus-send-shortcut-toggle")).to_have_attribute(
-            "data-shortcut", "enter"
+        # 3c. Shift+ArrowUp / Shift+ArrowDown navigates messages with brief highlight.
+        composer.fill("")
+        msg_ids = page.evaluate(
+            """() => Array.from(
+                document.querySelectorAll('#zeus-timeline article[data-message-id]')
+            ).map((el) => el.getAttribute('data-message-id'))"""
+        )
+        assert len(msg_ids) >= 4
+        page.evaluate(
+            """() => {
+                window.__scrolledTargets = [];
+                const orig = Element.prototype.scrollIntoView;
+                Element.prototype.scrollIntoView = function(opts) {
+                    const id = this.getAttribute && this.getAttribute('data-message-id');
+                    if (id) window.__scrolledTargets.push({ id, opts });
+                    return orig.call(this, opts);
+                };
+            }"""
+        )
+        composer.press("Shift+ArrowUp")
+        expect(
+            page.locator(f'article[data-message-id="{msg_ids[-1]}"]')
+        ).to_have_attribute("data-highlighted", "true")
+        composer.press("Shift+ArrowUp")
+        expect(
+            page.locator(f'article[data-message-id="{msg_ids[-2]}"]')
+        ).to_have_attribute("data-highlighted", "true")
+        composer.press("Shift+ArrowDown")
+        expect(
+            page.locator(f'article[data-message-id="{msg_ids[-1]}"]')
+        ).to_have_attribute("data-highlighted", "true")
+        scrolled = page.evaluate("() => window.__scrolledTargets")
+        assert [item["id"] for item in scrolled] == [msg_ids[-1], msg_ids[-2], msg_ids[-1]]
+        assert all(
+            item["opts"] == {"behavior": "smooth", "block": "center"} for item in scrolled
+        )
+        # Highlight fades automatically after ~1.2s.
+        expect(
+            page.locator('article[data-highlighted="true"]')
+        ).to_have_count(0, timeout=3_000)
+
+        # Switch back to default Enter mode in Settings for steer/queue test.
+        page.goto(f"{url}/settings")
+        page.locator('[data-settings-send-shortcut="enter"]').click()
+        expect(page.locator('[data-settings-send-shortcut="enter"]')).to_have_attribute(
+            "aria-checked", "true"
+        )
+        assert (
+            page.evaluate("() => localStorage.getItem('olympus.zeus.sendShortcut')")
+            == "enter"
+        )
+        page.goto(f"{url}/")
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Echo: Second prompt", timeout=10_000
         )
 
         # 4. Running turn (supports_steer=False): Queue bubble + Soft Steer interrupt & continue.

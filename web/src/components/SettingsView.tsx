@@ -8,6 +8,7 @@ import {
   Clock,
   Cpu,
   Globe,
+  Keyboard,
   Layers,
   Moon,
   Palette,
@@ -36,16 +37,20 @@ import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
 import {
   resetAppearancePreferences,
+  setSendShortcut,
   updatePreferences,
   usePreferences,
+  useSendShortcut,
   type AccentPreset,
   type FontPreset,
   type FontSizePreset,
+  type SendShortcutMode,
 } from "../state/preferences";
 import { formatModelSlotSummary, ModelSlotPicker } from "./ModelSlotPicker";
 import { OlympusMark } from "./OlympusMark";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { Kbd } from "./ui/kbd";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
 
@@ -171,6 +176,7 @@ export function SettingsView({
 }: SettingsViewProps) {
   const { locale, setLocale, t } = useI18n();
   const prefs = usePreferences();
+  const sendShortcut = useSendShortcut();
   const [engine, setEngine] = useState<ZeusEngineStatusResponse | null>(null);
   const [catalog, setCatalog] = useState<ProviderStatus[]>([]);
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
@@ -598,6 +604,97 @@ export function SettingsView({
                 "Zeus 作为你的常驻工程中枢持续在线，跨阶段保留上下文交接与项目记忆，只在关键分叉请求你拍板。",
               )}
             </p>
+          </div>
+        </div>
+      </section>
+
+      {/* ── Composer & Keyboard Shortcuts ── */}
+      <section
+        id="settings-shortcuts-section"
+        className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs"
+      >
+        <div className="flex items-center gap-2 border-b border-border/80 px-5 py-3.5">
+          <Keyboard className="size-4 text-primary" />
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            {t("输入与快捷键")}
+          </h2>
+        </div>
+
+        <div className="flex flex-col gap-4 p-5">
+          <div>
+            <div className="text-sm font-medium text-foreground">{t("消息发送快捷键")}</div>
+            <div className="text-xs text-muted-foreground">
+              {t("自定义 Zeus 输入框的发送与换行按键，设置即时生效并保存在本机浏览器。")}
+            </div>
+          </div>
+
+          <div
+            id="settings-send-shortcut-group"
+            className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+            role="radiogroup"
+            aria-label={t("消息发送快捷键")}
+          >
+            {(
+              [
+                {
+                  id: "enter" as SendShortcutMode,
+                  label: "Enter 发送（Shift+Enter 换行）",
+                  desc: "单行快速发送，按 Shift+Enter 插入换行",
+                  kbd: "↵",
+                },
+                {
+                  id: "mod_enter" as SendShortcutMode,
+                  label: "Ctrl/⌘+Enter 发送（Enter 换行）",
+                  desc: "适合多行长文编辑，按 Ctrl+Enter 或 ⌘+Enter 发送",
+                  kbd: "Ctrl/⌘↵",
+                },
+              ] as const
+            ).map((opt) => {
+              const active = sendShortcut === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  id={`settings-send-shortcut-${opt.id}`}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  data-settings-send-shortcut={opt.id}
+                  className={cn(
+                    "flex cursor-pointer flex-col gap-2 rounded-xl border p-3.5 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    active
+                      ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
+                      : "border-border bg-background hover:border-input hover:bg-accent/50",
+                  )}
+                  onClick={() => setSendShortcut(opt.id)}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-foreground">{t(opt.label)}</span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Kbd className="shrink-0 text-3xs">{opt.kbd}</Kbd>
+                      {active && <Check className="size-3.5 text-primary" />}
+                    </div>
+                  </div>
+                  <p className="m-0 text-xs leading-relaxed text-muted-foreground">{t(opt.desc)}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-border/70 bg-background/70 px-3.5 py-2.5 text-xs text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <Kbd className="text-3xs">↑</Kbd>
+              <Kbd className="text-3xs">↓</Kbd>
+              <span>{t("回溯已发送历史（首/末行触发）")}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Kbd className="text-3xs">Shift+↑</Kbd>
+              <Kbd className="text-3xs">Shift+↓</Kbd>
+              <span>{t("在对话消息间快速跳转")}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Kbd className="text-3xs">Esc</Kbd>
+              <span>{t("历史态下还原草稿")}</span>
+            </span>
           </div>
         </div>
       </section>

@@ -7,6 +7,73 @@ import { useSyncExternalStore } from "react";
 export type AccentPreset = "gold" | "indigo" | "emerald" | "crimson" | "graphite";
 export type FontPreset = "editorial" | "sans" | "serif" | "mono";
 export type FontSizePreset = "sm" | "md" | "lg" | "xl";
+export type SendShortcutMode = "enter" | "mod_enter";
+
+export const SEND_SHORTCUT_STORAGE_KEY = "olympus.zeus.sendShortcut";
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+}
+
+function readStoredSendShortcut(): SendShortcutMode {
+  if (typeof window === "undefined") return "enter";
+  try {
+    const raw = window.localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY);
+    if (raw === "mod_enter" || raw === "enter") return raw;
+  } catch {
+    // Ignore restricted storage environments.
+  }
+  return "enter";
+}
+
+let currentSendShortcut: SendShortcutMode = readStoredSendShortcut();
+const sendShortcutListeners = new Set<() => void>();
+
+export function getSendShortcut(): SendShortcutMode {
+  return currentSendShortcut;
+}
+
+export function setSendShortcut(mode: SendShortcutMode): SendShortcutMode {
+  const next: SendShortcutMode = mode === "mod_enter" ? "mod_enter" : "enter";
+  currentSendShortcut = next;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(SEND_SHORTCUT_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage quota / private mode failures.
+    }
+  }
+  for (const listener of sendShortcutListeners) {
+    listener();
+  }
+  return next;
+}
+
+function subscribeSendShortcut(listener: () => void): () => void {
+  sendShortcutListeners.add(listener);
+  return () => {
+    sendShortcutListeners.delete(listener);
+  };
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === SEND_SHORTCUT_STORAGE_KEY) {
+      const next = readStoredSendShortcut();
+      if (next !== currentSendShortcut) {
+        currentSendShortcut = next;
+        for (const listener of sendShortcutListeners) {
+          listener();
+        }
+      }
+    }
+  });
+}
+
+export function useSendShortcut(): SendShortcutMode {
+  return useSyncExternalStore(subscribeSendShortcut, getSendShortcut, getSendShortcut);
+}
 
 export interface UserPreferences {
   accent: AccentPreset;

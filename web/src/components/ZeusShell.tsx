@@ -59,7 +59,7 @@ import {
 import { LocaleToggle, useT } from "../i18n";
 import { cn } from "../lib/cn";
 import type { View } from "../lib/labels";
-import { usePreferences } from "../state/preferences";
+import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
 import { EscalationRulingCard } from "./EscalationRulingCard";
@@ -103,23 +103,17 @@ type TimelineItem =
   | { kind: "escalation"; sortKey: string; rank: number; data: EscalationView }
   | { kind: "digest"; sortKey: string; rank: number; data: ZeusDigestView };
 
-const SEND_SHORTCUT_STORAGE_KEY = "olympus.zeus.sendShortcut";
-type SendShortcutMode = "enter" | "mod_enter";
-
-function readStoredSendShortcut(): SendShortcutMode {
-  try {
-    const raw = window.localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY);
-    if (raw === "mod_enter" || raw === "enter") return raw;
-  } catch {
-    // Ignore restricted storage environments.
-  }
-  return "enter";
+function isCaretOnFirstLine(el: HTMLTextAreaElement): boolean {
+  if (el.selectionStart !== el.selectionEnd) return false;
+  return !el.value.slice(0, el.selectionStart).includes("\n");
 }
 
-function isMacPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+function isCaretOnLastLine(el: HTMLTextAreaElement): boolean {
+  if (el.selectionStart !== el.selectionEnd) return false;
+  return !el.value.slice(el.selectionEnd).includes("\n");
 }
+
+const MESSAGE_NAV_HIGHLIGHT_MS = 1200;
 
 const INITIAL_CONTINUOUS_CHAPTERS = 3;
 
@@ -344,7 +338,7 @@ export function ZeusShell({
   const [handingOff, setHandingOff] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [localTurn, setLocalTurn] = useState<ZeusTurnStatus | null>(null);
-  const [sendShortcut, setSendShortcut] = useState<SendShortcutMode>(readStoredSendShortcut);
+  const sendShortcut = useSendShortcut();
   const isMac = useMemo(() => isMacPlatform(), []);
 
   // Inline chapter rename state
@@ -373,6 +367,7 @@ export function ZeusShell({
   const lastSubmittedRef = useRef<{ threadId: string; text: string } | null>(null);
   const historyCursorRef = useRef<number | null>(null);
   const draftBeforeHistoryRef = useRef<string>("");
+  const navCursorRef = useRef<number | null>(null);
 
   const threads = useMemo(
     () => sortChaptersByHeadPriority(snapshot?.threads ?? []),
@@ -753,19 +748,22 @@ export function ZeusShell({
     [],
   );
 
-  const highlightMessageInDom = useCallback((messageId: string): boolean => {
-    const targetEl = document.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
-    if (!(targetEl instanceof HTMLElement)) return false;
-    setHighlightedMessageId(messageId);
-    if (highlightTimerRef.current !== null) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
-    targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
-    }, 2200);
-    return true;
-  }, []);
+  const highlightMessageInDom = useCallback(
+    (messageId: string, durationMs = 2200): boolean => {
+      const targetEl = document.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+      if (!(targetEl instanceof HTMLElement)) return false;
+      setHighlightedMessageId(messageId);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
+      }, durationMs);
+      return true;
+    },
+    [],
+  );
 
   const handleFocusRailMessage = useCallback(
     (messageId: string, msgThreadId?: string) => {
@@ -790,6 +788,53 @@ export function ZeusShell({
     }
     return collected;
   }, [renderedChapters]);
+
+  const navigateTimelineMessages = useCallback(
+    (direction: "prev" | "next"): boolean => {
+      const total = allChronologicalMessages.length;
+      if (total === 0) return false;
+      let nextIdx: number;
+      if (direction === "prev") {
+        nextIdx = navCursorRef.current === null ? total - 1 : Math.max(0, navCursorRef.current - 1);
+      } else {
+        nextIdx =
+          navCursorRef.current === null ? total - 1 : Math.min(total - 1, navCursorRef.current + 1);
+      }
+      navCursorRef.current = nextIdx;
+      const target = allChronologicalMessages[nextIdx];
+      if (!target) return false;
+      return highlightMessageInDom(target.message_id, MESSAGE_NAV_HIGHLIGHT_MS);
+    },
+    [allChronologicalMessages, highlightMessageInDom],
+  );
+
+  useEffect(() => {
+    navCursorRef.current = null;
+  }, [targetThreadId, allChronologicalMessages.length]);
+
+  useEffect(() => {
+    if (activeMode !== "zeus") return;
+    function onWindowKeyDown(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (!e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+      if (navigateTimelineMessages(e.key === "ArrowUp" ? "prev" : "next")) {
+        e.preventDefault();
+      }
+    }
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [activeMode, navigateTimelineMessages]);
 
   // Complete deferred scroll/highlight once a cross-chapter focus navigation finishes loading
   useEffect(() => {
@@ -999,18 +1044,6 @@ export function ZeusShell({
     }
   }
 
-  function handleToggleSendShortcut() {
-    setSendShortcut((prev) => {
-      const next: SendShortcutMode = prev === "enter" ? "mod_enter" : "enter";
-      try {
-        window.localStorage.setItem(SEND_SHORTCUT_STORAGE_KEY, next);
-      } catch {
-        // Ignore restricted storage environments.
-      }
-      return next;
-    });
-  }
-
   async function handleCancelTurn() {
     if (!activeTurn || activeTurn.status !== "running" || cancelling) return;
     setCancelling(true);
@@ -1186,18 +1219,12 @@ export function ZeusShell({
 
   const shortcutKbdLabel =
     sendShortcut === "enter" ? "↵" : isMac ? "⌘↵" : "Ctrl↵";
-  const shortcutToggleLabel =
+  const sendShortcutTitle =
     sendShortcut === "enter"
-      ? t("Enter 发送")
+      ? t("Enter 发送（Shift+Enter 换行）")
       : isMac
-        ? t("⌘+Enter 发送")
-        : t("Ctrl+Enter 发送");
-  const shortcutToggleTitle =
-    sendShortcut === "enter"
-      ? t("切换发送快捷键（当前：Enter 发送，Shift+Enter 换行，Shift+↑ 回溯历史）")
-      : isMac
-        ? t("切换发送快捷键（当前：⌘+Enter 发送，Enter 换行，Shift+↑ 回溯历史）")
-        : t("切换发送快捷键（当前：Ctrl+Enter 发送，Enter 换行，Shift+↑ 回溯历史）");
+        ? t("⌘+Enter 发送（Enter 换行）")
+        : t("Ctrl+Enter 发送（Enter 换行）");
   const composerPlaceholder = isActiveTurnRunning
     ? activeTurn?.supports_steer
       ? t("Zeus 运行中：直接补充信息将即时注入当前回合，或点击排队等待本轮结束…")
@@ -1248,41 +1275,62 @@ export function ZeusShell({
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
 
           if (
-            e.key === "ArrowUp" &&
+            (e.key === "ArrowUp" || e.key === "ArrowDown") &&
             e.shiftKey &&
             !e.metaKey &&
             !e.ctrlKey &&
             !e.altKey
           ) {
-            if (sentUserHistory.length > 0) {
+            if (navigateTimelineMessages(e.key === "ArrowUp" ? "prev" : "next")) {
               e.preventDefault();
-              if (historyCursorRef.current === null) {
-                draftBeforeHistoryRef.current = draft;
-                historyCursorRef.current = sentUserHistory.length - 1;
-              } else if (historyCursorRef.current > 0) {
-                historyCursorRef.current -= 1;
-              }
-              setDraft(sentUserHistory[historyCursorRef.current]);
             }
             return;
           }
 
           if (
-            e.key === "ArrowDown" &&
-            e.shiftKey &&
+            e.key === "ArrowUp" &&
+            !e.shiftKey &&
             !e.metaKey &&
             !e.ctrlKey &&
             !e.altKey
           ) {
-            if (historyCursorRef.current !== null) {
-              e.preventDefault();
-              if (historyCursorRef.current < sentUserHistory.length - 1) {
-                historyCursorRef.current += 1;
-                setDraft(sentUserHistory[historyCursorRef.current]);
-              } else {
-                historyCursorRef.current = null;
-                setDraft(draftBeforeHistoryRef.current);
-              }
+            if (sentUserHistory.length === 0) return;
+            const el = e.currentTarget;
+            if (el.selectionStart !== el.selectionEnd) return;
+            const canEnterOrStep =
+              historyCursorRef.current !== null ||
+              el.value.length === 0 ||
+              isCaretOnFirstLine(el);
+            if (!canEnterOrStep) return;
+            e.preventDefault();
+            if (historyCursorRef.current === null) {
+              draftBeforeHistoryRef.current = draft;
+              historyCursorRef.current = sentUserHistory.length - 1;
+            } else if (historyCursorRef.current > 0) {
+              historyCursorRef.current -= 1;
+            }
+            setDraft(sentUserHistory[historyCursorRef.current]);
+            return;
+          }
+
+          if (
+            e.key === "ArrowDown" &&
+            !e.shiftKey &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey
+          ) {
+            if (historyCursorRef.current === null) return;
+            const el = e.currentTarget;
+            if (el.selectionStart !== el.selectionEnd) return;
+            if (el.value.length > 0 && !isCaretOnLastLine(el)) return;
+            e.preventDefault();
+            if (historyCursorRef.current < sentUserHistory.length - 1) {
+              historyCursorRef.current += 1;
+              setDraft(sentUserHistory[historyCursorRef.current]);
+            } else {
+              historyCursorRef.current = null;
+              setDraft(draftBeforeHistoryRef.current);
             }
             return;
           }
@@ -1328,19 +1376,8 @@ export function ZeusShell({
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 px-3 py-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <ModelSwitcherPopover onOpenSettings={() => onNavigate({ kind: "settings" })} />
-          <button
-            type="button"
-            id="zeus-send-shortcut-toggle"
-            data-shortcut={sendShortcut}
-            title={shortcutToggleTitle}
-            aria-label={shortcutToggleTitle}
-            onClick={handleToggleSendShortcut}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-secondary/45 px-2 py-0.5 font-mono text-2xs text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
-          >
-            <span>{shortcutToggleLabel}</span>
-          </button>
           <span className="hidden font-mono text-2xs text-muted-foreground/75 md:inline">
-            @project · /recall · ⇧↑
+            @project · /recall
           </span>
         </div>
 
@@ -1388,7 +1425,7 @@ export function ZeusShell({
                 ? activeTurn?.supports_steer
                   ? t("原生即时注入当前回合")
                   : t("安全中断当前回合后立即续跑")
-                : shortcutToggleTitle
+                : sendShortcutTitle
             }
             disabled={sending || !draft.trim()}
             onClick={() => void submitMessage(draft, isActiveTurnRunning ? "steer" : "send")}
@@ -2195,6 +2232,7 @@ export function ZeusShell({
                                 key={msg.message_id}
                                 data-message-id={msg.message_id}
                                 data-role="user"
+                                data-highlighted={isHighlighted ? "true" : undefined}
                                 className="flex flex-col items-end gap-1"
                               >
                                 {msg.project_slug && (
@@ -2213,8 +2251,8 @@ export function ZeusShell({
                                 )}
                                 <div
                                   className={cn(
-                                    "max-w-[82%] rounded-2xl border border-border/60 bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground transition-shadow",
-                                    isHighlighted && "ring-2 ring-primary/60",
+                                    "max-w-[82%] rounded-2xl border border-border/60 bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground transition-all",
+                                    isHighlighted && "bg-primary/[0.08] ring-2 ring-primary/65",
                                   )}
                                 >
                                   <div className="whitespace-pre-wrap break-words">
@@ -2236,9 +2274,10 @@ export function ZeusShell({
                               key={msg.message_id}
                               data-message-id={msg.message_id}
                               data-role={msg.role}
+                              data-highlighted={isHighlighted ? "true" : undefined}
                               className={cn(
-                                "flex min-w-0 flex-col gap-2 rounded-xl transition-shadow",
-                                isHighlighted && "p-2 ring-2 ring-primary/50",
+                                "-mx-2 flex min-w-0 flex-col gap-2 rounded-xl px-2 py-1.5 transition-all",
+                                isHighlighted && "bg-primary/[0.07] ring-2 ring-primary/55",
                               )}
                             >
                               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">

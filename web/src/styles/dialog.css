@@ -19,6 +19,10 @@ dialog:modal {
   overscroll-behavior: contain;
 }
 
+#hitl-dialog:modal {
+  margin: auto;
+}
+
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;

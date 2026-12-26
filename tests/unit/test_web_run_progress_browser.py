@@ -99,6 +99,27 @@ def browser():
             launched.close()
 
 
+def test_append_to_run_dialog_stays_centered_after_resize(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="Completed run", workflow_name="full_sdlc_tdd")
+    store.set_run_status(run_id, RunStatus.RUNNING)
+    store.set_run_status(run_id, RunStatus.COMPLETED)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    page.get_by_role("button", name="追加工单", exact=True).click()
+    dialog = page.get_by_role("dialog", name="追加工单")
+    playwright.expect(dialog.get_by_role("textbox")).to_be_focused()
+    for width, height in [(1440, 900), (390, 844), (844, 320)]:
+        page.set_viewport_size({"width": width, "height": height})
+        box = dialog.bounding_box()
+        assert box and box["width"] < width and box["height"] < height
+        assert abs(box["x"] + box["width"] / 2 - width / 2) < 1
+        assert abs(box["y"] + box["height"] / 2 - height / 2) < 1
+    dialog.get_by_role("button", name="取消").click()
+    playwright.expect(dialog).to_be_hidden()
+    assert store.get_run(run_id)["status"] == RunStatus.COMPLETED
+
+
 def test_builtin_workflow_previews_follow_declared_routes(workbench, browser):
     _, run_id, url = workbench
     workflows = httpx.get(f"{url}/api/workflows").json()["workflows"]

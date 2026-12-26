@@ -466,15 +466,21 @@ export const EN: Record<string, string> = {
   "安全中断当前回合后立即续跑": "Stop the current turn safely and continue immediately",
   "等待本轮结束后自动发送（Alt+Enter）": "Queue to run automatically after this turn (Alt+Enter)",
   "中断当前正在运行的回合": "Stop the currently running turn",
-  "Enter 发送": "Enter to send",
-  "Ctrl+Enter 发送": "Ctrl+Enter to send",
-  "⌘+Enter 发送": "⌘+Enter to send",
-  "切换发送快捷键（当前：Enter 发送，Shift+Enter 换行，Shift+↑ 回溯历史）":
-    "Toggle send shortcut (Current: Enter sends, Shift+Enter newline, Shift+↑ history)",
-  "切换发送快捷键（当前：⌘+Enter 发送，Enter 换行，Shift+↑ 回溯历史）":
-    "Toggle send shortcut (Current: ⌘+Enter sends, Enter newline, Shift+↑ history)",
-  "切换发送快捷键（当前：Ctrl+Enter 发送，Enter 换行，Shift+↑ 回溯历史）":
-    "Toggle send shortcut (Current: Ctrl+Enter sends, Enter newline, Shift+↑ history)",
+  "Enter 发送（Shift+Enter 换行）": "Enter to send (Shift+Enter newline)",
+  "Ctrl+Enter 发送（Enter 换行）": "Ctrl+Enter to send (Enter newline)",
+  "⌘+Enter 发送（Enter 换行）": "⌘+Enter to send (Enter newline)",
+  "Ctrl/⌘+Enter 发送（Enter 换行）": "Ctrl/⌘+Enter to send (Enter newline)",
+  "输入与快捷键": "Composer & Shortcuts",
+  "消息发送快捷键": "Send shortcut",
+  "自定义 Zeus 输入框的发送与换行按键，设置即时生效并保存在本机浏览器。":
+    "Choose how the Zeus composer sends messages and inserts newlines. Saved locally and applied immediately.",
+  "单行快速发送，按 Shift+Enter 插入换行":
+    "Quick single-line send; press Shift+Enter for a newline",
+  "适合多行长文编辑，按 Ctrl+Enter 或 ⌘+Enter 发送":
+    "Ideal for multiline prompts; press Ctrl+Enter or ⌘+Enter to send",
+  "回溯已发送历史（首/末行触发）": "Recall sent history (first/last line)",
+  "在对话消息间快速跳转": "Jump between conversation messages",
+  "历史态下还原草稿": "Restore draft from history",
 };
 
 export const ZH: Record<string, string> = {};

@@ -741,6 +741,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zeus/threads/{thread_id}/steer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Steer Zeus Thread */
+        post: operations["steer_zeus_thread_api_zeus_threads__thread_id__steer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/zeus/turns/{turn_id}": {
         parameters: {
             query?: never;
@@ -752,6 +769,23 @@ export interface paths {
         get: operations["get_zeus_turn_api_zeus_turns__turn_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/turns/{turn_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Zeus Turn */
+        post: operations["cancel_zeus_turn_api_zeus_turns__turn_id__cancel_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1154,6 +1188,16 @@ export interface components {
             total_tokens: number;
             /** Unknown Outcome Calls */
             unknown_outcome_calls: number;
+        };
+        /** CancelZeusTurnRequest */
+        CancelZeusTurnRequest: {
+            /**
+             * Clear Queue
+             * @default false
+             */
+            clear_queue: boolean;
+            /** Reason */
+            reason?: string | null;
         };
         /** CaptainPlan */
         CaptainPlan: {
@@ -3900,6 +3944,36 @@ export interface components {
             /** Status */
             status: string;
         };
+        /** SteerZeusThreadRequest */
+        SteerZeusThreadRequest: {
+            /** Base Url */
+            base_url?: string | null;
+            /** Idle Distill Minutes */
+            idle_distill_minutes?: number | null;
+            /** Message */
+            message: string;
+            /**
+             * Mode
+             * @default steer
+             * @enum {string}
+             */
+            mode: "steer" | "queue";
+            /** Model */
+            model?: string | null;
+            /** Provider */
+            provider?: string | null;
+            /**
+             * Record Only
+             * @default false
+             */
+            record_only: boolean;
+            /** Router Model */
+            router_model?: string | null;
+            /** Router Provider */
+            router_provider?: string | null;
+            /** Target Project Slug */
+            target_project_slug?: string | null;
+        };
         /** SubagentStep */
         SubagentStep: {
             /** Duration Ms */
@@ -4749,6 +4823,22 @@ export interface components {
             /** Updated At */
             updated_at: string;
         };
+        /** ZeusQueuedMessageView */
+        ZeusQueuedMessageView: {
+            /** Created At */
+            created_at: string;
+            /** Message */
+            message: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "steer" | "queue";
+            /** Queue Id */
+            queue_id: string;
+            /** Thread Id */
+            thread_id: string;
+        };
         /** ZeusRuntimeConfig */
         ZeusRuntimeConfig: {
             /**
@@ -4776,6 +4866,24 @@ export interface components {
              */
             ok: true;
         };
+        /** ZeusSteerResponse */
+        ZeusSteerResponse: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "steered" | "soft_steered" | "queued" | "started";
+            /** Message Id */
+            message_id?: string | null;
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            queued_message?: components["schemas"]["ZeusQueuedMessageView"] | null;
+            turn?: components["schemas"]["ZeusTurnStatus"] | null;
+        };
         /** ZeusStreamSnapshot */
         ZeusStreamSnapshot: {
             /** Active Turns */
@@ -4792,6 +4900,8 @@ export interface components {
             pending_escalations: components["schemas"]["EscalationView"][];
             /** Projects */
             projects: components["schemas"]["ZeusProjectView"][];
+            /** Queued Messages */
+            queued_messages?: components["schemas"]["ZeusQueuedMessageView"][];
             /** Recent Digests */
             recent_digests?: components["schemas"]["ZeusDigestView"][];
             /** Running Delegation Count */
@@ -4816,6 +4926,8 @@ export interface components {
              * @constant
              */
             ok: true;
+            /** Queued Messages */
+            queued_messages?: components["schemas"]["ZeusQueuedMessageView"][];
             thread: components["schemas"]["ZeusThreadSummary"];
         };
         /** ZeusThreadListResponse */
@@ -4885,6 +4997,11 @@ export interface components {
         ZeusTurnStatus: {
             /** Assistant Message Id */
             assistant_message_id?: string | null;
+            /**
+             * Cancel Requested
+             * @default false
+             */
+            cancel_requested: boolean;
             /** Created At */
             created_at: string;
             /** Delegation Ids */
@@ -4905,7 +5022,17 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "running" | "completed" | "failed";
+            status: "running" | "completed" | "failed" | "cancelled";
+            /**
+             * Steer Count
+             * @default 0
+             */
+            steer_count: number;
+            /**
+             * Supports Steer
+             * @default false
+             */
+            supports_steer: boolean;
             /** Thread Id */
             thread_id: string;
             /** Turn Id */
@@ -6843,6 +6970,59 @@ export interface operations {
             };
         };
     };
+    steer_zeus_thread_api_zeus_threads__thread_id__steer_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                thread_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SteerZeusThreadRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusSteerResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
     get_zeus_turn_api_zeus_turns__turn_id__get: {
         parameters: {
             query?: never;
@@ -6879,6 +7059,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    cancel_zeus_turn_api_zeus_turns__turn_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CancelZeusTurnRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusTurnStatusResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
                 };
             };
         };

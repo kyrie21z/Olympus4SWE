@@ -443,6 +443,38 @@ export const EN: Record<string, string> = {
   "已复制": "Copied",
   "复制代码": "Copy code",
   "任务项": "Task item",
+
+  // Running-turn Steer / Queue / Cancel & Composer Shortcuts
+  "中途插话或排队失败": "Failed to steer or queue message",
+  "中断 Zeus 回合失败": "Failed to stop Zeus turn",
+  "停止": "Stop",
+  "停止中…": "Stopping…",
+  "排队": "Queue",
+  "插话": "Steer",
+  "中断续发": "Interrupt & Send",
+  "排队待发": "Queued",
+  "即时注入": "Live steer",
+  "可中断续发": "Soft steer",
+  "已插话 {count} 次": "Steered ×{count}",
+  "正在安全中断当前回合…": "Stopping current turn safely…",
+  "当前回合已中断": "Current turn stopped",
+  "Zeus 运行中：直接补充信息将即时注入当前回合，或点击排队等待本轮结束…":
+    "Zeus is running: submit to steer live, or queue for after this turn…",
+  "Zeus 运行中：提交将安全中断当前回合后立即续跑，或点击排队等待本轮结束…":
+    "Zeus is running: submit to interrupt & continue, or queue for after this turn…",
+  "原生即时注入当前回合": "Inject guidance live into the active turn",
+  "安全中断当前回合后立即续跑": "Stop the current turn safely and continue immediately",
+  "等待本轮结束后自动发送（Alt+Enter）": "Queue to run automatically after this turn (Alt+Enter)",
+  "中断当前正在运行的回合": "Stop the currently running turn",
+  "Enter 发送": "Enter to send",
+  "Ctrl+Enter 发送": "Ctrl+Enter to send",
+  "⌘+Enter 发送": "⌘+Enter to send",
+  "切换发送快捷键（当前：Enter 发送，Shift+Enter 换行，Shift+↑ 回溯历史）":
+    "Toggle send shortcut (Current: Enter sends, Shift+Enter newline, Shift+↑ history)",
+  "切换发送快捷键（当前：⌘+Enter 发送，Enter 换行，Shift+↑ 回溯历史）":
+    "Toggle send shortcut (Current: ⌘+Enter sends, Enter newline, Shift+↑ history)",
+  "切换发送快捷键（当前：Ctrl+Enter 发送，Enter 换行，Shift+↑ 回溯历史）":
+    "Toggle send shortcut (Current: Ctrl+Enter sends, Enter newline, Shift+↑ history)",
 };
 
 export const ZH: Record<string, string> = {};

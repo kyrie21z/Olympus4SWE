@@ -1207,3 +1207,217 @@ def test_typography_single_track_scale_and_hierarchy_monotonicity(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_zeus_running_steer_queue_cancel_and_composer_shortcuts(
+    tmp_path: Path, browser
+) -> None:
+    """E2E: running-turn Steer/Queue/Stop UI, send-shortcut toggle, and Shift+Up history recall."""
+    from olympus.harness.driver import DriverTurnRequest, TurnOutcome
+
+    turn_events = {
+        "soft_ready": threading.Event(),
+        "soft_cancel": threading.Event(),
+        "native_ready": threading.Event(),
+        "native_release": threading.Event(),
+    }
+    native_steers: list[str] = []
+    mode_ref = {"driver_mode": "fast"}
+
+    class _BrowserHandle:
+        def __init__(self, *, supports_steer: bool, release_event: threading.Event) -> None:
+            self._supports_steer = supports_steer
+            self._release_event = release_event
+
+        @property
+        def supports_steer(self) -> bool:
+            return self._supports_steer
+
+        def steer(self, guidance: str, *, source: str) -> bool:
+            del source
+            if not self._supports_steer:
+                return False
+            native_steers.append(guidance)
+            return True
+
+        def cancel(self, *, reason: str) -> None:
+            del reason
+            self._release_event.set()
+
+    class _BrowserDriver:
+        name = "pi"
+
+        def run_turn(
+            self,
+            request: DriverTurnRequest,
+            *,
+            on_event: Any = None,
+            on_handle: Any = None,
+        ) -> TurnOutcome:
+            del on_event
+            prompt = request.user_prompt
+            if "LONG_SOFT_TURN" in prompt and not turn_events["soft_cancel"].is_set():
+                if on_handle is not None:
+                    on_handle(
+                        _BrowserHandle(
+                            supports_steer=False,
+                            release_event=turn_events["soft_cancel"],
+                        )
+                    )
+                turn_events["soft_ready"].set()
+                turn_events["soft_cancel"].wait(timeout=10.0)
+                return TurnOutcome(
+                    completed=False,
+                    stop_reason="cancelled",
+                    final_content="",
+                    steps_taken=1,
+                    native_session_persisted=False,
+                )
+            if "LONG_NATIVE_TURN" in prompt:
+                if on_handle is not None:
+                    on_handle(
+                        _BrowserHandle(
+                            supports_steer=True,
+                            release_event=turn_events["native_release"],
+                        )
+                    )
+                turn_events["native_ready"].set()
+                turn_events["native_release"].wait(timeout=10.0)
+                return TurnOutcome(
+                    completed=True,
+                    stop_reason="completed",
+                    final_content=f"Native reply with steers: {', '.join(native_steers)}",
+                    steps_taken=1,
+                    native_session_persisted=True,
+                )
+            return TurnOutcome(
+                completed=True,
+                stop_reason="completed",
+                final_content=f"Echo: {prompt.splitlines()[-1]}",
+                steps_taken=1,
+                native_session_persisted=True,
+            )
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        del mode_ref["driver_mode"]
+        mode_ref["driver_mode"] = "driver"
+        svc = ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=kwargs["olympus_home"]),
+        )
+        svc._resolve_host_driver = lambda: (_BrowserDriver(), {})  # type: ignore[method-assign]
+        return svc
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 840})
+        page.goto(f"{url}/")
+
+        composer = page.locator("#zeus-composer-input")
+        toggle = page.locator("#zeus-send-shortcut-toggle")
+        expect(toggle).to_have_attribute("data-shortcut", "enter")
+
+        # 1. Default Enter sends; Shift+Enter inserts newline.
+        composer.click()
+        composer.type("Line 1")
+        composer.press("Shift+Enter")
+        composer.type("Line 2")
+        expect(composer).to_have_value("Line 1\nLine 2")
+        composer.press("Enter")
+        expect(page.locator("#zeus-timeline")).to_contain_text("Echo: Line 2", timeout=10_000)
+
+        # 2. Toggle to mod_enter -> persisted in localStorage across reload;
+        #    Enter inserts newline, Ctrl+Enter sends.
+        toggle.click()
+        expect(toggle).to_have_attribute("data-shortcut", "mod_enter")
+        stored_shortcut = page.evaluate(
+            "() => localStorage.getItem('olympus.zeus.sendShortcut')"
+        )
+        assert stored_shortcut == "mod_enter"
+        page.reload()
+        expect(page.locator("#zeus-send-shortcut-toggle")).to_have_attribute(
+            "data-shortcut", "mod_enter"
+        )
+
+        composer.click()
+        composer.type("Second prompt")
+        composer.press("Enter")
+        expect(composer).to_have_value("Second prompt\n")
+        composer.fill("Second prompt")
+        composer.press("Control+Enter")
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Echo: Second prompt", timeout=10_000
+        )
+
+        # 3. Shift+Up / Shift+Down recalls user history and restores unsent draft; Esc restores.
+        composer.fill("Unsent WIP draft")
+        composer.press("Shift+ArrowUp")
+        expect(composer).to_have_value("Second prompt")
+        composer.press("Shift+ArrowUp")
+        expect(composer).to_have_value("Line 1\nLine 2")
+        composer.press("Shift+ArrowDown")
+        expect(composer).to_have_value("Second prompt")
+        composer.press("Shift+ArrowDown")
+        expect(composer).to_have_value("Unsent WIP draft")
+        composer.press("Shift+ArrowUp")
+        expect(composer).to_have_value("Second prompt")
+        composer.press("Escape")
+        expect(composer).to_have_value("Unsent WIP draft")
+
+        # Switch back to default Enter mode for steer/queue test.
+        page.locator("#zeus-send-shortcut-toggle").click()
+        expect(page.locator("#zeus-send-shortcut-toggle")).to_have_attribute(
+            "data-shortcut", "enter"
+        )
+
+        # 4. Running turn (supports_steer=False): Queue bubble + Soft Steer interrupt & continue.
+        composer.fill("LONG_SOFT_TURN")
+        composer.press("Enter")
+        assert turn_events["soft_ready"].wait(timeout=5.0)
+
+        expect(page.locator("#zeus-composer-stop")).to_be_visible(timeout=5_000)
+        expect(page.locator("#zeus-composer-queue")).to_be_visible(timeout=5_000)
+        expect(page.locator("#zeus-composer-send")).to_contain_text("Interrupt & Send")
+
+        # Queue a follow-up while running and verify queued bubble renders cleanly.
+        composer.fill("Queued follow-up after interrupt")
+        page.locator("#zeus-composer-queue").click()
+        queued_bubble = page.locator("#zeus-queued-list .zeus-queued-bubble")
+        expect(queued_bubble).to_be_visible(timeout=5_000)
+        expect(queued_bubble).to_contain_text("Queued follow-up after interrupt")
+
+        # Submit soft steer via Enter -> interrupts turn 1 and drains steer + queued follow-up.
+        composer.fill("Urgent soft steer directive")
+        composer.press("Enter")
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Echo: Urgent soft steer directive", timeout=10_000
+        )
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Echo: Queued follow-up after interrupt", timeout=10_000
+        )
+        expect(page.locator("#zeus-queued-list")).to_have_count(0)
+
+        # 5. Running turn (supports_steer=True): Live steer injects into active turn without abort.
+        composer.fill("LONG_NATIVE_TURN")
+        composer.press("Enter")
+        assert turn_events["native_ready"].wait(timeout=5.0)
+
+        expect(page.locator("#zeus-composer-send")).to_contain_text("Steer", timeout=5_000)
+        expect(page.locator("#zeus-running-status")).to_contain_text("Live steer")
+        composer.fill("Live injected constraint")
+        composer.press("Enter")
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Live injected constraint", timeout=5_000
+        )
+
+        turn_events["native_release"].set()
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Native reply with steers: Live injected constraint", timeout=10_000
+        )
+
+        page.close()
+    finally:
+        _stop_server(ctx)
+

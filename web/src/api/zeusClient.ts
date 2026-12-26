@@ -14,8 +14,12 @@ export type ZeusDigestListResponse = Schemas["ZeusDigestListResponse"];
 export type ZeusDigestResponse = Schemas["ZeusDigestResponse"];
 export type ZeusDelegationView = Schemas["ZeusDelegationView"];
 export type ZeusTurnStatus = Schemas["ZeusTurnStatus"];
+export type ZeusQueuedMessageView = Schemas["ZeusQueuedMessageView"];
 export type ZeusTurnAcceptedResponse = Schemas["ZeusTurnAcceptedResponse"];
 export type ZeusTurnStatusResponse = Schemas["ZeusTurnStatusResponse"];
+export type SteerZeusThreadRequest = Schemas["SteerZeusThreadRequest"];
+export type ZeusSteerResponse = Schemas["ZeusSteerResponse"];
+export type CancelZeusTurnRequest = Schemas["CancelZeusTurnRequest"];
 export type ZeusProjectView = Schemas["ZeusProjectView"];
 export type ZeusProjectListResponse = Schemas["ZeusProjectListResponse"];
 export type ZeusProjectResponse = Schemas["ZeusProjectResponse"];
@@ -204,6 +208,37 @@ export async function getZeusTurn(turnId: string): Promise<ZeusTurnStatusRespons
     cache: "no-store",
   });
   return parseResponse<ZeusTurnStatusResponse>(res, tr("读取 Zeus 回合状态失败"));
+}
+
+export async function steerZeusThread(
+  threadId: string,
+  body: Pick<SteerZeusThreadRequest, "message"> &
+    Partial<Omit<SteerZeusThreadRequest, "message">>,
+): Promise<ZeusSteerResponse> {
+  const res = await fetch(
+    `/api/zeus/threads/${encodeURIComponent(threadId)}/steer`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ record_only: false, ...body }),
+    },
+  );
+  return parseResponse<ZeusSteerResponse>(res, tr("中途插话或排队失败"));
+}
+
+export async function cancelZeusTurn(
+  turnId: string,
+  body?: Partial<CancelZeusTurnRequest>,
+): Promise<ZeusTurnStatusResponse> {
+  const res = await fetch(
+    `/api/zeus/turns/${encodeURIComponent(turnId)}/cancel`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+  return parseResponse<ZeusTurnStatusResponse>(res, tr("中断 Zeus 回合失败"));
 }
 
 // ── Projects & Engine ───────────────────────────────────────────────────

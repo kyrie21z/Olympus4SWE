@@ -24,6 +24,7 @@ import {
   RotateCcw,
   Settings,
   Sparkles,
+  Square,
   StickyNote,
   Sun,
   Wrench,
@@ -34,6 +35,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 import { useZeusStream } from "../api/useZeusStream";
 import {
+  cancelZeusTurn,
   createZeusThread,
   getZeusRuntimeConfig,
   getZeusThread,
@@ -41,11 +43,13 @@ import {
   handoffZeusThread,
   renameZeusThread,
   sendZeusMessage,
+  steerZeusThread,
   type EscalationView,
   type ZeusDelegationView,
   type ZeusDigestView,
   type ZeusMessageView,
   type ZeusProjectView,
+  type ZeusQueuedMessageView,
   type ZeusRuntimeConfig,
   type ZeusStreamSnapshot,
   type ZeusThreadDetailResponse,
@@ -98,6 +102,24 @@ type TimelineItem =
   | { kind: "delegation"; sortKey: string; rank: number; data: ZeusDelegationView }
   | { kind: "escalation"; sortKey: string; rank: number; data: EscalationView }
   | { kind: "digest"; sortKey: string; rank: number; data: ZeusDigestView };
+
+const SEND_SHORTCUT_STORAGE_KEY = "olympus.zeus.sendShortcut";
+type SendShortcutMode = "enter" | "mod_enter";
+
+function readStoredSendShortcut(): SendShortcutMode {
+  try {
+    const raw = window.localStorage.getItem(SEND_SHORTCUT_STORAGE_KEY);
+    if (raw === "mod_enter" || raw === "enter") return raw;
+  } catch {
+    // Ignore restricted storage environments.
+  }
+  return "enter";
+}
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+}
 
 const INITIAL_CONTINUOUS_CHAPTERS = 3;
 
@@ -318,9 +340,12 @@ export function ZeusShell({
   }, [clearHoverCloseTimer]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [localTurn, setLocalTurn] = useState<ZeusTurnStatus | null>(null);
+  const [sendShortcut, setSendShortcut] = useState<SendShortcutMode>(readStoredSendShortcut);
+  const isMac = useMemo(() => isMacPlatform(), []);
 
   // Inline chapter rename state
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -346,6 +371,8 @@ export function ZeusShell({
   const loadSeqRef = useRef<number>(0);
   const trackedTurnRef = useRef<ZeusTurnStatus | null>(null);
   const lastSubmittedRef = useRef<{ threadId: string; text: string } | null>(null);
+  const historyCursorRef = useRef<number | null>(null);
+  const draftBeforeHistoryRef = useRef<string>("");
 
   const threads = useMemo(
     () => sortChaptersByHeadPriority(snapshot?.threads ?? []),
@@ -386,6 +413,7 @@ export function ZeusShell({
           threads: [],
           projects: [],
           active_turns: [],
+          queued_messages: [],
           pending_escalations: [],
           pending_escalation_count: 0,
           running_delegation_count: 0,
@@ -460,6 +488,9 @@ export function ZeusShell({
             restoreDraftIfUnpersisted(checkId, activeDetail.messages);
             return;
           }
+          if (prevTurn.status === "cancelled") {
+            return;
+          }
           if (prevTurn.status === "running") {
             try {
               const turnRes = await getZeusTurn(prevTurn.turn_id);
@@ -467,6 +498,10 @@ export function ZeusShell({
               if (turnRes.turn.status === "failed") {
                 setTrackedTurn(turnRes.turn);
                 restoreDraftIfUnpersisted(checkId, activeDetail.messages);
+                return;
+              }
+              if (turnRes.turn.status === "cancelled") {
+                setTrackedTurn(turnRes.turn);
                 return;
               }
               if (turnRes.turn.status === "running") {
@@ -530,13 +565,16 @@ export function ZeusShell({
       const turnsPart = next.active_turns
         .map(
           (turn) =>
-            `${turn.thread_id}:${turn.turn_id}:${turn.status}:${turn.resolved_project_slug ?? ""}:${turn.updated_at}`,
+            `${turn.thread_id}:${turn.turn_id}:${turn.status}:${turn.supports_steer ? "1" : "0"}:${turn.cancel_requested ? "1" : "0"}:${turn.steer_count ?? 0}:${turn.resolved_project_slug ?? ""}:${turn.updated_at}`,
         )
+        .join(",");
+      const queuedPart = (next.queued_messages ?? [])
+        .map((item) => `${item.thread_id}:${item.queue_id}:${item.mode}`)
         .join(",");
       const escPart = next.pending_escalations
         .map((esc) => `${esc.escalation_id}:${esc.status}:${esc.updated_at}`)
         .join(",");
-      const fingerprint = `${summaryPart}|${turnsPart}|${next.running_delegation_count}|${escPart}`;
+      const fingerprint = `${summaryPart}|${turnsPart}|${queuedPart}|${next.running_delegation_count}|${escPart}`;
       if (fingerprint !== lastFingerprintRef.current) {
         lastFingerprintRef.current = fingerprint;
         void loadChapters(nextIds, nextTarget);
@@ -559,6 +597,9 @@ export function ZeusShell({
           if (res.turn.status === "failed") {
             setTrackedTurn(res.turn);
             void loadChapters(refreshIds, pollThreadId);
+          } else if (res.turn.status === "cancelled") {
+            setTrackedTurn(res.turn);
+            void loadChapters(refreshIds, pollThreadId);
           } else if (res.turn.status === "completed") {
             setTrackedTurn(null);
             if (lastSubmittedRef.current?.threadId === pollThreadId) {
@@ -567,7 +608,10 @@ export function ZeusShell({
             void loadChapters(refreshIds, pollThreadId);
           } else if (
             res.turn.updated_at !== localTurn.updated_at ||
-            res.turn.resolved_project_slug !== localTurn.resolved_project_slug
+            res.turn.resolved_project_slug !== localTurn.resolved_project_slug ||
+            res.turn.supports_steer !== localTurn.supports_steer ||
+            res.turn.cancel_requested !== localTurn.cancel_requested ||
+            res.turn.steer_count !== localTurn.steer_count
           ) {
             setTrackedTurn(res.turn);
           }
@@ -596,17 +640,54 @@ export function ZeusShell({
     if (candidates.length === 0) return null;
     return candidates.reduce((best, cur) => {
       if (cur.turn_id !== best.turn_id) {
+        if (cur.status === "running" && best.status !== "running") return cur;
+        if (best.status === "running" && cur.status !== "running") return best;
         return cur.created_at.localeCompare(best.created_at) >= 0 ? cur : best;
       }
       const timeCmp = cur.updated_at.localeCompare(best.updated_at);
       if (timeCmp > 0) return cur;
       if (timeCmp < 0) return best;
+      if (cur.supports_steer && !best.supports_steer) return cur;
+      if (cur.cancel_requested && !best.cancel_requested) return cur;
+      if ((cur.steer_count ?? 0) > (best.steer_count ?? 0)) return cur;
       if (cur.resolved_project_slug && !best.resolved_project_slug) return cur;
       return best;
     });
   }, [activeDetail?.active_turn, targetThreadId, snapshot?.active_turns, localTurn]);
 
-  const isTurnRunning = activeTurn?.status === "running" || sending;
+  const queuedForThread: ZeusQueuedMessageView[] = useMemo(() => {
+    if (!targetThreadId) return [];
+    if (sse && snapshot) {
+      return (snapshot.queued_messages ?? []).filter(
+        (item) => item.thread_id === targetThreadId,
+      );
+    }
+    return activeDetail?.queued_messages ?? [];
+  }, [activeDetail?.queued_messages, snapshot, sse, targetThreadId]);
+
+  const isActiveTurnRunning = activeTurn?.status === "running";
+  const isTurnRunning = isActiveTurnRunning || sending;
+  const isThreadBusyForHandoff = isTurnRunning || queuedForThread.length > 0;
+
+  const sentUserHistory = useMemo(() => {
+    const items: string[] = [];
+    for (const msg of activeDetail?.messages ?? []) {
+      if (msg.role === "user" && msg.content.trim()) {
+        items.push(msg.content);
+      }
+    }
+    for (const queued of queuedForThread) {
+      if (queued.message.trim()) {
+        items.push(queued.message);
+      }
+    }
+    return items;
+  }, [activeDetail?.messages, queuedForThread]);
+
+  useEffect(() => {
+    historyCursorRef.current = null;
+    draftBeforeHistoryRef.current = "";
+  }, [targetThreadId]);
 
   const renderedChapters = useMemo(() => {
     const mapped = visibleChapterIds
@@ -871,7 +952,7 @@ export function ZeusShell({
   }
 
   async function handleHandoffChapter() {
-    if (!targetThreadId || handingOff || isTurnRunning) return;
+    if (!targetThreadId || handingOff || isThreadBusyForHandoff) return;
     setHandingOff(true);
     setSendError(null);
     try {
@@ -904,9 +985,44 @@ export function ZeusShell({
     }
   }
 
-  async function submitMessage(rawText: string) {
+  function handleToggleSendShortcut() {
+    setSendShortcut((prev) => {
+      const next: SendShortcutMode = prev === "enter" ? "mod_enter" : "enter";
+      try {
+        window.localStorage.setItem(SEND_SHORTCUT_STORAGE_KEY, next);
+      } catch {
+        // Ignore restricted storage environments.
+      }
+      return next;
+    });
+  }
+
+  async function handleCancelTurn() {
+    if (!activeTurn || activeTurn.status !== "running" || cancelling) return;
+    setCancelling(true);
+    setSendError(null);
+    try {
+      const res = await cancelZeusTurn(activeTurn.turn_id);
+      setTrackedTurn(res.turn);
+      if (targetThreadId) {
+        void loadChapters(visibleChapterIds, targetThreadId);
+      }
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : t("中断 Zeus 回合失败"));
+    } finally {
+      setCancelling(false);
+    }
+  }
+
+  async function submitMessage(
+    rawText: string,
+    intent?: "send" | "steer" | "queue",
+  ) {
     const text = rawText.trim();
-    if (!text || isTurnRunning) return;
+    if (!text || sending) return;
+
+    historyCursorRef.current = null;
+    draftBeforeHistoryRef.current = "";
 
     if (text === "/recall" || text.startsWith("/recall ")) {
       const query = text.slice("/recall".length).trim();
@@ -914,6 +1030,9 @@ export function ZeusShell({
       onOpenNyx({ tab: "search", searchQuery: query });
       return;
     }
+
+    const effectiveIntent =
+      intent ?? (isActiveTurnRunning ? "steer" : "send");
 
     setSending(true);
     setSendError(null);
@@ -927,20 +1046,69 @@ export function ZeusShell({
         nextIds = [sendTargetId];
       }
       lastSubmittedRef.current = { threadId: sendTargetId, text };
-      const accepted = await sendZeusMessage(sendTargetId, {
-        message: text,
+      const modelPayload = {
         ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
         ...(prefs.defaultModel ? { model: prefs.defaultModel } : {}),
-      });
-      setDraft("");
-      setTrackedTurn(accepted.turn);
-      await loadChapters(nextIds, sendTargetId);
-      const refreshedHead = await getZeusThread(sendTargetId);
-      mergeThreadIntoSnapshot(refreshedHead.thread);
+      };
+
+      if (effectiveIntent === "steer" || effectiveIntent === "queue" || isActiveTurnRunning) {
+        const mode = effectiveIntent === "queue" ? "queue" : "steer";
+        const steered = await steerZeusThread(sendTargetId, {
+          message: text,
+          mode,
+          ...modelPayload,
+        });
+        setDraft("");
+        if (steered.turn) {
+          setTrackedTurn(steered.turn);
+        }
+        if (steered.queued_message) {
+          const queuedItem = steered.queued_message;
+          setSnapshot((prev) => {
+            if (!prev) return prev;
+            const existing = prev.queued_messages ?? [];
+            if (existing.some((item) => item.queue_id === queuedItem.queue_id)) {
+              return prev;
+            }
+            const nextQueued =
+              queuedItem.mode === "steer"
+                ? [queuedItem, ...existing]
+                : [...existing, queuedItem];
+            return { ...prev, queued_messages: nextQueued };
+          });
+        }
+        await loadChapters(nextIds, sendTargetId);
+        const refreshedHead = await getZeusThread(sendTargetId);
+        mergeThreadIntoSnapshot(refreshedHead.thread);
+      } else {
+        const accepted = await sendZeusMessage(sendTargetId, {
+          message: text,
+          ...modelPayload,
+        });
+        setDraft("");
+        setTrackedTurn(accepted.turn);
+        await loadChapters(nextIds, sendTargetId);
+        const refreshedHead = await getZeusThread(sendTargetId);
+        mergeThreadIntoSnapshot(refreshedHead.thread);
+      }
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setSendError(t("Zeus 正在思考并调用控制工具…"));
-        if (targetThreadId) void loadChapters(visibleChapterIds, targetThreadId);
+      if (err instanceof ApiError && err.status === 409 && targetThreadId) {
+        try {
+          const fallback = await steerZeusThread(targetThreadId, {
+            message: text,
+            mode: "steer",
+            ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
+            ...(prefs.defaultModel ? { model: prefs.defaultModel } : {}),
+          });
+          setDraft("");
+          if (fallback.turn) setTrackedTurn(fallback.turn);
+          await loadChapters(visibleChapterIds, targetThreadId);
+          return;
+        } catch (fallbackErr) {
+          setSendError(
+            fallbackErr instanceof Error ? fallbackErr.message : t("中途插话或排队失败"),
+          );
+        }
       } else {
         setSendError(err instanceof Error ? err.message : t("发送消息给 Zeus 失败"));
       }
@@ -1002,6 +1170,26 @@ export function ZeusShell({
   const isEmptyState =
     activeMode === "zeus" && !detailLoading && totalRenderedItems === 0 && !isTurnRunning;
 
+  const shortcutKbdLabel =
+    sendShortcut === "enter" ? "↵" : isMac ? "⌘↵" : "Ctrl↵";
+  const shortcutToggleLabel =
+    sendShortcut === "enter"
+      ? t("Enter 发送")
+      : isMac
+        ? t("⌘+Enter 发送")
+        : t("Ctrl+Enter 发送");
+  const shortcutToggleTitle =
+    sendShortcut === "enter"
+      ? t("切换发送快捷键（当前：Enter 发送，Shift+Enter 换行，Shift+↑ 回溯历史）")
+      : isMac
+        ? t("切换发送快捷键（当前：⌘+Enter 发送，Enter 换行，Shift+↑ 回溯历史）")
+        : t("切换发送快捷键（当前：Ctrl+Enter 发送，Enter 换行，Shift+↑ 回溯历史）");
+  const composerPlaceholder = isActiveTurnRunning
+    ? activeTurn?.supports_steer
+      ? t("Zeus 运行中：直接补充信息将即时注入当前回合，或点击排队等待本轮结束…")
+      : t("Zeus 运行中：提交将安全中断当前回合后立即续跑，或点击排队等待本轮结束…")
+    : t("对 Zeus 下达意图、@项目 委派，或 /recall 检索记忆…");
+
   const composerBox = (
     <div
       id="zeus-composer"
@@ -1036,47 +1224,175 @@ export function ZeusShell({
         id="zeus-composer-input"
         className="block max-h-44 min-h-[60px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
         rows={isEmptyState ? 3 : 2}
-        placeholder={t("对 Zeus 下达意图、@项目 委派，或 /recall 检索记忆…")}
+        placeholder={composerPlaceholder}
         value={draft}
-        onChange={(e) => setDraft(e.currentTarget.value)}
+        onChange={(e) => {
+          historyCursorRef.current = null;
+          setDraft(e.currentTarget.value);
+        }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey || !e.shiftKey)) {
-            if (mentionSuggestions.length > 0 && !e.metaKey && !e.ctrlKey) {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+          if (
+            e.key === "ArrowUp" &&
+            e.shiftKey &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey
+          ) {
+            if (sentUserHistory.length > 0) {
+              e.preventDefault();
+              if (historyCursorRef.current === null) {
+                draftBeforeHistoryRef.current = draft;
+                historyCursorRef.current = sentUserHistory.length - 1;
+              } else if (historyCursorRef.current > 0) {
+                historyCursorRef.current -= 1;
+              }
+              setDraft(sentUserHistory[historyCursorRef.current]);
+            }
+            return;
+          }
+
+          if (
+            e.key === "ArrowDown" &&
+            e.shiftKey &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey
+          ) {
+            if (historyCursorRef.current !== null) {
+              e.preventDefault();
+              if (historyCursorRef.current < sentUserHistory.length - 1) {
+                historyCursorRef.current += 1;
+                setDraft(sentUserHistory[historyCursorRef.current]);
+              } else {
+                historyCursorRef.current = null;
+                setDraft(draftBeforeHistoryRef.current);
+              }
+            }
+            return;
+          }
+
+          if (e.key === "Escape") {
+            if (historyCursorRef.current !== null) {
+              e.preventDefault();
+              historyCursorRef.current = null;
+              setDraft(draftBeforeHistoryRef.current);
+            }
+            return;
+          }
+
+          if (e.key === "Enter") {
+            if (
+              mentionSuggestions.length > 0 &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.altKey &&
+              !e.shiftKey
+            ) {
               e.preventDefault();
               insertProjectMention(mentionSuggestions[0].slug);
               return;
             }
-            if (e.metaKey || e.ctrlKey) {
+            if (e.altKey && isActiveTurnRunning && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
               e.preventDefault();
-              void submitMessage(draft);
+              void submitMessage(draft, "queue");
+              return;
+            }
+            const shouldSubmit =
+              sendShortcut === "enter"
+                ? !e.shiftKey && !e.altKey
+                : (e.metaKey || e.ctrlKey) && !e.altKey;
+            if (shouldSubmit) {
+              e.preventDefault();
+              void submitMessage(draft, isActiveTurnRunning ? "steer" : "send");
             }
           }
         }}
       />
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <ModelSwitcherPopover onOpenSettings={() => onNavigate({ kind: "settings" })} />
-          <span className="hidden font-mono text-2xs text-muted-foreground/80 sm:inline">
-            @project · /recall
+          <button
+            type="button"
+            id="zeus-send-shortcut-toggle"
+            data-shortcut={sendShortcut}
+            title={shortcutToggleTitle}
+            aria-label={shortcutToggleTitle}
+            onClick={handleToggleSendShortcut}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-secondary/45 px-2 py-0.5 font-mono text-2xs text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
+          >
+            <span>{shortcutToggleLabel}</span>
+          </button>
+          <span className="hidden font-mono text-2xs text-muted-foreground/75 md:inline">
+            @project · /recall · ⇧↑
           </span>
         </div>
 
-        <Button
-          type="button"
-          id="zeus-composer-send"
-          variant="default"
-          size="sm"
-          disabled={isTurnRunning || !draft.trim()}
-          onClick={() => void submitMessage(draft)}
-          className="gap-1.5"
-        >
-          <ArrowUp className="size-3.5" />
-          <span>{t("发送")}</span>
-          <Kbd className="border-primary-foreground/25 bg-primary-foreground/15 text-primary-foreground">
-            ⌘↵
-          </Kbd>
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {isActiveTurnRunning && (
+            <>
+              <Button
+                type="button"
+                id="zeus-composer-stop"
+                variant="outline"
+                size="sm"
+                title={t("中断当前正在运行的回合")}
+                disabled={cancelling || Boolean(activeTurn?.cancel_requested)}
+                onClick={() => void handleCancelTurn()}
+                className="gap-1.5 text-muted-foreground hover:text-foreground"
+              >
+                <Square className="size-3 fill-current" />
+                <span>
+                  {cancelling || activeTurn?.cancel_requested ? t("停止中…") : t("停止")}
+                </span>
+              </Button>
+              <Button
+                type="button"
+                id="zeus-composer-queue"
+                variant="outline"
+                size="sm"
+                title={t("等待本轮结束后自动发送（Alt+Enter）")}
+                disabled={sending || !draft.trim()}
+                onClick={() => void submitMessage(draft, "queue")}
+                className="gap-1.5"
+              >
+                <Clock className="size-3.5" />
+                <span>{t("排队")}</span>
+              </Button>
+            </>
+          )}
+
+          <Button
+            type="button"
+            id="zeus-composer-send"
+            variant="default"
+            size="sm"
+            title={
+              isActiveTurnRunning
+                ? activeTurn?.supports_steer
+                  ? t("原生即时注入当前回合")
+                  : t("安全中断当前回合后立即续跑")
+                : shortcutToggleTitle
+            }
+            disabled={sending || !draft.trim()}
+            onClick={() => void submitMessage(draft, isActiveTurnRunning ? "steer" : "send")}
+            className="gap-1.5"
+          >
+            <ArrowUp className="size-3.5" />
+            <span>
+              {isActiveTurnRunning
+                ? activeTurn?.supports_steer
+                  ? t("插话")
+                  : t("中断续发")
+                : t("发送")}
+            </span>
+            <Kbd className="border-primary-foreground/25 bg-primary-foreground/15 text-primary-foreground">
+              {shortcutKbdLabel}
+            </Kbd>
+          </Button>
+        </div>
       </div>
     </div>
   );
@@ -1636,7 +1952,7 @@ export function ZeusShell({
                 id="zeus-handoff-btn"
                 variant="ghost"
                 size="compact"
-                disabled={handingOff || isTurnRunning}
+                disabled={handingOff || isThreadBusyForHandoff}
                 onClick={() => void handleHandoffChapter()}
                 className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
                 title={t("整理当前阶段写入 handoff.md，并在连续流中轻装继续")}
@@ -2179,12 +2495,27 @@ export function ZeusShell({
 
                 {isTurnRunning && (
                   <div
+                    id="zeus-running-status"
                     className="ml-6 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-card/80 px-3.5 py-2.5 text-xs text-muted-foreground"
                     role="status"
                   >
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       <StatusDot tone="live" pulse />
-                      <span>{t("Zeus 正在思考并调用控制工具…")}</span>
+                      <span>
+                        {activeTurn?.cancel_requested
+                          ? t("正在安全中断当前回合…")
+                          : t("Zeus 正在思考并调用控制工具…")}
+                      </span>
+                      {isActiveTurnRunning && !activeTurn?.cancel_requested && (
+                        <span className="inline-flex items-center rounded-full border border-border/70 bg-secondary/60 px-2 py-0.5 font-mono text-3xs text-muted-foreground">
+                          {activeTurn?.supports_steer ? t("即时注入") : t("可中断续发")}
+                        </span>
+                      )}
+                      {(activeTurn?.steer_count ?? 0) > 0 && (
+                        <span className="inline-flex items-center rounded-full border border-primary/30 bg-primary/[0.06] px-2 py-0.5 font-mono text-3xs text-primary">
+                          {t("已插话 {count} 次", { count: activeTurn?.steer_count ?? 0 })}
+                        </span>
+                      )}
                     </div>
                     {activeTurn?.resolved_project_slug && (
                       <button
@@ -2206,6 +2537,63 @@ export function ZeusShell({
                     )}
                   </div>
                 )}
+
+                {queuedForThread.length > 0 && (
+                  <div
+                    id="zeus-queued-list"
+                    className="flex flex-col items-end gap-2"
+                    aria-label={t("排队待发")}
+                  >
+                    {queuedForThread.map((item) => (
+                      <div
+                        key={item.queue_id}
+                        data-queued-id={item.queue_id}
+                        data-queued-mode={item.mode}
+                        className="zeus-queued-bubble max-w-[82%] rounded-2xl rounded-br-sm border border-dashed border-border bg-secondary/50 px-3.5 py-2.5 text-sm text-foreground/90"
+                      >
+                        <div className="mb-1 flex items-center justify-end gap-1.5">
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-3xs",
+                              item.mode === "steer"
+                                ? "border border-primary/35 bg-primary/10 text-primary"
+                                : "border border-border/80 bg-background/70 text-muted-foreground",
+                            )}
+                          >
+                            <Clock className="size-2.5" />
+                            <span>
+                              {item.mode === "steer" ? t("中断续发") : t("排队待发")}
+                            </span>
+                          </span>
+                        </div>
+                        <p className="whitespace-pre-wrap break-words leading-relaxed">
+                          {item.message}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {activeTurn?.status === "cancelled" &&
+                  !isActiveTurnRunning &&
+                  queuedForThread.length === 0 && (
+                    <div
+                      id="zeus-cancelled-banner"
+                      className="ml-6 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-secondary/45 px-3.5 py-2.5 text-xs text-muted-foreground"
+                      role="status"
+                    >
+                      <span>{t("当前回合已中断")}</span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={handleRetryFailedTurn}
+                      >
+                        <RotateCcw className="size-3" />
+                        <span>{t("重试")}</span>
+                      </Button>
+                    </div>
+                  )}
 
                 {activeTurn?.status === "failed" && (
                   <div

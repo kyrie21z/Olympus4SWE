@@ -2417,3 +2417,121 @@ def test_run_store_idempotent_legacy_zeus_tables_migration(tmp_path: Path) -> No
     finally:
         check_conn.close()
     assert store.db_path == store_again.db_path
+
+
+def test_hermes_preamble_renders_full_anti_patterns_and_compact_description(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "olympus.db")
+    ws = tmp_path / "repo"
+    ws.mkdir()
+
+    provider = ScriptedProvider(
+        [LLMResponse(content="OK", usage=UsageStats(input_tokens=10, output_tokens=5))]
+    )
+    hermes = HermesService(
+        store=store,
+        provider=provider,
+        config=HermesConfig(workspace_root=ws, include_deprecated_workflows=False),
+    )
+    hermes.send_message("Help me design a new AI community MVP")
+
+    sys_prompt = provider.calls[0]["messages"][0].content
+    catalog = load_workflow_catalog()
+    summary = summarize_workflow_catalog(catalog, include_deprecated=False)
+
+    # Every workflow's full applicable_scenarios and anti_patterns must appear without truncation.
+    for wf in summary:
+        for scenario in wf["applicable_scenarios"]:
+            assert scenario in sys_prompt, f"Truncated scenario on {wf['name']}: {scenario}"
+        for anti in wf["anti_patterns"]:
+            assert anti in sys_prompt, f"Truncated anti_pattern on {wf['name']}: {anti}"
+
+    # Specifically verify the 3rd/4th greenfield anti_patterns that were previously truncated.
+    assert "ambiguous greenfield product design" in sys_prompt
+    assert "greenfield feature design without an existing defect to reproduce" in sys_prompt
+    assert (
+        "vague greenfield product idea requiring upfront GoalSpec and DesignSpec approval gates"
+        in sys_prompt
+    )
+
+    # Compact description is present alongside routing_cue and bounded per entry.
+    desc_lines = [line for line in sys_prompt.splitlines() if line.startswith("  desc: ")]
+    cue_lines = [line for line in sys_prompt.splitlines() if line.startswith("  cue: ")]
+    assert len(desc_lines) == len(summary)
+    assert len(cue_lines) == len(summary)
+    for line in desc_lines:
+        assert len(line.removeprefix("  desc: ")) <= 160
+
+    # Bilingual greenfield and blueprint/arena boundary cues are present.
+    assert "从零新建产品/MVP" in sys_prompt
+    assert "只要方案/蓝图" in sys_prompt
+    assert "多视角论证/方案辩论" in sys_prompt
+    assert "多 worktree" in sys_prompt
+    assert "已有代码库内范围清晰的多文件功能开发或重构" in sys_prompt
+
+
+def test_hermes_dispatch_run_rejects_deprecated_direct_agent_and_hides_in_errors(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "olympus.db")
+    ws = tmp_path / "repo"
+    ws.mkdir()
+
+    provider = ScriptedProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        id="tc-direct",
+                        name="dispatch_run",
+                        arguments={
+                            "workflow_name": "direct_agent",
+                            "title": "Deprecated direct run",
+                            "raw_input": "Do an ad-hoc task",
+                        },
+                    ),
+                    ToolCall(
+                        id="tc-unknown",
+                        name="dispatch_run",
+                        arguments={
+                            "workflow_name": "nonexistent_workflow",
+                            "title": "Unknown run",
+                            "raw_input": "Do something",
+                        },
+                    ),
+                ),
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            ),
+            LLMResponse(
+                content="Handled errors.",
+                usage=UsageStats(input_tokens=10, output_tokens=5),
+            ),
+        ]
+    )
+    hermes = HermesService(
+        store=store,
+        provider=provider,
+        config=HermesConfig(workspace_root=ws, include_deprecated_workflows=False),
+    )
+    res, _ = hermes.send_message("Run deprecated workflow")
+
+    assert res.dispatched_runs == []
+    first_sys_prompt = provider.calls[0]["messages"][0].content
+    assert "Last-resort direct agent" not in first_sys_prompt
+    assert "- `direct_agent`" not in first_sys_prompt
+
+    tool_outputs = [
+        m.content for m in provider.calls[1]["messages"] if m.role == "tool"
+    ]
+    assert len(tool_outputs) == 2
+
+    direct_err, unknown_err = tool_outputs
+    assert "deprecated" in direct_err.lower()
+    assert "spawn_worker" not in direct_err
+    assert "Choose a specialized workflow from:" in direct_err
+    assert "direct_agent" not in direct_err.split("from:", 1)[-1]
+
+    assert "unknown workflow 'nonexistent_workflow'" in unknown_err
+    assert "direct_agent" not in unknown_err

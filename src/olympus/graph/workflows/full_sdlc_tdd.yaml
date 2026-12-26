@@ -8,16 +8,18 @@ family: sdlc
 autonomy: gated
 cost_tier: high
 routing_cue: >-
-  Blueprint Tier 1 (writes code): 0-to-1 greenfield build or heavy end-to-end TDD through
-  execution; Stage 1 Align handles vague product domain scope.
+  Blueprint Tier 1 (writes code): 0-to-1 greenfield product, MVP, "build an app/community
+  like X", or heavy end-to-end TDD through execution (从零新建产品/MVP/类似XX的AI应用或社群/
+  需求模糊但要写代码实现); Stage 1 Align handles vague product domain scope and gates every phase.
 applicable_scenarios:
-  - greenfield 0-to-1 product development requiring upfront GoalSpec and DesignSpec alignment
+  - greenfield 0-to-1 product or MVP development requiring upfront GoalSpec and DesignSpec alignment (从零新建产品/类似XX的AI应用或社区/需求宽泛且要交付代码)
   - ambiguous multi-module systems needing explicit human spec, design, and plan approval gates
   - large parallelizable deliverables decomposed into disjoint TDD task DAGs
 anti_patterns:
-  - trivial single-file known-cause patch
-  - read-only root-cause forensics without workspace edits
-  - well-scoped brownfield feature or bugfix that does not need three human approval gates
+  - trivial single-file known-cause patch (use repo_fast_patch)
+  - read-only root-cause forensics without workspace edits (use investigate)
+  - spec/design/plan-only requests with zero code edits (use product_blueprint or deliberative_blueprint)
+  - well-scoped brownfield feature or bugfix that does not need three human approval gates (use pstack_craft or pstack_bugfix)
 stop_after: execute
 topology: tdd_first
 nodes:

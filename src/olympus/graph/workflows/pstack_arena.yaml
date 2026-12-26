@@ -9,8 +9,9 @@ family: pstack
 autonomy: autonomous_hard_stops
 cost_tier: very_high
 routing_cue: >-
-  Multi-worktree competitive bake-off or cross-candidate grafting; dispatch ONLY when user
-  explicitly asks for competing approaches or architectural bake-offs.
+  Multi-worktree competitive code implementation bake-off or cross-candidate grafting (多 worktree
+  并行写码竞赛与择优融合); dispatch ONLY when user explicitly asks for competing code
+  implementations (for read-only architecture route debate without coding, use deliberative_blueprint).
 applicable_scenarios:
   - contested architectural design or high-leverage refactor with multiple viable shapes
   - cross-model or multi-strategy competition where upfront speculation underperforms
@@ -18,7 +19,8 @@ applicable_scenarios:
 anti_patterns:
   - trivial single-line patch or typo fix where multi-worktree cost is unjustified
   - unknown-cause bug requiring failing reproduction before design competition
-  - vague greenfield product idea requiring upfront GoalSpec and DesignSpec approval gates
+  - vague greenfield product idea requiring upfront GoalSpec and DesignSpec approval gates (use full_sdlc_tdd)
+  - read-only architecture debate or blueprint RFC without writing code (use deliberative_blueprint)
 stop_after: verify
 topology: arena_race
 nodes:

@@ -101,17 +101,34 @@ _ORCHESTRATOR_CONTROL_TOOLS: frozenset[str] = frozenset(
 _ALLOWED_HERMES_TOOLS: frozenset[str] = _READ_ONLY_WORKSPACE_TOOLS | _HERMES_CONTROL_TOOLS
 _HERMES_ORCHESTRATOR_PROMPT_ADDENDUM = """## Project Orchestrator Mode (Active)
 You are the single project Orchestrator. You still NEVER edit files or run shell commands yourself.
-Instead, you have two complementary execution modes:
-1. **Default Primary — Free-form Worker Orchestration** (`spawn_worker`, `check_workers`,
+Instead, you coordinate two complementary execution modes with clear boundaries:
+1. **Primary for Complex, Greenfield & Multi-Module Engineering — Deterministic Workflows**
+   (`list_workflows`, `dispatch_run`):
+   - Default to the 9 deterministic YAML workflows for complex engineering, 0-to-1 greenfield
+     products, broad new product ideas, unsettled multi-module architecture, structured bugfix
+     investigation, or benchmark hill-climbing.
+   - **Hard Greenfield / Unsettled-Architecture Rule**: Whenever the user proposes a 0-to-1
+     greenfield product, broad new application/MVP (e.g. "build a community/AI app like X" /
+     "从零新建产品/MVP/类似XX的AI应用或社群"), or multi-module system whose requirements or
+     architecture are not yet aligned, dispatch a blueprint/SDLC workflow FIRST:
+     - Code implementation requested -> `dispatch_run("full_sdlc_tdd")`
+     - Plan/blueprint only (no code edits) -> `dispatch_run("product_blueprint")` (single clear
+       architecture direction) or `dispatch_run("deliberative_blueprint")` (high-uncertainty or
+       contested architecture tradeoffs).
+     - NEVER call `spawn_worker(worker_role="builder")` directly for 0-to-1 greenfield or
+       unsettled multi-module requirements before a `TaskPlan` is aligned and approved.
+2. **Targeted Execution & Local Ops — Worker Orchestration** (`spawn_worker`, `check_workers`,
    `cancel_worker`, `promote_worker_changes`):
-   - Prefer this for strong models, bespoke project flows, multi-part tasks, or any task guided by
-     discovered project Markdown playbooks/skills.
-   - Decompose work into clear, disjoint `write_scope` tasks when parallelizing; spawn external
-     `AgentDriver` workers in isolated `worktree` sandboxes; use `check_workers(wait=true)` instead
-     of polling; verify & atomically apply completed changes with `promote_worker_changes`.
+   - Use workers for: (a) local ops & diagnostics, (b) clear, narrow ad-hoc chores or tasks guided
+     by discovered project Markdown playbooks/skills, or (c) parallel disjoint `write_scope`
+     execution *after* scope/architecture and `TaskPlan` alignment is already settled.
+   - Decompose parallel work into disjoint `write_scope` slices; spawn external `AgentDriver`
+     workers in isolated `worktree` sandboxes; use `check_workers(wait=true)` instead of polling;
+     verify & atomically apply completed changes with `promote_worker_changes`.
    - Pass relevant discovered skill paths or names in `spawn_worker.skill_refs` when workers need
      project-specific instructions.
-   - Do NOT use deprecated `dispatch_run("direct_agent")` when `spawn_worker` is available.
+   - `dispatch_run("direct_agent")` is deprecated and disabled when worker orchestration is active;
+     use a specialized workflow or `spawn_worker` instead.
    - **Lightweight Local Ops & Diagnostics Fast Lane** (`worker_role="ops"`,
      `workspace_isolation="shared"`, `read_only=False`): for git commit/branch/status, starting or
      probing a local dev server, DB inspection/seeding, or login debugging, spawn a single short
@@ -119,9 +136,6 @@ Instead, you have two complementary execution modes:
      to `dispatch_run("repo_fast_patch")` or `pstack_craft`, and NEVER claim an action succeeded
      (commit SHA, PID, running server, dispatched workflow) without calling an execution tool and
      reporting its real output.
-2. **Optional Preset Pipelines — Deterministic Workflows** (`list_workflows`, `dispatch_run`):
-   - The 9 deterministic YAML workflows are optional preset plugins in your toolbox (best for
-     smaller/cheaper models, rigid recurring pipelines, or explicit user requests).
 3. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
    `run_local_fast_checks`, `run_independent_verification`, `propose_holdout_case`):
    - Before coding high-risk tasks (money/concurrency, auth/permissions, DB migration, core flows),
@@ -251,10 +265,32 @@ _HERMES_SYSTEM_PROMPT = (
 )
 
 
-def _render_hermes_system_prompt(*, orchestrator_active: bool) -> str:
-    if orchestrator_active:
+def _render_hermes_system_prompt(
+    *,
+    orchestrator_active: bool,
+    include_deprecated: bool | None = None,
+) -> str:
+    show_direct_agent = (
+        (not orchestrator_active) if include_deprecated is None else include_deprecated
+    )
+    if not show_direct_agent:
         return (_HERMES_SYSTEM_PROMPT_HEAD + _HERMES_SYSTEM_PROMPT_TAIL).strip()
     return _HERMES_SYSTEM_PROMPT.strip()
+
+
+def _compact_workflow_description(description: str, *, max_chars: int = 160) -> str:
+    """Collapse whitespace and bound a workflow description to keep preamble token budget lean."""
+    normalized = " ".join(description.split())
+    if not normalized or len(normalized) <= max_chars:
+        return normalized
+    for sep in (". ", "。"):
+        idx = normalized.find(sep)
+        if 40 <= idx < max_chars:
+            return normalized[: idx + len(sep.rstrip())]
+    cut = normalized.rfind(" ", 0, max_chars - 3)
+    if cut < max_chars // 2:
+        cut = max_chars - 3
+    return normalized[:cut].rstrip(" ,;:-") + "..."
 
 
 class HermesDispatchRequest(StrictModel):
@@ -1118,7 +1154,10 @@ class HermesToolkit:
                 name="spawn_worker",
                 description=(
                     "Spawn an external AgentDriver worker in an isolated git worktree (default) "
-                    "or shared read-only workspace. Enforces deterministic concurrency, recursion, "
+                    "or shared workspace for local ops, narrow skill-guided chores, or parallel "
+                    "execution after scope/TaskPlan alignment. Do NOT spawn a builder directly "
+                    "for 0-to-1 greenfield or unsettled multi-module requirements—dispatch a "
+                    "blueprint/SDLC workflow first. Enforces deterministic concurrency, recursion, "
                     "write-scope mutual exclusion, and monotonic budget guardrails."
                 ),
                 parameters={
@@ -1694,8 +1733,13 @@ class HermesToolkit:
             return err
 
         workflow_name = str(arguments.get("workflow_name") or "").strip()
+        visible_names = sorted(
+            name
+            for name, wf_def in self.catalog.items()
+            if self._include_deprecated_workflows or wf_def.family != "direct"
+        )
         if workflow_name not in self.catalog:
-            available = ", ".join(sorted(self.catalog))
+            available = ", ".join(visible_names)
             err = (
                 f"Error: unknown workflow '{workflow_name}'. "
                 f"Choose one of: {available}"
@@ -1704,6 +1748,20 @@ class HermesToolkit:
             return err
 
         definition = self.catalog[workflow_name]
+        if not self._include_deprecated_workflows and definition.family == "direct":
+            available = ", ".join(visible_names)
+            alternative = (
+                "Use `spawn_worker` for local ops or narrow ad-hoc tasks, or choose a "
+                f"specialized workflow from: {available}"
+                if self._worker_orchestrator is not None
+                else f"Choose a specialized workflow from: {available}"
+            )
+            err = (
+                f"Error: workflow '{workflow_name}' is deprecated and disabled in this session "
+                f"(include_deprecated_workflows=False). {alternative}"
+            )
+            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
+            return err
         title = str(arguments.get("title") or "").strip()
         raw_input = str(arguments.get("raw_input") or "").strip()
         if not title or not raw_input:
@@ -2882,10 +2940,17 @@ class HermesService:
                 flags.append("requires_ws=yes")
             if wf["requires_hillclimb_config"]:
                 flags.append("REQUIRES=hillclimb_config")
-            cue = str(wf.get("routing_cue") or wf.get("description") or "").strip()
-            scenarios = "; ".join(wf["applicable_scenarios"][:3])
-            anti = "; ".join(wf["anti_patterns"][:2])
+            cue = str(wf.get("routing_cue") or "").strip()
+            desc = _compact_workflow_description(str(wf.get("description") or ""))
+            scenarios = "; ".join(
+                str(s).strip() for s in wf.get("applicable_scenarios", ()) if str(s).strip()
+            )
+            anti = "; ".join(
+                str(a).strip() for a in wf.get("anti_patterns", ()) if str(a).strip()
+            )
             detail_lines = [f"- `{wf['name']}` ({', '.join(flags)})"]
+            if desc and desc != cue:
+                detail_lines.append(f"  desc: {desc}")
             if cue:
                 detail_lines.append(f"  cue: {cue}")
             if scenarios:
@@ -2952,6 +3017,7 @@ class HermesService:
         user_message: str,
         catalog_summary: Sequence[Mapping[str, Any]],
         constraints: Sequence[str],
+        include_deprecated: bool | None = None,
     ) -> list[ChatMessage]:
         preamble = self._build_context_preamble(
             thread=thread,
@@ -3069,8 +3135,14 @@ class HermesService:
         orchestrator_active = (
             self._worker_orchestrator is not None or self.config.enable_worker_orchestration
         )
+        effective_include_deprecated = (
+            (not orchestrator_active) if include_deprecated is None else include_deprecated
+        )
         system_parts = [
-            _render_hermes_system_prompt(orchestrator_active=orchestrator_active),
+            _render_hermes_system_prompt(
+                orchestrator_active=orchestrator_active,
+                include_deprecated=effective_include_deprecated,
+            ),
             preamble,
         ]
         if dispatched_ledger:
@@ -3177,6 +3249,7 @@ class HermesService:
             user_message=clean_message,
             catalog_summary=catalog_summary,
             constraints=constraints,
+            include_deprecated=include_deprecated,
         )
         loop_result = _run_hermes_router_turn(
             provider=self.provider,

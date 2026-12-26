@@ -9,14 +9,17 @@ family: sdlc
 autonomy: gated
 cost_tier: very_high
 routing_cue: >-
-  Blueprint Tier 3 (read-only, ~3.8x cost): multi-perspective GoalSpec + competing-route R0-R3
-  RFC debate ONLY for high-uncertainty or contested structural tradeoffs; NEVER for small fixes.
+  Blueprint Tier 3 (plan/RFC debate only, zero code edits): multi-perspective GoalSpec +
+  competing-route R0-R3 architecture debate before locking one DesignSpec & TaskPlan for
+  broad/high-uncertainty new products or contested structural tradeoffs (多视角论证/方案辩论/
+  架构路线比选/高不确定性新产品RFC); contrasts with pstack_arena (design debate vs. multi-worktree code race).
 applicable_scenarios:
-  - high-uncertainty or ambiguous product scopes needing multi-perspective GoalSpec validation
-  - architecture RFCs and module design where competing structural routes carry distinct tradeoffs
+  - broad or high-uncertainty new product scopes needing multi-perspective GoalSpec validation (高不确定性新产品多视角需求对齐)
+  - contested architecture RFCs where mutually exclusive structural routes require R0-R3 debate before coding (架构路线辩论与取舍)
 anti_patterns:
-  - code implementation, patch writing, or runtime test execution
-  - small single-file repository fixes with obvious scope
+  - code implementation, patch writing, or multi-worktree code bake-offs (use full_sdlc_tdd, pstack_craft, or pstack_arena)
+  - small single-file repository fixes with obvious scope (use repo_fast_patch)
+  - straightforward blueprints where one clear architecture route suffices (use product_blueprint)
 stop_after: plan
 topology: tdd_first
 gate_policy:

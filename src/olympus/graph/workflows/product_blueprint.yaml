@@ -8,15 +8,16 @@ family: sdlc
 autonomy: gated
 cost_tier: medium
 routing_cue: >-
-  Blueprint Tier 2 (read-only, 1x baseline): standard Spec/Design/TaskPlan with zero code edits
-  when one straightforward architecture direction suffices.
+  Blueprint Tier 2 (plan/spec only, zero code edits, 1x baseline): standard GoalSpec,
+  DesignSpec, and TaskPlan for a new product, MVP, or multi-module roadmap when the user
+  wants a clear blueprint before coding (只要方案/蓝图/需求规格/架构规划/先不写代码).
 applicable_scenarios:
-  - architecture RFCs, technical blueprints, and multi-phase delivery roadmaps
+  - new product or broad feature blueprints, architecture RFCs, and multi-phase delivery roadmaps (新产品蓝图/技术方案/分期规划)
   - spec-and-plan-only alignment stopping after approved TaskPlan with zero code writes
 anti_patterns:
-  - code implementation, bug fixing, or runtime verification
-  - read-only forensic investigation of an existing defect
-  - small repository patches
+  - code implementation, bug fixing, or runtime verification (use full_sdlc_tdd, pstack_craft, or pstack_bugfix)
+  - read-only forensic investigation of an existing defect (use investigate)
+  - small repository patches (use repo_fast_patch)
 stop_after: plan
 topology: modular_product
 nodes:

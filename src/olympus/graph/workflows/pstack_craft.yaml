@@ -8,15 +8,17 @@ family: pstack
 autonomy: autonomous_hard_stops
 cost_tier: high
 routing_cue: >-
-  Brownfield multi-file feature, cross-boundary refactor, or module evolution in an existing repo.
+  Brownfield, well-scoped multi-file feature, cross-boundary refactor, or module evolution in
+  an existing repository with clear scope (已有代码库内范围清晰的多文件功能开发或重构); NOT for
+  0-to-1 greenfield products with unsettled specs (use full_sdlc_tdd instead).
 applicable_scenarios:
-  - brownfield multi-file feature with clear intent
+  - brownfield multi-file feature with clear intent in an existing codebase
   - cross-boundary refactor and caller migration
   - signature changes affecting multiple modules
 anti_patterns:
-  - vague greenfield product idea requiring upfront GoalSpec and DesignSpec alignment
-  - unknown-cause bug requiring failing reproduction before touching code
-  - trivial single-line known typo fix
+  - 0-to-1 greenfield product or vague new app idea requiring upfront GoalSpec and DesignSpec alignment (use full_sdlc_tdd or product_blueprint)
+  - unknown-cause bug requiring failing reproduction before touching code (use pstack_bugfix)
+  - trivial single-line known typo fix (use repo_fast_patch)
 stop_after: verify
 topology: evidence_first
 nodes:

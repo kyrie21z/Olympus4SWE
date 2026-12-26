@@ -240,7 +240,7 @@ def test_hermes_orchestrator_reads_skill_spawns_waits_and_promotes(tmp_path: Pat
         orch.shutdown()
 
 
-def test_hermes_escalation_cancels_active_workers_and_direct_agent_remains_compat(
+def test_hermes_escalation_cancels_active_workers_and_gates_direct_agent(
     tmp_path: Path,
 ) -> None:
     repo = tmp_path / "repo"
@@ -315,7 +315,51 @@ def test_hermes_escalation_cancels_active_workers_and_direct_agent_remains_compa
         assert len(workers) == 1
         assert workers[0].status == "cancelled"
 
-        # Legacy direct_agent explicit dispatch still works for backward compatibility
+        # Default orchestrator mode hides direct_agent (include_deprecated=False) and rejects it.
+        rejected_tool_outputs: list[str] = []
+
+        def _blocked_direct_llm(
+            messages: Sequence[ChatMessage], _tools: Sequence[ToolSpec]
+        ) -> LLMResponse:
+            if not any(m.role == "tool" for m in messages):
+                return LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc-legacy-blocked",
+                            name="dispatch_run",
+                            arguments={
+                                "workflow_name": "direct_agent",
+                                "title": "Legacy direct run",
+                                "raw_input": "Run one-off legacy task",
+                            },
+                        ),
+                    ),
+                    usage=UsageStats(input_tokens=10, output_tokens=10),
+                )
+            rejected_tool_outputs.append(messages[-1].content)
+            return LLMResponse(
+                content="direct_agent is deprecated in orchestrator mode.",
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            )
+
+        blocked_hermes = HermesService(
+            store=store,
+            provider=_ScriptedProvider(_blocked_direct_llm),
+            config=HermesConfig(workspace_root=repo, max_steps=4),
+            worker_orchestrator=orch,
+        )
+        blocked_res, _ = blocked_hermes.send_message("Try deprecated direct_agent")
+        assert blocked_res.dispatched_runs == []
+        assert len(rejected_tool_outputs) == 1
+        assert "deprecated" in rejected_tool_outputs[0].lower()
+        assert "spawn_worker" in rejected_tool_outputs[0]
+        assert "full_sdlc_tdd" in rejected_tool_outputs[0]
+        assert "Choose a specialized workflow from:" not in rejected_tool_outputs[0]
+        after_from = rejected_tool_outputs[0].split("from:", 1)[-1]
+        assert "direct_agent" not in after_from
+
+        # Explicit include_deprecated_workflows=True preserves opt-in backward compatibility.
         dispatched: list[str] = []
 
         def _legacy_llm(
@@ -346,7 +390,11 @@ def test_hermes_escalation_cancels_active_workers_and_direct_agent_remains_compa
         legacy_hermes = HermesService(
             store=store,
             provider=_ScriptedProvider(_legacy_llm),
-            config=HermesConfig(workspace_root=repo, max_steps=4),
+            config=HermesConfig(
+                workspace_root=repo,
+                max_steps=4,
+                include_deprecated_workflows=True,
+            ),
             worker_orchestrator=orch,
         )
         legacy_res, _ = legacy_hermes.send_message("Force legacy direct_agent")
@@ -513,3 +561,60 @@ def test_zeus_escalation_resume_bridge_preserves_orchestrator_tools(tmp_path: Pa
         "cancel_worker",
         "promote_worker_changes",
     }.issubset(seen_tools[0])
+
+
+def test_hermes_orchestrator_prompt_prioritizes_blueprints_before_builder(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo_with_skill(repo)
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=state_dir,
+        execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
+        driver_registry=DriverRegistry(
+            drivers={
+                "fake_ext": _FakeDriver(
+                    lambda _req, _cancelled: TurnOutcome(
+                        completed=True, stop_reason="done", final_content="ok", steps_taken=1
+                    )
+                )
+            }
+        ),
+    )
+
+    seen_spawn_desc: list[str] = []
+
+    def _llm(_messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        for tool in tools:
+            if tool.name == "spawn_worker":
+                seen_spawn_desc.append(tool.description)
+        return LLMResponse(
+            content="Ready.",
+            usage=UsageStats(input_tokens=10, output_tokens=10),
+        )
+
+    provider = _ScriptedProvider(_llm)
+    hermes = HermesService(
+        store=store,
+        provider=provider,
+        config=HermesConfig(workspace_root=repo, max_steps=4),
+        worker_orchestrator=orch,
+    )
+    try:
+        hermes.send_message("做一个类似小红书的面向 AI 工程师的 technical AI 社群产品")
+        sys_prompt = provider.seen_system_prompts[0]
+        assert "NEVER call `spawn_worker(worker_role=\"builder\")` directly" in sys_prompt
+        assert "TaskPlan" in sys_prompt
+        assert 'dispatch_run("full_sdlc_tdd")' in sys_prompt
+        assert 'dispatch_run("product_blueprint")' in sys_prompt
+        assert 'dispatch_run("deliberative_blueprint")' in sys_prompt
+        assert "optional preset plugins" not in sys_prompt.lower()
+        assert "best for smaller/cheaper models" not in sys_prompt.lower()
+        assert seen_spawn_desc
+        assert "blueprint/SDLC workflow first" in seen_spawn_desc[0]
+    finally:
+        orch.shutdown()

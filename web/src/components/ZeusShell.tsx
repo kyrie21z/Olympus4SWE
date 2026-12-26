@@ -1297,16 +1297,13 @@ export function ZeusShell({
             if (sentUserHistory.length === 0) return;
             const el = e.currentTarget;
             if (el.selectionStart !== el.selectionEnd) return;
-            const canEnterOrStep =
-              historyCursorRef.current !== null ||
-              el.value.length === 0 ||
-              isCaretOnFirstLine(el);
-            if (!canEnterOrStep) return;
+            if (el.value.length > 0 && !isCaretOnFirstLine(el)) return;
+            if (historyCursorRef.current === 0) return;
             e.preventDefault();
             if (historyCursorRef.current === null) {
               draftBeforeHistoryRef.current = draft;
               historyCursorRef.current = sentUserHistory.length - 1;
-            } else if (historyCursorRef.current > 0) {
+            } else {
               historyCursorRef.current -= 1;
             }
             setDraft(sentUserHistory[historyCursorRef.current]);

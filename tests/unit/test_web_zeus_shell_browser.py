@@ -1377,10 +1377,25 @@ def test_zeus_running_steer_queue_cancel_and_composer_shortcuts(
         expect(composer).to_have_value(multiline_draft)
 
         # 3b. Bare ArrowUp / ArrowDown recalls user history from first/last line and Esc restores.
+        #     Recalling a multiline history entry keeps ArrowUp moving caret to line 1 first
+        #     instead of hijacking or locking multiline editing.
         composer.fill("Unsent WIP draft")
         composer.press("ArrowUp")
         expect(composer).to_have_value("Second prompt")
         composer.press("ArrowUp")
+        expect(composer).to_have_value("Line 1\nLine 2")
+        # Caret starts on line 2 of the recalled multiline entry; ArrowUp moves to line 1.
+        composer.press("ArrowUp")
+        expect(composer).to_have_value("Line 1\nLine 2")
+        caret_line_1 = page.evaluate(
+            """() => {
+                const el = document.querySelector('#zeus-composer-input');
+                return !el.value.slice(0, el.selectionStart).includes('\\n');
+            }"""
+        )
+        assert caret_line_1 is True
+        # Move back to line 2 so ArrowDown steps forward through history.
+        composer.press("ArrowDown")
         expect(composer).to_have_value("Line 1\nLine 2")
         composer.press("ArrowDown")
         expect(composer).to_have_value("Second prompt")

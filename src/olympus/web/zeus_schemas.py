@@ -26,7 +26,9 @@ from olympus.core.global_contracts import (
 )
 
 ZeusThreadState = Literal["idle", "running", "awaiting_user"]
-ZeusTurnState = Literal["running", "completed", "failed"]
+ZeusTurnState = Literal["running", "completed", "failed", "cancelled"]
+ZeusSteerMode = Literal["steer", "queue"]
+ZeusSteerAction = Literal["steered", "soft_steered", "queued", "started"]
 NyxDocKind = Literal["profile", "handoff", "project", "lesson"]
 NyxSearchSource = Literal["memory", "transcripts"]
 NyxSearchMode = Literal["fts5", "grep", "vector"]
@@ -194,6 +196,17 @@ class ZeusTurnStatus(StrictModel):
     resolved_project_slug: str | None = None
     routing_source: str | None = None
     routing_reason: str | None = None
+    supports_steer: bool = False
+    cancel_requested: bool = False
+    steer_count: int = 0
+
+
+class ZeusQueuedMessageView(StrictModel):
+    queue_id: str
+    thread_id: str
+    message: str
+    mode: ZeusSteerMode
+    created_at: str
 
 
 class ZeusProjectView(StrictModel):
@@ -265,6 +278,7 @@ class ZeusThreadDetailResponse(StrictModel):
     escalations: list[EscalationView]
     digests: list[ZeusDigestView] = Field(default_factory=list)
     active_turn: ZeusTurnStatus | None = None
+    queued_messages: list[ZeusQueuedMessageView] = Field(default_factory=list)
 
 
 class SendZeusMessageRequest(StrictModel):
@@ -277,6 +291,32 @@ class SendZeusMessageRequest(StrictModel):
     router_provider: str | None = None
     router_model: str | None = None
     idle_distill_minutes: int | None = None
+
+
+class SteerZeusThreadRequest(StrictModel):
+    message: str
+    mode: ZeusSteerMode = "steer"
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    record_only: bool = False
+    target_project_slug: str | None = None
+    router_provider: str | None = None
+    router_model: str | None = None
+    idle_distill_minutes: int | None = None
+
+
+class ZeusSteerResponse(StrictModel):
+    ok: Literal[True] = True
+    action: ZeusSteerAction
+    turn: ZeusTurnStatus | None = None
+    queued_message: ZeusQueuedMessageView | None = None
+    message_id: str | None = None
+
+
+class CancelZeusTurnRequest(StrictModel):
+    reason: str | None = None
+    clear_queue: bool = False
 
 
 class ZeusTurnAcceptedResponse(StrictModel):
@@ -348,6 +388,7 @@ class ZeusStreamSnapshot(StrictModel):
     threads: list[ZeusThreadSummary]
     projects: list[ZeusProjectView]
     active_turns: list[ZeusTurnStatus]
+    queued_messages: list[ZeusQueuedMessageView] = Field(default_factory=list)
     pending_escalations: list[EscalationView]
     recent_digests: list[ZeusDigestView] = Field(default_factory=list)
     pending_escalation_count: int
@@ -489,6 +530,7 @@ class NyxOverridesResponse(StrictModel):
 
 
 __all__ = [
+    "CancelZeusTurnRequest",
     "CreateZeusThreadRequest",
     "EscalationListResponse",
     "EscalationOverrideResponse",
@@ -513,6 +555,7 @@ __all__ = [
     "OverrideEscalationRequest",
     "ResolveEscalationRequest",
     "SendZeusMessageRequest",
+    "SteerZeusThreadRequest",
     "SymmetricOptionView",
     "UpdateNyxProjectRequest",
     "UpdateProfileRequest",
@@ -533,8 +576,12 @@ __all__ = [
     "ZeusProjectMessagesResponse",
     "ZeusProjectResponse",
     "ZeusProjectView",
+    "ZeusQueuedMessageView",
     "ZeusRuntimeConfig",
     "ZeusRuntimeConfigResponse",
+    "ZeusSteerAction",
+    "ZeusSteerMode",
+    "ZeusSteerResponse",
     "ZeusStreamSnapshot",
     "ZeusThreadDetailResponse",
     "ZeusThreadListResponse",

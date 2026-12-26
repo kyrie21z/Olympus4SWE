@@ -15,6 +15,7 @@ import re
 import tempfile
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ from olympus.core.global_store import (
     ProjectNotFoundError,
 )
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
+from olympus.harness.driver import ActiveTurnHandle
 from olympus.memory.contracts import (
     DreamReport,
     LessonRecord,
@@ -57,9 +59,10 @@ from olympus.memory.vault import NyxVault
 from olympus.memory.verify import verify_vault
 from olympus.providers.factory import build_provider
 from olympus.providers.types import LLMProvider, MockLLMProvider
-from olympus.session.zeus import ZeusConfig, ZeusService
+from olympus.session.zeus import ZeusConfig, ZeusService, ZeusTurnCancelledError
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_schemas import (
+    CancelZeusTurnRequest,
     CreateZeusThreadRequest,
     EscalationListResponse,
     EscalationOverrideResponse,
@@ -80,6 +83,7 @@ from olympus.web.zeus_schemas import (
     OverrideEscalationRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
+    SteerZeusThreadRequest,
     SymmetricOptionView,
     UpdateNyxProjectRequest,
     UpdateProfileRequest,
@@ -100,8 +104,11 @@ from olympus.web.zeus_schemas import (
     ZeusProjectMessagesResponse,
     ZeusProjectResponse,
     ZeusProjectView,
+    ZeusQueuedMessageView,
     ZeusRuntimeConfig,
     ZeusRuntimeConfigResponse,
+    ZeusSteerMode,
+    ZeusSteerResponse,
     ZeusStreamSnapshot,
     ZeusThreadDetailResponse,
     ZeusThreadListResponse,
@@ -116,6 +123,33 @@ from olympus.web.zeus_schemas import (
 _ACTIVE_DELEGATION_STATUSES: frozenset[str] = frozenset(
     {"dispatched", "running", "awaiting_human", "paused"}
 )
+_CANCELLED_STOP_REASONS: frozenset[str] = frozenset({"cancelled", "pi_aborted"})
+
+
+@dataclass(frozen=True)
+class _QueuedTurnEntry:
+    queue_id: str
+    thread_id: str
+    message: str
+    mode: ZeusSteerMode
+    created_at: str
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    record_only: bool = False
+    target_project_slug: str | None = None
+    router_provider: str | None = None
+    router_model: str | None = None
+    idle_distill_minutes: int | None = None
+
+    def to_view(self) -> ZeusQueuedMessageView:
+        return ZeusQueuedMessageView(
+            queue_id=self.queue_id,
+            thread_id=self.thread_id,
+            message=self.message,
+            mode=self.mode,
+            created_at=self.created_at,
+        )
 _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
     {
         RunStatus.CREATED.value,
@@ -274,6 +308,10 @@ class ZeusWebBridge:
         self._escalation_locks: dict[str, threading.Lock] = {}
         self._turns: dict[str, ZeusTurnStatus] = {}
         self._active_turn_by_thread: dict[str, str] = {}
+        self._active_handle_by_thread: dict[str, tuple[str, ActiveTurnHandle]] = {}
+        self._cancel_events_by_turn: dict[str, threading.Event] = {}
+        self._cancel_reason_by_turn: dict[str, str] = {}
+        self._queued_by_thread: dict[str, list[_QueuedTurnEntry]] = {}
         self._distilling_threads: set[str] = set()
         self._version = 0
         self._worker_threads: set[threading.Thread] = set()
@@ -397,6 +435,7 @@ class ZeusWebBridge:
                 active_t = self._turns.get(active_tid) if active_tid else None
                 if (
                     (active_t is not None and active_t.status == "running")
+                    or bool(self._queued_by_thread.get(thread.thread_id))
                     or thread.thread_id in self._distilling_threads
                 ):
                     continue
@@ -723,6 +762,71 @@ class ZeusWebBridge:
                 return None
             return turn.model_copy(deep=True)
 
+    def _queued_views_for_thread(self, thread_id: str) -> list[ZeusQueuedMessageView]:
+        with self._lock:
+            entries = self._queued_by_thread.get(thread_id)
+            if not entries:
+                return []
+            return [entry.to_view() for entry in entries]
+
+    def _enqueue_locked(self, entry: _QueuedTurnEntry) -> None:
+        queue = self._queued_by_thread.setdefault(entry.thread_id, [])
+        if entry.mode == "steer":
+            insert_at = 0
+            while insert_at < len(queue) and queue[insert_at].mode == "steer":
+                insert_at += 1
+            queue.insert(insert_at, entry)
+        else:
+            queue.append(entry)
+
+    def _reserve_turn_locked(self, thread_id: str) -> tuple[ZeusTurnStatus, threading.Event]:
+        now_iso = utc_now().isoformat()
+        turn_id = new_id("zturn")
+        turn = ZeusTurnStatus(
+            turn_id=turn_id,
+            thread_id=thread_id,
+            status="running",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        cancel_event = threading.Event()
+        self._turns[turn_id] = turn
+        self._active_turn_by_thread[thread_id] = turn_id
+        self._cancel_events_by_turn[turn_id] = cancel_event
+        self._version += 1
+        return turn, cancel_event
+
+    def _maybe_derive_thread_title(
+        self, thread_id: str, existing_title: str, clean_message: str
+    ) -> None:
+        if existing_title.strip().lower() in _DEFAULT_THREAD_TITLES:
+            derived = _derive_thread_title(clean_message)
+            if derived.lower() not in _DEFAULT_THREAD_TITLES:
+                with contextlib.suppress(GlobalStoreError, ValueError):
+                    self._writable_store().update_zeus_thread_title(thread_id, derived)
+                    self._bump_version()
+
+    def _spawn_turn_worker(
+        self,
+        *,
+        turn_id: str,
+        entry: _QueuedTurnEntry,
+        cancel_event: threading.Event,
+    ) -> None:
+        worker = threading.Thread(
+            target=self._run_turn_worker,
+            kwargs={
+                "initial_turn_id": turn_id,
+                "initial_entry": entry,
+                "initial_cancel_event": cancel_event,
+            },
+            name=f"zeus-turn-{turn_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._worker_threads.add(worker)
+        worker.start()
+
     def _project_thread_summary(
         self,
         thread: ZeusThread,
@@ -857,6 +961,7 @@ class ZeusWebBridge:
             escalations=[self._project_escalation(e, slug_map) for e in escalations],
             digests=[self._project_digest(d) for d in digests],
             active_turn=self._active_turn_for_thread(thread_id),
+            queued_messages=self._queued_views_for_thread(thread_id),
         )
 
     def rename_thread(
@@ -896,6 +1001,11 @@ class ZeusWebBridge:
                         f"Zeus thread '{thread_id}' has an active turn ({existing_turn_id}); "
                         "wait for it to settle before handoff."
                     )
+            if self._queued_by_thread.get(thread_id):
+                raise ConcurrencyConflictError(
+                    f"Zeus thread '{thread_id}' has queued follow-up messages; "
+                    "wait for them to drain before handoff."
+                )
 
         messages = store.list_zeus_messages(thread_id)
         summary_text = (req.summary or "").strip()
@@ -950,14 +1060,20 @@ class ZeusWebBridge:
         if existing_thread is None:
             raise NotFoundError(f"Zeus thread '{thread_id}' not found")
 
-        now_iso = utc_now().isoformat()
-        turn_id = new_id("zturn")
-        turn = ZeusTurnStatus(
-            turn_id=turn_id,
+        entry = _QueuedTurnEntry(
+            queue_id=new_id("zqueue"),
             thread_id=thread_id,
-            status="running",
-            created_at=now_iso,
-            updated_at=now_iso,
+            message=clean_message,
+            mode="queue",
+            created_at=utc_now().isoformat(),
+            provider=req.provider,
+            model=req.model,
+            base_url=req.base_url,
+            record_only=req.record_only,
+            target_project_slug=req.target_project_slug,
+            router_provider=req.router_provider,
+            router_model=req.router_model,
+            idle_distill_minutes=req.idle_distill_minutes,
         )
         with self._lock:
             existing_turn_id = self._active_turn_by_thread.get(thread_id)
@@ -968,55 +1084,294 @@ class ZeusWebBridge:
                         f"Zeus thread '{thread_id}' already has an active turn "
                         f"({existing_turn_id})"
                     )
-            self._turns[turn_id] = turn
-            self._active_turn_by_thread[thread_id] = turn_id
-            self._version += 1
+            turn, cancel_event = self._reserve_turn_locked(thread_id)
+            turn_snap = turn.model_copy(deep=True)
 
-        if existing_thread.title.strip().lower() in _DEFAULT_THREAD_TITLES:
-            derived = _derive_thread_title(clean_message)
-            if derived.lower() not in _DEFAULT_THREAD_TITLES:
-                with contextlib.suppress(GlobalStoreError, ValueError):
-                    self._writable_store().update_zeus_thread_title(thread_id, derived)
-                    self._bump_version()
-
-        worker = threading.Thread(
-            target=self._run_turn_worker,
-            kwargs={
-                "turn_id": turn_id,
-                "thread_id": thread_id,
-                "message": clean_message,
-                "provider": req.provider,
-                "model": req.model,
-                "base_url": req.base_url,
-                "record_only": req.record_only,
-                "target_project_slug": req.target_project_slug,
-                "router_provider": req.router_provider,
-                "router_model": req.router_model,
-                "idle_distill_minutes": req.idle_distill_minutes,
-            },
-            name=f"zeus-turn-{turn_id}",
-            daemon=True,
+        self._maybe_derive_thread_title(thread_id, existing_thread.title, clean_message)
+        self._spawn_turn_worker(
+            turn_id=turn.turn_id,
+            entry=entry,
+            cancel_event=cancel_event,
         )
+        return ZeusTurnAcceptedResponse(turn=turn_snap)
+
+    def steer_thread(
+        self,
+        thread_id: str,
+        req: SteerZeusThreadRequest,
+    ) -> ZeusSteerResponse:
+        clean_message = req.message.strip()
+        if not clean_message:
+            raise ValueError("Zeus message must be non-empty")
+        store = self._readonly_store()
+        existing_thread = store.find_zeus_thread(thread_id)
+        if existing_thread is None:
+            raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+
+        entry = _QueuedTurnEntry(
+            queue_id=new_id("zqueue"),
+            thread_id=thread_id,
+            message=clean_message,
+            mode=req.mode,
+            created_at=utc_now().isoformat(),
+            provider=req.provider,
+            model=req.model,
+            base_url=req.base_url,
+            record_only=req.record_only,
+            target_project_slug=req.target_project_slug,
+            router_provider=req.router_provider,
+            router_model=req.router_model,
+            idle_distill_minutes=req.idle_distill_minutes,
+        )
+
+        candidate_handle: ActiveTurnHandle | None = None
+        existing_turn_id: str | None = None
+        started_turn: tuple[ZeusTurnStatus, threading.Event] | None = None
+
         with self._lock:
-            self._worker_threads.add(worker)
-        worker.start()
-        return ZeusTurnAcceptedResponse(turn=turn.model_copy(deep=True))
+            active_tid = self._active_turn_by_thread.get(thread_id)
+            active_turn = self._turns.get(active_tid) if active_tid is not None else None
+            if active_turn is None or active_turn.status != "running" or active_tid is None:
+                started_turn = self._reserve_turn_locked(thread_id)
+                started_snap = started_turn[0].model_copy(deep=True)
+            elif req.mode == "queue":
+                self._enqueue_locked(entry)
+                self._version += 1
+                return ZeusSteerResponse(
+                    action="queued",
+                    turn=active_turn.model_copy(deep=True),
+                    queued_message=entry.to_view(),
+                )
+            else:
+                existing_turn_id = active_tid
+                handle_pair = self._active_handle_by_thread.get(thread_id)
+                cancel_ev = self._cancel_events_by_turn.get(active_tid)
+                if (
+                    handle_pair is not None
+                    and handle_pair[0] == active_tid
+                    and (cancel_ev is None or not cancel_ev.is_set())
+                ):
+                    candidate_handle = handle_pair[1]
+
+        if started_turn is not None:
+            self._maybe_derive_thread_title(thread_id, existing_thread.title, clean_message)
+            self._spawn_turn_worker(
+                turn_id=started_turn[0].turn_id,
+                entry=entry,
+                cancel_event=started_turn[1],
+            )
+            return ZeusSteerResponse(action="started", turn=started_snap)
+
+        if candidate_handle is not None and existing_turn_id is not None:
+            supports = False
+            with contextlib.suppress(Exception):
+                supports = bool(candidate_handle.supports_steer)
+            if supports:
+                steered = False
+                with contextlib.suppress(Exception):
+                    steered = bool(candidate_handle.steer(clean_message, source="user_web"))
+                if steered:
+                    wstore = self._writable_store()
+                    latest_thread = wstore.get_zeus_thread(thread_id)
+                    with self._lock:
+                        cur = self._turns.get(existing_turn_id)
+                        proj_id = cur.resolved_project_id if cur is not None else None
+                        proj_slug = cur.resolved_project_slug if cur is not None else None
+                    steered_msg = wstore.append_zeus_message(
+                        thread_id=thread_id,
+                        role="user",
+                        content=clean_message,
+                        generation=latest_thread.generation,
+                        project_id=proj_id,
+                        project_slug=proj_slug,
+                    )
+                    with self._lock:
+                        cur = self._turns.get(existing_turn_id)
+                        if cur is not None:
+                            updated = cur.model_copy(
+                                update={
+                                    "steer_count": cur.steer_count + 1,
+                                    "updated_at": utc_now().isoformat(),
+                                }
+                            )
+                            self._turns[existing_turn_id] = updated
+                            turn_snap: ZeusTurnStatus | None = updated.model_copy(deep=True)
+                        else:
+                            turn_snap = None
+                        self._version += 1
+                    return ZeusSteerResponse(
+                        action="steered",
+                        turn=turn_snap,
+                        message_id=steered_msg.message_id,
+                    )
+
+        # Native steer unavailable or returned False: degrade gracefully to soft steer.
+        cancel_handle: ActiveTurnHandle | None = None
+        started_fallback: tuple[ZeusTurnStatus, threading.Event] | None = None
+        fallback_snap: ZeusTurnStatus | None = None
+
+        with self._lock:
+            active_tid = self._active_turn_by_thread.get(thread_id)
+            active_turn = self._turns.get(active_tid) if active_tid is not None else None
+            if active_turn is None or active_turn.status != "running" or active_tid is None:
+                started_fallback = self._reserve_turn_locked(thread_id)
+                fallback_snap = started_fallback[0].model_copy(deep=True)
+            else:
+                self._enqueue_locked(entry)
+                cancel_ev = self._cancel_events_by_turn.get(active_tid)
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                self._cancel_reason_by_turn[active_tid] = "soft_steer"
+                updated = active_turn.model_copy(
+                    update={
+                        "cancel_requested": True,
+                        "updated_at": utc_now().isoformat(),
+                    }
+                )
+                self._turns[active_tid] = updated
+                fallback_snap = updated.model_copy(deep=True)
+                handle_pair = self._active_handle_by_thread.get(thread_id)
+                if handle_pair is not None and handle_pair[0] == active_tid:
+                    cancel_handle = handle_pair[1]
+                self._version += 1
+
+        if started_fallback is not None:
+            self._maybe_derive_thread_title(thread_id, existing_thread.title, clean_message)
+            self._spawn_turn_worker(
+                turn_id=started_fallback[0].turn_id,
+                entry=entry,
+                cancel_event=started_fallback[1],
+            )
+            return ZeusSteerResponse(action="started", turn=fallback_snap)
+
+        if cancel_handle is not None:
+            with contextlib.suppress(Exception):
+                cancel_handle.cancel(reason="soft_steer")
+
+        return ZeusSteerResponse(
+            action="soft_steered",
+            turn=fallback_snap,
+            queued_message=entry.to_view(),
+        )
+
+    def cancel_turn(
+        self,
+        turn_id: str,
+        req: CancelZeusTurnRequest | None = None,
+    ) -> ZeusTurnStatusResponse:
+        reason = (
+            req.reason.strip()
+            if req is not None and req.reason is not None and req.reason.strip()
+            else "user_cancelled"
+        )
+        clear_queue = bool(req.clear_queue) if req is not None else False
+        cancel_handle: ActiveTurnHandle | None = None
+
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            if turn is None:
+                raise NotFoundError(f"Zeus turn '{turn_id}' not found")
+            if turn.status != "running":
+                if clear_queue and self._queued_by_thread.pop(turn.thread_id, []):
+                    self._version += 1
+                return ZeusTurnStatusResponse(turn=turn.model_copy(deep=True))
+
+            cancel_ev = self._cancel_events_by_turn.get(turn_id)
+            if cancel_ev is not None:
+                cancel_ev.set()
+            self._cancel_reason_by_turn[turn_id] = reason
+            updated = turn.model_copy(
+                update={
+                    "cancel_requested": True,
+                    "updated_at": utc_now().isoformat(),
+                }
+            )
+            self._turns[turn_id] = updated
+            if clear_queue:
+                self._queued_by_thread.pop(turn.thread_id, None)
+            handle_pair = self._active_handle_by_thread.get(turn.thread_id)
+            if handle_pair is not None and handle_pair[0] == turn_id:
+                cancel_handle = handle_pair[1]
+            self._version += 1
+            snapshot = updated.model_copy(deep=True)
+
+        if cancel_handle is not None:
+            with contextlib.suppress(Exception):
+                cancel_handle.cancel(reason=reason)
+
+        return ZeusTurnStatusResponse(turn=snapshot)
 
     def _run_turn_worker(
         self,
         *,
-        turn_id: str,
-        thread_id: str,
-        message: str,
-        provider: str | None,
-        model: str | None,
-        base_url: str | None,
-        record_only: bool,
-        target_project_slug: str | None = None,
-        router_provider: str | None = None,
-        router_model: str | None = None,
-        idle_distill_minutes: int | None = None,
+        initial_turn_id: str,
+        initial_entry: _QueuedTurnEntry,
+        initial_cancel_event: threading.Event,
     ) -> None:
+        thread_id = initial_entry.thread_id
+        turn_id = initial_turn_id
+        entry = initial_entry
+        cancel_event = initial_cancel_event
+        try:
+            while True:
+                update_fields = self._execute_single_turn(
+                    turn_id=turn_id,
+                    entry=entry,
+                    cancel_event=cancel_event,
+                )
+                with self._lock:
+                    cur = self._turns.get(turn_id)
+                    if cur is not None:
+                        self._turns[turn_id] = cur.model_copy(update=update_fields)
+                    handle_pair = self._active_handle_by_thread.get(thread_id)
+                    if handle_pair is not None and handle_pair[0] == turn_id:
+                        self._active_handle_by_thread.pop(thread_id, None)
+                    self._cancel_events_by_turn.pop(turn_id, None)
+                    self._cancel_reason_by_turn.pop(turn_id, None)
+
+                    queue = self._queued_by_thread.get(thread_id)
+                    if queue:
+                        next_entry = queue.pop(0)
+                        if not queue:
+                            self._queued_by_thread.pop(thread_id, None)
+                        next_turn, next_cancel = self._reserve_turn_locked(thread_id)
+                        turn_id = next_turn.turn_id
+                        entry = next_entry
+                        cancel_event = next_cancel
+                    else:
+                        if self._active_turn_by_thread.get(thread_id) == turn_id:
+                            self._active_turn_by_thread.pop(thread_id, None)
+                        self._version += 1
+                        break
+        finally:
+            with self._lock:
+                if self._active_turn_by_thread.get(thread_id) == turn_id:
+                    cur = self._turns.get(turn_id)
+                    if cur is not None and cur.status == "running":
+                        self._turns[turn_id] = cur.model_copy(
+                            update={
+                                "status": "failed",
+                                "updated_at": utc_now().isoformat(),
+                                "error": "Zeus worker terminated unexpectedly",
+                            }
+                        )
+                    self._active_turn_by_thread.pop(thread_id, None)
+                    self._version += 1
+                handle_pair = self._active_handle_by_thread.get(thread_id)
+                if handle_pair is not None and handle_pair[0] == turn_id:
+                    self._active_handle_by_thread.pop(thread_id, None)
+                self._cancel_events_by_turn.pop(turn_id, None)
+                self._cancel_reason_by_turn.pop(turn_id, None)
+                self._worker_threads.discard(threading.current_thread())
+
+    def _execute_single_turn(
+        self,
+        *,
+        turn_id: str,
+        entry: _QueuedTurnEntry,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any]:
+        thread_id = entry.thread_id
         before_esc_ids = {
             e.escalation_id
             for e in self._readonly_store().list_escalations(zeus_thread_id=thread_id)
@@ -1041,24 +1396,55 @@ class ZeusWebBridge:
                 )
                 self._version += 1
 
+        def _handle_turn_handle(handle: ActiveTurnHandle) -> None:
+            supports = False
+            with contextlib.suppress(Exception):
+                supports = bool(handle.supports_steer)
+            now_str = utc_now().isoformat()
+            should_cancel = False
+            cancel_reason = "cancelled"
+            with self._lock:
+                if self._active_turn_by_thread.get(thread_id) != turn_id:
+                    return
+                self._active_handle_by_thread[thread_id] = (turn_id, handle)
+                cur = self._turns.get(turn_id)
+                if cur is not None:
+                    self._turns[turn_id] = cur.model_copy(
+                        update={
+                            "supports_steer": supports,
+                            "updated_at": now_str,
+                        }
+                    )
+                should_cancel = cancel_event.is_set()
+                if should_cancel:
+                    cancel_reason = self._cancel_reason_by_turn.get(turn_id, "cancelled")
+                self._version += 1
+            if should_cancel:
+                with contextlib.suppress(Exception):
+                    handle.cancel(reason=cancel_reason)
+
         try:
             zeus = self._build_zeus_service(
-                provider=provider,
-                model=model,
-                base_url=base_url,
-                record_only=record_only,
+                provider=entry.provider,
+                model=entry.model,
+                base_url=entry.base_url,
+                record_only=entry.record_only,
                 control_plane=False,
-                router_provider_name=router_provider,
-                router_model=router_model,
-                idle_distill_minutes=idle_distill_minutes,
+                router_provider_name=entry.router_provider,
+                router_model=entry.router_model,
+                idle_distill_minutes=entry.idle_distill_minutes,
             )
             send_kwargs: dict[str, Any] = {"thread_id": thread_id}
             send_params = inspect.signature(zeus.send_message).parameters
             if "target_project_slug" in send_params:
-                send_kwargs["target_project_slug"] = target_project_slug
+                send_kwargs["target_project_slug"] = entry.target_project_slug
             if "on_project_bound" in send_params:
                 send_kwargs["on_project_bound"] = _handle_project_bound
-            result = zeus.send_message(message, **send_kwargs)
+            if "on_handle" in send_params:
+                send_kwargs["on_handle"] = _handle_turn_handle
+            if "cancel_event" in send_params:
+                send_kwargs["cancel_event"] = cancel_event
+            result = zeus.send_message(entry.message, **send_kwargs)
             delegation_ids = [d.delegation_id for d in result.delegations]
             delegation_id_set = set(delegation_ids)
             after_escs = self._readonly_store().list_escalations(zeus_thread_id=thread_id)
@@ -1067,43 +1453,41 @@ class ZeusWebBridge:
                 for e in after_escs
                 if e.escalation_id not in before_esc_ids or e.delegation_id in delegation_id_set
             ]
-            finished_at = utc_now().isoformat()
-            with self._lock:
-                cur = self._turns[turn_id]
-                self._turns[turn_id] = cur.model_copy(
-                    update={
-                        "status": "completed",
-                        "updated_at": finished_at,
-                        "assistant_message_id": result.assistant_message.message_id,
-                        "delegation_ids": delegation_ids,
-                        "escalation_ids": escalation_ids,
-                        "resolved_project_id": result.resolved_project_id,
-                        "resolved_project_slug": result.resolved_project_slug,
-                        "routing_source": result.routing_source,
-                        "routing_reason": result.routing_reason,
-                    }
-                )
-                if self._active_turn_by_thread.get(thread_id) == turn_id:
-                    self._active_turn_by_thread.pop(thread_id, None)
-                self._version += 1
+            was_cancelled = (
+                result.stop_reason in _CANCELLED_STOP_REASONS or cancel_event.is_set()
+            )
+            return {
+                "status": "cancelled" if was_cancelled else "completed",
+                "updated_at": utc_now().isoformat(),
+                "assistant_message_id": result.assistant_message.message_id,
+                "delegation_ids": delegation_ids,
+                "escalation_ids": escalation_ids,
+                "resolved_project_id": result.resolved_project_id,
+                "resolved_project_slug": result.resolved_project_slug,
+                "routing_source": result.routing_source,
+                "routing_reason": result.routing_reason,
+            }
+        except ZeusTurnCancelledError as exc:
+            return {
+                "status": "cancelled",
+                "updated_at": utc_now().isoformat(),
+                "resolved_project_id": exc.resolved_project_id,
+                "resolved_project_slug": exc.resolved_project_slug,
+                "routing_source": exc.routing_source,
+                "routing_reason": exc.routing_reason,
+            }
         except Exception as exc:  # noqa: BLE001 - never crash background server thread
-            failed_at = utc_now().isoformat()
+            if cancel_event.is_set():
+                return {
+                    "status": "cancelled",
+                    "updated_at": utc_now().isoformat(),
+                }
             err_msg = str(exc).strip() or exc.__class__.__name__
-            with self._lock:
-                cur = self._turns[turn_id]
-                self._turns[turn_id] = cur.model_copy(
-                    update={
-                        "status": "failed",
-                        "updated_at": failed_at,
-                        "error": err_msg,
-                    }
-                )
-                if self._active_turn_by_thread.get(thread_id) == turn_id:
-                    self._active_turn_by_thread.pop(thread_id, None)
-                self._version += 1
-        finally:
-            with self._lock:
-                self._worker_threads.discard(threading.current_thread())
+            return {
+                "status": "failed",
+                "updated_at": utc_now().isoformat(),
+                "error": err_msg,
+            }
 
     def get_turn_status(self, turn_id: str) -> ZeusTurnStatusResponse:
         with self._lock:
@@ -1222,6 +1606,7 @@ class ZeusWebBridge:
             active_t = self._turns.get(active_tid) if active_tid else None
             if (
                 (active_t is not None and active_t.status == "running")
+                or bool(self._queued_by_thread.get(thread_id))
                 or thread_id in self._distilling_threads
             ):
                 raise ConcurrencyConflictError(
@@ -1311,6 +1696,11 @@ class ZeusWebBridge:
                 for t in self._turns.values()
                 if t.status == "running"
             ]
+            queued_messages = [
+                entry.to_view()
+                for entries in self._queued_by_thread.values()
+                for entry in entries
+            ]
 
         running_delegation_count = sum(
             1 for d in delegations if d.status in _ACTIVE_DELEGATION_STATUSES
@@ -1334,6 +1724,7 @@ class ZeusWebBridge:
                 for p in projects
             ],
             active_turns=active_turns,
+            queued_messages=queued_messages,
             pending_escalations=[self._project_escalation(e, slug_map) for e in pending_escs],
             recent_digests=[self._project_digest(d) for d in recent_digests],
             pending_escalation_count=len(pending_escs),

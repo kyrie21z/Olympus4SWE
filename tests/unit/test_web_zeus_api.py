@@ -1124,3 +1124,426 @@ def test_zeus_project_qa_aliases_runtime_config_and_distill_api(tmp_path: Path) 
     assert swept_idle[0].generation == 1
     assert swept_idle[0].trigger == "idle_auto"
     assert len(client.get(f"/api/zeus/digests?thread_id={tid}").json()["digests"]) == 2
+
+
+def _wait_turn_any_terminal(
+    client: TestClient,
+    turn_id: str,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/zeus/turns/{turn_id}")
+        assert resp.status_code == 200
+        turn = resp.json()["turn"]
+        if turn["status"] in ("completed", "failed", "cancelled"):
+            return turn
+        time.sleep(0.02)
+    raise AssertionError(f"Turn {turn_id} did not finish within {timeout}s")
+
+
+def _wait_thread_idle(
+    client: TestClient,
+    thread_id: str,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        detail = client.get(f"/api/zeus/threads/{thread_id}").json()
+        if detail["active_turn"] is None and not detail["queued_messages"]:
+            return detail
+        time.sleep(0.02)
+    raise AssertionError(f"Thread {thread_id} did not settle to idle within {timeout}s")
+
+
+def test_zeus_native_steer_persists_user_message_and_increments_steer_count(
+    tmp_path: Path,
+) -> None:
+    from olympus.harness.driver import DriverTurnRequest, TurnOutcome
+
+    home = tmp_path / "olympus-home"
+    handle_ready = threading.Event()
+    release_turn = threading.Event()
+    steered_payloads: list[tuple[str, str]] = []
+
+    class _SteerableHandle:
+        @property
+        def supports_steer(self) -> bool:
+            return True
+
+        def steer(self, guidance: str, *, source: str) -> bool:
+            steered_payloads.append((guidance, source))
+            return True
+
+        def cancel(self, *, reason: str) -> None:
+            del reason
+            release_turn.set()
+
+    class _SteerableDriver:
+        name = "pi"
+
+        def run_turn(
+            self,
+            request: DriverTurnRequest,
+            *,
+            on_event: Any = None,
+            on_handle: Any = None,
+        ) -> TurnOutcome:
+            del on_event
+            if on_handle is not None:
+                on_handle(_SteerableHandle())
+            handle_ready.set()
+            release_turn.wait(timeout=5.0)
+            combined = ", ".join(g for g, _ in steered_payloads)
+            return TurnOutcome(
+                completed=True,
+                stop_reason="completed",
+                final_content=f"Handled '{request.user_prompt}' with steer [{combined}]",
+                steps_taken=2,
+                native_session_persisted=True,
+            )
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        svc = ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=kwargs["olympus_home"]),
+        )
+        svc._resolve_host_driver = lambda: (_SteerableDriver(), {})  # type: ignore[method-assign]
+        return svc
+
+    app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+    tid = client.post("/api/zeus/threads", json={"title": "Native Steer"}).json()["thread"][
+        "thread_id"
+    ]
+
+    first = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "Initial task"})
+    assert first.status_code == 200
+    turn_id = first.json()["turn"]["turn_id"]
+    assert handle_ready.wait(timeout=3.0)
+
+    # Active turn exposes supports_steer=True on detail + SSE snapshot.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        detail = client.get(f"/api/zeus/threads/{tid}").json()
+        if detail["active_turn"] and detail["active_turn"]["supports_steer"]:
+            break
+        time.sleep(0.02)
+    assert detail["active_turn"]["supports_steer"] is True
+    snap = app.zeus_bridge.build_stream_snapshot()
+    assert any(t.turn_id == turn_id and t.supports_steer for t in snap.active_turns)
+
+    # Native steer injects live, persists user message, and bumps steer_count.
+    steered = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "Focus on harness layer", "mode": "steer"},
+    )
+    assert steered.status_code == 200
+    steered_body = steered.json()
+    assert steered_body["action"] == "steered"
+    assert steered_body["message_id"] is not None
+    assert steered_body["turn"]["steer_count"] == 1
+    assert steered_payloads == [("Focus on harness layer", "user_web")]
+
+    release_turn.set()
+    done = _wait_turn_any_terminal(client, turn_id)
+    assert done["status"] == "completed"
+
+    final_detail = _wait_thread_idle(client, tid)
+    contents = [(m["role"], m["content"]) for m in final_detail["messages"]]
+    assert contents[0] == ("user", "Initial task")
+    assert contents[1] == ("user", "Focus on harness layer")
+    assert contents[2][0] == "assistant"
+    assert "Focus on harness layer" in contents[2][1]
+    marker = home / "zeus_sessions" / tid / "g0" / "pi" / ".session_ready"
+    assert marker.is_file()
+
+
+def test_zeus_soft_steer_fallback_cancels_clears_session_ready_and_continues(
+    tmp_path: Path,
+) -> None:
+    from olympus.harness.driver import DriverTurnRequest, TurnOutcome
+
+    home = tmp_path / "olympus-home"
+    turn1_ready = threading.Event()
+    turn1_cancel = threading.Event()
+    cancel_reasons: list[str] = []
+    seen_prompts: list[str] = []
+    call_count = 0
+
+    class _CancelOnlyHandle:
+        @property
+        def supports_steer(self) -> bool:
+            return False
+
+        def steer(self, guidance: str, *, source: str) -> bool:
+            del guidance, source
+            return False
+
+        def cancel(self, *, reason: str) -> None:
+            cancel_reasons.append(reason)
+            turn1_cancel.set()
+
+    class _CancelOnlyDriver:
+        name = "opencode"
+
+        def run_turn(
+            self,
+            request: DriverTurnRequest,
+            *,
+            on_event: Any = None,
+            on_handle: Any = None,
+        ) -> TurnOutcome:
+            nonlocal call_count
+            del on_event
+            call_count += 1
+            seen_prompts.append(request.user_prompt)
+            if call_count == 1:
+                if on_handle is not None:
+                    on_handle(_CancelOnlyHandle())
+                turn1_ready.set()
+                turn1_cancel.wait(timeout=5.0)
+                return TurnOutcome(
+                    completed=False,
+                    stop_reason="cancelled",
+                    final_content="",
+                    steps_taken=1,
+                    native_session_persisted=False,
+                )
+            return TurnOutcome(
+                completed=True,
+                stop_reason="completed",
+                final_content=f"Continued after soft steer ({call_count})",
+                steps_taken=1,
+                native_session_persisted=True,
+            )
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        svc = ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=kwargs["olympus_home"]),
+        )
+        svc._resolve_host_driver = lambda: (_CancelOnlyDriver(), {})  # type: ignore[method-assign]
+        return svc
+
+    _, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+    tid = client.post("/api/zeus/threads", json={"title": "Soft Steer"}).json()["thread"][
+        "thread_id"
+    ]
+
+    # Seed an existing .session_ready marker to verify cancel clears it before turn 2.
+    marker = home / "zeus_sessions" / tid / "g0" / "opencode" / ".session_ready"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f"{tid}-g0\n", encoding="utf-8")
+
+    first = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "Analyze repo A"})
+    assert first.status_code == 200
+    turn1_id = first.json()["turn"]["turn_id"]
+    assert turn1_ready.wait(timeout=3.0)
+
+    # Steer on supports_steer=False driver degrades to soft_steered.
+    steered = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "Switch to repo B instead", "mode": "steer"},
+    )
+    assert steered.status_code == 200
+    body = steered.json()
+    assert body["action"] == "soft_steered"
+    assert body["queued_message"]["mode"] == "steer"
+    assert body["queued_message"]["message"] == "Switch to repo B instead"
+
+    turn1 = _wait_turn_any_terminal(client, turn1_id)
+    assert turn1["status"] == "cancelled"
+    assert turn1["assistant_message_id"] is None
+    assert cancel_reasons == ["soft_steer"]
+
+    # Turn 2 drains automatically, receives full reconstructed history, and finishes cleanly.
+    final_detail = _wait_thread_idle(client, tid)
+    assert call_count == 2
+    assert "[USER]\nAnalyze repo A" in seen_prompts[1]
+    assert "Switch to repo B instead" in seen_prompts[1]
+
+    roles_and_contents = [(m["role"], m["content"]) for m in final_detail["messages"]]
+    assert roles_and_contents == [
+        ("user", "Analyze repo A"),
+        ("user", "Switch to repo B instead"),
+        ("assistant", "Continued after soft steer (2)"),
+    ]
+    assert marker.is_file()
+
+
+def test_zeus_queue_drains_after_failure_and_idle_steer_starts_turn(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release_first = threading.Event()
+    calls: list[str] = []
+
+    class _ScriptedZeus:
+        def __init__(self, olympus_home: Path) -> None:
+            self._svc = ZeusService(
+                provider=MockLLMProvider(
+                    responses=[
+                        LLMResponse(content="Reply idle", usage=UsageStats()),
+                        LLMResponse(content="Reply queued B", usage=UsageStats()),
+                        LLMResponse(content="Reply queued C", usage=UsageStats()),
+                    ]
+                ),
+                config=ZeusConfig(olympus_home=olympus_home),
+            )
+
+        def send_message(
+            self,
+            message: str,
+            *,
+            thread_id: str | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            del kwargs
+            calls.append(message)
+            if message == "failing turn 1":
+                started.set()
+                release_first.wait(timeout=5.0)
+                raise RuntimeError("transient backend failure")
+            return self._svc.send_message(message, thread_id=thread_id)
+
+    home = tmp_path / "olympus-home"
+    shared = _ScriptedZeus(home)
+    app, client = _make_client(
+        tmp_path,
+        olympus_home=home,
+        zeus_service_factory=lambda **_: shared,
+    )
+    tid = client.post("/api/zeus/threads", json={"title": "Queue Drain"}).json()["thread"][
+        "thread_id"
+    ]
+
+    # 1. Calling /steer on an idle thread starts a turn immediately (zero race drop).
+    idle_resp = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "idle start", "mode": "queue"},
+    )
+    assert idle_resp.status_code == 200
+    assert idle_resp.json()["action"] == "started"
+    _wait_turn_any_terminal(client, idle_resp.json()["turn"]["turn_id"])
+    _wait_thread_idle(client, tid)
+
+    # 2. Start a turn that will fail, enqueue two follow-ups while running, verify both drain.
+    failing = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "failing turn 1"})
+    assert failing.status_code == 200
+    failing_tid = failing.json()["turn"]["turn_id"]
+    assert started.wait(timeout=3.0)
+
+    q1 = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "queued follow-up 1", "mode": "queue"},
+    )
+    q2 = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "queued follow-up 2", "mode": "queue"},
+    )
+    assert q1.status_code == 200 and q1.json()["action"] == "queued"
+    assert q2.status_code == 200 and q2.json()["action"] == "queued"
+
+    detail_busy = client.get(f"/api/zeus/threads/{tid}").json()
+    assert [m["message"] for m in detail_busy["queued_messages"]] == [
+        "queued follow-up 1",
+        "queued follow-up 2",
+    ]
+    snap_busy = app.zeus_bridge.build_stream_snapshot()
+    assert [m.message for m in snap_busy.queued_messages] == [
+        "queued follow-up 1",
+        "queued follow-up 2",
+    ]
+
+    release_first.set()
+    failed_turn = _wait_turn_any_terminal(client, failing_tid)
+    assert failed_turn["status"] == "failed"
+
+    final_detail = _wait_thread_idle(client, tid)
+    assert calls == ["idle start", "failing turn 1", "queued follow-up 1", "queued follow-up 2"]
+    assistant_replies = [
+        m["content"] for m in final_detail["messages"] if m["role"] == "assistant"
+    ]
+    assert assistant_replies == ["Reply idle", "Reply queued B", "Reply queued C"]
+
+
+def test_zeus_cancel_turn_before_handle_idempotent_and_clear_queue(tmp_path: Path) -> None:
+    entered = threading.Event()
+    allow_publish = threading.Event()
+    cancelled_via_handle = threading.Event()
+
+    class _LateHandle:
+        @property
+        def supports_steer(self) -> bool:
+            return False
+
+        def steer(self, guidance: str, *, source: str) -> bool:
+            del guidance, source
+            return False
+
+        def cancel(self, *, reason: str) -> None:
+            del reason
+            cancelled_via_handle.set()
+
+    class _LateHandleZeus:
+        def send_message(
+            self,
+            message: str,
+            *,
+            thread_id: str | None = None,
+            on_handle: Any = None,
+            cancel_event: threading.Event | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            del message, thread_id, kwargs
+            entered.set()
+            allow_publish.wait(timeout=5.0)
+            if on_handle is not None:
+                on_handle(_LateHandle())
+            assert cancel_event is not None and cancel_event.is_set()
+            assert cancelled_via_handle.wait(timeout=2.0)
+            from olympus.session.zeus import ZeusTurnCancelledError
+
+            raise ZeusTurnCancelledError(stop_reason="cancelled")
+
+    _, client = _make_client(
+        tmp_path,
+        zeus_service_factory=lambda **_: _LateHandleZeus(),
+    )
+    assert client.post("/api/zeus/turns/zturn-missing/cancel").status_code == 404
+
+    tid = client.post("/api/zeus/threads", json={"title": "Cancel Race"}).json()["thread"][
+        "thread_id"
+    ]
+    started = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "slow work"})
+    turn_id = started.json()["turn"]["turn_id"]
+    assert entered.wait(timeout=3.0)
+
+    # Enqueue one follow-up, then cancel with clear_queue=True before handle is published.
+    queued = client.post(
+        f"/api/zeus/threads/{tid}/steer",
+        json={"message": "should be cleared", "mode": "queue"},
+    )
+    assert queued.status_code == 200
+
+    cancel_resp = client.post(
+        f"/api/zeus/turns/{turn_id}/cancel",
+        json={"reason": "user_stop", "clear_queue": True},
+    )
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.json()["turn"]["cancel_requested"] is True
+
+    allow_publish.set()
+    done = _wait_turn_any_terminal(client, turn_id)
+    assert done["status"] == "cancelled"
+
+    # Idempotent second cancel returns 200 with terminal cancelled status.
+    replay = client.post(f"/api/zeus/turns/{turn_id}/cancel")
+    assert replay.status_code == 200
+    assert replay.json()["turn"]["status"] == "cancelled"
+
+    settled = _wait_thread_idle(client, tid)
+    assert settled["queued_messages"] == []
+

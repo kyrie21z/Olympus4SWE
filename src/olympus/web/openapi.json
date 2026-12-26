@@ -935,6 +935,29 @@
         "title": "BudgetSummary",
         "type": "object"
       },
+      "CancelZeusTurnRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "clear_queue": {
+            "default": false,
+            "title": "Clear Queue",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "CancelZeusTurnRequest",
+        "type": "object"
+      },
       "CaptainPlan": {
         "additionalProperties": false,
         "properties": {
@@ -8553,6 +8576,111 @@
         "title": "StagePipelineItem",
         "type": "object"
       },
+      "SteerZeusThreadRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          },
+          "idle_distill_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Distill Minutes"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "mode": {
+            "default": "steer",
+            "enum": [
+              "steer",
+              "queue"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider"
+          },
+          "record_only": {
+            "default": false,
+            "title": "Record Only",
+            "type": "boolean"
+          },
+          "router_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Model"
+          },
+          "router_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Router Provider"
+          },
+          "target_project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Project Slug"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "SteerZeusThreadRequest",
+        "type": "object"
+      },
       "SubagentStep": {
         "additionalProperties": false,
         "properties": {
@@ -10883,6 +11011,44 @@
         "title": "ZeusProjectView",
         "type": "object"
       },
+      "ZeusQueuedMessageView": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "steer",
+              "queue"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "queue_id": {
+            "title": "Queue Id",
+            "type": "string"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "queue_id",
+          "thread_id",
+          "message",
+          "mode",
+          "created_at"
+        ],
+        "title": "ZeusQueuedMessageView",
+        "type": "object"
+      },
       "ZeusRuntimeConfig": {
         "additionalProperties": false,
         "properties": {
@@ -10943,6 +11109,63 @@
         "title": "ZeusRuntimeConfigResponse",
         "type": "object"
       },
+      "ZeusSteerResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "steered",
+              "soft_steered",
+              "queued",
+              "started"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "queued_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZeusQueuedMessageView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "turn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZeusTurnStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "ZeusSteerResponse",
+        "type": "object"
+      },
       "ZeusStreamSnapshot": {
         "additionalProperties": false,
         "properties": {
@@ -10975,6 +11198,13 @@
               "$ref": "#/components/schemas/ZeusProjectView"
             },
             "title": "Projects",
+            "type": "array"
+          },
+          "queued_messages": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusQueuedMessageView"
+            },
+            "title": "Queued Messages",
             "type": "array"
           },
           "recent_digests": {
@@ -11053,6 +11283,13 @@
             "default": true,
             "title": "Ok",
             "type": "boolean"
+          },
+          "queued_messages": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusQueuedMessageView"
+            },
+            "title": "Queued Messages",
+            "type": "array"
           },
           "thread": {
             "$ref": "#/components/schemas/ZeusThreadSummary"
@@ -11212,6 +11449,11 @@
             ],
             "title": "Assistant Message Id"
           },
+          "cancel_requested": {
+            "default": false,
+            "title": "Cancel Requested",
+            "type": "boolean"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -11289,10 +11531,21 @@
             "enum": [
               "running",
               "completed",
-              "failed"
+              "failed",
+              "cancelled"
             ],
             "title": "Status",
             "type": "string"
+          },
+          "steer_count": {
+            "default": 0,
+            "title": "Steer Count",
+            "type": "integer"
+          },
+          "supports_steer": {
+            "default": false,
+            "title": "Supports Steer",
+            "type": "boolean"
           },
           "thread_id": {
             "title": "Thread Id",
@@ -13993,6 +14246,75 @@
         "summary": "Send Zeus Message"
       }
     },
+    "/api/zeus/threads/{thread_id}/steer": {
+      "post": {
+        "operationId": "steer_zeus_thread_api_zeus_threads__thread_id__steer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SteerZeusThreadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusSteerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Steer Zeus Thread"
+      }
+    },
     "/api/zeus/turns/{turn_id}": {
       "get": {
         "operationId": "get_zeus_turn_api_zeus_turns__turn_id__get",
@@ -14040,6 +14362,82 @@
           }
         },
         "summary": "Get Zeus Turn"
+      }
+    },
+    "/api/zeus/turns/{turn_id}/cancel": {
+      "post": {
+        "operationId": "cancel_zeus_turn_api_zeus_turns__turn_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "title": "Turn Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CancelZeusTurnRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusTurnStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Cancel Zeus Turn"
       }
     },
     "/healthz": {

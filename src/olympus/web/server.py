@@ -78,6 +78,7 @@ from olympus.web.schemas import (
 )
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_schemas import (
+    CancelZeusTurnRequest,
     CreateZeusThreadRequest,
     EscalationListResponse,
     EscalationOverrideResponse,
@@ -92,6 +93,7 @@ from olympus.web.zeus_schemas import (
     OverrideEscalationRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
+    SteerZeusThreadRequest,
     UpdateNyxProjectRequest,
     UpdateProfileRequest,
     UpdateProjectAliasesRequest,
@@ -106,6 +108,7 @@ from olympus.web.zeus_schemas import (
     ZeusProjectMessagesResponse,
     ZeusProjectResponse,
     ZeusRuntimeConfigResponse,
+    ZeusSteerResponse,
     ZeusStreamSnapshot,
     ZeusThreadDetailResponse,
     ZeusThreadListResponse,
@@ -2285,6 +2288,17 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     ) -> ZeusTurnAcceptedResponse:
         return service.zeus_bridge.send_message(thread_id, payload)
 
+    @api.post(
+        "/api/zeus/threads/{thread_id}/steer",
+        response_model=ZeusSteerResponse,
+        responses=write_responses,
+    )
+    def steer_zeus_thread(
+        thread_id: str,
+        payload: SteerZeusThreadRequest,
+    ) -> ZeusSteerResponse:
+        return service.zeus_bridge.steer_thread(thread_id, payload)
+
     @api.get(
         "/api/zeus/turns/{turn_id}",
         response_model=ZeusTurnStatusResponse,
@@ -2292,6 +2306,17 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     )
     def get_zeus_turn(turn_id: str) -> ZeusTurnStatusResponse:
         return service.zeus_bridge.get_turn_status(turn_id)
+
+    @api.post(
+        "/api/zeus/turns/{turn_id}/cancel",
+        response_model=ZeusTurnStatusResponse,
+        responses=write_responses,
+    )
+    def cancel_zeus_turn(
+        turn_id: str,
+        payload: CancelZeusTurnRequest | None = None,
+    ) -> ZeusTurnStatusResponse:
+        return service.zeus_bridge.cancel_turn(turn_id, payload)
 
     @api.get(
         "/api/zeus/projects",

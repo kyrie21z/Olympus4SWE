@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import re
 import shlex
 import sqlite3
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -74,6 +76,7 @@ from olympus.core.host_exec_policy import redact_secrets as redact_host_secrets
 from olympus.core.provisioning_rules import ProvisioningValidationError
 from olympus.core.store import RunStore
 from olympus.harness.driver import (
+    ActiveTurnHandle,
     AgentDriver,
     DriverRegistry,
     DriverTurnRequest,
@@ -2485,6 +2488,60 @@ class ZeusToolkit:
         return res
 
 
+_CANCELLED_STOP_REASONS: frozenset[str] = frozenset({"cancelled", "pi_aborted"})
+
+
+class ZeusTurnCancelledError(RuntimeError):
+    """Raised when a Zeus turn is cancelled before producing a final assistant reply."""
+
+    def __init__(
+        self,
+        *,
+        stop_reason: str = "cancelled",
+        user_message: ZeusMessage | None = None,
+        resolved_project_id: str | None = None,
+        resolved_project_slug: str | None = None,
+        routing_source: str | None = None,
+        routing_reason: str | None = None,
+    ) -> None:
+        super().__init__(f"Zeus turn cancelled ({stop_reason})")
+        self.stop_reason = stop_reason
+        self.user_message = user_message
+        self.resolved_project_id = resolved_project_id
+        self.resolved_project_slug = resolved_project_slug
+        self.routing_source = routing_source
+        self.routing_reason = routing_reason
+
+
+class _ZeusLoopTurnHandle:
+    """Minimal ActiveTurnHandle for the direct-provider Zeus control-plane loop."""
+
+    def __init__(self, cancel_event: threading.Event) -> None:
+        self._cancel_event = cancel_event
+
+    @property
+    def supports_steer(self) -> bool:
+        return False
+
+    def steer(self, guidance: str, *, source: str) -> bool:
+        del guidance, source
+        return False
+
+    def cancel(self, *, reason: str) -> None:
+        del reason
+        self._cancel_event.set()
+
+
+def _driver_accepts_on_handle(driver: AgentDriver) -> bool:
+    try:
+        params = inspect.signature(driver.run_turn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "on_handle" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 @dataclass(frozen=True)
 class _ZeusLoopOutcome:
     final_content: str
@@ -2501,7 +2558,14 @@ def _run_zeus_turn_loop(
     initial_messages: Sequence[ChatMessage],
     max_steps: int,
     temperature: float,
+    on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> _ZeusLoopOutcome:
+    effective_cancel = cancel_event if cancel_event is not None else threading.Event()
+    if on_handle is not None:
+        with contextlib.suppress(Exception):
+            on_handle(_ZeusLoopTurnHandle(effective_cancel))
+
     messages: list[ChatMessage] = list(initial_messages)
     tools = toolkit.tool_specs()
     limit = max(1, max_steps)
@@ -2512,6 +2576,14 @@ def _run_zeus_turn_loop(
     synthesis_appended = False
 
     while provider_calls < limit:
+        if effective_cancel.is_set():
+            return _ZeusLoopOutcome(
+                final_content="",
+                steps_taken=provider_calls,
+                stop_reason="cancelled",
+                total_input_tokens=total_in,
+                total_output_tokens=total_out,
+            )
         synthesizing = provider_calls == limit - 1 and any(
             msg.role == "tool" for msg in messages
         )
@@ -2535,6 +2607,14 @@ def _run_zeus_turn_loop(
                 temperature=temperature,
             )
         except Exception as exc:  # noqa: BLE001 - preserve delegations and token accounting
+            if effective_cancel.is_set():
+                return _ZeusLoopOutcome(
+                    final_content="",
+                    steps_taken=provider_calls,
+                    stop_reason="cancelled",
+                    total_input_tokens=total_in,
+                    total_output_tokens=total_out,
+                )
             if not retried_timeout and _is_transient_timeout(exc) and provider_calls < limit:
                 retried_timeout = True
                 continue
@@ -2549,6 +2629,14 @@ def _run_zeus_turn_loop(
 
         total_in += resp.usage.input_tokens
         total_out += resp.usage.output_tokens
+        if effective_cancel.is_set():
+            return _ZeusLoopOutcome(
+                final_content="",
+                steps_taken=provider_calls,
+                stop_reason="cancelled",
+                total_input_tokens=total_in,
+                total_output_tokens=total_out,
+            )
         messages.append(
             ChatMessage(
                 role="assistant",
@@ -2578,6 +2666,14 @@ def _run_zeus_turn_loop(
                 total_output_tokens=total_out,
             )
         for tc in resp.tool_calls:
+            if effective_cancel.is_set():
+                return _ZeusLoopOutcome(
+                    final_content="",
+                    steps_taken=provider_calls,
+                    stop_reason="cancelled",
+                    total_input_tokens=total_in,
+                    total_output_tokens=total_out,
+                )
             output = toolkit.execute(tc.name, tc.arguments)
             messages.append(
                 ChatMessage(
@@ -3724,15 +3820,18 @@ class ZeusService:
         idx = 0
         while idx < len(raw_recent):
             cur = raw_recent[idx]
-            if (
-                cur.role == "user"
-                and idx + 1 < len(raw_recent)
-                and raw_recent[idx + 1].role == "assistant"
-            ):
-                turn_units.append([cur, raw_recent[idx + 1]])
-                idx += 2
+            if cur.role != "user":
+                idx += 1
                 continue
+            unit: list[ZeusMessage] = [cur]
             idx += 1
+            while idx < len(raw_recent) and raw_recent[idx].role == "user":
+                unit.append(raw_recent[idx])
+                idx += 1
+            if idx < len(raw_recent) and raw_recent[idx].role == "assistant":
+                unit.append(raw_recent[idx])
+                idx += 1
+            turn_units.append(unit)
 
         def _render(msg: ZeusMessage) -> ChatMessage:
             content = msg.content
@@ -3819,8 +3918,18 @@ class ZeusService:
         initial_messages: Sequence[ChatMessage],
         clean_message: str,
         initial_project: ProjectRecord | None,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> _ZeusLoopOutcome:
         """Execute a Zeus turn natively on an external AgentDriver with Olympus MCP attached."""
+        if cancel_event is not None and cancel_event.is_set():
+            return _ZeusLoopOutcome(
+                final_content="",
+                steps_taken=0,
+                stop_reason="cancelled",
+                total_input_tokens=0,
+                total_output_tokens=0,
+            )
         workspace_cwd = (
             Path(initial_project.root_path).resolve()
             if initial_project is not None and Path(initial_project.root_path).is_dir()
@@ -3913,9 +4022,28 @@ class ZeusService:
                 thinking_level=driver_opts.get("thinking_level"),
                 context_window=driver_opts.get("context_window"),
             )
+            def _publish_handle(handle: ActiveTurnHandle) -> None:
+                if on_handle is not None:
+                    with contextlib.suppress(Exception):
+                        on_handle(handle)
+                if cancel_event is not None and cancel_event.is_set():
+                    with contextlib.suppress(Exception):
+                        handle.cancel(reason="cancelled")
+
             try:
-                turn_outcome = driver.run_turn(request)
+                if _driver_accepts_on_handle(driver):
+                    turn_outcome = driver.run_turn(request, on_handle=_publish_handle)
+                else:
+                    turn_outcome = driver.run_turn(request)
             except Exception as exc:  # noqa: BLE001 - surface driver failure cleanly
+                if cancel_event is not None and cancel_event.is_set():
+                    return _ZeusLoopOutcome(
+                        final_content="",
+                        steps_taken=1,
+                        stop_reason="cancelled",
+                        total_input_tokens=0,
+                        total_output_tokens=0,
+                    )
                 return _ZeusLoopOutcome(
                     final_content="",
                     steps_taken=1,
@@ -3923,6 +4051,21 @@ class ZeusService:
                     total_input_tokens=0,
                     total_output_tokens=0,
                 )
+
+        is_cancelled = turn_outcome.stop_reason in _CANCELLED_STOP_REASONS or (
+            cancel_event is not None and cancel_event.is_set()
+        )
+        if is_cancelled:
+            if session_ready_marker is not None:
+                with contextlib.suppress(OSError):
+                    session_ready_marker.unlink(missing_ok=True)
+            return _ZeusLoopOutcome(
+                final_content=redact_host_secrets(turn_outcome.final_content),
+                steps_taken=max(1, turn_outcome.steps_taken),
+                stop_reason="cancelled",
+                total_input_tokens=turn_outcome.total_input_tokens,
+                total_output_tokens=turn_outcome.total_output_tokens,
+            )
 
         if (
             session_ready_marker is not None
@@ -3948,6 +4091,8 @@ class ZeusService:
         thread_id: str | None = None,
         target_project_slug: str | None = None,
         on_project_bound: ProjectBoundCallback | None = None,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ZeusTurnResult:
         """Process one conversational turn through Global Zeus and persist receipts."""
         clean_message = message.strip()
@@ -4028,6 +4173,8 @@ class ZeusService:
                 initial_messages=initial_messages,
                 clean_message=clean_message,
                 initial_project=initial_project,
+                on_handle=on_handle,
+                cancel_event=cancel_event,
             )
         else:
             outcome = _run_zeus_turn_loop(
@@ -4036,9 +4183,15 @@ class ZeusService:
                 initial_messages=initial_messages,
                 max_steps=self.config.max_steps,
                 temperature=self.config.temperature,
+                on_handle=on_handle,
+                cancel_event=cancel_event,
             )
-        reply_text = outcome.final_content.strip()
-        if not reply_text:
+        is_cancelled = outcome.stop_reason in _CANCELLED_STOP_REASONS or (
+            cancel_event is not None and cancel_event.is_set()
+        )
+        raw_reply_text = outcome.final_content.strip()
+        reply_text = raw_reply_text
+        if not reply_text and not is_cancelled:
             if toolkit.delegations:
                 latest = toolkit.delegations[-1]
                 reply_text = (
@@ -4046,6 +4199,11 @@ class ZeusService:
                 )
             else:
                 reply_text = f"Zeus stopped ({outcome.stop_reason}) without a response."
+        elif not reply_text and is_cancelled and toolkit.delegations:
+            latest = toolkit.delegations[-1]
+            reply_text = (
+                f"Recorded delegation {latest.delegation_id} ({latest.kind}, {latest.status})."
+            )
 
         # End-of-turn deterministic backfill: if project attribution was not yet bound (and not
         # explicitly marked global by bind_project_context) and all delegations point to one
@@ -4111,7 +4269,18 @@ class ZeusService:
                 ):
                     cards_to_append.append(format_symmetric_user_card(promoted))
         if cards_to_append:
-            reply_text = f"{reply_text}\n\n" + "\n\n".join(cards_to_append)
+            cards_block = "\n\n".join(cards_to_append)
+            reply_text = f"{reply_text}\n\n{cards_block}" if reply_text else cards_block
+
+        if is_cancelled and not reply_text.strip() and not toolkit.delegations:
+            raise ZeusTurnCancelledError(
+                stop_reason="cancelled",
+                user_message=user_msg,
+                resolved_project_id=final_project.project_id if final_project is not None else None,
+                resolved_project_slug=final_project.slug if final_project is not None else None,
+                routing_source=final_source,
+                routing_reason=final_reason,
+            )
 
         usage = {
             "input_tokens": outcome.total_input_tokens,
@@ -4609,6 +4778,7 @@ __all__ = [
     "ZeusScratchResult",
     "ZeusService",
     "ZeusToolkit",
+    "ZeusTurnCancelledError",
     "aggregate_delegation_status",
     "build_default_escalation_resume_bridge",
     "build_default_project_hermes_bridge",

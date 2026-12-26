@@ -17,6 +17,7 @@ import inspect
 import json
 import re
 import shlex
+import shutil
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -4056,9 +4057,8 @@ class ZeusService:
             cancel_event is not None and cancel_event.is_set()
         )
         if is_cancelled:
-            if session_ready_marker is not None:
-                with contextlib.suppress(OSError):
-                    session_ready_marker.unlink(missing_ok=True)
+            if session_dir is not None:
+                shutil.rmtree(session_dir, ignore_errors=True)
             return _ZeusLoopOutcome(
                 final_content=redact_host_secrets(turn_outcome.final_content),
                 steps_taken=max(1, turn_outcome.steps_taken),

@@ -1398,6 +1398,7 @@ def test_zeus_running_steer_queue_cancel_and_composer_shortcuts(
             "Echo: Queued follow-up after interrupt", timeout=10_000
         )
         expect(page.locator("#zeus-queued-list")).to_have_count(0)
+        expect(page.locator("#zeus-cancelled-banner")).to_have_count(0)
 
         # 5. Running turn (supports_steer=True): Live steer injects into active turn without abort.
         composer.fill("LONG_NATIVE_TURN")

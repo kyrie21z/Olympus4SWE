@@ -483,24 +483,38 @@ export function ZeusShell({
           return;
         }
         const prevTurn = trackedTurnRef.current;
+        const tailMsg = activeDetail.messages[activeDetail.messages.length - 1];
+        const isSupersededByCompletedTurn = (turn: ZeusTurnStatus) =>
+          Boolean(
+            tailMsg &&
+              tailMsg.role === "assistant" &&
+              tailMsg.message_id !== turn.assistant_message_id &&
+              tailMsg.created_at.localeCompare(turn.created_at) >= 0,
+          );
         if (prevTurn && prevTurn.thread_id === checkId) {
-          if (prevTurn.status === "failed") {
+          if (prevTurn.status === "failed" && !isSupersededByCompletedTurn(prevTurn)) {
             restoreDraftIfUnpersisted(checkId, activeDetail.messages);
             return;
           }
-          if (prevTurn.status === "cancelled") {
+          if (prevTurn.status === "cancelled" && !isSupersededByCompletedTurn(prevTurn)) {
             return;
           }
           if (prevTurn.status === "running") {
             try {
               const turnRes = await getZeusTurn(prevTurn.turn_id);
               if (seq !== loadSeqRef.current) return;
-              if (turnRes.turn.status === "failed") {
+              if (
+                turnRes.turn.status === "failed" &&
+                !isSupersededByCompletedTurn(turnRes.turn)
+              ) {
                 setTrackedTurn(turnRes.turn);
                 restoreDraftIfUnpersisted(checkId, activeDetail.messages);
                 return;
               }
-              if (turnRes.turn.status === "cancelled") {
+              if (
+                turnRes.turn.status === "cancelled" &&
+                !isSupersededByCompletedTurn(turnRes.turn)
+              ) {
                 setTrackedTurn(turnRes.turn);
                 return;
               }
@@ -657,8 +671,8 @@ export function ZeusShell({
 
   const queuedForThread: ZeusQueuedMessageView[] = useMemo(() => {
     if (!targetThreadId) return [];
-    if (sse && snapshot) {
-      return (snapshot.queued_messages ?? []).filter(
+    if (sse && Array.isArray(snapshot?.queued_messages)) {
+      return snapshot.queued_messages.filter(
         (item) => item.thread_id === targetThreadId,
       );
     }

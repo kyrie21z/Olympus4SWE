@@ -1332,10 +1332,14 @@ def test_zeus_soft_steer_fallback_cancels_clears_session_ready_and_continues(
         "thread_id"
     ]
 
-    # Seed an existing .session_ready marker to verify cancel clears it before turn 2.
-    marker = home / "zeus_sessions" / tid / "g0" / "opencode" / ".session_ready"
-    marker.parent.mkdir(parents=True, exist_ok=True)
+    # Seed an existing session_dir (.session_ready + native session_id.txt) to verify cancel
+    # wipes the stale native session directory before turn 2 reconstructs history.
+    session_dir = home / "zeus_sessions" / tid / "g0" / "opencode"
+    marker = session_dir / ".session_ready"
+    stale_native = session_dir / "session_id.txt"
+    session_dir.mkdir(parents=True, exist_ok=True)
     marker.write_text(f"{tid}-g0\n", encoding="utf-8")
+    stale_native.write_text("ses_stale_123\n", encoding="utf-8")
 
     first = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "Analyze repo A"})
     assert first.status_code == 200
@@ -1361,6 +1365,7 @@ def test_zeus_soft_steer_fallback_cancels_clears_session_ready_and_continues(
     # Turn 2 drains automatically, receives full reconstructed history, and finishes cleanly.
     final_detail = _wait_thread_idle(client, tid)
     assert call_count == 2
+    assert not stale_native.exists()
     assert "[USER]\nAnalyze repo A" in seen_prompts[1]
     assert "Switch to repo B instead" in seen_prompts[1]
 

@@ -1155,20 +1155,30 @@ def _hermes_progress_summary(
     raw_steps = payload.get("steps_taken")
     steps = int(raw_steps) if isinstance(raw_steps, int) and raw_steps > 0 else 0
     step_suffix = f"（{steps} 步）" if steps > 0 else ""
+    raw_err = payload.get("error_message")
+    err_reason = _scrub_worker_text(str(raw_err), max_chars=80) if isinstance(raw_err, str) else ""
     if kind == "hermes.worker_spawned":
         return f"{label} 运行中"
     if kind == "hermes.worker_completed":
         return f"{label} 已完成{step_suffix}"
     if kind == "hermes.worker_failed":
-        return f"{label} 失败{step_suffix}"
+        return f"{label} 失败{step_suffix}" + (f" · {err_reason}" if err_reason else "")
     if kind == "hermes.worker_timed_out":
-        return f"{label} 超时{step_suffix}"
+        return f"{label} 超时{step_suffix}" + (f" · {err_reason}" if err_reason else "")
     if kind == "hermes.worker_cancelled":
-        return f"{label} 已取消"
+        return f"{label} 已取消（{err_reason}）" if err_reason else f"{label} 已取消"
     if kind == "hermes.worker_promoted":
         return f"{label} 变更已合入"
     if kind == "hermes.worker_promotion_rejected":
         return f"{label} 合入被拦截"
+    if (
+        kind == "run.status_changed"
+        and payload.get("to") == "paused"
+        and isinstance(payload.get("reason"), str)
+        and payload["reason"].strip()
+    ):
+        pause_reason = _scrub_worker_text(payload["reason"], max_chars=80)
+        return f"编排已中断（{pause_reason}）"
     return None
 
 

@@ -488,16 +488,16 @@ class WorkerOrchestrator:
         worker_id: str,
         worker_role: str,
     ) -> None:
-        """Advance a newly created backing run to RUNNING on worker spawn.
+        """Advance a newly created or paused backing run to RUNNING on worker spawn.
 
-        Terminal or non-CREATED statuses are left untouched.
+        Terminal or other non-resumable statuses are left untouched.
         """
         for _ in range(2):
             try:
                 snap = self.store.get_run(run_id)
             except NotFoundError:
                 return
-            if snap["status"] != RunStatus.CREATED:
+            if snap["status"] not in (RunStatus.CREATED, RunStatus.PAUSED):
                 return
             try:
                 self.store.set_run_status(
@@ -512,6 +512,30 @@ class WorkerOrchestrator:
             except ConcurrencyConflictError:
                 continue
             except Exception:  # noqa: BLE001 - never fail worker spawn on non-fatal status transition
+                return
+
+    def _mark_backing_run_paused(self, run_id: str, *, reason: str) -> None:
+        """Pause a RUNNING backing run when active workers are interrupted by shutdown."""
+        for _ in range(2):
+            try:
+                snap = self.store.get_run(run_id)
+            except NotFoundError:
+                return
+            if snap["status"] != RunStatus.RUNNING:
+                return
+            try:
+                self.store.set_run_status(
+                    run_id,
+                    RunStatus.PAUSED,
+                    expected_revision=int(snap["state_revision"]),
+                    actor="hermes",
+                    stage="hermes_orchestrator",
+                    detail={"reason": _sanitize_worker_action(reason, max_chars=120)},
+                )
+                return
+            except ConcurrencyConflictError:
+                continue
+            except Exception:  # noqa: BLE001 - shutdown must never raise on status persistence
                 return
 
     def _driver_registry_for(self, run_id: str) -> DriverRegistry:
@@ -2396,6 +2420,7 @@ class WorkerOrchestrator:
 
     def shutdown(self, *, wait: bool = True) -> None:
         handles_to_cancel: list[tuple[ActiveTurnHandle, str]] = []
+        affected_runs: dict[str, str] = {}
         with self._lock:
             self._closed = True
             active_copy = list(self._active.values())
@@ -2403,6 +2428,7 @@ class WorkerOrchestrator:
                 live.cancel_requested = True
                 if not live.cancel_reason:
                     live.cancel_reason = "WorkerOrchestrator shutting down"
+                affected_runs.setdefault(live.run_id, live.cancel_reason)
                 if live.timer is not None:
                     live.timer.cancel()
                 if live.handle is not None:
@@ -2411,3 +2437,5 @@ class WorkerOrchestrator:
             with suppress(Exception):
                 handle.cancel(reason=reason)
         self._pool.shutdown(wait=wait, cancel_futures=not wait)
+        for run_id, reason in affected_runs.items():
+            self._mark_backing_run_paused(run_id, reason=reason)

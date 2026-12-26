@@ -41,8 +41,12 @@ def _init_git_repo(repo: Path) -> None:
 
 
 class _DummyHandle:
+    def __init__(self, cancelled: threading.Event | None = None) -> None:
+        self._cancelled = cancelled
+
     def cancel(self, reason: str = "") -> None:  # noqa: ARG002
-        return None
+        if self._cancelled is not None:
+            self._cancelled.set()
 
 
 class _EventEmittingDriver:
@@ -58,9 +62,13 @@ class _EventEmittingDriver:
         on_event: DriverEvent | None = None,
         on_handle: Any = None,
     ) -> TurnOutcome:
+        cancelled = threading.Event()
         if on_handle is not None:
-            on_handle(_DummyHandle())
-        return self._runner(request, on_event)
+            on_handle(_DummyHandle(cancelled))
+        try:
+            return self._runner(request, on_event, cancelled)
+        except TypeError:
+            return self._runner(request, on_event)
 
 
 def _make_orchestrator(
@@ -398,3 +406,97 @@ def test_streaming_text_delta_accumulates_lines_and_redacts_split_token_secrets(
         proceed_to_summary.set()
         orch.shutdown()
 
+
+def test_shutdown_pauses_backing_run_and_surfaces_cancelled_reason_in_projection(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+
+    def _blocking_run(
+        _req: DriverTurnRequest,
+        _on_event: DriverEvent | None,
+        cancelled: threading.Event,
+    ) -> TurnOutcome:
+        started.set()
+        cancelled.wait(timeout=5.0)
+        return TurnOutcome(
+            completed=False,
+            stop_reason="cancelled",
+            final_content="",
+            steps_taken=1,
+        )
+
+    repo, store, orch = _make_orchestrator(tmp_path, _EventEmittingDriver(_blocking_run))
+    worker = orch.spawn_worker(
+        thread_id="hermes-shutdown",
+        spec=WorkerSpec(
+            title="Long running build",
+            prompt="Run long build",
+            worker_role="builder",
+            read_only=True,
+            workspace_isolation="shared",
+        ),
+    )
+    assert started.wait(timeout=5.0)
+    assert store.get_run(worker.run_id)["status"] == RunStatus.RUNNING
+
+    orch.shutdown(wait=True)
+
+    stored = store.get_hermes_worker(worker.worker_id)
+    assert stored is not None
+    assert stored.status == "cancelled"
+    assert stored.error_message == "WorkerOrchestrator shutting down"
+    assert store.get_run(worker.run_id)["status"] == RunStatus.PAUSED
+
+    projection = build_run_projection(store, repo, worker.run_id)
+    assert projection["status"] == "paused"
+    assert projection["recent_progress"] is not None
+    assert "WorkerOrchestrator shutting down" in (
+        projection["recent_progress"].get("summary") or ""
+    )
+
+    # A subsequent orchestrator resuming the same backing run transitions PAUSED -> RUNNING.
+    resumed_orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
+        driver_registry=DriverRegistry(
+            drivers={
+                "fake_ext": _EventEmittingDriver(
+                    lambda _req, _ev: TurnOutcome(
+                        completed=True,
+                        stop_reason="completed",
+                        final_content="ok",
+                        steps_taken=1,
+                    )
+                )
+            }
+        ),
+        config=WorkerOrchestratorConfig(
+            budget_policy=BudgetPolicy(max_llm_calls=10),
+            enable_holdout_isolation=False,
+            use_bwrap_probe=False,
+        ),
+    )
+    try:
+        resumed_worker = resumed_orch.spawn_worker(
+            thread_id="hermes-shutdown",
+            spec=WorkerSpec(
+                title="Resume build",
+                prompt="Resume build",
+                worker_role="builder",
+                read_only=True,
+                workspace_isolation="shared",
+            ),
+        )
+        assert resumed_worker.run_id == worker.run_id
+        assert store.get_run(worker.run_id)["status"] == RunStatus.RUNNING
+        resumed_orch.check_workers(
+            thread_id="hermes-shutdown",
+            worker_ids=[resumed_worker.worker_id],
+            wait=True,
+            wait_for="all",
+        )
+    finally:
+        resumed_orch.shutdown()

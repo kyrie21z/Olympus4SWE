@@ -22,6 +22,14 @@ function hermesEventSummary(type: string | undefined, p: Record<string, unknown>
   if (title) parts.push(title);
   const diffStat = publicEvidenceSummary(p.diff_stat);
   if (diffStat) parts.push(diffStat);
+  if (
+    type === "hermes.worker_cancelled" ||
+    type === "hermes.worker_failed" ||
+    type === "hermes.worker_timed_out"
+  ) {
+    const err = publicEvidenceSummary(p.error_message);
+    if (err) parts.push(err);
+  }
   return parts.length ? parts.join(" · ") : undefined;
 }
 const routine = new Map([

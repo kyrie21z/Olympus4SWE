@@ -339,8 +339,25 @@ export function currentStage(projection: RunProjection): CurrentStage {
   const node = workflow.current_node || workflow.paused?.node || workflow.failed_node;
   if (!node && projection.workflow_name === "hermes_orchestrator") {
     const workers = projection.hermes_workers ?? [];
-    if (workers.some((worker) => worker.status === "running")) {
+    if (workers.some((worker) => worker.status === "running" || worker.status === "queued")) {
       return { key: "hermes_orchestrator", label: tr("Hermes 编排执行中") };
+    }
+    const latest = workers[0];
+    if (latest?.status === "cancelled") {
+      return {
+        key: "hermes_orchestrator",
+        label: latest.stop_reason
+          ? tr("Hermes 编排已中断（已取消 · {reason}）", { reason: latest.stop_reason })
+          : tr("Hermes 编排已中断（已取消）"),
+      };
+    }
+    if (latest?.status === "failed" || latest?.status === "timed_out") {
+      return {
+        key: "hermes_orchestrator",
+        label: latest.stop_reason
+          ? tr("Hermes 编排已中断（失败 · {reason}）", { reason: latest.stop_reason })
+          : tr("Hermes 编排已中断（执行失败）"),
+      };
     }
     if (workers.length > 0 || projection.status === "running") {
       return { key: "hermes_orchestrator", label: tr("Hermes 自由编排") };

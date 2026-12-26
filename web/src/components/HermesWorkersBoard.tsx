@@ -37,7 +37,7 @@ function workerTone(status: string, stale: boolean): "live" | "ok" | "bad" | "wa
   if (status === "running") return stale ? "warn" : "live";
   if (status === "completed") return "ok";
   if (status === "failed" || status === "timed_out") return "bad";
-  if (status === "queued") return "warn";
+  if (status === "queued" || status === "cancelled") return "warn";
   return "muted";
 }
 
@@ -320,6 +320,11 @@ export function HermesWorkersBoard({ projection }: { projection: RunProjection }
   const runningCount = workers.filter((w) => w.status === "running" || w.status === "queued").length;
   const completedCount = workers.filter((w) => w.status === "completed").length;
   const failedCount = workers.filter((w) => w.status === "failed" || w.status === "timed_out").length;
+  const cancelledCount = workers.filter((w) => w.status === "cancelled").length;
+  const latestInterrupted =
+    runningCount === 0
+      ? workers.find((w) => w.status === "cancelled" || w.status === "failed" || w.status === "timed_out")
+      : undefined;
 
   return (
     <div
@@ -346,6 +351,11 @@ export function HermesWorkersBoard({ projection }: { projection: RunProjection }
               {t("已完成 {count}", { count: completedCount })}
             </span>
           ) : null}
+          {cancelledCount > 0 ? (
+            <span className="wf-hermes-count" data-tone="warn">
+              {t("已取消 {count}", { count: cancelledCount })}
+            </span>
+          ) : null}
           {failedCount > 0 ? (
             <span className="wf-hermes-count" data-tone="bad">
               {t("失败 {count}", { count: failedCount })}
@@ -356,6 +366,25 @@ export function HermesWorkersBoard({ projection }: { projection: RunProjection }
           </span>
         </div>
       </header>
+
+      {latestInterrupted ? (
+        <div
+          className="wf-hermes-alert"
+          role="alert"
+          data-tone={latestInterrupted.status === "cancelled" ? "warn" : "bad"}
+        >
+          <strong>
+            {latestInterrupted.status === "cancelled"
+              ? t("⚠ 执行已中断（已取消） · {role}", { role: latestInterrupted.role })
+              : latestInterrupted.status === "timed_out"
+                ? t("✕ 执行已中断（超时） · {role}", { role: latestInterrupted.role })
+                : t("✕ 执行已中断（失败） · {role}", { role: latestInterrupted.role })}
+          </strong>
+          <span>
+            {latestInterrupted.stop_reason || t("后台无活跃 Worker，请展开对应卡片查看详情或重新派发。")}
+          </span>
+        </div>
+      ) : null}
 
       {workers.length === 0 ? (
         <p className="wf-empty-notice" role="status">

@@ -250,7 +250,13 @@ export const EN: Record<string, string> = {
     "Hermes orchestrator is ready and waiting for the first worker…",
   "运行中 {count}": "Running {count}",
   "已完成 {count}": "Completed {count}",
+  "已取消 {count}": "Cancelled {count}",
   "失败 {count}": "Failed {count}",
+  "⚠ 执行已中断（已取消） · {role}": "⚠ Execution interrupted (cancelled) · {role}",
+  "✕ 执行已中断（超时） · {role}": "✕ Execution interrupted (timed out) · {role}",
+  "✕ 执行已中断（失败） · {role}": "✕ Execution interrupted (failed) · {role}",
+  "后台无活跃 Worker，请展开对应卡片查看详情或重新派发。":
+    "No active workers remain — expand the card for details or dispatch a new worker.",
   "共 {count} 个 Worker": "{count} workers total",
   "{count} 步": "{count} steps",
   "{n}s 前": "{n}s ago",

@@ -320,3 +320,88 @@ def test_hermes_orchestrator_live_board_drilldown_and_key_events(hermes_server, 
     expect(collab_view).to_contain_text("wrk-builder-1")
 
     page.close()
+
+
+def test_hermes_cancelled_worker_shows_interruption_banner_and_key_event(
+    tmp_path: Path, browser
+) -> None:
+    repo = tmp_path / "rednode-cancel"
+    repo.mkdir()
+    store = RunStore(tmp_path / "olympus.db")
+    run_id = "orch-hermes-cancel-001"
+    store.create_run(
+        title="Hermes orchestration (hermes-cancel)",
+        mode=RunMode.EXECUTION,
+        run_id=run_id,
+        workflow_name="hermes_orchestrator",
+        workspace_root=str(repo),
+    )
+    store.set_run_status(run_id, RunStatus.RUNNING, actor="hermes", stage="hermes_orchestrator")
+    now = utc_now()
+    store.create_hermes_worker(
+        WorkerRecord(
+            worker_id="wrk-builder-cancel",
+            thread_id="hermes-cancel",
+            run_id=run_id,
+            title="Build RedNode service",
+            worker_role="builder",
+            status="cancelled",
+            driver_name="pi",
+            model="gemini-4-neon",
+            steps_taken=3,
+            error_message="WorkerOrchestrator shutting down",
+            created_at=now - timedelta(minutes=2),
+            updated_at=now - timedelta(seconds=15),
+            finished_at=now - timedelta(seconds=15),
+        )
+    )
+    store.append_event(
+        run_id=run_id,
+        stage="hermes_orchestrator",
+        event_type="hermes.worker_cancelled",
+        actor="hermes_worker:builder:wrk-builder-cancel",
+        payload={
+            "worker_id": "wrk-builder-cancel",
+            "worker_role": "builder",
+            "steps_taken": 3,
+            "error_message": "WorkerOrchestrator shutting down",
+        },
+    )
+    app = AriadneApp(store=store, workspace_root=repo)
+    server = uvicorn.Server(
+        uvicorn.Config(create_fastapi_app(app), host="127.0.0.1", port=0, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("uvicorn server did not start within 10s")
+        time.sleep(0.01)
+    assert server.servers
+    port = server.servers[0].sockets[0].getsockname()[1]
+
+    expect = playwright.expect
+    page = browser.new_page(viewport={"width": 1440, "height": 960})
+    try:
+        page.goto(f"http://127.0.0.1:{port}/runs/{run_id}?lang=zh")
+        expect(page.locator("#run-current-stage")).to_contain_text(
+            "Hermes 编排已中断（已取消 · WorkerOrchestrator shutting down）"
+        )
+        expect(page.locator("#run-recent-progress")).to_contain_text(
+            "builder 已取消（WorkerOrchestrator shutting down）"
+        )
+        alert = page.locator(".wf-hermes-alert[role='alert']")
+        expect(alert).to_be_visible()
+        expect(alert).to_contain_text("执行已中断（已取消） · builder")
+        expect(alert).to_contain_text("WorkerOrchestrator shutting down")
+
+        page.locator("a[data-view='events']").click()
+        events_view = page.locator("#view-events")
+        expect(events_view).to_be_visible()
+        expect(events_view).to_contain_text("Worker 已取消")
+        expect(events_view).to_contain_text("WorkerOrchestrator shutting down")
+    finally:
+        page.close()
+        server.should_exit = True
+        thread.join(timeout=10.0)

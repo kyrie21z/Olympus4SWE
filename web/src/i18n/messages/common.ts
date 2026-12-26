@@ -20,6 +20,10 @@ export const EN: Record<string, string> = {
   // workflows
   "Hermes 自由编排": "Hermes Orchestration",
   "Hermes 编排执行中": "Hermes orchestrating",
+  "Hermes 编排已中断（已取消）": "Hermes interrupted (cancelled)",
+  "Hermes 编排已中断（已取消 · {reason}）": "Hermes interrupted (cancelled · {reason})",
+  "Hermes 编排已中断（执行失败）": "Hermes interrupted (failed)",
+  "Hermes 编排已中断（失败 · {reason}）": "Hermes interrupted (failed · {reason})",
   "产品蓝图": "Product Blueprint",
   "全流程 TDD": "Full SDLC (TDD)",
   "快速补丁": "Fast Patch",

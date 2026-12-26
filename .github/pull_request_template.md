@@ -1,6 +1,6 @@
 Closes #<issue-id>
 
-<!-- Review standard: all PRs are evaluated against docs/REVIEW.md (automated Hydrogen review and required CI checks). -->
+<!-- Review standard: all PRs are evaluated against docs/REVIEW.md (automated Helium PR Review and required CI checks). -->
 
 ## Summary
 

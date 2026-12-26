@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+import platform
 import re
+import shlex
 import stat
 from collections import Counter, defaultdict
+from contextlib import suppress
 from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import Any
@@ -16,6 +20,12 @@ from olympus.harness.delivery import DELIVERY_EVENT
 _VERSION = re.compile(r"sha256:[a-f0-9]{64}")
 _SHA256_HEX = re.compile(r"^[a-f0-9]{64}$")
 _RECEIPT_ID = re.compile(r"delivery-[a-f0-9]{12}")
+_KIND_TOKEN = re.compile(r"^[a-z0-9_]{1,40}$")
+_WSL_DRIVE_PATH = re.compile(r"^/mnt/([a-zA-Z])(/.*)?$")
+_WINDOWS_BRIDGE_UNSAFE = frozenset('"$`%\\\'')
+_OVERLAY_SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules"})
+_MAX_OVERLAY_SCAN_ENTRIES = 5000
+_MAX_TOP_LEVEL_ENTRIES = 12
 
 _PRODUCT_ARTIFACTS: dict[str, tuple[str, str]] = {
     "report": ("report.json", "application/json; charset=utf-8"),
@@ -85,6 +95,244 @@ def _safe_artifact_exists(trusted_root: Path, *parts: str) -> bool:
         return False
     os.close(fd)
     return True
+
+
+def _open_safe_dir_fd(trusted_root: Path, *parts: str) -> int | None:
+    """Walk ``trusted_root / *parts`` as directories via dirfd + ``O_NOFOLLOW``."""
+    if not parts or not all(_valid_segment(part) for part in parts):
+        return None
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if os.open not in os.supports_dir_fd or not o_directory or not o_nofollow:
+        return None
+    dir_flags = os.O_RDONLY | o_directory | o_nofollow
+    try:
+        root_resolved = trusted_root.resolve()
+        if not root_resolved.is_dir():
+            return None
+        cur_fd = os.open(str(root_resolved), os.O_RDONLY | o_directory)
+        try:
+            for directory in parts:
+                nxt_fd = os.open(directory, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+        except OSError:
+            os.close(cur_fd)
+            return None
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            os.close(cur_fd)
+            return None
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        return None
+
+
+def _inspect_safe_overlay_dir(
+    trusted_root: Path, run_name: str
+) -> tuple[Path, int, list[str]] | None:
+    """Inspect ``trusted_root / run_name / 'accepted_overlay'`` via open dirfds only."""
+    if os.scandir not in os.supports_fd:
+        return None
+    fd = _open_safe_dir_fd(trusted_root, run_name, "accepted_overlay")
+    if fd is None:
+        return None
+    overlay_path = trusted_root.resolve() / run_name / "accepted_overlay"
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    top_entries: list[str] = []
+    file_count = 0
+    visited = 0
+    stack: list[tuple[int, bool]] = [(fd, True)]
+    try:
+        while stack and visited < _MAX_OVERLAY_SCAN_ENTRIES:
+            cur_fd, is_top = stack.pop()
+            try:
+                with os.scandir(cur_fd) as entries:
+                    batch = sorted(entries, key=lambda item: item.name)
+                for entry in batch:
+                    visited += 1
+                    if visited > _MAX_OVERLAY_SCAN_ENTRIES:
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        is_file = entry.is_file(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if entry.name in _OVERLAY_SKIP_DIRS:
+                            continue
+                        if is_top and len(top_entries) < _MAX_TOP_LEVEL_ENTRIES:
+                            top_entries.append(f"{entry.name}/")
+                        try:
+                            child_fd = os.open(entry.name, dir_flags, dir_fd=cur_fd)
+                        except OSError:
+                            continue
+                        stack.append((child_fd, False))
+                    elif is_file:
+                        file_count += 1
+                        if is_top and len(top_entries) < _MAX_TOP_LEVEL_ENTRIES:
+                            top_entries.append(entry.name)
+            finally:
+                os.close(cur_fd)
+    except OSError:
+        return None
+    finally:
+        for leftover_fd, _ in stack:
+            with suppress(OSError):
+                os.close(leftover_fd)
+    if file_count == 0:
+        return None
+    return overlay_path, file_count, top_entries
+
+
+def _sanitize_entrypoint(raw: Any) -> str | None:
+    """Accept only single-line, bounded, control-character-free entrypoint labels."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 240:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return None
+    return cleaned
+
+
+def _extract_verified_entrypoint(
+    run_dir: Path,
+    *,
+    product: dict[str, Any] | None,
+    artifacts_root: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Read allowlisted entrypoint and deliverable kind from verified product metadata."""
+    if product is None:
+        return None, None
+    entrypoint: str | None = None
+    for item in product.get("checks") or ():
+        if (
+            isinstance(item, dict)
+            and item.get("name") == "discovery"
+            and item.get("status") == "passed"
+        ):
+            entrypoint = _sanitize_entrypoint(item.get("detail"))
+            if entrypoint is not None:
+                break
+    report_kind: str | None = None
+    if product.get("has_report"):
+        root = artifacts_root if artifacts_root is not None else run_dir.parent
+        raw_bytes = open_safe_artifact_bytes(
+            root, run_dir.name, "artifacts", "verify_product", "report.json"
+        )
+        if raw_bytes is not None:
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                if entrypoint is None:
+                    entrypoint = _sanitize_entrypoint(parsed.get("entrypoint"))
+                raw_kind = parsed.get("deliverable_kind")
+                if isinstance(raw_kind, str) and _KIND_TOKEN.fullmatch(raw_kind):
+                    report_kind = raw_kind
+    return entrypoint, report_kind
+
+
+def _is_wsl_runtime() -> bool:
+    """Return True when the backend process is executing inside Windows Subsystem for Linux."""
+    return bool(
+        os.environ.get("WSL_DISTRO_NAME")
+        or os.environ.get("WSL_INTEROP")
+        or "microsoft" in platform.release().lower()
+    )
+
+
+def _wsl_path_to_windows(path_str: str) -> str | None:
+    """Translate a WSL drvfs path ``/mnt/<drive>/...`` to a Windows path."""
+    match = _WSL_DRIVE_PATH.match(path_str)
+    if not match:
+        return None
+    drive = match.group(1).upper()
+    rest = (match.group(2) or "").replace("/", "\\")
+    return f"{drive}:{rest or '\\'}"
+
+
+def _build_wsl_windows_launch_command(output_dir: str, entrypoint: str) -> str | None:
+    """Build a cmd.exe + PowerShell compatible ``wsl`` command when inputs are quote-safe."""
+    if any(ch in _WINDOWS_BRIDGE_UNSAFE for ch in output_dir) or any(
+        ch in _WINDOWS_BRIDGE_UNSAFE for ch in entrypoint
+    ):
+        return None
+    return f'wsl -e bash -lc "cd \'{output_dir}\' && {entrypoint}"'
+
+
+def build_delivery_output(
+    spec: GoalSpec | None,
+    run_dir: Path,
+    *,
+    product: dict[str, Any] | None = None,
+    workspace_root: Path | str | None = None,
+    artifacts_root: Path | None = None,
+    fallback_run_dir: Path | None = None,
+    is_wsl: bool | None = None,
+) -> dict[str, Any] | None:
+    """Locate the verified ``accepted_overlay`` directory and runnable launch command."""
+    root = artifacts_root if artifacts_root is not None else run_dir.parent
+    overlay_info = _inspect_safe_overlay_dir(root, run_dir.name)
+    active_run_dir = run_dir
+    active_root = root
+    if (
+        overlay_info is None
+        and fallback_run_dir is not None
+        and fallback_run_dir.resolve() != run_dir.resolve()
+    ):
+        overlay_info = _inspect_safe_overlay_dir(
+            fallback_run_dir.parent, fallback_run_dir.name
+        )
+        if overlay_info is not None:
+            active_run_dir = fallback_run_dir
+            active_root = fallback_run_dir.parent
+    if overlay_info is None:
+        return None
+    overlay_path, file_count, top_level_entries = overlay_info
+    entrypoint, report_kind = _extract_verified_entrypoint(
+        active_run_dir, product=product, artifacts_root=active_root
+    )
+    if entrypoint is None and active_run_dir != run_dir:
+        entrypoint, fallback_kind = _extract_verified_entrypoint(
+            run_dir, product=product, artifacts_root=root
+        )
+        report_kind = report_kind or fallback_kind
+    spec_kind = spec.deliverable_kind.value if spec and spec.deliverable_kind else None
+    deliverable_kind = spec_kind or report_kind
+    ws_str = str(Path(workspace_root).resolve()) if workspace_root else ""
+    same_as_workspace = bool(ws_str and overlay_path == Path(ws_str))
+    output_dir = str(overlay_path)
+    launch_command = (
+        f"cd {shlex.quote(output_dir)} && {entrypoint}" if entrypoint else None
+    )
+    wsl_active = _is_wsl_runtime() if is_wsl is None else is_wsl
+    windows_output_dir = _wsl_path_to_windows(output_dir) if wsl_active else None
+    windows_launch_command = (
+        _build_wsl_windows_launch_command(output_dir, entrypoint)
+        if wsl_active and entrypoint
+        else None
+    )
+    return {
+        "output_dir": output_dir,
+        "windows_output_dir": windows_output_dir,
+        "workspace_root": ws_str,
+        "same_as_workspace": same_as_workspace,
+        "file_count": file_count,
+        "top_level_entries": top_level_entries,
+        "deliverable_kind": deliverable_kind,
+        "entrypoint": entrypoint,
+        "launch_command": launch_command,
+        "windows_launch_command": windows_launch_command,
+    }
 
 
 def read_product_artifact(
@@ -330,6 +578,8 @@ def build_delivery_acceptance(
     run_dir: Path,
     *,
     artifacts_root: Path | None = None,
+    workspace_root: Path | str | None = None,
+    fallback_run_dir: Path | None = None,
 ) -> dict[str, Any] | None:
     if spec is None:
         return None
@@ -395,6 +645,14 @@ def build_delivery_acceptance(
             or len([row for row in rows if row["evidence"]]) != len(mappings)
         ):
             _flag_evidence_gap(product, "Delivery evidence is missing, changed or superseded")
+    output = build_delivery_output(
+        spec,
+        run_dir,
+        product=product,
+        workspace_root=workspace_root,
+        artifacts_root=artifacts_root,
+        fallback_run_dir=fallback_run_dir,
+    )
     return {
         "spec_id": spec.spec_id,
         "spec_version": spec.version,
@@ -402,4 +660,5 @@ def build_delivery_acceptance(
         "counts": counts,
         "criteria": rows,
         "product_verification": product,
+        "output": output,
     }

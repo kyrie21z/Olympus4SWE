@@ -87,6 +87,99 @@
   margin-block-start: var(--space-1);
 }
 
+.delivery-output-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  min-inline-size: 0;
+}
+
+.delivery-output-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.delivery-output-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-ink);
+}
+
+.delivery-output-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.delivery-output-mode {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-sunk);
+  gap: 2px;
+}
+
+.delivery-mode-btn {
+  border: 0;
+  border-radius: var(--radius);
+  padding: 2px var(--space-2);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.delivery-mode-btn[aria-pressed="true"] {
+  background: var(--surface-paper);
+  color: var(--text-ink);
+}
+
+.delivery-output-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr) auto;
+  gap: var(--space-2);
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.delivery-output-label {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.delivery-output-code {
+  display: block;
+  min-inline-size: 0;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-sunk);
+  color: var(--text-ink);
+  font-family: var(--face-mono);
+  font-size: var(--text-xs);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.delivery-output-entries,
+.delivery-output-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .product-e2e-thumb {
   padding: 0;
   border: 1px solid var(--rule);
@@ -153,6 +246,11 @@
 
   .product-e2e-actions {
     flex-direction: column;
+    align-items: stretch;
+  }
+
+  .delivery-output-row {
+    grid-template-columns: minmax(0, 1fr);
     align-items: stretch;
   }
 }

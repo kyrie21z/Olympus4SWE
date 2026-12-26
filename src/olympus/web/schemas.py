@@ -991,6 +991,19 @@ class ProductVerificationView(StrictModel):
     screenshot_sha256: str | None = None
 
 
+class DeliveryOutputView(StrictModel):
+    output_dir: str
+    windows_output_dir: str | None = None
+    workspace_root: str
+    same_as_workspace: bool = False
+    file_count: int = 0
+    top_level_entries: list[str] = Field(default_factory=list)
+    deliverable_kind: str | None = None
+    entrypoint: str | None = None
+    launch_command: str | None = None
+    windows_launch_command: str | None = None
+
+
 class DeliveryAcceptance(StrictModel):
     spec_id: str
     spec_version: int
@@ -998,6 +1011,7 @@ class DeliveryAcceptance(StrictModel):
     counts: DeliveryCounts
     criteria: list[DeliveryCriterion]
     product_verification: ProductVerificationView | None = None
+    output: DeliveryOutputView | None = None
 
 
 class PostDagRoundItem(StrictModel):
@@ -1309,6 +1323,7 @@ __all__ = [
     "DeliberationStage2View",
     "DeliberationView",
     "DeliveryAcceptance",
+    "DeliveryOutputView",
     "DeleteWorkspaceResponse",
     "DemoPreset",
     "DemosResponse",

@@ -2763,6 +2763,16 @@
             "title": "Criteria",
             "type": "array"
           },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryOutputView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "product_verification": {
             "anyOf": [
               {
@@ -2939,6 +2949,97 @@
           "log"
         ],
         "title": "DeliveryEvidence",
+        "type": "object"
+      },
+      "DeliveryOutputView": {
+        "additionalProperties": false,
+        "properties": {
+          "deliverable_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deliverable Kind"
+          },
+          "entrypoint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entrypoint"
+          },
+          "file_count": {
+            "default": 0,
+            "title": "File Count",
+            "type": "integer"
+          },
+          "launch_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Launch Command"
+          },
+          "output_dir": {
+            "title": "Output Dir",
+            "type": "string"
+          },
+          "same_as_workspace": {
+            "default": false,
+            "title": "Same As Workspace",
+            "type": "boolean"
+          },
+          "top_level_entries": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Top Level Entries",
+            "type": "array"
+          },
+          "windows_launch_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Windows Launch Command"
+          },
+          "windows_output_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Windows Output Dir"
+          },
+          "workspace_root": {
+            "title": "Workspace Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "output_dir",
+          "workspace_root"
+        ],
+        "title": "DeliveryOutputView",
         "type": "object"
       },
       "DemoPreset": {

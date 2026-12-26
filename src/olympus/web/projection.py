@@ -2307,12 +2307,15 @@ def build_run_projection(
         if task.status in (TaskStatus.BLOCKED, TaskStatus.FAILED)
     }
 
+    fallback_run_dir = default_artifacts_root(store, Path(workspace_root).resolve()) / run_id
     delivery_acceptance = delivery_review.build_delivery_acceptance(
         spec if spec_approved else None,
         plan if plan_approved else None,
         [event for event in events if event.state_revision <= snap["state_revision"]],
         run_dir,
         artifacts_root=resolved_artifacts_root,
+        workspace_root=workspace_root,
+        fallback_run_dir=fallback_run_dir,
     )
     product_verification = delivery_review.latest_product_verification(
         events, run_dir, artifacts_root=resolved_artifacts_root
@@ -2320,7 +2323,6 @@ def build_run_projection(
     post_dag = _build_post_dag_summary(
         events, snap["status"], run_dir, artifacts_root=resolved_artifacts_root
     )
-    fallback_run_dir = default_artifacts_root(store, Path(workspace_root).resolve()) / run_id
     deliberation = _build_deliberation_view(
         events, spec, run_dir=run_dir, fallback_dir=fallback_run_dir
     )

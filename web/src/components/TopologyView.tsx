@@ -1,4 +1,11 @@
-import type { PostDagSummary, ProductVerificationView, RunProjection } from "../api/types";
+import { useEffect, useRef, useState } from "react";
+
+import type {
+  DeliveryOutputView,
+  PostDagSummary,
+  ProductVerificationView,
+  RunProjection,
+} from "../api/types";
 import { productArtifactUrl } from "../api/client";
 import { tr, useT } from "../i18n";
 import { dagGraphProps } from "../lib/graphProps";
@@ -25,6 +32,210 @@ import { RecordedArtifactCards } from "./Artifacts";
 import { DagGraphHost } from "./GraphHost";
 import { WorkflowStages } from "./WorkflowStages";
 import { Badge, StatCells } from "./ui";
+
+async function writeClipboardText(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy selection copy on non-secure origins.
+    }
+  }
+  if (typeof document === "undefined") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  return ok;
+}
+
+function isWindowsBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /windows|win32|win64/i.test(navigator.userAgent || navigator.platform || "");
+}
+
+function DeliveryOutputBox({
+  workbench,
+  runId,
+  output,
+  idPrefix,
+}: {
+  workbench: Workbench;
+  runId: string;
+  output: DeliveryOutputView;
+  idPrefix: string;
+}) {
+  const t = useT();
+  const hasWindowsVariant = Boolean(output.windows_output_dir || output.windows_launch_command);
+  const [shellMode, setShellMode] = useState<"windows" | "posix">(() =>
+    hasWindowsVariant && isWindowsBrowser() ? "windows" : "posix",
+  );
+  const [copied, setCopied] = useState<"dir" | "cmd" | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setShellMode(hasWindowsVariant && isWindowsBrowser() ? "windows" : "posix");
+  }, [runId, hasWindowsVariant]);
+
+  useEffect(() => {
+    setCopied(null);
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [runId]);
+
+  const useWindows = hasWindowsVariant && shellMode === "windows";
+  const displayedDir =
+    useWindows && output.windows_output_dir ? output.windows_output_dir : output.output_dir;
+  const displayedCmd =
+    useWindows && output.windows_launch_command
+      ? output.windows_launch_command
+      : output.launch_command;
+
+  async function handleCopy(text: string, field: "dir" | "cmd") {
+    const ok = await writeClipboardText(text);
+    if (ok) {
+      setCopied(field);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        setCopied(null);
+        timerRef.current = null;
+      }, 1800);
+      workbench.toast(t(field === "dir" ? "已复制产物目录" : "已复制启动命令"));
+    } else {
+      workbench.toast(t(field === "dir" ? "无法复制产物目录" : "无法复制启动命令"));
+    }
+  }
+
+  const entries = output.top_level_entries || [];
+  return (
+    <div
+      className="delivery-output-box"
+      id={`${idPrefix}-output`}
+      data-delivery-output-box=""
+      aria-label={displayedCmd ? t("交付产物与启动") : t("交付产物位置")}
+    >
+      <div className="delivery-output-head">
+        <h4 className="delivery-output-title">
+          {displayedCmd ? t("交付产物与启动") : t("交付产物位置")}
+        </h4>
+        <div className="delivery-output-meta">
+          {hasWindowsVariant ? (
+            <div className="delivery-output-mode" role="group" aria-label={t("终端环境")}>
+              <button
+                type="button"
+                className="delivery-mode-btn"
+                id={`${idPrefix}-mode-windows`}
+                aria-pressed={useWindows}
+                onClick={() => setShellMode("windows")}
+              >
+                Windows
+              </button>
+              <button
+                type="button"
+                className="delivery-mode-btn"
+                id={`${idPrefix}-mode-posix`}
+                aria-pressed={!useWindows}
+                onClick={() => setShellMode("posix")}
+              >
+                WSL / Linux
+              </button>
+            </div>
+          ) : null}
+          <Badge variant="ok">{t("{count} 个文件", { count: output.file_count })}</Badge>
+          {output.deliverable_kind ? <Badge variant="muted">{output.deliverable_kind}</Badge> : null}
+        </div>
+      </div>
+      <div className="delivery-output-row">
+        <span className="delivery-output-label">{t("产物目录")}</span>
+        <code className="delivery-output-code" data-delivery-output-dir="">
+          {displayedDir}
+        </code>
+        <button
+          type="button"
+          className="btn btn-quiet"
+          id={`${idPrefix}-copy-dir`}
+          aria-label={t("复制产物目录")}
+          onClick={() => void handleCopy(displayedDir, "dir")}
+        >
+          {copied === "dir" ? t("已复制") : t("复制目录")}
+        </button>
+      </div>
+      {displayedCmd ? (
+        <div className="delivery-output-row">
+          <span className="delivery-output-label">{t("启动命令")}</span>
+          <code className="delivery-output-code" data-delivery-launch-cmd="">
+            {displayedCmd}
+          </code>
+          <button
+            type="button"
+            className="btn btn-primary"
+            id={`${idPrefix}-copy-cmd`}
+            aria-label={t("复制启动命令")}
+            onClick={() => void handleCopy(displayedCmd, "cmd")}
+          >
+            {copied === "cmd" ? t("已复制") : t("复制启动命令")}
+          </button>
+        </div>
+      ) : null}
+      {entries.length ? (
+        <p className="delivery-output-entries card-note">
+          {t("顶层目录与文件：{entries}", { entries: entries.join(" · ") })}
+        </p>
+      ) : null}
+      {!output.same_as_workspace && output.workspace_root ? (
+        <p className="delivery-output-note card-note">
+          {t("成品保存在隔离交付目录中，未直接改写原工作区（{workspace}）。", {
+            workspace: output.workspace_root,
+          })}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+export function DeliveryOutputBanner({
+  workbench,
+  state,
+}: {
+  workbench: Workbench;
+  state: WorkbenchState;
+}) {
+  const projection = state.projection;
+  const deliveryOutput = projection?.delivery_acceptance?.output ?? null;
+  const showBanner = Boolean(
+    projection &&
+      state.view === "topology" &&
+      deliveryOutput &&
+      (projection.status === "completed" ||
+        projection.delivery_acceptance?.product_verification?.passed),
+  );
+  if (!showBanner || !projection || !deliveryOutput) return null;
+  return (
+    <DeliveryOutputBox
+      workbench={workbench}
+      runId={projection.run_id}
+      output={deliveryOutput}
+      idPrefix="run-delivery"
+    />
+  );
+}
 
 function StageLivePanel({ workbench, state, projection }: { workbench: Workbench; state: WorkbenchState; projection: RunProjection | null }) {
   const t = useT();
@@ -167,10 +378,12 @@ function ProductVerificationCard({
   workbench,
   runId,
   verification,
+  output,
 }: {
   workbench: Workbench;
   runId: string;
   verification: ProductVerificationView;
+  output: DeliveryOutputView | null;
 }) {
   const t = useT();
   const checks = (verification.checks || []).filter((c) => !isBusinessCheck(c));
@@ -238,6 +451,14 @@ function ProductVerificationCard({
                 );
               })}
             </div>
+          ) : null}
+          {output ? (
+            <DeliveryOutputBox
+              workbench={workbench}
+              runId={runId}
+              output={output}
+              idPrefix="product-delivery"
+            />
           ) : null}
           <div className="product-e2e-actions">
             <button
@@ -352,9 +573,14 @@ function DeliveryAcceptanceSection({ workbench, projection }: { workbench: Workb
   const t = useT();
   const review = projection?.delivery_acceptance;
   const productVerification = review?.product_verification ?? null;
+  const deliveryOutput = review?.output ?? null;
   const postDag = projection?.post_dag ?? null;
   const hasCriteria = Boolean(review && review.criteria.length);
-  const hidden = !projection || (!hasCriteria && !productVerification && !postDag);
+  const showStandaloneOutput = Boolean(
+    projection && !productVerification && deliveryOutput && projection.status === "completed",
+  );
+  const hidden =
+    !projection || (!hasCriteria && !productVerification && !postDag && !showStandaloneOutput);
   return (
     <section className="delivery-acceptance" id="delivery-acceptance" aria-labelledby="delivery-title" hidden={hidden}>
       <header className="view-head">
@@ -381,7 +607,18 @@ function DeliveryAcceptanceSection({ workbench, projection }: { workbench: Workb
           workbench={workbench}
           runId={projection.run_id}
           verification={productVerification}
+          output={deliveryOutput}
         />
+      ) : null}
+      {showStandaloneOutput && projection && deliveryOutput ? (
+        <article className="card delivery-output-card" id="delivery-output-card">
+          <DeliveryOutputBox
+            workbench={workbench}
+            runId={projection.run_id}
+            output={deliveryOutput}
+            idPrefix="delivery-section"
+          />
+        </article>
       ) : null}
       {postDag ? <PostDagCard workbench={workbench} postDag={postDag} /> : null}
       {review && hasCriteria ? (

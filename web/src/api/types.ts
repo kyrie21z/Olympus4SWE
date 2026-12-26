@@ -60,6 +60,7 @@ export type ReviewEntry = Schemas["ReviewEntry"];
 export type KeyOutputItem = Schemas["KeyOutputItem"];
 export type DeliveryAcceptance = Schemas["DeliveryAcceptance"];
 export type DeliveryCriterion = Schemas["DeliveryCriterion"];
+export type DeliveryOutputView = Schemas["DeliveryOutputView"];
 export type ProductVerificationView = Schemas["ProductVerificationView"];
 export type ProductCheckItem = Schemas["ProductCheckItem"];
 export type PostDagSummary = Schemas["PostDagSummary"];

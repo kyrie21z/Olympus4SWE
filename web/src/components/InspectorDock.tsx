@@ -476,6 +476,7 @@ function ProductScreenshotCard({ shotUrl }: { shotUrl: string }) {
 
 function productDock(projection: RunProjection): DockContent {
   const verification = projection.delivery_acceptance?.product_verification ?? null;
+  const output = projection.delivery_acceptance?.output ?? null;
   const postDag = projection.post_dag ?? null;
   const [postDagLabel, postDagVariant] = postDag
     ? POST_DAG_STATUS[postDag.status] || POST_DAG_STATUS.idle
@@ -522,6 +523,26 @@ function productDock(projection: RunProjection): DockContent {
                 <Row label={tr("检查数")} mono>
                   {String((verification.checks || []).length)}
                 </Row>
+                {output ? (
+                  <Row label={tr("产物目录")} mono>
+                    {output.output_dir}
+                  </Row>
+                ) : null}
+                {output?.entrypoint ? (
+                  <Row label={tr("启动入口")} mono>
+                    {output.entrypoint}
+                  </Row>
+                ) : null}
+                {output?.launch_command ? (
+                  <Row label={tr("启动命令")} mono>
+                    {output.launch_command}
+                  </Row>
+                ) : null}
+                {output?.windows_launch_command ? (
+                  <Row label={tr("Windows 启动命令")} mono>
+                    {output.windows_launch_command}
+                  </Row>
+                ) : null}
               </KeyValues>
               {verification.failures && verification.failures.length ? (
                 <pre className="code-block scroller">{verification.failures.join("\n")}</pre>

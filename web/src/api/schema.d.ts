@@ -1807,6 +1807,7 @@ export interface components {
             counts: components["schemas"]["DeliveryCounts"];
             /** Criteria */
             criteria: components["schemas"]["DeliveryCriterion"][];
+            output?: components["schemas"]["DeliveryOutputView"] | null;
             product_verification?: components["schemas"]["ProductVerificationView"] | null;
             /** Spec Hash */
             spec_hash: string;
@@ -1868,6 +1869,35 @@ export interface components {
             log_hash: string;
             /** Receipt Id */
             receipt_id: string;
+        };
+        /** DeliveryOutputView */
+        DeliveryOutputView: {
+            /** Deliverable Kind */
+            deliverable_kind?: string | null;
+            /** Entrypoint */
+            entrypoint?: string | null;
+            /**
+             * File Count
+             * @default 0
+             */
+            file_count: number;
+            /** Launch Command */
+            launch_command?: string | null;
+            /** Output Dir */
+            output_dir: string;
+            /**
+             * Same As Workspace
+             * @default false
+             */
+            same_as_workspace: boolean;
+            /** Top Level Entries */
+            top_level_entries?: string[];
+            /** Windows Launch Command */
+            windows_launch_command?: string | null;
+            /** Windows Output Dir */
+            windows_output_dir?: string | null;
+            /** Workspace Root */
+            workspace_root: string;
         };
         /** DemoPreset */
         DemoPreset: {

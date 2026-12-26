@@ -4703,3 +4703,90 @@ def test_browser_step_failure_and_missing_evidence_in_ariadne(workbench, browser
     expect(errors).to_contain_text("证据文件缺失或已更改 · report")
     assert panel.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
     page.close()
+
+
+def test_delivery_output_and_launch_command_render_and_copy_in_ariadne(
+    workbench, browser, tmp_path
+):
+    store, rid, url = workbench
+    overlay = tmp_path / ".olympus" / "runs" / rid / "accepted_overlay"
+    (overlay / "server").mkdir(parents=True)
+    (overlay / "web").mkdir(parents=True)
+    (overlay / "package.json").write_text('{"name":"demo"}', encoding="utf-8")
+    (overlay / "server" / "main.ts").write_text("console.log('ready')\n", encoding="utf-8")
+    (overlay / "web" / "index.html").write_text("<h1>demo</h1>", encoding="utf-8")
+
+    store.append_event(
+        run_id=rid,
+        stage="verify",
+        actor="chronos",
+        event_type="product.verified",
+        payload={
+            "passed": True,
+            "summary": "Product verified from a clean data directory (discovery, boot-1).",
+            "checks": [
+                {"name": "discovery", "status": "passed", "detail": "npm start"},
+                {"name": "boot-1", "status": "passed", "detail": "listening", "port": 3000},
+            ],
+            "failures": [],
+        },
+    )
+    store.set_run_status(rid, RunStatus.COMPLETED, actor="chronos", stage="orchestrate")
+
+    expect = playwright.expect
+    page = browser.new_page()
+    page.add_init_script(
+        """
+        window.__copiedTexts = [];
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: (text) => {
+              window.__copiedTexts.push(text);
+              return Promise.resolve();
+            },
+          },
+        });
+        """
+    )
+    page.goto(f"{url}/?run={rid}&nosse=1&lang=zh#topology")
+
+    top_box = page.locator("#run-delivery-output")
+    expect(top_box).to_be_visible()
+    top_rect = top_box.bounding_box()
+    assert top_rect is not None and top_rect["y"] < 420
+    expected_dir = str(overlay.resolve())
+    expect(top_box.locator("[data-delivery-output-dir]")).to_have_text(expected_dir)
+    expect(top_box.locator("[data-delivery-launch-cmd]")).to_contain_text("npm start")
+    expect(top_box).to_contain_text("3 个文件")
+    expect(top_box).to_contain_text("package.json · server/ · web/")
+    expect(top_box).to_contain_text("未直接改写原工作区")
+
+    expect(page.locator("#product-delivery-output")).to_be_visible()
+
+    page.locator("#run-delivery-copy-cmd").click()
+    expect(page.locator("#run-delivery-copy-cmd")).to_have_text("已复制")
+    page.locator("#run-delivery-copy-dir").click()
+    expect(page.locator("#run-delivery-copy-dir")).to_have_text("已复制")
+
+    copied = page.evaluate("() => window.__copiedTexts")
+    assert len(copied) == 2
+    assert copied[0].endswith("&& npm start")
+    assert expected_dir in copied[0]
+    assert copied[1] == expected_dir
+
+    page.locator("#btn-inspect-product-e2e").click()
+    dock = page.locator("#dock")
+    expect(dock).to_contain_text(expected_dir)
+    expect(dock).to_contain_text("npm start")
+
+    page.goto(f"{url}/?run={rid}&nosse=1&lang=en#topology")
+    expect(page.locator("#run-delivery-output")).to_contain_text("Delivered artifacts & launch")
+    expect(page.locator("#run-delivery-copy-cmd")).to_have_text("Copy command")
+    expect(page.locator("#run-delivery-copy-dir")).to_have_text("Copy path")
+
+    page.set_viewport_size({"width": 390, "height": 850})
+    assert page.locator("#run-delivery-output").evaluate(
+        "(el) => el.scrollWidth <= el.clientWidth + 1"
+    )
+    page.close()

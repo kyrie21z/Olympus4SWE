@@ -196,6 +196,25 @@ export const EN: Record<string, string> = {
   "查看证据 · {ref}": "View evidence · {ref}",
   "查看证据": "View evidence",
 
+  // delivery output & launch guide
+  "交付产物与启动": "Delivered artifacts & launch",
+  "交付产物位置": "Delivered artifacts location",
+  "终端环境": "Terminal environment",
+  "{count} 个文件": "{count} files",
+  "产物目录": "Output directory",
+  "启动命令": "Launch command",
+  "复制目录": "Copy path",
+  "复制产物目录": "Copy output directory",
+  "复制启动命令": "Copy command",
+  "已复制": "Copied",
+  "已复制产物目录": "Copied output directory",
+  "无法复制产物目录": "Could not copy output directory",
+  "已复制启动命令": "Copied launch command",
+  "无法复制启动命令": "Could not copy launch command",
+  "顶层目录与文件：{entries}": "Top-level files & folders: {entries}",
+  "成品保存在隔离交付目录中，未直接改写原工作区（{workspace}）。":
+    "Delivered files are kept in an isolated output directory; the original workspace ({workspace}) was left untouched.",
+
   // orchestrated workflow
   "编排工作流": "Orchestrated workflow",
   "状态图例": "Status legend",

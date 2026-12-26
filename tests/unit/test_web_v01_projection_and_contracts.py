@@ -792,3 +792,206 @@ def test_board_payload_preserves_active_agent_runs_when_human_runs_exceed_limit(
     assert set(human_ids).issubset(expanded_ids)
     assert agent_id in expanded_ids
     assert sum(1 for did in done_ids if did in expanded_ids) == 1
+
+
+def test_delivery_output_projects_overlay_dir_and_verified_launch_command(
+    tmp_path: Path,
+) -> None:
+    import shlex
+
+    store = RunStore(tmp_path / "runs.db")
+    run_id = _seed_approved_run(store, status=RunStatus.COMPLETED)
+    run_dir = tmp_path / ".olympus" / "runs" / run_id
+    overlay = run_dir / "accepted_overlay"
+    (overlay / "server").mkdir(parents=True)
+    (overlay / "web").mkdir(parents=True)
+    (overlay / "node_modules" / "pkg").mkdir(parents=True)
+    (overlay / "package.json").write_text('{"name":"demo"}', encoding="utf-8")
+    (overlay / "server" / "main.ts").write_text("console.log('hi')\n", encoding="utf-8")
+    (overlay / "web" / "index.html").write_text("<h1>demo</h1>", encoding="utf-8")
+    (overlay / "node_modules" / "pkg" / "index.js").write_text("", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (overlay / "escape.txt").symlink_to(outside)
+
+    _append_product_verified(
+        store,
+        run_id,
+        passed=True,
+        extra={
+            "checks": [
+                {"name": "discovery", "status": "passed", "detail": "npm start"},
+                {"name": "boot-1", "status": "passed", "detail": "ok", "port": 3000},
+            ]
+        },
+    )
+
+    projection = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(projection)
+
+    output = projection["delivery_acceptance"]["output"]
+    assert output is not None
+    expected_dir = str(overlay.resolve())
+    assert output["output_dir"] == expected_dir
+    assert output["workspace_root"] == str(tmp_path.resolve())
+    assert output["same_as_workspace"] is False
+    assert output["file_count"] == 3
+    assert output["top_level_entries"] == ["package.json", "server/", "web/"]
+    assert output["entrypoint"] == "npm start"
+    assert output["launch_command"] == f"cd {shlex.quote(expected_dir)} && npm start"
+
+    # Also verify report.json fallback when product.verified omits the discovery check.
+    verify_dir = run_dir / "artifacts" / "verify_product"
+    verify_dir.mkdir(parents=True)
+    report_bytes = json.dumps(
+        {
+            "passed": True,
+            "deliverable_kind": "web_app",
+            "entrypoint": "node --experimental-strip-types server/main.ts",
+        }
+    ).encode("utf-8")
+    (verify_dir / "report.json").write_bytes(report_bytes)
+    _append_product_verified(
+        store,
+        run_id,
+        passed=True,
+        extra={
+            "checks": [{"name": "boot-1", "status": "passed", "detail": "ok", "port": 3001}],
+        },
+    )
+    fallback_proj = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(fallback_proj)
+    fallback_out = fallback_proj["delivery_acceptance"]["output"]
+    assert fallback_out["entrypoint"] == "node --experimental-strip-types server/main.ts"
+    assert fallback_out["deliverable_kind"] == "web_app"
+    assert fallback_out["launch_command"] == (
+        f"cd {shlex.quote(expected_dir)} && node --experimental-strip-types server/main.ts"
+    )
+
+
+def test_delivery_output_rejects_symlink_overlay_and_unsafe_entrypoint(
+    tmp_path: Path,
+) -> None:
+    from hashlib import sha256
+
+    store = RunStore(tmp_path / "runs.db")
+    run_id = _seed_approved_run(store, status=RunStatus.COMPLETED)
+    run_dir = tmp_path / ".olympus" / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    external_dir = tmp_path / "external_secret_dir"
+    external_dir.mkdir()
+    (external_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
+    (run_dir / "accepted_overlay").symlink_to(external_dir)
+
+    proj_sym = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(proj_sym)
+    assert proj_sym["delivery_acceptance"]["output"] is None
+
+    # Replace symlink with real overlay, then reject multiline discovery and tampered report.json.
+    (run_dir / "accepted_overlay").unlink()
+    real_overlay = run_dir / "accepted_overlay"
+    real_overlay.mkdir()
+    (real_overlay / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    verify_dir = run_dir / "artifacts" / "verify_product"
+    verify_dir.mkdir(parents=True)
+    (verify_dir / "report.json").write_text(
+        json.dumps({"entrypoint": "python3 app.py", "deliverable_kind": "web_app"}),
+        encoding="utf-8",
+    )
+    _append_product_verified(
+        store,
+        run_id,
+        passed=True,
+        extra={
+            "checks": [
+                {"name": "discovery", "status": "passed", "detail": "npm start\nrm -rf /"},
+            ],
+            "evidence_hashes": {"report": sha256(b"different-report").hexdigest()},
+        },
+    )
+    proj_unsafe = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(proj_unsafe)
+    output = proj_unsafe["delivery_acceptance"]["output"]
+    assert output is not None
+    assert output["output_dir"] == str(real_overlay.resolve())
+    assert output["entrypoint"] is None
+    assert output["launch_command"] is None
+
+
+def test_delivery_output_without_product_verification_omits_launch_command(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    run_id = _seed_approved_run(store, status=RunStatus.COMPLETED)
+    overlay = tmp_path / ".olympus" / "runs" / run_id / "accepted_overlay"
+    overlay.mkdir(parents=True)
+    (overlay / "README.md").write_text("# lib\n", encoding="utf-8")
+
+    projection = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(projection)
+    output = projection["delivery_acceptance"]["output"]
+    assert output is not None
+    assert output["output_dir"] == str(overlay.resolve())
+    assert output["file_count"] == 1
+    assert output["top_level_entries"] == ["README.md"]
+    assert output["entrypoint"] is None
+    assert output["launch_command"] is None
+
+
+def test_delivery_output_wsl_windows_translation_and_quote_guard(tmp_path: Path) -> None:
+    from olympus.web.acceptance import (
+        _build_wsl_windows_launch_command,
+        _wsl_path_to_windows,
+        build_delivery_output,
+    )
+
+    assert (
+        _wsl_path_to_windows("/mnt/c/Users/demo/project/accepted_overlay")
+        == r"C:\Users\demo\project\accepted_overlay"
+    )
+    assert _wsl_path_to_windows("/mnt/d") == "D:\\"
+    assert _wsl_path_to_windows("/home/dev/project") is None
+
+    assert (
+        _build_wsl_windows_launch_command("/mnt/c/demo/app", "bash run.sh")
+        == 'wsl -e bash -lc "cd \'/mnt/c/demo/app\' && bash run.sh"'
+    )
+    for unsafe in ('bad"quote', "bad$var", "bad`tick`", "bad%TEMP%", "bad'quote", r"bad\slash"):
+        assert _build_wsl_windows_launch_command(f"/mnt/c/{unsafe}", "npm start") is None
+        assert _build_wsl_windows_launch_command("/mnt/c/ok", unsafe) is None
+
+    run_dir = tmp_path / "run-wsl-test"
+    overlay = run_dir / "accepted_overlay"
+    overlay.mkdir(parents=True)
+    (overlay / "run.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    product = {
+        "passed": True,
+        "checks": [{"name": "discovery", "status": "passed", "detail": "bash run.sh"}],
+        "has_report": False,
+    }
+
+    wsl_out = build_delivery_output(
+        None,
+        run_dir,
+        product=product,
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path,
+        is_wsl=True,
+    )
+    assert wsl_out is not None
+    expected_dir = str(overlay.resolve())
+    assert wsl_out["windows_launch_command"] == (
+        f'wsl -e bash -lc "cd \'{expected_dir}\' && bash run.sh"'
+    )
+
+    linux_out = build_delivery_output(
+        None,
+        run_dir,
+        product=product,
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path,
+        is_wsl=False,
+    )
+    assert linux_out is not None
+    assert linux_out["windows_output_dir"] is None
+    assert linux_out["windows_launch_command"] is None

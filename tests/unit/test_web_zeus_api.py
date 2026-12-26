@@ -1551,4 +1551,3 @@ def test_zeus_cancel_turn_before_handle_idempotent_and_clear_queue(tmp_path: Pat
 
     settled = _wait_thread_idle(client, tid)
     assert settled["queued_messages"] == []
-

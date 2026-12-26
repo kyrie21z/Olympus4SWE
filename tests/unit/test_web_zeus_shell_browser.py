@@ -1421,4 +1421,3 @@ def test_zeus_running_steer_queue_cancel_and_composer_shortcuts(
         page.close()
     finally:
         _stop_server(ctx)
-

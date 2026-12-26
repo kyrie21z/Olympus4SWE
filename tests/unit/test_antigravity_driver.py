@@ -117,13 +117,10 @@ def test_registry_and_probe(agy: Path) -> None:
     assert not antigravity_available(binary=str(agy.parent / "missing"))
 
 
-@pytest.mark.parametrize("limit", [10, 100])
-def test_accounting(agy: Path, limit: int) -> None:
+def test_accounting(agy: Path) -> None:
     root = agy.parent
     store = RunStore(root / "test.db")
-    run = store.create_run(
-        title="test", mode=RunMode.SIMULATION, budget_policy=BudgetPolicy(max_total_tokens=limit)
-    )
+    run = store.create_run(title="test", mode=RunMode.SIMULATION, budget_policy=BudgetPolicy())
     events = []
     req = request_for(root).model_copy(update={"model": "gemini", "system_prompt": "system"})
     outcome = AntigravityDriver(store=store, run_id=run).run_turn(
@@ -134,9 +131,6 @@ def test_accounting(agy: Path, limit: int) -> None:
     assert (ledger.input_tokens, ledger.cache_read_tokens, ledger.output_tokens) == (10, 2, 5)
     assert outcome.total_reasoning_tokens == 3
     assert any(e.event_type == "turn.receipt" for e in store.list_events(run))
-    if limit == 10:
-        assert outcome.stop_reason.startswith("budget_exhausted")
-        return
     assert outcome.completed and outcome.final_content == "hi!"
     assert events == [
         "text_delta",

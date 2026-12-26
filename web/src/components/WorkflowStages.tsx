@@ -3,6 +3,7 @@ import { Fragment, type KeyboardEvent } from "react";
 import type { RunProjection } from "../api/types";
 import { useT } from "../i18n";
 import { buildWorkflowStages, type WorkflowStageStep } from "../lib/workflowStages";
+import { HermesWorkersBoard } from "./HermesWorkersBoard";
 
 interface WorkflowStagesProps {
   projection: RunProjection;
@@ -144,6 +145,12 @@ export function WorkflowStages({
   const { columns } = buildWorkflowStages(projection);
 
   if (!columns.length) {
+    if (
+      projection.workflow_name === "hermes_orchestrator" ||
+      (projection.hermes_workers?.length ?? 0) > 0
+    ) {
+      return <HermesWorkersBoard projection={projection} />;
+    }
     return (
       <div
         className="wf-board"

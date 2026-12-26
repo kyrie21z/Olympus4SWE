@@ -4339,6 +4339,202 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "HermesWorkerView": {
+        "additionalProperties": false,
+        "properties": {
+          "changed_files": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Changed Files",
+            "type": "array"
+          },
+          "changed_files_count": {
+            "default": 0,
+            "title": "Changed Files Count",
+            "type": "integer"
+          },
+          "diff_stat": {
+            "default": "",
+            "title": "Diff Stat",
+            "type": "string"
+          },
+          "driver_name": {
+            "default": "",
+            "title": "Driver Name",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "last_action": {
+            "default": "",
+            "title": "Last Action",
+            "type": "string"
+          },
+          "last_activity_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Activity At"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "promoted": {
+            "default": false,
+            "title": "Promoted",
+            "type": "boolean"
+          },
+          "read_only": {
+            "default": false,
+            "title": "Read Only",
+            "type": "boolean"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "skill_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Skill Refs",
+            "type": "array"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "step_count": {
+            "default": 0,
+            "title": "Step Count",
+            "type": "integer"
+          },
+          "stop_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Reason"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "task_prompt": {
+            "default": "",
+            "title": "Task Prompt",
+            "type": "string"
+          },
+          "thread_id": {
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "worker_id": {
+            "title": "Worker Id",
+            "type": "string"
+          },
+          "workflow_name": {
+            "default": "",
+            "title": "Workflow Name",
+            "type": "string"
+          },
+          "workspace_isolation": {
+            "default": "worktree",
+            "title": "Workspace Isolation",
+            "type": "string"
+          },
+          "worktree_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worktree Label"
+          },
+          "worktree_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worktree Path"
+          },
+          "write_scope": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Write Scope",
+            "type": "array"
+          }
+        },
+        "required": [
+          "worker_id",
+          "thread_id",
+          "title",
+          "role",
+          "status",
+          "started_at",
+          "updated_at"
+        ],
+        "title": "HermesWorkerView",
+        "type": "object"
+      },
       "HitlBanner": {
         "additionalProperties": false,
         "properties": {
@@ -7808,6 +8004,13 @@
               "$ref": "#/components/schemas/RunEvent"
             },
             "title": "Events",
+            "type": "array"
+          },
+          "hermes_workers": {
+            "items": {
+              "$ref": "#/components/schemas/HermesWorkerView"
+            },
+            "title": "Hermes Workers",
             "type": "array"
           },
           "hitl_banner": {

@@ -45,6 +45,7 @@ export const retryNextStep = (): string => tr("等待本次调用返回");
 export const WORKFLOW_LABELS = localized<Record<string, string>>({
   deliberative_blueprint: "多方论证蓝图",
   direct_agent: "直接执行",
+  hermes_orchestrator: "Hermes 自由编排",
   product_blueprint: "产品蓝图",
   full_sdlc_tdd: "全流程 TDD",
   investigate: "只读调查",
@@ -300,6 +301,13 @@ const PROGRESS_LABELS = localized<Record<string, string>>({
   "post_dag.repair_turn_completed": "交付修复轮次完成",
   "post_dag.repair_applied": "交付修复已应用",
   "post_dag.repair_rejected": "交付修复被拒绝",
+  "hermes.worker_spawned": "Hermes 已派发 Worker",
+  "hermes.worker_completed": "Hermes Worker 已完成",
+  "hermes.worker_failed": "Hermes Worker 执行失败",
+  "hermes.worker_timed_out": "Hermes Worker 执行超时",
+  "hermes.worker_cancelled": "Hermes Worker 已取消",
+  "hermes.worker_promoted": "Hermes Worker 变更已合入",
+  "hermes.worker_promotion_rejected": "Hermes Worker 合入被拦截",
 });
 
 export function progressText(event: RunProgressItem | null | undefined): string {
@@ -325,6 +333,15 @@ export function currentStage(projection: RunProjection): CurrentStage {
     return { key: projection.status, label: statusMeta(projection.status).label };
   }
   const node = workflow.current_node || workflow.paused?.node || workflow.failed_node;
+  if (!node && projection.workflow_name === "hermes_orchestrator") {
+    const workers = projection.hermes_workers ?? [];
+    if (workers.some((worker) => worker.status === "running")) {
+      return { key: "hermes_orchestrator", label: tr("Hermes 编排执行中") };
+    }
+    if (workers.length > 0 || projection.status === "running") {
+      return { key: "hermes_orchestrator", label: tr("Hermes 自由编排") };
+    }
+  }
   const stages = projection.stage_pipeline || [];
   const stage =
     stages.find(({ status }) => status === "blocked") ||

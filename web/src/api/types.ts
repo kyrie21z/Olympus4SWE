@@ -64,6 +64,7 @@ export type ProductVerificationView = Schemas["ProductVerificationView"];
 export type ProductCheckItem = Schemas["ProductCheckItem"];
 export type PostDagSummary = Schemas["PostDagSummary"];
 export type PostDagRoundItem = Schemas["PostDagRoundItem"];
+export type HermesWorkerView = Schemas["HermesWorkerView"];
 export type TaskArtifacts = Schemas["TaskArtifacts"];
 export type RecordedAttemptArtifacts = Schemas["RecordedAttemptArtifacts"];
 export type AttemptArtifactsResponse = Schemas["AttemptArtifactsResponse"];

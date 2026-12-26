@@ -42,6 +42,7 @@ from olympus.core.contracts import (
     pending_blocking_challenge_ids,
 )
 from olympus.core.dag import compute_dispatchable_tasks
+from olympus.core.host_exec_policy import redact_secrets
 from olympus.core.store import NotFoundError, RunStore
 from olympus.graph import load_workflow
 from olympus.graph.progress import (
@@ -1060,8 +1061,123 @@ def read_recorded_attempt(
     return {name: art[name] for name in ("diff_patch", "manifest_md", "check_logs", "verdicts")}
 
 
+_HERMES_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+
+def _scrub_worker_text(text: str, *, max_chars: int = 240) -> str:
+    cleaned = _HERMES_BEARER_RE.sub("Bearer [REDACTED]", redact_secrets(text or ""))
+    cleaned = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _build_hermes_workers(
+    store: RunStore, run_id: str, *, workflow_name: str = ""
+) -> list[dict[str, Any]]:
+    list_fn = getattr(store, "list_hermes_workers", None)
+    if not callable(list_fn):
+        return []
+    try:
+        records = list_fn(run_id=run_id, limit=200)
+    except sqlite3.OperationalError:
+        return []
+    views: list[dict[str, Any]] = []
+    for record in records:
+        worktree_path = (
+            record.worktree_path.strip()
+            if isinstance(record.worktree_path, str) and record.worktree_path.strip()
+            else None
+        )
+        worktree_label = Path(worktree_path).name if worktree_path else None
+        stop_reason = _scrub_worker_text(record.error_message, max_chars=240) or None
+        last_activity = record.last_activity_at or record.updated_at or record.created_at
+        views.append(
+            {
+                "worker_id": record.worker_id,
+                "thread_id": record.thread_id,
+                "title": _scrub_worker_text(record.title, max_chars=160) or record.worker_id,
+                "role": str(record.worker_role),
+                "status": str(record.status),
+                "workflow_name": workflow_name,
+                "driver_name": str(record.driver_name or ""),
+                "model": record.model,
+                "workspace_isolation": str(record.workspace_isolation),
+                "read_only": bool(record.read_only),
+                "step_count": max(0, int(record.steps_taken)),
+                "input_tokens": max(0, int(record.input_tokens)),
+                "output_tokens": max(0, int(record.output_tokens)),
+                "worktree_label": worktree_label,
+                "worktree_path": worktree_path,
+                "write_scope": [str(p) for p in record.write_scope[:32]],
+                "skill_refs": [str(s) for s in record.skill_refs[:16]],
+                "task_prompt": _scrub_worker_text(record.task_prompt, max_chars=1200),
+                "stop_reason": stop_reason,
+                "summary": _scrub_worker_text(record.final_summary, max_chars=400),
+                "last_action": _scrub_worker_text(record.last_action, max_chars=160),
+                "last_activity_at": last_activity.isoformat(),
+                "changed_files_count": len(record.changed_files),
+                "changed_files": [str(p) for p in record.changed_files[:40]],
+                "diff_stat": _scrub_worker_text(record.diff_stat, max_chars=160),
+                "promoted": bool(record.promoted),
+                "started_at": record.created_at.isoformat(),
+                "updated_at": record.updated_at.isoformat(),
+                "finished_at": record.finished_at.isoformat() if record.finished_at else None,
+            }
+        )
+    # Pin running/queued workers at the top, then newest first.
+    views.sort(
+        key=lambda item: (
+            0 if item["status"] in ("running", "queued") else 1,
+            -_iso_sort_timestamp(item["started_at"]),
+            item["worker_id"],
+        )
+    )
+    return views
+
+
+def _hermes_progress_summary(
+    kind: str,
+    payload: Mapping[str, Any],
+    *,
+    actor: str,
+    worker_roles: Mapping[str, str],
+) -> str | None:
+    worker_id = payload.get("worker_id")
+    role = str(payload.get("worker_role") or "").strip()
+    if not role and isinstance(worker_id, str):
+        role = worker_roles.get(worker_id, "")
+    if not role and actor.startswith("hermes_worker:"):
+        parts = actor.split(":")
+        if len(parts) >= 2 and parts[1].strip():
+            role = parts[1].strip()
+    label = role or "worker"
+    raw_steps = payload.get("steps_taken")
+    steps = int(raw_steps) if isinstance(raw_steps, int) and raw_steps > 0 else 0
+    step_suffix = f"（{steps} 步）" if steps > 0 else ""
+    if kind == "hermes.worker_spawned":
+        return f"{label} 运行中"
+    if kind == "hermes.worker_completed":
+        return f"{label} 已完成{step_suffix}"
+    if kind == "hermes.worker_failed":
+        return f"{label} 失败{step_suffix}"
+    if kind == "hermes.worker_timed_out":
+        return f"{label} 超时{step_suffix}"
+    if kind == "hermes.worker_cancelled":
+        return f"{label} 已取消"
+    if kind == "hermes.worker_promoted":
+        return f"{label} 变更已合入"
+    if kind == "hermes.worker_promotion_rejected":
+        return f"{label} 合入被拦截"
+    return None
+
+
 def _build_run_progress(
-    snap: dict[str, Any], events: list[RunEvent], dag_nodes: list[dict[str, Any]], run_dir: Path
+    snap: dict[str, Any],
+    events: list[RunEvent],
+    dag_nodes: list[dict[str, Any]],
+    run_dir: Path,
+    hermes_workers: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     publications = {
         "spec.saved": ("spec", "GoalSpec", "spec_id"),
@@ -1082,6 +1198,15 @@ def _build_run_progress(
         "product.verified",
         "post_dag.repro_rechecked", "post_dag.repair_turn_completed",
         "post_dag.repair_applied", "post_dag.repair_rejected",
+        "hermes.worker_spawned", "hermes.worker_completed",
+        "hermes.worker_failed", "hermes.worker_timed_out",
+        "hermes.worker_cancelled", "hermes.worker_promoted",
+        "hermes.worker_promotion_rejected",
+    }
+    worker_roles = {
+        str(w["worker_id"]): str(w["role"])
+        for w in hermes_workers
+        if isinstance(w.get("worker_id"), str) and isinstance(w.get("role"), str)
     }
     tasks = {node["task_id"]: node for node in dag_nodes}
     attempts: dict[str, tuple[int, int]] = {}
@@ -1198,7 +1323,10 @@ def _build_run_progress(
         elif not output and kind in milestones:
             if kind == "run.status_changed" and payload.get("from") == payload.get("to"):
                 continue
-            recent = entry
+            hermes_summary = _hermes_progress_summary(
+                kind, payload, actor=event.actor, worker_roles=worker_roles
+            )
+            recent = entry | {"summary": hermes_summary} if hermes_summary else entry
     return recent, list(reversed(outputs.values()))
 
 
@@ -2663,7 +2791,10 @@ def build_run_projection(
         elif event.event_type == "intake.triaged":
             triage_payload = dict(event.payload)
 
-    recent_progress, key_outputs = _build_run_progress(snap, events, dag_nodes, run_dir)
+    hermes_workers = _build_hermes_workers(store, run_id, workflow_name=workflow_name)
+    recent_progress, key_outputs = _build_run_progress(
+        snap, events, dag_nodes, run_dir, hermes_workers=hermes_workers
+    )
     return {
         "run_id": snap["run_id"],
         "title": snap["title"],
@@ -2737,6 +2868,7 @@ def build_run_projection(
         ),
         "delivery_acceptance": delivery_acceptance,
         "post_dag": post_dag,
+        "hermes_workers": hermes_workers,
         "events": [e.model_dump(mode="json") for e in events[-80:]],
         "latest_event_seq": events[-1].event_seq if events else 0,
     }

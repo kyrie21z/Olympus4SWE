@@ -41,7 +41,7 @@ function WorkButton({ item, selected, choose }: { item: Work; selected: boolean;
   return <button type="button" className="coop-work" data-tone={tone} aria-pressed={selected}
     title={title} onClick={choose}>
     <span><strong>{title}</strong>
-      <small>{item.task?.task_id ?? (item.version ? "v" + item.version : "post-dag")}
+      <small>{item.task?.task_id ?? item.subtitle ?? (item.version ? "v" + item.version : "post-dag")}
         {item.duration ? " · " + formatDurationMs(item.duration) : ""}</small>
     </span>
     <Badge variant={tone}>{t(label)}</Badge>
@@ -160,7 +160,7 @@ function Details({ data, person, item, run, workbench, choose, historical }: {
     <header>
       {person && <Olympian name={person.name} />}
       <div><h3>{person?.name ?? (task ? task.title : t(item?.title ?? ""))}</h3>
-        <small>{person ? t(role(person.name)) : task?.task_id ?? (item?.version ? "v" + item.version : "post-dag")}</small>
+        <small>{person ? t(role(person.name)) : task?.task_id ?? item?.subtitle ?? (item?.version ? "v" + item.version : "post-dag")}</small>
       </div>
     </header>
     {historical && <small>{t("仅统计回放时刻之前的记录，回到最新可查看产物。")}</small>}

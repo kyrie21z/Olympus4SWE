@@ -1110,6 +1110,38 @@ class DeliberationView(StrictModel):
     stage2: DeliberationStage2View | None = None
 
 
+class HermesWorkerView(StrictModel):
+    worker_id: str
+    thread_id: str
+    title: str
+    role: str
+    status: str
+    workflow_name: str = ""
+    driver_name: str = ""
+    model: str | None = None
+    workspace_isolation: str = "worktree"
+    read_only: bool = False
+    step_count: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    worktree_label: str | None = None
+    worktree_path: str | None = None
+    write_scope: list[str] = Field(default_factory=list)
+    skill_refs: list[str] = Field(default_factory=list)
+    task_prompt: str = ""
+    stop_reason: str | None = None
+    summary: str = ""
+    last_action: str = ""
+    last_activity_at: str | None = None
+    changed_files_count: int = 0
+    changed_files: list[str] = Field(default_factory=list)
+    diff_stat: str = ""
+    promoted: bool = False
+    started_at: str
+    updated_at: str
+    finished_at: str | None = None
+
+
 class RunProjection(StrictModel):
     run_id: str
     title: str
@@ -1147,6 +1179,7 @@ class RunProjection(StrictModel):
     traceability_matrix: list[TraceabilityMatrix]
     delivery_acceptance: DeliveryAcceptance | None = None
     post_dag: PostDagSummary | None = None
+    hermes_workers: list[HermesWorkerView] = Field(default_factory=list)
     events: list[RunEvent]
     latest_event_seq: int
 

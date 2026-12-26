@@ -6,6 +6,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -199,6 +200,9 @@ CREATE TABLE IF NOT EXISTS hermes_workers (
     diff_patch_path TEXT,
     final_summary TEXT NOT NULL DEFAULT '',
     error_message TEXT NOT NULL DEFAULT '',
+    task_prompt TEXT NOT NULL DEFAULT '',
+    last_action TEXT NOT NULL DEFAULT '',
+    last_activity_at TEXT,
     promoted INTEGER NOT NULL DEFAULT 0,
     promotion_receipt_json TEXT,
     acceptance_spec_hash TEXT,
@@ -239,6 +243,7 @@ class RunStore:
             conn.executescript(_SCHEMA_SQL)
             self._migrate_runs_columns(conn)
             self._migrate_hermes_threads_columns(conn)
+            self._migrate_hermes_workers_columns(conn)
         finally:
             conn.close()
 
@@ -281,6 +286,21 @@ class RunStore:
             if column in existing:
                 continue
             conn.execute(f"ALTER TABLE hermes_threads ADD COLUMN {ddl}")
+
+    def _migrate_hermes_workers_columns(self, conn: sqlite3.Connection) -> None:
+        existing = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(hermes_workers)").fetchall()
+        }
+        additions: dict[str, str] = {
+            "task_prompt": "task_prompt TEXT NOT NULL DEFAULT ''",
+            "last_action": "last_action TEXT NOT NULL DEFAULT ''",
+            "last_activity_at": "last_activity_at TEXT",
+        }
+        for column, ddl in additions.items():
+            if column in existing:
+                continue
+            conn.execute(f"ALTER TABLE hermes_workers ADD COLUMN {ddl}")
 
     def _migrate_runs_columns(self, conn: sqlite3.Connection) -> None:
         """Idempotently add columns introduced after the initial schema shipped."""
@@ -2160,6 +2180,7 @@ class RunStore:
             if receipt_raw
             else None
         )
+        keys = set(row.keys())
         return WorkerRecord.model_validate(
             {
                 "worker_id": str(row["worker_id"]),
@@ -2190,6 +2211,9 @@ class RunStore:
                 "diff_patch_path": row["diff_patch_path"],
                 "final_summary": str(row["final_summary"] or ""),
                 "error_message": str(row["error_message"] or ""),
+                "task_prompt": str(row["task_prompt"] or "") if "task_prompt" in keys else "",
+                "last_action": str(row["last_action"] or "") if "last_action" in keys else "",
+                "last_activity_at": row["last_activity_at"] if "last_activity_at" in keys else None,
                 "promoted": bool(row["promoted"]),
                 "promotion_receipt": receipt,
                 "acceptance_spec_hash": row["acceptance_spec_hash"],
@@ -2212,7 +2236,8 @@ class RunStore:
                     forbidden_globs_json, strict_scope, skill_refs_json,
                     depth, timeout_s, steps_taken, input_tokens, output_tokens,
                     changed_files_json, diff_stat, diff_patch_path,
-                    final_summary, error_message, promoted, promotion_receipt_json,
+                    final_summary, error_message, task_prompt, last_action, last_activity_at,
+                    promoted, promotion_receipt_json,
                     acceptance_spec_hash, verification_round,
                     created_at, updated_at, finished_at
                 ) VALUES (
@@ -2222,7 +2247,8 @@ class RunStore:
                     ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?,
-                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?,
                     ?, ?,
                     ?, ?, ?
                 )
@@ -2254,6 +2280,9 @@ class RunStore:
                     record.diff_patch_path,
                     record.final_summary,
                     record.error_message,
+                    record.task_prompt,
+                    record.last_action,
+                    record.last_activity_at.isoformat() if record.last_activity_at else None,
                     1 if record.promoted else 0,
                     (
                         record.promotion_receipt.model_dump_json()
@@ -2289,6 +2318,8 @@ class RunStore:
                     diff_patch_path = ?,
                     final_summary = ?,
                     error_message = ?,
+                    last_action = ?,
+                    last_activity_at = ?,
                     promoted = ?,
                     promotion_receipt_json = ?,
                     acceptance_spec_hash = ?,
@@ -2311,6 +2342,8 @@ class RunStore:
                     updated.diff_patch_path,
                     updated.final_summary,
                     updated.error_message,
+                    updated.last_action,
+                    updated.last_activity_at.isoformat() if updated.last_activity_at else None,
                     1 if updated.promoted else 0,
                     (
                         updated.promotion_receipt.model_dump_json()
@@ -2327,6 +2360,36 @@ class RunStore:
             if cursor.rowcount == 0:
                 raise NotFoundError(f"Hermes worker '{updated.worker_id}' not found")
             return updated
+
+    def touch_hermes_worker_activity(
+        self,
+        worker_id: str,
+        *,
+        steps_taken: int | None = None,
+        last_action: str | None = None,
+        last_activity_at: datetime | None = None,
+    ) -> bool:
+        """Atomically update live liveness fields for a running Hermes worker."""
+        now_iso = (last_activity_at or utc_now()).isoformat()
+        clauses = ["last_activity_at = ?", "updated_at = ?"]
+        params: list[Any] = [now_iso, now_iso]
+        if steps_taken is not None and steps_taken >= 0:
+            clauses.append("steps_taken = MAX(steps_taken, ?)")
+            params.append(int(steps_taken))
+        if last_action is not None and last_action.strip():
+            clauses.append("last_action = ?")
+            params.append(last_action.strip())
+        params.append(worker_id)
+        with self._tx() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE hermes_workers
+                SET {", ".join(clauses)}
+                WHERE worker_id = ? AND status = 'running'
+                """,
+                params,
+            )
+            return cursor.rowcount > 0
 
     def get_hermes_worker(self, worker_id: str) -> WorkerRecord | None:
         conn = self._connect()

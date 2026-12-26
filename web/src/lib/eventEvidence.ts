@@ -7,7 +7,23 @@ import { toolCompletion } from "./toolUsage";
 const phases = new Map([
   ["run.created", "运行已创建"], ["spec.saved", "需求规格已保存"],
   ["design.saved", "设计规格已保存"], ["plan.saved", "任务计划已保存"],
+  ["hermes.worker_spawned", "Worker 已启动"],
 ]);
+
+function hermesEventSummary(type: string | undefined, p: Record<string, unknown>): string | undefined {
+  if (!type || !type.startsWith("hermes.worker_")) return undefined;
+  const parts: string[] = [];
+  if (publicId(p.worker_role)) parts.push(p.worker_role);
+  if (typeof p.steps_taken === "number" && Number.isSafeInteger(p.steps_taken) && p.steps_taken > 0) {
+    parts.push(`${p.steps_taken} steps`);
+  }
+  if (publicId(p.driver_name)) parts.push(p.driver_name);
+  const title = publicEvidenceSummary(p.title);
+  if (title) parts.push(title);
+  const diffStat = publicEvidenceSummary(p.diff_stat);
+  if (diffStat) parts.push(diffStat);
+  return parts.length ? parts.join(" · ") : undefined;
+}
 const routine = new Map([
   ["agent.swimlane", "Agent 泳道记录"], ["budget.reserved", "预留模型调用"],
   ["budget.settled", "模型调用已结算"], ["task.leased", "任务执行已开始"],
@@ -27,7 +43,7 @@ export function eventEvidence(event: RunEvent) {
     event_type: type,
     stage: publicId(event.stage) ? event.stage : undefined,
     actor: publicActor(event.actor),
-    task_id: publicId(p.task_id) ? p.task_id : undefined,
+    task_id: publicId(p.task_id) ? p.task_id : (publicId(p.worker_id) ? p.worker_id : undefined),
     created_at: Number.isFinite(date) ? new Date(date).toISOString() : undefined,
     attempt: positiveAttempt(type === "agent.swimlane" ? p.attempts : p.attempt),
     lease_generation: positiveAttempt(p.lease_generation),
@@ -39,7 +55,9 @@ export function eventEvidence(event: RunEvent) {
       (p.decision === "approved" || p.decision === "rejected" || p.decision === "accept_risk") ? p.decision : undefined,
     passed: (type === "review.verdict_recorded" || type === "check.command_completed" || type === "product.verified") &&
       typeof p.passed === "boolean" ? p.passed : undefined,
-    summary: type === "agent.swimlane" ? publicEvidenceSummary(p.summary) : undefined,
+    summary: type === "agent.swimlane"
+      ? publicEvidenceSummary(p.summary)
+      : hermesEventSummary(type, p),
   };
   return { record, keyEvent: Boolean(milestone || phase), category: milestone?.[0],
     label: milestone?.[1] ?? phase ?? (type ? routine.get(type) : undefined) };

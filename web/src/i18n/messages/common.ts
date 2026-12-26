@@ -18,6 +18,8 @@ export const EN: Record<string, string> = {
   "{message}。下一步：{nextStep}。": "{message}. Next step: {nextStep}.",
 
   // workflows
+  "Hermes 自由编排": "Hermes Orchestration",
+  "Hermes 编排执行中": "Hermes orchestrating",
   "产品蓝图": "Product Blueprint",
   "全流程 TDD": "Full SDLC (TDD)",
   "快速补丁": "Fast Patch",

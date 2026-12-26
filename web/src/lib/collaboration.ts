@@ -43,7 +43,7 @@ export function collaborationEvent(event: RunEvent) {
 export type Evidence = ReturnType<typeof collaborationEvent>;
 type Item = {
   id: string; title: string; status: string; task?: DagNode; duration?: number;
-  events: Evidence[]; version?: number; risk?: string | null;
+  events: Evidence[]; version?: number; risk?: string | null; subtitle?: string;
 };
 export type Participant = {
   name: string; events: Evidence[]; links: Map<string, Evidence>; active: Set<string>; right: boolean;
@@ -51,7 +51,10 @@ export type Participant = {
 
 const shifts = new Set(["task.leased", "task.verifying", "task.blocked", "task.accepted",
   "approval.recorded", "review.verdict_recorded", "turn.receipt", "product.verified",
-  "spec.saved", "plan.saved", "design.saved", "post_dag.repair_applied"]);
+  "spec.saved", "plan.saved", "design.saved", "post_dag.repair_applied",
+  "hermes.worker_spawned", "hermes.worker_completed", "hermes.worker_failed",
+  "hermes.worker_timed_out", "hermes.worker_cancelled", "hermes.worker_promoted",
+  "hermes.worker_promotion_rejected"]);
 
 export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: Playback) {
   const people = new Map<string, Participant>();
@@ -90,13 +93,32 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
       : { status: taskDisplayStatus(task, run), duration, risk: task.accepted_risk_reason };
     items.set(id, { id, task, title: task.title, events: [], ...state });
   }
+  for (const worker of run.hermes_workers ?? []) {
+    if (!publicId(worker.worker_id)) continue;
+    const id = "worker:" + worker.worker_id;
+    const startedUs = timestamp(worker.started_at)?.us;
+    const finishedUs = worker.finished_at ? timestamp(worker.finished_at)?.us : undefined;
+    const duration = startedUs !== undefined && finishedUs !== undefined && finishedUs >= startedUs
+      ? (finishedUs - startedUs) / 1000 : undefined;
+    items.set(id, {
+      id,
+      title: `${worker.role} · ${worker.title}`,
+      status: worker.status,
+      duration,
+      subtitle: worker.worker_id,
+      events: [],
+    });
+  }
   const delivery: Item = { id: "delivery", title: "交付复核", status: run.post_dag?.status ?? "idle", events: [] };
   const actors = new Map<Evidence, Participant>();
   for (const row of rows) {
     const type = row.event_type;
     if (!type || !row.actor) continue;
     const [prefix, suffix, extra] = row.actor.split(":");
-    const name = gods.get(prefix.toLowerCase()) ?? row.actor;
+    const lowerPrefix = prefix.toLowerCase();
+    const name = lowerPrefix === "hermes_worker" && suffix
+      ? `Hermes · ${suffix}`
+      : (gods.get(lowerPrefix) ?? row.actor);
     const current = row.event_seq > (boundary?.event_seq ?? 0);
     let item: Item | undefined;
     if (row.hash && (type === "approval.recorded" || /^(plan|design|spec)\.saved$/.test(type))) {
@@ -104,12 +126,15 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
     } else if (current && (row.task_id === "post-dag" || type.startsWith("post_dag.") ||
         type === "product.verified" || type === "delivery.checks_completed")) {
       item = delivery;
+    } else if (type.startsWith("hermes.worker_") && row.task_id) {
+      item = items.get("worker:" + row.task_id);
     } else if (current && row.task_id) {
       item = items.get("task:" + row.task_id);
     } else if (current && type === "budget.settled" && name === "Hephaestus" && suffix && !extra) {
       item = items.get("task:" + suffix);
     }
-    if (!item && !gods.has(prefix.toLowerCase()) && !row.tool &&
+    if (!item && !gods.has(lowerPrefix) && !row.tool &&
+        !type.startsWith("hermes.worker_") &&
         type !== "budget.settled" && type !== "agent.swimlane" && type !== "approval.recorded" &&
         type !== "turn.receipt" && type !== "review.verdict_recorded") continue;
     let person = people.get(name);

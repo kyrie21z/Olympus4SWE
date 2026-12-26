@@ -44,6 +44,12 @@ export function classifyMilestone(event: RunEvent): [MilestoneCategory, string] 
       if (!checked || typeof failed !== "number" || !Number.isInteger(failed) || failed < 0 || failed > checked) return;
       return failed === 0 ? ["审查与验收", "交付复验通过"] : ["故障", "交付复验未通过"];
     }
+    case "hermes.worker_completed": return ["审查与验收", "Worker 已完成"];
+    case "hermes.worker_promoted": return ["审查与验收", "Worker 变更已合入"];
+    case "hermes.worker_failed": return ["故障", "Worker 执行失败"];
+    case "hermes.worker_timed_out": return ["故障", "Worker 执行超时"];
+    case "hermes.worker_promotion_rejected": return ["故障", "Worker 合入被拦截"];
+    case "hermes.worker_cancelled": return ["人工干预", "Worker 已取消"];
   }
 }
 
@@ -66,7 +72,9 @@ export function indexMilestones(events: RunEvent[]) {
     if (!classified) continue;
     const [category, label] = classified;
     const p = event.payload ?? {};
-    const target = event.event_type === "approval.recorded" ? (publicId(p.target_id) ? p.target_id : p.target) : p.task_id;
+    const target = event.event_type === "approval.recorded"
+      ? (publicId(p.target_id) ? p.target_id : p.target)
+      : (publicId(p.task_id) ? p.task_id : p.worker_id);
     const stop = { seq: event.event_seq, label, target: publicId(target) ? target : undefined,
       actor: publicId(event.actor) ? event.actor : undefined };
     stops.push(stop);

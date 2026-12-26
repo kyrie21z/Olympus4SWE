@@ -2430,6 +2430,106 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** HermesWorkerView */
+        HermesWorkerView: {
+            /** Changed Files */
+            changed_files?: string[];
+            /**
+             * Changed Files Count
+             * @default 0
+             */
+            changed_files_count: number;
+            /**
+             * Diff Stat
+             * @default
+             */
+            diff_stat: string;
+            /**
+             * Driver Name
+             * @default
+             */
+            driver_name: string;
+            /** Finished At */
+            finished_at?: string | null;
+            /**
+             * Input Tokens
+             * @default 0
+             */
+            input_tokens: number;
+            /**
+             * Last Action
+             * @default
+             */
+            last_action: string;
+            /** Last Activity At */
+            last_activity_at?: string | null;
+            /** Model */
+            model?: string | null;
+            /**
+             * Output Tokens
+             * @default 0
+             */
+            output_tokens: number;
+            /**
+             * Promoted
+             * @default false
+             */
+            promoted: boolean;
+            /**
+             * Read Only
+             * @default false
+             */
+            read_only: boolean;
+            /** Role */
+            role: string;
+            /** Skill Refs */
+            skill_refs?: string[];
+            /** Started At */
+            started_at: string;
+            /** Status */
+            status: string;
+            /**
+             * Step Count
+             * @default 0
+             */
+            step_count: number;
+            /** Stop Reason */
+            stop_reason?: string | null;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /**
+             * Task Prompt
+             * @default
+             */
+            task_prompt: string;
+            /** Thread Id */
+            thread_id: string;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at: string;
+            /** Worker Id */
+            worker_id: string;
+            /**
+             * Workflow Name
+             * @default
+             */
+            workflow_name: string;
+            /**
+             * Workspace Isolation
+             * @default worktree
+             */
+            workspace_isolation: string;
+            /** Worktree Label */
+            worktree_label?: string | null;
+            /** Worktree Path */
+            worktree_path?: string | null;
+            /** Write Scope */
+            write_scope?: string[];
+        };
         /** HitlBanner */
         HitlBanner: {
             /** Actions */
@@ -3690,6 +3790,8 @@ export interface components {
             design_approved: boolean;
             /** Events */
             events: components["schemas"]["RunEvent"][];
+            /** Hermes Workers */
+            hermes_workers?: components["schemas"]["HermesWorkerView"][];
             hitl_banner?: components["schemas"]["HitlBanner"] | null;
             /** Key Outputs */
             key_outputs: components["schemas"]["KeyOutputItem"][];

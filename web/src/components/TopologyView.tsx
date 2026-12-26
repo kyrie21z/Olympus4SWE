@@ -150,7 +150,12 @@ function workflowBadge(projection: RunProjection | null): string {
   const workflow = projection.workflow;
   const name = workflow.name || projection.workflow_name || "workflow";
   const label = WORKFLOW_LABELS[name] || name;
-  if (!workflow.graph?.nodes?.length) return tr("{label} · 拓扑不可用", { label });
+  if (!workflow.graph?.nodes?.length) {
+    if (name === "hermes_orchestrator" || (projection.hermes_workers?.length ?? 0) > 0) {
+      return tr("{label} · 实时 Worker 看板", { label });
+    }
+    return tr("{label} · 拓扑不可用", { label });
+  }
   const current = workflowCurrentNode(workflow);
   const currentText = current ? `${NODE_LABELS[current] || current} (${current})` : "";
   return `${label} · ${workflow.topology || "topology"} · stop=${workflow.stop_after || "-"}${

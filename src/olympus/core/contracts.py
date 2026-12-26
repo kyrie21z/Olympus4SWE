@@ -2170,6 +2170,9 @@ class WorkerRecord(StrictModel):
     diff_patch_path: str | None = None
     final_summary: str = ""
     error_message: str = ""
+    task_prompt: str = ""
+    last_action: str = ""
+    last_activity_at: datetime | None = None
     promoted: bool = False
     promotion_receipt: PromotionReceipt | None = None
     acceptance_spec_hash: str | None = None

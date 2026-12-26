@@ -225,9 +225,12 @@ class AntigravityDriver:
             allowed_write_scope=request.write_scope,
             forbidden_globs=request.forbidden_globs,
             strict_scope=request.strict_scope,
+            forbidden_abs_paths=request.masked_host_paths,
+            check_escaping_symlinks=True,
         )
         if gate.rejected:
-            reason = turn.clean(gate.rejection_message())
+            gate_reason = turn.clean(gate.rejection_message())
+            reason = f"{reason}; {gate_reason}" if reason else gate_reason
         return turn.finish(reason)
 
 

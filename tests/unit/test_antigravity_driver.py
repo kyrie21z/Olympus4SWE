@@ -1,4 +1,8 @@
-"""Offline tests for the documented agy NDJSON protocol."""
+"""Offline tests for the documented agy NDJSON protocol.
+
+The fake CLI mirrors the documented stdin ``event: "user"`` envelope, omitted ``-p``,
+and inclusive ``usage.input_tokens`` semantics; a real agy binary was unavailable locally.
+"""
 
 from __future__ import annotations
 
@@ -33,6 +37,11 @@ if prompt == "diagnostic":
     sys.exit(1)
 if prompt == "scope":
     Path("forbidden.txt").write_text("changed")
+if prompt == "scope_sleep":
+    Path("forbidden.txt").write_text("changed")
+    time.sleep(30)
+if prompt == "symlink":
+    Path("escape_link").symlink_to(Path(__file__).with_name("outside.txt"))
 if prompt == "short":
     text = "1 4096 no " + os.environ["GOOGLE_API_KEY"]
     emit("step_update",step_index=1,state="DONE",step_type="agent_response",text_delta=text)
@@ -232,6 +241,32 @@ def test_direct_gate_and_masked_paths(agy: Path) -> None:
     assert not (agy.parent / "command.json").exists()
     result = driver.run_turn(req.model_copy(update={"write_scope": ["allowed.txt"]}))
     assert not result.completed and "forbidden.txt" in result.stop_reason
+
+
+def test_escaping_symlink_rejected(agy: Path) -> None:
+    root = agy.parent
+    outside = root / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    try:
+        probe = root / "probe_link"
+        probe.symlink_to(outside)
+        probe.unlink()
+    except OSError:
+        pytest.skip("symlink creation unavailable on this platform")
+    result = AntigravityDriver().run_turn(
+        request_for(root, "symlink").model_copy(update={"write_scope": ["escape_link"]})
+    )
+    assert not result.completed
+    assert "escaping symlink" in result.stop_reason and "escape_link" in result.stop_reason
+
+
+def test_existing_failure_reason_preserved_when_gate_rejects(agy: Path) -> None:
+    result = AntigravityDriver(print_timeout=0.5).run_turn(
+        request_for(agy.parent, "scope_sleep")
+    )
+    assert not result.completed
+    assert result.stop_reason.startswith("timeout")
+    assert "forbidden.txt" in result.stop_reason
 
 
 def test_budget_preflight_and_receipt_failure(agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:

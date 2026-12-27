@@ -7,7 +7,11 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 from tests.evals.vision_qa.cli import _send_rpc, start_session
+from tests.evals.vision_qa.daemon import socket_path_for_session
+from tests.evals.vision_qa.journeys import build_blind_actor_prompt
 
 _FIXTURE_HTML = """<!doctype html>
 <html>
@@ -79,8 +83,26 @@ class _FixtureHandler(BaseHTTPRequestHandler):
         return
 
 
+def test_vision_qa_helpers_without_browser(tmp_path: Path) -> None:
+    """Verify socket path length safety and blind-actor prompt without Playwright."""
+    deep_dir = tmp_path / ("nested_" * 15) / "journey"
+    sock = socket_path_for_session(deep_dir)
+    assert len(str(sock)) < 64
+    prompt = build_blind_actor_prompt(
+        repo_root=tmp_path,
+        session_dir=deep_dir,
+        initial_actor_image=deep_dir / "steps" / "000_actor.png",
+        journey_id="J_unit",
+        human_goal="Verify login flow.",
+        acceptance_criteria=["Login button visible"],
+    )
+    assert "Zero Source Code" in prompt
+    assert "J_unit" in prompt
+
+
 def test_vision_qa_blackbox_isolation_and_artifacts(tmp_path: Path) -> None:
     """Verify pure-vision actions, zero DOM/sidecar leakage, wait-change, and report generation."""
+    pytest.importorskip("playwright.sync_api")
     server = HTTPServer(("127.0.0.1", 0), _FixtureHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)

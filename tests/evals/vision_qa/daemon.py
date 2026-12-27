@@ -16,16 +16,7 @@ import socket
 import sys
 import time
 from pathlib import Path
-from typing import Any, Literal
-
-from playwright.sync_api import (
-    Browser,
-    BrowserContext,
-    ConsoleMessage,
-    Page,
-    Response,
-    sync_playwright,
-)
+from typing import TYPE_CHECKING, Any, Literal
 
 from tests.evals.vision_qa.compositor import VisualCompositor
 from tests.evals.vision_qa.report import render_report_markdown
@@ -37,6 +28,9 @@ from tests.evals.vision_qa.schemas import (
     StepRecord,
     append_jsonl,
 )
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Browser, BrowserContext, ConsoleMessage, Page, Response
 
 
 def socket_path_for_session(session_dir: Path) -> Path:
@@ -66,6 +60,8 @@ class VisionQASession:
             encoding="utf-8",
         )
 
+        from playwright.sync_api import sync_playwright
+
         self._pw = sync_playwright().start()
         self._browser: Browser = self._pw.chromium.launch(headless=not config.headed)
         self._compositor = VisualCompositor(
@@ -89,10 +85,10 @@ class VisionQASession:
         self._forensics: list[ForensicEvent] = []
         self._closed = False
 
-        self._context.on("page", self._on_new_page)
         self._page: Page = self._context.new_page()
         self._attach_page_listeners(self._page)
         self._pages.append(self._page)
+        self._context.on("page", self._on_new_page)
 
         self._page.goto(config.url, wait_until="domcontentloaded", timeout=30_000)
         with contextlib.suppress(Exception):

@@ -4,13 +4,14 @@
 
 ---
 
-## 1. 录制清单（共 2 支核心视频 + 1 套静态截图包）
+## 1. 录制清单（共 2 支答辩成片 + 8 支原始实录素材 + 1 套静态截图包）
 
 | 编号 | 文件名 / 产物 | 目标时长 | 核心覆盖内容 | 当前状态 |
 | :--- | :--- | :---: | :--- | :--- |
-| V-01 | `01-主流程端到端演示.mp4` | 2.0–2.5 min | 真实用户通过 Zeus 创建需求 → Stage 1 四角色对齐与自由修订意图护栏（`#538`）→ 确认交棒 Hermes 并在主对话流实时查看活跃 `orch-*` 任务及一键跳转 Ariadne 编排详情（`#534`/`#540`）→ 独立验货 L0 回执卡与 L1 证据宽窗展示（`#528`） | `[待补充：录制并上传成片或填 Release 链接]` |
-| V-02 | `02-纯视觉零接口QA实跑加速录屏.mp4` | 1.0–1.5 min | 基于 `tests/evals/vision_qa/`（`#536`/`#542`）在最新主线提交上的纯视觉零接口黑盒实跑录屏，保留原始 `1440x900` 视角与操作字幕条，对分钟级异步等待段做清晰标注的 4x–8x 加速，末尾切入自动生成的 `report.md` 与 `sidecar_forensics.json` 取证概览 | `[待补充：终轮 Vision QA 跑通后转码并归档]` |
-| S-01 | `screenshots/` 静态证据截图包 | 6–8 张 PNG | 见下方第 2 节规范，作为演示现场防翻车兜底素材与工程笔记引用图 | `[待补充：终轮实跑后归档]` |
+| V-01 | `01-主流程端到端演示.mp4` | 2.0–2.5 min | 基于 `J3` 与 `J4` 原始实录剪辑：Zeus 交棒 Hermes → 活跃 `orch-*` 编排进度与 Ariadne 详情深潜 → 独立验货 L0 绿灯回执卡与 L1 证据宽窗（`11/11 PASS`、27 张实机截图）→ `blacknote-v2` 实机 `7/7` 旅程持久化验收 | 原始实录已就绪，待答辩前剪辑压缩或挂 Release |
+| V-02 | `02-纯视觉零接口QA实跑加速录屏.mp4` | 1.0–1.5 min | 基于 Step 5（`J5_1`–`J5_5`）纯视觉零接口黑盒实录剪辑：保留 `1440x900` 视角、100px 标尺准星与字幕条，4x–8x 加速等待段，展示 5 类工作流 `5/5 PASS` 与 `report.md` / `sidecar_forensics.json` 零报错取证 | 原始实录已就绪，待答辩前剪辑压缩或挂 Release |
+| R-01 | 8 支核心原始 `.webm` 实录素材（下表第 4 节） | 合计 `136m 22s` | 2026-12-27 终轮全量盲测（`#558` + `#561`–`#584`，终态 `ad9c3ce`）实机录屏，存放于本地报告目录 `tests/evals/reports/vision_qa/20261227_after_558_565/` | **已实录完成（8/8 归档索引已回填）** |
+| S-01 | `screenshots/` 静态证据截图包 | 6–8 张 PNG | 见下方第 2 节规范，可从上述实录各目录的 `steps/*_actor.png` 脱敏精选导出，作为演示现场防翻车兜底素材 | 待答辩前精选导出 |
 
 ---
 
@@ -47,10 +48,27 @@
 
 ---
 
-## 4. 视频资产索引表（录制完成后填写）
+## 4. 2026-12-27 已实录的 8 支核心 `.webm` 演示与盲测视频索引
+
+> **仓库边界说明**：以下 8 支原始 `.webm` 录屏单支体积为 `69.6 MB`–`403.7 MB`（合计约 `1.19 GB`），**不提交进 Git 仓库**，仅保留于本地项目根相对路径 `tests/evals/reports/vision_qa/20261227_after_558_565/<Journey>/video.webm`（同目录附带 `report.md`、`sidecar_forensics.json` 与逐帧 `steps/*_actor.png`）。答辩前按第 3 节规范剪辑压缩为 MP4 或挂载至 GitHub Release 链接。
+>
+> 如需制作 Before / After 对比片段，本地对照基线位于 `tests/evals/reports/vision_qa/20261227_before_c0ee4e3/J2_blacknote_before/`（基线 `c0ee4e3`）及 `tests/evals/reports/vision_qa/20261227_after_548/J2_blacknote_delivery_verify/`（PR `#561` 前 0 截图现场）。
+
+| 序号 | Journey ID（相对项目根路径） | 时长 / 步数 | 体积 | 核心画面亮点 | 12 分钟答辩 PPT 精选切片建议 |
+| :---: | :--- | :---: | :---: | :--- | :--- |
+| 1 | `J3_blacknote_green_delivery`<br>`tests/evals/reports/vision_qa/20261227_after_558_565/J3_blacknote_green_delivery/video.webm` | `38m 59s` / `113 步` | `403.7 MB` | `os_bwrap` 独立验收 `11/11 PASS`（0 项未验证），L1 证据宽窗逐页展示 `27` 张实机运行截图与 `6` 份脱敏日志，队列互斥计数与 3 阶段条对齐 | **V-01 主切片（45–60s）**：加速等待段，重点展示 Zeus 交棒、L0 绿灯回执卡与 L1 截图画廊切换 |
+| 2 | `J4_blacknote_app_e2e`<br>`tests/evals/reports/vision_qa/20261227_after_558_565/J4_blacknote_app_e2e/video.webm` | `7m 57s` / `58 步` | `70.0 MB` | 交付产物 `blacknote-v2` 实机 `7/7` 用户旅程全过（增删改查、标签、导出与 `systemctl --user restart` 重启后数据持久化），`forensics = 0` | **V-01 结尾切片（20–25s）**：展示「交付物可真跑、重启不丢数据」的最终验收画面 |
+| 3 | `J5_1_pstack_bugfix_after_569_572`<br>`tests/evals/reports/vision_qa/20261227_after_558_565/J5_1_pstack_bugfix_after_569_572/video.webm` | `9m 05s` / `32 步` | `69.6 MB` | `pstack_bugfix` 端到端修复（`3m 39s`），STAGE 04/05/06 全 `1/1`，修复 `C#`/`F#` 与 `snake_case` 摘要提取，单测 `42 → 46`，`forensics = 0` | **V-02 起始切片（15–20s）**：保留 100px 标尺准星与字幕条，演示纯视觉盲测驱动定位与修复 |
+| 4 | `J5_2_pstack_craft`<br>`tests/evals/reports/vision_qa/20261227_after_558_565/J5_2_pstack_craft/video.webm` | `11m 57s` / `42 步` | `92.7 MB` | `pstack_craft` 6 阶段全亮（`explore → architect → build → hygiene → interrogate(Momus) → verify_surface`，`5m 01s`），交付阅读时长与 `/`、`Escape` 快捷键，单测 `46 → 57` | **V-02 多阶段切片（10–15s）**：截取 6 阶段进度条全亮与 Momus 冷启动复核绿灯 |
+| 5 | `J5_3_pstack_arena`<br>`tests/evals/reports/vision_qa/20261227_after_558_565/J5_3_pstack_arena/video.webm` | `17m 19s` / `60 步` | `135.7 MB` | `pstack_arena` 并行双候选真实 `winner_plus_graft`（`6m 37s`）：`cand_2`（`9.35`）胜过 `cand_1`（`8.71`）并嫁接 `mrr === 1` 断言，交付 516 行 `src/search.js`，单测 `57 → 66` | **架构亮点切片（15–20s）**：展示双候选竞争评分与 `arena.grafted` 跨方案嫁接事件 |
+| 6 | `J5_4_pstack_hillclimb`<br>`tests/evals/reports/vision_qa/20261227_after_558_565/J5_4_pstack_hillclimb/video.webm` | `25m 05s` / `86 步` | `209.6 MB` | `bwrap` 沙盒内 5 轮 500 笔记真实基准爬坡（二轮 `8m 06s`）：Iter 1 退步自动回退，Iter 2–5 连续保留，`12.187 ms → 7.070 ms`（沙盒 `1.72x` / 主仓 `1.63x`） | **量化高潮切片（20–25s）**：突出退步自动回退与 5 轮实测 `1.72x` 性能提升 |
+| 7 | `J5_5_investigate_fast_patch`<br>`tests/evals/reports/vision_qa/20261227_after_558_565/J5_5_investigate_fast_patch/video.webm` | `13m 16s` / `50 步` | `109.5 MB` | Turn A `investigate` 只读调查护栏（`98s` 零改仓精准定位 `src/app.js` 缺失 `HEAD` 处理）；Turn B 现场捕获 `_spec_forbidden_paths` P0 阻断 | **护栏对照切片前半（10–15s）**：展示「只查不改」只读护栏与纯视觉盲测抓真 Bug 过程 |
+| 8 | `J5_5_fast_patch_after_582`<br>`tests/evals/reports/vision_qa/20261227_after_558_565/J5_5_fast_patch_after_582/video.webm` | `12m 43s` / `49 步` | `97.7 MB` | PR `#582`/`#584` 修复后的 `repo_fast_patch` 复验（`2m 58s`，Attempt `1/3` 一次通过，`+49/-2` 严格控界），Argus 冷启动复核通过，单测 `66 → 67/67` | **护栏对照切片后半（15s）**：与第 7 支拼接为「捕障 → 提 PR 修复 → 一次通过」完整对照 |
+
+### 答辩成片与 Release 挂载索引（剪辑完成后填写）
 
 | 编号 | 资产名称 | 存储方式（仓内路径 / GitHub Release 链接） | 时长 / 体积 | 录制基线提交 |
 | :--- | :--- | :--- | :--- | :--- |
-| V-01 | 主流程端到端演示 | `[待补充]` | `[待补充]` | `[待补充]` |
-| V-02 | 纯视觉零接口 QA 实跑加速录屏 | `[待补充]` | `[待补充]` | `[待补充]` |
-| S-01 | 关键节点截图包（`screenshots/`） | `[待补充]` | `[待补充]` | `[待补充]` |
+| V-01 | 主流程端到端演示成片 | `[待补充：剪辑压缩或挂 GitHub Release 链接]` | `[待补充]` | `ad9c3ce` |
+| V-02 | 纯视觉零接口 QA 实跑加速成片 | `[待补充：剪辑压缩或挂 GitHub Release 链接]` | `[待补充]` | `ad9c3ce` |
+| S-01 | 关键节点截图包（`screenshots/`） | `[待补充：从 steps/*_actor.png 精选脱敏导出]` | `[待补充]` | `ad9c3ce` |

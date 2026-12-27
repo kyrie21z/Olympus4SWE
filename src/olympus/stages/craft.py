@@ -70,10 +70,12 @@ from olympus.harness.worktree import (
 )
 from olympus.providers.base import LLMProvider
 from olympus.stages.common import default_artifacts_root, format_workspace_inventory
+from olympus.tools import aci as _aci
 from olympus.tools.aci import (
     WorkspacePolicy,
     WorkspaceToolkit,
     remap_sandbox_pythonpath,
+    toolchain_env_overrides,
     trusted_system_bin_dirs,
 )
 
@@ -117,6 +119,15 @@ _FORBIDDEN_REPRO_FLAGS: frozenset[str] = frozenset(
         "-p",
         "--eval",
         "--exec",
+        "--print",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--test-reporter-destination",
+        "--test-update-snapshots",
+        "--env-file",
+        "--env-file-if-exists",
         "--fix",
         "--fix-only",
         "--unsafe-fixes",
@@ -387,69 +398,81 @@ def _resolve_trusted_executable(
     sandbox_resolved = sandbox_root.resolve()
     trusted_dirs = _trusted_bin_dirs(host_root=host_root, sandbox_root=sandbox_root)
     trusted_set = {d for d in trusted_dirs} | {d.resolve(strict=False) for d in trusted_dirs}
-    if "/" in raw_cmd0 or "\\" in raw_cmd0:
-        raw_path = Path(raw_cmd0)
+    standard_set = {d for d in _TRUSTED_SYSTEM_BIN_DIRS} | {
+        d.resolve(strict=False) for d in _TRUSTED_SYSTEM_BIN_DIRS
+    }
+    untrusted_roots = (
+        host_resolved,
+        sandbox_resolved,
+        *_UNTRUSTED_PATH_PREFIXES,
+        Path(tempfile.gettempdir()).resolve(),
+    )
+
+    def _validate_candidate(raw_path: Path, label: str) -> tuple[str | None, str | None]:
         if not raw_path.is_absolute() or ".." in raw_path.parts:
-            return None, f"relative or traversal executable path is forbidden: {raw_cmd0!r}"
+            return None, f"relative or traversal executable path is forbidden: {label!r}"
         resolved = raw_path.resolve(strict=False)
-        for bad in (host_resolved, sandbox_resolved, *_UNTRUSTED_PATH_PREFIXES):
+        for bad in untrusted_roots:
             if (
                 raw_path == bad
                 or raw_path.is_relative_to(bad)
                 or resolved == bad
                 or resolved.is_relative_to(bad)
             ):
-                return None, f"executable inside untrusted directory is forbidden: {raw_cmd0!r}"
+                return None, f"executable inside untrusted directory is forbidden: {label!r}"
         sys_exe = Path(sys.executable)
         sys_exe_resolved = sys_exe.resolve()
         raw_trusted = raw_path == sys_exe or raw_path.parent in trusted_set
         resolved_trusted = resolved == sys_exe_resolved or resolved.parent in trusted_set
-        if (
-            not resolved_trusted
-            and raw_path.parent in trusted_set
-            and raw_path.parent.name in {"bin", "Scripts"}
-        ):
-            # Allow toolchain symlinks inside the same narrow version prefix
-            # (e.g. ~/.nvm/versions/node/v24/bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js).
-            raw_prefix = raw_path.parent.resolve(strict=False).parent
+        if not resolved_trusted and raw_path.parent in trusted_set:
+            raw_dir_resolved = raw_path.parent.resolve(strict=False)
             home = Path.home()
             home_res = home.resolve(strict=False)
             broad_prefixes = {
                 Path("/"),
                 Path("/home"),
                 Path("/Users"),
+                Path("/opt"),
+                Path("/var"),
+                Path("/tmp"),
                 home,
                 home_res,
                 home / ".local",
                 home_res / ".local",
+                home / ".local" / "share",
+                home_res / ".local" / "share",
                 home / ".cargo",
                 home_res / ".cargo",
             }
-            if raw_prefix not in broad_prefixes and resolved.is_relative_to(raw_prefix):
+            if raw_dir_resolved not in broad_prefixes and resolved.is_relative_to(raw_dir_resolved):
                 resolved_trusted = True
+            elif raw_path.parent.name in {"bin", "Scripts", "shims"}:
+                # Allow toolchain symlinks inside the same narrow version prefix
+                # (e.g. ~/.nvm/versions/node/v24/bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js).
+                raw_prefix = raw_dir_resolved.parent
+                if raw_prefix not in broad_prefixes and resolved.is_relative_to(raw_prefix):
+                    resolved_trusted = True
         if not (raw_trusted and resolved_trusted):
-            return None, f"executable path is outside trusted bin directories: {raw_cmd0!r}"
+            return None, f"executable path is outside trusted bin directories: {label!r}"
+        if (
+            resolved != sys_exe_resolved
+            and resolved.parent not in standard_set
+            and resolved.exists()
+            and _aci._has_world_writable_ancestor(resolved)
+        ):
+            return None, f"resolved executable has world-writable ancestor: {label!r}"
         if not raw_path.is_file() or not os.access(raw_path, os.X_OK):
-            return None, f"trusted executable path not found or not executable: {raw_cmd0!r}"
+            return None, f"trusted executable path not found or not executable: {label!r}"
         return str(raw_path), None
+
+    if "/" in raw_cmd0 or "\\" in raw_cmd0:
+        return _validate_candidate(Path(raw_cmd0), raw_cmd0)
 
     safe_path = os.pathsep.join(str(d) for d in trusted_dirs)
     found = shutil.which(raw_cmd0, path=safe_path)
     if found is None:
         return raw_cmd0, None
-    found_raw = Path(found)
-    found_resolved = found_raw.resolve(strict=False)
-    for bad in (host_resolved, sandbox_resolved, *_UNTRUSTED_PATH_PREFIXES):
-        if (
-            found_raw == bad
-            or found_raw.is_relative_to(bad)
-            or found_resolved == bad
-            or found_resolved.is_relative_to(bad)
-        ):
-            return None, f"resolved binary inside untrusted directory is forbidden: {found!r}"
-    if found_raw.parent not in trusted_set and found_resolved.parent not in trusted_set:
-        return None, f"resolved binary is outside trusted bin directories: {found!r}"
-    return found, None
+    return _validate_candidate(Path(found), found)
 
 
 def _effective_repro_runner(argv: Sequence[str]) -> str:
@@ -883,10 +906,20 @@ def _parse_sandboxed_repro_argv(
         return None, allow_issue
     host_str = str(host_root.resolve())
     sandbox_resolved = sandbox_root.resolve()
+    eff_runner = _effective_repro_runner(argv)
     for arg in raw_argv[1:]:
         flag_issue = _has_forbidden_flag(arg)
         if flag_issue is not None:
             return None, flag_issue
+        if eff_runner == "node":
+            lowered = arg.lower()
+            if (
+                arg == "-r"
+                or (arg.startswith("-") and not arg.startswith("--") and "r" in arg[1:].lower())
+            ):
+                return None, f"short flag -r (in {arg!r}) is forbidden for node in repro_command"
+            if lowered.startswith("data:") or "=data:" in lowered:
+                return None, f"data: URL argument {arg!r} is forbidden for node in repro_command"
         if host_str and host_str in arg:
             return None, f"repro_command argument references host workspace: {arg!r}"
         if arg.startswith("~") or ".." in Path(arg).parts:
@@ -1050,7 +1083,8 @@ def _run_argv_command(
     repro_tmp = (cwd_resolved.parent / f".{cwd_resolved.name}-repro-tmp").resolve()
     repro_home = repro_tmp / "home"
     repro_home.mkdir(parents=True, exist_ok=True)
-    safe_path = _sanitized_path(host_root=host_root, sandbox_root=cwd_resolved)
+    trusted_dirs = _trusted_bin_dirs(host_root=host_root, sandbox_root=cwd_resolved)
+    safe_path = os.pathsep.join(str(d) for d in trusted_dirs)
     if "/" not in argv[0] and "\\" not in argv[0] and shutil.which(argv[0], path=safe_path) is None:
         shutil.rmtree(repro_tmp, ignore_errors=True)
         return 127, f"Command not found: {argv[0]}"
@@ -1081,6 +1115,7 @@ def _run_argv_command(
     env["NPM_CONFIG_CACHE"] = str(repro_tmp / "npm_cache")
     env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
     env["PYTEST_ADDOPTS"] = f"-o cache_dir={repro_tmp / 'pytest_cache'} -p no:cacheprovider"
+    env.update(toolchain_env_overrides(trusted_dirs, cache_root=repro_tmp))
 
     cmd: list[str] = list(argv)
     if bwrap_bin is not None:

@@ -168,6 +168,10 @@ export const EN: Record<string, string> = {
     "GoalSpec v{ver} is ready for human approval.",
   "已完成{label}，DesignSpec v{ver} 已就绪（{modules} 个模块）":
     "{label} complete — DesignSpec v{ver} ready ({modules} modules).",
+  "正在执行{label}，持续完善架构与模块契约…":
+    "Running {label} — refining architecture and module contracts…",
+  "DesignSpec v{ver} 已生成（{modules} 个模块），等待人工确认":
+    "DesignSpec v{ver} ready ({modules} modules) — awaiting human confirmation.",
   "查看 DesignSpec": "View DesignSpec",
   "任务计划已生成（共 {count} 项任务）": "TaskPlan ready ({count} tasks).",
   "查看任务计划": "View TaskPlan",

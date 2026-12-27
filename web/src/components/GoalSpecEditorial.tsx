@@ -681,40 +681,40 @@ export function GoalSpecEditorialReview({
         ) : null}
       </div>
 
-      {revisionOpen ? (
-        <div className="approval-revise goalspec-revise-box" data-revise-panel="approve_spec">
-          <textarea
-            ref={revisionInput}
-            className="field"
-            id="revision-feedback-approve_spec"
-            rows={3}
-            value={revisionFeedback}
-            placeholder={t("描述需要修订的需求、边界或验收标准…")}
-            onChange={(event) => setRevisionFeedback(event.target.value)}
-          />
-          <div className="goalspec-revise-actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setRevisionOpen(false)}
-            >
-              {t("取消")}
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-revise-submit="approve_spec"
-              disabled={disabled || !revisionFeedback.trim()}
-              onClick={submitRevision}
-            >
-              {t("提交修订意见")}
-            </button>
-          </div>
-        </div>
-      ) : null}
-
       {/* Sticky Bottom Decision Bar + Section Anchor Nav */}
       <footer className="goalspec-sticky-bar" data-goalspec-sticky-bar="true">
+        {revisionOpen ? (
+          <div className="approval-revise goalspec-revise-box" data-revise-panel="approve_spec">
+            <textarea
+              ref={revisionInput}
+              className="field"
+              id="revision-feedback-approve_spec"
+              rows={3}
+              value={revisionFeedback}
+              placeholder={t("描述需要修订的需求、边界或验收标准…")}
+              onChange={(event) => setRevisionFeedback(event.target.value)}
+            />
+            <div className="goalspec-revise-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setRevisionOpen(false)}
+              >
+                {t("取消")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-revise-submit="approve_spec"
+                disabled={disabled || !revisionFeedback.trim()}
+                onClick={submitRevision}
+              >
+                {t("提交修订意见")}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <nav className="goalspec-anchor-nav" aria-label={t("规格目录导航")}>
           {anchors.map((anchor) => (
             <button
@@ -735,8 +735,15 @@ export function GoalSpecEditorialReview({
             type="button"
             className="btn"
             data-revise-toggle="approve_spec"
+            aria-expanded={revisionOpen}
             disabled={disabled}
-            onClick={() => setRevisionOpen((open) => !open)}
+            onClick={() => {
+              setRevisionOpen((open) => {
+                const next = !open;
+                if (next) requestAnimationFrame(() => revisionInput.current?.focus());
+                return next;
+              });
+            }}
           >
             {t("提修改意见")}
           </button>

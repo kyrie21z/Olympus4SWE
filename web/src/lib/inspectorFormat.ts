@@ -23,7 +23,7 @@ const DEFAULT_NODE_LABELS: Record<string, string> = {
 };
 
 const DEFAULT_MATURITY_LABELS: Record<string, string> = {
-  raw_intent: "待澄清意图",
+  raw_intent: "原始意图",
   goal_spec_ready: "GoalSpec 就绪",
   design_spec_ready: "DesignSpec 就绪",
 };
@@ -117,12 +117,13 @@ export interface FormattedInspectorEvent {
 
 function extractRound(event: RunEvent): number | null {
   const payload = event.payload || {};
-  const candidate = payload.round_index ?? payload.round;
-  if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
-    return candidate;
+  const roundIndex = payload.round_index;
+  if (typeof roundIndex === "number" && Number.isFinite(roundIndex) && roundIndex >= 0) {
+    return roundIndex + 1;
   }
-  if (typeof event.state_revision === "number" && event.state_revision > 0) {
-    return event.state_revision;
+  const round = payload.round;
+  if (typeof round === "number" && Number.isFinite(round) && round > 0) {
+    return round;
   }
   return null;
 }
@@ -369,11 +370,21 @@ export function summarizeWorkflowNode(
     }
   } else if (["design", "deliberate_design", "gate_design", "gate_direction"].includes(name)) {
     if (design) {
-      headline = t("已完成{label}，DesignSpec v{ver} 已就绪（{modules} 个模块）", {
-        label,
-        ver: design.version || 1,
-        modules: (design.modules || []).length,
-      });
+      const modules = (design.modules || []).length;
+      if (status === "completed") {
+        headline = t("已完成{label}，DesignSpec v{ver} 已就绪（{modules} 个模块）", {
+          label,
+          ver: design.version || 1,
+          modules,
+        });
+      } else if (status === "running") {
+        headline = t("正在执行{label}，持续完善架构与模块契约…", { label });
+      } else {
+        headline = t("DesignSpec v{ver} 已生成（{modules} 个模块），等待人工确认", {
+          ver: design.version || 1,
+          modules,
+        });
+      }
       artifactAction = {
         label: t("查看 DesignSpec"),
         view: "design",

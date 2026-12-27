@@ -270,7 +270,7 @@
 }
 
 .goalspec-tools-strip > details {
-  flex: 0 1 auto;
+  flex: 1 1 min(100%, 15rem);
   min-inline-size: 0;
   border: 1px solid var(--rule);
   border-radius: var(--radius);
@@ -832,10 +832,11 @@
 }
 
 .goalspec-revise-box {
+  flex: 1 1 100%;
   padding: var(--space-3);
   border: 1px solid var(--rule-hard);
   border-radius: var(--radius);
-  background: var(--surface-sunk);
+  background: var(--surface-paper);
 }
 
 .goalspec-revise-actions {

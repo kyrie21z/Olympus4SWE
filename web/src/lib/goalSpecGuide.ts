@@ -206,6 +206,7 @@ export function scrollToFirstBlocker(ambId?: string): boolean {
     document.querySelector('#deliberation-panel [data-decided="false"]'),
     document.querySelector("#delib-stage1-choices [data-choice-id]"),
     document.querySelector("#clarify-panel:not([hidden]) .clarify-item"),
+    document.getElementById("deliberation-panel"),
     document.getElementById("goalspec-decisions"),
   );
   const target = candidates.find((el): el is HTMLElement => el instanceof HTMLElement);

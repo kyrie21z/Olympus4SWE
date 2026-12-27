@@ -3910,6 +3910,7 @@ def summarize_escalation_with_hermes(
     """
     from olympus.core.global_contracts import (
         classify_escalation_risk_and_category,
+        contains_forbidden_summary_artifacts,
         fence_untrusted_data,
         looks_like_raw_error_dump,
         sanitize_escalation_summary_and_options,
@@ -3951,7 +3952,8 @@ def summarize_escalation_with_hermes(
         if isinstance(m_evidence, list):
             extra_evidence.extend(str(x).strip() for x in m_evidence if str(x).strip())
         if m_question or m_options:
-            candidate_summary = m_question or candidate_summary
+            if m_question and not contains_forbidden_summary_artifacts(m_question):
+                candidate_summary = m_question
             if m_options:
                 candidate_options = list(m_options)
             if m_rec:
@@ -4033,6 +4035,7 @@ def summarize_escalation_with_hermes(
         pause_kind=pause_kind,
         gate=gate,
         run_id=run_id,
+        allow_raw_error_from_summary=False,
     )
 
     merged_evidence = list(
@@ -4147,9 +4150,10 @@ def extract_hermes_escalation_draft(
             candidate_summary=question,
             candidate_options=raw_marker_options,
             candidate_recommended_option_id=raw_marker_rec,
-            deterministic_raw_error=str(marker.get("raw_error") or ""),
+            deterministic_raw_error="",
             pause_kind=pause_kind,
             gate=gate,
+            allow_raw_error_from_summary=False,
         )
         explicit_cat = marker.get("category")
         explicit_risk = marker.get("risk_tier")
@@ -4210,6 +4214,7 @@ def extract_hermes_escalation_draft(
         sanitized = sanitize_escalation_summary_and_options(
             candidate_summary=reply_text,
             pause_kind="clarify",
+            allow_raw_error_from_summary=False,
         )
         category, risk_tier = classify_escalation_risk_and_category(
             pause_kind="clarify",

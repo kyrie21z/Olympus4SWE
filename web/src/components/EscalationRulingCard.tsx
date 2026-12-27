@@ -26,7 +26,11 @@ import {
 } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
-import { resolveEscalationDisplay } from "../lib/escalationDisplay";
+import {
+  getDistinctOptionSummary,
+  isPlaceholderFailureCost,
+  resolveEscalationDisplay,
+} from "../lib/escalationDisplay";
 import { isView, type View } from "../lib/labels";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -485,6 +489,8 @@ export function EscalationRulingCard({
           {options.map((opt) => {
             const isSelected = selectedOptionId === opt.option_id;
             const isRecommended = recommendedOptionId === opt.option_id;
+            const distinctSummary = getDistinctOptionSummary(opt.label, opt.summary);
+            const showFailureCost = !isPlaceholderFailureCost(opt.failure_cost);
             return (
               <button
                 key={opt.option_id}
@@ -545,20 +551,24 @@ export function EscalationRulingCard({
                   <strong className="text-xs font-semibold leading-snug text-foreground">
                     {opt.label}
                   </strong>
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    {opt.summary}
-                  </p>
+                  {distinctSummary && (
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {distinctSummary}
+                    </p>
+                  )}
                 </div>
 
-                <div className="esc-failure-cost mt-3 flex flex-col gap-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-2">
-                  <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    <AlertTriangle className="size-3 shrink-0 text-warning" />
-                    <span>{t("失败代价")}</span>
-                  </span>
-                  <span className="text-xs leading-snug text-foreground/85">
-                    {opt.failure_cost}
-                  </span>
-                </div>
+                {showFailureCost && (
+                  <div className="esc-failure-cost mt-3 flex flex-col gap-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-2">
+                    <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      <AlertTriangle className="size-3 shrink-0 text-warning" />
+                      <span>{t("失败代价")}</span>
+                    </span>
+                    <span className="text-xs leading-snug text-foreground/85">
+                      {opt.failure_cost}
+                    </span>
+                  </div>
+                )}
               </button>
             );
           })}

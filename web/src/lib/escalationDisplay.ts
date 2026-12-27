@@ -20,6 +20,8 @@ const RAW_ERROR_TOKENS = [
   "SyntaxError:",
   "RuntimeError:",
   "ValueError:",
+  "KeyError:",
+  "AttributeError:",
   "✖ failing tests",
   "failing tests:",
 ] as const;
@@ -138,3 +140,106 @@ export function resolveEscalationDisplay(
     isLegacyFolded: false,
   };
 }
+
+const PLACEHOLDER_FAILURE_COSTS = new Set([
+  "not explicitly analyzed; confirm downside before approving.",
+  "downside not yet analyzed; confirm risk before selecting.",
+]);
+
+export function isPlaceholderFailureCost(text?: string | null): boolean {
+  const cleaned = (text || "").trim().toLowerCase();
+  if (!cleaned) return true;
+  return PLACEHOLDER_FAILURE_COSTS.has(cleaned);
+}
+
+export function getDistinctOptionSummary(label: string, summary?: string | null): string {
+  const cleanLabel = (label || "").replace(/\s+/g, " ").trim();
+  const cleanSummary = (summary || "").replace(/\s+/g, " ").trim();
+  if (!cleanSummary || cleanSummary === cleanLabel) return "";
+  const trimPunct = (s: string) => s.replace(/[。.;；:]+$/g, "");
+  if (trimPunct(cleanSummary) === trimPunct(cleanLabel)) return "";
+  return cleanSummary;
+}
+
+const ESCALATION_DUMP_HEADER_RE = /\[Escalation\s+esc-[a-z0-9]+\]/i;
+const ESCALATION_DUMP_BLOCK_RE =
+  /\[Escalation\s+esc-[a-z0-9]+\][\s\S]*?(?=\n{2,}(?!\s*[-•]|\s*(?:Question|Target|Observed evidence|Known limitations|Residual risk|Symmetric options|Options):)|$)/gi;
+
+function parseDumpBlockToConciseNotice(block: string): string {
+  const questionMatch = /Question:\s*([\s\S]*?)(?=\n(?:Target:|Observed evidence:|Known limitations:|Residual risk:|Symmetric options|Options:)|$)/i.exec(
+    block,
+  );
+  const rawQuestion = (questionMatch?.[1] || "").replace(/\s+/g, " ").trim();
+  const headline = rawQuestion
+    ? resolveEscalationDisplay(rawQuestion, "").headline
+    : "当前有待确认事项，请查看并选择处理方案。";
+
+  const optionLines: string[] = [];
+  const optRe = /^\s*-\s*\[([^\]]+)\]\s*(.+)$/gm;
+  let match: RegExpExecArray | null = null;
+  while ((match = optRe.exec(block)) !== null) {
+    const optId = match[1].trim();
+    let body = match[2].trim();
+    body = body.replace(
+      /\s*\|\s*Failure\/downside cost:\s*(?:Not explicitly analyzed; confirm downside before approving\.|Downside not yet analyzed; confirm risk before selecting\.)/gi,
+      "",
+    );
+    body = body.replace(/\s*\|\s*Failure\/downside cost:\s*/gi, "（代价：");
+    if (body.includes("（代价：")) {
+      body = `${body}）`;
+    }
+    const colonIdx = body.indexOf(": ");
+    if (colonIdx > 0) {
+      const left = body.slice(0, colonIdx).trim();
+      const right = body.slice(colonIdx + 2).trim();
+      const leftClean = left.replace(/\s*\[(do-nothing baseline|recommended)\]/gi, "").trim();
+      if (right.startsWith(leftClean)) {
+        const tail = right.slice(leftClean.length).trim();
+        body = tail ? `${left} ${tail}` : left;
+      }
+    }
+    body = body
+      .replace(/\[do-nothing baseline\]/gi, "（暂缓基线）")
+      .replace(/\[recommended\]/gi, "（建议）")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (optId.toLowerCase() === "defer" && /Keep paused/i.test(body)) {
+      optionLines.push("- 暂缓并保持现状（暂缓基线）");
+    } else if (body) {
+      optionLines.push(`- ${body}`);
+    }
+  }
+
+  const lines = [`需要你拍板：${headline}`];
+  if (optionLines.length > 0) {
+    lines.push(...optionLines.slice(0, 4));
+  }
+  return lines.join("\n");
+}
+
+export function cleanEscalationDumpFromMessage(
+  content: string,
+  hasStructuredCard: boolean,
+): string {
+  const trimmed = (content || "").trim();
+  if (!trimmed || !ESCALATION_DUMP_HEADER_RE.test(trimmed)) {
+    return content;
+  }
+
+  const matches = trimmed.match(ESCALATION_DUMP_BLOCK_RE) || [];
+  if (matches.length === 0) return content;
+
+  const stripped = trimmed
+    .replace(ESCALATION_DUMP_BLOCK_RE, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (hasStructuredCard) {
+    if (stripped) return stripped;
+    return "已整理待裁决问题与可选方案，请直接在下方裁决卡片中查看并选择。";
+  }
+
+  const notices = matches.map((block) => parseDumpBlockToConciseNotice(block));
+  return stripped ? `${stripped}\n\n${notices.join("\n\n")}` : notices.join("\n\n");
+}
+

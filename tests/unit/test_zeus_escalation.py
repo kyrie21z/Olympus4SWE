@@ -1046,7 +1046,9 @@ def test_live_eval_fixes_orphan_guard_retired_lesson_and_duplicate_delegation(
     assert len(escs) == 1
     assert escs[0].status == "awaiting_user"
     assert escs[0].scope == "user_inbox"
-    assert "do-nothing baseline" in turn.assistant_message.content
+    assert "暂缓基线" in turn.assistant_message.content
+    assert "[Escalation " not in turn.assistant_message.content
+    assert "Not explicitly analyzed" not in turn.assistant_message.content
 
     # 2. Retired & missing lesson:L-... grounding refs must be rejected (and malformed refs named)
     zeus.memory_vault.upsert_lesson(
@@ -1634,6 +1636,7 @@ def test_refresh_delegation_and_orphan_guard_summarize_blocked_runs(tmp_path: Pa
         deterministic_raw_error=raw_open.raw_error,
         pause_kind=raw_open.pause_kind,
         run_id=raw_open.run_id,
+        allow_raw_error_from_summary=True,
     )
     promoted = zeus.store.promote_open_escalation_to_user_inbox(
         raw_open.escalation_id,
@@ -1881,4 +1884,185 @@ def test_extract_hermes_escalation_draft_summarizes_dispatched_blocked_run(tmp_p
     assert draft["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
     assert draft["recommended_option_id"] == "fix_route"
     assert len(draft["options"]) == 2
+
+
+def test_user_escalation_notice_and_prompt_dedup_esc_3cb535a7e292() -> None:
+    """esc-3cb535a7e292 regression: no duplicate option title, no English boilerplate dump."""
+    from olympus.core.global_contracts import (
+        format_escalation_for_prompt,
+        format_user_escalation_notice,
+    )
+
+    label = "统一使用 detail.ts 的 { active, count } 返回结构"
+    pkt = EscalationPacket(
+        escalation_id="esc-3cb535a7e292",
+        delegation_id="del-demo",
+        zeus_thread_id="zt-demo",
+        pause_kind="clarify",
+        category="decision",
+        risk_tier="medium",
+        scope="user_inbox",
+        status="awaiting_user",
+        question_summary="两个路由对笔记详情返回字段不一致，请确定统一口径。",
+        options=[
+            SymmetricOption(
+                option_id="opt-1",
+                label=label,
+                summary=label,
+                failure_cost="Not explicitly analyzed; confirm downside before approving.",
+                is_do_nothing_baseline=False,
+            ),
+            SymmetricOption(
+                option_id="opt-2",
+                label="保留两套结构并做兼容层",
+                summary="在前端做字段适配，后端暂不改动。",
+                failure_cost="长期维护两套契约增加复杂度。",
+                is_do_nothing_baseline=False,
+            ),
+        ],
+        hermes_evidence=["server/app.ts:88-99", "server/detail.ts:12-30"],
+    )
+
+    user_notice = format_user_escalation_notice(pkt)
+    assert "两个路由对笔记详情返回字段不一致" in user_notice
+    assert user_notice.count(label) == 1
+    assert "[Escalation esc-3cb535a7e292]" not in user_notice
+    assert "Observed evidence:" not in user_notice
+    assert "Symmetric options" not in user_notice
+    assert "Not explicitly analyzed" not in user_notice
+    assert "Failure/downside cost:" not in user_notice
+    assert "长期维护两套契约增加复杂度。" in user_notice
+    assert "暂缓基线" in user_notice
+
+    prompt_text = format_escalation_for_prompt(pkt)
+    assert prompt_text.count(label) == 1
+    assert "Not explicitly analyzed" not in prompt_text
+    assert "Failure/downside cost: 长期维护两套契约增加复杂度。" in prompt_text
+    assert "[do-nothing baseline]" in prompt_text
+
+
+def test_review_r1_p1_fixes_no_llm_raw_error_forgery_and_clean_python_traceback(
+    tmp_path: Path,
+) -> None:
+    """R1 P1/P2 regressions: block LLM raw_error forgery, clean traceback fallback, clear rec."""
+    from olympus.core.contracts import DelegationRecord, HermesMessage, HermesThread
+    from olympus.core.global_contracts import (
+        build_deterministic_escalation_fallback,
+        contains_forbidden_summary_artifacts,
+        looks_like_raw_error_dump,
+    )
+    from olympus.session.hermes import (
+        HermesTurnResult,
+        extract_hermes_escalation_draft,
+        summarize_escalation_with_hermes,
+    )
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    run_store = RunStore(tmp_path / "olympus.db")
+    thread = HermesThread(workspace_root=str(repo_root))
+
+    # P1 #1 Path A: non-run [ESCALATION] marker cannot forge raw_error or downgrade to infra_error
+    forged_turn = HermesTurnResult(
+        thread=thread,
+        user_message=HermesMessage(thread_id=thread.thread_id, seq=1, role="user", content="check"),
+        assistant_message=HermesMessage(
+            thread_id=thread.thread_id,
+            seq=2,
+            role="assistant",
+            content=(
+                '[ESCALATION]{"pause_kind":"blocked","question":"是否迁移数据库？",'
+                '"raw_error":"FORGED_BY_LLM: 429 rate limit"}[/ESCALATION]'
+            ),
+        ),
+        dispatched_runs=[],
+    )
+    draft = extract_hermes_escalation_draft(
+        run_store,
+        forged_turn,
+        caller_mode="zeus_supervised",
+    )
+    assert draft is not None
+    assert draft["raw_error"] == ""
+    assert draft["category"] != "infra_error"
+
+    # P1 #1 Path B: LLM summary containing AssertionError cannot forge raw_error or clobber gate
+    gate_snap = {
+        "run_id": "run-gate",
+        "pause_kind": "approval",
+        "gate": "plan",
+        "artifact_hash": "hash-plan",
+        "question_summary": "Approve plan?",
+        "raw_error": "",
+        "options": [],
+        "hermes_evidence": [],
+    }
+    enriched_gate = summarize_escalation_with_hermes(
+        provider=None,
+        snapshot=gate_snap,
+        hermes_reply=(
+            '[ESCALATION]{"question":"AssertionError: FORGED_TRACE_FROM_LLM"}[/ESCALATION]'
+        ),
+    )
+    assert enriched_gate["raw_error"] == ""
+    assert enriched_gate["question_summary"] == "Approve plan?"
+
+    # P1 #2: Python traceback fallback summary must pass contains_forbidden_summary_artifacts
+    py_trace = (
+        "Traceback (most recent call last):\n"
+        '  File "/home/kyrie/app/parser.py", line 42, in parse\n'
+        "    return int(raw)\n"
+        "ValueError: invalid literal for int() with base 10: 'abc'"
+    )
+    fb = build_deterministic_escalation_fallback(
+        raw_text=py_trace,
+        pause_kind="blocked",
+        run_id="run-py",
+    )
+    assert not looks_like_raw_error_dump(fb.question_summary)
+    assert not contains_forbidden_summary_artifacts(fb.question_summary)
+    assert "ValueError:" not in fb.question_summary
+    assert "invalid literal for int()" in fb.question_summary
+    assert fb.raw_error == py_trace
+    assert any("ValueError:" in ev for ev in fb.evidence_highlights)
+
+    # P2 #1: Overriding options via record_escalation_ruling clears stale recommended_option_id
+    gstore = GlobalStore(tmp_path / "global.db")
+    zth = gstore.get_or_create_zeus_thread(title="Override Options")
+    del_rec = gstore.create_delegation(
+        DelegationRecord(zeus_thread_id=zth.thread_id, kind="project_hermes", objective="Test")
+    )
+    pkt = gstore.create_escalation(
+        EscalationPacket(
+            delegation_id=del_rec.delegation_id,
+            zeus_thread_id=zth.thread_id,
+            question_summary="Choose strategy",
+            recommended_option_id="opt-1",
+            options=[
+                SymmetricOption(option_id="opt-1", label="Old A", summary="Old A"),
+                SymmetricOption(
+                    option_id="opt-2",
+                    label="Old B",
+                    summary="Old B",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    updated_pkt, _ = gstore.record_escalation_ruling(
+        pkt.escalation_id,
+        status="awaiting_user",
+        scope="user_inbox",
+        options=[
+            SymmetricOption(option_id="opt-1", label="New X", summary="Completely new X"),
+            SymmetricOption(
+                option_id="defer",
+                label="Defer",
+                summary="Keep paused",
+                is_do_nothing_baseline=True,
+            ),
+        ],
+    )
+    assert updated_pkt.recommended_option_id is None
+
 

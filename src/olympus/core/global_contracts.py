@@ -102,15 +102,27 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+DEFAULT_FAILURE_COST_PLACEHOLDERS: tuple[str, ...] = (
+    "Not explicitly analyzed; confirm downside before approving.",
+    "Downside not yet analyzed; confirm risk before selecting.",
+)
+
+
+def is_placeholder_failure_cost(text: str) -> bool:
+    """Return True when ``text`` is empty or a generic unanalyzed downside placeholder."""
+    cleaned = (text or "").strip().lower()
+    if not cleaned:
+        return True
+    return any(cleaned == placeholder.lower() for placeholder in DEFAULT_FAILURE_COST_PLACEHOLDERS)
+
+
 class SymmetricOption(StrictModel):
     """Balanced choice presented to avoid single-option anchoring or deference bias."""
 
     option_id: str = Field(..., min_length=1)
     label: str = Field(..., min_length=1)
     summary: str = Field(..., min_length=1)
-    failure_cost: str = Field(
-        default="Not explicitly analyzed; confirm downside before approving."
-    )
+    failure_cost: str = Field(default="")
     is_do_nothing_baseline: bool = False
 
 
@@ -312,8 +324,23 @@ def fence_untrusted_data(source: str, content: str) -> str:
     )
 
 
-def format_symmetric_user_card(packet: EscalationPacket) -> str:
-    """Render a balanced user decision card with explicit downside costs and baseline."""
+def _distinct_option_summary(label: str, summary: str) -> str:
+    """Return summary only when it adds distinct information beyond ``label``."""
+    clean_label = re.sub(r"\s+", " ", (label or "").strip())
+    clean_summary = re.sub(r"\s+", " ", (summary or "").strip())
+    if not clean_summary or clean_summary == clean_label:
+        return ""
+    if clean_summary.rstrip("。.;；:") == clean_label.rstrip("。.;；:"):
+        return ""
+    return clean_summary
+
+
+def format_escalation_for_prompt(packet: EscalationPacket) -> str:
+    """Structured plain-text serialization for LLM prompts, tool receipts, and CLI logs.
+
+    Deduplicates identical ``label``/``summary`` pairs and suppresses generic unanalyzed
+    ``failure_cost`` placeholders so downstream models never echo boilerplate noise.
+    """
     lines = [
         f"[Escalation {packet.escalation_id}] category={packet.category} risk={packet.risk_tier}",
         f"Question: {packet.question_summary}",
@@ -344,10 +371,18 @@ def format_symmetric_user_card(packet: EscalationPacket) -> str:
             if opt.is_do_nothing_baseline:
                 tags.append("[do-nothing baseline]")
             tag = (" " + " ".join(tags)) if tags else ""
-            lines.append(
-                f"  - [{opt.option_id}] {opt.label}{tag}: {opt.summary} | "
-                f"Failure/downside cost: {opt.failure_cost}"
+            distinct_summary = _distinct_option_summary(opt.label, opt.summary)
+            desc = (
+                f"{opt.label}{tag}: {distinct_summary}"
+                if distinct_summary
+                else f"{opt.label}{tag}"
             )
+            cost_suffix = (
+                f" | Failure/downside cost: {opt.failure_cost.strip()}"
+                if not is_placeholder_failure_cost(opt.failure_cost)
+                else ""
+            )
+            lines.append(f"  - [{opt.option_id}] {desc}{cost_suffix}")
         if not has_baseline:
             lines.append(
                 "  - [defer] Keep paused / do nothing for now [do-nothing baseline]: "
@@ -359,6 +394,48 @@ def format_symmetric_user_card(packet: EscalationPacket) -> str:
             "Options: supply an explicit directive, or keep paused "
             "(do-nothing baseline: delivery waits)."
         )
+    return "\n".join(lines)
+
+
+def format_symmetric_user_card(packet: EscalationPacket) -> str:
+    """Backward-compatible alias for prompt/tool-receipt escalation serialization."""
+    return format_escalation_for_prompt(packet)
+
+
+def format_user_escalation_notice(packet: EscalationPacket) -> str:
+    """Render concise, human-readable user chat guidance without raw debug dumps."""
+    headline = packet.question_summary.strip()
+    if looks_like_raw_error_dump(headline):
+        headline = build_deterministic_escalation_fallback(
+            raw_text=headline,
+            pause_kind=packet.pause_kind,
+            gate=packet.gate,
+            run_id=packet.run_id,
+        ).question_summary
+
+    lines = [f"需要你拍板：{headline}"]
+    options = list(packet.options)
+    if options:
+        has_baseline = any(opt.is_do_nothing_baseline for opt in options)
+        for opt in options:
+            badges: list[str] = []
+            if packet.recommended_option_id and opt.option_id == packet.recommended_option_id:
+                badges.append("建议")
+            if opt.is_do_nothing_baseline:
+                badges.append("暂缓基线")
+            badge_str = f"（{' / '.join(badges)}）" if badges else ""
+            distinct_summary = _distinct_option_summary(opt.label, opt.summary)
+            body = (
+                f"{opt.label}{badge_str}：{distinct_summary}"
+                if distinct_summary
+                else f"{opt.label}{badge_str}"
+            )
+            if not is_placeholder_failure_cost(opt.failure_cost):
+                body += f"（代价：{opt.failure_cost.strip()}）"
+            lines.append(f"- {body}")
+        if not has_baseline:
+            lines.append("- 暂缓并保持现状（暂缓基线）：暂不改动状态，等待进一步指令")
+    lines.append("请直接在下方裁决卡片中选择并确认。")
     return "\n".join(lines)
 
 
@@ -521,11 +598,13 @@ def _clean_error_clause(text: str, *, max_len: int = 90) -> str:
 
 
 def _extract_error_headline(raw_text: str) -> str:
-    """Extract a concise non-stacktrace error clause from raw error output."""
+    """Extract a concise non-stacktrace error clause safe for ``question_summary``."""
     exc_matches = list(_EXCEPTION_LINE_RE.finditer(raw_text))
     if exc_matches:
         last = exc_matches[-1]
-        return _clean_error_clause(f"{last.group(1)}: {last.group(2)}", max_len=100)
+        clause = _clean_error_clause(last.group(2), max_len=90)
+        if clause and not looks_like_raw_error_dump(clause) and not _ABS_PATH_RE.search(clause):
+            return clause
     for line in raw_text.splitlines():
         candidate = line.strip()
         if not candidate:
@@ -535,9 +614,18 @@ def _extract_error_headline(raw_text: str) -> str:
         if candidate.lower().startswith(("file ", "at ")):
             continue
         cleaned = _clean_error_clause(candidate, max_len=90)
-        if cleaned and not looks_like_raw_error_dump(cleaned):
+        if cleaned and not looks_like_raw_error_dump(cleaned) and not _ABS_PATH_RE.search(cleaned):
             return cleaned
     return ""
+
+
+def _extract_error_evidence_line(raw_text: str) -> str:
+    """Extract a concise error signal (including exception class) for folded evidence."""
+    exc_matches = list(_EXCEPTION_LINE_RE.finditer(raw_text))
+    if exc_matches:
+        last = exc_matches[-1]
+        return _clean_error_clause(f"{last.group(1)}: {last.group(2)}", max_len=120)
+    return _extract_error_headline(raw_text)
 
 
 def _parse_option_items(
@@ -553,17 +641,15 @@ def _parse_option_items(
             opt_id = str(item.get("option_id") or f"opt-{idx}").strip()
             label = str(item.get("label") or opt_id or f"Option {idx}").strip()
             summary = str(item.get("summary") or label).strip()
-            failure_cost = str(
-                item.get("failure_cost")
-                or "Downside not yet analyzed; confirm risk before selecting."
-            ).strip()
+            failure_cost = str(item.get("failure_cost") or "").strip()
+            if is_placeholder_failure_cost(failure_cost):
+                failure_cost = ""
             if opt_id and label and summary:
                 opt = SymmetricOption(
                     option_id=opt_id,
                     label=label,
                     summary=summary,
-                    failure_cost=failure_cost
-                    or "Downside not yet analyzed; confirm risk before selecting.",
+                    failure_cost=failure_cost,
                     is_do_nothing_baseline=bool(item.get("is_do_nothing_baseline", False)),
                 )
         elif isinstance(item, str) and item.strip():
@@ -626,8 +712,9 @@ def build_deterministic_escalation_fallback(
     if failing_count:
         highlights.append(f"失败测试数: {failing_count}")
     headline = _extract_error_headline(raw_clean)
-    if headline:
-        highlights.append(f"核心错误: {headline}")
+    evidence_line = _extract_error_evidence_line(raw_clean)
+    if evidence_line:
+        highlights.append(f"核心错误: {evidence_line}")
 
     if task_id and check_name:
         fail_suffix = f"，共 {failing_count} 项测试失败" if failing_count else ""
@@ -682,15 +769,17 @@ def sanitize_escalation_summary_and_options(
     pause_kind: str = "clarify",
     gate: str | None = None,
     run_id: str | None = None,
+    allow_raw_error_from_summary: bool = False,
 ) -> EscalationSummaryResult:
     """Validate candidate summary/options without mutating deterministic raw_error."""
     locked_raw_error = (deterministic_raw_error or "").strip()[:MAX_RAW_ERROR_CHARS]
     candidate_clean = (candidate_summary or "").strip()
-    if not locked_raw_error and looks_like_raw_error_dump(candidate_clean):
+    candidate_is_dump = looks_like_raw_error_dump(candidate_clean)
+    if allow_raw_error_from_summary and not locked_raw_error and candidate_is_dump:
         locked_raw_error = candidate_clean[:MAX_RAW_ERROR_CHARS]
 
     parsed_options = _parse_option_items(candidate_options)
-    needs_strict_guard = bool(locked_raw_error) or pause_kind == "blocked"
+    needs_strict_guard = bool(locked_raw_error) or pause_kind == "blocked" or candidate_is_dump
 
     if not needs_strict_guard:
         valid_ids = {opt.option_id for opt in parsed_options}
@@ -710,7 +799,7 @@ def sanitize_escalation_summary_and_options(
 
     fallback = build_deterministic_escalation_fallback(
         raw_text=locked_raw_error or candidate_clean,
-        pause_kind="blocked" if locked_raw_error else pause_kind,
+        pause_kind="blocked" if (locked_raw_error or candidate_is_dump) else pause_kind,
         gate=gate,
         run_id=run_id,
     )
@@ -725,10 +814,12 @@ def sanitize_escalation_summary_and_options(
     used_fallback_options = False
     if len(parsed_options) >= 2:
         final_options = parsed_options[:4]
-    else:
+    elif bool(locked_raw_error) or pause_kind == "blocked":
         final_options = fallback.options
         used_fallback = True
         used_fallback_options = True
+    else:
+        final_options = parsed_options
 
     valid_ids = {opt.option_id for opt in final_options}
     if candidate_recommended_option_id and candidate_recommended_option_id in valid_ids:
@@ -743,12 +834,13 @@ def sanitize_escalation_summary_and_options(
         options=final_options,
         recommended_option_id=final_recommended,
         raw_error=locked_raw_error,
-        evidence_highlights=fallback.evidence_highlights,
+        evidence_highlights=fallback.evidence_highlights if locked_raw_error else [],
         used_fallback=used_fallback,
     )
 
 
 __all__ = [
+    "DEFAULT_FAILURE_COST_PLACEHOLDERS",
     "DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS",
     "DEFAULT_STALE_AFTER_SECONDS",
     "EscalationCategory",
@@ -769,6 +861,9 @@ __all__ = [
     "build_default_blocked_options",
     "build_deterministic_escalation_fallback",
     "contains_forbidden_summary_artifacts",
+    "format_escalation_for_prompt",
+    "format_user_escalation_notice",
+    "is_placeholder_failure_cost",
     "looks_like_raw_error_dump",
     "sanitize_escalation_summary_and_options",
     "build_effective_ruling_message",

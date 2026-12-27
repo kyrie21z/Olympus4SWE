@@ -1943,6 +1943,13 @@ class GlobalStore:
                 if options is not None
                 else str(existing["options_json"] or "[]")
             )
+            existing_keys = set(existing.keys())
+            existing_rec = (
+                str(existing["recommended_option_id"])
+                if "recommended_option_id" in existing_keys and existing["recommended_option_id"]
+                else None
+            )
+            new_recommended_option_id = None if options is not None else existing_rec
             new_suggestion = (
                 profile_rule_suggestion
                 if profile_rule_suggestion is not None
@@ -1953,7 +1960,8 @@ class GlobalStore:
                 UPDATE escalations
                 SET status = ?, scope = ?, round_index = ?, resolution_source = ?,
                     ruling_request_id = ?, grounding_refs_json = ?, ruling_payload_json = ?,
-                    options_json = ?, profile_rule_suggestion = ?, updated_at = ?
+                    options_json = ?, recommended_option_id = ?,
+                    profile_rule_suggestion = ?, updated_at = ?
                 WHERE escalation_id = ?
                 """,
                 (
@@ -1965,6 +1973,7 @@ class GlobalStore:
                     new_refs_json,
                     json.dumps(merged_payload, ensure_ascii=False),
                     new_options_json,
+                    new_recommended_option_id,
                     new_suggestion,
                     now_iso,
                     escalation_id,

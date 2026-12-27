@@ -1894,10 +1894,77 @@ def test_browser_escalation_raw_error_folded_and_legacy_defensive_folding(
             )
         )
 
+        # Legacy Zeus chat bubble containing raw [Escalation esc-3cb535a7e292] dump + card with
+        # duplicate label==summary and default English placeholder failure_cost
+        dup_label = "统一使用 detail.ts 的 { active, count } 返回结构"
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content=(
+                "[Escalation esc-3cb535a7e292] category=decision risk=medium\n"
+                "Question: 两个路由字段不一致，请确定统一口径。\n"
+                "Observed evidence:\n"
+                "  - server/app.ts:88-99\n"
+                "Symmetric options (compare downsides explicitly):\n"
+                f"  - [opt-1] {dup_label}: {dup_label} | Failure/downside cost: "
+                "Not explicitly analyzed; confirm downside before approving.\n"
+                "  - [defer] Keep paused / do nothing for now [do-nothing baseline]: "
+                "Leave paused | Failure/downside cost: Delivery waits."
+            ),
+            project_id=project.project_id,
+            project_slug=project.slug,
+        )
+        esc_dup = gstore.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-3cb535a7e292",
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind="clarify",
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="两个路由字段不一致，请确定统一口径。",
+                options=[
+                    SymmetricOption(
+                        option_id="opt-1",
+                        label=dup_label,
+                        summary=dup_label,
+                        failure_cost="Not explicitly analyzed; confirm downside before approving.",
+                        is_do_nothing_baseline=False,
+                    ),
+                    SymmetricOption(
+                        option_id="opt-2",
+                        label="保持现状暂缓处理",
+                        summary="暂不改动现有接口，等待人工确认。",
+                        failure_cost="当前交付保持等待。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+            )
+        )
+
         url = ctx["url"]
         expect = playwright.expect
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.goto(f"{url}/threads/{thread.thread_id}")
+
+        # 0. Zeus chat bubble must strip legacy mechanical [Escalation esc-...] dump
+        assistant_bubble = page.locator(".zeus-assistant-text").last
+        expect(assistant_bubble).to_be_visible(timeout=10_000)
+        expect(assistant_bubble).not_to_contain_text("[Escalation esc-3cb535a7e292]")
+        expect(assistant_bubble).not_to_contain_text("Observed evidence:")
+        expect(assistant_bubble).not_to_contain_text("Not explicitly analyzed")
+
+        # 0b. Card esc-3cb535a7e292 omits duplicate summary==label and English placeholder cost
+        card_dup = page.locator(f".esc-card[data-escalation-id='{esc_dup.escalation_id}']")
+        expect(card_dup).to_be_visible()
+        opt1 = card_dup.locator("[data-option-id='opt-1']")
+        expect(opt1.locator("strong")).to_have_text(dup_label)
+        expect(opt1.locator("p")).to_have_count(0)
+        expect(opt1.locator(".esc-failure-cost")).to_have_count(0)
+        expect(card_dup.locator("[data-option-id='opt-2'] .esc-failure-cost")).to_be_visible()
 
         # 1. New Hermes-summarized escalation: clean h3, recommended tag, collapsed raw_error
         card_new = page.locator(f".esc-card[data-escalation-id='{esc_new.escalation_id}']")

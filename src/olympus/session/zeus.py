@@ -63,10 +63,11 @@ from olympus.core.global_contracts import (
     check_auto_resolve_allowed,
     check_bounce_allowed,
     classify_escalation_risk_and_category,
+    contains_forbidden_summary_artifacts,
     fence_untrusted_data,
     format_symmetric_user_card,
+    format_user_escalation_notice,
     is_valid_grounding_ref,
-    looks_like_raw_error_dump,
     sanitize_escalation_summary_and_options,
 )
 from olympus.core.global_store import (
@@ -1805,9 +1806,12 @@ class ZeusToolkit:
                     "reason": "awaiting_user_escalation_open",
                     "escalation_id": pending_pkt.escalation_id,
                     "user_card": format_symmetric_user_card(pending_pkt),
+                    "user_notice": format_user_escalation_notice(pending_pkt),
                     "next_action": (
-                        "STOP delegating to this project. Present user_card directly to "
-                        "the user and wait for explicit user decision."
+                        "STOP delegating to this project. An interactive Escalation Ruling Card "
+                        "is already rendered in the UI. Reply in 1-2 concise plain sentences "
+                        "pointing the user to choose in the card below; do NOT paste raw "
+                        "'[Escalation esc-...]' debug dumps or English placeholders."
                     ),
                     "error": (
                         f"Project '{project.slug}' already has an awaiting_user escalation "
@@ -1932,9 +1936,12 @@ class ZeusToolkit:
                     escalation_packet.escalation_id
                 )
                 result["user_card"] = format_symmetric_user_card(escalation_packet)
+                result["user_notice"] = format_user_escalation_notice(escalation_packet)
                 result["next_action"] = (
-                    "STOP delegating to this project. Present user_card directly to the "
-                    "user and wait for explicit user decision."
+                    "STOP delegating to this project. An interactive Escalation Ruling Card "
+                    "is already rendered in the UI. Reply in 1-2 concise plain sentences "
+                    "pointing the user to choose in the card below; do NOT paste raw "
+                    "'[Escalation esc-...]' debug dumps or English placeholders."
                 )
             else:
                 result["next_action"] = (
@@ -3212,6 +3219,7 @@ class ZeusService:
             pause_kind=pause_kind,
             gate=gate,
             run_id=run_id,
+            allow_raw_error_from_summary=bool(run_id or pause_kind == "blocked"),
         )
         options = list(sanitized.options)
         category, risk_tier = classify_escalation_risk_and_category(
@@ -4370,10 +4378,17 @@ class ZeusService:
                 continue
             if pkt.status == "open" and pkt.scope == "zeus_internal":
                 promote_kwargs: dict[str, Any] = {}
-                if (
-                    looks_like_raw_error_dump(pkt.question_summary)
-                    or ((pkt.pause_kind == "blocked" or bool(pkt.raw_error)) and not pkt.options)
-                ):
+                needs_orphan_sanitize = (
+                    (
+                        (pkt.pause_kind == "blocked" or bool(pkt.raw_error))
+                        and (
+                            contains_forbidden_summary_artifacts(pkt.question_summary)
+                            or len(pkt.options) < 2
+                        )
+                    )
+                    or contains_forbidden_summary_artifacts(pkt.question_summary)
+                )
+                if needs_orphan_sanitize:
                     fallback_sanitized = sanitize_escalation_summary_and_options(
                         candidate_summary=pkt.question_summary,
                         candidate_options=pkt.options,
@@ -4382,6 +4397,7 @@ class ZeusService:
                         pause_kind=pkt.pause_kind,
                         gate=pkt.gate,
                         run_id=pkt.run_id,
+                        allow_raw_error_from_summary=True,
                     )
                     promote_kwargs = {
                         "question_summary": fallback_sanitized.question_summary,
@@ -4400,8 +4416,9 @@ class ZeusService:
                 if (
                     promoted is not None
                     and f"[Escalation {promoted.escalation_id}]" not in reply_text
+                    and promoted.question_summary not in reply_text
                 ):
-                    cards_to_append.append(format_symmetric_user_card(promoted))
+                    cards_to_append.append(format_user_escalation_notice(promoted))
         if cards_to_append:
             cards_block = "\n\n".join(cards_to_append)
             reply_text = f"{reply_text}\n\n{cards_block}" if reply_text else cards_block

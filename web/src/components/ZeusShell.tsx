@@ -63,6 +63,7 @@ import {
 } from "../api/zeusClient";
 import { LocaleToggle, useT } from "../i18n";
 import { cn } from "../lib/cn";
+import { cleanEscalationDumpFromMessage } from "../lib/escalationDisplay";
 import type { View } from "../lib/labels";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
@@ -2735,6 +2736,9 @@ export function ZeusShell({
                         )}
 
                       {items.map((item) => {
+                        const chapterHasEscalations = items.some(
+                          (entry) => entry.kind === "escalation",
+                        );
                         if (item.kind === "message") {
                           const msg = item.data;
                           const isUser = msg.role === "user";
@@ -2864,7 +2868,12 @@ export function ZeusShell({
                               </div>
 
                               <div className="zeus-assistant-text min-w-0 pl-6 text-sm leading-relaxed break-words text-foreground">
-                                <MarkdownContent content={msg.content} />
+                                <MarkdownContent
+                                  content={cleanEscalationDumpFromMessage(
+                                    msg.content,
+                                    chapterHasEscalations,
+                                  )}
+                                />
                               </div>
 
                               {msg.tool_calls && msg.tool_calls.length > 0 && (

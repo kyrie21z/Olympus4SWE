@@ -23,7 +23,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from olympus.core.contracts import (
+    ApprovalTarget,
     DelegationRecord,
+    GoalSpec,
     ProjectRecord,
     RunStatus,
     UnresolvedBlockerInfo,
@@ -914,6 +916,47 @@ class ZeusWebBridge:
                 continue
         return None
 
+    def _probe_spec_unresolved_blockers(
+        self, packet: EscalationPacket
+    ) -> list[UnresolvedBlockerInfo]:
+        """Read-only fallback to project unresolved blockers for non-four-agent gate_spec cards."""
+        if packet.gate != "spec" or not packet.run_id or not packet.project_id:
+            return []
+        try:
+            project = self._readonly_store().find_project(packet.project_id)
+            if project is None or not project.state_dir:
+                return []
+            db_path = Path(project.state_dir) / "olympus.db"
+            if not db_path.is_file():
+                return []
+            with contextlib.closing(open_sqlite_readonly(db_path, timeout=2.0)) as conn:
+                row = conn.execute(
+                    "SELECT spec_json FROM runs WHERE run_id = ?",
+                    (packet.run_id,),
+                ).fetchone()
+                if row is None or not row["spec_json"]:
+                    return []
+                spec = GoalSpec.model_validate_json(str(row["spec_json"]))
+                approved_row = conn.execute(
+                    "SELECT decision FROM approvals "
+                    "WHERE run_id = ? AND target = ? AND target_id = ? AND target_hash = ? "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (
+                        packet.run_id,
+                        ApprovalTarget.GOAL_SPEC.value,
+                        spec.spec_id,
+                        spec.content_hash,
+                    ),
+                ).fetchone()
+                if approved_row is not None and str(approved_row["decision"]) in (
+                    "approved",
+                    "accept_risk",
+                ):
+                    return []
+                return spec.unresolved_blocker_items()
+        except Exception:  # noqa: BLE001 - strictly read-only defensive probe
+            return []
+
     def _project_escalation(
         self,
         packet: EscalationPacket,
@@ -948,6 +991,8 @@ class ZeusWebBridge:
                             impact=fork.why_human_must_decide,
                         )
                     )
+        elif packet.gate == "spec" and packet.run_id:
+            projected_blockers = self._probe_spec_unresolved_blockers(packet)
         return EscalationView(
             escalation_id=packet.escalation_id,
             delegation_id=packet.delegation_id,

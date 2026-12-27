@@ -381,8 +381,8 @@ export function EscalationRulingCard({
   })();
 
   const activeUnresolvedBlockers: UnresolvedBlockerInfo[] = (() => {
-    if (serverBlockedItems.length > 0) return serverBlockedItems;
     if (hasSubstantiveNote) return [];
+    if (serverBlockedItems.length > 0) return serverBlockedItems;
     const byId = new Map<string, UnresolvedBlockerInfo>();
     for (const fork of missingBlockingForks) {
       const rec =
@@ -586,6 +586,9 @@ export function EscalationRulingCard({
       }
       onResolved(result.escalation, result);
     } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        requestIdRef.current = null;
+      }
       if (err instanceof ApiError && err.status === 409) {
         setError(t("该裁决状态已变化，已自动刷新最新状态。"));
         onConflictRefresh();
@@ -1214,6 +1217,7 @@ export function EscalationRulingCard({
             setRulingMessage(e.currentTarget.value);
             if (e.currentTarget.value.trim()) {
               setHighlightedForkIds([]);
+              setServerBlockedItems([]);
               setGateIntercepted(false);
               setError(null);
             }

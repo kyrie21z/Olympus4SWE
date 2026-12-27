@@ -2496,3 +2496,149 @@ def test_unresolved_blockers_reject_then_first_class_accept_risk_unlocks_both_ht
         ev for ev in run_store.list_events(run_id2) if ev.event_type == "spec.risk_accepted"
     ]
     assert len(risk_events2) == 1
+
+
+def test_accept_risk_bypasses_router_llm_and_non_four_agent_spec_gate_returns_structured_blockers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1 & P1-2: explicit accept_risk / approve never invokes parse_reply LLM, and non-four-agent
+    gate_spec escalations project unresolved_blockers on L0 and reject with HTTP 400 until accepted.
+    """
+    from fastapi.testclient import TestClient
+
+    from olympus.core.contracts import AmbiguityItem, RunStatus, SpecStatus
+    from olympus.web.server import AriadneApp, create_fastapi_app
+
+    def _forbid_router_llm(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("parse_reply LLM must not be called on explicit deterministic approve")
+
+    monkeypatch.setattr("olympus.session.runner.parse_reply", _forbid_router_llm)
+
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path, slug="non-four-agent")
+    state_dir = Path(project.state_dir)
+    run_store = RunStore(state_dir / "olympus.db")
+    run_id = run_store.create_run(
+        title="non-four-agent spec gate",
+        workspace_root=str(repo_root),
+        workflow_name="product_blueprint",
+    )
+    spec = _make_goal_spec().model_copy(
+        update={
+            "status": SpecStatus.AWAITING_HUMAN,
+            "open_ambiguities": [
+                AmbiguityItem(
+                    id="A1",
+                    question="是否需要支持批量重放接口？",
+                    impact="影响后端接口范围",
+                    options=["支持单条与批量", "仅支持单条"],
+                    default_assumption="支持单条与批量",
+                    blocking=True,
+                    answer=None,
+                )
+            ],
+        }
+    )
+    run_store.save_spec(run_id, spec, actor="align")
+    run_store.set_run_status(
+        run_id,
+        RunStatus.AWAITING_HUMAN,
+        actor="session",
+        stage="align",
+        detail={"paused_node": "gate_spec", "pause_kind": "clarify", "gate": "spec"},
+    )
+    run_store.append_event(
+        run_id=run_id,
+        stage="session",
+        event_type="session.paused",
+        actor="session",
+        payload={
+            "pause_kind": "clarify",
+            "node": "gate_spec",
+            "gate": "spec",
+            "reason": "unresolved blockers",
+            "unresolved_blockers": spec.unresolved_blockers(),
+        },
+    )
+
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=build_default_escalation_resume_bridge(
+            provider=provider,
+            config=config,
+        ),
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    assert draft.get("spec_preview") is None
+    packet = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+    assert packet.spec_preview is None
+    if packet.scope != "user_inbox" or packet.status != "awaiting_user":
+        packet, _ = zeus.store.record_escalation_ruling(
+            packet.escalation_id,
+            status="awaiting_user",
+            scope="user_inbox",
+            ruling_payload={},
+        )
+
+    app_service = AriadneApp(
+        store=run_store,
+        workspace_root=repo_root,
+        olympus_home=olympus_home,
+    )
+    client = TestClient(create_fastapi_app(app_service))
+
+    # L0 GET /api/escalations projects unresolved_blockers even without spec_preview
+    esc_list = client.get("/api/escalations", params={"scope": "user_inbox"})
+    assert esc_list.status_code == 200
+    items = esc_list.json()["escalations"]
+    assert len(items) == 1
+    assert [b["decision_id"] for b in items[0]["unresolved_blockers"]] == ["A1"]
+    assert items[0]["unresolved_blockers"][0]["default_assumption"] == "支持单条与批量"
+
+    # Rejects with HTTP 400 + structured blockers when accept_risk=False (does NOT swallow as 200)
+    rej = client.post(
+        f"/api/escalations/{packet.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-non-4a-reject",
+            "approve_gate": True,
+            "ruling_message": "approve",
+        },
+    )
+    assert rej.status_code == 400
+    rej_body = rej.json()
+    assert rej_body["error_code"] == "spec_unresolved_blockers"
+    assert [b["decision_id"] for b in rej_body["unresolved_blockers"]] == ["A1"]
+
+    # Unlock via deterministic accept_risk=True WITHOUT calling parse_reply LLM
+    monkeypatch.setattr(
+        "olympus.session.runner.SessionRunner._continue",
+        lambda self, rid, _def: self._completed_envelope(rid, self.store.get_run(rid)),
+    )
+    ok = client.post(
+        f"/api/escalations/{packet.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-non-4a-accept",
+            "approve_gate": True,
+            "accept_risk": True,
+            "risk_reason": "按默认假设支持单条与批量直接推进",
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["downstream_applied"] is True
+    risk_evs = [ev for ev in run_store.list_events(run_id) if ev.event_type == "spec.risk_accepted"]
+    assert len(risk_evs) == 1
+    assert risk_evs[0].payload["skipped_blockers"][0]["decision_id"] == "A1"

@@ -1035,12 +1035,15 @@ def run_four_agent_round(
         }
         reconciled_prev_rounds = list(prev_rounds)
         reconciled_conflicts: list[ResolvedConflict] = []
+        reconciled_decision_ids: set[str] = set()
+        reconciled_topic_norms: set[str] = set()
         if previous_round is not None and prior_unresolved_forks and follow_up.strip():
             captain_resolved_map = {
                 item.decision_id.strip(): item
                 for item in synth.resolved_decisions
                 if item.decision_id.strip()
             }
+            reconciled_decision_ids.update(k.upper() for k in captain_resolved_map)
             archived_prev_decisions: list[HumanDecisionFork] = []
             for fork in previous_round.pending_decisions:
                 if (fork.chosen_answer or "").strip() or (fork.chosen_option_id or "").strip():
@@ -1065,6 +1068,10 @@ def run_four_agent_round(
                 else:
                     archived_prev_decisions.append(fork)
                     continue
+                reconciled_decision_ids.add(fork.decision_id.strip().upper())
+                topic_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", fork.topic).lower()
+                if topic_norm:
+                    reconciled_topic_norms.add(topic_norm)
                 archived_prev_decisions.append(
                     fork.model_copy(
                         update={"chosen_option_id": "custom", "chosen_answer": res_text}
@@ -1084,8 +1091,23 @@ def run_four_agent_round(
                 update={"pending_decisions": archived_prev_decisions}
             )
 
+        filtered_pending_decisions: list[HumanDecisionFork] = []
+        clean_followup = follow_up.strip()
+        for cand in synth.pending_decisions:
+            cand_id = cand.decision_id.strip().upper()
+            cand_topic_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", cand.topic).lower()
+            if cand_id and cand_id in reconciled_decision_ids:
+                continue
+            if cand_topic_norm and cand_topic_norm in reconciled_topic_norms:
+                continue
+            if clean_followup and (
+                _premise_invalidated_rationale(clean_followup, cand, synth.spec) is not None
+            ):
+                continue
+            filtered_pending_decisions.append(cand)
+
         norm_decisions = _normalize_decision_forks(
-            synth.pending_decisions, locked_ids=locked_align_ids | prior_decision_ids
+            filtered_pending_decisions, locked_ids=locked_align_ids | prior_decision_ids
         )
         norm_conflicts = _normalize_resolved_conflicts(
             [*synth.resolved_conflicts, *reconciled_conflicts],

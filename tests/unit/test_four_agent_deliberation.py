@@ -2011,3 +2011,71 @@ def test_run_four_agent_round_followup_reconciles_prior_pending_decisions(
     assert any(
         "先登录后发布" in cf.resolution for cf in summary.four_agent.rounds[1].resolved_conflicts
     )
+
+
+def test_run_four_agent_round_followup_drops_reconciled_zombie_from_synth_pending(
+    tmp_path: Path,
+) -> None:
+    """P1-3: even if Captain echoes a reconciled/invalidated HD-1 back into synth.pending_decisions,
+    run_four_agent_round strips it instead of renumbering it into a zombie HD-2.
+    """
+    store = RunStore(tmp_path / "runs.db")
+    rid = store.create_run(title="防僵尸HD-2重生", workflow_name="spec_deliberate")
+    base = _four_agent_responder(with_pending_decision=True)
+    synth_calls = {"count": 0}
+    hd1_payload = {
+        "decision_id": "HD-1",
+        "topic": "无登录社区发布笔记时，是否允许选填简短作者笔名？",
+        "why_human_must_decide": "匿名署名策略",
+        "parties": ["researcher", "contrarian"],
+        "blocking": True,
+        "options": [
+            {
+                "option_id": "opt_pen",
+                "label": "允许选填笔名",
+                "summary": "免登录发帖",
+                "supported_by": ["researcher"],
+                "recommended": True,
+            }
+        ],
+    }
+
+    def echoing_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "Step 4 (Final Synthesis)" in sys_txt:
+            synth_calls["count"] += 1
+            payload = json.loads(resp.content)
+            if synth_calls["count"] == 1:
+                payload["pending_decisions"] = [hd1_payload]
+            else:
+                payload["spec"]["goal"] = "先登录后发布学习笔记，以登录用户名作为作者"
+                payload["spec"]["out_of_scope"] = ["不支持匿名/无登录发帖"]
+                payload["resolved_decisions"] = []
+                # Simulate model bug: forgets resolved_decisions AND echoes old HD-1 back.
+                payload["pending_decisions"] = [hd1_payload]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=echoing_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个学习笔记社区")
+    stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个学习笔记社区", workspace_mode="greenfield"
+    )
+    r1_spec = stage.run_four_agent_deliberation(
+        run_id=rid,
+        raw_goal="做一个学习笔记社区",
+        workspace_mode="greenfield",
+        follow_up="改成先登录后发布，以登录用户名作为作者",
+    )
+    assert r1_spec.unresolved_blockers() == []
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    assert summary.four_agent.rounds[1].pending_decisions == []

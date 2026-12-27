@@ -80,7 +80,7 @@ from olympus.session.contracts import (
     TokenUsageSummary,
 )
 from olympus.session.policy import InteractiveMinimalPolicy
-from olympus.session.router import parse_reply
+from olympus.session.router import ReplyIntent, parse_reply
 from olympus.stages.align import (
     AlignStage,
     _normalize_clarification_text,
@@ -975,14 +975,22 @@ class SessionRunner:
         explicit_revision = _parse_explicit_revision_directive(text)
         if explicit_revision is not None:
             return self._revise(run_id, definition, snap, explicit_revision)
-        intent = parse_reply(
-            provider=self._provider(run_id),
-            message=text,
-            snapshot=snap,
-            pause_kind=pause_kind,
-            gate=gate,
-            completed=False,
-        )
+        resolved_gate = gate or self._gate_from_node(node, definition=definition)
+        if (accept_risk or text.casefold() == "approve") and (
+            resolved_gate is not None or pause_kind == PauseKind.PLAN_HANDOFF
+        ):
+            intent = ReplyIntent(
+                action="approve", message="Deterministic explicit gate approval"
+            )
+        else:
+            intent = parse_reply(
+                provider=self._provider(run_id),
+                message=text,
+                snapshot=snap,
+                pause_kind=pause_kind,
+                gate=gate,
+                completed=False,
+            )
         if intent.action == "clarify":
             if snap.get("spec") is None:
                 clarify_text = intent.feedback.strip() or text
@@ -2725,6 +2733,9 @@ class SessionRunner:
                 effective_message = "approve"
         if not effective_message:
             return "fenced", None
+        initial_snap = self.store.get_run(run_id)
+        initial_spec: GoalSpec | None = initial_snap.get("spec")
+        initial_spec_hash = initial_spec.content_hash if initial_spec is not None else ""
         effective_risk_reason = risk_reason.strip() or (
             ruling_message.strip()
             if accept_risk and ruling_message.strip().lower() != "approve"
@@ -2738,6 +2749,22 @@ class SessionRunner:
             accept_risk=accept_risk,
             risk_reason=effective_risk_reason,
         )
+        if (
+            snapshot.get("gate") == "spec"
+            and not accept_risk
+            and envelope.status == SessionStatus.NEEDS_INPUT
+            and envelope.unresolved_blockers
+        ):
+            latest_spec: GoalSpec | None = self.store.get_run(run_id).get("spec")
+            if latest_spec is not None and (
+                not initial_spec_hash or latest_spec.content_hash == initial_spec_hash
+            ):
+                raise SpecBlockersUnresolvedError(
+                    envelope.message
+                    or f"Cannot confirm spec with unresolved blockers: "
+                    f"{', '.join(envelope.unresolved_blockers)}",
+                    blockers=latest_spec.unresolved_blocker_items(),
+                )
         return "applied", envelope
 
     def _apply_four_agent_spec_ruling(

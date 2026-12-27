@@ -934,6 +934,14 @@ export class Workbench {
     if (previous?.plan?.content_hash !== projection.plan?.content_hash) {
       s.openedPlanGraphHash = null;
     }
+    if (
+      switchedRun ||
+      previous?.spec?.content_hash !== projection.spec?.content_hash ||
+      projection.spec_approved ||
+      !(projection.unresolved_blockers?.length)
+    ) {
+      s.specGateBlockers = [];
+    }
     s.priorGoals = priorGoals(projection, previous, s.priorGoals);
     s.projection = projection;
     const nodes = projection.dag.nodes || [];

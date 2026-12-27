@@ -760,7 +760,12 @@ export function FourAgentDeliberationPanel({
               <Button
                 variant="default"
                 data-testid="delib-accept-risk-run-btn"
-                disabled={busy}
+                disabled={
+                  busy ||
+                  Boolean(workbench.state.projection?.pending_resynthesis) ||
+                  waitingForFullReview(workbench.state.projection) ||
+                  hasStage2
+                }
                 onClick={() => void runAction(() => workbench.approveSpecAcceptRisk())}
               >
                 <CheckCircle2 size={15} aria-hidden="true" />

@@ -1116,6 +1116,7 @@ class CodeBuddyDriver:
 
     name = "codebuddy"
     records_usage_internally = True
+    supports_mcp_servers = True
 
     def __init__(
         self,

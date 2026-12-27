@@ -543,6 +543,27 @@ def _link_native_pi_assets(cfg_dir: Path, env: Mapping[str, str]) -> None:
             target.symlink_to(entry)
 
 
+def _link_hermetic_pi_auth_assets(cfg_dir: Path, env: Mapping[str, str]) -> None:
+    """Expose only ambient Pi auth/model catalog files inside an ephemeral hermetic dir.
+
+    Never links extensions, skills, ambient ``mcp.json``, or sessions so hermetic
+    turns stay isolated while still authenticating native Pi providers (e.g. OAuth).
+    """
+    home_raw = (env.get("HOME") or "").strip()
+    ambient_dir = (Path(home_raw) if home_raw else Path.home()) / ".pi" / "agent"
+    if not ambient_dir.is_dir():
+        return
+    for filename in ("auth.json", "models-store.json"):
+        src = ambient_dir / filename
+        if not src.is_file():
+            continue
+        target = cfg_dir / filename
+        if target.exists() or target.is_symlink():
+            continue
+        with suppress(OSError):
+            target.symlink_to(src)
+
+
 def _write_pi_mcp_config(
     *,
     env: dict[str, str],
@@ -560,6 +581,8 @@ def _write_pi_mcp_config(
         os.chmod(created_dir, 0o700)
         if isolation_profile == "native":
             _link_native_pi_assets(created_dir, env)
+        else:
+            _link_hermetic_pi_auth_assets(created_dir, env)
         env["PI_CODING_AGENT_DIR"] = str(created_dir)
 
     mcp_file = created_dir / "mcp.json"
@@ -1178,7 +1201,11 @@ class _PiTurn:
                 "--no-context-files",
                 "--no-skills",
             ]
-            if not request.mcp_servers:
+            if request.mcp_servers:
+                # ``--no-extensions`` disables Pi's built-in MCP loader; explicitly
+                # re-enable only ``builtin:mcp`` when Olympus mounts MCP servers.
+                command += ["--extension", "builtin:mcp"]
+            else:
                 command += ["--no-mcp"]
         if request.system_prompt.strip():
             command += ["--append-system-prompt", request.system_prompt]
@@ -1194,7 +1221,11 @@ class _PiTurn:
             if _ZEUS_GUARD_PATH.is_file():
                 command += ["--extension", str(_ZEUS_GUARD_PATH)]
         elif request.read_only:
-            command += ["--tools", _READ_ONLY_TOOLS, "--exclude-tools", _FORBIDDEN_WRITE_TOOLS]
+            ro_tools = _READ_ONLY_TOOLS
+            if request.mcp_servers:
+                mcp_globs = ",".join(f"mcp__{spec.name}__*" for spec in request.mcp_servers)
+                ro_tools = f"{ro_tools},{mcp_globs}"
+            command += ["--tools", ro_tools, "--exclude-tools", _FORBIDDEN_WRITE_TOOLS]
             if request.masked_host_paths and self._scope_guard_path.is_file():
                 command += ["--extension", str(self._scope_guard_path)]
         elif is_native:
@@ -1852,6 +1883,7 @@ class PiDriver:
 
     name = "pi"
     records_usage_internally = True
+    supports_mcp_servers = True
 
     def __init__(
         self,

@@ -164,14 +164,57 @@ def _safe_argv(command: list[str]) -> list[str]:
 def _allowed_tools_for(request: DriverTurnRequest) -> tuple[str, ...]:
     if request.disable_tools:
         return ()
-    if request.read_only or (request.strict_scope and not request.write_scope):
-        return _READ_ONLY_TOOLS
-    return _MAIN_TOOLS
+    base = (
+        _READ_ONLY_TOOLS
+        if request.read_only or (request.strict_scope and not request.write_scope)
+        else _MAIN_TOOLS
+    )
+    if not request.mcp_servers:
+        return base
+    mcp_patterns = tuple(f"mcp__{spec.name}__*" for spec in request.mcp_servers)
+    return (*base, *mcp_patterns)
+
+
+def _write_claude_mcp_config(
+    request: DriverTurnRequest,
+    env: Mapping[str, str],
+) -> Path | None:
+    if not request.mcp_servers:
+        return None
+    mcp_dir = Path(tempfile.mkdtemp(prefix="olympus-claude-mcp-"))
+    os.chmod(mcp_dir, 0o700)
+    mcp_servers_doc: dict[str, Any] = {}
+    for spec in request.mcp_servers:
+        if spec.transport == "http" and spec.url:
+            headers = dict(spec.headers)
+            if spec.bearer_token_env_var:
+                token_val = env.get(spec.bearer_token_env_var, "")
+                if token_val:
+                    headers["Authorization"] = f"Bearer {token_val}"
+            entry: dict[str, Any] = {"type": "http", "url": spec.url}
+            if headers:
+                entry["headers"] = headers
+            mcp_servers_doc[spec.name] = entry
+        elif spec.transport == "stdio" and spec.command:
+            entry = {
+                "command": spec.command[0],
+                "args": list(spec.command[1:]),
+            }
+            if spec.env:
+                entry["env"] = dict(spec.env)
+            mcp_servers_doc[spec.name] = entry
+    mcp_config_path = mcp_dir / "olympus-mcp.json"
+    mcp_config_path.write_text(
+        json.dumps({"mcpServers": mcp_servers_doc}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(mcp_config_path, 0o600)
+    return mcp_config_path
 
 
 def _prepare_runtime(
     request: DriverTurnRequest,
-) -> tuple[dict[str, str], Path, bool, tuple[str, ...]]:
+) -> tuple[dict[str, str], Path, bool, Path | None, tuple[str, ...]]:
     env = build_cli_subprocess_env(
         build_sandbox_env(
             request.workspace_path,
@@ -195,7 +238,8 @@ def _prepare_runtime(
         DISABLE_AUTOUPDATER="1", DISABLE_TELEMETRY="1",
     )
     env.setdefault("IS_SANDBOX", "1")
-    return env, config_home, owns_config, _collect_secrets(env)
+    mcp_config_path = _write_claude_mcp_config(request, env)
+    return env, config_home, owns_config, mcp_config_path, _collect_secrets(env)
 
 
 class _Turn:
@@ -214,6 +258,7 @@ class _Turn:
         self.process: subprocess.Popen[str] | None = None
         self.stderr_reader: threading.Thread | None = None
         self.config_home: Path | None = None
+        self.mcp_config_path: Path | None = None
         self.sandbox: SandboxHandle | None = None
         self.baseline: Any = None
         self.secrets: tuple[str, ...] = ()
@@ -366,6 +411,10 @@ class _Turn:
             command += ["--disallowedTools", _DISABLED_TOOLS]
         elif request.read_only or (request.strict_scope and not request.write_scope):
             command += ["--disallowedTools", _READ_ONLY_DISALLOWED]
+        if self.mcp_config_path is not None and self.mcp_config_path.is_file():
+            command += ["--mcp-config", str(self.mcp_config_path)]
+            if request.isolation_profile != "native":
+                command.append("--strict-mcp-config")
         if step_cap is not None:
             command += ["--max-turns", str(step_cap)]
         command += self._session_args()
@@ -373,8 +422,9 @@ class _Turn:
 
     def _spawn(self, step_cap: int | None) -> None:
         request = self.request
-        env, config_home, owns_config, secrets = _prepare_runtime(request)
+        env, config_home, owns_config, mcp_config_path, secrets = _prepare_runtime(request)
         self.config_home, self.owns_config, self.secrets = config_home, owns_config, secrets
+        self.mcp_config_path = mcp_config_path
         command = self._build_command(step_cap)
         if request.masked_host_paths:
             command = wrap_command_with_holdout_isolation(command, request.masked_host_paths)
@@ -622,6 +672,10 @@ class _Turn:
         if self.config_home is not None and self.owns_config:
             with suppress(OSError):
                 shutil.rmtree(self.config_home, ignore_errors=True)
+        if self.mcp_config_path is not None:
+            with suppress(OSError):
+                shutil.rmtree(self.mcp_config_path.parent, ignore_errors=True)
+            self.mcp_config_path = None
 
     def _error_reason(self) -> str:
         clean = (self.last_error or self.last_stderr_line).strip()
@@ -721,6 +775,7 @@ class ClaudeCodeDriver:
 
     name = "claude_code"
     records_usage_internally = True
+    supports_mcp_servers = True
 
     def __init__(
         self, *, binary: str | None = None, store: RunStore | None = None,

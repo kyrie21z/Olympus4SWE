@@ -670,6 +670,7 @@ class CodexDriver:
 
     name = "codex"
     records_usage_internally = True
+    supports_mcp_servers = True
 
     def __init__(
         self, *, binary: str | None = None, store: RunStore | None = None, run_id: str | None = None

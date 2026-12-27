@@ -146,6 +146,7 @@ class AntigravityDriver:
     records_usage_internally = True
     supports_read_only = False
     supports_disable_tools = False
+    supports_mcp_servers = False
 
     def __init__(
         self,

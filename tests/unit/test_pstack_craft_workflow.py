@@ -2462,3 +2462,140 @@ def test_hygiene_pass_r1_protects_scoped_backups_relative_links_transitive_impor
         )
     assert exc_forb.value.state_updates["route"] == "blocked"
     assert (ws_forb / "secrets" / "forbidden.orig").is_file()
+
+
+def test_craft_allows_node_and_npm_in_bwrap_and_rejects_arbitrary_node_exec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #573: craft/arena allow npm test and node --test with NVM/toolchain bwrap support."""
+    import shutil
+    import tempfile as tempfile_mod
+
+    from olympus.stages import craft as craft_mod
+    from olympus.tools import aci as aci_mod
+
+    repo = (tmp_path / "node_repo").resolve()
+    repo.mkdir()
+    sandbox = (tmp_path / "sandbox").resolve()
+    sandbox.mkdir()
+
+    # 1. Mocked NVM prefix test: absolute symlink bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js
+    #    is accepted, while arbitrary node scripts / -e / escaping symlinks are rejected.
+    fake_home = (tmp_path / "fake_home").resolve()
+    nvm_prefix = fake_home / ".nvm" / "versions" / "node" / "v24.18.0"
+    nvm_bin = nvm_prefix / "bin"
+    nvm_npm_cli = nvm_prefix / "lib" / "node_modules" / "npm" / "bin" / "npm-cli.js"
+    nvm_bin.mkdir(parents=True)
+    nvm_npm_cli.parent.mkdir(parents=True)
+    fake_node = nvm_bin / "node"
+    fake_node.write_text("#!/bin/sh\necho v24.18.0\n", encoding="utf-8")
+    os.chmod(fake_node, 0o755)
+    nvm_npm_cli.write_text("#!/bin/sh\necho 12.0.1\n", encoding="utf-8")
+    os.chmod(nvm_npm_cli, 0o755)
+    fake_npm = nvm_bin / "npm"
+    os.symlink("../lib/node_modules/npm/bin/npm-cli.js", fake_npm)
+
+    escape_script = fake_home / "escape.sh"
+    escape_script.write_text("#!/bin/sh\necho evil\n", encoding="utf-8")
+    os.chmod(escape_script, 0o755)
+    escape_npm = nvm_bin / "npm-escape"
+    os.symlink(escape_script, escape_npm)
+
+    isolated_tmp = (tmp_path / "isolated_tmp").resolve()
+    isolated_tmp.mkdir()
+    tmp_root_res = tmp_path.resolve()
+
+    def _hermetic_ww_check(path: Path) -> bool:
+        cur = path
+        while True:
+            try:
+                mode = cur.stat().st_mode
+            except OSError:
+                return True
+            if mode & 0o002:
+                return True
+            if cur == tmp_root_res or cur.parent == cur:
+                return False
+            cur = cur.parent
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        mp.setattr(aci_mod, "_UNTRUSTED_BIN_PREFIXES", (isolated_tmp,))
+        mp.setattr(craft_mod, "_UNTRUSTED_PATH_PREFIXES", (isolated_tmp,))
+        mp.setattr(tempfile_mod, "gettempdir", lambda: str(isolated_tmp))
+        mp.setattr(aci_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
+        mp.setenv("PATH", str(nvm_bin))
+
+        argv_npm, err_npm = craft_mod._parse_sandboxed_repro_argv(
+            "npm test", host_root=repo, sandbox_root=sandbox
+        )
+        assert err_npm is None and argv_npm == [str(fake_npm), "test"]
+
+        argv_abs_npm, err_abs_npm = craft_mod._parse_sandboxed_repro_argv(
+            f"{fake_npm} test", host_root=repo, sandbox_root=sandbox
+        )
+        assert err_abs_npm is None and argv_abs_npm == [str(fake_npm), "test"]
+
+        argv_node, err_node = craft_mod._parse_sandboxed_repro_argv(
+            "node --test basic.test.mjs", host_root=repo, sandbox_root=sandbox
+        )
+        assert err_node is None and argv_node == [str(fake_node), "--test", "basic.test.mjs"]
+
+        # Arbitrary node execution or eval flags remain forbidden.
+        for bad_cmd in ("node evil.js", "node -e '1+1'", "node --test -e '1+1'"):
+            bad_argv, bad_err = craft_mod._parse_sandboxed_repro_argv(
+                bad_cmd, host_root=repo, sandbox_root=sandbox
+            )
+            assert bad_argv is None and bad_err is not None, bad_cmd
+
+        # Symlink inside nvm/bin escaping outside nvm version prefix is rejected.
+        esc_path, esc_err = craft_mod._resolve_trusted_executable(
+            str(escape_npm), host_root=repo, sandbox_root=sandbox
+        )
+        assert esc_path is None and esc_err is not None
+
+    # 2. Real bwrap execution test when bwrap + node/npm are installed.
+    if _probe_bwrap() is None:
+        if os.environ.get("OLYMPUS_REQUIRE_ISOLATION_TESTS") == "1":
+            pytest.fail(
+                "OLYMPUS_REQUIRE_ISOLATION_TESTS=1 is set, but bwrap isolation is unavailable"
+            )
+        return
+    if shutil.which("node") is None or shutil.which("npm") is None:
+        return
+
+    (sandbox / "package.json").write_text(
+        '{"name":"craft-node-test","scripts":{"test":"node --test"}}\n',
+        encoding="utf-8",
+    )
+    (sandbox / "basic.test.mjs").write_text(
+        'import test from "node:test";\n'
+        'import assert from "node:assert/strict";\n'
+        'test("ok", () => assert.equal(2 + 2, 4));\n',
+        encoding="utf-8",
+    )
+
+    for ver_argv in (["node", "--version"], ["npm", "--version"]):
+        code, out = craft_mod._run_argv_command(
+            ver_argv,
+            cwd=sandbox,
+            timeout_s=30,
+            host_root=repo,
+            require_fs_isolation=True,
+        )
+        assert code == 0, (ver_argv, code, out)
+
+    for raw_cmd in ("node --test", "npm test"):
+        argv, err = craft_mod._parse_sandboxed_repro_argv(
+            raw_cmd, host_root=repo, sandbox_root=sandbox
+        )
+        assert err is None and argv is not None, (raw_cmd, err)
+        code, out = craft_mod._run_argv_command(
+            argv,
+            cwd=sandbox,
+            timeout_s=30,
+            host_root=repo,
+            require_fs_isolation=True,
+        )
+        assert code == 0, (raw_cmd, code, out)

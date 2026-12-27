@@ -105,6 +105,7 @@ _ALLOWED_SUBCOMMAND_RUNNERS: dict[str, frozenset[str]] = {
     "ruff": frozenset({"check"}),
     "go": frozenset({"test", "vet"}),
     "cargo": frozenset({"test", "check", "clippy"}),
+    "node": frozenset({"--test"}),
     "npm": frozenset({"test"}),
     "pnpm": frozenset({"test", "typecheck"}),
     "yarn": frozenset({"test"}),
@@ -403,6 +404,29 @@ def _resolve_trusted_executable(
         sys_exe_resolved = sys_exe.resolve()
         raw_trusted = raw_path == sys_exe or raw_path.parent in trusted_set
         resolved_trusted = resolved == sys_exe_resolved or resolved.parent in trusted_set
+        if (
+            not resolved_trusted
+            and raw_path.parent in trusted_set
+            and raw_path.parent.name in {"bin", "Scripts"}
+        ):
+            # Allow toolchain symlinks inside the same narrow version prefix
+            # (e.g. ~/.nvm/versions/node/v24/bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js).
+            raw_prefix = raw_path.parent.resolve(strict=False).parent
+            home = Path.home()
+            home_res = home.resolve(strict=False)
+            broad_prefixes = {
+                Path("/"),
+                Path("/home"),
+                Path("/Users"),
+                home,
+                home_res,
+                home / ".local",
+                home_res / ".local",
+                home / ".cargo",
+                home_res / ".cargo",
+            }
+            if raw_prefix not in broad_prefixes and resolved.is_relative_to(raw_prefix):
+                resolved_trusted = True
         if not (raw_trusted and resolved_trusted):
             return None, f"executable path is outside trusted bin directories: {raw_cmd0!r}"
         if not raw_path.is_file() or not os.access(raw_path, os.X_OK):
@@ -1054,6 +1078,8 @@ def _run_argv_command(
     env["RUFF_NO_CACHE"] = "1"
     env["RUFF_CACHE_DIR"] = str(repro_tmp / "ruff_cache")
     env["MYPY_CACHE_DIR"] = str(repro_tmp / "mypy_cache")
+    env["NPM_CONFIG_CACHE"] = str(repro_tmp / "npm_cache")
+    env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
     env["PYTEST_ADDOPTS"] = f"-o cache_dir={repro_tmp / 'pytest_cache'} -p no:cacheprovider"
 
     cmd: list[str] = list(argv)

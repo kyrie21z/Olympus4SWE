@@ -76,6 +76,7 @@ from olympus.stages.common import default_artifacts_root
 from olympus.stages.craft import load_skill_pack
 from olympus.tools.aci import (
     WorkspacePolicy,
+    _has_world_writable_ancestor,
     remap_sandbox_pythonpath,
     trusted_system_bin_dirs,
 )
@@ -237,6 +238,22 @@ def _is_safe_ro_prefix(path: Path, *, cwd_resolved: Path, metric_tmp: Path) -> b
     # Never mount /home/<user> or /Users/<user> directly.
     if len(norm.parts) == 3 and norm.parts[1] in {"home", "Users"}:
         return False
+    # Never mount broad user XDG/cargo parents directly (narrow subdirs like ~/.local/bin,
+    # ~/.cargo/bin, or ~/.local/share/pnpm remain allowed) or sensitive home subtrees.
+    broad_home_parents = {
+        h / rel
+        for h in (home, home_res)
+        for rel in (Path(".local"), Path(".local") / "share", Path(".cargo"))
+    }
+    if norm in broad_home_parents:
+        return False
+    sensitive_home_roots = {
+        h / name
+        for h in (home, home_res)
+        for name in (".ssh", ".aws", ".gnupg", ".olympus", ".config")
+    }
+    if any(norm == bad or norm.is_relative_to(bad) for bad in sensitive_home_roots):
+        return False
     if norm == cwd_resolved or norm.is_relative_to(cwd_resolved):
         return False
     if norm == metric_tmp or norm.is_relative_to(metric_tmp):
@@ -320,18 +337,40 @@ def _minimal_bwrap_mount_args(
     *,
     cwd_resolved: Path,
     metric_tmp: Path,
+    host_root: Path | None = None,
+    trusted_bin_dirs: Sequence[Path] = (),
 ) -> list[str]:
     """Build minimal read-only system + POSIX ``namei`` symlink-resolved bwrap mount args.
 
-    Resolves ``argv[0]``, ``sys.executable``, ``sys.prefix``, and ``sys.base_prefix``
-    component-by-component without pre-collapsing ``..`` so multi-hop and relative
-    ``bridge/../second`` symlink chains mount every hop cleanly without exposing ``/``
-    or host home.
+    Resolves ``argv[0]``, ``sys.executable``, ``sys.prefix``, ``sys.base_prefix``, and any
+    non-system ``trusted_bin_dirs`` prefixes component-by-component without pre-collapsing ``..``
+    so multi-hop and relative symlink chains (e.g. nvm ``bin/npm -> ../lib/node_modules/...``)
+    mount cleanly without exposing ``/`` or host home.
     """
     symlinks: dict[Path, str] = {}
     ro_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
     traversed_dirs: set[Path] = set()
+
+    system_dirs = {
+        Path(raw).resolve(strict=False)
+        for raw in _MINIMAL_SYSTEM_RO_MOUNTS
+        if Path(raw).exists()
+    }
+    host_resolved = host_root.resolve() if host_root is not None else None
+    tmp_roots: tuple[Path, ...] = (
+        *_UNTRUSTED_PATH_PREFIXES,
+        Path(tempfile.gettempdir()).resolve(),
+    )
+
+    def _is_blocked_toolchain_dir(candidate: Path) -> bool:
+        if any(candidate == bad or candidate.is_relative_to(bad) for bad in tmp_roots):
+            return True
+        return host_resolved is not None and (
+            candidate == host_resolved
+            or candidate.is_relative_to(host_resolved)
+            or host_resolved.is_relative_to(candidate)
+        )
 
     def _add_real_ro_dir(real_dir: Path) -> None:
         if not real_dir.exists() or real_dir.is_symlink():
@@ -360,26 +399,60 @@ def _minimal_bwrap_mount_args(
         traversed_dirs.update(tdirs)
         for parent_dir in (*hop_parents, final_exe.parent):
             _add_real_ro_dir(parent_dir)
-            if parent_dir.name in {"bin", "Scripts"}:
+            if parent_dir.name in {"bin", "Scripts", "shims"}:
                 _add_real_ro_dir(parent_dir.parent)
+
+    def _trace_trusted_bin_dir(bin_dir: Path) -> None:
+        if not bin_dir.is_absolute() or not (bin_dir.exists() or bin_dir.is_symlink()):
+            return
+        resolved_bin = bin_dir.resolve(strict=False)
+        if not resolved_bin.is_dir():
+            return
+        if any(
+            resolved_bin == sys_d or resolved_bin.is_relative_to(sys_d) for sys_d in system_dirs
+        ):
+            return
+        if _is_blocked_toolchain_dir(bin_dir) or _is_blocked_toolchain_dir(resolved_bin):
+            return
+        if (bin_dir.exists() and _has_world_writable_ancestor(bin_dir)) or (
+            _has_world_writable_ancestor(resolved_bin)
+        ):
+            return
+        final_dir, links, _hop_parents, tdirs = _resolve_posix_namei(bin_dir)
+        if _is_blocked_toolchain_dir(final_dir) or not final_dir.is_dir():
+            return
+        for link_p, target in links:
+            symlinks.setdefault(link_p, target)
+        traversed_dirs.update(tdirs)
+        _add_real_ro_dir(final_dir)
+        if final_dir.name in {"bin", "Scripts", "shims"}:
+            prefix_dir = final_dir.parent
+            if not _is_blocked_toolchain_dir(prefix_dir) and not _has_world_writable_ancestor(
+                prefix_dir
+            ):
+                _add_real_ro_dir(prefix_dir)
 
     for prefix in (sys.prefix, sys.base_prefix):
         if prefix:
             _trace_dir(Path(prefix))
 
     _trace_executable(Path(sys.executable))
+    for bin_dir in trusted_bin_dirs:
+        _trace_trusted_bin_dir(bin_dir)
     if argv:
         bin_path = Path(argv[0])
         if bin_path.is_absolute():
             _trace_executable(bin_path)
+        elif trusted_bin_dirs:
+            found = shutil.which(
+                argv[0],
+                path=os.pathsep.join(str(d) for d in trusted_bin_dirs),
+            )
+            if found:
+                _trace_executable(Path(found))
 
     args: list[str] = _system_ro_mount_args()
     # Emit real directory ro-binds first (skipping already-covered subdirs).
-    system_dirs = {
-        Path(raw).resolve(strict=False)
-        for raw in _MINIMAL_SYSTEM_RO_MOUNTS
-        if Path(raw).exists()
-    }
     mounted_dirs: list[Path] = list(system_dirs)
     for ro_dir in sorted(ro_dirs, key=lambda item: len(item.parts)):
         if any(ro_dir == existing or ro_dir.is_relative_to(existing) for existing in mounted_dirs):
@@ -552,6 +625,8 @@ def _minimal_sandbox_env(
     env["MYPY_CACHE_DIR"] = str(metric_tmp / "mypy_cache")
     env["UV_CACHE_DIR"] = str(metric_tmp / "uv_cache")
     env["PIP_CACHE_DIR"] = str(metric_tmp / "pip_cache")
+    env["NPM_CONFIG_CACHE"] = str(metric_tmp / "npm_cache")
+    env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
     env["PYTEST_ADDOPTS"] = f"-o cache_dir={metric_tmp / 'pytest_cache'} -p no:cacheprovider"
     if cwd is not None:
         env["PYTHONPATH"] = remap_sandbox_pythonpath(
@@ -689,7 +764,8 @@ def _run_argv_command(
     metric_tmp = (cwd_resolved.parent / f".{cwd_resolved.name}-hillclimb-tmp").resolve()
     metric_home = metric_tmp / "home"
     metric_home.mkdir(parents=True, exist_ok=True)
-    safe_path = _sanitized_path(host_root=host_root, sandbox_root=cwd_resolved)
+    trusted_dirs = _trusted_bin_dirs(host_root=host_root, sandbox_root=cwd_resolved)
+    safe_path = os.pathsep.join(str(path) for path in trusted_dirs)
     env = _minimal_sandbox_env(
         safe_path=safe_path,
         metric_tmp=metric_tmp,
@@ -724,7 +800,13 @@ def _run_argv_command(
             bwrap_cmd.append("--unshare-pid")
         bwrap_cmd.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
         bwrap_cmd.extend(
-            _minimal_bwrap_mount_args(argv, cwd_resolved=cwd_resolved, metric_tmp=metric_tmp)
+            _minimal_bwrap_mount_args(
+                argv,
+                cwd_resolved=cwd_resolved,
+                metric_tmp=metric_tmp,
+                host_root=host_root,
+                trusted_bin_dirs=trusted_dirs,
+            )
         )
         bwrap_cmd.extend(["--bind", str(cwd_resolved), str(cwd_resolved)])
         # Overlay frozen harness files read-only inside the sandbox mount namespace.

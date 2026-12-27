@@ -129,6 +129,17 @@ def trusted_system_bin_dirs(
         home / "anaconda3",
         home / "miniforge3",
         home / "mambaforge",
+        home / ".nvm",
+        home / ".fnm",
+        home / ".volta",
+        home / ".nodenv",
+        home / ".asdf",
+        home / ".mise",
+        home / ".bun",
+        home / ".local" / "share" / "fnm",
+        home / ".local" / "share" / "mise",
+        home / ".local" / "share" / "pnpm",
+        home / ".local" / "share" / "volta",
     )
 
     sys_exe = Path(sys.executable)

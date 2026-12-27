@@ -3100,3 +3100,286 @@ def test_codex_r1_regressions_dirty_retry_overflow_exact_threshold_and_untracked
     assert "Verified metric=43.5" in summary
     assert "best=46.2" in summary
     assert "baseline=1" in summary
+
+
+def test_trusted_system_bin_dirs_admits_node_toolchain_managers_and_rejects_untrusted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #573: trusted_system_bin_dirs preserves Node/JS/polyglot managers on PATH."""
+    import tempfile as tempfile_mod
+
+    from olympus.tools import aci as aci_mod
+
+    fake_home = (tmp_path / "fake_home").resolve()
+    host_root = (tmp_path / "repo").resolve()
+    sandbox_root = (tmp_path / "sandbox").resolve()
+    isolated_tmp = (tmp_path / "isolated_tmp").resolve()
+    for d in (fake_home, host_root, sandbox_root, isolated_tmp):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Create representative managed Node/JS/polyglot bin directories.
+    expected_managed = [
+        fake_home / ".nvm" / "versions" / "node" / "v24.18.0" / "bin",
+        fake_home / ".fnm" / "node-versions" / "v24.0.0" / "installation" / "bin",
+        fake_home / ".volta" / "bin",
+        fake_home / ".nodenv" / "shims",
+        fake_home / ".asdf" / "shims",
+        fake_home / ".mise" / "shims",
+        fake_home / ".bun" / "bin",
+        (
+            fake_home
+            / ".local"
+            / "share"
+            / "fnm"
+            / "node-versions"
+            / "v24.0.0"
+            / "installation"
+            / "bin"
+        ),
+        fake_home / ".local" / "share" / "mise" / "installs" / "node" / "24.0.0" / "bin",
+        fake_home / ".local" / "share" / "pnpm",
+        fake_home / ".local" / "share" / "volta" / "bin",
+    ]
+    for d in expected_managed:
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
+
+    # Managed dir NOT on PATH must NOT be blindly added.
+    off_path_nvm = fake_home / ".nvm" / "versions" / "node" / "v20.0.0" / "bin"
+    off_path_nvm.mkdir(parents=True, exist_ok=True)
+
+    # World-writable dir under a managed root MUST be rejected.
+    ww_nvm = fake_home / ".nvm" / "versions" / "node" / "v18.0.0" / "bin"
+    ww_nvm.mkdir(parents=True, exist_ok=True)
+    os.chmod(ww_nvm, 0o777)
+
+    # In-sandbox, in-host-root, in-tmp, relative, and symlink-escape paths MUST be rejected.
+    in_sandbox_bin = sandbox_root / "node_modules" / ".bin"
+    in_sandbox_bin.mkdir(parents=True, exist_ok=True)
+    in_host_bin = host_root / "bin"
+    in_host_bin.mkdir(parents=True, exist_ok=True)
+    in_tmp_bin = isolated_tmp / "bin"
+    in_tmp_bin.mkdir(parents=True, exist_ok=True)
+    escape_target = tmp_path / "escape_target"
+    escape_target.mkdir(parents=True, exist_ok=True)
+    escape_link = fake_home / ".nvm" / "versions" / "node" / "escape_bin"
+    os.symlink(escape_target, escape_link)
+
+    # Keep test hermetic under tmp_path without touching real $HOME:
+    # check world-writable bits from each candidate up to tmp_path (skipping host /tmp's 0o1777).
+    tmp_root_res = tmp_path.resolve()
+
+    def _hermetic_ww_check(path: Path) -> bool:
+        cur = path
+        while True:
+            try:
+                mode = cur.stat().st_mode
+            except OSError:
+                return True
+            if mode & 0o002:
+                return True
+            if cur == tmp_root_res or cur.parent == cur:
+                return False
+            cur = cur.parent
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(aci_mod, "_UNTRUSTED_BIN_PREFIXES", (isolated_tmp,))
+    monkeypatch.setattr(tempfile_mod, "gettempdir", lambda: str(isolated_tmp))
+    monkeypatch.setattr(aci_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join(
+            [
+                *[str(d) for d in expected_managed],
+                str(ww_nvm),
+                str(in_sandbox_bin),
+                str(in_host_bin),
+                str(in_tmp_bin),
+                str(escape_link),
+                "./relative/bin",
+            ]
+        ),
+    )
+
+    dirs = aci_mod.trusted_system_bin_dirs(
+        host_root=host_root,
+        sandbox_root=sandbox_root,
+        include_sys_executable=False,
+    )
+    for d in expected_managed:
+        assert d in dirs, f"Expected managed toolchain bin dir to be trusted: {d}"
+    assert off_path_nvm not in dirs
+    assert ww_nvm not in dirs
+    assert in_sandbox_bin not in dirs
+    assert in_host_bin not in dirs
+    assert in_tmp_bin not in dirs
+    assert escape_link not in dirs
+    assert escape_target not in dirs
+    assert Path("./relative/bin") not in dirs
+
+
+def test_minimal_bwrap_mount_args_mounts_node_toolchain_prefixes_without_exposing_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #573: hillclimb minimal bwrap mounts narrow toolchain prefixes, never $HOME."""
+    import tempfile as tempfile_mod
+
+    fake_home = (tmp_path / "home_sim" / "alice").resolve()
+    nvm_prefix = fake_home / ".nvm" / "versions" / "node" / "v24.18.0"
+    nvm_bin = nvm_prefix / "bin"
+    nvm_npm_cli = nvm_prefix / "lib" / "node_modules" / "npm" / "bin" / "npm-cli.js"
+    nvm_bin.mkdir(parents=True)
+    nvm_npm_cli.parent.mkdir(parents=True)
+    (nvm_bin / "node").write_text("#!/bin/sh\n", encoding="utf-8")
+    nvm_npm_cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    os.symlink("../lib/node_modules/npm/bin/npm-cli.js", nvm_bin / "npm")
+
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    cargo_bin = fake_home / ".cargo" / "bin"
+    cargo_bin.mkdir(parents=True)
+    (fake_home / ".cargo" / "credentials.toml").write_text("token='secret'\n", encoding="utf-8")
+    (fake_home / ".ssh").mkdir(parents=True)
+    (fake_home / ".olympus").mkdir(parents=True)
+    (fake_home / ".aws").mkdir(parents=True)
+    pnpm_dir = fake_home / ".local" / "share" / "pnpm"
+    pnpm_dir.mkdir(parents=True)
+
+    ww_prefix = fake_home / ".nvm" / "versions" / "node" / "v18.0.0"
+    ww_bin = ww_prefix / "bin"
+    ww_bin.mkdir(parents=True)
+    os.chmod(ww_bin, 0o777)
+
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    metric_tmp = (tmp_path / "metric_tmp").resolve()
+    metric_tmp.mkdir()
+    isolated_tmp = (tmp_path / "isolated_tmp").resolve()
+    isolated_tmp.mkdir()
+
+    tmp_root_res = tmp_path.resolve()
+
+    def _hermetic_ww_check(path: Path) -> bool:
+        cur = path
+        while True:
+            try:
+                mode = cur.stat().st_mode
+            except OSError:
+                return True
+            if mode & 0o002:
+                return True
+            if cur == tmp_root_res or cur.parent == cur:
+                return False
+            cur = cur.parent
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(hillclimb_mod, "_UNTRUSTED_PATH_PREFIXES", (isolated_tmp,))
+    monkeypatch.setattr(tempfile_mod, "gettempdir", lambda: str(isolated_tmp))
+    monkeypatch.setattr(hillclimb_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
+
+    mount_args = hillclimb_mod._minimal_bwrap_mount_args(
+        ["npm", "--version"],
+        cwd_resolved=repo,
+        metric_tmp=metric_tmp,
+        host_root=repo,
+        trusted_bin_dirs=[nvm_bin, local_bin, cargo_bin, pnpm_dir, ww_bin, fake_home / ".ssh"],
+    )
+    ro_binds = {
+        mount_args[i + 1]
+        for i in range(len(mount_args) - 2)
+        if mount_args[i] == "--ro-bind"
+    }
+
+    # Narrow toolchain version prefix covers bin/node, bin/npm, AND lib/node_modules/npm/...
+    assert str(nvm_prefix) in ro_binds
+    assert str(pnpm_dir) in ro_binds
+    assert str(local_bin) in ro_binds
+    assert str(cargo_bin) in ro_binds
+    # Broad user dirs, sensitive home dirs, host repo, and world-writable dirs are NEVER mounted.
+    for forbidden in (
+        "/",
+        str(fake_home),
+        str(fake_home / ".local"),
+        str(fake_home / ".local" / "share"),
+        str(fake_home / ".cargo"),
+        str(fake_home / ".ssh"),
+        str(fake_home / ".olympus"),
+        str(fake_home / ".aws"),
+        str(ww_prefix),
+        str(ww_bin),
+        str(repo),
+    ):
+        assert forbidden not in ro_binds, f"Forbidden ro-bind mounted: {forbidden}"
+
+
+def test_hillclimb_bwrap_executes_node_and_npm_without_mounting_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #573: real bwrap execution runs node/npm cleanly while keeping $HOME hidden."""
+    import shutil
+
+    if _probe_bwrap() is None or not _probe_bwrap_unshare_net() or not _probe_bwrap_unshare_pid():
+        if os.environ.get("OLYMPUS_REQUIRE_ISOLATION_TESTS") == "1":
+            pytest.fail(
+                "OLYMPUS_REQUIRE_ISOLATION_TESTS=1 is set, but bwrap isolation is unavailable"
+            )
+        pytest.skip("bwrap with --unshare-net and --unshare-pid unavailable")
+
+    node_bin = shutil.which("node")
+    npm_bin = shutil.which("npm")
+    if node_bin is None or npm_bin is None:
+        pytest.skip("node/npm not installed in test environment")
+
+    repo = tmp_path / "node_repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        '{"name":"hc-node-test","scripts":{"test":"node --test"}}\n',
+        encoding="utf-8",
+    )
+    host_home = str(Path.home())
+    (repo / "basic.test.mjs").write_text(
+        'import test from "node:test";\n'
+        'import assert from "node:assert/strict";\n'
+        'import fs from "node:fs";\n'
+        f"const sshDir = {host_home!r} + '/.ssh';\n"
+        'test("home hidden", () => { assert.equal(fs.existsSync(sshDir), false); });\n',
+        encoding="utf-8",
+    )
+
+    captured_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _spy_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and cmd and Path(cmd[0]).name == "bwrap":
+            captured_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(hillclimb_mod.subprocess, "run", _spy_run)
+
+    for raw_cmd in ("node --version", "npm --version", "node --test", "npm test"):
+        argv, err = hillclimb_mod._parse_safe_argv(raw_cmd, host_root=repo, sandbox_root=repo)
+        assert err is None and argv is not None, (raw_cmd, err)
+        code, output = _run_argv_command(
+            argv,
+            cwd=repo,
+            timeout_s=30,
+            host_root=repo,
+            require_fs_isolation=True,
+        )
+        assert code == 0, (raw_cmd, code, output)
+
+    assert captured_cmds
+    for bwrap_cmd in captured_cmds:
+        ro_binds = {
+            bwrap_cmd[i + 1]
+            for i in range(len(bwrap_cmd) - 2)
+            if bwrap_cmd[i] == "--ro-bind"
+        }
+        assert "/" not in ro_binds
+        assert host_home not in ro_binds
+        assert str(Path.home().resolve()) not in ro_binds
+        assert str(Path.home() / ".ssh") not in ro_binds
+        assert str(Path.home() / ".olympus") not in ro_binds

@@ -13,6 +13,7 @@ from olympus.core.contracts import (
     DesignSpec,
     ExecutionStrategy,
     GoalSpec,
+    RunMode,
     TaskKind,
     TaskNode,
     TaskPlan,
@@ -243,6 +244,45 @@ def validate_plan_topology(
     return _validate_vertical_slices(plan, _build_ancestors(plan.tasks), spec=spec)
 
 
+def requires_delivery_checks(snap: Mapping[str, object]) -> bool:
+    """Full product execution must not silently opt out with an empty check list."""
+    return snap.get("mode") == RunMode.EXECUTION and snap.get("workflow_name") in (
+        "full_sdlc_tdd", "full_sdlc_tdd_review",
+    )
+
+
+def delivery_coverage_issues(
+    plan: TaskPlan, spec: GoalSpec | None, *, required: bool = True
+) -> list[str]:
+    """Check identity, not just counts. Criterion indices are local to each requirement."""
+    if not plan.delivery_checks and not required:
+        return []
+    if spec is None and required:
+        return ["Delivery checks require a confirmed GoalSpec. Regenerate the plan with it."]
+    requirements = spec.requirements if spec is not None else []
+    counts = Counter(req.id for req in requirements)
+    expected = {
+        (req.id, index)
+        for req in requirements
+        for index in range(1, len(req.acceptance_criteria) + 1)
+    }
+    keys = [(d.requirement_id, d.criterion_index) for d in plan.delivery_checks]
+    issues = _dupes("delivery check", [f"{rid}:{index}" for rid, index in keys])
+    if required and spec and (plan.spec_id, plan.spec_hash) != (spec.spec_id, spec.content_hash):
+        issues.append("Bind delivery_checks to the current GoalSpec spec_id and spec_hash.")
+    for key in keys:
+        if key not in expected or counts[key[0]] != 1:
+            issues.append(f"Delivery check references an unknown criterion: {key}")
+    missing = sorted(expected.difference(keys))
+    if required and missing:
+        labels = ", ".join(f"{rid}#{index}" for rid, index in missing)
+        issues.append(
+            f"Incomplete delivery_checks ({len(expected) - len(missing)}/{len(expected)}). "
+            f"Missing: {labels}. Add one executable check per criterion and resubmit the plan."
+        )
+    return issues
+
+
 def validate_plan(
     plan: TaskPlan,
     spec: GoalSpec | None = None,
@@ -250,23 +290,19 @@ def validate_plan(
     design: DesignSpec | None = None,
     workspace_root: Path | str | None = None,
     topology: str | None = None,
+    require_delivery_checks: bool | None = None,
 ) -> list[str]:
     """Validate structural DAG properties, spec coverage, and concurrent write_scope isolation."""
-    issues: list[str] = []
+    if require_delivery_checks is None:
+        require_delivery_checks = bool(plan.delivery_checks)
+    issues = delivery_coverage_issues(plan, spec, required=require_delivery_checks)
     root = str(Path(workspace_root).resolve()) if workspace_root is not None else None
     host = re.compile(rf"(?:^|[\s\"'=:;]){re.escape(root)}(?:$|[\s\"'/:;])") if root else None
-    reqs = spec.requirements if spec is not None else []
     for delivery in plan.delivery_checks:
         key = (delivery.requirement_id, delivery.criterion_index)
-        matches = [req for req in reqs if req.id == delivery.requirement_id]
-        if len(matches) != 1 or delivery.criterion_index > len(matches[0].acceptance_criteria):
-            issues.append(f"Delivery check references an unknown criterion: {key}")
         if host is not None and host.search(delivery.command):
             issues.append(f"Delivery check {key} hardcodes host path '{root}'")
     issues += _dupes("task", [task.task_id for task in plan.tasks])
-    issues += _dupes(
-        "delivery check", [f"{d.requirement_id}:{d.criterion_index}" for d in plan.delivery_checks]
-    )
     by_id = {task.task_id: task for task in plan.tasks}
     scopes = {tid: normalized_scopes(t.write_scope, tid, issues) for tid, t in by_id.items()}
     for task in plan.tasks:

@@ -1044,3 +1044,173 @@ def test_zeus_two_run_handoff_binding_and_multi_chapter_receipt_dedup(
         context.close()
     finally:
         _stop_server(ctx)
+
+
+def test_zeus_handoff_orch_live_binding_and_one_click_detail_jump(
+    tmp_path: Path, browser: Any
+) -> None:
+    """Real FastAPI + Chromium E2E: bind live orch-* run without global.db entry,
+    render live hermes_workers, click '查看编排详情' to open Ariadne run detail,
+    and verify browser Back returns cleanly to Zeus with 0 console/network errors."""
+    ctx = _start_server(tmp_path)
+    try:
+        global_store = GlobalStore(ctx["olympus_home"] / "global.db")
+        proj_root = tmp_path / "blacknote-v2"
+        proj_root.mkdir(parents=True, exist_ok=True)
+        proj_state_dir = ctx["olympus_home"] / "projects" / "blacknote-v2" / "state"
+        proj_state_dir.mkdir(parents=True, exist_ok=True)
+
+        project = ProjectRecord(
+            project_id="proj-blacknote-v2",
+            slug="blacknote-v2",
+            name="blacknote-v2",
+            root_path=str(proj_root),
+            state_dir=str(proj_state_dir),
+            context_path=str(ctx["olympus_home"] / "context" / "projects" / "blacknote-v2.md"),
+        )
+        global_store.create_project(project)
+
+        hermes_tid = "hermes-df79097094ab"
+        stage1_run_id = "run-f37cac33001a"
+        orch_run_id = "orch-bde3c50b17e9"
+
+        proj_store = RunStore(proj_state_dir / "olympus.db")
+        proj_store.create_run(
+            run_id=stage1_run_id,
+            title="Blacknote v2 Stage-1 Align",
+            workflow_name="four_agent_deliberation",
+            workspace_root=str(proj_root),
+        )
+        proj_store.set_run_status(stage1_run_id, RunStatus.COMPLETED)
+
+        proj_store.create_run(
+            run_id=orch_run_id,
+            title=f"Hermes orchestration ({hermes_tid})",
+            workflow_name="hermes_orchestrator",
+            workspace_root=str(proj_root),
+        )
+        proj_store.set_run_status(orch_run_id, RunStatus.RUNNING)
+        proj_store.create_hermes_worker(
+            WorkerRecord(
+                worker_id="wrk-bn-01",
+                thread_id=hermes_tid,
+                run_id=orch_run_id,
+                title="后端笔记索引与双向链 API",
+                worker_role="builder",
+                status="running",
+                driver_name="pi",
+                steps_taken=6,
+            )
+        )
+        proj_store.create_hermes_worker(
+            WorkerRecord(
+                worker_id="wrk-bn-02",
+                thread_id=hermes_tid,
+                run_id=orch_run_id,
+                title="现有存储结构与路由盘点",
+                worker_role="explorer",
+                status="completed",
+                driver_name="pi",
+                steps_taken=3,
+            )
+        )
+
+        thread = global_store.get_or_create_zeus_thread(
+            thread_id="zeus-blacknote-live",
+            title="Blacknote v2 Delivery",
+            pinned=True,
+        )
+        global_store.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="确认验货单，交棒给 Hermes 开始实现 blacknote-v2。",
+            project_id=project.project_id,
+            project_slug=project.slug,
+        )
+
+        # Intentionally persist ONLY stage1_run_id in global.db (reproducing live mid-handoff)
+        delegation = DelegationRecord(
+            delegation_id="del-blacknote-orch-001",
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Implement Blacknote v2",
+            status="running",
+            target_hermes_thread_id=hermes_tid,
+            dispatched_run_ids=[stage1_run_id],
+            summary="已冻结验货单，Hermes 正在编排实现",
+        )
+        global_store.create_delegation(delegation)
+        global_store.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-blacknote-orch-001",
+                delegation_id=delegation.delegation_id,
+                zeus_thread_id=thread.thread_id,
+                run_id=stage1_run_id,
+                project_id=project.project_id,
+                hermes_thread_id=hermes_tid,
+                scope="user_inbox",
+                category="approval",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                status="user_resolved",
+                question_summary="确认 blacknote-v2 验货单并交棒给 Hermes",
+                ruling_payload={
+                    "selected_option_id": "handoff_hermes",
+                    "post_approve_action": "handoff_hermes",
+                },
+            )
+        )
+
+        context = browser.new_context(viewport={"width": 1360, "height": 900})
+        page = context.new_page()
+        console_errors, bad_responses = _attach_error_collectors(page)
+
+        page.goto(
+            f"{ctx['url']}/threads/{thread.thread_id}?lang=zh",
+            wait_until="domcontentloaded",
+        )
+
+        handoff_card = page.locator(
+            '.zeus-handoff-execution-card[data-delegation-id="del-blacknote-orch-001"]'
+        )
+        handoff_card.wait_for(state="visible", timeout=15000)
+
+        # 1. Live orch-* binding surfaces real hermes_workers (not empty fallback copy)
+        handoff_card.locator(".zeus-handoff-workers").wait_for(state="visible", timeout=15000)
+        card_text = handoff_card.inner_text()
+        assert "后端笔记索引与双向链 API" in card_text
+        assert "现有存储结构与路由盘点" in card_text
+        assert "正在等待 Hermes 派发子执行单元" not in card_text
+
+        # 2. One-click detail button targets orch-* run and renders cleanly without wrapping
+        jump_btn = handoff_card.locator(".zeus-handoff-open-detail")
+        jump_btn.wait_for(state="visible", timeout=10000)
+        assert jump_btn.get_attribute("data-target-kind") == "run"
+        assert jump_btn.get_attribute("data-target-run-id") == orch_run_id
+        assert "查看编排详情" in jump_btn.inner_text()
+
+        # 3. Click button -> navigates to /runs/<orch_run_id>/topology and loads Hermes workers
+        jump_btn.click()
+        page.wait_for_url(f"**/runs/{orch_run_id}/**", timeout=15000)
+        page.locator("text=后端笔记索引与双向链 API").first.wait_for(
+            state="visible", timeout=15000
+        )
+
+        # 4. Browser Back returns cleanly to Zeus conversation with handoff card visible
+        page.go_back(wait_until="domcontentloaded")
+        page.wait_for_url(f"**/threads/{thread.thread_id}**", timeout=15000)
+        handoff_card.wait_for(state="visible", timeout=15000)
+
+        # 5. Narrow viewport sanity check: button remains clickable and inside viewport
+        page.set_viewport_size({"width": 420, "height": 840})
+        jump_btn.wait_for(state="visible", timeout=10000)
+        box = jump_btn.bounding_box()
+        assert box is not None
+        assert box["x"] >= 0 and (box["x"] + box["width"]) <= 420
+        assert box["height"] <= 40
+
+        assert console_errors == [], f"Unexpected console errors: {console_errors}"
+        assert bad_responses == [], f"Unexpected 4xx/5xx responses: {bad_responses}"
+        context.close()
+    finally:
+        _stop_server(ctx)

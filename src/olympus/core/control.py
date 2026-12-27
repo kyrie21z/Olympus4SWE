@@ -30,7 +30,12 @@ from olympus.core.contracts import (
     TaskStatus,
     utc_now,
 )
-from olympus.core.dag import validate_goal_spec
+from olympus.core.dag import (
+    PlanValidationError,
+    delivery_coverage_issues,
+    requires_delivery_checks,
+    validate_goal_spec,
+)
 from olympus.core.store import ConcurrencyConflictError, RunStore
 
 _TARGET_HASH_MISMATCH = "Approval target hash no longer matches"
@@ -954,6 +959,9 @@ class RunControl:
                     f"(spec_hash={plan.spec_hash}, design_hash={plan.design_hash}); "
                     "regenerate the plan first."
                 )
+            issues = delivery_coverage_issues(plan, spec, required=requires_delivery_checks(snap))
+            if issues:
+                raise PlanValidationError(issues)
             return ApprovalRecord(
                 run_id=run_id,
                 target=ApprovalTarget.TASK_PLAN,

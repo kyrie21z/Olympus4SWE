@@ -647,3 +647,94 @@ def test_hermes_orchestrator_prompt_prioritizes_blueprints_before_builder(
         assert "blueprint/SDLC workflow first" in seen_spawn_desc[0]
     finally:
         orch.shutdown()
+
+
+def test_hermes_spawn_worker_records_orch_backing_run_in_dispatched_runs(
+    tmp_path: Path,
+) -> None:
+    """spawn_worker records the backing orch-* run in turn.dispatched_runs without duplicates."""
+    repo = tmp_path / "repo"
+    _init_repo_with_skill(repo)
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=state_dir,
+        execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
+        driver_registry=DriverRegistry(
+            drivers={
+                "fake_ext": _FakeDriver(
+                    lambda _req, _cancelled: TurnOutcome(
+                        completed=True, stop_reason="done", final_content="ok", steps_taken=1
+                    )
+                )
+            }
+        ),
+    )
+
+    step = {"i": 0}
+
+    def _llm(_messages: Sequence[ChatMessage], _tools: Sequence[ToolSpec]) -> LLMResponse:
+        step["i"] += 1
+        if step["i"] == 1:
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-spawn-1",
+                        name="spawn_worker",
+                        arguments={
+                            "title": "Worker A",
+                            "prompt": "Inspect repo",
+                            "worker_role": "explorer",
+                            "workspace_isolation": "shared",
+                            "read_only": True,
+                        },
+                    ),
+                    ToolCall(
+                        id="tc-spawn-2",
+                        name="spawn_worker",
+                        arguments={
+                            "title": "Worker B",
+                            "prompt": "Check docs",
+                            "worker_role": "explorer",
+                            "workspace_isolation": "shared",
+                            "read_only": True,
+                        },
+                    ),
+                ],
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            )
+        if step["i"] == 2:
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-wait",
+                        name="check_workers",
+                        arguments={"wait": True, "wait_for": "all", "wait_timeout_s": 10},
+                    ),
+                ],
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            )
+        return LLMResponse(
+            content="Both workers completed.",
+            usage=UsageStats(input_tokens=10, output_tokens=10),
+        )
+
+    hermes = HermesService(
+        store=store,
+        provider=_ScriptedProvider(_llm),
+        config=HermesConfig(workspace_root=repo, max_steps=6),
+        worker_orchestrator=orch,
+    )
+    try:
+        turn, _ = hermes.send_message("Run two researcher workers")
+        assert len(turn.dispatched_runs) == 1
+        card = turn.dispatched_runs[0]
+        assert card.run_id.startswith("orch-")
+        assert card.workflow_name == "hermes_orchestrator"
+        assert card.status == "completed"
+    finally:
+        orch.shutdown()

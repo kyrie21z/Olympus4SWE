@@ -133,6 +133,11 @@ TASK_PLAN: dict[str, object] = {
     "spec_hash": "sha256:placeholder",
     "design_id": "design-placeholder",
     "design_hash": "sha256:placeholder",
+    # Stub commands mirror this supervisor fixture's simulated API and storage tasks.
+    "delivery_checks": [
+        {"requirement_id": rid, "criterion_index": 1, "command": "python -c 'pass'"}
+        for rid in ("R1", "R2")
+    ],
     "tasks": [
         {
             "task_id": "T0",
@@ -230,7 +235,10 @@ def _responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LL
         assert "`design_tradeoffs`" in system
         return LLMResponse(content=json.dumps(DESIGN_SPEC))
     if "Stage 2 Task Planner" in system:
-        return LLMResponse(content=json.dumps(TASK_PLAN))
+        plan = dict(TASK_PLAN)
+        if "Approved GoalSpec:" not in messages[1].content:
+            plan.pop("delivery_checks")
+        return LLMResponse(content=json.dumps(plan))
     raise AssertionError(f"Unexpected system prompt: {system[:120]}")
 
 
@@ -774,6 +782,9 @@ def test_b001_benchmark_demo_isolated_workspace_clarify_and_execute(tmp_path: Pa
     ]
 
     b001_plan = json.loads(json.dumps(TASK_PLAN))
+    b001_plan["delivery_checks"] = [
+        {"requirement_id": "R1", "criterion_index": 1, "command": "pytest -q"}
+    ]
     b001_plan["tasks"][0]["write_scope"] = ["src/api/contracts.py"]
     b001_plan["tasks"][0]["deliverables"] = ["src/api/contracts.py"]
     b001_plan["tasks"][0]["requirement_refs"] = ["R1"]

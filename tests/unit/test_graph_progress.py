@@ -14,6 +14,7 @@ from olympus.core.contracts import (
     ApprovalRecord,
     ApprovalTarget,
     CheckKind,
+    DeliveryCheck,
     DesignModule,
     DesignSpec,
     GoalSpec,
@@ -624,16 +625,21 @@ def test_resolve_resume_node_fails_closed_without_promotion_on_tdd_first_violati
     assert resolve_resume_node(tdd_def, store.get_run(run_id), store=store) == "validate_plan"
 
 
+@pytest.mark.parametrize(("covered", "next_node"), [(4, "execute"), (3, "plan"), (0, "plan")])
 def test_resolve_resume_node_advances_to_execute_when_promoted_plan_already_fits_tdd_first(
-    store: RunStore,
+    store: RunStore, covered: int, next_node: str,
 ) -> None:
-    """If the blueprint plan already satisfies tdd_first, promotion enters execute directly."""
+    """Promotion can reuse a vertical plan only if it covers every criterion."""
     from olympus.core.control import RunControl
 
     run_id = _new_run(store, workflow_name="deliberative_blueprint")
     spec = _make_four_req_spec()
     design = _make_four_req_design(spec)
     plan = _make_vertical_plan(spec, design)
+    plan = plan.model_copy(update={"delivery_checks": [
+        DeliveryCheck(requirement_id=r.id, criterion_index=1, command=f"pytest -k {r.id}")
+        for r in spec.requirements[:covered]
+    ]})
     store.save_spec(run_id, spec)
     _approve(store, run_id, "spec", spec)
     store.save_design(run_id, design)
@@ -654,7 +660,7 @@ def test_resolve_resume_node_advances_to_execute_when_promoted_plan_already_fits
     )
 
     tdd_def = load_workflow("full_sdlc_tdd")
-    assert resolve_resume_node(tdd_def, store.get_run(run_id), store=store) == "execute"
+    assert resolve_resume_node(tdd_def, store.get_run(run_id), store=store) == next_node
 
 
 # ------------------------------------------------------------------- workflow view

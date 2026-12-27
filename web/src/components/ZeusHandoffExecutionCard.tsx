@@ -5,7 +5,7 @@
  * (`executing` -> `verifying` -> `repairing`) and `hermes_workers` progress.
  */
 import { useEffect, useState } from "react";
-import { Check, Cpu, ShieldCheck, Wrench } from "lucide-react";
+import { ArrowUpRight, Check, Cpu, ShieldCheck, Wrench } from "lucide-react";
 
 import type { RunProjection } from "../api/types";
 import type {
@@ -15,11 +15,14 @@ import type {
 } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
+import type { View } from "../lib/labels";
 import {
   resolveEscalationAction,
+  resolveHandoffDetailTarget,
   resolveHandoffExecutionViewModel,
 } from "../lib/verificationTrustFlow";
 import { UiBadge } from "./ui/badge";
+import { Button } from "./ui/button";
 import { StatusDot } from "./ui/status-dot";
 
 export interface ZeusHandoffExecutionCardProps {
@@ -29,6 +32,9 @@ export interface ZeusHandoffExecutionCardProps {
   latestReceipt?: VerificationReceiptView | null;
   actionHint?: string | null;
   startedAtIso?: string | null;
+  resolvedRunIds?: readonly string[];
+  onOpenRun?: (runId: string, view?: View) => void;
+  onOpenRuns?: (projectSlug?: string) => void;
   className?: string;
 }
 
@@ -47,6 +53,9 @@ export function ZeusHandoffExecutionCard({
   latestReceipt,
   actionHint,
   startedAtIso,
+  resolvedRunIds,
+  onOpenRun,
+  onOpenRuns,
   className,
 }: ZeusHandoffExecutionCardProps) {
   const t = useT();
@@ -81,6 +90,17 @@ export function ZeusHandoffExecutionCard({
     nowMs,
     t,
   });
+  const detailTarget = resolveHandoffDetailTarget({
+    delegation,
+    escalation,
+    projection,
+    resolvedRunIds,
+  });
+  const canOpenDetail = Boolean(
+    detailTarget &&
+      ((detailTarget.kind === "run" && onOpenRun) ||
+        (detailTarget.kind === "runs" && onOpenRuns)),
+  );
 
   const phaseTone =
     vm.phase === "repairing"
@@ -155,10 +175,30 @@ export function ZeusHandoffExecutionCard({
             </p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2 font-mono text-3xs text-muted-foreground tabular-nums">
-          <span className="esc-live-progress-elapsed">
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="esc-live-progress-elapsed font-mono text-3xs text-muted-foreground tabular-nums">
             {formatElapsedSeconds(elapsedSec)}
           </span>
+          {canOpenDetail && detailTarget && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className="zeus-handoff-open-detail shrink-0 gap-1 whitespace-nowrap border-border/80 bg-card/85 text-foreground hover:bg-accent hover:text-accent-foreground"
+              onClick={() => {
+                if (detailTarget.kind === "run" && onOpenRun) {
+                  onOpenRun(detailTarget.runId, "topology");
+                } else if (detailTarget.kind === "runs" && onOpenRuns) {
+                  onOpenRuns(detailTarget.projectSlug);
+                }
+              }}
+              data-target-kind={detailTarget.kind}
+              data-target-run-id={detailTarget.kind === "run" ? detailTarget.runId : ""}
+            >
+              <span>{t("查看编排详情")}</span>
+              <ArrowUpRight className="size-3 shrink-0" aria-hidden="true" />
+            </Button>
+          )}
         </div>
       </div>
 

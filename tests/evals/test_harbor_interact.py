@@ -827,6 +827,20 @@ _DESIGN_SPEC = {
 
 _TASK_PLAN = {
     "plan_id": "plan-calc",
+    "delivery_checks": [
+        {
+            "requirement_id": "R1", "criterion_index": 1,
+            "command": "python3 -c 'import calculator; assert calculator.divide(6, 2) == 3'",
+        },
+        {
+            "requirement_id": "R1", "criterion_index": 2,
+            "command": (
+                "python3 -c 'import calculator, unittest; "
+                "unittest.TestCase().assertRaisesRegex(ValueError, \"zero\", "
+                "calculator.divide, 1, 0)'"
+            ),
+        },
+    ],
     "spec_id": "spec-calc",
     "spec_hash": "sha256:pending",
     "version": 1,

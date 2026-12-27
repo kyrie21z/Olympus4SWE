@@ -43,6 +43,8 @@ from olympus.core.dag import (
     VERTICAL_SLICE_TOPOLOGIES,
     PlanValidationError,
     compute_dispatchable_tasks,
+    delivery_coverage_issues,
+    requires_delivery_checks,
     scopes_overlap,
     validate_plan,
 )
@@ -1215,6 +1217,20 @@ class OrchestrateStage:
             binding_lines.append(
                 f"Set spec_id='{spec.spec_id}' and spec_hash='{spec.content_hash}'."
             )
+            if requires_delivery_checks(snap):
+                keys = [
+                    f"{req.id}#{i}"
+                    for req in spec.requirements
+                    for i in range(1, len(req.acceptance_criteria) + 1)
+                ]
+                binding_lines.append(
+                    f"All {len(keys)} delivery_checks are mandatory: {', '.join(keys)}."
+                )
+            else:
+                binding_lines.append(
+                    "For planning or simulation, delivery_checks may be incomplete. "
+                    "Flag outstanding criteria for review before full execution."
+                )
         if modular:
             assert design is not None
             context_block = (
@@ -1255,10 +1271,12 @@ class OrchestrateStage:
             f"Remember: acceptance_checks[*].kind MUST be one of "
             f"'command', 'independent_review', or 'human' (never 'review'), and every "
             f"kind='command' check MUST include a non-empty 'command' string.\n"
-            "When a GoalSpec is supplied, optional delivery_checks bind one specific end-to-end "
-            "command per verifiable criterion by requirement_id and 1-based criterion_index. "
-            "Run these commands against the composed delivery after task execution. "
-            "Omit conditions without a reliable executable check. Task checks are separate.\n"
+            "For full product execution, delivery_checks must cover every criterion once using "
+            "requirement_id and 1-based criterion_index. Use reproducible end-to-end commands "
+            "on the composed delivery, including browser journeys for UI criteria. Task checks "
+            "are separate. Never use placeholder success commands. "
+            "If a check cannot be automated, surface it for clarification. Without a GoalSpec "
+            "leave delivery_checks empty.\n"
             f"{context_block}"
             f"{guidance_block}"
             f"{chr(10).join(binding_lines)}\n"
@@ -1295,6 +1313,7 @@ class OrchestrateStage:
             return validate_plan(
                 candidate,
                 spec=spec,
+                require_delivery_checks=requires_delivery_checks(snap),
                 design=design if modular else None,
                 workspace_root=self.workspace_root,
                 topology=topology,
@@ -2746,7 +2765,10 @@ class OrchestrateStage:
             and snap["spec"] is not None
             and snap["spec"].content_hash == spec.content_hash
             and (plan.spec_id, plan.spec_hash) == (spec.spec_id, spec.content_hash)
-            and not validate_plan(plan, spec=spec, workspace_root=self.workspace_root)
+            and not validate_plan(
+                plan, spec=spec, workspace_root=self.workspace_root,
+                require_delivery_checks=requires_delivery_checks(snap),
+            )
             and self.store.is_approved(
                 run_id=run_id,
                 target=ApprovalTarget.GOAL_SPEC,
@@ -2784,6 +2806,12 @@ class OrchestrateStage:
             "total": len(plan.tasks),
         }
         if not self._delivery_guards_ok(run_id=run_id, spec=spec, plan=plan, snap=snap):
+            if requires_delivery_checks(snap) and detail["accepted"]:
+                detail.update(
+                    reason="post_dag_verification_failed", product_verified=False,
+                    failure="Approval or plan validation changed before delivery verification.",
+                )
+                return RunStatus.AWAITING_HUMAN, detail
             return RunStatus.COMPLETED, detail
         delivery_receipt: dict[str, Any] | None = None
         if plan.delivery_checks:
@@ -2815,6 +2843,7 @@ class OrchestrateStage:
             product = verify_product_delivery(
                 spec=spec,
                 plan=plan,
+                design=design if plan.design_hash else None,
                 workspace_root=self.workspace_root,
                 overlay_dir=overlay_dir,
                 run_dir=run_dir,
@@ -3629,16 +3658,6 @@ class OrchestrateStage:
                 model_provider=self.model_provider,
             )
         )
-        worker = registry.resolve(
-            resolve_driver_spec(self.execution_drivers.worker_driver, provider=self.provider),
-        )
-        reviewer = registry.resolve(
-            resolve_driver_spec(
-                self.execution_drivers.reviewer_driver,
-                provider=self.provider,
-                require_read_only=True,
-            ),
-        )
         interrupted = Event()
         while True:
             snap = self.store.get_run(run_id)
@@ -3667,6 +3686,23 @@ class OrchestrateStage:
                     "match the current approved upstream artifacts; regenerate the plan first."
                 )
 
+            # Recheck persisted approvals and resumes against the exact dispatch snapshot.
+            # No worker, lease, or budget should be acquired for an incomplete plan.
+            issues = delivery_coverage_issues(
+                plan, snap["spec"], required=requires_delivery_checks(snap)
+            )
+            if issues:
+                raise PlanValidationError(issues)
+            worker = registry.resolve(
+                resolve_driver_spec(self.execution_drivers.worker_driver, provider=self.provider),
+            )
+            reviewer = registry.resolve(
+                resolve_driver_spec(
+                    self.execution_drivers.reviewer_driver,
+                    provider=self.provider,
+                    require_read_only=True,
+                ),
+            )
             effective_serial = serial_execution or (
                 design is not None and design.execution_strategy == ExecutionStrategy.SERIAL_HANDOFF
             )

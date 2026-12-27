@@ -6070,6 +6070,48 @@ def test_cancelled_sibling_cannot_bypass_final_product_and_review_gate(tmp_path:
     assert len(product_events) == 1 and product_events[0]["passed"] is False
 
 
+def test_technology_stack_mismatch_repairs_then_missing_proof_stops(
+    tmp_path: Path,
+) -> None:
+    """Even a healthy HTTP surface cannot clear a missing framework or an unused dependency."""
+    _init_repo(tmp_path)
+    store, run_id, spec = _seed_web_run(tmp_path)
+    design = DesignSpec.model_validate({
+        "spec_id": spec.spec_id, "spec_hash": spec.content_hash,
+        "architecture_summary": "Use Vue 3 for the notes UI.",
+        "modules": [{
+            "id": "web", "name": "Notes", "responsibility": "Serve the UI",
+            "requirement_refs": ["R1"], "target_paths": ["app.py", "package.json"],
+        }],
+    })
+    plan = _web_plan(spec)
+    server = plan.tasks[0].model_copy(update={"write_scope": ["app.py", "package.json"]})
+    plan = plan.model_copy(update={
+        "design_id": design.design_id, "design_hash": design.content_hash,
+        "tasks": [server, plan.tasks[1]],
+    })
+    _approve_plan(store, run_id, plan, design=design)
+    worker = _RepairAwareWorker(
+        {"T1": {"app.py": _WEB_APP_200, "package.json": "{}"}, "T2": {"notes.py": "x = 1"}},
+        repairs=[{"package.json": '{"dependencies":{"vue":"^3.5.0"}}'}],
+    )
+    reviews: list[str] = []
+    stage = OrchestrateStage(
+        store=store, workspace_root=tmp_path, provider=_scripted_reviewer([], reviews),
+        execution_drivers=ExecutionDriversConfig(worker_driver="repair-aware"),
+        driver_registry=DriverRegistry({"repair-aware": worker}),
+    )
+    result = stage.run_execution(run_id=run_id, max_repair_rounds=2)
+    assert result["status"] == RunStatus.AWAITING_HUMAN
+    assert len(worker.repair_prompts) == 1 and "vue missing" in worker.repair_prompts[0]
+    assert not reviews
+    reports = [e.payload for e in store.list_events(run_id) if e.event_type == "product.verified"]
+    assert [p["passed"] for p in reports] == [False, False]
+    assert [
+        c["status"] for p in reports for c in p["checks"] if c["name"] == "technology_stack"
+    ] == ["failed", "unverified"]
+
+
 def test_web_app_product_404_repairs_without_spending_reviewer_tokens(
     tmp_path: Path,
 ) -> None:

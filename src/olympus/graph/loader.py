@@ -23,7 +23,13 @@ from olympus.core.contracts import (
     unresolved_fact_challenge_ids,
 )
 from olympus.core.control import RunControl
-from olympus.core.dag import validate_design_spec, validate_goal_spec, validate_plan
+from olympus.core.dag import (
+    PlanValidationError,
+    requires_delivery_checks,
+    validate_design_spec,
+    validate_goal_spec,
+    validate_plan,
+)
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
 from olympus.graph.engine import END, Graph, GraphPaused, Node
@@ -728,6 +734,7 @@ def _node_validate_plan(state: dict[str, Any], params: Mapping[str, Any]) -> dic
     violations = validate_plan(
         plan,
         snap["spec"],
+        require_delivery_checks=requires_delivery_checks(snap),
         design=snap["design"],
         workspace_root=runtime.workspace_root,
         topology=topology,
@@ -875,6 +882,7 @@ def _gate_violations(
         return validate_plan(
             artifact,
             snap.get("spec"),
+            require_delivery_checks=requires_delivery_checks(snap),
             design=snap.get("design"),
             workspace_root=runtime.workspace_root,
             topology=runtime.topology,
@@ -906,12 +914,18 @@ def _node_execute(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str,
     del params
     runtime = _runtime(state)
     run_id = _run_id(state)
-    snap = _orchestrate_stage(runtime).run_execution(
-        run_id=run_id,
-        apply_to_workspace=runtime.apply_to_workspace,
-        worker_max_steps=runtime.worker_max_steps,
-        strict_scope=True if _strict_scope_locked(state) else None,
-    )
+    try:
+        snap = _orchestrate_stage(runtime).run_execution(
+            run_id=run_id,
+            apply_to_workspace=runtime.apply_to_workspace,
+            worker_max_steps=runtime.worker_max_steps,
+            strict_scope=True if _strict_scope_locked(state) else None,
+        )
+    except PlanValidationError as exc:
+        # A saved cursor can resume directly at execute without visiting validate_plan.
+        raise GraphPaused(
+            "execute", str(exc), {"route": "blocked", "pause_kind": "blocked"},
+        ) from exc
     plan = snap["plan"]
     return {
         "execution": {

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from olympus.core.dag import validate_design_spec, validate_plan
+from olympus.core.dag import requires_delivery_checks, validate_design_spec, validate_plan
 
 if TYPE_CHECKING:
     from olympus.graph.loader import WorkflowRuntime
@@ -41,6 +41,7 @@ class InteractiveMinimalPolicy:
             violations = validate_plan(
                 artifact,
                 snap.get("spec"),
+                require_delivery_checks=requires_delivery_checks(snap),
                 design=snap.get("design"),
                 workspace_root=runtime.workspace_root,
             )

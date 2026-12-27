@@ -326,6 +326,9 @@ def _plan_json(spec_id: str, spec_hash: str, design_id: str, design_hash: str) -
     return json.dumps(
         {
             "plan_id": "plan-blacknote",
+            "delivery_checks": [
+                {"requirement_id": "R1", "criterion_index": 1, "command": "pytest -k fixed_topic"}
+            ],
             "spec_id": spec_id,
             "spec_hash": spec_hash,
             "design_id": design_id,

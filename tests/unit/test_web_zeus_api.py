@@ -1998,3 +1998,322 @@ def test_legacy_empty_blocked_escalation_read_fallback_and_resolve(tmp_path: Pat
     assert "继续排查并修复" in captured_directives[0][2]
     assert captured_directives[1][1] == "pause_and_keep_state"
     assert "暂缓并保留现场" in captured_directives[1][2]
+
+
+def test_active_delegations_bind_live_hermes_orchestrator_orch_run(tmp_path: Path) -> None:
+    """Active delegations dynamically expose live orch-* runs matching hermes_thread_id."""
+    from datetime import UTC, datetime, timedelta
+
+    from olympus.core.contracts import BudgetPolicy, DelegationRecord, RunMode, RunStatus
+    from olympus.core.global_store import GlobalStore
+    from olympus.core.store import RunStore
+    from olympus.providers.types import MockLLMProvider
+    from olympus.session.provisioning import ProjectProvisioner
+    from olympus.session.zeus import ZeusConfig, ZeusService
+
+    olympus_home = tmp_path / "olympus-home"
+    provisioner = ProjectProvisioner(olympus_home=olympus_home)
+    ws_dir = tmp_path / "blacknote-v2"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    proj = provisioner.register_project(
+        name="blacknote-v2",
+        slug="blacknote-v2",
+        root_path=ws_dir,
+    ).project
+
+    gstore = GlobalStore(olympus_home / "global.db")
+    thread = gstore.get_or_create_zeus_thread(title="Zeus")
+    hermes_tid = "hermes-df79097094ab"
+
+    # Seed project RunStore: Stage-1 run (completed) + live orch-* (running) + stale orch-* (old)
+    pstore = RunStore(Path(proj.state_dir) / "olympus.db")
+    stage1_run_id = "run-f37cac33001a"
+    pstore.create_run(
+        title="Stage-1 Align",
+        mode=RunMode.EXECUTION,
+        budget_policy=BudgetPolicy(),
+        run_id=stage1_run_id,
+        workflow_name="four_agent_deliberation",
+        workspace_root=str(ws_dir),
+    )
+    pstore.set_run_status(stage1_run_id, RunStatus.COMPLETED, actor="align", stage="align")
+
+    stale_orch_id = "orch-stale000001"
+    pstore.create_run(
+        title=f"Hermes orchestration ({hermes_tid})",
+        mode=RunMode.EXECUTION,
+        budget_policy=BudgetPolicy(),
+        run_id=stale_orch_id,
+        workflow_name="hermes_orchestrator",
+        workspace_root=str(ws_dir),
+    )
+    pstore.set_run_status(
+        stale_orch_id, RunStatus.COMPLETED, actor="hermes", stage="hermes_orchestrator"
+    )
+    # Backdate stale orch-* well before delegation creation
+    old_ts = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    with sqlite3.connect(Path(proj.state_dir) / "olympus.db") as conn:
+        conn.execute(
+            "UPDATE runs SET created_at = ?, updated_at = ? WHERE run_id = ?",
+            (old_ts, old_ts, stale_orch_id),
+        )
+        conn.commit()
+
+    # Completed historical delegation must NOT pick up newer running orch-*
+    completed_del = gstore.create_delegation(
+        DelegationRecord(
+            delegation_id="del-completed-old",
+            zeus_thread_id=thread.thread_id,
+            project_id=proj.project_id,
+            kind="project_hermes",
+            objective="Old finished work",
+            status="completed",
+            target_hermes_thread_id=hermes_tid,
+            dispatched_run_ids=[stale_orch_id],
+        )
+    )
+
+    # Active delegation only has Stage-1 run persisted so far (mid-handoff state)
+    active_del = gstore.create_delegation(
+        DelegationRecord(
+            delegation_id="del-active-mid-handoff",
+            zeus_thread_id=thread.thread_id,
+            project_id=proj.project_id,
+            kind="project_hermes",
+            objective="Build Blacknote v2",
+            status="running",
+            target_hermes_thread_id=hermes_tid,
+            dispatched_run_ids=[stage1_run_id],
+        )
+    )
+
+    live_orch_id = "orch-bde3c50b17e9"
+    pstore.create_run(
+        title=f"Hermes orchestration ({hermes_tid})",
+        mode=RunMode.EXECUTION,
+        budget_policy=BudgetPolicy(),
+        run_id=live_orch_id,
+        workflow_name="hermes_orchestrator",
+        workspace_root=str(ws_dir),
+    )
+    pstore.set_run_status(
+        live_orch_id, RunStatus.RUNNING, actor="hermes", stage="hermes_orchestrator"
+    )
+
+    # Different Hermes thread's running orch-* must never bleed into this delegation
+    other_orch_id = "orch-otherthread99"
+    pstore.create_run(
+        title="Hermes orchestration (hermes-other999999)",
+        mode=RunMode.EXECUTION,
+        budget_policy=BudgetPolicy(),
+        run_id=other_orch_id,
+        workflow_name="hermes_orchestrator",
+        workspace_root=str(ws_dir),
+    )
+    pstore.set_run_status(
+        other_orch_id, RunStatus.RUNNING, actor="hermes", stage="hermes_orchestrator"
+    )
+
+    _, client = _make_client(tmp_path, olympus_home=olympus_home)
+
+    # 1. /api/zeus/projects/{slug}/messages exposes live orch-* in active_delegations immediately
+    proj_resp = client.get(f"/api/zeus/projects/{proj.slug}/messages")
+    assert proj_resp.status_code == 200, proj_resp.text
+    active_dels = proj_resp.json()["active_delegations"]
+    assert len(active_dels) == 1
+    assert active_dels[0]["delegation_id"] == active_del.delegation_id
+    assert active_dels[0]["dispatched_run_ids"] == [stage1_run_id, live_orch_id]
+
+    # 2. /api/zeus/threads/{id} enriches active delegation without polluting completed delegation
+    thread_resp = client.get(f"/api/zeus/threads/{thread.thread_id}")
+    assert thread_resp.status_code == 200, thread_resp.text
+    dels_by_id = {d["delegation_id"]: d for d in thread_resp.json()["delegations"]}
+    assert dels_by_id[active_del.delegation_id]["dispatched_run_ids"] == [
+        stage1_run_id,
+        live_orch_id,
+    ]
+    assert dels_by_id[completed_del.delegation_id]["dispatched_run_ids"] == [stale_orch_id]
+
+    # 3. ZeusService.refresh_delegation persists the discovered orch-* ID to GlobalStore
+    zeus = ZeusService(
+        provider=MockLLMProvider(),
+        config=ZeusConfig(olympus_home=olympus_home, record_only=True),
+    )
+    refreshed = zeus.refresh_delegation(active_del.delegation_id, allow_llm_summary=False)
+    assert refreshed["delegation"]["dispatched_run_ids"] == [stage1_run_id, live_orch_id]
+    assert refreshed["delegation"]["status"] == "running"
+    assert gstore.get_delegation(active_del.delegation_id).dispatched_run_ids == [
+        stage1_run_id,
+        live_orch_id,
+    ]
+
+
+def test_orch_backing_run_with_terminal_workers_never_regresses_or_pollutes(
+    tmp_path: Path,
+) -> None:
+    """Realistic orch-* runs stay status='running' in SQLite across waves; worker-level
+    liveness prevents terminal regression, awaiting_human clobber, and cross-delegation leaks."""
+    from datetime import UTC, datetime, timedelta
+
+    from olympus.core.contracts import (
+        BudgetPolicy,
+        DelegationRecord,
+        RunMode,
+        RunStatus,
+        WorkerRecord,
+    )
+    from olympus.core.global_contracts import EscalationPacket
+    from olympus.core.global_store import GlobalStore
+    from olympus.core.store import RunStore
+    from olympus.providers.types import MockLLMProvider
+    from olympus.session.provisioning import ProjectProvisioner
+    from olympus.session.zeus import ZeusConfig, ZeusService
+
+    olympus_home = tmp_path / "olympus-home"
+    provisioner = ProjectProvisioner(olympus_home=olympus_home)
+    ws_dir = tmp_path / "demo-orch"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    proj = provisioner.register_project(
+        name="demo-orch",
+        slug="demo-orch",
+        root_path=ws_dir,
+    ).project
+
+    gstore = GlobalStore(olympus_home / "global.db")
+    thread = gstore.get_or_create_zeus_thread(title="Zeus")
+    hermes_tid = "hermes-shared-thread"
+
+    pstore = RunStore(Path(proj.state_dir) / "olympus.db")
+    old_orch_id = "orch-idle-running-db"
+    pstore.create_run(
+        title=f"Hermes orchestration ({hermes_tid})",
+        mode=RunMode.EXECUTION,
+        budget_policy=BudgetPolicy(),
+        run_id=old_orch_id,
+        workflow_name="hermes_orchestrator",
+        workspace_root=str(ws_dir),
+    )
+    # Realistic production state: backing orch-* stays RUNNING in SQLite after workers finish
+    pstore.set_run_status(
+        old_orch_id, RunStatus.RUNNING, actor="hermes", stage="hermes_orchestrator"
+    )
+    pstore.create_hermes_worker(
+        WorkerRecord(
+            worker_id="wrk-old-1",
+            thread_id=hermes_tid,
+            run_id=old_orch_id,
+            title="Old completed worker",
+            worker_role="explorer",
+            status="completed",
+            driver_name="pi",
+        )
+    )
+    old_ts = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    with sqlite3.connect(Path(proj.state_dir) / "olympus.db") as conn:
+        conn.execute(
+            "UPDATE runs SET created_at = ?, updated_at = ? WHERE run_id = ?",
+            (old_ts, old_ts, old_orch_id),
+        )
+        conn.execute(
+            "UPDATE hermes_workers SET created_at = ?, updated_at = ?, finished_at = ? "
+            "WHERE worker_id = ?",
+            (old_ts, old_ts, old_ts, "wrk-old-1"),
+        )
+        conn.commit()
+
+    # 1. Completed delegation with orch-* stays completed on refresh (no regression to running)
+    done_with_orch = gstore.create_delegation(
+        DelegationRecord(
+            delegation_id="del-done-orch",
+            zeus_thread_id=thread.thread_id,
+            project_id=proj.project_id,
+            kind="project_hermes",
+            objective="Prior task",
+            status="completed",
+            target_hermes_thread_id=hermes_tid,
+            dispatched_run_ids=[old_orch_id],
+        )
+    )
+    # 2. Completed Q&A delegation with empty dispatched_run_ids must NOT absorb future orch-*
+    done_empty = gstore.create_delegation(
+        DelegationRecord(
+            delegation_id="del-done-empty",
+            zeus_thread_id=thread.thread_id,
+            project_id=proj.project_id,
+            kind="project_hermes",
+            objective="Quick question",
+            status="completed",
+            target_hermes_thread_id=hermes_tid,
+            dispatched_run_ids=[],
+        )
+    )
+    # 3. New active Stage-1 delegation must NOT absorb idle historical orch-*
+    stage1_id = "run-new-stage1"
+    pstore.create_run(
+        title="New Stage-1",
+        mode=RunMode.EXECUTION,
+        budget_policy=BudgetPolicy(),
+        run_id=stage1_id,
+        workflow_name="four_agent_deliberation",
+        workspace_root=str(ws_dir),
+    )
+    pstore.set_run_status(stage1_id, RunStatus.RUNNING, actor="align", stage="align")
+    new_stage1_del = gstore.create_delegation(
+        DelegationRecord(
+            delegation_id="del-new-stage1",
+            zeus_thread_id=thread.thread_id,
+            project_id=proj.project_id,
+            kind="project_hermes",
+            objective="Fresh task in Stage-1",
+            status="running",
+            target_hermes_thread_id=hermes_tid,
+            dispatched_run_ids=[stage1_id],
+        )
+    )
+    # 4. Escalated awaiting_human delegation with open ticket must stay awaiting_human
+    awaiting_del = gstore.create_delegation(
+        DelegationRecord(
+            delegation_id="del-awaiting-stoploss",
+            zeus_thread_id=thread.thread_id,
+            project_id=proj.project_id,
+            kind="project_hermes",
+            objective="Stopped on 2-round verification",
+            status="awaiting_human",
+            target_hermes_thread_id=hermes_tid,
+            dispatched_run_ids=[old_orch_id],
+        )
+    )
+    gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-stoploss-1",
+            delegation_id=awaiting_del.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            run_id=old_orch_id,
+            project_id=proj.project_id,
+            hermes_thread_id=hermes_tid,
+            scope="user_inbox",
+            category="blocked",
+            status="awaiting_user",
+            question_summary="Verification stop-loss requires human decision",
+        )
+    )
+
+    zeus = ZeusService(
+        provider=MockLLMProvider(),
+        config=ZeusConfig(olympus_home=olympus_home, record_only=True),
+    )
+
+    r_done = zeus.refresh_delegation(done_with_orch.delegation_id, allow_llm_summary=False)
+    assert r_done["delegation"]["status"] == "completed"
+    assert gstore.get_delegation(done_with_orch.delegation_id).status == "completed"
+
+    r_empty = zeus.refresh_delegation(done_empty.delegation_id, allow_llm_summary=False)
+    assert r_empty["delegation"]["status"] == "completed"
+    assert r_empty["delegation"]["dispatched_run_ids"] == []
+
+    r_new = zeus.refresh_delegation(new_stage1_del.delegation_id, allow_llm_summary=False)
+    assert r_new["delegation"]["dispatched_run_ids"] == [stage1_id]
+
+    r_await = zeus.refresh_delegation(awaiting_del.delegation_id, allow_llm_summary=False)
+    assert r_await["delegation"]["status"] == "awaiting_human"
+    assert gstore.get_delegation(awaiting_del.delegation_id).status == "awaiting_human"

@@ -26,7 +26,11 @@ from olympus.core.control import (
     is_design_bound_to_spec,
     is_plan_bound_to_upstream,
 )
-from olympus.core.dag import validate_plan_topology
+from olympus.core.dag import (
+    delivery_coverage_issues,
+    requires_delivery_checks,
+    validate_plan_topology,
+)
 from olympus.core.store import RunStore
 from olympus.graph.engine import START
 
@@ -236,11 +240,11 @@ def resolve_resume_node(
         and is_plan_bound_to_upstream(store, run_id, snap)
     ):
         plan_design = snap.get("design") if snap["plan"].design_id is not None else None
-        if ("validate_plan" in names or "plan" in names) and validate_plan_topology(
-            snap["plan"],
-            snap.get("spec"),
-            design=plan_design,
-            topology=definition.topology,
+        if ("validate_plan" in names or "plan" in names) and (
+            validate_plan_topology(
+                snap["plan"], spec, design=plan_design, topology=definition.topology,
+            )
+            or (requires_delivery_checks(snap) and delivery_coverage_issues(snap["plan"], spec))
         ):
             if "plan" in names and _plan_precedes_workflow_promotion(events, definition.name):
                 return "plan"

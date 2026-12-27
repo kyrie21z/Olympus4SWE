@@ -289,6 +289,18 @@ def _plan(
         "spec_id": "spec-calc",
         "spec_hash": "sha256:pending",
         "version": version,
+        "delivery_checks": [
+            {"requirement_id": "R1", "criterion_index": 1, "command": _DIVIDE_CHECK},
+            {
+                "requirement_id": "R1", "criterion_index": 2,
+                "command": (
+                    "python3 -c 'import calculator, unittest; "
+                    "unittest.TestCase().assertRaisesRegex(ValueError, \"zero\", "
+                    "calculator.divide, 1, 0)'"
+                ),
+            },
+        ] + ([{"requirement_id": "R2", "criterion_index": 1, "command": _SUBTRACT_CHECK}]
+             if "R2" in requirements else []),
         "tasks": [
             {
                 "task_id": "T1",
@@ -1990,9 +2002,6 @@ def test_delivery_checks_and_symlinked_sandboxes_never_pollute_target_repo(
     state = tmp_path / "state"
     _init_git_repo(repo)
     plan = _plan()
-    plan["delivery_checks"] = [
-        {"requirement_id": "R1", "criterion_index": 1, "command": _DIVIDE_CHECK},
-    ]
     script = SessionScript()
     script.align.append(json.dumps(_goal_spec()))
     script.design.append(json.dumps(_design()))

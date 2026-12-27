@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
 
-from olympus.core.contracts import DeliverableKind, GoalSpec, TaskPlan, new_id
+from olympus.core.contracts import DeliverableKind, DesignSpec, GoalSpec, TaskPlan, new_id
 from olympus.harness.delivery import _delivery_version, run_delivery_checks
 from olympus.harness.verification_runner import BrowserJourney
 from olympus.harness.worktree import (
@@ -51,6 +51,7 @@ from olympus.harness.worktree import (
     remove_deleted_paths,
     remove_sandbox,
 )
+from olympus.stages.technology_stack import technology_stack_check
 
 PRODUCT_VERIFIED_EVENT = "product.verified"
 
@@ -2412,6 +2413,7 @@ def verify_product_delivery(
     *,
     spec: GoalSpec,
     plan: TaskPlan,
+    design: DesignSpec | None = None,
     workspace_root: Path,
     overlay_dir: Path,
     run_dir: Path,
@@ -2457,6 +2459,17 @@ def verify_product_delivery(
                 "detail": f"clean sandbox at {workspace}",
             }
         )
+
+        launch = (
+            _discover_server_command(workspace) if spec.deliverable_kind in _HTTP_KINDS else None
+        )
+        if design is not None and spec.deliverable_kind in _HTTP_KINDS:
+            stack = technology_stack_check(
+                workspace, design, plan, entrypoint=launch.label if launch else None
+            )
+            checks.append(stack)
+            if stack["status"] in {"failed", "unverified"}:
+                failures.append(stack["detail"])
 
         receipt = delivery_receipt
         if receipt is None and plan.delivery_checks:
@@ -2613,7 +2626,7 @@ def verify_product_delivery(
 
         if spec.deliverable_kind in _HTTP_KINDS or desktop_http_cmd is not None:
             is_desktop_http = desktop_http_cmd is not None
-            command = desktop_http_cmd if is_desktop_http else _discover_server_command(workspace)
+            command = desktop_http_cmd if is_desktop_http else launch
             kind = DeliverableKind.WEB_APP if is_desktop_http else spec.deliverable_kind
             assert kind is not None
             if command is None:

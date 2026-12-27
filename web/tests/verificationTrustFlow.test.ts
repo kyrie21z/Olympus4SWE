@@ -6,16 +6,19 @@ import type {
   VerificationReceiptView,
   ZeusDelegationView,
 } from "../src/api/zeusClient.ts";
-import type { RunProjection } from "../src/api/types.ts";
+import type { RunProjection, RunSummary } from "../src/api/types.ts";
 import {
   computeReceiptMetrics,
   extractFirstScreenHighlights,
+  findMatchingHermesOrchestratorRunIds,
   formatEvidenceBundleButtonLabel,
   groupVerificationItemsBySource,
   matchLatestReceiptForRunIds,
+  mergeDelegationRunIds,
   partitionVerificationArtifacts,
   pickUnattachedProjectReceipts,
   planChapterReceiptOwnership,
+  resolveHandoffDetailTarget,
   resolveHandoffExecutionViewModel,
   resolveVerdictPresentation,
   selectActiveProjectionForDelegation,
@@ -478,4 +481,194 @@ test("resolveVerdictPresentation uses Math.max across count and list lengths for
   assert.equal(pres.kind, "fail");
   assert.equal(pres.tone, "error");
   assert.equal(pres.isGreenAllowed, false);
+});
+
+function makeRunSummary(overrides: Partial<RunSummary> = {}): RunSummary {
+  return {
+    run_id: "orch-bde3c50b17e9",
+    title: "Hermes orchestration (hermes-df79097094ab)",
+    mode: "execution",
+    status: "running",
+    state_revision: 1,
+    workflow_name: "hermes_orchestrator",
+    created_at: "2026-12-27T10:01:00Z",
+    updated_at: "2026-12-27T10:02:00Z",
+    workspace_id: "ws-1",
+    workspace_name: "blacknote-v2",
+    workspace_mode: "existing_repo",
+    task_type: "feature",
+    ball_holder: "hermes",
+    active_god: "hermes",
+    pending_action: null,
+    worktree_branch: null,
+    status_badge: "running",
+    is_archived: false,
+    ...overrides,
+  };
+}
+
+test("findMatchingHermesOrchestratorRunIds matches live orch-* by hermes_thread_id and guards stale historical runs", () => {
+  const delegation: ZeusDelegationView = {
+    delegation_id: "del-blacknote",
+    zeus_thread_id: "th-1",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Implement feature",
+    status: "running",
+    hermes_thread_id: "hermes-df79097094ab",
+    dispatched_run_ids: ["run-f37cac33001a"],
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:01:00Z",
+  };
+
+  const runs: RunSummary[] = [
+    makeRunSummary({
+      run_id: "run-f37cac33001a",
+      title: "Stage-1 Align",
+      workflow_name: "four_agent_deliberation",
+      status: "completed",
+    }),
+    makeRunSummary({
+      run_id: "orch-old-stale",
+      title: "Hermes orchestration (hermes-df79097094ab)",
+      status: "completed",
+      created_at: "2026-12-26T08:00:00Z",
+      updated_at: "2026-12-26T08:30:00Z",
+    }),
+    makeRunSummary({
+      run_id: "orch-other-thread",
+      title: "Hermes orchestration (hermes-other999999)",
+      status: "running",
+      created_at: "2026-12-27T10:01:30Z",
+      updated_at: "2026-12-27T10:02:30Z",
+    }),
+    makeRunSummary({
+      run_id: "orch-bde3c50b17e9",
+      title: "Hermes orchestration (hermes-df79097094ab)",
+      status: "running",
+    }),
+  ];
+
+  assert.deepEqual(findMatchingHermesOrchestratorRunIds(delegation, runs), [
+    "orch-bde3c50b17e9",
+  ]);
+
+  const merged = mergeDelegationRunIds(
+    delegation.dispatched_run_ids,
+    findMatchingHermesOrchestratorRunIds(delegation, runs),
+  );
+  assert.deepEqual(merged, ["run-f37cac33001a", "orch-bde3c50b17e9"]);
+
+  // Without hermes_thread_id, active delegation falls back to running same-project orch-*
+  const noThreadDel: ZeusDelegationView = {
+    ...delegation,
+    hermes_thread_id: null,
+  };
+  assert.deepEqual(
+    findMatchingHermesOrchestratorRunIds(noThreadDel, [runs[0], runs[3]]),
+    ["orch-bde3c50b17e9"],
+  );
+
+  // With explicit hermes_thread_id, never steal another thread's active orch-*
+  const unmatchedThreadDel: ZeusDelegationView = {
+    ...delegation,
+    hermes_thread_id: "hermes-brandnew0000",
+  };
+  assert.deepEqual(
+    findMatchingHermesOrchestratorRunIds(unmatchedThreadDel, [runs[2]]),
+    [],
+  );
+});
+
+test("selectActiveProjectionForDelegation prefers active hermes_orchestrator over Stage-1 run regardless of order", () => {
+  const stage1Running = {
+    run_id: "run-align-1",
+    workflow_name: "four_agent_deliberation",
+    status: "running",
+    hermes_workers: [],
+  } as unknown as RunProjection;
+  const orchRunning = {
+    run_id: "orch-live-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    hermes_workers: [
+      {
+        worker_id: "wrk-1",
+        title: "Backend API",
+        worker_role: "builder",
+        status: "running",
+        steps_taken: 4,
+      },
+    ],
+  } as unknown as RunProjection;
+
+  const picked = selectActiveProjectionForDelegation(
+    ["orch-live-1", "run-align-1"],
+    "run-align-1",
+    {
+      "run-align-1": stage1Running,
+      "orch-live-1": orchRunning,
+    },
+  );
+  assert.equal(picked?.run_id, "orch-live-1");
+});
+
+test("resolveHandoffDetailTarget prefers active orch-* run and falls back cleanly", () => {
+  const delegation: ZeusDelegationView = {
+    delegation_id: "del-1",
+    zeus_thread_id: "th-1",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Ship note editor",
+    status: "running",
+    hermes_thread_id: "hermes-df79097094ab",
+    dispatched_run_ids: ["run-f37cac33001a"],
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:01:00Z",
+  };
+  const orchProjection = {
+    run_id: "orch-bde3c50b17e9",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    hermes_workers: [],
+  } as unknown as RunProjection;
+
+  assert.deepEqual(
+    resolveHandoffDetailTarget({
+      delegation,
+      projection: orchProjection,
+      resolvedRunIds: ["run-f37cac33001a", "orch-bde3c50b17e9"],
+    }),
+    { kind: "run", runId: "orch-bde3c50b17e9" },
+  );
+
+  // Even before projection finishes loading, orch-* in resolvedRunIds wins over Stage-1 run-*
+  assert.deepEqual(
+    resolveHandoffDetailTarget({
+      delegation,
+      projection: null,
+      resolvedRunIds: ["run-f37cac33001a", "orch-bde3c50b17e9"],
+    }),
+    { kind: "run", runId: "orch-bde3c50b17e9" },
+  );
+
+  // Before orch-* exists, falls back to latest dispatched run
+  assert.deepEqual(
+    resolveHandoffDetailTarget({
+      delegation,
+      projection: null,
+      resolvedRunIds: ["run-f37cac33001a"],
+    }),
+    { kind: "run", runId: "run-f37cac33001a" },
+  );
+
+  // When zero run IDs exist yet, falls back to project Runs index
+  assert.deepEqual(
+    resolveHandoffDetailTarget({
+      delegation: { ...delegation, dispatched_run_ids: [] },
+      projection: null,
+      resolvedRunIds: [],
+    }),
+    { kind: "runs", projectSlug: "blacknote-v2" },
+  );
 });

@@ -7,6 +7,10 @@ import {
   type VerificationReceiptView,
   type ZeusThreadDetailResponse,
 } from "../api/zeusClient";
+import {
+  findMatchingHermesOrchestratorRunIds,
+  type DelegationRunMatchInput,
+} from "./verificationTrustFlow";
 
 export interface UseZeusTrustFlowArgs {
   enabled: boolean;
@@ -19,6 +23,7 @@ export interface UseZeusTrustFlowArgs {
 export interface ZeusTrustFlowData {
   receiptsByProject: Record<string, VerificationReceiptView[]>;
   projectionsByRunId: Record<string, RunProjection>;
+  matchedRunIdsByDelegation: Record<string, string[]>;
   refresh: () => void;
 }
 
@@ -44,13 +49,26 @@ export function useZeusTrustFlow({
   const [projectionsByRunId, setProjectionsByRunId] = useState<
     Record<string, RunProjection>
   >({});
+  const [matchedRunIdsByDelegation, setMatchedRunIdsByDelegation] = useState<
+    Record<string, string[]>
+  >({});
   const [refreshNonce, setRefreshNonce] = useState(0);
   const seqRef = useRef(0);
 
-  const { projectSlugs, priorityRunIds, candidateRunIds, chapterSig } = useMemo(() => {
+  const {
+    projectSlugs,
+    priorityRunIds,
+    candidateRunIds,
+    visibleDelegations,
+    chapterSig,
+  } = useMemo(() => {
     const slugSet = new Set<string>();
     const priorityRunSet = new Set<string>();
     const runSet = new Set<string>();
+    const delegationMap = new Map<
+      string,
+      DelegationRunMatchInput & { delegation_id: string }
+    >();
     const sigParts: string[] = [];
 
     if (activeProjectSlug && activeProjectSlug.trim()) {
@@ -72,7 +90,17 @@ export function useZeusTrustFlow({
           runSet.add(runId);
           if (isActiveDel) priorityRunSet.add(runId);
         }
-        sigParts.push(`${del.delegation_id}:${del.status}:${del.updated_at}`);
+        delegationMap.set(del.delegation_id, {
+          delegation_id: del.delegation_id,
+          hermes_thread_id: del.hermes_thread_id,
+          project_slug: del.project_slug,
+          status: del.status,
+          created_at: del.created_at,
+          dispatched_run_ids: dispatched,
+        });
+        sigParts.push(
+          `${del.delegation_id}:${del.status}:${del.updated_at}:${del.hermes_thread_id ?? ""}:${dispatched.join(",")}`,
+        );
       }
       for (const esc of detail.escalations ?? []) {
         if (esc.project_slug) slugSet.add(esc.project_slug);
@@ -91,12 +119,18 @@ export function useZeusTrustFlow({
       projectSlugs: sortedSlugs,
       priorityRunIds: orderedPriorityRuns,
       candidateRunIds: sortedRuns,
+      visibleDelegations: [...delegationMap.values()],
       chapterSig: `${sortedSlugs.join(",")}|${sortedRuns.join(",")}|${sigParts.join(";")}`,
     };
   }, [activeProjectSlug, chaptersById, visibleChapterIds]);
 
   useEffect(() => {
-    if (!enabled || (projectSlugs.length === 0 && candidateRunIds.length === 0)) {
+    if (
+      !enabled ||
+      (projectSlugs.length === 0 &&
+        candidateRunIds.length === 0 &&
+        visibleDelegations.length === 0)
+    ) {
       return;
     }
 
@@ -115,18 +149,34 @@ export function useZeusTrustFlow({
         }),
       );
 
-      const projectionPromise = (async (): Promise<
-        readonly (readonly [string, RunProjection])[]
-      > => {
-        if (candidateRunIds.length === 0) return [];
+      const projectionPromise = (async (): Promise<{
+        projections: readonly (readonly [string, RunProjection])[];
+        matchedByDelegation: Record<string, string[]>;
+      }> => {
+        if (candidateRunIds.length === 0 && visibleDelegations.length === 0) {
+          return { projections: [], matchedByDelegation: {} };
+        }
         try {
           const runsRes = await listRuns({ includeArchived: true, limit: 100 });
           const serverRuns = runsRes.runs ?? [];
           const existingIds = new Set(serverRuns.map((r) => r.run_id));
           const candidateSet = new Set(candidateRunIds);
+          const matchedByDelegation: Record<string, string[]> = {};
+          const matchedPriorityRunIds: string[] = [];
+
+          for (const del of visibleDelegations) {
+            const matched = findMatchingHermesOrchestratorRunIds(del, serverRuns);
+            if (matched.length > 0) {
+              matchedByDelegation[del.delegation_id] = matched;
+              for (const rid of matched) {
+                matchedPriorityRunIds.push(rid);
+              }
+            }
+          }
+
           const confirmed: string[] = [];
           const picked = new Set<string>();
-          for (const id of priorityRunIds) {
+          for (const id of [...matchedPriorityRunIds, ...priorityRunIds]) {
             if (existingIds.has(id) && !picked.has(id)) {
               picked.add(id);
               confirmed.push(id);
@@ -143,7 +193,9 @@ export function useZeusTrustFlow({
             }
           }
           const bounded = confirmed.slice(0, 8);
-          if (bounded.length === 0) return [];
+          if (bounded.length === 0) {
+            return { projections: [], matchedByDelegation };
+          }
           const settled = await Promise.all(
             bounded.map(async (runId) => {
               try {
@@ -154,20 +206,31 @@ export function useZeusTrustFlow({
               }
             }),
           );
-          return settled.filter(
-            (entry): entry is readonly [string, RunProjection] => entry !== null,
-          );
+          return {
+            projections: settled.filter(
+              (entry): entry is readonly [string, RunProjection] => entry !== null,
+            ),
+            matchedByDelegation,
+          };
         } catch {
-          return [];
+          return { projections: [], matchedByDelegation: {} };
         }
       })();
 
-      const [receiptEntries, projectionEntries] = await Promise.all([
+      const [receiptEntries, projectionResult] = await Promise.all([
         receiptPromise,
         projectionPromise,
       ]);
 
       if (cancelled || reqSeq !== seqRef.current) return;
+
+      const { projections: projectionEntries, matchedByDelegation } = projectionResult;
+
+      setMatchedRunIdsByDelegation((prev) => {
+        const prevJson = JSON.stringify(prev);
+        const nextJson = JSON.stringify(matchedByDelegation);
+        return prevJson === nextJson ? prev : matchedByDelegation;
+      });
 
       setReceiptsByProject((prev) => {
         const next: Record<string, VerificationReceiptView[]> = { ...prev };
@@ -214,20 +277,41 @@ export function useZeusTrustFlow({
     return () => {
       cancelled = true;
     };
-  }, [candidateRunIds, chapterSig, enabled, priorityRunIds, projectSlugs, refreshNonce]);
+  }, [
+    candidateRunIds,
+    chapterSig,
+    enabled,
+    priorityRunIds,
+    projectSlugs,
+    refreshNonce,
+    visibleDelegations,
+  ]);
 
   useEffect(() => {
     if (!enabled || !hasActivelyRunningDelegation) return;
-    if (projectSlugs.length === 0 && candidateRunIds.length === 0) return;
+    if (
+      projectSlugs.length === 0 &&
+      candidateRunIds.length === 0 &&
+      visibleDelegations.length === 0
+    ) {
+      return;
+    }
     const timer = window.setInterval(() => {
       setRefreshNonce((n) => n + 1);
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [candidateRunIds.length, enabled, hasActivelyRunningDelegation, projectSlugs.length]);
+  }, [
+    candidateRunIds.length,
+    enabled,
+    hasActivelyRunningDelegation,
+    projectSlugs.length,
+    visibleDelegations.length,
+  ]);
 
   return {
     receiptsByProject,
     projectionsByRunId,
+    matchedRunIdsByDelegation,
     refresh: () => setRefreshNonce((n) => n + 1),
   };
 }

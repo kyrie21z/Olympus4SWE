@@ -1760,11 +1760,14 @@ class HermesToolkit:
             err = f"Error: {arg_err}"
             self._record_trace("dispatch_run", arguments, ok=False, summary=err)
             return err
+        workflow_dispatches = [
+            r for r in self.dispatched_runs if r.workflow_name != "hermes_orchestrator"
+        ]
         if (
             self.max_dispatches_per_turn is not None
-            and len(self.dispatched_runs) >= self.max_dispatches_per_turn
+            and len(workflow_dispatches) >= self.max_dispatches_per_turn
         ):
-            prior = self.dispatched_runs[-1]
+            prior = workflow_dispatches[-1]
             err = (
                 f"Error: dispatch limit ({self.max_dispatches_per_turn}) already reached for this "
                 f"turn (dispatched {prior.workflow_name} -> {prior.run_id}). Summarize the "
@@ -2355,6 +2358,20 @@ class HermesToolkit:
             err = f"Error: {exc}"
             self._record_trace("spawn_worker", arguments, ok=False, summary=err)
             return err
+
+        if record.run_id and not any(r.run_id == record.run_id for r in self.dispatched_runs):
+            self.dispatched_runs.append(
+                HermesDispatchedRun(
+                    run_id=record.run_id,
+                    title=f"Hermes orchestration ({thread_key})",
+                    workflow_name="hermes_orchestrator",
+                    workflow_family="orchestrator",
+                    dispatch_mode="autonomous",
+                    status="running",
+                    scope_paths=list(record.write_scope),
+                    rationale=record.title,
+                )
+            )
 
         payload = {
             "worker_id": record.worker_id,
@@ -3439,6 +3456,20 @@ class HermesService:
                 reply_text = "Hermes reached the safety circuit-breaker ceiling without a summary."
             else:
                 reply_text = f"Hermes stopped ({stop_reason}) without a response."
+
+        if orchestrator is not None and toolkit.dispatched_runs:
+            active_worker_ids = set(
+                orchestrator.active_worker_ids(thread_id=thread.thread_id)
+            )
+            orch_status = "running" if active_worker_ids else "completed"
+            toolkit.dispatched_runs = [
+                (
+                    card.model_copy(update={"status": orch_status})
+                    if card.workflow_name == "hermes_orchestrator"
+                    else card
+                )
+                for card in toolkit.dispatched_runs
+            ]
 
         usage = {
             "input_tokens": total_in,

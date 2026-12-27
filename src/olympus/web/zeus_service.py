@@ -68,7 +68,12 @@ from olympus.providers.types import LLMProvider, MockLLMProvider
 from olympus.session.attachments import ZeusAttachmentStore
 from olympus.session.provisioning import ProjectProvisioner
 from olympus.session.runner import extract_run_four_agent_progress_readonly
-from olympus.session.zeus import ZeusConfig, ZeusService, ZeusTurnCancelledError
+from olympus.session.zeus import (
+    ZeusConfig,
+    ZeusService,
+    ZeusTurnCancelledError,
+    discover_hermes_orchestrator_run_ids_readonly,
+)
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_schemas import (
     ArchiveProjectRequest,
@@ -517,7 +522,7 @@ class ZeusWebBridge:
                 d
                 for d in all_delegations
                 if d.status in active_statuses
-                and d.dispatched_run_ids
+                and (d.dispatched_run_ids or d.target_hermes_thread_id)
                 and d.delegation_id not in resolving_ids
             ]
             if not candidates:
@@ -548,7 +553,9 @@ class ZeusWebBridge:
             if not runnable:
                 return 0
 
-            pre_state: dict[str, tuple[str, int, str, tuple[int, str] | None]] = {}
+            pre_state: dict[
+                str, tuple[str, int, str, tuple[int, str] | None, tuple[str, ...]]
+            ] = {}
             for d, _sig in runnable:
                 esc_count = len(ro_store.list_escalations(delegation_id=d.delegation_id))
                 pre_prog = self._probe_delegation_four_agent_progress(d, state_dir_map)
@@ -557,7 +564,13 @@ class ZeusWebBridge:
                     if pre_prog is not None
                     else None
                 )
-                pre_state[d.delegation_id] = (d.status, esc_count, d.summary, pre_prog_key)
+                pre_state[d.delegation_id] = (
+                    d.status,
+                    esc_count,
+                    d.summary,
+                    pre_prog_key,
+                    tuple(d.dispatched_run_ids),
+                )
 
             try:
                 if allow_llm_summary or self._zeus_service_factory is not None:
@@ -599,9 +612,18 @@ class ZeusWebBridge:
                         if post_prog is not None
                         else None
                     )
-                    if (new_status, post_esc_count, post_summary, post_prog_key) != pre_state[
-                        d.delegation_id
-                    ]:
+                    post_run_ids = tuple(
+                        post_del.dispatched_run_ids
+                        if post_del is not None
+                        else d.dispatched_run_ids
+                    )
+                    if (
+                        new_status,
+                        post_esc_count,
+                        post_summary,
+                        post_prog_key,
+                        post_run_ids,
+                    ) != pre_state[d.delegation_id]:
                         changed += 1
         finally:
             self._delegation_sync_lock.release()
@@ -970,6 +992,36 @@ class ZeusWebBridge:
             applied_at=_iso(packet.applied_at),
         )
 
+    def _resolve_delegation_dispatched_run_ids(
+        self,
+        record: DelegationRecord,
+        state_dir_map: dict[str, Path] | None,
+    ) -> list[str]:
+        dispatched = list(record.dispatched_run_ids)
+        if (
+            not record.target_hermes_thread_id
+            or record.status not in _FOUR_AGENT_PROBE_DELEGATION_STATUSES
+        ):
+            return dispatched
+        state_dir: Path | None = None
+        if record.project_id and state_dir_map:
+            state_dir = state_dir_map.get(record.project_id)
+        elif record.kind == "general_scratch":
+            state_dir = self.olympus_home / "scratch" / record.delegation_id / "state"
+        if state_dir is None:
+            return dispatched
+        db_path = state_dir / "olympus.db"
+        if not db_path.is_file():
+            return dispatched
+        discovered = discover_hermes_orchestrator_run_ids_readonly(
+            db_path,
+            record.target_hermes_thread_id,
+            since_iso=record.created_at.isoformat(),
+        )
+        if not discovered:
+            return dispatched
+        return list(dict.fromkeys([*dispatched, *discovered]))
+
     def _project_delegation(
         self,
         record: DelegationRecord,
@@ -985,7 +1037,9 @@ class ZeusWebBridge:
             objective=record.objective,
             status=record.status,
             hermes_thread_id=record.target_hermes_thread_id,
-            dispatched_run_ids=list(record.dispatched_run_ids),
+            dispatched_run_ids=self._resolve_delegation_dispatched_run_ids(
+                record, state_dir_map
+            ),
             four_agent_progress=self._probe_delegation_four_agent_progress(
                 record, state_dir_map
             ),

@@ -1789,6 +1789,106 @@ def _read_runs_by_ids_readonly(
             conn.close()
 
 
+_ACTIVE_ORCH_RUN_STATUSES: frozenset[str] = frozenset(
+    {"created", "queued", "running", "executing", "verifying", "repairing"}
+)
+
+
+def _iso_timestamp_ge(candidate_iso: str, threshold_iso: str) -> bool:
+    """Return True if ``candidate_iso`` is chronologically >= ``threshold_iso``."""
+    cand = candidate_iso.strip()
+    thresh = threshold_iso.strip()
+    if not cand or not thresh:
+        return False
+    try:
+        cand_dt = datetime.fromisoformat(cand.replace("Z", "+00:00"))
+        thresh_dt = datetime.fromisoformat(thresh.replace("Z", "+00:00"))
+        if (cand_dt.tzinfo is None) != (thresh_dt.tzinfo is None):
+            return cand >= thresh
+        return cand_dt >= thresh_dt
+    except ValueError:
+        return cand >= thresh
+
+
+def discover_hermes_orchestrator_run_ids_readonly(
+    db_path: Path,
+    hermes_thread_id: str | None,
+    *,
+    since_iso: str | None = None,
+) -> list[str]:
+    """Discover backing ``hermes_orchestrator`` (``orch-*``) run IDs for a Hermes thread.
+
+    Opens ``db_path`` strictly read-only. Returns chronological (oldest -> newest)
+    run IDs that are currently active or updated at/after ``since_iso`` so stale
+    historical runs from earlier delegations are not retroactively attached.
+    """
+    thread_id = (hermes_thread_id or "").strip()
+    if not thread_id or not db_path.is_file():
+        return []
+
+    expected_title = f"Hermes orchestration ({thread_id})"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_sqlite_readonly(db_path, timeout=2.0)
+        rows = conn.execute(
+            """
+            SELECT run_id, status, updated_at, created_at
+            FROM runs
+            WHERE workflow_name = 'hermes_orchestrator' AND title = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (expected_title,),
+        ).fetchall()
+        candidates: dict[str, tuple[str, str]] = {}
+        ordered: list[str] = []
+        for row in rows:
+            rid = str(row["run_id"] or "").strip()
+            if not rid or rid in candidates:
+                continue
+            candidates[rid] = (
+                str(row["status"] or "").lower(),
+                str(row["updated_at"] or row["created_at"] or ""),
+            )
+            ordered.append(rid)
+
+        with contextlib.suppress(sqlite3.Error):
+            worker_rows = conn.execute(
+                """
+                SELECT DISTINCT r.run_id, r.status, r.updated_at, r.created_at
+                FROM hermes_workers w
+                JOIN runs r ON r.run_id = w.run_id
+                WHERE w.thread_id = ?
+                ORDER BY r.created_at ASC, r.rowid ASC
+                """,
+                (thread_id,),
+            ).fetchall()
+            for row in worker_rows:
+                rid = str(row["run_id"] or "").strip()
+                if not rid or rid in candidates:
+                    continue
+                candidates[rid] = (
+                    str(row["status"] or "").lower(),
+                    str(row["updated_at"] or row["created_at"] or ""),
+                )
+                ordered.append(rid)
+
+        matched: list[str] = []
+        for rid in ordered:
+            status_val, ts_val = candidates[rid]
+            if (
+                status_val in _ACTIVE_ORCH_RUN_STATUSES
+                or since_iso is None
+                or (ts_val and _iso_timestamp_ge(ts_val, since_iso))
+            ):
+                matched.append(rid)
+        return matched
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 class ZeusToolkit:
     """Deterministic control plane exposed to Global Zeus during a single turn."""
 
@@ -5485,6 +5585,39 @@ class ZeusService:
 
         runs: list[dict[str, Any]] = []
         state_db_error: str | None = None
+        active_for_discovery = delegation.status in {
+            "queued",
+            "pending",
+            "dispatched",
+            "running",
+            "awaiting_human",
+            "paused",
+        }
+        if (
+            state_dir is not None
+            and delegation.target_hermes_thread_id
+            and (active_for_discovery or not delegation.dispatched_run_ids)
+        ):
+            discovered_orch = discover_hermes_orchestrator_run_ids_readonly(
+                state_dir / "olympus.db",
+                delegation.target_hermes_thread_id,
+                since_iso=delegation.created_at.isoformat(),
+            )
+            if discovered_orch:
+                merged_run_ids = list(
+                    dict.fromkeys([*delegation.dispatched_run_ids, *discovered_orch])
+                )
+                if merged_run_ids != list(delegation.dispatched_run_ids):
+                    if not self.store.read_only:
+                        delegation = self.store.update_delegation(
+                            delegation.delegation_id,
+                            dispatched_run_ids=merged_run_ids,
+                        )
+                    else:
+                        delegation = delegation.model_copy(
+                            update={"dispatched_run_ids": merged_run_ids}
+                        )
+
         if delegation.dispatched_run_ids and state_dir is not None:
             db_path = state_dir / "olympus.db"
             runs, raw_statuses, state_db_error = _read_runs_by_ids_readonly(

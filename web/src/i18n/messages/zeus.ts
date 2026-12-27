@@ -665,6 +665,7 @@ export const EN: Record<string, string> = {
   "已内部消解 {count} 项争议": "{count} conflicts resolved internally",
   "已内部消解的争议": "Internally resolved conflicts",
   "查看四角色完整辩论": "View full 4-agent debate",
+  "查看编排详情": "View orchestration",
   "需先绑定项目目录才可启动实现": "Bind a project workspace directory before starting implementation",
   "验货目标": "Acceptance Goal",
   "验收清单": "Acceptance Checklist",

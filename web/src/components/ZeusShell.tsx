@@ -136,6 +136,7 @@ import { extractToolName } from "../lib/toolCallFormat";
 import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
 import {
   matchLatestReceiptForRunIds,
+  mergeDelegationRunIds,
   planChapterReceiptOwnership,
   resolveHandoffExecutionViewModel,
   selectActiveProjectionForDelegation,
@@ -4263,8 +4264,12 @@ export function ZeusShell({
                             (pendingDecisionCount > 0 || progress.active_phase === "ready")
                               ? t("查看验货单")
                               : t("查看辩论");
+                          const delResolvedRunIds = mergeDelegationRunIds(
+                            del.dispatched_run_ids,
+                            trustFlow.matchedRunIdsByDelegation[del.delegation_id],
+                          );
                           const primaryProjection = selectActiveProjectionForDelegation(
-                            del.dispatched_run_ids ?? [],
+                            delResolvedRunIds,
                             primaryRunId,
                             trustFlow.projectionsByRunId,
                           );
@@ -4273,7 +4278,7 @@ export function ZeusShell({
                             : [];
                           const delLatestReceipt = matchLatestReceiptForRunIds(
                             delProjectReceipts,
-                            del.dispatched_run_ids ?? [],
+                            delResolvedRunIds,
                           );
                           const matchedReceipt =
                             receiptOwnership.receiptByDelegationId.get(del.delegation_id) ??
@@ -4464,6 +4469,11 @@ export function ZeusShell({
                                 delegation={del}
                                 projection={primaryProjection}
                                 latestReceipt={matchedReceipt}
+                                resolvedRunIds={delResolvedRunIds}
+                                onOpenRun={handleNavigateRun}
+                                onOpenRuns={(slug) =>
+                                  onNavigate({ kind: "runs", projectSlug: slug })
+                                }
                               />
                             )}
                             {matchedReceipt && (
@@ -4581,8 +4591,16 @@ export function ZeusShell({
                           isDelegationActivelyRunning(linkedDelegation) &&
                           !delegationHasNewerPending;
 
+                        const linkedResolvedRunIds = mergeDelegationRunIds(
+                          linkedDelegation?.dispatched_run_ids,
+                          linkedDelegation
+                            ? trustFlow.matchedRunIdsByDelegation[
+                                linkedDelegation.delegation_id
+                              ]
+                            : undefined,
+                        );
                         const escProjection = selectActiveProjectionForDelegation(
-                          linkedDelegation?.dispatched_run_ids ?? [],
+                          linkedResolvedRunIds,
                           item.data.run_id,
                           trustFlow.projectionsByRunId,
                         );
@@ -4594,7 +4612,7 @@ export function ZeusShell({
                           ? trustFlow.receiptsByProject[escProjectSlug] ?? []
                           : [];
                         const escRunIds = [
-                          ...(linkedDelegation?.dispatched_run_ids ?? []),
+                          ...linkedResolvedRunIds,
                           ...(item.data.run_id ? [item.data.run_id] : []),
                         ];
                         const escLatestReceipt = matchLatestReceiptForRunIds(
@@ -4634,6 +4652,11 @@ export function ZeusShell({
                                   escalation={item.data}
                                   projection={escProjection}
                                   latestReceipt={escLatestReceipt}
+                                  resolvedRunIds={linkedResolvedRunIds}
+                                  onOpenRun={handleNavigateRun}
+                                  onOpenRuns={(slug) =>
+                                    onNavigate({ kind: "runs", projectSlug: slug })
+                                  }
                                 />
                               ) : (
                                 <EscalationLiveProgressStrip

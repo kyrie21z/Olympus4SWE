@@ -6,7 +6,7 @@ import type {
   VerificationReceiptView,
   ZeusDelegationView,
 } from "../api/zeusClient";
-import type { HermesWorkerView, RunProjection } from "../api/types";
+import type { HermesWorkerView, RunProjection, RunSummary } from "../api/types";
 
 export type TrustTranslateFn = (
   key: string,
@@ -495,12 +495,226 @@ const ACTIVE_PROJECTION_STATUSES = new Set([
   "repairing",
 ]);
 
+const ORCHESTRATOR_TITLE_RE = /^Hermes orchestration \(([^)]+)\)$/i;
+const ORCHESTRATOR_THREAD_FALLBACK_RE = /\((hermes-[^)]+)\)/i;
+
+function extractOrchestratorThreadId(title: string | null | undefined): string | null {
+  const raw = (title ?? "").trim();
+  if (!raw) return null;
+  const exact = ORCHESTRATOR_TITLE_RE.exec(raw);
+  if (exact?.[1]) return exact[1].trim();
+  const fallback = ORCHESTRATOR_THREAD_FALLBACK_RE.exec(raw);
+  if (fallback?.[1]) return fallback[1].trim();
+  return null;
+}
+
+function isTimestampAtOrAfter(
+  candidateIso: string | null | undefined,
+  thresholdIso: string | null | undefined,
+): boolean {
+  const cand = (candidateIso ?? "").trim();
+  const thresh = (thresholdIso ?? "").trim();
+  if (!cand || !thresh) return true;
+  const candMs = Date.parse(cand);
+  const threshMs = Date.parse(thresh);
+  if (Number.isFinite(candMs) && Number.isFinite(threshMs)) {
+    return candMs >= threshMs;
+  }
+  return cand >= thresh;
+}
+
+export type DelegationRunMatchInput = Pick<
+  ZeusDelegationView,
+  "hermes_thread_id" | "project_slug" | "status" | "created_at" | "dispatched_run_ids"
+>;
+
+/**
+ * Locate backing `hermes_orchestrator` (`orch-*`) runs from `/api/runs` that
+ * belong to a delegation even if `dispatched_run_ids` has not persisted them yet.
+ *
+ * Returns matched `run_id`s ordered most-relevant first (active status before
+ * terminal, then newest `updated_at`).
+ */
+export function findMatchingHermesOrchestratorRunIds(
+  delegation: DelegationRunMatchInput,
+  serverRuns: readonly RunSummary[],
+): string[] {
+  const orchRuns = serverRuns.filter(
+    (r) => r.workflow_name === "hermes_orchestrator" && Boolean(r.run_id?.trim()),
+  );
+  if (orchRuns.length === 0) return [];
+
+  const threadId = (delegation.hermes_thread_id ?? "").trim();
+  const projectSlug = (delegation.project_slug ?? "").trim().toLowerCase();
+  const createdAt = (delegation.created_at ?? "").trim();
+  const alreadyDispatched = new Set(
+    (delegation.dispatched_run_ids ?? []).map((id) => id.trim()).filter(Boolean),
+  );
+  const delActive = ACTIVE_DELEGATION_STATUSES.has(delegation.status);
+
+  const sortMatches = (runs: RunSummary[]): string[] => {
+    const sorted = [...runs].sort((a, b) => {
+      const aActive = ACTIVE_PROJECTION_STATUSES.has((a.status ?? "").toLowerCase()) ? 1 : 0;
+      const bActive = ACTIVE_PROJECTION_STATUSES.has((b.status ?? "").toLowerCase()) ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      const aTs = Date.parse(a.updated_at || a.created_at || "") || 0;
+      const bTs = Date.parse(b.updated_at || b.created_at || "") || 0;
+      return bTs - aTs;
+    });
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const run of sorted) {
+      const id = run.run_id.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  };
+
+  if (threadId) {
+    const exactMatches = orchRuns.filter((run) => {
+      const titleThreadId = extractOrchestratorThreadId(run.title);
+      const matchesThread =
+        titleThreadId === threadId || (run.title ?? "").includes(threadId);
+      if (!matchesThread) return false;
+      const runActive = ACTIVE_PROJECTION_STATUSES.has((run.status ?? "").toLowerCase());
+      return (
+        runActive ||
+        alreadyDispatched.has(run.run_id) ||
+        !createdAt ||
+        isTimestampAtOrAfter(run.updated_at || run.created_at, createdAt)
+      );
+    });
+    if (exactMatches.length > 0) {
+      return sortMatches(exactMatches);
+    }
+  }
+
+  if (delActive && projectSlug) {
+    const projectMatches = orchRuns.filter((run) => {
+      if (!ACTIVE_PROJECTION_STATUSES.has((run.status ?? "").toLowerCase())) {
+        return false;
+      }
+      const wsName = (run.workspace_name ?? "").trim().toLowerCase();
+      if (wsName !== projectSlug) return false;
+      const titleThreadId = extractOrchestratorThreadId(run.title);
+      if (threadId && titleThreadId && titleThreadId !== threadId) {
+        return false;
+      }
+      return true;
+    });
+    if (projectMatches.length > 0) {
+      return sortMatches(projectMatches);
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Merge persisted `dispatched_run_ids` (oldest -> newest) with dynamically
+ * matched `orch-*` run IDs (most-relevant first) into a single oldest -> newest
+ * list so tail-to-head scanners always encounter the most relevant `orch-*` first.
+ */
+export function mergeDelegationRunIds(
+  dispatchedRunIds: readonly string[] | null | undefined,
+  matchedOrchRunIdsNewestFirst: readonly string[] | null | undefined,
+): string[] {
+  const matchedOldestFirst = [...(matchedOrchRunIdsNewestFirst ?? [])]
+    .map((id) => id.trim())
+    .filter(Boolean)
+    .reverse();
+  const matchedSet = new Set(matchedOldestFirst);
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of dispatchedRunIds ?? []) {
+    const id = raw.trim();
+    if (!id || seen.has(id) || matchedSet.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  for (const id of matchedOldestFirst) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export type HandoffDetailTarget =
+  | { kind: "run"; runId: string }
+  | { kind: "runs"; projectSlug?: string };
+
+/**
+ * Resolve the primary drill-down navigation target for `ZeusHandoffExecutionCard`.
+ * Prefers an active/matched `hermes_orchestrator` (`orch-*`) run, falling back
+ * to the latest dispatched run, escalation run, or project Runs index.
+ */
+export function resolveHandoffDetailTarget(args: {
+  delegation?: ZeusDelegationView | null;
+  escalation?: EscalationView | null;
+  projection?: RunProjection | null;
+  resolvedRunIds?: readonly string[];
+}): HandoffDetailTarget | null {
+  const { delegation, escalation, projection, resolvedRunIds } = args;
+  const projRunId = projection?.run_id?.trim() || "";
+  const projIsOrch =
+    Boolean(projRunId) &&
+    (projection?.workflow_name === "hermes_orchestrator" ||
+      projRunId.startsWith("orch-") ||
+      (projection?.hermes_workers?.length ?? 0) > 0);
+  if (projIsOrch) {
+    return { kind: "run", runId: projRunId };
+  }
+
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  const pushNewestFirst = (list: readonly string[] | null | undefined) => {
+    if (!list) return;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const id = list[i]?.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        orderedIds.push(id);
+      }
+    }
+  };
+  pushNewestFirst(resolvedRunIds);
+  pushNewestFirst(delegation?.dispatched_run_ids);
+
+  const orchId = orderedIds.find((id) => id.startsWith("orch-"));
+  if (orchId) {
+    return { kind: "run", runId: orchId };
+  }
+  if (projRunId) {
+    return { kind: "run", runId: projRunId };
+  }
+  if (orderedIds.length > 0) {
+    return { kind: "run", runId: orderedIds[0] };
+  }
+  const escRunId = escalation?.run_id?.trim();
+  if (escRunId) {
+    return { kind: "run", runId: escRunId };
+  }
+  const slug =
+    delegation?.project_slug?.trim() || escalation?.project_slug?.trim() || "";
+  if (slug) {
+    return { kind: "runs", projectSlug: slug };
+  }
+  return null;
+}
+
 /**
  * Pick the most relevant RunProjection for a delegation/escalation across
  * multi-run handoffs (e.g. `[run_align (completed), run_impl (running)]`).
  * Scans `dispatched_run_ids` newest-first (tail to head), falling back to
- * `fallbackRunId` last, and prefers an actively running run or one carrying
- * live `hermes_workers` / active `post_dag` over an older completed stage run.
+ * `fallbackRunId` last, and prefers an actively running `hermes_orchestrator`
+ * run or one carrying live `hermes_workers` / active `post_dag` over an older
+ * stage run.
  */
 export function selectActiveProjectionForDelegation(
   dispatchedRunIds: readonly string[],
@@ -522,7 +736,11 @@ export function selectActiveProjectionForDelegation(
     orderedIds.push(fb);
   }
 
+  let activeOrch: RunProjection | null = null;
+  let activeAny: RunProjection | null = null;
+  let anyOrch: RunProjection | null = null;
   let bestFallback: RunProjection | null = null;
+
   for (const id of orderedIds) {
     const proj = projectionsByRunId[id];
     if (!proj) continue;
@@ -532,15 +750,20 @@ export function selectActiveProjectionForDelegation(
     const hasWorkers = (proj.hermes_workers?.length ?? 0) > 0;
     const hasActivePostDag =
       postDagStatus === "verifying" || postDagStatus === "repairing";
-    if (
-      ACTIVE_PROJECTION_STATUSES.has(rawStatus) ||
-      hasActivePostDag ||
-      hasWorkers
-    ) {
-      return proj;
+    const isOrch =
+      proj.workflow_name === "hermes_orchestrator" || id.startsWith("orch-");
+    const isActive =
+      ACTIVE_PROJECTION_STATUSES.has(rawStatus) || hasActivePostDag || hasWorkers;
+
+    if (isOrch && isActive && !activeOrch) {
+      activeOrch = proj;
+    } else if (isActive && !activeAny) {
+      activeAny = proj;
+    } else if (isOrch && !anyOrch) {
+      anyOrch = proj;
     }
   }
-  return bestFallback;
+  return activeOrch ?? activeAny ?? anyOrch ?? bestFallback;
 }
 
 function detectProjectionPhase(

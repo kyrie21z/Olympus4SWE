@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  copyTextToClipboard,
   extractClipboardImageFiles,
   type ClipboardDataLike,
 } from "../src/lib/clipboard.ts";
@@ -96,4 +97,54 @@ test("marks readFailed when an image item returns null from getAsFile", () => {
   });
   assert.equal(result.files.length, 0);
   assert.equal(result.readFailed, true);
+});
+
+test("copyTextToClipboard falls back to execCommand when navigator.clipboard rejects", async () => {
+  const origNavigator = globalThis.navigator;
+  const origDocument = globalThis.document;
+  let capturedValue = "";
+  let removed = false;
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async () => {
+          throw new Error("NotAllowedError");
+        },
+      },
+    },
+  });
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      createElement: () => ({
+        value: "",
+        style: {},
+        setAttribute() {},
+        select() {},
+      }),
+      body: {
+        appendChild(el: { value: string }) {
+          capturedValue = el.value;
+        },
+        removeChild() {
+          removed = true;
+        },
+      },
+      execCommand(cmd: string) {
+        return cmd === "copy";
+      },
+    },
+  });
+
+  try {
+    const ok = await copyTextToClipboard('{"event_seq":42}');
+    assert.equal(ok, true);
+    assert.equal(capturedValue, '{"event_seq":42}');
+    assert.equal(removed, true);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
+    Object.defineProperty(globalThis, "document", { configurable: true, value: origDocument });
+  }
 });

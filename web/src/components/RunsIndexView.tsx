@@ -8,22 +8,26 @@ import {
   ArrowUpRight,
   BookOpen,
   FolderKanban,
+  GitBranch,
   GitCompare,
   Layers,
   Moon,
   Plus,
+  RotateCcw,
+  Search,
   Sun,
   Workflow,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { RunSummary } from "../api/types";
 import { useBoardStream } from "../api/useBoardStream";
-import { LocaleToggle, useT } from "../i18n";
+import { LocaleToggle, useI18n } from "../i18n";
 import { cn } from "../lib/cn";
 import { statusMeta } from "../lib/labels";
 import type { RunEvidence } from "../lib/runComparison";
+import { matchesRunQuery, tokenizeRunQuery } from "../lib/runsFilter";
 import type { AppRoute } from "../state/routes";
 import type { BoardModeFilter, Workbench, WorkbenchState } from "../state/workbench";
 import { RunComparison } from "./RunComparison";
@@ -31,6 +35,7 @@ import type { NyxOpenRequest } from "./ZeusShell";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Separator } from "./ui/separator";
+import { Skeleton } from "./ui/skeleton";
 import { StatusDot } from "./ui/status-dot";
 
 const MAX_COMPARE_RUNS = 4;
@@ -82,6 +87,45 @@ function statusDotTone(variant: string): "ok" | "warn" | "bad" | "live" | "muted
   return "muted";
 }
 
+const SKELETON_ROWS = [
+  { titleWidth: "w-56 sm:w-72", metaWidth: "w-44" },
+  { titleWidth: "w-48 sm:w-64", metaWidth: "w-52" },
+  { titleWidth: "w-60 sm:w-80", metaWidth: "w-40" },
+  { titleWidth: "w-44 sm:w-60", metaWidth: "w-48" },
+] as const;
+
+function RunsListSkeleton({ label }: { label: string }) {
+  return (
+    <div
+      data-testid="runs-loading-skeleton"
+      role="status"
+      aria-busy="true"
+      aria-label={label}
+      className="flex flex-col divide-y divide-border overflow-hidden rounded-xl border border-border bg-card shadow-2xs"
+    >
+      {SKELETON_ROWS.map((row, index) => (
+        <div
+          key={index}
+          className="flex items-center justify-between gap-4 px-4 py-3.5"
+        >
+          <div className="flex min-w-0 flex-1 flex-col gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Skeleton className="size-2 rounded-full" />
+              <Skeleton className={cn("h-4", row.titleWidth)} />
+              <Skeleton className="h-5 w-14 rounded-full" />
+              <Skeleton className="h-5 w-16 rounded-full" />
+            </div>
+            <div className="flex items-center gap-2 pl-4">
+              <Skeleton className={cn("h-3", row.metaWidth)} />
+            </div>
+          </div>
+          <Skeleton className="h-3.5 w-14 shrink-0" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function RunsIndexView({
   projectSlug,
   workbench,
@@ -90,21 +134,83 @@ export function RunsIndexView({
   onOpenNyx,
   onBrowseWorkflows,
 }: RunsIndexViewProps) {
-  const t = useT();
+  const { locale, t } = useI18n();
   const [pickingRuns, setPickingRuns] = useState(false);
   const [chosenIds, setChosenIds] = useState<string[]>([]);
   const [comparedRuns, setComparedRuns] = useState<RunSummary[] | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const hasBoardData =
+    state.allRuns.length > 0 || state.runs.length > 0 || state.pantheon.length > 0;
+  const [loadingRuns, setLoadingRuns] = useState<boolean>(() => !hasBoardData);
 
   useBoardStream({ apply: workbench.applyBoardSnapshot }, { sse: workbench.sse });
 
-  const modeFiltered = state.runs.filter(
-    (run) =>
-      (state.boardModeFilter === "all" || run.workspace_mode === state.boardModeFilter) &&
-      (!projectSlug || matchesProjectSlug(run, projectSlug)),
+  useEffect(() => {
+    if (hasBoardData) {
+      setLoadingRuns(false);
+      return;
+    }
+    let active = true;
+    setLoadingRuns(true);
+    void workbench.ensureRunsLoaded().finally(() => {
+      if (active) setLoadingRuns(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [hasBoardData, workbench]);
+
+  const modeFiltered = useMemo(
+    () =>
+      state.runs.filter(
+        (run) =>
+          (state.boardModeFilter === "all" || run.workspace_mode === state.boardModeFilter) &&
+          (!projectSlug || matchesProjectSlug(run, projectSlug)),
+      ),
+    [projectSlug, state.boardModeFilter, state.runs],
   );
-  const visibleRuns = state.showArchived
-    ? modeFiltered.filter((run) => run.is_archived || run.ball_holder === "done")
-    : modeFiltered.filter((run) => !run.is_archived);
+  const baseRuns = useMemo(
+    () =>
+      state.showArchived
+        ? modeFiltered.filter((run) => run.is_archived || run.ball_holder === "done")
+        : modeFiltered.filter((run) => !run.is_archived),
+    [modeFiltered, state.showArchived],
+  );
+  const searchTokens = useMemo(
+    () => tokenizeRunQuery(searchQuery, locale),
+    [locale, searchQuery],
+  );
+  const visibleRuns = useMemo(() => {
+    if (searchTokens.length === 0) return baseRuns;
+    return baseRuns.filter((run) =>
+      matchesRunQuery(
+        run,
+        searchTokens,
+        {
+          statusLabel: statusMeta(run.status).label,
+          modeLabel: t(MODE_LABELS[run.workspace_mode] ?? run.workspace_mode),
+        },
+        locale,
+      ),
+    );
+  }, [baseRuns, locale, searchTokens, t]);
+
+  const hasActiveFilters =
+    searchTokens.length > 0 ||
+    Boolean(state.selectedWorkspaceId) ||
+    state.boardModeFilter !== "all" ||
+    state.showArchived ||
+    Boolean(projectSlug);
+
+  function resetFilters() {
+    setSearchQuery("");
+    if (state.selectedWorkspaceId) workbench.selectWorkspace(null);
+    if (state.boardModeFilter !== "all") workbench.setBoardModeFilter("all");
+    if (state.showArchived) workbench.toggleArchive();
+    if (projectSlug) onNavigate({ kind: "runs" });
+  }
 
   const selectedRuns = chosenIds.flatMap((id) => {
     const found = visibleRuns.find((item) => item.run_id === id);
@@ -216,138 +322,221 @@ export function RunsIndexView({
       >
         <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
           {/* Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-3 py-2.5 shadow-2xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                id="workspace-switcher"
-                className="h-7 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20"
-                aria-label={t("按工作区筛选")}
-                value={state.selectedWorkspaceId ?? ""}
-                onChange={(e) => workbench.selectWorkspace(e.currentTarget.value || null)}
-              >
-                <option value="">{t("All Projects")}</option>
-                {state.workspaces.map((ws) => (
-                  <option key={ws.workspace_id} value={ws.workspace_id}>
-                    {ws.name}
-                  </option>
-                ))}
-              </select>
+          <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-card px-3 py-2.5 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  id="workspace-switcher"
+                  className="h-7 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20"
+                  aria-label={t("按工作区筛选")}
+                  value={state.selectedWorkspaceId ?? ""}
+                  onChange={(e) => workbench.selectWorkspace(e.currentTarget.value || null)}
+                >
+                  <option value="">{t("All Projects")}</option>
+                  {state.workspaces.map((ws) => (
+                    <option key={ws.workspace_id} value={ws.workspace_id}>
+                      {ws.name}
+                    </option>
+                  ))}
+                </select>
 
-              <div
-                className="inline-flex items-center gap-0.5 rounded-lg bg-secondary/80 p-0.5"
-                role="group"
-                aria-label={t("按工作区模式筛选")}
-              >
-                {MODE_FILTERS.map((filter) => {
-                  const active = state.boardModeFilter === filter.id;
-                  return (
-                    <button
-                      key={filter.id}
-                      type="button"
-                      data-mode-filter={filter.id}
-                      aria-pressed={active}
-                      onClick={() => workbench.setBoardModeFilter(filter.id)}
-                      className={cn(
-                        "h-6 cursor-pointer rounded-md px-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        active
-                          ? "bg-card text-foreground shadow-2xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {t(filter.label)}
-                    </button>
-                  );
-                })}
+                <div
+                  className="inline-flex items-center gap-0.5 rounded-lg bg-secondary/80 p-0.5"
+                  role="group"
+                  aria-label={t("按工作区模式筛选")}
+                >
+                  {MODE_FILTERS.map((filter) => {
+                    const active = state.boardModeFilter === filter.id;
+                    return (
+                      <button
+                        key={filter.id}
+                        type="button"
+                        data-mode-filter={filter.id}
+                        aria-pressed={active}
+                        onClick={() => workbench.setBoardModeFilter(filter.id)}
+                        className={cn(
+                          "h-6 cursor-pointer rounded-md px-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          active
+                            ? "bg-card text-foreground shadow-2xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {t(filter.label)}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <Button
+                  type="button"
+                  id="nav-archive"
+                  variant={state.showArchived ? "secondary" : "ghost"}
+                  size="compact"
+                  aria-pressed={state.showArchived}
+                  onClick={() => workbench.toggleArchive()}
+                >
+                  <Archive className="size-3.5" />
+                  <span>{state.showArchived ? t("查看进行中") : t("查看已归档")}</span>
+                </Button>
               </div>
 
-              <Button
-                type="button"
-                id="nav-archive"
-                variant={state.showArchived ? "secondary" : "ghost"}
-                size="compact"
-                aria-pressed={state.showArchived}
-                onClick={() => workbench.toggleArchive()}
-              >
-                <Archive className="size-3.5" />
-                <span>{state.showArchived ? t("查看进行中") : t("查看已归档")}</span>
-              </Button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {pickingRuns ? (
-                <>
-                  <Button
-                    type="button"
-                    variant="default"
-                    size="sm"
-                    disabled={selectedRuns.length < 2}
-                    onClick={() => setComparedRuns(selectedRuns)}
-                  >
-                    {t("对比所选运行")}
-                  </Button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {pickingRuns ? (
+                  <>
+                    <Button
+                      type="button"
+                      variant="default"
+                      size="sm"
+                      disabled={selectedRuns.length < 2}
+                      onClick={() => setComparedRuns(selectedRuns)}
+                    >
+                      {t("对比所选运行")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setPickingRuns(false);
+                        setChosenIds([]);
+                      }}
+                    >
+                      {t("取消")}
+                    </Button>
+                  </>
+                ) : (
                   <Button
                     type="button"
                     variant="ghost"
-                    size="sm"
+                    size="compact"
                     onClick={() => {
-                      setPickingRuns(false);
+                      setPickingRuns(true);
                       setChosenIds([]);
                     }}
                   >
-                    {t("取消")}
+                    <GitCompare className="size-3.5" />
+                    <span>{t("比较运行")}</span>
                   </Button>
-                </>
-              ) : (
+                )}
+
                 <Button
                   type="button"
+                  id="nav-workspaces"
                   variant="ghost"
                   size="compact"
-                  onClick={() => {
-                    setPickingRuns(true);
-                    setChosenIds([]);
-                  }}
+                  onClick={() => void workbench.openWorkspaceManager()}
                 >
-                  <GitCompare className="size-3.5" />
-                  <span>{t("比较运行")}</span>
+                  <FolderKanban className="size-3.5" />
+                  <span>{t("工作区")}</span>
                 </Button>
+
+                <Button type="button" variant="ghost" size="compact" onClick={onBrowseWorkflows}>
+                  <Workflow className="size-3.5" />
+                  <span>{t("工作流库")}</span>
+                </Button>
+
+                <Button
+                  type="button"
+                  id="btn-issue-oracle"
+                  variant="default"
+                  size="sm"
+                  onClick={() => void workbench.openNewRun()}
+                >
+                  <Plus className="size-3.5" />
+                  <span>{t("新建高级运行")}</span>
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-2">
+              <div className="relative flex min-w-0 flex-1 items-center">
+                <Search
+                  className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <input
+                  ref={searchInputRef}
+                  id="runs-search-input"
+                  type="search"
+                  value={searchQuery}
+                  maxLength={160}
+                  aria-label={t("搜索运行记录")}
+                  placeholder={t("搜索运行 ID、目标摘要、工作流、状态或分支…")}
+                  onChange={(e) => setSearchQuery(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && searchQuery) {
+                      e.preventDefault();
+                      setSearchQuery("");
+                    }
+                  }}
+                  className="h-8 w-full rounded-md border border-border bg-background pr-8 pl-8 text-xs text-foreground placeholder:text-muted-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20 [&::-webkit-search-cancel-button]:hidden"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    id="runs-search-clear"
+                    aria-label={t("清除运行搜索")}
+                    onClick={() => {
+                      setSearchQuery("");
+                      searchInputRef.current?.focus();
+                    }}
+                    className="absolute right-1.5 inline-flex size-5 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <X className="size-3" />
+                  </button>
+                )}
+              </div>
+              {!loadingRuns && (searchTokens.length > 0 || baseRuns.length > 0) && (
+                <span
+                  className="shrink-0 text-xs text-muted-foreground tabular-nums"
+                  role="status"
+                  aria-live="polite"
+                >
+                  {searchTokens.length > 0
+                    ? t("匹配 {shown} / {total} 条", {
+                        shown: visibleRuns.length,
+                        total: baseRuns.length,
+                      })
+                    : t("共 {total} 条运行", { total: baseRuns.length })}
+                </span>
               )}
-
-              <Button
-                type="button"
-                id="nav-workspaces"
-                variant="ghost"
-                size="compact"
-                onClick={() => void workbench.openWorkspaceManager()}
-              >
-                <FolderKanban className="size-3.5" />
-                <span>{t("工作区")}</span>
-              </Button>
-
-              <Button type="button" variant="ghost" size="compact" onClick={onBrowseWorkflows}>
-                <Workflow className="size-3.5" />
-                <span>{t("工作流库")}</span>
-              </Button>
-
-              <Button
-                type="button"
-                id="btn-issue-oracle"
-                variant="default"
-                size="sm"
-                onClick={() => void workbench.openNewRun()}
-              >
-                <Plus className="size-3.5" />
-                <span>{t("新建高级运行")}</span>
-              </Button>
             </div>
           </div>
 
           {/* Runs List */}
-          {visibleRuns.length === 0 ? (
-            <section className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border bg-card/50 px-6 py-14 text-center">
-              <Layers className="mb-2.5 size-6 text-muted-foreground/60" />
-              <p className="text-sm text-muted-foreground">
-                {t("当前筛选条件下暂无运行记录。")}
+          {loadingRuns ? (
+            <RunsListSkeleton label={t("正在加载运行列表…")} />
+          ) : visibleRuns.length === 0 ? (
+            <section
+              data-testid={hasActiveFilters ? "runs-empty-filtered" : "runs-empty-default"}
+              className="flex flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-border bg-card/50 px-6 py-14 text-center"
+            >
+              <Layers className="size-6 text-muted-foreground/60" />
+              <p className="text-sm font-medium text-foreground">
+                {hasActiveFilters ? t("未找到匹配的运行记录") : t("当前筛选条件下暂无运行记录。")}
               </p>
+              {hasActiveFilters && (
+                <>
+                  <p className="max-w-md text-xs text-muted-foreground">
+                    {searchQuery.trim()
+                      ? t("没有运行匹配关键词「{query}」或当前筛选条件。", {
+                          query: searchQuery.trim(),
+                        })
+                      : t("当前筛选条件下暂无运行记录。")}
+                  </p>
+                  <Button
+                    type="button"
+                    id="btn-reset-runs-filters"
+                    variant="outline"
+                    size="sm"
+                    className="mt-1"
+                    onClick={resetFilters}
+                  >
+                    <RotateCcw className="size-3.5" />
+                    <span>{t("重置筛选")}</span>
+                  </Button>
+                </>
+              )}
             </section>
           ) : (
             <ul
@@ -417,6 +606,13 @@ export function RunsIndexView({
                           <span className="font-mono text-2xs">{run.run_id}</span>
                           {run.workflow_name && <span>· {run.workflow_name}</span>}
                           {run.workspace_name && <span>· {run.workspace_name}</span>}
+                          {run.worktree_branch && (
+                            <span className="inline-flex items-center gap-1 font-mono text-2xs">
+                              <span>·</span>
+                              <GitBranch className="size-3 shrink-0" aria-hidden="true" />
+                              <span>{run.worktree_branch}</span>
+                            </span>
+                          )}
                         </div>
                       </div>
 

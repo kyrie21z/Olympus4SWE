@@ -791,9 +791,19 @@ def _resolve_trusted_executable(
                     resolved_trusted = True
         if not (raw_trusted and resolved_trusted):
             return None, f"executable outside trusted bin directories is forbidden: {label!r}"
+        standard_sys_roots = (
+            Path("/usr"),
+            Path("/usr").resolve(strict=False),
+            Path("/usr/local"),
+            Path("/usr/local").resolve(strict=False),
+        )
+        in_standard_sys_root = resolved.parent in standard_set or (
+            candidate.parent in standard_set
+            and any(resolved.is_relative_to(sys_root) for sys_root in standard_sys_roots)
+        )
         if (
             not is_exact_sys_exe
-            and resolved.parent not in standard_set
+            and not in_standard_sys_root
             and resolved.exists()
             and _aci._has_world_writable_ancestor(resolved)
         ):

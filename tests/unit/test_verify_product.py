@@ -1284,3 +1284,64 @@ def test_desktop_renderer_uncaught_js_error_fails_product_verification(
     assert result.passed is False
     assert any(c["name"] == "browser-render" and c["status"] == "failed" for c in result.checks)
     assert any("ReferenceError: desktopShell is not defined" in f for f in result.failures)
+
+
+def test_probe_browser_render_preserves_error_diagnostics_on_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import types
+
+    from olympus.stages import verify_product as vp
+
+    class _FailingChromium:
+        def launch(self) -> None:
+            raise RuntimeError("Executable doesn't exist at /ms-playwright/chromium")
+
+    class _FailingPlaywrightCtx:
+        chromium = _FailingChromium()
+
+        def __enter__(self) -> _FailingPlaywrightCtx:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    fake_sync_api = types.SimpleNamespace(sync_playwright=lambda: _FailingPlaywrightCtx())
+    monkeypatch.setattr(
+        vp.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "playwright" else None,
+    )
+    real_import = importlib.import_module
+    monkeypatch.setattr(
+        vp.importlib,
+        "import_module",
+        lambda name, package=None: (
+            fake_sync_api if name == "playwright.sync_api" else real_import(name, package)
+        ),
+    )
+
+    shot, errors = vp._probe_browser_render("http://127.0.0.1:9999", tmp_path / "shot.png")
+    assert shot is None
+    assert len(errors) == 1
+    assert "RuntimeError" in errors[0]
+    assert "Executable doesn't exist" in errors[0]
+
+    # When wired into desktop verification, screenshot check records status='error' with reason,
+    # never silently downgrading to unexplained 'skipped'.
+    elec_dir = _seed_case(tmp_path, "desktop_shot_error", {
+        "package.json": json.dumps({
+            "name": "app", "main": "main.js", "devDependencies": {"electron": "^30"},
+        }),
+        "main.js": (
+            'const { BrowserWindow } = require("electron");\n'
+            'const win = new BrowserWindow({}); win.loadFile("index.html");\n'
+        ),
+        "index.html": "<!doctype html><html><body><h1>Desktop</h1></body></html>",
+    })
+    result = _verify(elec_dir, kind=DeliverableKind.DESKTOP)
+    shot_checks = [c for c in result.checks if c["name"] == "screenshot"]
+    assert len(shot_checks) == 1
+    assert shot_checks[0]["status"] == "error"
+    assert "Executable doesn't exist" in shot_checks[0]["detail"]

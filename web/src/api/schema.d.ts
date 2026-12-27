@@ -294,6 +294,40 @@ export interface paths {
         patch: operations["update_model_defaults_api_model_defaults_patch"];
         trace?: never;
     };
+    "/api/projects/{slug}/verification-artifacts/{artifact_relpath}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Project Verification Artifact */
+        get: operations["get_project_verification_artifact_api_projects__slug__verification_artifacts__artifact_relpath__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/verification-receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Project Verification Receipts */
+        get: operations["list_project_verification_receipts_api_projects__slug__verification_receipts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/providers": {
         parameters: {
             query?: never;
@@ -4757,6 +4791,226 @@ export interface components {
              */
             trigger: string;
         };
+        /**
+         * VerificationArtifactItem
+         * @description One allowlisted, safely addressable artifact inside a project's verification tree.
+         */
+        VerificationArtifactItem: {
+            /** Filename */
+            filename: string;
+            /**
+             * Is Image
+             * @default false
+             */
+            is_image: boolean;
+            /** Media Type */
+            media_type: string;
+            /** Relpath */
+            relpath: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Url */
+            url: string;
+        };
+        /**
+         * VerificationFindingSummary
+         * @description One red (blocking) or yellow (advisory) verification finding.
+         */
+        VerificationFindingSummary: {
+            /** Description */
+            description: string;
+            /** Evidence Url */
+            evidence_url?: string | null;
+            /** Finding Id */
+            finding_id: string;
+            /**
+             * Remediation Hint
+             * @default
+             */
+            remediation_hint: string;
+            /** Repro Steps */
+            repro_steps?: string[];
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "blocking" | "advisory";
+            /** Title */
+            title: string;
+        };
+        /**
+         * VerificationReceiptItemSummary
+         * @description One acceptance/holdout/pilot item inside an L0/L1 verification receipt card.
+         */
+        VerificationReceiptItemSummary: {
+            /**
+             * Evidence Summary
+             * @default
+             */
+            evidence_summary: string;
+            /** Evidence Url */
+            evidence_url?: string | null;
+            /** External Dep Name */
+            external_dep_name?: string | null;
+            /** Item Id */
+            item_id: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "acceptance_spec" | "holdout" | "exploratory";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "passed" | "failed" | "unverified" | "skipped";
+            /** Title */
+            title: string;
+            /**
+             * Unverified Reason
+             * @default
+             */
+            unverified_reason: string;
+        };
+        /**
+         * VerificationReceiptView
+         * @description Structured L0/L1 verification evidence bundle summary for one round.
+         */
+        VerificationReceiptView: {
+            /**
+             * Acceptance Failed
+             * @default 0
+             */
+            acceptance_failed: number;
+            /**
+             * Acceptance Passed
+             * @default 0
+             */
+            acceptance_passed: number;
+            /**
+             * Acceptance Total
+             * @default 0
+             */
+            acceptance_total: number;
+            /**
+             * Acceptance Unverified
+             * @default 0
+             */
+            acceptance_unverified: number;
+            /**
+             * Advisory Count
+             * @default 0
+             */
+            advisory_count: number;
+            /** Advisory Findings */
+            advisory_findings?: components["schemas"]["VerificationFindingSummary"][];
+            /** Artifacts */
+            artifacts?: components["schemas"]["VerificationArtifactItem"][];
+            /**
+             * Blocking Count
+             * @default 0
+             */
+            blocking_count: number;
+            /** Blocking Findings */
+            blocking_findings?: components["schemas"]["VerificationFindingSummary"][];
+            /** Budget Ratio */
+            budget_ratio?: number | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Duration Ms
+             * @default 0
+             */
+            duration_ms: number;
+            /**
+             * Holdout Failed
+             * @default 0
+             */
+            holdout_failed: number;
+            /**
+             * Holdout Manifest Sha256
+             * @default
+             */
+            holdout_manifest_sha256: string;
+            /**
+             * Holdout Passed
+             * @default 0
+             */
+            holdout_passed: number;
+            /**
+             * Holdout Total
+             * @default 0
+             */
+            holdout_total: number;
+            /**
+             * Isolation Mode
+             * @enum {string}
+             */
+            isolation_mode: "os_bwrap" | "policy_plus_integrity";
+            /** Items */
+            items?: components["schemas"]["VerificationReceiptItemSummary"][];
+            /** Max Rounds */
+            max_rounds: number;
+            /** Project Slug */
+            project_slug: string;
+            /** Receipt Id */
+            receipt_id: string;
+            /** Receipt Sha256 */
+            receipt_sha256: string;
+            /**
+             * Risk Tier
+             * @enum {string}
+             */
+            risk_tier: "light" | "standard" | "full";
+            /** Round Index */
+            round_index: number;
+            /** Run Id */
+            run_id: string;
+            /** Screenshots */
+            screenshots?: components["schemas"]["VerificationArtifactItem"][];
+            /** Spec Sha256 */
+            spec_sha256?: string | null;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /**
+             * Unverified Count
+             * @default 0
+             */
+            unverified_count: number;
+            /** Unverified Dependencies */
+            unverified_dependencies?: string[];
+            /**
+             * Verdict
+             * @enum {string}
+             */
+            verdict: "pass" | "fail" | "partial" | "unverified_only";
+        };
+        /**
+         * VerificationReceiptsResponse
+         * @description Reverse-chronological list of verification receipts for one project.
+         */
+        VerificationReceiptsResponse: {
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            /** Project Slug */
+            project_slug: string;
+            /** Receipts */
+            receipts?: components["schemas"]["VerificationReceiptView"][];
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+        };
         /** WaterfallTurn */
         WaterfallTurn: {
             /** Actor */
@@ -6203,6 +6457,103 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    get_project_verification_artifact_api_projects__slug__verification_artifacts__artifact_relpath__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+                artifact_relpath: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Allowlisted read-only verification artifact */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string;
+                    "image/jpeg": string;
+                    "image/png": string;
+                    "image/webp": string;
+                    "text/plain": string;
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Content Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_project_verification_receipts_api_projects__slug__verification_receipts_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                run_id?: string | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VerificationReceiptsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

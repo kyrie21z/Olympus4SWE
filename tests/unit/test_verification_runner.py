@@ -224,6 +224,47 @@ def test_parse_verifier_receipt_accepts_valid_evidence_and_marks_unavail_dep(
         unavailable_dep_names=["stripe_live"],
         artifacts_dir=artifacts_dir,
     )
-    assert receipt.verdict == "pass"
+    assert receipt.verdict == "partial"
+    assert receipt.acceptance_total == 2
+    assert receipt.acceptance_passed == 1
+    assert receipt.acceptance_unverified == 1
     assert "stripe_live" in receipt.unverified_dependencies
-    assert len(warnings) == 1
+    assert len(warnings) == 2
+
+    # When all reported acceptance items pass with real artifacts and no unverified deps -> pass.
+    full_pass_json = json.dumps(
+        {
+            "summary": "All local acceptance checks passed.",
+            "items": [
+                {
+                    "item_id": "crit-1",
+                    "source": "acceptance_spec",
+                    "title": "Checkout page renders discount",
+                    "status": "passed",
+                    "evidence_ref": str(shot.resolve()),
+                    "observed": "Discount -20 shown on page.",
+                }
+            ],
+            "findings": [],
+            "artifact_paths": [str(shot.resolve())],
+            "unverified_dependencies": [],
+        }
+    )
+    pass_receipt, pass_warnings = parse_verifier_receipt_output(
+        f"```json\n{full_pass_json}\n```",
+        run_id="orch-pass",
+        project_slug="demo",
+        round_index=1,
+        risk_tier="standard",
+        acceptance_spec_hash="sha256:spec",
+        holdout_manifest_hash="sha256:man",
+        isolation_level="os_bwrap",
+        verifier_driver="pi",
+        verifier_model="gemini-4-carbon",
+        unavailable_dep_names=[],
+        artifacts_dir=artifacts_dir,
+    )
+    assert pass_receipt.verdict == "pass"
+    assert pass_receipt.acceptance_passed == 1
+    assert pass_receipt.acceptance_unverified == 0
+    assert pass_warnings == []

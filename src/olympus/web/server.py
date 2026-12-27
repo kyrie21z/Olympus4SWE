@@ -2733,6 +2733,10 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     def list_context_overrides() -> NyxOverridesResponse:
         return service.zeus_bridge.list_overrides()
 
+    from olympus.web.verification_api import build_verification_router
+
+    api.include_router(build_verification_router(service.olympus_home))
+
     @api.get("/static/{relpath:path}", include_in_schema=False)
     def static_asset(relpath: str) -> Response:
         return _serve_static(relpath)

@@ -31,7 +31,7 @@ HoldoutMutationAction = Literal["add", "update", "disable"]
 IsolationLevel = Literal["os_bwrap", "policy_plus_integrity"]
 VerificationItemStatus = Literal["passed", "failed", "unverified", "skipped"]
 FindingSeverity = Literal["blocking", "advisory"]
-VerificationVerdict = Literal["pass", "fail", "unverified_only"]
+VerificationVerdict = Literal["pass", "fail", "partial", "unverified_only"]
 PilotCategory = Literal[
     "money_concurrency",
     "auth_permissions",
@@ -659,11 +659,12 @@ class HoldoutCase(FingerprintedModel):
 
 
 class HoldoutManifest(FingerprintedModel):
-    """Deterministic SHA-256 manifest protecting holdout cases and launch card integrity."""
+    """Deterministic SHA-256 manifest protecting holdout cases, launch card, and frozen specs."""
 
     project_slug: str = Field(min_length=1)
     version: int = Field(default=1, ge=1)
     case_hashes: dict[str, str] = Field(default_factory=dict)
+    spec_hashes: dict[str, str] = Field(default_factory=dict)
     launch_card_hash: str = ""
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -672,6 +673,7 @@ class HoldoutManifest(FingerprintedModel):
             "project_slug": self.project_slug,
             "version": self.version,
             "case_hashes": dict(sorted(self.case_hashes.items())),
+            "spec_hashes": dict(sorted(self.spec_hashes.items())),
             "launch_card_hash": self.launch_card_hash,
         }
 
@@ -857,13 +859,22 @@ class VerificationReceipt(FingerprintedModel):
     items: list[VerificationItemResult] = Field(default_factory=list)
     findings: list[VerificationFinding] = Field(default_factory=list)
     artifact_paths: list[str] = Field(default_factory=list)
+    acceptance_total: int = Field(default=0, ge=0)
+    acceptance_passed: int = Field(default=0, ge=0)
+    acceptance_failed: int = Field(default=0, ge=0)
+    acceptance_unverified: int = Field(default=0, ge=0)
     holdout_passed: int = Field(default=0, ge=0)
+    holdout_failed: int = Field(default=0, ge=0)
     holdout_total: int = Field(default=0, ge=0)
     unverified_dependencies: list[str] = Field(default_factory=list)
     summary: str = ""
     duration_ms: int = Field(default=0, ge=0)
     budget_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     created_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def isolation_mode(self) -> IsolationLevel:
+        return self.isolation_level
 
     @property
     def blocking_findings(self) -> list[VerificationFinding]:
@@ -891,7 +902,12 @@ class VerificationReceipt(FingerprintedModel):
             "items": [i.model_dump(mode="python") for i in self.items],
             "findings": [f.model_dump(mode="python") for f in self.findings],
             "artifact_paths": sorted(self.artifact_paths),
+            "acceptance_total": self.acceptance_total,
+            "acceptance_passed": self.acceptance_passed,
+            "acceptance_failed": self.acceptance_failed,
+            "acceptance_unverified": self.acceptance_unverified,
             "holdout_passed": self.holdout_passed,
+            "holdout_failed": self.holdout_failed,
             "holdout_total": self.holdout_total,
             "unverified_dependencies": sorted(self.unverified_dependencies),
         }
@@ -900,10 +916,12 @@ class VerificationReceipt(FingerprintedModel):
 def validate_and_normalize_receipt(
     receipt: VerificationReceipt,
     *,
+    acceptance_spec: AcceptanceSpec | None = None,
+    required_criterion_ids: Sequence[str] = (),
     unavailable_dep_names: Sequence[str] = (),
     existing_artifact_paths: Sequence[str] | None = None,
 ) -> tuple[VerificationReceipt, list[str]]:
-    """Deterministically enforce anti-hallucination and honest-unverified rules.
+    """Deterministically enforce anti-hallucination and strict coverage verdict rules.
 
     - Any ``passed`` item without a non-empty ``evidence_ref`` is downgraded to
       ``unverified``.
@@ -912,8 +930,15 @@ def validate_and_normalize_receipt(
       or file suffix) is downgraded to ``unverified``.
     - Any ``passed`` item tied to a dependency listed in ``unavailable_dep_names``
       is downgraded to ``unverified``.
-    - ``holdout_passed``, ``holdout_total``, ``unverified_dependencies``, and
-      ``verdict`` are recomputed deterministically from normalized items/findings.
+    - If ``acceptance_spec`` or ``required_criterion_ids`` is supplied, any missing
+      required criterion is synthesized explicitly as ``unverified``.
+    - ``acceptance_*``, ``holdout_*``, ``unverified_dependencies``, and ``verdict``
+      are recomputed deterministically:
+      * any ``failed`` item or ``blocking`` finding -> ``"fail"``
+      * zero ``passed`` items -> ``"unverified_only"``
+      * any ``unverified`` item, skipped acceptance/holdout item, incomplete holdout,
+        or bound ``acceptance_spec_hash`` with zero acceptance items -> ``"partial"``
+      * only complete verified coverage -> ``"pass"``.
     """
     warnings: list[str] = []
     unavail_lower = {
@@ -998,6 +1023,69 @@ def validate_and_normalize_receipt(
             unverified_deps.add(dep_hit)
         normalized_items.append(item)
 
+    seen_item_ids = {item.item_id for item in normalized_items}
+    if acceptance_spec is not None:
+        for criterion in acceptance_spec.criteria:
+            if not criterion.must_verify or criterion.criterion_id in seen_item_ids:
+                continue
+            dep_hit = None
+            if (
+                criterion.external_dep_name
+                and criterion.external_dep_name.strip().lower() in unavail_lower
+            ):
+                dep_hit = unavail_lower[criterion.external_dep_name.strip().lower()]
+                unverified_deps.add(dep_hit)
+            warnings.append(
+                f"Missing required acceptance criterion {criterion.criterion_id!r} "
+                f"({criterion.title}); marked unverified."
+            )
+            normalized_items.append(
+                VerificationItemResult(
+                    item_id=criterion.criterion_id,
+                    source="acceptance_spec",
+                    title=criterion.title,
+                    status="unverified",
+                    external_dep_name=dep_hit or criterion.external_dep_name,
+                    unverified_reason=(
+                        f"External dependency '{dep_hit}' is unavailable in sandbox."
+                        if dep_hit is not None
+                        else (
+                            "Required acceptance_spec criterion was not covered "
+                            "by verifier output."
+                        )
+                    ),
+                )
+            )
+            seen_item_ids.add(criterion.criterion_id)
+
+    for raw_cid in required_criterion_ids:
+        cid = raw_cid.strip()
+        if not cid or cid in seen_item_ids:
+            continue
+        warnings.append(
+            f"Missing required acceptance criterion {cid!r}; marked unverified."
+        )
+        normalized_items.append(
+            VerificationItemResult(
+                item_id=cid,
+                source="acceptance_spec",
+                title=cid,
+                status="unverified",
+                unverified_reason=(
+                    "Required acceptance_spec criterion was not covered by verifier output."
+                ),
+            )
+        )
+        seen_item_ids.add(cid)
+
+    acceptance_items = [i for i in normalized_items if i.source == "acceptance_spec"]
+    acceptance_total = len(acceptance_items)
+    acceptance_passed = sum(1 for i in acceptance_items if i.status == "passed")
+    acceptance_failed = sum(1 for i in acceptance_items if i.status == "failed")
+    acceptance_unverified = sum(
+        1 for i in acceptance_items if i.status in {"unverified", "skipped"}
+    )
+
     holdout_items = [i for i in normalized_items if i.source == "holdout"]
     holdout_total = len(holdout_items) if holdout_items else receipt.holdout_total
     holdout_passed = (
@@ -1005,11 +1093,35 @@ def validate_and_normalize_receipt(
         if holdout_items
         else min(receipt.holdout_passed, holdout_total)
     )
+    holdout_failed = (
+        sum(1 for i in holdout_items if i.status == "failed")
+        if holdout_items
+        else min(receipt.holdout_failed, max(0, holdout_total - holdout_passed))
+    )
 
-    has_blocking = any(f.severity == "blocking" for f in receipt.findings) or any(
-        i.status == "failed" for i in normalized_items
+    has_blocking = (
+        any(f.severity == "blocking" for f in receipt.findings)
+        or any(i.status == "failed" for i in normalized_items)
+        or holdout_failed > 0
     )
     has_passed = any(i.status == "passed" for i in normalized_items)
+    has_unverified = any(i.status == "unverified" for i in normalized_items)
+    has_skipped_required = any(
+        i.status == "skipped" and i.source in {"acceptance_spec", "holdout"}
+        for i in normalized_items
+    )
+    missing_bound_acceptance = (
+        bool(receipt.acceptance_spec_hash)
+        or acceptance_spec is not None
+        or bool(required_criterion_ids)
+    ) and acceptance_total == 0
+    incomplete_holdout = holdout_total > 0 and holdout_passed < holdout_total
+    has_incomplete_coverage = (
+        has_unverified
+        or has_skipped_required
+        or missing_bound_acceptance
+        or incomplete_holdout
+    )
 
     verdict: VerificationVerdict
     if has_blocking:
@@ -1020,6 +1132,12 @@ def validate_and_normalize_receipt(
             warnings.append("Receipt had zero verified items; marked unverified_only.")
         elif not any(i.status == "unverified" for i in normalized_items):
             warnings.append("Receipt had zero passed items; marked unverified_only.")
+    elif has_incomplete_coverage:
+        verdict = "partial"
+        warnings.append(
+            "Receipt has incomplete verification coverage (unverified, skipped, or missing "
+            "acceptance/holdout items); marked partial instead of pass."
+        )
     else:
         verdict = "pass"
 
@@ -1033,7 +1151,12 @@ def validate_and_normalize_receipt(
         update={
             "items": normalized_items,
             "artifact_paths": filtered_artifacts,
+            "acceptance_total": acceptance_total,
+            "acceptance_passed": acceptance_passed,
+            "acceptance_failed": acceptance_failed,
+            "acceptance_unverified": acceptance_unverified,
             "holdout_passed": holdout_passed,
+            "holdout_failed": holdout_failed,
             "holdout_total": holdout_total,
             "unverified_dependencies": sorted(unverified_deps),
             "verdict": verdict,
@@ -1064,9 +1187,15 @@ class VerificationStatusProjection(StrictModel):
     blocking_count: int = 0
     advisory_count: int = 0
     unverified_count: int = 0
+    acceptance_total: int = 0
+    acceptance_passed: int = 0
+    acceptance_failed: int = 0
+    acceptance_unverified: int = 0
     holdout_passed: int = 0
+    holdout_failed: int = 0
     holdout_total: int = 0
     isolation_level: IsolationLevel | None = None
+    isolation_mode: IsolationLevel | None = None
     stop_loss_triggered: bool = False
     escalation_id: str | None = None
     latest_receipt_path: str | None = None
@@ -1114,6 +1243,7 @@ def project_verification_summary(
                 state["risk_tier"] = payload["risk_tier"]
             if payload.get("isolation_level") in {"os_bwrap", "policy_plus_integrity"}:
                 state["isolation_level"] = payload["isolation_level"]
+                state["isolation_mode"] = payload["isolation_level"]
             if "holdout_count" in payload:
                 state["holdout_total"] = int(payload.get("holdout_count", 0) or 0)
         elif event_type == VERIFICATION_EVENT_ROUND_COMPLETED:
@@ -1122,15 +1252,29 @@ def project_verification_summary(
             state["max_rounds"] = int(
                 payload.get("max_rounds", MAX_VERIFICATION_ROUNDS) or MAX_VERIFICATION_ROUNDS
             )
-            if verdict in {"pass", "fail", "unverified_only"}:
+            if verdict in {"pass", "fail", "partial", "unverified_only"}:
                 state["verdict"] = verdict
             state["blocking_count"] = int(payload.get("blocking_count", 0) or 0)
             state["advisory_count"] = int(payload.get("advisory_count", 0) or 0)
             state["unverified_count"] = int(payload.get("unverified_count", 0) or 0)
+            if "acceptance_total" in payload:
+                state["acceptance_total"] = int(payload.get("acceptance_total", 0) or 0)
+            if "acceptance_passed" in payload:
+                state["acceptance_passed"] = int(payload.get("acceptance_passed", 0) or 0)
+            if "acceptance_failed" in payload:
+                state["acceptance_failed"] = int(payload.get("acceptance_failed", 0) or 0)
+            if "acceptance_unverified" in payload:
+                state["acceptance_unverified"] = int(payload.get("acceptance_unverified", 0) or 0)
             state["holdout_passed"] = int(payload.get("holdout_passed", 0) or 0)
+            if "holdout_failed" in payload:
+                state["holdout_failed"] = int(payload.get("holdout_failed", 0) or 0)
             state["holdout_total"] = int(
                 payload.get("holdout_total", state.get("holdout_total", 0)) or 0
             )
+            iso_val = payload.get("isolation_level") or payload.get("isolation_mode")
+            if iso_val in {"os_bwrap", "policy_plus_integrity"}:
+                state["isolation_level"] = iso_val
+                state["isolation_mode"] = iso_val
             state["latest_receipt_path"] = payload.get("receipt_path")
             state["latest_receipt_hash"] = payload.get("receipt_hash")
             artifacts = payload.get("artifact_paths")
@@ -1141,7 +1285,7 @@ def project_verification_summary(
                 state["budget_ratio"] = float(payload["budget_ratio"])
             if verdict == "pass":
                 state["current_phase"] = "passed"
-            elif verdict == "fail":
+            elif verdict in {"fail", "partial", "unverified_only"}:
                 state["current_phase"] = (
                     "stop_loss_escalated"
                     if state["current_round"] >= state["max_rounds"]

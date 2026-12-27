@@ -380,6 +380,7 @@ class WorkerOrchestrator:
         self._thread_specs: dict[str, AcceptanceSpec] = {}
         self._thread_verification_rounds: dict[str, int] = {}
         self._thread_extra_rounds: dict[str, int] = {}
+        self._thread_last_verdicts: dict[str, str] = {}
         self._thread_escalation_drafts: dict[str, dict[str, Any]] = {}
         self._worker_vault_baselines: dict[str, str] = {}
         self._hydrated_threads: set[str] = set()
@@ -1671,6 +1672,15 @@ class WorkerOrchestrator:
                         rnd = int(payload.get("round", 0) or 0)
                         if rnd > max_round:
                             max_round = rnd
+                        if ev_type == VERIFICATION_EVENT_ROUND_COMPLETED:
+                            raw_verdict = payload.get("verdict")
+                            if isinstance(raw_verdict, str) and raw_verdict in {
+                                "pass",
+                                "fail",
+                                "partial",
+                                "unverified_only",
+                            }:
+                                self._thread_last_verdicts[thread_id] = raw_verdict
                     elif ev_type == VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED:
                         extra_total += int(payload.get("extra_rounds", 0) or 0)
                     elif ev_type == "hermes.worker_vault_baseline":
@@ -2029,16 +2039,19 @@ class WorkerOrchestrator:
             max_allowed = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
             if used_rounds >= max_allowed:
                 existing_draft = self._thread_escalation_drafts.get(thread_id)
+                last_verdict = self._thread_last_verdicts.get(thread_id, "fail")
+                blocked_verdict = last_verdict if last_verdict != "pass" else "fail"
                 return {
                     "blocked_by_stop_loss": True,
                     "stop_loss_triggered": True,
+                    "needs_rework": False,
                     "round_index": used_rounds,
                     "max_rounds": max_allowed,
-                    "verdict": "fail",
+                    "verdict": blocked_verdict,
                     "error": (
                         f"Independent verification stop-loss cap reached "
-                        f"({used_rounds}/{max_allowed} rounds). Escalate to Zeus/user "
-                        "before spending more verification budget."
+                        f"({used_rounds}/{max_allowed} rounds, last_verdict={blocked_verdict}). "
+                        "Escalate to Zeus/user before spending more verification budget."
                     ),
                     "escalation_draft": existing_draft,
                 }
@@ -2214,6 +2227,7 @@ class WorkerOrchestrator:
             verifier_model=resolved_model,
             unavailable_dep_names=unavail_names,
             artifacts_dir=artifacts_dir,
+            acceptance_spec=spec,
             deterministic_holdout_items=det_items,
             deterministic_holdout_findings=det_findings,
             deterministic_artifact_paths=det_artifacts,
@@ -2221,6 +2235,8 @@ class WorkerOrchestrator:
             budget_ratio=budget_ratio,
         )
         receipt_path = self.holdout_vault.save_receipt(receipt)
+        with self._lock:
+            self._thread_last_verdicts[thread_id] = receipt.verdict
 
         self._emit_event(
             run_id,
@@ -2236,8 +2252,15 @@ class WorkerOrchestrator:
                 "blocking_count": len(receipt.blocking_findings),
                 "advisory_count": len(receipt.advisory_findings),
                 "unverified_count": len(receipt.unverified_items),
+                "acceptance_total": receipt.acceptance_total,
+                "acceptance_passed": receipt.acceptance_passed,
+                "acceptance_failed": receipt.acceptance_failed,
+                "acceptance_unverified": receipt.acceptance_unverified,
                 "holdout_passed": receipt.holdout_passed,
+                "holdout_failed": receipt.holdout_failed,
                 "holdout_total": receipt.holdout_total,
+                "isolation_level": receipt.isolation_level,
+                "isolation_mode": receipt.isolation_mode,
                 "artifact_paths": list(receipt.artifact_paths),
                 "receipt_path": str(receipt_path),
                 "receipt_hash": receipt.content_hash,
@@ -2248,12 +2271,15 @@ class WorkerOrchestrator:
 
         stop_loss_triggered = False
         escalation_draft: dict[str, Any] | None = None
-        if receipt.verdict == "fail" and next_round >= max_allowed:
+        if receipt.verdict != "pass" and next_round >= max_allowed:
             stop_loss_triggered = True
             if self.active_worker_ids(thread_id=thread_id):
                 self.cancel_all_active(
                     thread_id=thread_id,
-                    reason="Independent verification 2-round stop-loss triggered",
+                    reason=(
+                        "Independent verification 2-round stop-loss triggered "
+                        f"(verdict={receipt.verdict})"
+                    ),
                 )
             escalation_draft = build_stop_loss_escalation_draft(
                 receipt,
@@ -2271,9 +2297,15 @@ class WorkerOrchestrator:
                     "thread_id": thread_id,
                     "round": next_round,
                     "max_rounds": max_allowed,
+                    "verdict": receipt.verdict,
                     "escalation_id": None,
+                    "receipt_path": str(receipt_path),
                     "receipt_hash": receipt.content_hash,
                     "blocking_summary": [f.title for f in receipt.blocking_findings[:5]],
+                    "unverified_summary": [
+                        f"{item.item_id}: {item.title}"
+                        for item in receipt.unverified_items[:10]
+                    ],
                     "artifact_paths": list(receipt.artifact_paths),
                 },
             )
@@ -2282,6 +2314,7 @@ class WorkerOrchestrator:
             "round_index": next_round,
             "max_rounds": max_allowed,
             "verdict": receipt.verdict,
+            "needs_rework": receipt.verdict != "pass" and not stop_loss_triggered,
             "receipt": receipt.model_dump(mode="json"),
             "receipt_path": str(receipt_path),
             "warnings": warnings,

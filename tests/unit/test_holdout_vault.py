@@ -192,3 +192,70 @@ def test_cli_verify_init_status_and_approve_holdout(tmp_path: Path) -> None:
     status_data = json.loads(res_status.output)
     assert status_data["active_holdout_count"] == 1
     assert status_data["pending_proposals"] == []
+
+
+def test_specs_json_tampering_detected_by_manifest_integrity(tmp_path: Path) -> None:
+    from olympus.core.verification_contracts import AcceptanceCriterion, AcceptanceSpec
+
+    olympus_home = tmp_path / "olympus_home"
+    vault = HoldoutVault("spec-guard-app", olympus_home=olympus_home)
+    vault.ensure_layout()
+
+    spec = AcceptanceSpec(
+        project_slug="spec-guard-app",
+        task_summary="Protect frozen acceptance criteria",
+        risk_tier="full",
+        criteria=[
+            AcceptanceCriterion(
+                criterion_id="crit-1",
+                title="Coupon single-use",
+                description="Redeeming twice must fail.",
+                must_verify=True,
+            )
+        ],
+    )
+    spec_path = vault.save_acceptance_spec(spec)
+    assert spec_path.is_file()
+
+    # Baseline manifest includes specs/*.json and passes pre-flight + post-turn checks.
+    manifest = vault.load_manifest()
+    assert manifest is not None
+    assert spec_path.name in manifest.spec_hashes
+    expected_hash = vault.snapshot_integrity_hash()
+    ok, _ = vault.verify_integrity(expected_hash)
+    assert ok is True
+
+    # 1. Tamper with criterion content inside specs/*.json -> immediately detected!
+    original_text = spec_path.read_text(encoding="utf-8")
+    tampered_data = json.loads(original_text)
+    tampered_data["criteria"][0]["must_verify"] = False
+    spec_path.write_text(json.dumps(tampered_data, indent=2), encoding="utf-8")
+
+    intact, detail = vault.verify_integrity(expected_hash)
+    assert intact is False
+    assert "mismatch" in detail.lower() or "tamper" in detail.lower()
+    with pytest.raises(HoldoutIntegrityError):
+        vault.snapshot_integrity_hash()
+
+    # 2. Restore original, then tamper with non-hashed metadata field (frozen_by) -> still caught!
+    spec_path.write_text(original_text, encoding="utf-8")
+    assert vault.verify_integrity(expected_hash)[0] is True
+    meta_tampered = json.loads(original_text)
+    meta_tampered["frozen_by"] = "hermes_low_risk_auto"
+    spec_path.write_text(json.dumps(meta_tampered, indent=2), encoding="utf-8")
+    intact_meta, detail_meta = vault.verify_integrity(expected_hash)
+    assert intact_meta is False
+    assert "tamper" in detail_meta.lower()
+
+    # 3. Restore original, then drop an unexpected file inside specs/ -> caught!
+    spec_path.write_text(original_text, encoding="utf-8")
+    rogue = vault.specs_dir / "rogue.txt"
+    rogue.write_text("injected", encoding="utf-8")
+    intact_rogue, _ = vault.verify_integrity(expected_hash)
+    assert intact_rogue is False
+    rogue.unlink()
+
+    # 4. Deleting specs/*.json during execution -> caught!
+    spec_path.unlink()
+    intact_del, _ = vault.verify_integrity(expected_hash)
+    assert intact_del is False

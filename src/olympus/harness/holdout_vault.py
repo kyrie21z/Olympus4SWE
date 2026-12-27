@@ -7,6 +7,7 @@ holdout regression cases.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -282,6 +283,10 @@ class HoldoutVault:
         case_hashes: dict[str, str] = {}
         if self.cases_dir.is_dir():
             for path in sorted(self.cases_dir.iterdir()):
+                if path.is_symlink():
+                    raise HoldoutIntegrityError(
+                        f"Unexpected symlink inside holdout cases directory: {path.name!r}"
+                    )
                 if not path.is_file():
                     continue
                 if path.suffix.lower() == ".yaml":
@@ -297,6 +302,36 @@ class HoldoutVault:
                     )
                     case_hashes[f"__unexpected__:{path.name}"] = raw_hash
 
+        spec_hashes: dict[str, str] = {}
+        if self.specs_dir.is_dir():
+            for path in sorted(self.specs_dir.iterdir()):
+                if path.is_symlink():
+                    raise HoldoutIntegrityError(
+                        f"Unexpected symlink inside specs directory: {path.name!r}"
+                    )
+                if not path.is_file():
+                    continue
+                if path.suffix.lower() == ".json":
+                    raw_bytes = path.read_bytes()
+                    spec = AcceptanceSpec.model_validate_json(raw_bytes.decode("utf-8"))
+                    spec_hex = spec.content_hash.split(":", 1)[-1]
+                    if not spec_hex.startswith(path.stem):
+                        raise HoldoutIntegrityError(
+                            f"Frozen AcceptanceSpec filename/hash mismatch: "
+                            f"{path.name!r} vs content_hash={spec.content_hash!r}"
+                        )
+                    spec_hashes[path.name] = content_hash(
+                        {
+                            "content_hash": spec.content_hash,
+                            "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                        }
+                    )
+                else:
+                    raw_hash = content_hash(
+                        {"unexpected_file": path.name, "bytes": path.read_bytes().hex()}
+                    )
+                    spec_hashes[f"__unexpected__:{path.name}"] = raw_hash
+
         card = self.load_launch_card()
         card_hash = card.content_hash if card is not None else ""
         if version is None:
@@ -306,6 +341,7 @@ class HoldoutVault:
             project_slug=self.project_slug,
             version=version,
             case_hashes=case_hashes,
+            spec_hashes=spec_hashes,
             launch_card_hash=card_hash,
         )
 
@@ -369,6 +405,7 @@ class HoldoutVault:
             path,
             json.dumps(spec.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
         )
+        self._refresh_manifest()
         return path
 
     def load_acceptance_spec(self, spec_hash: str) -> AcceptanceSpec | None:

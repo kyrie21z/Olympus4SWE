@@ -311,7 +311,7 @@ def test_hermes_phase_b_full_loop_stop_loss_unlock_and_projection(tmp_path: Path
     assert r3_blocked["blocked_by_stop_loss"] is True
     assert verifier_calls["count"] == 2  # Did not spend a 3rd verifier LLM call!
 
-    # 7. Human unlocks 1 extra round -> Round 3 passes with honest unverified WeChat Pay.
+    # 7. Human unlocks 1 extra round -> Round 3 has unverified WeChat Pay -> partial (not pass).
     orch.unlock_extra_verification_round(thread_id, extra_rounds=1)
     r3 = orch.run_independent_verification(
         thread_id,
@@ -319,7 +319,9 @@ def test_hermes_phase_b_full_loop_stop_loss_unlock_and_projection(tmp_path: Path
         acceptance_spec_hash=spec_hash,
     )
     assert r3["round_index"] == 3
-    assert r3["verdict"] == "pass"
+    assert r3["verdict"] == "partial"
+    assert r3["stop_loss_triggered"] is True
+    assert r3["receipt"]["acceptance_unverified"] >= 1
     assert "wechat_pay" in r3["receipt"]["unverified_dependencies"]
     assert Path(r3["receipt_path"]).is_file()
     assert Path(r3["receipt_path"]).name == "round_3.json"
@@ -354,7 +356,7 @@ def test_hermes_phase_b_full_loop_stop_loss_unlock_and_projection(tmp_path: Path
     assert proj.spec_hash == spec_hash
     assert proj.fast_check_passed is True
     assert proj.current_round == 3
-    assert proj.verdict == "pass"
+    assert proj.verdict == "partial"
     assert proj.holdout_passed == 1
     assert proj.holdout_total == 1
     assert proj.latest_receipt_hash == r3["receipt"]["content_hash"]
@@ -620,4 +622,130 @@ def test_pre_verification_symlink_gate_and_fail_closed_spawn_leaves_no_leak(
     with pytest.raises(WorkerGuardrailError, match="symlink"):
         orch.run_independent_verification(tid, worker_id=w.worker_id)
     assert verifier_ran["count"] == 0
+    orch.shutdown()
+
+
+def test_two_round_stop_loss_covers_unverified_only_and_partial_verdicts(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "repo_stoploss_unverified")
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "store.db")
+
+    calls = {"n": 0}
+
+    def _verifier_handler(req: DriverTurnRequest) -> TurnOutcome:
+        calls["n"] += 1
+        art_dir = req.trace_path.parent
+        shot = art_dir / f"shot_{calls['n']}.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nshot")
+        if calls["n"] == 1:
+            # Round 1: zero passed items -> unverified_only
+            payload = {
+                "summary": "Round 1: could not run any live checks.",
+                "items": [
+                    {
+                        "item_id": "crit-1",
+                        "source": "acceptance_spec",
+                        "title": "Render homepage",
+                        "status": "unverified",
+                        "unverified_reason": "Playwright browser missing",
+                    }
+                ],
+                "findings": [],
+                "artifact_paths": [str(shot.resolve())],
+            }
+        else:
+            # Round 2: 1 passed + 1 unverified -> partial (still non-pass!)
+            payload = {
+                "summary": "Round 2: homepage passed but checkout unverified.",
+                "items": [
+                    {
+                        "item_id": "crit-1",
+                        "source": "acceptance_spec",
+                        "title": "Render homepage",
+                        "status": "passed",
+                        "evidence_ref": str(shot.resolve()),
+                    },
+                    {
+                        "item_id": "crit-2",
+                        "source": "acceptance_spec",
+                        "title": "Checkout payment",
+                        "status": "unverified",
+                        "unverified_reason": "No test payment gateway",
+                    },
+                ],
+                "findings": [],
+                "artifact_paths": [str(shot.resolve())],
+            }
+        return TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content=f"```json\n{json.dumps(payload)}\n```",
+            steps_taken=1,
+            total_input_tokens=40,
+            total_output_tokens=30,
+            driver_name="verifier_ext",
+        )
+
+    verifier_driver = _RecordingDriver("verifier_ext", _verifier_handler)
+    builder_driver = _RecordingDriver("builder_ext", lambda req: TurnOutcome(
+        completed=True, stop_reason="end_turn", final_content="ok", steps_taken=1,
+        driver_name="builder_ext",
+    ))
+    registry = DriverRegistry(
+        factories={
+            "builder_ext": lambda: builder_driver,
+            "verifier_ext": lambda: verifier_driver,
+        }
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="builder_ext",
+            worker_driver="builder_ext",
+            reviewer_driver="verifier_ext",
+        ),
+        driver_registry=registry,
+        project_slug="unverified-stoploss",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    tid = "thread-unverified-sl"
+
+    # Round 1: unverified_only -> rework required, not yet at stop-loss cap.
+    r1 = orch.run_independent_verification(tid)
+    assert r1["round_index"] == 1
+    assert r1["verdict"] == "unverified_only"
+    assert r1["needs_rework"] is True
+    assert r1["stop_loss_triggered"] is False
+
+    # Round 2: partial (non-pass) at max_rounds=2 -> MUST trigger 2-round stop-loss escalation!
+    r2 = orch.run_independent_verification(tid)
+    assert r2["round_index"] == 2
+    assert r2["verdict"] == "partial"
+    assert r2["needs_rework"] is False
+    assert r2["stop_loss_triggered"] is True
+    assert r2["escalation_draft"] is not None
+    assert r2["escalation_draft"]["pause_kind"] == "verification_stop_loss"
+    assert any("crit-2" in ev for ev in r2["escalation_draft"]["hermes_evidence"])
+    assert any("round_2.json" in ev for ev in r2["escalation_draft"]["hermes_evidence"])
+
+    # Round 3 is blocked by stop-loss without spending another verifier LLM call.
+    r3 = orch.run_independent_verification(tid)
+    assert r3["blocked_by_stop_loss"] is True
+    assert r3["verdict"] == "partial"
+    assert calls["n"] == 2
+
+    # Event projection also reflects stop_loss_escalated.
+    run_id = orch._ensure_backing_run(tid)
+    proj = project_verification_summary(
+        [{"event_type": e.event_type, "payload": e.payload} for e in store.list_events(run_id)]
+    )
+    assert proj.current_phase == "stop_loss_escalated"
+    assert proj.stop_loss_triggered is True
+    assert proj.verdict == "partial"
+    assert proj.acceptance_total == 2
+    assert proj.acceptance_passed == 1
+    assert proj.acceptance_unverified == 1
     orch.shutdown()

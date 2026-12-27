@@ -10329,6 +10329,430 @@
         "title": "UpsertNyxLessonRequest",
         "type": "object"
       },
+      "VerificationArtifactItem": {
+        "additionalProperties": false,
+        "description": "One allowlisted, safely addressable artifact inside a project's verification tree.",
+        "properties": {
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "is_image": {
+            "default": false,
+            "title": "Is Image",
+            "type": "boolean"
+          },
+          "media_type": {
+            "title": "Media Type",
+            "type": "string"
+          },
+          "relpath": {
+            "title": "Relpath",
+            "type": "string"
+          },
+          "size_bytes": {
+            "minimum": 0.0,
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "relpath",
+          "filename",
+          "url",
+          "media_type",
+          "size_bytes"
+        ],
+        "title": "VerificationArtifactItem",
+        "type": "object"
+      },
+      "VerificationFindingSummary": {
+        "additionalProperties": false,
+        "description": "One red (blocking) or yellow (advisory) verification finding.",
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "evidence_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Url"
+          },
+          "finding_id": {
+            "title": "Finding Id",
+            "type": "string"
+          },
+          "remediation_hint": {
+            "default": "",
+            "title": "Remediation Hint",
+            "type": "string"
+          },
+          "repro_steps": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Repro Steps",
+            "type": "array"
+          },
+          "severity": {
+            "enum": [
+              "blocking",
+              "advisory"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "finding_id",
+          "severity",
+          "title",
+          "description"
+        ],
+        "title": "VerificationFindingSummary",
+        "type": "object"
+      },
+      "VerificationReceiptItemSummary": {
+        "additionalProperties": false,
+        "description": "One acceptance/holdout/pilot item inside an L0/L1 verification receipt card.",
+        "properties": {
+          "evidence_summary": {
+            "default": "",
+            "title": "Evidence Summary",
+            "type": "string"
+          },
+          "evidence_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Url"
+          },
+          "external_dep_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Dep Name"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "acceptance_spec",
+              "holdout",
+              "exploratory"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "unverified",
+              "skipped"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "unverified_reason": {
+            "default": "",
+            "title": "Unverified Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "source",
+          "title",
+          "status"
+        ],
+        "title": "VerificationReceiptItemSummary",
+        "type": "object"
+      },
+      "VerificationReceiptView": {
+        "additionalProperties": false,
+        "description": "Structured L0/L1 verification evidence bundle summary for one round.",
+        "properties": {
+          "acceptance_failed": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Acceptance Failed",
+            "type": "integer"
+          },
+          "acceptance_passed": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Acceptance Passed",
+            "type": "integer"
+          },
+          "acceptance_total": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Acceptance Total",
+            "type": "integer"
+          },
+          "acceptance_unverified": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Acceptance Unverified",
+            "type": "integer"
+          },
+          "advisory_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Advisory Count",
+            "type": "integer"
+          },
+          "advisory_findings": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationFindingSummary"
+            },
+            "title": "Advisory Findings",
+            "type": "array"
+          },
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationArtifactItem"
+            },
+            "title": "Artifacts",
+            "type": "array"
+          },
+          "blocking_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Blocking Count",
+            "type": "integer"
+          },
+          "blocking_findings": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationFindingSummary"
+            },
+            "title": "Blocking Findings",
+            "type": "array"
+          },
+          "budget_ratio": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Budget Ratio"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "duration_ms": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "holdout_failed": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Holdout Failed",
+            "type": "integer"
+          },
+          "holdout_manifest_sha256": {
+            "default": "",
+            "title": "Holdout Manifest Sha256",
+            "type": "string"
+          },
+          "holdout_passed": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Holdout Passed",
+            "type": "integer"
+          },
+          "holdout_total": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Holdout Total",
+            "type": "integer"
+          },
+          "isolation_mode": {
+            "enum": [
+              "os_bwrap",
+              "policy_plus_integrity"
+            ],
+            "title": "Isolation Mode",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationReceiptItemSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "max_rounds": {
+            "minimum": 1.0,
+            "title": "Max Rounds",
+            "type": "integer"
+          },
+          "project_slug": {
+            "title": "Project Slug",
+            "type": "string"
+          },
+          "receipt_id": {
+            "title": "Receipt Id",
+            "type": "string"
+          },
+          "receipt_sha256": {
+            "title": "Receipt Sha256",
+            "type": "string"
+          },
+          "risk_tier": {
+            "enum": [
+              "light",
+              "standard",
+              "full"
+            ],
+            "title": "Risk Tier",
+            "type": "string"
+          },
+          "round_index": {
+            "minimum": 1.0,
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "screenshots": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationArtifactItem"
+            },
+            "title": "Screenshots",
+            "type": "array"
+          },
+          "spec_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spec Sha256"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "unverified_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Unverified Count",
+            "type": "integer"
+          },
+          "unverified_dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unverified Dependencies",
+            "type": "array"
+          },
+          "verdict": {
+            "enum": [
+              "pass",
+              "fail",
+              "partial",
+              "unverified_only"
+            ],
+            "title": "Verdict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "run_id",
+          "project_slug",
+          "round_index",
+          "max_rounds",
+          "risk_tier",
+          "verdict",
+          "isolation_mode",
+          "receipt_sha256",
+          "created_at"
+        ],
+        "title": "VerificationReceiptView",
+        "type": "object"
+      },
+      "VerificationReceiptsResponse": {
+        "additionalProperties": false,
+        "description": "Reverse-chronological list of verification receipts for one project.",
+        "properties": {
+          "ok": {
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "project_slug": {
+            "title": "Project Slug",
+            "type": "string"
+          },
+          "receipts": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationReceiptView"
+            },
+            "title": "Receipts",
+            "type": "array"
+          },
+          "total": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_slug"
+        ],
+        "title": "VerificationReceiptsResponse",
+        "type": "object"
+      },
       "WaterfallTurn": {
         "additionalProperties": false,
         "properties": {
@@ -13318,6 +13742,174 @@
           }
         },
         "summary": "Update Model Defaults"
+      }
+    },
+    "/api/projects/{slug}/verification-artifacts/{artifact_relpath}": {
+      "get": {
+        "operationId": "get_project_verification_artifact_api_projects__slug__verification_artifacts__artifact_relpath__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "artifact_relpath",
+            "required": true,
+            "schema": {
+              "title": "Artifact Relpath",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Allowlisted read-only verification artifact"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Content Too Large"
+          }
+        },
+        "summary": "Get Project Verification Artifact"
+      }
+    },
+    "/api/projects/{slug}/verification-receipts": {
+      "get": {
+        "operationId": "list_project_verification_receipts_api_projects__slug__verification_receipts_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "run_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Run Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerificationReceiptsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          }
+        },
+        "summary": "List Project Verification Receipts"
       }
     },
     "/api/providers": {

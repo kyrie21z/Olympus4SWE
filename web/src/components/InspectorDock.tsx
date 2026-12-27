@@ -1,3 +1,4 @@
+import { ArrowUpRight, ChevronRight } from "lucide-react";
 import { VerificationBadge } from "./BrowserEvidence";
 import { useEffect, useState, type ReactNode } from "react";
 
@@ -6,6 +7,7 @@ import { deliveryLogUrl, fetchProductArtifactText, productArtifactUrl } from "..
 import { useT } from "../i18n";
 import { localized } from "../i18n/localized";
 import { tr } from "../i18n/translate";
+import { formatInspectorEvent, summarizeWorkflowNode } from "../lib/inspectorFormat";
 import {
   DELIVERY_STATUS,
   localizeError,
@@ -64,15 +66,22 @@ function Tabs({ workbench, active }: { workbench: Workbench; active: Tab }) {
 
 function EventRows({ events }: { events: RunProjection["events"] }) {
   return (
-    <>
-      {events.map((event) => (
-        <div className="event-row" key={event.event_seq}>
-          <span>{`#${event.event_seq}`}</span>
-          <span className="event-type">{event.event_type}</span>
-          <span className="event-payload">{`${event.actor} · r${event.state_revision}`}</span>
-        </div>
-      ))}
-    </>
+    <div className="inspector-event-list">
+      {events.map((event) => {
+        const formatted = formatInspectorEvent(event, tr, NODE_LABELS);
+        return (
+          <details className="inspector-event-item" key={event.event_seq}>
+            <summary className="inspector-event-summary" title={formatted.headline}>
+              <span className="inspector-event-seq">{`#${formatted.seq}`}</span>
+              <span className="inspector-event-dot" data-tone={formatted.tone} aria-hidden="true" />
+              <span className="inspector-event-label">{formatted.headline}</span>
+              <ChevronRight size={13} className="inspector-event-chevron" aria-hidden="true" />
+            </summary>
+            <pre className="inspector-event-json">{JSON.stringify(formatted.raw, null, 2)}</pre>
+          </details>
+        );
+      })}
+    </div>
   );
 }
 
@@ -303,7 +312,7 @@ function taskDock(workbench: Workbench, state: WorkbenchState, projection: RunPr
   };
 }
 
-function workflowDock(projection: RunProjection, name: string): DockContent {
+function workflowDock(workbench: Workbench, projection: RunProjection, name: string): DockContent {
   const workflow = projection.workflow;
   const graph = workflow.graph || { nodes: [], edges: [] };
   const node = (graph.nodes || []).find((item) => item.name === name);
@@ -321,15 +330,25 @@ function workflowDock(projection: RunProjection, name: string): DockContent {
     )
     .slice(-16)
     .reverse();
+  const summary = summarizeWorkflowNode(projection, name, events, tr, NODE_LABELS);
+  const openArtifact = () => {
+    if (!summary.artifactAction) return;
+    workbench.setView(summary.artifactAction.view);
+    const targetId = summary.artifactAction.targetId;
+    if (targetId) {
+      window.setTimeout(() => {
+        document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 60);
+    }
+  };
   return {
     title: `${NODE_LABELS[name] || name} · ${name}`,
     stages: (
       <>
         <Badge variant={meta.variant}>{`${meta.glyph} ${meta.label}`}</Badge>
-        <Badge>{tr("类型 {kind}", { kind: node?.kind || "node" })}</Badge>
-        {node?.routed ? <Badge variant="warn">{tr("路由分叉")}</Badge> : <Badge>{tr("直连节点")}</Badge>}
-        <Badge>{tr("最大访问 {count}", { count: node?.max_visits || 1 })}</Badge>
-        {node?.on_error ? <Badge variant="bad">{tr("失败 → {target}", { target: node.on_error })}</Badge> : null}
+        {summary.metaChips.map((chip) => (
+          <Badge key={chip}>{chip}</Badge>
+        ))}
       </>
     ),
     body: (
@@ -337,24 +356,51 @@ function workflowDock(projection: RunProjection, name: string): DockContent {
         {workflow.failed_node === name && workflow.last_error ? (
           <Notice level="bad">{localizeError(workflow.last_error)}</Notice>
         ) : null}
-        <Card title={tr("节点定义")}>
-          <KeyValues>
-            <Row label={tr("节点状态")} mono>
-              {status}
-            </Row>
-            <Row label={tr("入边")} mono>
-              {incoming.map((edge) => edge.source).join(", ") || tr("（起始节点）")}
-            </Row>
-            <Row label={tr("出边")} mono>
-              {outgoing.map((edge) => `${edge.target}${edge.conditional ? tr("（条件）") : ""}`).join(", ") || tr("（终点）")}
-            </Row>
-          </KeyValues>
-        </Card>
-        <Card title={tr("节点事件")}>
+
+        <section className="inspector-summary-card" data-inspector-summary="true">
+          <p className="inspector-summary-text">{summary.headline}</p>
+          {summary.artifactAction ? (
+            <div className="inspector-summary-actions">
+              <button
+                type="button"
+                className="btn btn-primary inspector-artifact-btn"
+                onClick={openArtifact}
+              >
+                <span>{summary.artifactAction.label}</span>
+                <ArrowUpRight size={14} aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
+        </section>
+
+        <Card title={tr("节点动态")}>
           <div className="event-log scroller">
-            {events.length ? <EventRows events={events} /> : <p className="view-note">{tr("该节点暂无事件")}</p>}
+            {events.length ? <EventRows events={events} /> : <p className="view-note">{tr("该节点暂无动态")}</p>}
           </div>
         </Card>
+
+        <details className="inspector-debug-details" data-inspector-debug="true">
+          <summary>{tr("底层图定义与原始事件")}</summary>
+          <div className="inspector-debug-body">
+            <div className="inspector-debug-badges">
+              <Badge>{tr("类型 {kind}", { kind: node?.kind || "node" })}</Badge>
+              {node?.routed ? <Badge variant="warn">{tr("路由分叉")}</Badge> : <Badge>{tr("直连节点")}</Badge>}
+              <Badge>{tr("最大访问 {count}", { count: node?.max_visits || 1 })}</Badge>
+              {node?.on_error ? <Badge variant="bad">{tr("失败 → {target}", { target: node.on_error })}</Badge> : null}
+            </div>
+            <KeyValues>
+              <Row label={tr("节点状态")} mono>
+                {status}
+              </Row>
+              <Row label={tr("入边")} mono>
+                {incoming.map((edge) => edge.source).join(", ") || tr("（起始节点）")}
+              </Row>
+              <Row label={tr("出边")} mono>
+                {outgoing.map((edge) => `${edge.target}${edge.conditional ? tr("（条件）") : ""}`).join(", ") || tr("（终点）")}
+              </Row>
+            </KeyValues>
+          </div>
+        </details>
       </>
     ),
   };
@@ -636,12 +682,12 @@ function dockContent(workbench: Workbench, state: WorkbenchState): DockContent {
   const selection = state.deliveryEvidence;
   const row = selection && review ? review.criteria[selection.index] : undefined;
   if (selection && review && row?.evidence) return deliveryDock(projection, review, row);
-  if (state.workflowNode) return workflowDock(projection, state.workflowNode);
+  if (state.workflowNode) return workflowDock(workbench, projection, state.workflowNode);
   const task = workbench.currentTask();
   if (task) return taskDock(workbench, state, projection, task);
   const workflow = projection.workflow;
   const focusNode = workflow.failed_node || workflow.current_node || workflow.graph?.nodes?.[0]?.name;
-  if (focusNode) return workflowDock(projection, focusNode);
+  if (focusNode) return workflowDock(workbench, projection, focusNode);
   return {
     title: tr("节点执行详情"),
     stages: null,

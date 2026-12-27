@@ -122,10 +122,61 @@ export const EN: Record<string, string> = {
   "计划未配置此条件的命令": "No command in the plan for this criterion",
   "无法从绑定的需求定位条件": "Criterion unavailable in the bound requirements",
   "要求修订": "Request revision",
+  "提修改意见": "Request changes",
   "等待需求融合完成…": "Waiting for re-synthesis to finish…",
+  "多维评审完成后可批准": "Approval unlocks after multi-perspective review",
   "描述需要修订的需求、边界或验收标准…":
     "Describe the requirements, boundaries or acceptance criteria that need revision…",
   "提交修订意见": "Submit revision feedback",
+
+  // ── Editorial GoalSpec review & guidance ───────────────────────────────
+  "审阅需求规格": "Reviewing requirements",
+  "正在融合澄清并生成新版本": "Folding clarifications into a new version",
+  "等待多维评审完成": "Waiting for multi-perspective review",
+  "有 {count} 项未决阻断项待拍板": "{count} blocking decisions remaining",
+  "无阻断项，可批准进入下一步": "No blockers — ready to approve",
+  "批准后将冻结规格并结束本阶段，随后可随时转入设计或交由 Hermes 实现":
+    "Approving freezes this spec and concludes this stage; you can proceed to design or hand off to Hermes anytime.",
+  "批准后将冻结规格并进入白盒架构设计，生成任务计划后停下供确认":
+    "Approving freezes this spec, starts white-box design, and pauses after generating the task plan.",
+  "批准后将冻结规格并生成任务计划，完成后停下供确认":
+    "Approving freezes this spec, generates the task plan, and pauses for your confirmation.",
+  "批准后将冻结规格并进入白盒架构设计，随后交由 Hermes 编排实现":
+    "Approving freezes this spec, starts white-box design, and hands off to Hermes for implementation.",
+  "批准后将冻结规格并直接拆解任务，交由 Hermes 编排实现":
+    "Approving freezes this spec, decomposes tasks directly, and hands off to Hermes for implementation.",
+  "批准后将冻结规格并推进工作流下一步":
+    "Approving freezes this spec and advances to the next workflow step.",
+  "核心目标": "Core goal",
+  "目标": "Goal",
+  "待拍板 ({count})": "Decisions ({count})",
+  "假设": "Assumptions",
+  "需求 ({count})": "Requirements ({count})",
+  "排除项 ({count})": "Out of scope ({count})",
+  "排除项": "Out of scope",
+  "待拍板与高影响假设": "Pending decisions & high-impact assumptions",
+  "规格假设": "Spec assumptions",
+  "{count} 项需要重点留意": "{count} items need your attention",
+  "{count} 项未决阻断项": "{count} unresolved blockers",
+  "定位到拍板处": "Jump to decisions",
+  "去拍板": "Decide",
+  "假设 {index}": "Assumption {index}",
+  "常规假设 {index}": "Routine assumption {index}",
+  "展开其余 {count} 条常规假设": "Show {count} routine assumptions",
+  "需求与验收 ({count})": "Requirements & acceptance ({count})",
+  "每项需求已与自身验收条件合并，按需展开细则":
+    "Each requirement is paired with its acceptance criteria — expand as needed.",
+  "{count} 条验收": "{count} criteria",
+  "展开全部": "Show all",
+  "收起验收": "Collapse",
+  "条件 {index}": "Criterion {index}",
+  "排除项 · 本期不做 ({count})": "Out of scope ({count})",
+  "排除项 · 本期不做": "Out of scope",
+  "排除项 {index}": "Exclusion {index}",
+  "规格目录导航": "GoalSpec section navigation",
+  "去处理 {count} 项待拍板": "Resolve {count} blockers",
+  "仍要批准": "Approve anyway",
+  "批准规格 · 进入下一步": "Approve spec · Next step",
 
   // ── HITL banner ────────────────────────────────────────────────────────
   "正在加载编排状态…": "Loading orchestration state…",

@@ -1,9 +1,13 @@
+import { ChevronDown, ChevronUp } from "lucide-react";
+import { useState } from "react";
+
 import type { DesignSpec, GoalSpec, RunProjection } from "../api/types";
 import type { Workbench } from "../state/workbench";
 import { RequirementComparison } from "./RequirementComparison";
 import { useT } from "../i18n";
 import { localized } from "../i18n/localized";
 import { formatSchemaFields } from "../lib/designStructure";
+import { splitRequirementText } from "../lib/goalSpecGuide";
 import { unresolvedAmbiguities } from "../lib/labels";
 import { DesignArchitecture } from "./DesignArchitecture";
 import { RequirementQuality } from "./RequirementQuality";
@@ -142,43 +146,105 @@ export function DesignStructure({ design }: { design: DesignSpec }) {
   );
 }
 
-function RequirementList({ spec }: { spec: GoalSpec }) {
+function RequirementCardItem({ req }: { req: GoalSpec["requirements"][number] }) {
   const t = useT();
+  const { title, detail } = splitRequirementText(req.description || "");
+  const ears = req.ears_criteria || [];
+  const criteria = req.acceptance_criteria || [];
+  const lines = ears.length
+    ? ears.map((criterion) =>
+        criterion.condition ? `${criterion.condition} → ${criterion.outcome}` : criterion.outcome,
+      )
+    : criteria;
+  const collapsible = lines.length > 1;
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <article className="goalspec-req-card spec-requirement" data-req-id={req.id}>
+      <div className="goalspec-req-head spec-requirement-head">
+        <div className="goalspec-req-heading">
+          <Badge>{req.id}</Badge>
+          {title ? <strong className="goalspec-req-title">{title}</strong> : null}
+        </div>
+      </div>
+      {detail ? <p className="goalspec-req-desc">{detail}</p> : null}
+      {lines.length ? (
+        <div className="goalspec-criteria-box" data-expanded={expanded || !collapsible ? "true" : "false"}>
+          {collapsible && !expanded ? (
+            <div className="goalspec-criteria-preview">
+              <span className="goalspec-criteria-count">
+                {t("{count} 条验收", { count: lines.length })}
+              </span>
+              <span className="goalspec-criteria-snippet">{lines[0]}</span>
+              <button
+                type="button"
+                className="goalspec-criteria-toggle"
+                aria-expanded="false"
+                onClick={() => setExpanded(true)}
+              >
+                <span>{t("展开全部")}</span>
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
+            </div>
+          ) : (
+            <>
+              {collapsible ? (
+                <div className="goalspec-criteria-bar">
+                  <span className="goalspec-criteria-count">
+                    {t("{count} 条验收", { count: lines.length })}
+                  </span>
+                  <button
+                    type="button"
+                    className="goalspec-criteria-toggle"
+                    aria-expanded="true"
+                    onClick={() => setExpanded(false)}
+                  >
+                    <span>{t("收起验收")}</span>
+                    <ChevronUp size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              ) : null}
+              <ul className="goalspec-criteria-list spec-list">
+                {lines.map((line, index) => (
+                  <li className="goalspec-criterion-row" key={index}>
+                    <span className="goalspec-criterion-index">{`${index + 1}.`}</span>
+                    <span className="goalspec-criterion-text">{line}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      ) : (
+        <p className="goalspec-empty-note">{t("（未声明验收标准）")}</p>
+      )}
+    </article>
+  );
+}
+
+function RequirementList({ spec }: { spec: GoalSpec }) {
   return (
     <>
-      {(spec.requirements || []).map((req) => {
-        const ears = req.ears_criteria || [];
-        const criteria = req.acceptance_criteria || [];
-        return (
-          <article className="spec-requirement" key={req.id}>
-            <div className="spec-requirement-head">
-              <Badge>{req.id}</Badge>
-              <span>{req.description}</span>
-            </div>
-            <ul className="spec-list">
-              {ears.length
-                ? ears.map((criterion, index) => (
-                    <li key={criterion.id || index}>
-                      <span className="card-note">{criterion.pattern || ""}</span>{" "}
-                      {criterion.condition ? `${criterion.condition} → ${criterion.outcome}` : criterion.outcome}
-                    </li>
-                  ))
-                : criteria.length
-                  ? criteria.map((item, index) => <li key={index}>{item}</li>)
-                  : <li>{t("（未声明验收标准）")}</li>}
-            </ul>
-          </article>
-        );
-      })}
+      {(spec.requirements || []).map((req) => (
+        <RequirementCardItem req={req} key={req.id} />
+      ))}
     </>
   );
 }
 
-function ListOrNone({ items }: { items: string[] | undefined }) {
+function ListOrNone({ items, twoColumn = false }: { items: string[] | undefined; twoColumn?: boolean }) {
   const t = useT();
+  if (!(items || []).length) {
+    return <p className="goalspec-empty-note">{t("（无）")}</p>;
+  }
   return (
-    <ul className="spec-list">
-      {(items || []).length ? (items || []).map((item, index) => <li key={index}>{item}</li>) : <li>{t("（无）")}</li>}
+    <ul className={twoColumn ? "goalspec-oos-grid" : "spec-list"}>
+      {(items || []).map((item, index) => (
+        <li key={index} className={twoColumn ? "goalspec-oos-item" : undefined}>
+          {twoColumn ? <span className="goalspec-oos-dash" aria-hidden="true">—</span> : null}
+          <span className={twoColumn ? "goalspec-oos-text" : undefined}>{item}</span>
+        </li>
+      ))}
     </ul>
   );
 }
@@ -191,46 +257,71 @@ export function GoalSpecCard({ spec, projection, workbench }: {
   return (
     <Card
       title={t("GoalSpec · 需求冻结")}
-      note={t("目标与验收标准")}
+      note={`v${spec.version || 1} · ${String(spec.content_hash || "").slice(0, 12)}`}
       id="run-spec-detail"
     >
-      <KeyValues>
-        <Row label={t("目标")}>
-          {spec.goal} <Badge variant={projection.spec_approved ? "ok" : "warn"}>{spec.status || "draft"}</Badge>
-        </Row>
-        <Row label={t("交付形态")} mono>
-          {spec.deliverable_kind || t("（未声明）")}
-        </Row>
-        <Row label={t("可观察面")}>
-          {(spec.observable_surfaces || []).join(", ") || t("（未声明）")}
-        </Row>
-        <Row label={t("参与者")}>{(spec.actors || []).join(", ") || t("（未声明）")}</Row>
-        <Row label={t("指纹")} mono>
-          {`${String(spec.content_hash || "").slice(0, 16)}… · v${spec.version || 1}`}
-        </Row>
-      </KeyValues>
-      {blockers.length ? (
-        <Notice level="warn">
-          {t("仍有 {count} 个阻断歧义未回答，批准前需澄清或显式接受风险。", {
-            count: blockers.length,
-          })}
-        </Notice>
-      ) : null}
-      {!projection.approval_reviews?.approve_spec && <>
-        <RequirementComparison key={`${projection.run_id}:${spec.content_hash}`} run={projection} spec={spec} workbench={workbench} />
-        <RequirementQuality key={`quality:${projection.run_id}:${spec.content_hash}`} spec={spec} />
-      </>}
-      <Card title={t("需求与 EARS 验收")}>
-        <div className="spec-requirements">
-          <RequirementList spec={spec} />
-        </div>
-      </Card>
-      <Card title={t("范围外")}>
-        <ListOrNone items={spec.out_of_scope} />
-      </Card>
-      <Card title={t("约束")}>
-        <ListOrNone items={spec.constraints} />
-      </Card>
+      <div className="goalspec-editorial-inner goalspec-readonly-card">
+        <section className="goalspec-section goalspec-hero">
+          <div className="goalspec-section-head">
+            <span className="goalspec-kicker">{t("核心目标")}</span>
+            <Badge variant={projection.spec_approved ? "ok" : "warn"}>{spec.status || "draft"}</Badge>
+          </div>
+          <p className="goalspec-goal-lead">{spec.goal}</p>
+          <div className="goalspec-meta-row">
+            {spec.deliverable_kind ? (
+              <span className="goalspec-meta-chip">{`${t("交付形态")} · ${spec.deliverable_kind}`}</span>
+            ) : null}
+            {(spec.actors || []).length ? (
+              <span className="goalspec-meta-chip">{`${t("参与者")} · ${(spec.actors || []).join(", ")}`}</span>
+            ) : null}
+            {(spec.observable_surfaces || []).length ? (
+              <span className="goalspec-meta-chip">{`${t("可观察面")} · ${(spec.observable_surfaces || []).join(", ")}`}</span>
+            ) : null}
+          </div>
+        </section>
+
+        {blockers.length ? (
+          <Notice level="warn">
+            {t("仍有 {count} 个阻断歧义未回答，批准前需澄清或显式接受风险。", {
+              count: blockers.length,
+            })}
+          </Notice>
+        ) : null}
+
+        {!projection.approval_reviews?.approve_spec && (
+          <div className="goalspec-tools-strip">
+            <RequirementComparison key={`${projection.run_id}:${spec.content_hash}`} run={projection} spec={spec} workbench={workbench} />
+            <RequirementQuality key={`quality:${projection.run_id}:${spec.content_hash}`} spec={spec} />
+          </div>
+        )}
+
+        <section className="goalspec-section">
+          <div className="goalspec-section-head">
+            <span className="goalspec-kicker">
+              {t("需求与验收 ({count})", { count: (spec.requirements || []).length })}
+            </span>
+          </div>
+          <div className="goalspec-req-list spec-requirements">
+            <RequirementList spec={spec} />
+          </div>
+        </section>
+
+        <section className="goalspec-section goalspec-oos">
+          <div className="goalspec-section-head">
+            <span className="goalspec-kicker">{t("范围外")}</span>
+          </div>
+          <ListOrNone items={spec.out_of_scope} twoColumn />
+        </section>
+
+        {(spec.constraints || []).length ? (
+          <section className="goalspec-section">
+            <div className="goalspec-section-head">
+              <span className="goalspec-kicker">{t("约束")}</span>
+            </div>
+            <ListOrNone items={spec.constraints} />
+          </section>
+        ) : null}
+      </div>
     </Card>
   );
 }

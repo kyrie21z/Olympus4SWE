@@ -74,10 +74,11 @@ from olympus.harness.worktree import (
 from olympus.providers.base import LLMProvider
 from olympus.stages.common import default_artifacts_root
 from olympus.stages.craft import load_skill_pack
+from olympus.tools import aci as _aci
 from olympus.tools.aci import (
     WorkspacePolicy,
-    _has_world_writable_ancestor,
     remap_sandbox_pythonpath,
+    toolchain_env_overrides,
     trusted_system_bin_dirs,
 )
 
@@ -110,6 +111,15 @@ _FORBIDDEN_CMD_FLAGS: frozenset[str] = frozenset(
         "-p",
         "--eval",
         "--exec",
+        "--print",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--test-reporter-destination",
+        "--test-update-snapshots",
+        "--env-file",
+        "--env-file-if-exists",
         "--fix",
         "--fix-only",
         "--unsafe-fixes",
@@ -372,35 +382,61 @@ def _minimal_bwrap_mount_args(
             or host_resolved.is_relative_to(candidate)
         )
 
-    def _add_real_ro_dir(real_dir: Path) -> None:
+    def _add_real_ro_dir(real_dir: Path, *, allow_sys_prefix: bool = False) -> None:
         if not real_dir.exists() or real_dir.is_symlink():
             return
         if not _is_safe_ro_prefix(real_dir, cwd_resolved=cwd_resolved, metric_tmp=metric_tmp):
+            return
+        if any(real_dir == bad or real_dir.is_relative_to(bad) for bad in tmp_roots):
+            return
+        if host_resolved is not None:
+            if real_dir == host_resolved or host_resolved.is_relative_to(real_dir):
+                return
+            if not allow_sys_prefix and real_dir.is_relative_to(host_resolved):
+                return
+        in_system_dir = any(
+            real_dir == sys_d or real_dir.is_relative_to(sys_d) for sys_d in system_dirs
+        )
+        if (
+            not in_system_dir
+            and not allow_sys_prefix
+            and _aci._has_world_writable_ancestor(real_dir)
+        ):
             return
         if real_dir not in seen_dirs:
             seen_dirs.add(real_dir)
             ro_dirs.append(real_dir)
 
-    def _trace_dir(dir_path: Path) -> None:
+    def _trace_dir(dir_path: Path, *, allow_sys_prefix: bool = False) -> None:
         if not (dir_path.exists() or dir_path.is_symlink()):
             return
         final_dir, links, _hop_parents, tdirs = _resolve_posix_namei(dir_path)
         for link_p, target in links:
             symlinks.setdefault(link_p, target)
         traversed_dirs.update(tdirs)
-        _add_real_ro_dir(final_dir)
+        _add_real_ro_dir(final_dir, allow_sys_prefix=allow_sys_prefix)
 
-    def _trace_executable(exe_path: Path) -> None:
+    def _trace_executable(exe_path: Path, *, allow_sys_prefix: bool = False) -> None:
         if not (exe_path.exists() or exe_path.is_symlink()):
             return
         final_exe, links, hop_parents, tdirs = _resolve_posix_namei(exe_path)
+        if not allow_sys_prefix:
+            resolved_parent = final_exe.parent.resolve(strict=False)
+            if _is_blocked_toolchain_dir(resolved_parent):
+                return
+            in_sys = any(
+                resolved_parent == sys_d or resolved_parent.is_relative_to(sys_d)
+                for sys_d in system_dirs
+            )
+            if not in_sys and _aci._has_world_writable_ancestor(resolved_parent):
+                return
         for link_p, target in links:
             symlinks.setdefault(link_p, target)
         traversed_dirs.update(tdirs)
         for parent_dir in (*hop_parents, final_exe.parent):
-            _add_real_ro_dir(parent_dir)
+            _add_real_ro_dir(parent_dir, allow_sys_prefix=allow_sys_prefix)
             if parent_dir.name in {"bin", "Scripts", "shims"}:
-                _add_real_ro_dir(parent_dir.parent)
+                _add_real_ro_dir(parent_dir.parent, allow_sys_prefix=allow_sys_prefix)
 
     def _trace_trusted_bin_dir(bin_dir: Path) -> None:
         if not bin_dir.is_absolute() or not (bin_dir.exists() or bin_dir.is_symlink()):
@@ -414,8 +450,8 @@ def _minimal_bwrap_mount_args(
             return
         if _is_blocked_toolchain_dir(bin_dir) or _is_blocked_toolchain_dir(resolved_bin):
             return
-        if (bin_dir.exists() and _has_world_writable_ancestor(bin_dir)) or (
-            _has_world_writable_ancestor(resolved_bin)
+        if (bin_dir.exists() and _aci._has_world_writable_ancestor(bin_dir)) or (
+            _aci._has_world_writable_ancestor(resolved_bin)
         ):
             return
         final_dir, links, _hop_parents, tdirs = _resolve_posix_namei(bin_dir)
@@ -427,16 +463,16 @@ def _minimal_bwrap_mount_args(
         _add_real_ro_dir(final_dir)
         if final_dir.name in {"bin", "Scripts", "shims"}:
             prefix_dir = final_dir.parent
-            if not _is_blocked_toolchain_dir(prefix_dir) and not _has_world_writable_ancestor(
+            if not _is_blocked_toolchain_dir(
                 prefix_dir
-            ):
+            ) and not _aci._has_world_writable_ancestor(prefix_dir):
                 _add_real_ro_dir(prefix_dir)
 
     for prefix in (sys.prefix, sys.base_prefix):
         if prefix:
-            _trace_dir(Path(prefix))
+            _trace_dir(Path(prefix), allow_sys_prefix=True)
 
-    _trace_executable(Path(sys.executable))
+    _trace_executable(Path(sys.executable), allow_sys_prefix=True)
     for bin_dir in trusted_bin_dirs:
         _trace_trusted_bin_dir(bin_dir)
     if argv:
@@ -606,6 +642,7 @@ def _minimal_sandbox_env(
     metric_home: Path,
     cwd: Path | None = None,
     host_root: Path | None = None,
+    trusted_dirs: Sequence[Path] = (),
 ) -> dict[str, str]:
     """Build a minimal sanitized subprocess env without leaking host secrets."""
     env: dict[str, str] = {}
@@ -628,6 +665,12 @@ def _minimal_sandbox_env(
     env["NPM_CONFIG_CACHE"] = str(metric_tmp / "npm_cache")
     env["NPM_CONFIG_UPDATE_NOTIFIER"] = "false"
     env["PYTEST_ADDOPTS"] = f"-o cache_dir={metric_tmp / 'pytest_cache'} -p no:cacheprovider"
+    effective_dirs = (
+        list(trusted_dirs)
+        if trusted_dirs
+        else [Path(entry) for entry in safe_path.split(os.pathsep) if entry.strip()]
+    )
+    env.update(toolchain_env_overrides(effective_dirs, cache_root=metric_tmp))
     if cwd is not None:
         env["PYTHONPATH"] = remap_sandbox_pythonpath(
             os.environ.get("PYTHONPATH", ""),
@@ -665,46 +708,85 @@ def _resolve_trusted_executable(
         return None, "empty executable token"
 
     trusted_dirs = _trusted_bin_dirs(host_root=host_root, sandbox_root=sandbox_root)
-    trusted_set = {path.resolve(strict=False) for path in trusted_dirs}
+    trusted_set = {path for path in trusted_dirs} | {
+        path.resolve(strict=False) for path in trusted_dirs
+    }
+    standard_set = {Path("/usr/bin"), Path("/bin"), Path("/usr/local/bin")} | {
+        d.resolve(strict=False) for d in (Path("/usr/bin"), Path("/bin"), Path("/usr/local/bin"))
+    }
+    host_resolved = host_root.resolve()
     sandbox_resolved = sandbox_root.resolve()
-    untrusted_roots = (sandbox_resolved, *_UNTRUSTED_PATH_PREFIXES)
+    untrusted_roots = (
+        host_resolved,
+        sandbox_resolved,
+        *_UNTRUSTED_PATH_PREFIXES,
+        Path(tempfile.gettempdir()).resolve(),
+    )
+    sys_exe = Path(sys.executable)
+    sys_exe_resolved = sys_exe.resolve(strict=False)
+
+    def _validate_candidate(candidate: Path, label: str) -> tuple[str | None, str | None]:
+        if not candidate.is_absolute() or ".." in candidate.parts:
+            return None, f"relative executable path is forbidden: {label!r}"
+        resolved = candidate.resolve(strict=False)
+        is_exact_sys_exe = candidate == sys_exe or resolved == sys_exe_resolved
+        if not is_exact_sys_exe:
+            for bad in untrusted_roots:
+                if (
+                    candidate == bad
+                    or candidate.is_relative_to(bad)
+                    or resolved == bad
+                    or resolved.is_relative_to(bad)
+                ):
+                    return None, f"executable inside untrusted directory is forbidden: {label!r}"
+        raw_trusted = is_exact_sys_exe or candidate.parent in trusted_set
+        resolved_trusted = is_exact_sys_exe or resolved.parent in trusted_set
+        if not resolved_trusted and candidate.parent in trusted_set:
+            raw_dir_resolved = candidate.parent.resolve(strict=False)
+            home = Path.home()
+            home_res = home.resolve(strict=False)
+            broad_prefixes = {
+                Path("/"),
+                Path("/home"),
+                Path("/Users"),
+                Path("/opt"),
+                Path("/var"),
+                Path("/tmp"),
+                home,
+                home_res,
+                home / ".local",
+                home_res / ".local",
+                home / ".local" / "share",
+                home_res / ".local" / "share",
+                home / ".cargo",
+                home_res / ".cargo",
+            }
+            if raw_dir_resolved not in broad_prefixes and resolved.is_relative_to(raw_dir_resolved):
+                resolved_trusted = True
+            elif candidate.parent.name in {"bin", "Scripts", "shims"}:
+                raw_prefix = raw_dir_resolved.parent
+                if raw_prefix not in broad_prefixes and resolved.is_relative_to(raw_prefix):
+                    resolved_trusted = True
+        if not (raw_trusted and resolved_trusted):
+            return None, f"executable outside trusted bin directories is forbidden: {label!r}"
+        if (
+            not is_exact_sys_exe
+            and resolved.parent not in standard_set
+            and resolved.exists()
+            and _aci._has_world_writable_ancestor(resolved)
+        ):
+            return None, f"resolved executable has world-writable ancestor: {label!r}"
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            return None, f"executable not found or not executable: {label!r}"
+        return str(candidate), None
 
     if "/" in token or "\\" in token:
-        candidate = Path(token)
-        if not candidate.is_absolute():
-            return None, f"relative executable path is forbidden: {token!r}"
-        resolved = candidate.resolve(strict=False)
-        for bad in untrusted_roots:
-            if (
-                candidate == bad
-                or candidate.is_relative_to(bad)
-                or resolved == bad
-                or resolved.is_relative_to(bad)
-            ):
-                return None, f"executable inside untrusted directory is forbidden: {token!r}"
-        if candidate.parent not in trusted_set and resolved.parent not in trusted_set:
-            # Allow the exact active Python interpreter even if hosted inside a repo .venv.
-            sys_exe = Path(sys.executable)
-            if candidate != sys_exe and resolved != sys_exe.resolve(strict=False):
-                return None, f"executable outside trusted bin directories is forbidden: {token!r}"
-        if not candidate.is_file() or not os.access(candidate, os.X_OK):
-            return None, f"executable not found or not executable: {token!r}"
-        return str(candidate), None
+        return _validate_candidate(Path(token), token)
 
     found = shutil.which(token, path=os.pathsep.join(str(path) for path in trusted_dirs))
     if found is None:
         return None, f"executable not found in trusted PATH: {token!r}"
-    found_raw = Path(found)
-    found_resolved = found_raw.resolve(strict=False)
-    for bad in untrusted_roots:
-        if (
-            found_raw == bad
-            or found_raw.is_relative_to(bad)
-            or found_resolved == bad
-            or found_resolved.is_relative_to(bad)
-        ):
-            return None, f"resolved binary inside untrusted directory is forbidden: {found!r}"
-    return found, None
+    return _validate_candidate(Path(found), found)
 
 
 def _parse_safe_argv(
@@ -732,10 +814,26 @@ def _parse_safe_argv(
     )
     if exe_issue is not None or trusted0 is None:
         return None, exe_issue or "untrusted executable"
+    runner_name = Path(trusted0).name.lower()
     for arg in argv[1:]:
         flag_issue = _has_forbidden_flag(arg)
         if flag_issue is not None:
             return None, flag_issue
+        if runner_name == "node":
+            lowered = arg.lower()
+            if (
+                arg == "-r"
+                or (arg.startswith("-") and not arg.startswith("--") and "r" in arg[1:].lower())
+            ):
+                return (
+                    None,
+                    f"short flag -r (in {arg!r}) is forbidden for node in sandboxed command",
+                )
+            if lowered.startswith("data:") or "=data:" in lowered:
+                return (
+                    None,
+                    f"data: URL argument {arg!r} is forbidden for node in sandboxed command",
+                )
     return [trusted0, *argv[1:]], None
 
 
@@ -772,6 +870,7 @@ def _run_argv_command(
         metric_home=metric_home,
         cwd=cwd_resolved,
         host_root=host_root,
+        trusted_dirs=trusted_dirs,
     )
 
     cmd: list[str] = list(argv)

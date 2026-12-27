@@ -217,6 +217,69 @@ def trusted_system_bin_dirs(
     return trusted
 
 
+def toolchain_env_overrides(
+    trusted_dirs: Sequence[Path],
+    *,
+    cache_root: Path,
+) -> dict[str, str]:
+    """Return read-only toolchain root env vars needed by shim managers when HOME is isolated.
+
+    Injects only specific verified toolchain manager roots (never ``$HOME`` itself) when
+    ``trusted_dirs`` already contains an entry inside that root.
+    """
+    home = Path.home()
+    home_res = home.resolve(strict=False)
+    resolved_dirs = [d.resolve(strict=False) for d in trusted_dirs]
+
+    def _matching_root(candidates: Sequence[Path]) -> Path | None:
+        for root in candidates:
+            root_res = root.resolve(strict=False)
+            for raw_dir, res_dir in zip(trusted_dirs, resolved_dirs, strict=False):
+                if (
+                    raw_dir == root
+                    or raw_dir.is_relative_to(root)
+                    or res_dir == root_res
+                    or res_dir.is_relative_to(root_res)
+                ):
+                    return root_res if root_res.exists() else root
+        return None
+
+    overrides: dict[str, str] = {}
+    volta_root = _matching_root(
+        (
+            home / ".volta",
+            home_res / ".volta",
+            home / ".local" / "share" / "volta",
+            home_res / ".local" / "share" / "volta",
+        )
+    )
+    if volta_root is not None:
+        overrides["VOLTA_HOME"] = str(volta_root)
+
+    asdf_root = _matching_root((home / ".asdf", home_res / ".asdf"))
+    if asdf_root is not None:
+        overrides["ASDF_DIR"] = str(asdf_root)
+        overrides["ASDF_DATA_DIR"] = str(asdf_root)
+
+    nodenv_root = _matching_root((home / ".nodenv", home_res / ".nodenv"))
+    if nodenv_root is not None:
+        overrides["NODENV_ROOT"] = str(nodenv_root)
+
+    mise_root = _matching_root(
+        (
+            home / ".local" / "share" / "mise",
+            home_res / ".local" / "share" / "mise",
+            home / ".mise",
+            home_res / ".mise",
+        )
+    )
+    if mise_root is not None:
+        overrides["MISE_DATA_DIR"] = str(mise_root)
+        overrides["MISE_CACHE_DIR"] = str(cache_root / "mise_cache")
+
+    return overrides
+
+
 def sandbox_tmp_path(
     workspace_root: Path | str,
     host_root: Path | str | None = None,

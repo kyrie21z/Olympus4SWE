@@ -2599,3 +2599,73 @@ def test_craft_allows_node_and_npm_in_bwrap_and_rejects_arbitrary_node_exec(
             require_fs_isolation=True,
         )
         assert code == 0, (raw_cmd, code, out)
+
+
+def test_craft_node_test_blocks_rce_and_write_flags_while_keeping_pytest_rA(
+    tmp_path: Path,
+) -> None:
+    """P0 regression: node --test blocks --import/--require/-r/--loader/write flags & data:."""
+    import olympus.stages.craft as craft_mod
+
+    repo = tmp_path / "repo"
+    sandbox = tmp_path / "sandbox"
+    repo.mkdir()
+    sandbox.mkdir()
+
+    blocked_cmds = [
+        "node --test --import=data:text/javascript,process.exit(42)",
+        "node --test --import ./evil.mjs",
+        "node --test -r ./evil.js",
+        "node --test --require ./evil.js",
+        "node --test --require=./evil.js",
+        "node --test --loader ./evil.mjs",
+        "node --test --experimental-loader=./evil.mjs",
+        "node --test --test-reporter=tap --test-reporter-destination=out.tap t.test.mjs",
+        "node --test --test-update-snapshots t.test.mjs",
+        "node --test --env-file=.env t.test.mjs",
+        "node --test --print 1",
+    ]
+    for cmd in blocked_cmds:
+        argv, err = craft_mod._parse_sandboxed_repro_argv(
+            cmd, host_root=repo, sandbox_root=sandbox
+        )
+        assert argv is None and err is not None, f"Should have rejected: {cmd}"
+
+    # Ensure pytest -rA / -rfE are NOT broken by node -r restriction
+    pytest_argv, pytest_err = craft_mod._parse_sandboxed_repro_argv(
+        "pytest -q -rA tests/", host_root=repo, sandbox_root=sandbox
+    )
+    assert pytest_err is None and pytest_argv is not None
+
+
+def test_craft_bare_command_rejects_escaping_symlink_symmetrically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: bare `npm test` rejects escaping symlink inside nvm bin just like abs path."""
+    import olympus.stages.craft as craft_mod
+
+    fake_home = tmp_path / "home"
+    nvm_bin = fake_home / ".nvm" / "versions" / "node" / "v24.18.0" / "bin"
+    nvm_bin.mkdir(parents=True)
+    escape_target = fake_home / "escape.sh"
+    escape_target.write_text("#!/bin/sh\necho PWNED\n", encoding="utf-8")
+    escape_target.chmod(0o755)
+    npm_link = nvm_bin / "npm"
+    npm_link.symlink_to(escape_target)
+
+    repo = tmp_path / "repo"
+    sandbox = tmp_path / "sandbox"
+    repo.mkdir()
+    sandbox.mkdir()
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("PATH", str(nvm_bin))
+    monkeypatch.setattr(
+        craft_mod, "_trusted_bin_dirs", lambda **_: [nvm_bin]
+    )
+
+    for cmd in (f"{npm_link} test", "npm test"):
+        argv, err = craft_mod._parse_sandboxed_repro_argv(
+            cmd, host_root=repo, sandbox_root=sandbox
+        )
+        assert argv is None and err is not None, f"Escaping symlink must be blocked: {cmd}"

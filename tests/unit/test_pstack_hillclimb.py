@@ -3274,10 +3274,12 @@ def test_minimal_bwrap_mount_args_mounts_node_toolchain_prefixes_without_exposin
                 return False
             cur = cur.parent
 
+    from olympus.tools import aci as aci_mod
+
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     monkeypatch.setattr(hillclimb_mod, "_UNTRUSTED_PATH_PREFIXES", (isolated_tmp,))
     monkeypatch.setattr(tempfile_mod, "gettempdir", lambda: str(isolated_tmp))
-    monkeypatch.setattr(hillclimb_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
+    monkeypatch.setattr(aci_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
 
     mount_args = hillclimb_mod._minimal_bwrap_mount_args(
         ["npm", "--version"],
@@ -3383,3 +3385,72 @@ def test_hillclimb_bwrap_executes_node_and_npm_without_mounting_home(
         assert str(Path.home().resolve()) not in ro_binds
         assert str(Path.home() / ".ssh") not in ro_binds
         assert str(Path.home() / ".olympus") not in ro_binds
+
+
+def test_hillclimb_rejects_host_root_symlink_and_injects_shim_env_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: block escaping symlinks into host_root & inject shim manager roots."""
+    import olympus.stages.hillclimb as hillclimb_mod
+    from olympus.tools.aci import toolchain_env_overrides
+
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    host_repo = tmp_path / "host_repo"
+    host_bin = host_repo / "bin"
+    host_bin.mkdir(parents=True)
+    leak_target = host_bin / "leak_tool"
+    leak_target.write_text("#!/bin/sh\necho LEAK\n", encoding="utf-8")
+    leak_target.chmod(0o755)
+    leak_link = local_bin / "leak_tool"
+    leak_link.symlink_to(leak_target)
+
+    sandbox_wt = tmp_path / "sandbox_wt"
+    sandbox_wt.mkdir()
+    metric_tmp = tmp_path / "metric_tmp"
+    metric_tmp.mkdir()
+
+    # 1. _minimal_bwrap_mount_args must NEVER ro-bind host_repo via escaping symlink
+    mount_args = hillclimb_mod._minimal_bwrap_mount_args(
+        [str(leak_link)],
+        cwd_resolved=sandbox_wt.resolve(),
+        metric_tmp=metric_tmp.resolve(),
+        host_root=host_repo.resolve(),
+        trusted_bin_dirs=[local_bin],
+    )
+    ro_binds = {
+        mount_args[i + 1]
+        for i in range(len(mount_args) - 2)
+        if mount_args[i] == "--ro-bind"
+    }
+    assert str(host_repo.resolve()) not in ro_binds
+    assert str(host_bin.resolve()) not in ro_binds
+
+    # 2. _resolve_trusted_executable rejects symlink targeting host_repo (abs & bare)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(hillclimb_mod, "_trusted_bin_dirs", lambda **_: [local_bin])
+    for token in (str(leak_link), "leak_tool"):
+        resolved, err = hillclimb_mod._resolve_trusted_executable(
+            token, host_root=host_repo, sandbox_root=sandbox_wt
+        )
+        assert resolved is None and err is not None, (token, resolved, err)
+
+    # 3. toolchain_env_overrides injects verified shim roots without exposing $HOME
+    volta_bin = fake_home / ".volta" / "bin"
+    asdf_shims = fake_home / ".asdf" / "shims"
+    nodenv_shims = fake_home / ".nodenv" / "shims"
+    mise_shims = fake_home / ".local" / "share" / "mise" / "shims"
+    for d in (volta_bin, asdf_shims, nodenv_shims, mise_shims):
+        d.mkdir(parents=True)
+    overrides = toolchain_env_overrides(
+        [volta_bin, asdf_shims, nodenv_shims, mise_shims],
+        cache_root=metric_tmp,
+    )
+    assert overrides["VOLTA_HOME"] == str((fake_home / ".volta").resolve())
+    assert overrides["ASDF_DIR"] == str((fake_home / ".asdf").resolve())
+    assert overrides["ASDF_DATA_DIR"] == str((fake_home / ".asdf").resolve())
+    assert overrides["NODENV_ROOT"] == str((fake_home / ".nodenv").resolve())
+    assert overrides["MISE_DATA_DIR"] == str((fake_home / ".local" / "share" / "mise").resolve())
+    assert overrides["MISE_CACHE_DIR"] == str(metric_tmp / "mise_cache")
+    assert "HOME" not in overrides

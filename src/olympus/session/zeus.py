@@ -5335,7 +5335,12 @@ class ZeusService:
             output_tokens=outcome.total_output_tokens,
         )
 
-    def refresh_delegation(self, delegation_id: str) -> dict[str, Any]:
+    def refresh_delegation(
+        self,
+        delegation_id: str,
+        *,
+        allow_llm_summary: bool = True,
+    ) -> dict[str, Any]:
         """Pull live read-only run statuses for a delegation and update GlobalStore."""
         delegation = self.store.get_delegation(delegation_id)
         project: ProjectRecord | None = None
@@ -5434,6 +5439,11 @@ class ZeusService:
                 and delegation.kind == "project_hermes"
                 and delegation.project_id is not None
             ):
+                completed_run_ids = {
+                    str(run_entry.get("run_id") or "")
+                    for run_entry in runs
+                    if str(run_entry.get("status") or "").lower() == "completed"
+                }
                 existing_tracked = [
                     esc
                     for esc in self.store.list_escalations(
@@ -5441,6 +5451,19 @@ class ZeusService:
                     )
                     if esc.status != "superseded"
                 ]
+                for esc in existing_tracked:
+                    if (
+                        esc.run_id
+                        and esc.run_id in completed_run_ids
+                        and esc.status in ("open", "awaiting_user")
+                        and esc.pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+                        and esc.category != "failed"
+                    ):
+                        self.store.mark_escalation_applied(
+                            esc.escalation_id,
+                            status="superseded",
+                            ruling_payload_patch={"superseded_reason": "run_completed"},
+                        )
                 tracked_keys = {(esc.run_id, esc.artifact_hash) for esc in existing_tracked}
                 for run_id in delegation.dispatched_run_ids:
                     snap = extract_run_pause_snapshot_readonly(db_path, run_id)
@@ -5450,7 +5473,7 @@ class ZeusService:
                     if key not in tracked_keys:
                         snap["hermes_thread_id"] = delegation.target_hermes_thread_id
                         enriched_snap = summarize_escalation_with_hermes(
-                            provider=self.provider,
+                            provider=self.provider if allow_llm_summary else None,
                             snapshot=snap,
                         )
                         self._materialize_escalation_packet(

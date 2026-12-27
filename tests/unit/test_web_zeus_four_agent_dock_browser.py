@@ -980,3 +980,113 @@ def test_api_web_auto_syncs_paused_four_agent_delegation_and_materializes_escala
     assert esc["spec_preview"] is not None
     assert esc["spec_preview"]["run_id"] == run_id
     assert esc["spec_preview"]["can_handoff_to_hermes"] is True
+
+
+def test_sync_active_delegations_nonblocking_skips_resolving_and_supersedes_completed_ghosts(
+    tmp_path: Path,
+) -> None:
+    """Issue #505 review + E2E hardening: non-blocking read sync, ghost prevention, and cleanup."""
+    olympus_home = tmp_path / "olympus-home"
+    olympus_home.mkdir(parents=True, exist_ok=True)
+    repo_root = tmp_path / "blacknote-v2"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    project_state = olympus_home / "projects" / "blacknote-v2" / "state"
+    project_state.mkdir(parents=True, exist_ok=True)
+
+    gstore = GlobalStore(olympus_home / "global.db")
+    project = gstore.create_project(
+        ProjectRecord(
+            slug="blacknote-v2",
+            name="BlackNote v2",
+            root_path=str(repo_root),
+            state_dir=str(project_state),
+            context_path=str(olympus_home / "context" / "projects" / "blacknote-v2.md"),
+        )
+    )
+    thread = gstore.get_or_create_zeus_thread(
+        thread_id="zeus-thread-race-guard",
+        title="Race Guard Check",
+        pinned=True,
+    )
+    run_id = "run_spec_race_1"
+    pstore = RunStore(project_state / "olympus.db")
+    pstore.create_run(
+        run_id=run_id,
+        title="BlackNote v2 Race Check",
+        workflow_name="spec_deliberate",
+        workspace_root=str(repo_root),
+        workspace_mode="greenfield",
+    )
+    spec = GoalSpec(
+        spec_id="spec-race-1",
+        version=1,
+        goal="Monochrome study notes",
+        requirements=[
+            RequirementItem(
+                id="REQ-1",
+                actor="reader",
+                description="Publish notes",
+                acceptance_criteria=["WHEN user submits note THE SYSTEM SHALL show it"],
+            )
+        ],
+    )
+    pstore.save_spec(run_id, spec)
+    pstore.set_run_status(run_id, RunStatus.AWAITING_HUMAN, actor="graph", stage="gate_spec")
+    pstore.append_event(
+        run_id=run_id,
+        event_type="session.paused",
+        actor="runner",
+        stage="gate_spec",
+        payload={"pause_kind": "approval", "gate": "spec", "node": "gate_spec"},
+    )
+    delegation = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Align BlackNote v2",
+            status="running",
+            dispatched_run_ids=[run_id],
+        )
+    )
+    ariadne = AriadneApp(
+        store=RunStore(tmp_path / "ariadne.db"),
+        workspace_root=repo_root,
+        olympus_home=olympus_home,
+    )
+    bridge = ariadne.zeus_bridge
+
+    # 1. Non-blocking read sync returns immediately when sync lock is held by sweeper
+    assert bridge._delegation_sync_lock.acquire(blocking=False)
+    try:
+        assert bridge.sync_active_delegations(thread_id=thread.thread_id, force=False) == 0
+    finally:
+        bridge._delegation_sync_lock.release()
+
+    # 2. In-flight resolve_escalation prevents background sync from materializing ghost card
+    with bridge._lock:
+        bridge._resolving_delegations.add(delegation.delegation_id)
+    try:
+        assert bridge.sync_active_delegations(thread_id=thread.thread_id, force=True) == 0
+        assert gstore.list_escalations(delegation_id=delegation.delegation_id) == []
+    finally:
+        with bridge._lock:
+            bridge._resolving_delegations.discard(delegation.delegation_id)
+
+    # 3. Once allowed, sync materializes the card; second call with unchanged DB is short-circuited
+    assert bridge.sync_active_delegations(thread_id=thread.thread_id, force=True) == 1
+    assert len(gstore.list_escalations(delegation_id=delegation.delegation_id)) == 1
+    assert bridge.sync_active_delegations(thread_id=thread.thread_id, force=True) == 0
+
+    # 4. Completing the run supersedes any lingering non-retry four_agent_spec_ruling ghost card
+    pstore.set_run_status(run_id, RunStatus.COMPLETED, actor="graph", stage="gate_spec")
+    with bridge._lock:
+        bridge._delegation_db_sig.pop(delegation.delegation_id, None)
+    zeus = ZeusService(
+        provider=MockLLMProvider(),
+        config=ZeusConfig(olympus_home=olympus_home, record_only=True),
+    )
+    zeus.refresh_delegation(delegation.delegation_id, allow_llm_summary=False)
+    all_escs = gstore.list_escalations(delegation_id=delegation.delegation_id)
+    assert len(all_escs) == 1
+    assert all_escs[0].status == "superseded"

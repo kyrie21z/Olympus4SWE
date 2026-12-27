@@ -749,3 +749,153 @@ def test_two_round_stop_loss_covers_unverified_only_and_partial_verdicts(tmp_pat
     assert proj.acceptance_passed == 1
     assert proj.acceptance_unverified == 1
     orch.shutdown()
+
+
+def test_control_plane_spec_freeze_advances_worker_baseline_and_unknown_spec_fails_closed(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from olympus.session.worker_orchestrator import WorkerGuardrailError
+
+    repo = _init_git_repo(tmp_path / "repo_baseline_advance")
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "store.db")
+
+    def _builder_handler(req: DriverTurnRequest) -> TurnOutcome:
+        (req.workspace_path / "app.py").write_text("def ok(): return True\n", encoding="utf-8")
+        return TurnOutcome(
+            completed=True, stop_reason="end_turn", final_content="done", steps_taken=1,
+            driver_name="builder_ext",
+        )
+
+    def _verifier_handler(req: DriverTurnRequest) -> TurnOutcome:
+        shot = req.trace_path.parent / "ok.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\nok")
+        payload = {
+            "summary": "Only reported acceptance item; omitted http holdout.",
+            "items": [
+                {
+                    "item_id": "crit-1",
+                    "source": "acceptance_spec",
+                    "title": "App works",
+                    "status": "passed",
+                    "evidence_ref": str(shot.resolve()),
+                }
+            ],
+            "findings": [],
+            "artifact_paths": [str(shot.resolve())],
+        }
+        return TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content=f"```json\n{json.dumps(payload)}\n```",
+            steps_taken=1,
+            driver_name="verifier_ext",
+        )
+
+    registry = DriverRegistry(
+        factories={
+            "builder_ext": lambda: _RecordingDriver("builder_ext", _builder_handler),
+            "verifier_ext": lambda: _RecordingDriver("verifier_ext", _verifier_handler),
+        }
+    )
+    exec_drivers = ExecutionDriversConfig(
+        stage_driver="builder_ext",
+        worker_driver="builder_ext",
+        reviewer_driver="verifier_ext",
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="baseline-advance",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    orch.holdout_vault.save_launch_card(
+        LaunchCard(project_slug="baseline-advance", require_os_holdout_isolation_for_full=False)
+    )
+    # Seed an active non-command ('http') holdout case.
+    http_case = HoldoutCase(
+        case_id="http-health",
+        title="HTTP healthcheck returns 200",
+        domain="api",
+        kind="http",
+        steps=["GET /health"],
+    )
+    prop = orch.holdout_vault.propose_mutation(
+        action="add",
+        case_id=http_case.case_id,
+        rationale="Add http holdout",
+        proposed_case=http_case,
+    )
+    orch.holdout_vault.approve_and_apply_proposal(
+        prop.proposal_id,
+        expected_proposal_hash=prop.content_hash,
+    )
+
+    t1 = "thread-b1"
+    w1 = orch.spawn_worker(
+        WorkerSpec(
+            title="Implement ok()",
+            prompt="Write app.py",
+            worker_role="builder",
+            write_scope=["app.py"],
+        ),
+        thread_id=t1,
+    )
+    orch.check_workers(thread_id=t1, wait=True, wait_for="all")
+
+    # Legitimate control-plane spec freeze AFTER w1 finished must advance w1's baseline,
+    # NOT false-alarm as P0 holdout tamper!
+    frozen = orch.prepare_acceptance_spec(
+        t1,
+        task_summary="Simple helper change",
+        risk_tier="standard",
+        custom_criteria=[{"criterion_id": "crit-1", "title": "App works", "description": "ok()"}],
+        freeze=True,
+        frozen_by="user",
+    )
+    assert frozen["frozen"] is True
+
+    # Explicit unknown acceptance_spec_hash must fail closed without consuming a round.
+    with pytest.raises(
+        WorkerGuardrailError,
+        match="Unknown or missing frozen acceptance_spec_hash",
+    ):
+        orch.run_independent_verification(
+            t1,
+            worker_id=w1.worker_id,
+            acceptance_spec_hash="sha256:doesnotexist0000",
+        )
+
+    # Valid spec freeze allows verification without false tamper error, AND missing http holdout
+    # forces verdict='partial' (never false green pass!).
+    r1 = orch.run_independent_verification(
+        t1,
+        worker_id=w1.worker_id,
+        acceptance_spec_hash=frozen["spec_hash"],
+    )
+    assert r1["round_index"] == 1
+    assert r1["verdict"] == "partial"
+    assert r1["receipt"]["holdout_total"] == 1
+    assert r1["receipt"]["holdout_passed"] == 0
+
+    # Reload orchestrator and verify hydrated latest baseline matches without tamper false alarm.
+    orch_reloaded = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="baseline-advance",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    fast = orch_reloaded.run_local_fast_checks(t1, worker_id=w1.worker_id)
+    assert fast.passed is True
+    orch_reloaded.shutdown()
+    orch.shutdown()

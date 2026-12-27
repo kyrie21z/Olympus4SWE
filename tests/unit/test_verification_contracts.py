@@ -333,6 +333,110 @@ def test_receipt_six_items_five_passed_one_unverified_or_missing_never_passes() 
     assert full_warnings == []
 
 
+def test_receipt_blocks_holdout_shrink_missing_http_holdout_and_source_spoofing() -> None:
+    # 1. Pre-populated holdout_total=2 with only 1 passed holdout item must NOT shrink to 1/1 pass.
+    partial_holdout, _ = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-hshrink",
+            project_slug="demo",
+            round_index=1,
+            holdout_total=2,
+            items=[
+                VerificationItemResult(
+                    item_id="h-1",
+                    source="holdout",
+                    title="Holdout 1",
+                    status="passed",
+                    evidence_ref="exit=0",
+                )
+            ],
+        )
+    )
+    assert partial_holdout.holdout_total == 2
+    assert partial_holdout.holdout_passed == 1
+    assert partial_holdout.verdict == "partial"
+
+    # 2. Missing required non-command (http) holdout case is synthesized as unverified -> partial.
+    http_case = HoldoutCase(
+        case_id="http-checkout",
+        title="HTTP checkout smoke",
+        domain="api",
+        kind="http",
+        steps=["POST /checkout"],
+    )
+    missing_http, http_warnings = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-http-miss",
+            project_slug="demo",
+            round_index=1,
+            items=[
+                VerificationItemResult(
+                    item_id="crit-1",
+                    source="acceptance_spec",
+                    title="Homepage loads",
+                    status="passed",
+                    evidence_ref="stdout: 200",
+                )
+            ],
+        ),
+        required_holdout_cases=[http_case],
+    )
+    assert missing_http.verdict == "partial"
+    assert missing_http.holdout_total == 1
+    assert missing_http.holdout_passed == 0
+    assert any("http-checkout" in w for w in http_warnings)
+
+    # 3. Required AcceptanceSpec criterion spoofed under exploratory/skipped cannot bypass coverage.
+    spec = AcceptanceSpec(
+        project_slug="demo",
+        task_summary="Two required checks",
+        risk_tier="standard",
+        criteria=[
+            AcceptanceCriterion(
+                criterion_id="crit-1",
+                title="First check",
+                description="Check 1",
+                must_verify=True,
+            ),
+            AcceptanceCriterion(
+                criterion_id="crit-2",
+                title="Second check",
+                description="Check 2",
+                must_verify=True,
+            ),
+        ],
+    )
+    spoofed, spoof_warnings = validate_and_normalize_receipt(
+        VerificationReceipt(
+            run_id="orch-spoof",
+            project_slug="demo",
+            round_index=1,
+            acceptance_spec_hash=spec.content_hash,
+            items=[
+                VerificationItemResult(
+                    item_id="crit-1",
+                    source="acceptance_spec",
+                    title="First check",
+                    status="passed",
+                    evidence_ref="stdout: ok",
+                ),
+                VerificationItemResult(
+                    item_id="crit-2",
+                    source="exploratory",
+                    title="Spoofed exploratory skip",
+                    status="skipped",
+                ),
+            ],
+        ),
+        acceptance_spec=spec,
+    )
+    assert spoofed.verdict == "partial"
+    assert spoofed.acceptance_total == 2
+    assert spoofed.acceptance_passed == 1
+    assert spoofed.acceptance_unverified == 1
+    assert any("crit-2" in w for w in spoof_warnings)
+
+
 def test_receipt_zero_passed_items_never_returns_pass() -> None:
     advisory_only = VerificationReceipt(
         run_id="orch-zero",

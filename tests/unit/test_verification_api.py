@@ -333,6 +333,40 @@ def test_verification_artifacts_security_gates_traversal_symlink_allowlist_and_s
     )
     assert holdout_resp.status_code == 403
 
+    # Raw receipts/*.json and specs/*.json are forbidden (prevents unredacted receipt/spec bypass).
+    raw_receipt_file = vault.run_receipts_dir("run-sec") / "round_1.json"
+    raw_receipt_file.write_text('{"secret": "sk-1234567890abcdefghijklmnop"}', encoding="utf-8")
+    assert client.get(
+        "/api/projects/sec-app/verification-artifacts/receipts/run-sec/round_1.json"
+    ).status_code == 403
+
+    spec_file = vault.specs_dir / "abcdef123456.json"
+    spec_file.write_text('{"token": "ghp_1234567890abcdefghijklmno"}', encoding="utf-8")
+    assert client.get(
+        "/api/projects/sec-app/verification-artifacts/specs/abcdef123456.json"
+    ).status_code == 403
+
+    # Text/JSON artifacts under receipts/<run_id>/artifacts/ redact secrets and host paths
+    # while keeping quoted JSON key-value pairs valid JSON.
+    secret_json = art_dir / "trace.json"
+    secret_json.write_text(
+        json.dumps(
+            {
+                "api_key": "supersecret999",
+                "note": "Loaded /home/alice/repo with sk-1234567890abcdefghijklmnop",
+            }
+        ),
+        encoding="utf-8",
+    )
+    redacted_resp = client.get(
+        "/api/projects/sec-app/verification-artifacts/receipts/run-sec/artifacts/round_1/trace.json"
+    )
+    assert redacted_resp.status_code == 200
+    redacted_body = redacted_resp.json()
+    assert redacted_body["api_key"] == "[REDACTED]"
+    assert "/home/alice" not in redacted_body["note"]
+    assert "sk-1234567890abcdefghijklmnop" not in redacted_body["note"]
+
     # Missing file returns 404.
     missing = client.get(
         "/api/projects/sec-app/verification-artifacts/receipts/run-sec/artifacts/round_1/nope.png"

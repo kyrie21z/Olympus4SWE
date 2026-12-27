@@ -368,6 +368,24 @@ class HoldoutVault:
         live = self.compute_live_manifest()
         stored = self.load_manifest()
         if stored is not None and stored.content_hash != live.content_hash:
+            # One-time safe upgrade for pre-spec_hashes manifests on disk:
+            # only backfill when manifest.json lacked the 'spec_hashes' key AND
+            # holdout cases + launch card match AND specs/*.json has no unexpected files.
+            raw_manifest: dict[str, Any] = {}
+            with suppress(OSError, ValueError):
+                loaded_raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_raw, dict):
+                    raw_manifest = loaded_raw
+            is_legacy_without_specs = (
+                "spec_hashes" not in raw_manifest
+                and stored.case_hashes == live.case_hashes
+                and stored.launch_card_hash == live.launch_card_hash
+                and not any(k.startswith("__unexpected__:") for k in live.spec_hashes)
+            )
+            if is_legacy_without_specs:
+                upgraded = self.compute_live_manifest(version=stored.version)
+                self._write_manifest(upgraded)
+                return upgraded.content_hash
             raise HoldoutIntegrityError(
                 "Out-of-repo holdout vault failed pre-flight integrity check: "
                 f"stored manifest={stored.content_hash} != live disk={live.content_hash}."

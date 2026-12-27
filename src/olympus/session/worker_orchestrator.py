@@ -1687,7 +1687,7 @@ class WorkerOrchestrator:
                         wid = payload.get("worker_id")
                         vhash = payload.get("vault_manifest_hash")
                         if isinstance(wid, str) and isinstance(vhash, str) and wid and vhash:
-                            self._worker_vault_baselines.setdefault(wid, vhash)
+                            self._worker_vault_baselines[wid] = vhash
 
             if max_round > 0:
                 self._thread_verification_rounds[thread_id] = max_round
@@ -1701,6 +1701,33 @@ class WorkerOrchestrator:
                 if loaded is not None:
                     self._thread_specs[thread_id] = loaded
             self._hydrated_threads.add(thread_id)
+
+    def _advance_worker_vault_baselines(self, prev_hash: str, new_hash: str) -> None:
+        """Advance tracked worker vault baselines after a legitimate control-plane vault write."""
+        if not prev_hash or not new_hash or prev_hash == new_hash:
+            return
+        updated_workers: list[str] = []
+        with self._lock:
+            for wid, tracked in list(self._worker_vault_baselines.items()):
+                if tracked == prev_hash:
+                    self._worker_vault_baselines[wid] = new_hash
+                    updated_workers.append(wid)
+        for wid in updated_workers:
+            record = self.store.get_hermes_worker(wid)
+            if record is None:
+                continue
+            run_id = self._ensure_backing_run(record.thread_id)
+            self._emit_event(
+                run_id,
+                event_type="hermes.worker_vault_baseline",
+                actor="hermes",
+                payload={
+                    "worker_id": wid,
+                    "thread_id": record.thread_id,
+                    "vault_manifest_hash": new_hash,
+                    "previous_manifest_hash": prev_hash,
+                },
+            )
 
     def _assert_vault_and_sandbox_clean(
         self,
@@ -1913,7 +1940,15 @@ class WorkerOrchestrator:
             pilot_checklist_ids=[i.item_id for i in pilot_items],
             frozen_by=effective_frozen_by,
         )
+        prev_vault_hash = ""
+        if self.holdout_vault.root.is_dir():
+            try:
+                prev_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+            except HoldoutIntegrityError as exc:
+                raise WorkerGuardrailError(str(exc)) from exc
         spec_path = self.holdout_vault.save_acceptance_spec(spec)
+        new_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+        self._advance_worker_vault_baselines(prev_vault_hash, new_vault_hash)
         with self._lock:
             self._thread_specs[thread_id] = spec
         run_id = self._ensure_backing_run(thread_id)
@@ -2034,6 +2069,12 @@ class WorkerOrchestrator:
             baseline=baseline,
         )
 
+        spec = self._resolve_acceptance_spec(thread_id, acceptance_spec_hash)
+        if acceptance_spec_hash and acceptance_spec_hash.strip() and spec is None:
+            raise WorkerGuardrailError(
+                f"Unknown or missing frozen acceptance_spec_hash: {acceptance_spec_hash!r}"
+            )
+
         with self._lock:
             used_rounds = self._thread_verification_rounds.get(thread_id, 0)
             max_allowed = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
@@ -2058,7 +2099,6 @@ class WorkerOrchestrator:
             next_round = used_rounds + 1
             self._thread_verification_rounds[thread_id] = next_round
 
-        spec = self._resolve_acceptance_spec(thread_id, acceptance_spec_hash)
         resolved_tier: VerificationRiskTier = (
             risk_tier or (spec.risk_tier if spec is not None else "standard")
         )
@@ -2228,6 +2268,7 @@ class WorkerOrchestrator:
             unavailable_dep_names=unavail_names,
             artifacts_dir=artifacts_dir,
             acceptance_spec=spec,
+            required_holdout_cases=selected_holdout,
             deterministic_holdout_items=det_items,
             deterministic_holdout_findings=det_findings,
             deterministic_artifact_paths=det_artifacts,
@@ -2389,10 +2430,15 @@ class WorkerOrchestrator:
             and card is not None
             and card.auto_accept_new_holdout
         ):
+            try:
+                prev_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+            except HoldoutIntegrityError as exc:
+                raise WorkerGuardrailError(str(exc)) from exc
             updated_manifest, reason = self.holdout_vault.apply_proposal(
                 proposal.proposal_id,
                 allow_auto_accept_new=True,
             )
+            self._advance_worker_vault_baselines(prev_vault_hash, updated_manifest.content_hash)
             self._emit_event(
                 run_id,
                 event_type=VERIFICATION_EVENT_HOLDOUT_UPDATED,

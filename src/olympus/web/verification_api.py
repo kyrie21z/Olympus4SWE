@@ -40,6 +40,7 @@ ALLOWED_ARTIFACT_MEDIA_TYPES: dict[str, str] = {
     ".log": "text/plain; charset=utf-8",
 }
 IMAGE_ARTIFACT_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+TEXT_ARTIFACT_EXTENSIONS: frozenset[str] = frozenset({".json", ".txt", ".log"})
 MAX_VERIFICATION_ARTIFACT_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling against OOM
 
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -54,9 +55,9 @@ _KNOWN_SECRET_TOKEN_RE = re.compile(
     r"AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b"
 )
 _KEY_VALUE_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|secret(?:_key)?|access[_-]?token|auth[_-]?token|"
-    r"refresh[_-]?token|token|password|passwd|private[_-]?key)\s*([:=])\s*"
-    r"(['\"]?)([^\s'\",;}{]{6,})\3"
+    r"(?i)(['\"]?)\b(api[_-]?key|secret(?:_key)?|access[_-]?token|auth[_-]?token|"
+    r"refresh[_-]?token|token|password|passwd|private[_-]?key)\b\1\s*([:=])\s*"
+    r"(['\"]?)([^\s'\",;}{]{6,})\4"
 )
 _UNIX_HOME_PATH_RE = re.compile(r"/(?:home|Users)/[^/\s'\"`]+")
 _WINDOWS_HOME_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s'\"`]+")
@@ -246,7 +247,13 @@ def redact_sensitive_text(
     cleaned = _PEM_PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", cleaned)
     cleaned = _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", cleaned)
     cleaned = _KNOWN_SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
-    cleaned = _KEY_VALUE_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", cleaned)
+    cleaned = _KEY_VALUE_SECRET_RE.sub(
+        lambda m: (
+            f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}"
+            f"{m.group(4)}[REDACTED]{m.group(4)}"
+        ),
+        cleaned,
+    )
     cleaned = _UNIX_HOME_PATH_RE.sub("/<home>", cleaned)
     cleaned = _WINDOWS_HOME_PATH_RE.sub("<home>", cleaned)
     return cleaned
@@ -256,6 +263,17 @@ def _artifact_url(slug: str, relpath: str) -> str:
     return f"/api/projects/{quote(slug, safe='')}/verification-artifacts/{quote(relpath, safe='/')}"
 
 
+def _is_allowed_artifact_parts(parts: tuple[str, ...]) -> bool:
+    """Only allow artifacts strictly beneath ``receipts/<run_id>/artifacts/...``."""
+    return (
+        len(parts) >= 4
+        and parts[0] == "receipts"
+        and parts[2] == "artifacts"
+        and ".." not in parts[1]
+        and bool(_SAFE_RUN_ID_RE.match(parts[1]))
+    )
+
+
 def _resolve_safe_artifact_entry(
     raw_ref: str,
     *,
@@ -263,7 +281,7 @@ def _resolve_safe_artifact_entry(
     verification_dir: Path,
     max_bytes: int = MAX_VERIFICATION_ARTIFACT_BYTES,
 ) -> VerificationArtifactItem | None:
-    """Resolve an artifact reference strictly inside ``verification_dir`` (no holdout/symlinks)."""
+    """Resolve an artifact reference strictly under ``receipts/<run_id>/artifacts/``."""
     cleaned = raw_ref.strip()
     if not cleaned or "\x00" in cleaned:
         return None
@@ -278,7 +296,7 @@ def _resolve_safe_artifact_entry(
     if _has_symlink_below(verification_dir, candidate):
         return None
     rel = resolved.relative_to(verification_dir)
-    if not rel.parts or rel.parts[0] == "holdout":
+    if not _is_allowed_artifact_parts(rel.parts):
         return None
     ext = resolved.suffix.lower()
     media_type = ALLOWED_ARTIFACT_MEDIA_TYPES.get(ext)
@@ -426,7 +444,7 @@ def _project_receipt_view(
     )
 
     holdout_items = [i for i in receipt.items if i.source == "holdout"]
-    holdout_total = len(holdout_items) if holdout_items else receipt.holdout_total
+    holdout_total = max(len(holdout_items), receipt.holdout_total)
     holdout_passed = (
         sum(1 for i in holdout_items if i.status == "passed")
         if holdout_items
@@ -618,8 +636,11 @@ def build_verification_router(
         parts = _validate_artifact_relpath(artifact_relpath)
         if parts is None:
             return _api_error(400, "Invalid artifact path: traversal segments are forbidden.")
-        if parts[0] == "holdout":
-            return _api_error(403, "Access to holdout directory artifacts is forbidden.")
+        if not _is_allowed_artifact_parts(parts):
+            return _api_error(
+                403,
+                "Access forbidden: artifacts must reside under receipts/<run_id>/artifacts/.",
+            )
 
         verification_dir = _resolve_verification_dir(resolved_home, safe_slug)
         if verification_dir is None:
@@ -653,6 +674,13 @@ def build_verification_router(
             )
 
         data = resolved_target.read_bytes()
+        if ext in TEXT_ARTIFACT_EXTENSIONS:
+            redacted = redact_sensitive_text(
+                data.decode("utf-8", errors="replace"),
+                verification_dir=verification_dir,
+                olympus_home=resolved_home,
+            )
+            data = redacted.encode("utf-8")
         return Response(
             content=data,
             media_type=media_type,

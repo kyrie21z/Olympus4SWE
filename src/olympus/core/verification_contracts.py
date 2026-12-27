@@ -918,6 +918,7 @@ def validate_and_normalize_receipt(
     *,
     acceptance_spec: AcceptanceSpec | None = None,
     required_criterion_ids: Sequence[str] = (),
+    required_holdout_cases: Sequence[HoldoutCase] = (),
     unavailable_dep_names: Sequence[str] = (),
     existing_artifact_paths: Sequence[str] | None = None,
 ) -> tuple[VerificationReceipt, list[str]]:
@@ -1023,10 +1024,12 @@ def validate_and_normalize_receipt(
             unverified_deps.add(dep_hit)
         normalized_items.append(item)
 
-    seen_item_ids = {item.item_id for item in normalized_items}
+    seen_acceptance_ids = {
+        item.item_id for item in normalized_items if item.source == "acceptance_spec"
+    }
     if acceptance_spec is not None:
         for criterion in acceptance_spec.criteria:
-            if not criterion.must_verify or criterion.criterion_id in seen_item_ids:
+            if not criterion.must_verify or criterion.criterion_id in seen_acceptance_ids:
                 continue
             dep_hit = None
             if (
@@ -1056,11 +1059,11 @@ def validate_and_normalize_receipt(
                     ),
                 )
             )
-            seen_item_ids.add(criterion.criterion_id)
+            seen_acceptance_ids.add(criterion.criterion_id)
 
     for raw_cid in required_criterion_ids:
         cid = raw_cid.strip()
-        if not cid or cid in seen_item_ids:
+        if not cid or cid in seen_acceptance_ids:
             continue
         warnings.append(
             f"Missing required acceptance criterion {cid!r}; marked unverified."
@@ -1076,7 +1079,27 @@ def validate_and_normalize_receipt(
                 ),
             )
         )
-        seen_item_ids.add(cid)
+        seen_acceptance_ids.add(cid)
+
+    seen_holdout_ids = {item.item_id for item in normalized_items if item.source == "holdout"}
+    for hcase in required_holdout_cases:
+        if hcase.case_id in seen_holdout_ids:
+            continue
+        warnings.append(
+            f"Missing required holdout case {hcase.case_id!r} ({hcase.title}); marked unverified."
+        )
+        normalized_items.append(
+            VerificationItemResult(
+                item_id=hcase.case_id,
+                source="holdout",
+                title=hcase.title,
+                status="unverified",
+                unverified_reason=(
+                    "Required out-of-repo holdout case was not covered by verifier output."
+                ),
+            )
+        )
+        seen_holdout_ids.add(hcase.case_id)
 
     acceptance_items = [i for i in normalized_items if i.source == "acceptance_spec"]
     acceptance_total = len(acceptance_items)
@@ -1087,7 +1110,7 @@ def validate_and_normalize_receipt(
     )
 
     holdout_items = [i for i in normalized_items if i.source == "holdout"]
-    holdout_total = len(holdout_items) if holdout_items else receipt.holdout_total
+    holdout_total = max(len(holdout_items), receipt.holdout_total)
     holdout_passed = (
         sum(1 for i in holdout_items if i.status == "passed")
         if holdout_items

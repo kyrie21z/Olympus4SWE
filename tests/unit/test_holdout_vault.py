@@ -259,3 +259,15 @@ def test_specs_json_tampering_detected_by_manifest_integrity(tmp_path: Path) -> 
     spec_path.unlink()
     intact_del, _ = vault.verify_integrity(expected_hash)
     assert intact_del is False
+
+    # 5. Legacy manifest.json (pre-spec_hashes key) migrates safely on pre-flight snapshot.
+    spec_path.write_text(original_text, encoding="utf-8")
+    legacy_manifest = json.loads(vault.manifest_path.read_text(encoding="utf-8"))
+    legacy_manifest.pop("spec_hashes", None)
+    vault.manifest_path.write_text(json.dumps(legacy_manifest, indent=2), encoding="utf-8")
+
+    migrated_hash = vault.snapshot_integrity_hash()
+    upgraded_manifest = json.loads(vault.manifest_path.read_text(encoding="utf-8"))
+    assert "spec_hashes" in upgraded_manifest
+    assert spec_path.name in upgraded_manifest["spec_hashes"]
+    assert vault.verify_integrity(migrated_hash)[0] is True

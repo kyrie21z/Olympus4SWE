@@ -571,6 +571,7 @@ def parse_verifier_receipt_output(
     unavailable_dep_names: Sequence[str],
     artifacts_dir: Path,
     acceptance_spec: AcceptanceSpec | None = None,
+    required_holdout_cases: Sequence[HoldoutCase] = (),
     deterministic_holdout_items: Sequence[VerificationItemResult] = (),
     deterministic_holdout_findings: Sequence[VerificationFinding] = (),
     deterministic_artifact_paths: Sequence[str] = (),
@@ -597,7 +598,7 @@ def parse_verifier_receipt_output(
             parse_error = f"Independent verifier returned malformed JSON receipt: {exc}"
 
     items: list[VerificationItemResult] = list(deterministic_holdout_items)
-    seen_item_ids = {i.item_id for i in items}
+    seen_source_ids = {(i.source, i.item_id) for i in items}
     findings: list[VerificationFinding] = list(deterministic_holdout_findings)
     artifact_paths: list[str] = list(deterministic_artifact_paths)
     unverified_deps: list[str] = []
@@ -628,9 +629,9 @@ def parse_verifier_receipt_output(
                     item = VerificationItemResult.model_validate(entry)
                 except Exception:
                     continue
-                if item.item_id in seen_item_ids and item.source == "holdout":
+                if (item.source, item.item_id) in seen_source_ids and item.source == "holdout":
                     continue
-                seen_item_ids.add(item.item_id)
+                seen_source_ids.add((item.source, item.item_id))
                 items.append(item)
 
         raw_findings = parsed.get("findings") or []
@@ -681,6 +682,7 @@ def parse_verifier_receipt_output(
     return validate_and_normalize_receipt(
         raw_receipt,
         acceptance_spec=acceptance_spec,
+        required_holdout_cases=required_holdout_cases,
         unavailable_dep_names=unavailable_dep_names,
         existing_artifact_paths=sorted(existing_artifacts),
     )

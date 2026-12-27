@@ -3271,3 +3271,372 @@ def test_tool_call_disclosure_copy_and_chapter_markdown_export(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def _seed_long_zeus_chapter(
+    gstore: GlobalStore,
+    *,
+    thread_id: str,
+    title: str,
+    marker: str,
+    turns: int = 18,
+) -> str:
+    thread = gstore.get_or_create_zeus_thread(thread_id=thread_id, title=title)
+    for idx in range(turns):
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content=(
+                f"[{marker} U{idx}] Detailed directive paragraph for scroll verification.\n\n"
+                f"Line 2 of user turn {idx} to ensure realistic vertical height in the timeline."
+            ),
+        )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content=(
+                f"[{marker} A{idx}] Detailed assistant response covering architecture, "
+                f"verification evidence, and follow-up milestones for turn {idx}.\n\n"
+                f"- Checkpoint {idx}.1: verified scroll container geometry\n"
+                f"- Checkpoint {idx}.2: preserved reading position across navigation"
+            ),
+        )
+    return thread.thread_id
+
+
+def test_zeus_scroll_restores_mid_position_across_settings_and_runs(
+    tmp_path: Path, browser
+) -> None:
+    """Mid-timeline scroll position survives Settings mode switches and Runs unmounts."""
+    ctx = _start_server(tmp_path)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        _seed_long_zeus_chapter(
+            gstore,
+            thread_id="zth-scroll-mid",
+            title="Long Architecture Review",
+            marker="MID",
+            turns=18,
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 720})
+        page.goto(f"{ctx['url']}/?nosse=1")
+
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "[MID A17]", timeout=10_000
+        )
+        page.locator("#zeus-sidebar-toggle").click()
+        expect(page.locator("#zeus-nav-settings")).to_be_visible()
+
+        initial = page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-timeline');
+              return {
+                scrollTop: el.scrollTop,
+                scrollHeight: el.scrollHeight,
+                clientHeight: el.clientHeight,
+              };
+            }"""
+        )
+        max_scroll = initial["scrollHeight"] - initial["clientHeight"]
+        assert max_scroll > 800
+        assert (max_scroll - initial["scrollTop"]) <= 24
+        expect(page.locator("#zeus-scroll-to-end")).to_have_count(0)
+
+        # Scroll to the middle of the timeline and confirm scroll-to-end button appears.
+        target_top = round(max_scroll * 0.42)
+        page.evaluate(
+            """(top) => {
+              const el = document.getElementById('zeus-timeline');
+              el.scrollTop = top;
+              el.dispatchEvent(new Event('scroll'));
+            }""",
+            target_top,
+        )
+        expect(page.locator("#zeus-scroll-to-end")).to_be_visible(timeout=5_000)
+
+        # 1) Switch to Settings (keeps ZeusShell mounted, unmounts #zeus-timeline) and back.
+        page.locator("#zeus-nav-settings").click()
+        expect(page.locator("#settings-page")).to_be_visible(timeout=5_000)
+        expect(page.locator("#zeus-timeline")).to_have_count(0)
+
+        page.locator("#zeus-nav-agent").click()
+        expect(page.locator("#zeus-timeline")).to_be_visible(timeout=5_000)
+        expect(page.locator("#zeus-scroll-to-end")).to_be_visible(timeout=5_000)
+        after_settings = page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-timeline');
+              return {
+                scrollTop: el.scrollTop,
+                scrollHeight: el.scrollHeight,
+                clientHeight: el.clientHeight,
+              };
+            }"""
+        )
+        assert abs(after_settings["scrollTop"] - target_top) <= 12
+        assert (
+            after_settings["scrollHeight"]
+            - after_settings["scrollTop"]
+            - after_settings["clientHeight"]
+        ) > 250
+
+        # 2) Switch to Runs (fully unmounts ZeusShell) and return to Zeus.
+        page.locator("#zeus-all-runs").click()
+        expect(page.locator("#runs-index-page")).to_be_visible(timeout=10_000)
+        expect(page.locator("#zeus-shell")).to_have_count(0)
+
+        page.locator("#btn-back-zeus").click()
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "[MID A17]", timeout=10_000
+        )
+        expect(page.locator("#zeus-scroll-to-end")).to_be_visible(timeout=5_000)
+        after_runs = page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-timeline');
+              return {
+                scrollTop: el.scrollTop,
+                scrollHeight: el.scrollHeight,
+                clientHeight: el.clientHeight,
+              };
+            }"""
+        )
+        assert abs(after_runs["scrollTop"] - target_top) <= 12
+        assert (
+            after_runs["scrollHeight"]
+            - after_runs["scrollTop"]
+            - after_runs["clientHeight"]
+        ) > 250
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_zeus_scroll_snaps_instantaneously_to_bottom_without_smooth_animation(
+    tmp_path: Path, browser
+) -> None:
+    """Returning to Zeus while anchored at bottom snaps on frame 1 with zero smooth animation."""
+    ctx = _start_server(tmp_path)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        _seed_long_zeus_chapter(
+            gstore,
+            thread_id="zth-scroll-bottom",
+            title="Bottom Anchored Session",
+            marker="BOT",
+            turns=18,
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 720})
+        page.add_init_script(
+            """(() => {
+              window.__smoothScrollCalls = [];
+              const origScrollIntoView = Element.prototype.scrollIntoView;
+              Element.prototype.scrollIntoView = function(arg) {
+                if (arg && typeof arg === 'object' && arg.behavior === 'smooth') {
+                  window.__smoothScrollCalls.push({ kind: 'scrollIntoView', id: this.id || '' });
+                }
+                return origScrollIntoView.apply(this, arguments);
+              };
+              const origScrollTo = Element.prototype.scrollTo;
+              Element.prototype.scrollTo = function(arg) {
+                if (arg && typeof arg === 'object' && arg.behavior === 'smooth') {
+                  window.__smoothScrollCalls.push({ kind: 'scrollTo', id: this.id || '' });
+                }
+                return origScrollTo.apply(this, arguments);
+              };
+            })();"""
+        )
+        page.goto(f"{ctx['url']}/?nosse=1")
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "[BOT A17]", timeout=10_000
+        )
+
+        # Initial load snaps to bottom without smooth scrolling.
+        initial = page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-timeline');
+              return {
+                distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+                smoothCalls: window.__smoothScrollCalls.slice(),
+              };
+            }"""
+        )
+        assert initial["distanceFromBottom"] <= 20
+        assert initial["smoothCalls"] == []
+
+        page.locator("#zeus-sidebar-toggle").click()
+        page.locator("#zeus-nav-settings").click()
+        expect(page.locator("#settings-page")).to_be_visible(timeout=5_000)
+
+        # Reset spy and capture the very first animation frame when #zeus-timeline reappears.
+        page.evaluate(
+            """() => {
+              window.__smoothScrollCalls = [];
+              window.__firstFrameMetrics = null;
+              const obs = new MutationObserver(() => {
+                const el = document.getElementById('zeus-timeline');
+                if (!el) return;
+                obs.disconnect();
+                window.requestAnimationFrame(() => {
+                  window.__firstFrameMetrics = {
+                    scrollTop: el.scrollTop,
+                    scrollHeight: el.scrollHeight,
+                    clientHeight: el.clientHeight,
+                    distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+                  };
+                });
+              });
+              obs.observe(document.body, { childList: true, subtree: true });
+            }"""
+        )
+
+        page.locator("#zeus-nav-agent").click()
+        expect(page.locator("#zeus-timeline")).to_be_visible(timeout=5_000)
+        page.wait_for_function("() => window.__firstFrameMetrics !== null", timeout=5_000)
+
+        result = page.evaluate(
+            """() => ({
+              firstFrame: window.__firstFrameMetrics,
+              smoothCalls: window.__smoothScrollCalls.slice(),
+            })"""
+        )
+        assert result["firstFrame"]["scrollHeight"] - result["firstFrame"]["clientHeight"] > 800
+        assert result["firstFrame"]["distanceFromBottom"] <= 20
+        assert result["smoothCalls"] == []
+        expect(page.locator("#zeus-scroll-to-end")).to_have_count(0)
+
+        # Explicit click on the floating "scroll to end" button still uses smooth scrolling.
+        page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-timeline');
+              el.scrollTop = 300;
+              el.dispatchEvent(new Event('scroll'));
+            }"""
+        )
+        expect(page.locator("#zeus-scroll-to-end")).to_be_visible(timeout=5_000)
+        page.evaluate("() => { window.__smoothScrollCalls = []; }")
+        page.locator("#zeus-scroll-to-end").click()
+        smooth_after_click = page.evaluate("() => window.__smoothScrollCalls.slice()")
+        assert len(smooth_after_click) == 1
+        assert smooth_after_click[0]["kind"] == "scrollTo"
+        assert smooth_after_click[0]["id"] == "zeus-timeline"
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_zeus_scroll_memory_isolates_chapters_independently(
+    tmp_path: Path, browser
+) -> None:
+    """Switching between different Zeus chapters restores each chapter's own scroll position."""
+    ctx = _start_server(tmp_path)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        ch_alpha = _seed_long_zeus_chapter(
+            gstore,
+            thread_id="zth-scroll-alpha",
+            title="Alpha Chapter",
+            marker="ALPHA",
+            turns=18,
+        )
+        ch_beta = _seed_long_zeus_chapter(
+            gstore,
+            thread_id="zth-scroll-beta",
+            title="Beta Chapter",
+            marker="BETA",
+            turns=20,
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 720})
+        page.goto(f"{ctx['url']}/threads/{ch_alpha}?nosse=1")
+
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "[ALPHA A17]", timeout=10_000
+        )
+        page.locator("#zeus-sidebar-toggle").click()
+        page.locator("#zeus-chapters-toggle").click()
+        expect(
+            page.locator(f'#zeus-chapter-list [data-thread-id="{ch_beta}"]')
+        ).to_be_visible(timeout=5_000)
+
+        # Scroll Alpha to ~28% and record position.
+        alpha_metrics = page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-timeline');
+              return { scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+            }"""
+        )
+        alpha_target = round(
+            (alpha_metrics["scrollHeight"] - alpha_metrics["clientHeight"]) * 0.28
+        )
+        page.evaluate(
+            """(top) => {
+              const el = document.getElementById('zeus-timeline');
+              el.scrollTop = top;
+              el.dispatchEvent(new Event('scroll'));
+            }""",
+            alpha_target,
+        )
+        expect(page.locator("#zeus-scroll-to-end")).to_be_visible(timeout=5_000)
+
+        # Switch to Beta for the first time: must snap to bottom (not bleed Alpha's position).
+        page.locator(f'#zeus-chapter-list [data-thread-id="{ch_beta}"]').click()
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "[BETA A19]", timeout=10_000
+        )
+        beta_initial = page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-timeline');
+              return {
+                scrollTop: el.scrollTop,
+                scrollHeight: el.scrollHeight,
+                clientHeight: el.clientHeight,
+                distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+              };
+            }"""
+        )
+        assert beta_initial["distanceFromBottom"] <= 20
+        expect(page.locator("#zeus-scroll-to-end")).to_have_count(0)
+
+        # Scroll Beta to ~66% (distinct from Alpha's target by > 400px).
+        beta_target = round(
+            (beta_initial["scrollHeight"] - beta_initial["clientHeight"]) * 0.66
+        )
+        assert abs(beta_target - alpha_target) > 400
+        page.evaluate(
+            """(top) => {
+              const el = document.getElementById('zeus-timeline');
+              el.scrollTop = top;
+              el.dispatchEvent(new Event('scroll'));
+            }""",
+            beta_target,
+        )
+        expect(page.locator("#zeus-scroll-to-end")).to_be_visible(timeout=5_000)
+
+        # Switch back to Alpha -> restores alpha_target.
+        page.locator(f'#zeus-chapter-list [data-thread-id="{ch_alpha}"]').click()
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "[ALPHA A17]", timeout=10_000
+        )
+        expect(page.locator("#zeus-scroll-to-end")).to_be_visible(timeout=5_000)
+        alpha_restored = page.evaluate(
+            "() => document.getElementById('zeus-timeline').scrollTop"
+        )
+        assert abs(alpha_restored - alpha_target) <= 12
+
+        # Switch back to Beta -> restores beta_target.
+        page.locator(f'#zeus-chapter-list [data-thread-id="{ch_beta}"]').click()
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "[BETA A19]", timeout=10_000
+        )
+        expect(page.locator("#zeus-scroll-to-end")).to_be_visible(timeout=5_000)
+        beta_restored = page.evaluate(
+            "() => document.getElementById('zeus-timeline').scrollTop"
+        )
+        assert abs(beta_restored - beta_target) <= 12
+        page.close()
+    finally:
+        _stop_server(ctx)

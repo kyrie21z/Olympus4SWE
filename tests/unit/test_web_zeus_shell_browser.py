@@ -3074,4 +3074,3 @@ def test_tool_call_disclosure_copy_and_chapter_markdown_export(
         page.close()
     finally:
         _stop_server(ctx)
-

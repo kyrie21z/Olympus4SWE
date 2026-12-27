@@ -1234,7 +1234,7 @@ class HermesToolkit:
                             "type": "string",
                             "description": (
                                 "Optional external driver override (e.g. 'pi', 'opencode', "
-                                "'codebuddy', or 'pi@model')."
+                                "'codebuddy', 'codex', 'zcode', 'antigravity', or 'pi@model')."
                             ),
                         },
                         "model": {

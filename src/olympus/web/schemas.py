@@ -1221,6 +1221,7 @@ class ProviderStatus(StrictModel):
     available: bool = False
     models: list[ModelCatalogItem] = Field(default_factory=list)
     error: str | None = None
+    supports_control_plane: bool = True
 
 
 class ProvidersResponse(StrictModel):

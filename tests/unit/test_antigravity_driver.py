@@ -55,8 +55,18 @@ if prompt == "broken":
 if prompt == "empty":
     sys.exit()
 if prompt == "error":
-    emit("result",status="ERROR",error=os.environ["GOOGLE_API_KEY"])
+    emit("result",status="ERROR",conversation_id="bad-conv-id",error=os.environ["GOOGLE_API_KEY"])
     sys.exit(1)
+if prompt == "conv_init":
+    cid = "11111111-2222-3333-4444-555555555555"
+    print(json.dumps({"event":"init","conversation_id":cid,"init":{"model":"gemini-4-neon-high"}}),flush=True)
+    emit("step_update",conversation_id=cid,step_index=1,state="DONE",step_type="agent_response",text_delta="turn1")
+    emit("result",conversation_id=cid,status="SUCCESS",num_turns=1,response="turn1")
+    sys.exit()
+if prompt == "conv_result_only":
+    emit("step_update",step_index=1,state="DONE",step_type="agent_response",text_delta="ok")
+    emit("result",conversation_id="aaaa1111-bbbb-2222-cccc-333333333333",status="SUCCESS",num_turns=1,response="ok")
+    sys.exit()
 usage = dict(input_tokens=12,cache_read_tokens=2,output_tokens=5,thinking_tokens=3)
 emit("step_update",step_index=1,state="ACTIVE",step_type="agent_response",text_delta="hi")
 emit("step_update",step_index=1,state="DONE",step_type="agent_response",text_delta="!",usage=usage)
@@ -280,3 +290,49 @@ def test_budget_preflight_and_receipt_failure(agy: Path, monkeypatch: pytest.Mon
     result = driver.run_turn(request_for(agy.parent, "blocked"))
     assert result.stop_reason.startswith("budget_exhausted")
     assert json.loads((agy.parent / "command.json").read_text())[1] == "hello"
+
+
+def test_conversation_id_extraction_and_session_dir_resume(agy: Path) -> None:
+    root = agy.parent
+    session_dir = root / "driver_session"
+    driver = AntigravityDriver()
+    assert driver.supports_read_only is False
+    assert driver.supports_disable_tools is False
+
+    # Turn 1 with synthetic olympus-* session_id omits --conversation and persists agy UUID.
+    req1 = request_for(root, "conv_init").model_copy(
+        update={"session_dir": session_dir, "session_id": "olympus-run-123"}
+    )
+    out1 = driver.run_turn(req1)
+    assert out1.completed is True
+    assert out1.session_id == "11111111-2222-3333-4444-555555555555"
+    assert out1.native_session_persisted is True
+    args1, _ = json.loads((root / "command.json").read_text())
+    assert "--conversation" not in args1
+    assert (session_dir / "session_id.txt").read_text(encoding="utf-8").strip() == out1.session_id
+
+    # Turn 2 resumes using persisted session_id.txt instead of synthetic olympus-* ID.
+    req2 = request_for(root, "conv_result_only").model_copy(
+        update={"session_dir": session_dir, "session_id": "olympus-run-123"}
+    )
+    out2 = driver.run_turn(req2)
+    assert out2.completed is True
+    assert out2.session_id == "aaaa1111-bbbb-2222-cccc-333333333333"
+    assert out2.native_session_persisted is True
+    args2, _ = json.loads((root / "command.json").read_text())
+    assert args2[args2.index("--conversation") + 1] == "11111111-2222-3333-4444-555555555555"
+    assert (session_dir / "session_id.txt").read_text(encoding="utf-8").strip() == out2.session_id
+
+
+def test_failed_turn_does_not_persist_echoed_error_conversation_id(
+    agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "secret-key-value")
+    root = agy.parent
+    session_dir = root / "err_session"
+    req = request_for(root, "error").model_copy(update={"session_dir": session_dir})
+    out = AntigravityDriver().run_turn(req)
+    assert out.completed is False
+    assert out.session_id is None
+    assert out.native_session_persisted is False
+    assert not (session_dir / "session_id.txt").exists()

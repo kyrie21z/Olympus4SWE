@@ -208,6 +208,13 @@ def _ensure_driver_available(driver_name: str) -> None:
             raise ExternalDriverUnavailableError(
                 "Configured primary driver 'zcode' is not available on PATH."
             )
+    elif normalized in {"antigravity", "agy"}:
+        from olympus.harness.antigravity import antigravity_available
+
+        if not antigravity_available():
+            raise ExternalDriverUnavailableError(
+                "Configured primary driver 'antigravity' is not available on PATH."
+            )
 
 
 class DriverLLMProvider:
@@ -252,6 +259,13 @@ class DriverLLMProvider:
             )
             resolved_driver, _ = registry.resolve(target.to_driver_spec())
             self._driver = resolved_driver
+        if not getattr(self._driver, "supports_disable_tools", True) or not getattr(
+            self._driver, "supports_read_only", True
+        ):
+            raise ExternalDriverUnavailableError(
+                f"External driver {target.driver!r} does not support enforced read-only / "
+                "no-tools control-plane execution; use it as a coding worker driver instead."
+            )
 
     @property
     def driver(self) -> AgentDriver:

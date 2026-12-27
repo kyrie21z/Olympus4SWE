@@ -116,11 +116,36 @@ class _Handle:
 
 
 _FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "reasoning_tokens")
+_SAFE_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def _is_safe_conversation_id(value: str) -> bool:
+    return bool(_SAFE_CONVERSATION_ID_RE.match(value))
+
+
+def _resolve_conversation_arg(request: DriverTurnRequest) -> str | None:
+    if request.session_dir is not None:
+        saved_file = request.session_dir / "session_id.txt"
+        if saved_file.is_file():
+            with suppress(OSError):
+                saved = saved_file.read_text(encoding="utf-8").strip()
+                if saved and _is_safe_conversation_id(saved):
+                    return saved
+        caller = (request.session_id or "").strip()
+        if caller and not caller.startswith("olympus-") and _is_safe_conversation_id(caller):
+            return caller
+        return None
+    caller = (request.session_id or "").strip()
+    if caller and _is_safe_conversation_id(caller):
+        return caller
+    return None
 
 
 class AntigravityDriver:
     name = "antigravity"
     records_usage_internally = True
+    supports_read_only = False
+    supports_disable_tools = False
 
     def __init__(
         self,
@@ -166,8 +191,9 @@ class AntigravityDriver:
         ]
         if request.model:
             command.extend(["--model", request.model])
-        if request.session_id:
-            command.extend(["--conversation", request.session_id])
+        conversation_id = _resolve_conversation_arg(request)
+        if conversation_id:
+            command.extend(["--conversation", conversation_id])
         user_prompt = format_prompt_with_images(request.user_prompt, request.images)
         prompt = "\n\n".join(filter(None, (request.system_prompt, user_prompt)))
         sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
@@ -272,6 +298,13 @@ class _Turn:
         self.error = ""
         self.success = False
         self.diagnostic = ""
+        self.session_id: str | None = None
+
+    def _record_conversation_id(self, value: Any) -> None:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned and _is_safe_conversation_id(cleaned):
+                self.session_id = cleaned
 
     def drain_stderr(self, stream: Any) -> None:
         # Drain even after the preview fills so the child cannot block on a full pipe.
@@ -326,6 +359,12 @@ class _Turn:
 
     def consume(self, record: dict[str, Any], handle: _Handle) -> None:
         event = record.get("event")
+        if event == "init":
+            self._record_conversation_id(record.get("conversation_id"))
+            init_data = record.get("init")
+            if isinstance(init_data, dict):
+                self._record_conversation_id(init_data.get("conversation_id"))
+            return
         if event not in ("result", "step_update"):
             return
         data = record.get(event)
@@ -335,6 +374,9 @@ class _Turn:
             raise ValueError
         if event == "result":
             self.success = data.get("status") == "SUCCESS"
+            if self.success:
+                self._record_conversation_id(record.get("conversation_id"))
+                self._record_conversation_id(data.get("conversation_id"))
             if not self.success:
                 self.error = "antigravity_error: " + self.clean(data.get("error") or "failed")[:500]
             self.steps = max(self.steps, int(data.get("num_turns") or int(self.success)))
@@ -344,6 +386,8 @@ class _Turn:
             if data.get("response") is not None:
                 self.content = self.clean(data["response"])
             return
+        self._record_conversation_id(record.get("conversation_id"))
+        self._record_conversation_id(data.get("conversation_id"))
         index = int(data["step_index"]) if "step_index" in data else -1
         if index < 0 or index in self.done:
             return
@@ -410,6 +454,19 @@ class _Turn:
             except Exception as exc:
                 self.emit("receipt.persist_error", {"error": self.clean(str(exc))[:300]})
         self.emit("receipt", receipt)
+        native_persisted = False
+        if not reason and self.session_id:
+            if self.request.session_dir is not None:
+                try:
+                    self.request.session_dir.mkdir(parents=True, exist_ok=True)
+                    (self.request.session_dir / "session_id.txt").write_text(
+                        self.session_id + "\n", encoding="utf-8"
+                    )
+                    native_persisted = True
+                except OSError:
+                    native_persisted = False
+            else:
+                native_persisted = True
         return TurnOutcome(
             completed=not reason,
             stop_reason=reason or "final_response",
@@ -421,4 +478,6 @@ class _Turn:
             total_reasoning_tokens=self.totals["reasoning_tokens"],
             receipt=receipt,
             driver_name=self.driver.name,
+            session_id=self.session_id,
+            native_session_persisted=native_persisted,
         )

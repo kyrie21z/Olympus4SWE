@@ -164,12 +164,33 @@ def test_auto_fails_closed_without_external_drivers(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
     monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
 
     with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
         resolve_driver_spec("auto", provider=_StubExternalProvider())
     with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
         resolve_driver_spec("auto", provider=MockLLMProvider())
+
+
+@pytest.mark.real_driver_resolution
+def test_auto_falls_back_to_antigravity_when_other_drivers_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import olympus.harness.opencode as opencode_mod
+    import olympus.harness.pi as pi_mod
+
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
+    monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+
+    assert resolve_driver_spec("auto", provider=_StubExternalProvider()) == "antigravity@demo-model"
+    assert (
+        resolve_driver_spec("auto@gemini-4-neon-high", provider=_StubExternalProvider())
+        == "antigravity@gemini-4-neon-high"
+    )
 
 
 @pytest.mark.real_driver_resolution
@@ -198,6 +219,7 @@ def test_register_external_driver_supports_future_agents(
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
     monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
 
     register_external_driver(

@@ -80,6 +80,7 @@ def test_olympus_home_isolation_and_empty_home_read_safety(tmp_path: Path) -> No
         "codebuddy",
         "codex",
         "zcode",
+        "antigravity",
     }
     assert engine_body["budget"] == {
         "total_runs": 0,

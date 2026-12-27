@@ -421,14 +421,20 @@ def test_availability_registry_and_auto_resolution(
     assert resolve_driver_spec("claude_code@demo-model", provider=_Provider()) == (
         "claude_code@demo-model"
     )
+    import olympus.harness.antigravity as agy_mod
     import olympus.harness.claude_code as cc_mod
     import olympus.harness.codebuddy as cb_mod
     import olympus.harness.opencode as oc_mod
     import olympus.harness.pi as pi_mod
     import olympus.harness.zcode as zc_mod
 
-    for mod, name in ((pi_mod, "pi_available"), (oc_mod, "opencode_available"),
-                      (cb_mod, "codebuddy_available"), (zc_mod, "zcode_available")):
+    for mod, name in (
+        (pi_mod, "pi_available"),
+        (oc_mod, "opencode_available"),
+        (cb_mod, "codebuddy_available"),
+        (zc_mod, "zcode_available"),
+        (agy_mod, "antigravity_available"),
+    ):
         monkeypatch.setattr(mod, name, lambda: False)
     monkeypatch.setattr(cc_mod, "claude_code_available", lambda: True)
     with pytest.raises(ExternalDriverUnavailableError):

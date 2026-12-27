@@ -169,6 +169,9 @@ export function ModelSlotPicker({
   }
 
   function selectProviderEntry(entry: ProviderStatus) {
+    if (allowApiProviders && entry.kind === "driver" && entry.supports_control_plane === false) {
+      return;
+    }
     setSearch("");
     const kind: "api" | "driver" = entry.kind === "driver" ? "driver" : "api";
     const firstModel = entry.models?.[0]?.id ?? (entry.default_model || null);
@@ -264,13 +267,21 @@ export function ModelSlotPicker({
             const active = value.kind === "driver" && value.provider === entry.id;
             const modelCount = entry.models?.length ?? 0;
             const isAvailable = Boolean(entry.available);
+            const isWorkerOnlyBlocked =
+              allowApiProviders && entry.supports_control_plane === false;
             return (
               <button
                 key={`driver:${entry.id}`}
                 type="button"
-                disabled={disabled}
+                disabled={disabled || isWorkerOnlyBlocked}
                 data-slot-provider={`${slotKey}:driver:${entry.id}`}
-                title={entry.error || `${entry.label || entry.id} (${modelCount} models)`}
+                title={
+                  isWorkerOnlyBlocked
+                    ? t(
+                        "该驱动暂不支持主控只读/禁工具隔离，请在「执行模型（Worker）」槽位中使用。",
+                      )
+                    : entry.error || `${entry.label || entry.id} (${modelCount} models)`
+                }
                 className={cn(
                   "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-60",
                   active
@@ -288,6 +299,11 @@ export function ModelSlotPicker({
                   <span className="rounded bg-secondary px-1 py-0.5 font-mono text-3xs text-muted-foreground tabular-nums">
                     {modelCount}
                   </span>
+                )}
+                {isWorkerOnlyBlocked && (
+                  <UiBadge size="sm" variant="muted">
+                    {t("仅 Worker")}
+                  </UiBadge>
                 )}
                 {!isAvailable && (
                   <span className="text-3xs text-muted-foreground">{t("未安装")}</span>
@@ -335,10 +351,10 @@ export function ModelSlotPicker({
         <div className="rounded-xl border border-dashed border-border/80 bg-background/50 px-3.5 py-2.5 text-xs text-muted-foreground">
           {allowApiProviders
             ? t(
-                "当前跟随服务端环境变量与默认可用外部驱动自动路由；点击上方任意驱动（如 pi / opencode / codebuddy）或已配置 API 提供方以锁定具体模型。",
+                "当前跟随服务端环境变量与默认可用外部驱动自动路由；点击上方任意驱动（如 pi / opencode / codebuddy / codex / zcode）或已配置 API 提供方以锁定具体模型。",
               )
             : t(
-                "编码 Worker 严格通过外部驱动执行；自动模式将按环境选择可用驱动并复用已配置 API 提供方，或直接点击上方外部驱动（如 pi / opencode / codebuddy）锁定具体模型。",
+                "编码 Worker 严格通过外部驱动执行；自动模式将按环境选择可用驱动并复用已配置 API 提供方，或直接点击上方外部驱动（如 pi / opencode / codebuddy / codex / zcode / antigravity）锁定具体模型。",
               )}
         </div>
       ) : (

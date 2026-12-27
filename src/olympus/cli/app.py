@@ -323,21 +323,23 @@ def cmd_run(
     stage_driver: Annotated[
         str | None,
         typer.Option(
-            help="Planning driver for Align/Design/Plan: auto|pi|opencode "
-            "(optionally driver@model)."
+            help="Planning driver for Align/Design/Plan: "
+            "auto|pi|opencode|codebuddy|codex|zcode (optionally driver@model)."
         ),
     ] = None,
     worker_driver: Annotated[
         str | None,
         typer.Option(
-            help="Stage 2 worker driver: auto|pi|opencode (optionally driver@model). "
+            help="Stage 2 worker driver: "
+            "auto|pi|opencode|codebuddy|codex|zcode|antigravity (optionally driver@model). "
             "Default auto selects an available external driver."
         ),
     ] = None,
     reviewer_driver: Annotated[
         str | None,
         typer.Option(
-            help="Stage 2 reviewer driver: auto|pi|opencode (optionally driver@model). "
+            help="Stage 2 reviewer driver: "
+            "auto|pi|opencode|codebuddy|codex|zcode (optionally driver@model). "
             "Default auto selects an available external driver."
         ),
     ] = None,

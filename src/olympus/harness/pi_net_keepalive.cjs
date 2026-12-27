@@ -58,6 +58,7 @@
       const next = new DispatcherCtor({
         headersTimeout: readTimeoutMs,
         bodyTimeout: readTimeoutMs,
+        allowH2: false,
         connect: {
           keepAlive: true,
           keepAliveInitialDelay: keepAliveMs,

@@ -3391,6 +3391,11 @@ export interface components {
             label: string;
             /** Models */
             models?: components["schemas"]["ModelCatalogItem"][];
+            /**
+             * Supports Control Plane
+             * @default true
+             */
+            supports_control_plane: boolean;
         };
         /** ProviderTimeoutRetry */
         ProviderTimeoutRetry: {

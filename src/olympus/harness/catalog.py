@@ -53,7 +53,7 @@ _CODEBUDDY_EFFORT_VALUES: tuple[str, ...] = (
     "max",
 )
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
@@ -73,13 +73,23 @@ _SECRET_ENV_KEYWORDS: tuple[str, ...] = (
 _CODEBUDDY_MODELS_RE = re.compile(r"Currently supported:\s*\(([^)]+)\)", re.IGNORECASE)
 _CODEBUDDY_EFFORT_RE = re.compile(r"--effort\s+<[^>]+>.*?\(([^)]+)\)", re.IGNORECASE)
 _OPENCODE_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._:@-]+)+$")
+_AGY_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+_AGY_KNOWN_FAMILIES: frozenset[str] = frozenset({"gemini", "claude", "gpt", "o1", "o3", "o4"})
 
 _DEFAULTS_FILENAME = "model_defaults.json"
 _DEFAULTS_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[tuple[str, ...], tuple[float, list[DriverCatalogEntry]]] = {}
+_INFLIGHT_PROBES: dict[tuple[str, ...], threading.Event] = {}
 
-BUILTIN_DRIVER_IDS: tuple[str, ...] = ("pi", "opencode", "codebuddy", "codex", "zcode")
+BUILTIN_DRIVER_IDS: tuple[str, ...] = (
+    "pi",
+    "opencode",
+    "codebuddy",
+    "codex",
+    "zcode",
+    "antigravity",
+)
 
 _DRIVER_LABELS: dict[str, str] = {
     "pi": "Pi",
@@ -87,6 +97,7 @@ _DRIVER_LABELS: dict[str, str] = {
     "codebuddy": "CodeBuddy",
     "codex": "Codex",
     "zcode": "ZCode",
+    "antigravity": "Antigravity",
 }
 
 
@@ -118,6 +129,7 @@ class DriverCatalogEntry(StrictModel):
     available: bool
     models: list[ModelCatalogItem] = Field(default_factory=list)
     error: str | None = None
+    supports_control_plane: bool = True
 
 
 class ModelSlotConfig(StrictModel):
@@ -607,6 +619,55 @@ def parse_codebuddy_help_output(stdout: str) -> list[ModelCatalogItem]:
     return items
 
 
+def parse_antigravity_models_output(stdout: str) -> list[ModelCatalogItem]:
+    """Parse ``agy models`` output (``<model_id>\\t<Display Name>``), stripping ANSI/spinners."""
+    text = _ANSI_ESCAPE_RE.sub("", stdout)
+    items: list[ModelCatalogItem] = []
+    seen: set[str] = set()
+    for raw_line in text.split("\n"):
+        # Handle carriage-return spinner overwrites (e.g. "Fetching...\r<id>\t<label>")
+        line = raw_line.rsplit("\r", 1)[-1].strip()
+        if not line:
+            continue
+        lower = line.lower()
+        if (
+            lower.startswith("fetching ")
+            or lower.startswith("loading ")
+            or lower.startswith("model\t")
+        ):
+            continue
+        if "\t" in line:
+            cols = [col.strip() for col in line.split("\t") if col.strip()]
+        else:
+            cols = [col.strip() for col in re.split(r"\s{2,}", line) if col.strip()]
+        if not cols:
+            continue
+        model_id = cols[0]
+        if " " in model_id or not _AGY_MODEL_ID_RE.match(model_id):
+            continue
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        label = cols[1] if len(cols) >= 2 and cols[1] else model_id
+        provider_prefix: str | None = None
+        if "/" in model_id:
+            provider_prefix = model_id.partition("/")[0] or None
+        else:
+            family = model_id.partition("-")[0].lower()
+            if family in _AGY_KNOWN_FAMILIES:
+                provider_prefix = family
+        items.append(
+            ModelCatalogItem(
+                id=model_id,
+                label=label,
+                provider_prefix=provider_prefix,
+                supports_thinking=False,
+                options=[],
+            )
+        )
+    return items
+
+
 def _resolve_cli_binary(env_var: str, default_name: str) -> str | None:
     return resolve_cli_binary(default_name, env_vars=(env_var,))
 
@@ -633,6 +694,7 @@ def _run_readonly_probe(
 
 def builtin_driver_availability_probes() -> tuple[tuple[str, Callable[[], bool]], ...]:
     """Return canonical built-in driver ``(name, available_fn)`` pairs in display order."""
+    from olympus.harness.antigravity import antigravity_available
     from olympus.harness.codebuddy import codebuddy_available
     from olympus.harness.codex import codex_available
     from olympus.harness.opencode import opencode_available
@@ -645,6 +707,7 @@ def builtin_driver_availability_probes() -> tuple[tuple[str, Callable[[], bool]]
         "codebuddy": codebuddy_available,
         "codex": codex_available,
         "zcode": zcode_available,
+        "antigravity": antigravity_available,
     }
     return tuple((name, probe_map[name]) for name in BUILTIN_DRIVER_IDS)
 
@@ -734,6 +797,38 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
             error=None if avail else "not found on PATH",
         )
 
+    if name == "antigravity":
+        from olympus.harness.antigravity import antigravity_available
+
+        binary = _resolve_cli_binary("OLYMPUS_AGY_BIN", "agy")
+        if not binary or not antigravity_available():
+            return DriverCatalogEntry(
+                id=name,
+                label=label,
+                available=False,
+                models=[],
+                error="not found on PATH",
+                supports_control_plane=False,
+            )
+        stdout, err = _run_readonly_probe([binary, "models"], timeout_seconds=timeout_seconds)
+        if err is not None or stdout is None:
+            return DriverCatalogEntry(
+                id=name,
+                label=label,
+                available=True,
+                models=[],
+                error=err,
+                supports_control_plane=False,
+            )
+        return DriverCatalogEntry(
+            id=name,
+            label=label,
+            available=True,
+            models=parse_antigravity_models_output(stdout),
+            error=None,
+            supports_control_plane=False,
+        )
+
     return DriverCatalogEntry(
         id=name, label=label, available=False, models=[], error="unknown driver"
     )
@@ -747,6 +842,7 @@ def _cache_key() -> tuple[str, ...]:
         os.getenv("OLYMPUS_CODEBUDDY_BIN", ""),
         os.getenv("OLYMPUS_CODEX_BIN", ""),
         os.getenv("OLYMPUS_ZCODE_BIN", ""),
+        os.getenv("OLYMPUS_AGY_BIN", ""),
     )
 
 
@@ -767,36 +863,54 @@ def probe_driver_catalog(
     if refresh:
         clear_cli_binary_cache()
     key = _cache_key()
-    now = time.monotonic()
+    inflight: threading.Event | None = None
     if not refresh and cache_ttl_seconds > 0:
-        with _CACHE_LOCK:
-            cached = _CATALOG_CACHE.get(key)
-            if cached is not None and (now - cached[0]) < cache_ttl_seconds:
-                return [entry.model_copy(deep=True) for entry in cached[1]]
+        while True:
+            with _CACHE_LOCK:
+                cached = _CATALOG_CACHE.get(key)
+                if cached is not None and (time.monotonic() - cached[0]) < cache_ttl_seconds:
+                    return [entry.model_copy(deep=True) for entry in cached[1]]
+                existing = _INFLIGHT_PROBES.get(key)
+                if existing is None:
+                    inflight = threading.Event()
+                    _INFLIGHT_PROBES[key] = inflight
+                    break
+            existing.wait(timeout=timeout_seconds + 8.0)
 
     driver_names = BUILTIN_DRIVER_IDS
     results_by_name: dict[str, DriverCatalogEntry] = {}
-    with ThreadPoolExecutor(max_workers=len(driver_names)) as pool:
-        futures = {
-            name: pool.submit(_probe_single_driver, name, timeout_seconds=timeout_seconds)
-            for name in driver_names
-        }
-        for name, future in futures.items():
-            try:
-                results_by_name[name] = future.result(timeout=timeout_seconds + 6.0)
-            except Exception as exc:  # noqa: BLE001 - defensive fallback
-                results_by_name[name] = DriverCatalogEntry(
-                    id=name,
-                    label=_DRIVER_LABELS.get(name, name),
-                    available=False,
-                    models=[],
-                    error=sanitize_probe_error(str(exc)) or "probe failed",
-                )
+    try:
+        with ThreadPoolExecutor(max_workers=len(driver_names)) as pool:
+            futures = {
+                name: pool.submit(_probe_single_driver, name, timeout_seconds=timeout_seconds)
+                for name in driver_names
+            }
+            for name, future in futures.items():
+                try:
+                    results_by_name[name] = future.result(timeout=timeout_seconds + 6.0)
+                except Exception as exc:  # noqa: BLE001 - defensive fallback
+                    results_by_name[name] = DriverCatalogEntry(
+                        id=name,
+                        label=_DRIVER_LABELS.get(name, name),
+                        available=False,
+                        models=[],
+                        error=sanitize_probe_error(str(exc)) or "probe failed",
+                        supports_control_plane=name != "antigravity",
+                    )
 
-    ordered = [results_by_name[name] for name in driver_names]
-    with _CACHE_LOCK:
-        _CATALOG_CACHE[key] = (time.monotonic(), [entry.model_copy(deep=True) for entry in ordered])
-    return ordered
+        ordered = [results_by_name[name] for name in driver_names]
+        with _CACHE_LOCK:
+            _CATALOG_CACHE[key] = (
+                time.monotonic(),
+                [entry.model_copy(deep=True) for entry in ordered],
+            )
+        return ordered
+    finally:
+        if inflight is not None:
+            with _CACHE_LOCK:
+                if _INFLIGHT_PROBES.get(key) is inflight:
+                    _INFLIGHT_PROBES.pop(key, None)
+            inflight.set()
 
 
 __all__ = [
@@ -809,6 +923,7 @@ __all__ = [
     "builtin_driver_availability_probes",
     "load_role_model_defaults",
     "model_defaults_path",
+    "parse_antigravity_models_output",
     "parse_codebuddy_help_output",
     "parse_opencode_models_output",
     "parse_pi_models_output",

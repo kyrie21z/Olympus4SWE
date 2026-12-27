@@ -230,6 +230,7 @@ class TurnOutcome:
     total_reasoning_tokens: int = 0
     receipt: dict[str, Any] = field(default_factory=dict)
     driver_name: str = ""
+    session_id: str | None = None
     native_session_persisted: bool = False
 
 
@@ -731,6 +732,7 @@ def resolve_driver_spec(
     3. ``opencode`` (when ``opencode_available()`` on an external-driver-eligible provider).
     4. ``codebuddy`` (when ``codebuddy_available()`` on an external-driver-eligible provider).
     5. ``zcode`` (when ``zcode_available()`` on an external-driver-eligible provider).
+    6. ``antigravity`` (when ``antigravity_available()`` on an external-driver-eligible provider).
     Raises :class:`ExternalDriverUnavailableError` if none is available.
     """
     cleaned = _reject_native_spec(spec)
@@ -746,6 +748,7 @@ def resolve_driver_spec(
             return f"{extra_name}@{model}" if model else extra_name
 
     if _is_external_driver_eligible(provider):
+        from olympus.harness.antigravity import antigravity_available
         from olympus.harness.codebuddy import codebuddy_available
         from olympus.harness.opencode import opencode_available
         from olympus.harness.pi import pi_available
@@ -759,11 +762,15 @@ def resolve_driver_spec(
             return f"codebuddy@{model}" if model else "codebuddy"
         if zcode_available():
             return f"zcode@{model}" if model else "zcode"
+        if antigravity_available():
+            return f"antigravity@{model}" if model else "antigravity"
 
     raise ExternalDriverUnavailableError(
-        "No external coding agent driver is available (checked: pi, opencode, codebuddy, zcode). "
+        "No external coding agent driver is available "
+        "(checked: pi, opencode, codebuddy, zcode, antigravity). "
         "Install Pi (https://github.com/badlogic/pi-mono), OpenCode (https://opencode.ai), "
-        "CodeBuddy (https://www.codebuddy.ai/docs/cli), or ZCode (https://zcode.z.ai/), "
+        "CodeBuddy (https://www.codebuddy.ai/docs/cli), ZCode (https://zcode.z.ai/), "
+        "or Antigravity (https://antigravity.google/docs/cli/headless/), "
         "or configure an explicit registered external driver. "
         "Custom native coding agent fallback has been removed."
     )

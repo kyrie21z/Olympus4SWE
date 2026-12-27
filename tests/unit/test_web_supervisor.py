@@ -281,7 +281,9 @@ def test_provider_and_workflow_discovery_endpoints(
                 "available",
                 "models",
                 "error",
+                "supports_control_plane",
             }
+            assert isinstance(provider["supports_control_plane"], bool)
             assert provider["kind"] in {"api", "driver"}
             assert isinstance(provider["available"], bool)
             assert isinstance(provider["models"], list)

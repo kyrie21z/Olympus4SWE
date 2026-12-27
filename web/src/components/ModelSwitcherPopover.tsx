@@ -146,7 +146,10 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
     );
   }, [activeEntry, query]);
 
-  const primaryDriver = drivers.find((d) => d.available)?.id ?? status?.drivers.find((d) => d.available)?.name ?? null;
+  const primaryDriver =
+    drivers.find((d) => d.available && d.supports_control_plane !== false)?.id ??
+    status?.drivers.find((d) => d.available && d.name !== "antigravity")?.name ??
+    null;
   const activeConfigured = apiProviders.find((p) => p.configured) ?? null;
 
   const triggerLabel = useMemo(() => {
@@ -197,8 +200,10 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
 
   async function selectModelFromEntry(entry: ProviderStatus, model: ModelCatalogItem) {
     const kind: "api" | "driver" = entry.kind === "driver" ? "driver" : "api";
+    const isWorkerOnlyDriver = kind === "driver" && entry.supports_control_plane === false;
+    const baseSlot = isWorkerOnlyDriver ? workerSlot : primarySlot;
     const currentThinking =
-      primarySlot?.provider === entry.id ? primarySlot.thinking_level ?? null : null;
+      baseSlot?.provider === entry.id ? baseSlot.thinking_level ?? null : null;
     const supported = model.options?.[0]?.values ?? [];
     const nextThinking = currentThinking && supported.includes(currentThinking) ? currentThinking : null;
     const nextSlot: ModelSlotConfig = {
@@ -207,6 +212,16 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
       model: model.id,
       thinking_level: nextThinking,
     };
+    if (isWorkerOnlyDriver) {
+      try {
+        const res = await updateModelDefaults({ worker: nextSlot });
+        setRoleDefaults(res.defaults);
+      } catch {
+        // Non-blocking fallback.
+      }
+      setOpen(false);
+      return;
+    }
     if (kind === "api") {
       updatePreferences({ defaultProvider: entry.id, defaultModel: model.id });
     } else {
@@ -393,7 +408,9 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                 <span>
                   {activeEntry.kind === "driver"
                     ? activeEntry.available
-                      ? t("外部驱动")
+                      ? activeEntry.supports_control_plane === false
+                        ? t("仅编码 Worker")
+                        : t("外部驱动")
                       : t("未安装")
                     : activeEntry.configured
                       ? t("已配置")
@@ -401,13 +418,28 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                 </span>
               </div>
 
+              {activeEntry.kind === "driver" && activeEntry.supports_control_plane === false && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-border/80 bg-secondary/50 px-2.5 py-1.5 text-2xs text-muted-foreground">
+                  <AlertCircle className="mt-0.5 size-3 shrink-0 text-primary" />
+                  <span>
+                    {t(
+                      "该驱动暂不支持主控只读/禁工具隔离，点击下方模型将设为编码 Worker 默认模型。",
+                    )}
+                  </span>
+                </div>
+              )}
+
               {filteredModels.length > 0 ? (
                 <div className="flex max-h-[175px] flex-col gap-1 overflow-y-auto">
                   {filteredModels.map((model) => {
-                    const isActive =
-                      (prefs.defaultProvider === activeEntry.id && prefs.defaultModel === model.id) ||
-                      (primarySlot?.provider === activeEntry.id &&
-                        primarySlot?.model === model.id);
+                    const isWorkerOnlyDriver =
+                      activeEntry.kind === "driver" && activeEntry.supports_control_plane === false;
+                    const isActive = isWorkerOnlyDriver
+                      ? workerSlot?.provider === activeEntry.id && workerSlot?.model === model.id
+                      : (prefs.defaultProvider === activeEntry.id &&
+                          prefs.defaultModel === model.id) ||
+                        (primarySlot?.provider === activeEntry.id &&
+                          primarySlot?.model === model.id);
                     return (
                       <button
                         key={model.id}

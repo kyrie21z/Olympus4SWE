@@ -418,11 +418,17 @@ export const EN: Record<string, string> = {
   "驱动可用": "drivers ready",
   "API 已配置": "API configured",
   "未安装": "Not installed",
+  "仅 Worker": "Worker only",
+  "仅编码 Worker": "Coding worker only",
+  "该驱动暂不支持主控只读/禁工具隔离，请在「执行模型（Worker）」槽位中使用。":
+    "This driver does not support read-only / no-tools control-plane isolation; configure it in the Worker Model slot instead.",
+  "该驱动暂不支持主控只读/禁工具隔离，点击下方模型将设为编码 Worker 默认模型。":
+    "This driver does not support read-only / no-tools control-plane isolation; selecting a model below updates the Coding Worker default.",
   "API": "API",
-  "当前跟随服务端环境变量与默认可用外部驱动自动路由；点击上方任意驱动（如 pi / opencode / codebuddy）或已配置 API 提供方以锁定具体模型。":
-    "Following server environment and available external drivers automatically; choose a driver (pi / opencode / codebuddy) or configured API provider above to pin a model.",
-  "编码 Worker 严格通过外部驱动执行；自动模式将按环境选择可用驱动并复用已配置 API 提供方，或直接点击上方外部驱动（如 pi / opencode / codebuddy）锁定具体模型。":
-    "Coding workers run strictly via external drivers; Auto picks an available driver with your configured API provider, or select a driver (pi / opencode / codebuddy) above to pin a specific model.",
+  "当前跟随服务端环境变量与默认可用外部驱动自动路由；点击上方任意驱动（如 pi / opencode / codebuddy / codex / zcode）或已配置 API 提供方以锁定具体模型。":
+    "Following server environment and available external drivers automatically; choose a driver (pi / opencode / codebuddy / codex / zcode) or configured API provider above to pin a model.",
+  "编码 Worker 严格通过外部驱动执行；自动模式将按环境选择可用驱动并复用已配置 API 提供方，或直接点击上方外部驱动（如 pi / opencode / codebuddy / codex / zcode / antigravity）锁定具体模型。":
+    "Coding workers run strictly via external drivers; Auto picks an available driver with your configured API provider, or select a driver (pi / opencode / codebuddy / codex / zcode / antigravity) above to pin a specific model.",
   "2. 选择模型": "2. Choose Model",
   "搜索模型或前缀…": "Filter models or provider prefix…",
   "搜索模型或提供方前缀…": "Filter models or provider prefix…",

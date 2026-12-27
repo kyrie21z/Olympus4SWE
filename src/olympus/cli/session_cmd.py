@@ -82,23 +82,32 @@ StageDriverOpt = Annotated[
     str | None,
     typer.Option(
         "--stage-driver",
-        help="Planning driver for Align/Design/Plan: auto|pi|opencode (optionally driver@model).",
+        help=(
+            "Planning driver for Align/Design/Plan: "
+            "auto|pi|opencode|codebuddy|codex|zcode (optionally driver@model)."
+        ),
     ),
 ]
 WorkerDriverOpt = Annotated[
     str | None,
     typer.Option(
         "--worker-driver",
-        help="Stage 2 worker driver: auto|pi|opencode (optionally driver@model). "
-        "Default auto selects an available external agent (Pi or OpenCode).",
+        help=(
+            "Stage 2 worker driver: "
+            "auto|pi|opencode|codebuddy|codex|zcode|antigravity (optionally driver@model). "
+            "Default auto selects an available external agent."
+        ),
     ),
 ]
 ReviewerDriverOpt = Annotated[
     str | None,
     typer.Option(
         "--reviewer-driver",
-        help="Stage 2 reviewer driver: auto|pi|opencode (optionally driver@model). "
-        "Default auto selects an available external agent (Pi or OpenCode).",
+        help=(
+            "Stage 2 reviewer driver: "
+            "auto|pi|opencode|codebuddy|codex|zcode (optionally driver@model). "
+            "Default auto selects an available external agent."
+        ),
     ),
 ]
 MonitorModelOpt = Annotated[

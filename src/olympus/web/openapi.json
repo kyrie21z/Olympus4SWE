@@ -6656,6 +6656,11 @@
             },
             "title": "Models",
             "type": "array"
+          },
+          "supports_control_plane": {
+            "default": true,
+            "title": "Supports Control Plane",
+            "type": "boolean"
           }
         },
         "required": [

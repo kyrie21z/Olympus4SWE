@@ -83,6 +83,32 @@ def test_pi_net_keepalive_strips_itself_from_node_options_for_children(
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node binary not available")
+def test_pi_net_keepalive_disables_http2_on_rebuilt_dispatcher() -> None:
+    node = shutil.which("node")
+    assert node is not None
+    preload = str(_KEEPALIVE_SCRIPT.resolve())
+    probe = (
+        "const sym = Symbol.for('undici.globalDispatcher.1');"
+        "class FakeDispatcher { constructor(opts) { this.opts = opts; } }"
+        "globalThis[sym] = new FakeDispatcher({});"
+        f"require({json.dumps(preload)});"
+        "console.log(JSON.stringify(globalThis[sym].opts));"
+    )
+    proc = subprocess.run(
+        [node, "-e", probe],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    opts = json.loads(proc.stdout.strip())
+    assert opts["allowH2"] is False
+    assert opts["headersTimeout"] >= 300_000
+    assert opts["bodyTimeout"] >= 300_000
+    assert opts["connect"]["keepAlive"] is True
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node binary not available")
 def test_pi_net_keepalive_preserves_distinct_preload_and_strips_renamed_symlink(
     tmp_path: Path,
 ) -> None:

@@ -214,6 +214,7 @@ class RunSupervisor:
                     "available": configured,
                     "models": model_items,
                     "error": None,
+                    "supports_control_plane": True,
                 }
             )
         if include_drivers:
@@ -231,6 +232,7 @@ class RunSupervisor:
                         "available": driver_entry.available,
                         "models": [m.model_dump(mode="json") for m in driver_entry.models],
                         "error": driver_entry.error,
+                        "supports_control_plane": driver_entry.supports_control_plane,
                     }
                 )
         return statuses

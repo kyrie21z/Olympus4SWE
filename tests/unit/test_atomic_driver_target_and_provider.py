@@ -610,3 +610,33 @@ def test_driver_prefixed_provider_works_in_session_runner_and_supervisor(
     )
     with pytest.raises(ExternalDriverUnavailableError):
         sup2.resolve_provider(run_id)
+
+
+def test_driver_llm_provider_fails_closed_for_antigravity_control_plane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import olympus.harness.antigravity as agy_mod
+
+    monkeypatch.setattr(agy_mod, "antigravity_available", lambda: False)
+    with pytest.raises(ExternalDriverUnavailableError, match="not available on PATH"):
+        DriverLLMProvider(
+            target=DriverTarget(driver="antigravity", model="gemini-4-neon-high"),
+            workspace_root=tmp_path,
+        )
+
+    monkeypatch.setattr(agy_mod, "antigravity_available", lambda: True)
+    with pytest.raises(
+        ExternalDriverUnavailableError, match="does not support enforced read-only"
+    ):
+        DriverLLMProvider(
+            target=DriverTarget(driver="antigravity", model="gemini-4-neon-high"),
+            workspace_root=tmp_path,
+        )
+
+    with pytest.raises(
+        ExternalDriverUnavailableError, match="does not support enforced read-only"
+    ):
+        DriverLLMProvider(
+            target=DriverTarget(driver="agy", model="gemini-4-neon-high"),
+            workspace_root=tmp_path,
+        )

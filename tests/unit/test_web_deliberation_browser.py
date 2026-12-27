@@ -336,27 +336,27 @@ def test_stage1_four_agent_panel_ruling_override_and_round_history(
         expect(panel).to_contain_text("创意反共识 Agent")
         expect(panel).to_contain_text("事实调研 Agent")
 
-        # Tab 3: Select option B on HD-1 and submit fast ruling -> unlocks approval
+        # Tab 3: Select option B on HD-1 and submit fast ruling -> advances round & unlocks approval
         panel.get_by_role("tab", name="③ 待你拍板与结论 (1)").click()
         panel.get_by_role("button", name="按页分页加载（每页20条）").click()
         panel.get_by_role("button", name="提交我的拍板（1/1），更新 GoalSpec").click()
-        expect(panel).to_contain_text(
-            "你的拍板：按页分页加载（每页20条）", timeout=10_000
-        )
+        expect(panel).to_contain_text("按页分页加载（每页20条）", timeout=10_000)
+        expect(panel).to_contain_text("人工拍板（原分歧 HD-1）", timeout=10_000)
         expect(approve_btn).to_be_visible(timeout=10_000)
 
         # One-click veto / override on AI auto-resolved conflict CF-1
-        panel.get_by_role("button", name="改判", exact=True).click()
+        cf1_card = panel.locator("article", has_text="首版是否保留收藏功能")
+        cf1_card.get_by_role("button", name="改判", exact=True).click()
         override_input = panel.get_by_label("改判意见：首版是否保留收藏功能")
         override_input.fill("首版保留收藏按钮与我的收藏列表页")
         panel.get_by_role("button", name="确认改判", exact=True).click()
-        expect(panel).to_contain_text("✓ 人工改判", timeout=10_000)
+        expect(cf1_card).to_contain_text("✓ 人工改判", timeout=10_000)
 
-        # Bottom follow-up starts Round 2 -> switching back to Round 1 is strictly read-only
+        # Bottom follow-up starts next full round -> switching back to Round 1 is strictly read-only
         followup_box = panel.get_by_label("发起新一轮四角色讨论追问")
         followup_box.fill("请增加按点赞数排序的热榜视图")
         panel.get_by_role("button", name="发起新一轮 4-Agent 重议").click()
-        expect(panel.get_by_role("button", name="第 2 轮 · 人工追问")).to_be_visible(
+        expect(panel.get_by_role("button", name="第 4 轮 · 人工追问")).to_be_visible(
             timeout=15_000
         )
         panel.get_by_role("button", name="第 1 轮 · 初始讨论").click()

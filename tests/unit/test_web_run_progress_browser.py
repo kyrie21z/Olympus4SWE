@@ -108,6 +108,104 @@ def test_append_to_run_dialog_stays_centered_after_resize(workbench, browser):
     assert store.get_run(run_id)["status"] == RunStatus.COMPLETED
 
 
+def _assert_dialog_centered_in_viewport(dialog, width: int, height: int) -> None:
+    rect = dialog.evaluate(
+        """el => {
+            const r = el.getBoundingClientRect();
+            return {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+                width: r.width,
+                height: r.height,
+            };
+        }"""
+    )
+    assert rect["width"] > 0 and rect["height"] > 0
+    assert rect["left"] >= 0 and rect["top"] >= 0
+    assert rect["right"] <= width + 1 and rect["bottom"] <= height + 1
+    assert rect["left"] > 4 and rect["top"] > 4, f"Dialog pinned near origin: {rect}"
+    center_x = rect["left"] + rect["width"] / 2
+    center_y = rect["top"] + rect["height"] / 2
+    assert abs(center_x - width / 2) <= 2, f"Not horizontally centered ({width}x{height}): {rect}"
+    assert abs(center_y - height / 2) <= 2, f"Not vertically centered ({width}x{height}): {rect}"
+
+
+def test_all_modal_dialogs_centered_desktop_and_mobile(workbench, browser):
+    """Issue #516: All native <dialog> modals center on desktop (1280x800) and mobile (390x844)."""
+    store, _, url = workbench
+    run_id = store.create_run(title="blacknote-v2 Stage 1 align", workflow_name="full_sdlc_tdd")
+    store.save_spec(
+        run_id,
+        GoalSpec(
+            spec_id="spec-dialog-center-1",
+            version=3,
+            goal="Verify global dialog centering across GoalSpec, new run, and workflow library.",
+            requirements=[
+                RequirementItem(
+                    id="REQ-1",
+                    description="Render centered native modal dialogs across viewports.",
+                    acceptance_criteria=["Dialog centers horizontally and vertically"],
+                )
+            ],
+            out_of_scope=[],
+            constraints=[],
+            open_ambiguities=[
+                AmbiguityItem(
+                    id="AMB-1",
+                    question="Should anonymous users be allowed to bookmark notes?",
+                    impact="Affects auth guard on bookmark API",
+                    options=["Require login", "Allow local storage"],
+                    default_assumption="Require login",
+                    blocking=True,
+                    answer=None,
+                )
+            ],
+        ),
+    )
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        # 1. GoalSpec risk-approval modal (#hitl-dialog)
+        page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+        page.locator('[data-approve="approve_spec"]').first.click()
+        hitl_dialog = page.locator("#hitl-dialog")
+        playwright.expect(hitl_dialog).to_be_visible()
+        for width, height in [(1280, 800), (390, 844)]:
+            page.set_viewport_size({"width": width, "height": height})
+            _assert_dialog_centered_in_viewport(hitl_dialog, width, height)
+        page.keyboard.press("Escape")
+        playwright.expect(hitl_dialog).to_be_hidden()
+
+        # 2. Workflow library modal (#workflow-library-dialog)
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.get_by_role("button", name="返回 Oracle Board").click()
+        page.get_by_role("button", name="工作流库", exact=True).click()
+        wf_dialog = page.locator("#workflow-library-dialog")
+        playwright.expect(wf_dialog).to_be_visible()
+        for width, height in [(1280, 800), (390, 844)]:
+            page.set_viewport_size({"width": width, "height": height})
+            _assert_dialog_centered_in_viewport(wf_dialog, width, height)
+        page.keyboard.press("Escape")
+        playwright.expect(wf_dialog).to_be_hidden()
+
+        # 3. New advanced run modal (#new-run-dialog)
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.goto(f"{url}/runs?lang=zh")
+        page.get_by_role("button", name="新建高级运行").click()
+        new_run_dialog = page.locator("#new-run-dialog")
+        playwright.expect(new_run_dialog).to_be_visible()
+        for width, height in [(1280, 800), (390, 844)]:
+            page.set_viewport_size({"width": width, "height": height})
+            _assert_dialog_centered_in_viewport(new_run_dialog, width, height)
+        page.keyboard.press("Escape")
+        playwright.expect(new_run_dialog).to_be_hidden()
+    finally:
+        page.close()
+
+
 def test_builtin_workflow_previews_follow_declared_routes(workbench, browser):
     _, run_id, url = workbench
     workflows = httpx.get(f"{url}/api/workflows").json()["workflows"]

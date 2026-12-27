@@ -138,6 +138,10 @@ import type { Theme } from "../state/workbench";
 import { CommandPalette, type CommandPaletteAction } from "./CommandPalette";
 import { ComposerEscalationDock } from "./ComposerEscalationDock";
 import { ShortcutsDialog } from "./ShortcutsDialog";
+import {
+  EscalationLiveProgressStrip,
+  isDelegationActivelyRunning,
+} from "./EscalationLiveProgressStrip";
 import { EscalationRulingCard } from "./EscalationRulingCard";
 import { InlineCodeText } from "./InlineCodeText";
 import { ProjectSidebarSection } from "./ProjectSidebarSection";
@@ -879,7 +883,13 @@ export function ZeusShell({
       const escPart = next.pending_escalations
         .map((esc) => `${esc.escalation_id}:${esc.status}:${esc.updated_at}`)
         .join(",");
-      const fingerprint = `${summaryPart}|${turnsPart}|${queuedPart}|${next.running_delegation_count}|${escPart}`;
+      const projectsPart = (next.projects ?? [])
+        .map(
+          (proj) =>
+            `${proj.project_id}:${proj.active_delegation_count}:${proj.active_run_count}:${proj.latest_run_id ?? ""}:${proj.updated_at}`,
+        )
+        .join(",");
+      const fingerprint = `${summaryPart}|${turnsPart}|${queuedPart}|${next.running_delegation_count}|${escPart}|${projectsPart}`;
       if (fingerprint !== lastFingerprintRef.current) {
         lastFingerprintRef.current = fingerprint;
         void loadChapters(nextIds, nextTarget);
@@ -889,6 +899,26 @@ export function ZeusShell({
   );
 
   useZeusStream({ apply: handleSnapshot }, { enabled: true, sse });
+
+  const hasActivelyRunningDelegation = useMemo(() => {
+    for (const id of visibleChapterIds) {
+      const detail = chaptersById[id];
+      if (detail?.delegations?.some((d) => isDelegationActivelyRunning(d))) {
+        return true;
+      }
+    }
+    return false;
+  }, [chaptersById, visibleChapterIds]);
+
+  useEffect(() => {
+    if (activeMode !== "zeus" || !hasActivelyRunningDelegation || visibleChapterIds.length === 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void loadChapters(visibleChapterIds, targetThreadId);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [activeMode, hasActivelyRunningDelegation, loadChapters, targetThreadId, visibleChapterIds]);
 
   useEffect(() => {
     const pollThreadId = targetThreadId ?? localTurn?.thread_id ?? null;
@@ -4428,8 +4458,42 @@ export function ZeusShell({
                           );
                         }
 
+                        const linkedDelegation = item.data.delegation_id
+                          ? (chapter.delegations ?? []).find(
+                              (d) => d.delegation_id === item.data.delegation_id,
+                            ) ?? null
+                          : null;
+                        const delegationHasNewerPending = Boolean(
+                          item.data.delegation_id &&
+                            (chapter.escalations ?? []).some(
+                              (other) =>
+                                other.delegation_id === item.data.delegation_id &&
+                                other.escalation_id !== item.data.escalation_id &&
+                                other.status === "awaiting_user",
+                            ),
+                        );
+                        const latestResolvedForDelegationId = item.data.delegation_id
+                          ? [...(chapter.escalations ?? [])]
+                              .reverse()
+                              .find(
+                                (other) =>
+                                  other.delegation_id === item.data.delegation_id &&
+                                  (other.status === "user_resolved" ||
+                                    other.status === "applied"),
+                              )?.escalation_id ?? null
+                          : null;
+                        const showLiveProgressStrip =
+                          (item.data.status === "user_resolved" ||
+                            item.data.status === "applied") &&
+                          item.data.escalation_id === latestResolvedForDelegationId &&
+                          isDelegationActivelyRunning(linkedDelegation) &&
+                          !delegationHasNewerPending;
+
                         return (
-                          <div key={item.data.escalation_id} className="ml-0 sm:ml-6">
+                          <div
+                            key={item.data.escalation_id}
+                            className="ml-0 flex flex-col gap-2 sm:ml-6"
+                          >
                             <EscalationRulingCard
                               escalation={item.data}
                               onResolved={handleEscalationResolved}
@@ -4438,6 +4502,12 @@ export function ZeusShell({
                               onOpenNyxDoc={handleOpenNyxRef}
                               onDiscussInChat={handleDiscussEscalationInChat}
                             />
+                            {showLiveProgressStrip && (
+                              <EscalationLiveProgressStrip
+                                delegation={linkedDelegation}
+                                escalation={item.data}
+                              />
+                            )}
                           </div>
                         );
                       })}

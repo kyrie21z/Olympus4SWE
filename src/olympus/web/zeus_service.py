@@ -548,10 +548,16 @@ class ZeusWebBridge:
             if not runnable:
                 return 0
 
-            pre_state: dict[str, tuple[str, int]] = {}
+            pre_state: dict[str, tuple[str, int, str, tuple[int, str] | None]] = {}
             for d, _sig in runnable:
                 esc_count = len(ro_store.list_escalations(delegation_id=d.delegation_id))
-                pre_state[d.delegation_id] = (d.status, esc_count)
+                pre_prog = self._probe_delegation_four_agent_progress(d, state_dir_map)
+                pre_prog_key = (
+                    (pre_prog.round_index, pre_prog.active_phase)
+                    if pre_prog is not None
+                    else None
+                )
+                pre_state[d.delegation_id] = (d.status, esc_count, d.summary, pre_prog_key)
 
             try:
                 if allow_llm_summary or self._zeus_service_factory is not None:
@@ -579,10 +585,23 @@ class ZeusWebBridge:
                     with self._lock:
                         self._delegation_db_sig[d.delegation_id] = sig
                     new_status = str(res.get("status") or d.status)
+                    post_store = self._readonly_store()
                     post_esc_count = len(
-                        self._readonly_store().list_escalations(delegation_id=d.delegation_id)
+                        post_store.list_escalations(delegation_id=d.delegation_id)
                     )
-                    if (new_status, post_esc_count) != pre_state[d.delegation_id]:
+                    post_del = post_store.find_delegation(d.delegation_id)
+                    post_summary = post_del.summary if post_del is not None else d.summary
+                    post_prog = self._probe_delegation_four_agent_progress(
+                        post_del or d, state_dir_map
+                    )
+                    post_prog_key = (
+                        (post_prog.round_index, post_prog.active_phase)
+                        if post_prog is not None
+                        else None
+                    )
+                    if (new_status, post_esc_count, post_summary, post_prog_key) != pre_state[
+                        d.delegation_id
+                    ]:
                         changed += 1
         finally:
             self._delegation_sync_lock.release()
@@ -2370,6 +2389,7 @@ class ZeusWebBridge:
                     post_approve_action=req.post_approve_action,
                     persist_profile_rule=persist_profile_rule,
                     apply_suggested_rule=apply_suggested_rule,
+                    on_state_changed=self._bump_version,
                 )
             except (EscalationNotFoundError, ProjectNotFoundError) as exc:
                 raise NotFoundError(str(exc)) from exc

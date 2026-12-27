@@ -1427,3 +1427,351 @@ def test_browser_zeus_progress_card_dock_zoom_state_sync_and_scroll_clearance(
             page.close()
     finally:
         _stop_server(ctx)
+
+def test_browser_four_agent_custom_fork_blocking_guard_live_strip_and_round2_zero_forks(
+    tmp_path: Path,
+    browser: Any,
+) -> None:
+    """Browser E2E for P0-1/P0-2/Custom Fork:
+    1) Blocking fork guard highlights missing fork without silent duplicate card;
+    2) Custom/Other fork input + revise_only shows live progress strip immediately & on timeline;
+    3) Round 2 refreshed GoalSpec (v3, 0 stale forks) dismisses live strip & unlocks handoff.
+    Optionally saves light/dark screenshots when OLYMPUS_CAPTURE_SCREENSHOT_DIR is set.
+    """
+    capture_dir_raw = os.environ.get("OLYMPUS_CAPTURE_SCREENSHOT_DIR", "").strip()
+    capture_dir = Path(capture_dir_raw) if capture_dir_raw else None
+    if capture_dir is not None:
+        capture_dir.mkdir(parents=True, exist_ok=True)
+
+    run_id = "run-blacknote-v2"
+    release_revise = threading.Event()
+    entered_revise = threading.Event()
+    captured_rulings: list[EscalationRuling] = []
+    bridge_ref: dict[str, Any] = {}
+
+    preview_r0 = FourAgentSpecPreview(
+        run_id=run_id,
+        round_index=0,
+        spec_version=2,
+        goal_spec_hash="sha256:blacknote-v2",
+        goal_summary="黑白极简学习笔记社区 blacknote-v2",
+        executive_summary="初版四角色讨论完成，请就标签体系、排序策略与发布署名 3 项分歧拍板。",
+        acceptance_items=[
+            FourAgentAcceptanceItemPreview(
+                id="REQ-1",
+                title="极简笔记发布与阅读流",
+                actor="reader",
+                criteria=["支持图文与标签展示"],
+            ),
+            FourAgentAcceptanceItemPreview(
+                id="REQ-2",
+                title="匿名快速发布草稿",
+                actor="guest",
+                criteria=["无需登录即可发布短笔记"],
+            ),
+        ],
+        out_of_scope=["复杂富文本协作"],
+        observable_surfaces=["/", "/notes/new"],
+        resolved_conflict_count=1,
+        resolved_conflict_summaries=["配色：首版纯黑白高对比度极简主题"],
+        decision_forks=[
+            FourAgentForkPreview(
+                decision_id="HD-1",
+                topic="标签体系设计",
+                why_human_must_decide="影响笔记检索方式",
+                blocking=True,
+                options=[
+                    FourAgentForkOptionPreview(
+                        option_id="opt_hybrid_tags",
+                        label="预设频道 + 自由标签",
+                        summary="兼顾结构与灵活",
+                        is_recommended=True,
+                    ),
+                    FourAgentForkOptionPreview(
+                        option_id="opt_free_tags",
+                        label="纯自由标签",
+                        summary="最简单",
+                    ),
+                ],
+            ),
+            FourAgentForkPreview(
+                decision_id="HD-3",
+                topic="无登录社区发布笔记时，是否允许选填简短作者笔名？",
+                why_human_must_decide="决定匿名发布时的署名展示",
+                blocking=True,
+                options=[
+                    FourAgentForkOptionPreview(
+                        option_id="opt_pen_name",
+                        label="允许选填简短笔名",
+                        summary="匿名社区带署名",
+                        is_recommended=True,
+                    ),
+                    FourAgentForkOptionPreview(
+                        option_id="opt_pure_anon",
+                        label="纯匿名不填笔名",
+                        summary="零门槛发帖",
+                    ),
+                ],
+            ),
+        ],
+        can_handoff_to_hermes=True,
+        ariadne_deep_link=f"/runs/{run_id}?tab=spec&panel=four_agent",
+    )
+
+    preview_r1 = FourAgentSpecPreview(
+        run_id=run_id,
+        round_index=1,
+        spec_version=3,
+        goal_spec_hash="sha256:blacknote-v3",
+        goal_summary="黑白极简学习笔记社区 blacknote-v2（必须注册登录后发布）",
+        executive_summary=(
+            "已将全部人工拍板与补充指示落实至 GoalSpec v3：取消匿名发布与手动笔名，"
+            "新增轻量账号注册登录并强制必须登录后方可发布笔记。"
+        ),
+        acceptance_items=[
+            FourAgentAcceptanceItemPreview(
+                id="REQ-1",
+                title="预设频道 + 自由标签笔记发布",
+                actor="member",
+                criteria=["已登录用户可发布带频道与标签的笔记"],
+            ),
+            FourAgentAcceptanceItemPreview(
+                id="REQ-2",
+                title="轻量账号注册、登录与会话持久化",
+                actor="member",
+                criteria=["未登录用户尝试发布笔记时拦截并引导登录"],
+            ),
+        ],
+        out_of_scope=["匿名发帖与手动笔名"],
+        observable_surfaces=["/", "/login", "/notes/new"],
+        resolved_conflict_count=3,
+        resolved_conflict_summaries=[
+            "配色：首版纯黑白高对比度极简主题",
+            "标签体系设计：预设频道 + 自由标签",
+            "无登录社区发布笔记时，是否允许选填简短作者笔名？：必须登录后才能发布笔记，取消匿名笔名",
+        ],
+        decision_forks=[],
+        can_handoff_to_hermes=True,
+        ariadne_deep_link=f"/runs/{run_id}?tab=spec&panel=four_agent",
+    )
+
+    def _resume_bridge(
+        _project: ProjectRecord,
+        packet: EscalationPacket,
+        ruling: EscalationRuling,
+    ) -> ZeusEscalationResumeResult:
+        del _project
+        captured_rulings.append(ruling)
+        if ruling.post_approve_action == "revise_only":
+            entered_revise.set()
+            release_revise.wait(timeout=15.0)
+            return ZeusEscalationResumeResult(
+                outcome="applied",
+                status="awaiting_human",
+                summary="已更新 GoalSpec v3，等待用户确认开工",
+                dispatched_run_ids=[run_id],
+                next_escalation={
+                    "run_id": run_id,
+                    "pause_kind": FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                    "gate": "spec",
+                    "artifact_hash": preview_r1.goal_spec_hash,
+                    "hermes_thread_id": packet.hermes_thread_id,
+                    "category": "approval",
+                    "risk_tier": "medium",
+                    "question_summary": (
+                        "已按你的意见更新验货单（v3，当前无未决分歧），确认即可开工："
+                        "黑白极简学习笔记社区 blacknote-v2"
+                    ),
+                    "recommended_option_id": "handoff_hermes",
+                    "options": [o.model_dump(mode="json") for o in _four_agent_options()],
+                    "spec_preview": preview_r1.model_dump(mode="json"),
+                    "hermes_evidence": [preview_r1.executive_summary],
+                },
+            )
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="running",
+            summary="已冻结验货单 v3，Hermes 正在编排实现",
+            dispatched_run_ids=[run_id],
+            handoff_status="dispatched",
+        )
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        olympus_home = Path(kwargs["olympus_home"])
+        cfg = ZeusConfig(olympus_home=olympus_home, record_only=True)
+        svc = ZeusService(
+            provider=MockLLMProvider(model_name="mock-model"),
+            config=cfg,
+            escalation_resume_bridge=_resume_bridge,
+        )
+        bridge_ref["svc"] = svc
+        return svc
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        proj_root = tmp_path / "blacknote-repo"
+        proj_root.mkdir(parents=True, exist_ok=True)
+        proj_state_dir = proj_root / ".olympus"
+        _seed_project_four_agent_run(proj_state_dir, run_id)
+
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="blacknote-v2",
+                name="BlackNote v2",
+                root_path=str(proj_root),
+                state_dir=str(proj_state_dir),
+                context_path=str(olympus_home / "context" / "projects" / "blacknote-v2.md"),
+                default_workspace_mode="greenfield",
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(title="BlackNote v2 对齐与交付")
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="帮我做 blacknote-v2 黑白极简学习笔记社区",
+        )
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="对齐 blacknote-v2 需求并产出验货单",
+                status="awaiting_human",
+                target_hermes_thread_id="hermes-bn-1",
+                dispatched_run_ids=[run_id],
+                summary="等待用户拍板 2 项阻断分歧",
+            )
+        )
+        gstore.create_escalation(
+            EscalationPacket(
+                delegation_id=delegation.delegation_id,
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                hermes_thread_id="hermes-bn-1",
+                run_id=run_id,
+                gate="spec",
+                artifact_hash=preview_r0.goal_spec_hash,
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                category="approval",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                round_index=0,
+                question_summary=(
+                    "四体需求对齐已完成（待裁决分歧 2 项），"
+                    "请审阅验货单并选择下一步：blacknote-v2"
+                ),
+                recommended_option_id="handoff_hermes",
+                options=_four_agent_options(),
+                spec_preview=preview_r0,
+            )
+        )
+
+        page = browser.new_page(viewport={"width": 1360, "height": 900}, locale="zh-CN")
+        page.goto(ctx["url"], wait_until="networkidle")
+        dock = page.locator("#zeus-escalation-dock")
+        dock.wait_for(state="visible", timeout=10000)
+
+        # 1. Select only HD-1, leave HD-3 unselected, click handoff -> inline guard highlights HD-3
+        hd1_sel = (
+            '.four-agent-fork-option[data-decision-id="HD-1"]'
+            '[data-fork-option-id="opt_hybrid_tags"]'
+        )
+        dock.locator(hd1_sel).click()
+        dock.locator('.esc-option-card[data-option-id="handoff_hermes"]').click()
+        hd3_card = dock.locator('.four-agent-fork-card[data-decision-id="HD-3"]')
+        assert hd3_card.get_attribute("data-missing-highlight") == "true"
+        err_text = dock.locator(".esc-error").inner_text()
+        assert "无登录社区发布笔记时" in err_text
+        assert len(captured_rulings) == 0
+
+        # 2. Choose "自定义答案（Other）" for HD-3 and enter custom ruling
+        dock.locator('.four-agent-fork-custom-option[data-decision-id="HD-3"]').click()
+        custom_input = dock.locator('.four-agent-fork-custom-input[data-decision-id="HD-3"]')
+        custom_input.wait_for(state="visible", timeout=3000)
+        custom_input.fill("必须登录后才能发布笔记，取消匿名笔名")
+
+        # 3. Click revise_only + confirm -> live progress strip appears immediately
+        dock.locator('.esc-option-card[data-option-id="revise_only"]').click()
+        dock.locator(".esc-confirm-btn").click()
+        assert entered_revise.wait(timeout=8.0)
+
+        in_flight_strip = dock.locator(".esc-live-progress-strip")
+        in_flight_strip.wait_for(state="visible", timeout=5000)
+        assert "正在重新对齐需求" in in_flight_strip.inner_text()
+
+        # Verify backend already flipped delegation status to running while revise is in-flight
+        with httpx.Client(base_url=ctx["url"], timeout=5.0) as client:
+            detail_resp = client.get(f"/api/zeus/threads/{thread.thread_id}")
+            assert detail_resp.status_code == 200
+            dels = detail_resp.json()["delegations"]
+            assert dels[0]["status"] == "running"
+            assert "第 2 轮需求对齐" in (dels[0]["summary"] or "")
+
+        set_dark = (
+            "document.documentElement.classList.add('dark');"
+            "document.documentElement.dataset.theme = 'dark';"
+        )
+        set_light = (
+            "document.documentElement.classList.remove('dark');"
+            "document.documentElement.dataset.theme = 'light';"
+        )
+        if capture_dir is not None:
+            page.screenshot(
+                path=str(capture_dir / "p0_live_progress_light.png"), full_page=False
+            )
+            page.evaluate(set_dark)
+            page.wait_for_timeout(150)
+            page.screenshot(
+                path=str(capture_dir / "p0_live_progress_dark.png"), full_page=False
+            )
+            page.evaluate(set_light)
+
+        # 4. Release backend revise_only -> Round 2 card (v3, 0 stale forks) appears
+        release_revise.set()
+        zero_forks_banner = dock.locator(".four-agent-zero-forks-banner")
+        zero_forks_banner.wait_for(state="visible", timeout=10000)
+        assert "v3" in zero_forks_banner.inner_text()
+        assert "当前无未决分歧" in zero_forks_banner.inner_text()
+        assert dock.locator(".four-agent-fork-card").count() == 0
+        round_badge_text = dock.locator(".four-agent-round-badge").inner_text()
+        assert "第 2 轮" in round_badge_text or "Round 2" in round_badge_text
+        assert (
+            captured_rulings[0].fork_rulings["HD-3"]
+            == "custom:必须登录后才能发布笔记，取消匿名笔名"
+        )
+
+        if capture_dir is not None:
+            page.screenshot(
+                path=str(capture_dir / "p0_round2_zero_forks_light.png"), full_page=False
+            )
+            page.evaluate(set_dark)
+            page.wait_for_timeout(150)
+            page.screenshot(
+                path=str(capture_dir / "p0_round2_zero_forks_dark.png"), full_page=False
+            )
+            page.evaluate(set_light)
+
+        # 5. 1-click handoff_hermes on v3 -> dock clears, timeline shows live progress strip
+        dock.locator('.esc-option-card[data-option-id="handoff_hermes"]').click()
+        dock.wait_for(state="hidden", timeout=10000)
+        timeline_strip = page.locator(".esc-live-progress-strip").first
+        timeline_strip.wait_for(state="visible", timeout=10000)
+        assert "Hermes 正在编排实现" in timeline_strip.inner_text()
+        if capture_dir is not None:
+            page.screenshot(
+                path=str(capture_dir / "p0_timeline_live_strip_light.png"), full_page=False
+            )
+            page.evaluate(set_dark)
+            page.wait_for_timeout(150)
+            page.screenshot(
+                path=str(capture_dir / "p0_timeline_live_strip_dark.png"), full_page=False
+            )
+            page.evaluate(set_light)
+        assert len(captured_rulings) == 2
+        assert captured_rulings[1].post_approve_action == "handoff_hermes"
+    finally:
+        release_revise.set()
+        _stop_server(ctx)

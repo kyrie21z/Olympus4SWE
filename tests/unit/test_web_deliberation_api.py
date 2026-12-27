@@ -1354,12 +1354,18 @@ def test_stage1_four_agent_http_api_ruling_override_and_reentry_mutex(tmp_path: 
             t1.join(timeout=10.0)
         assert len(results) == 1 and isinstance(results[0], dict)
 
-        # Projection reflects completed human ruling + cleared blocker
+        # Projection reflects completed human ruling + new revision round + cleared blocker
         proj = client.get(f"/api/runs/{rid}").json()["projection"]
         fa = proj["deliberation"]["stage1"]["four_agent"]
         assert fa["active_phase"] == "ready"
         assert fa["rounds"][0]["pending_decisions"][0]["chosen_option_id"] == "opt-b"
-        assert proj["spec"]["open_ambiguities"][0]["answer"] == "按页分页加载（每页20条）"
+        assert fa["rounds"][-1]["round_index"] == 1
+        assert fa["rounds"][-1]["pending_decisions"] == []
+        assert any(
+            "按页分页加载（每页20条）" in cf["resolution"]
+            for cf in fa["rounds"][-1]["resolved_conflicts"]
+        )
+        assert proj["spec"]["open_ambiguities"] == []
 
 
 def test_four_agent_resume_node_routes_to_critic_despite_pre_critic_minority_note(

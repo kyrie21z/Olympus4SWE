@@ -24,6 +24,16 @@ import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 
 const DEFAULT_VISIBLE_ACCEPTANCE_ITEMS = 4;
+export const CUSTOM_FORK_PREFIX = "custom:";
+
+export function isCustomForkValue(value: string | null | undefined): boolean {
+  return Boolean(value && value.toLowerCase().startsWith(CUSTOM_FORK_PREFIX));
+}
+
+export function extractCustomForkText(value: string | null | undefined): string {
+  if (!value || !isCustomForkValue(value)) return "";
+  return value.slice(CUSTOM_FORK_PREFIX.length);
+}
 
 export interface FourAgentSpecPreviewCardProps {
   preview: FourAgentSpecPreview;
@@ -32,6 +42,7 @@ export interface FourAgentSpecPreviewCardProps {
   onOpenAriadneDebate: () => void;
   disabled?: boolean;
   defaultExpandedItems?: boolean;
+  highlightedDecisionIds?: string[];
 }
 
 export function FourAgentSpecPreviewCard({
@@ -41,6 +52,7 @@ export function FourAgentSpecPreviewCard({
   onOpenAriadneDebate,
   disabled = false,
   defaultExpandedItems = false,
+  highlightedDecisionIds = [],
 }: FourAgentSpecPreviewCardProps) {
   const t = useT();
   const [conflictsOpen, setConflictsOpen] = useState(false);
@@ -273,6 +285,21 @@ export function FourAgentSpecPreviewCard({
       </div>
 
       {/* 3. Interactive HumanDecisionFork choices */}
+      {decisionForks.length === 0 &&
+        ((preview.round_index ?? 0) > 0 || (preview.spec_version ?? 1) > 1) && (
+          <div
+            className="four-agent-zero-forks-banner flex items-center gap-2 rounded-lg border border-success/35 bg-success/[0.06] px-2.5 py-2 text-xs text-foreground"
+            data-spec-version={preview.spec_version ?? 1}
+          >
+            <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+            <span className="min-w-0 break-words [overflow-wrap:anywhere] font-medium">
+              {t("已更新至 v{version}，当前无未决分歧，确认即可开工。", {
+                version: preview.spec_version ?? 1,
+              })}
+            </span>
+          </div>
+        )}
+
       {decisionForks.length > 0 && (
         <div className="four-agent-forks flex min-w-0 flex-col gap-2">
           <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -283,13 +310,22 @@ export function FourAgentSpecPreviewCard({
           {decisionForks.map((fork) => {
             const selectedForkOptionId =
               forkRulings[fork.decision_id] ?? fork.chosen_option_id ?? null;
+            const customSelected = isCustomForkValue(selectedForkOptionId);
+            const customText = extractCustomForkText(selectedForkOptionId);
+            const isMissingHighlight = highlightedDecisionIds.includes(fork.decision_id);
             const forkOptions = fork.options ?? [];
             return (
               <div
                 key={fork.decision_id}
-                className="four-agent-fork-card flex min-w-0 flex-col gap-2 rounded-lg border border-border/85 bg-card p-2.5"
+                className={cn(
+                  "four-agent-fork-card flex min-w-0 flex-col gap-2 rounded-lg border p-2.5 transition-colors",
+                  isMissingHighlight
+                    ? "border-error bg-error-surface/35 ring-1 ring-error/50"
+                    : "border-border/85 bg-card",
+                )}
                 data-decision-id={fork.decision_id}
                 data-blocking={fork.blocking ? "true" : "false"}
+                data-missing-highlight={isMissingHighlight ? "true" : "false"}
               >
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-semibold text-foreground">
@@ -303,7 +339,9 @@ export function FourAgentSpecPreviewCard({
                     )}
                     {selectedForkOptionId && (
                       <UiBadge variant="success" size="sm" className="font-mono">
-                        {t("已选")} {selectedForkOptionId}
+                        {customSelected
+                          ? t("已选 自定义")
+                          : `${t("已选")} ${selectedForkOptionId}`}
                       </UiBadge>
                     )}
                   </div>
@@ -325,7 +363,7 @@ export function FourAgentSpecPreviewCard({
                     aria-label={fork.topic}
                   >
                     {forkOptions.map((opt) => {
-                      const isSelected = selectedForkOptionId === opt.option_id;
+                      const isSelected = !customSelected && selectedForkOptionId === opt.option_id;
                       return (
                         <button
                           key={opt.option_id}
@@ -399,7 +437,70 @@ export function FourAgentSpecPreviewCard({
                         </button>
                       );
                     })}
+
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={customSelected}
+                      disabled={disabled}
+                      className={cn(
+                        "four-agent-fork-option four-agent-fork-custom-option group flex min-w-0 flex-col gap-1 rounded-md border border-dashed px-2.5 py-2 text-left transition-[border-color,background-color,box-shadow] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring sm:col-span-2",
+                        disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                        customSelected
+                          ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
+                          : "border-border bg-background/70 hover:border-input hover:bg-accent/40",
+                      )}
+                      data-decision-id={fork.decision_id}
+                      data-fork-option-id="custom"
+                      data-selected={customSelected ? "true" : "false"}
+                      onClick={() =>
+                        onSelectForkOption(
+                          fork.decision_id,
+                          `${CUSTOM_FORK_PREFIX}${customText}`,
+                        )
+                      }
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "inline-flex size-3.5 shrink-0 items-center justify-center rounded-full border",
+                            customSelected
+                              ? "border-primary bg-primary"
+                              : "border-input bg-card",
+                          )}
+                        >
+                          {customSelected && (
+                            <span className="size-1.5 rounded-full bg-primary-foreground" />
+                          )}
+                        </span>
+                        <span className="text-xs font-semibold text-foreground">
+                          {t("自定义答案（Other）")}
+                        </span>
+                        <span className="text-2xs text-muted-foreground">
+                          {t("以上选项都不满意？直接填写你的明确决定")}
+                        </span>
+                      </div>
+                    </button>
                   </div>
+                )}
+
+                {customSelected && (
+                  <input
+                    type="text"
+                    disabled={disabled}
+                    className="four-agent-fork-custom-input h-8 w-full rounded-md border border-primary/50 bg-background px-2.5 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-primary focus:ring-2 focus:ring-ring/20"
+                    data-decision-id={fork.decision_id}
+                    value={customText}
+                    placeholder={t("输入你对该分歧的明确裁决（如：必须登录后才能发布笔记）…")}
+                    aria-label={t("自定义裁决：{topic}", { topic: fork.topic })}
+                    onChange={(e) =>
+                      onSelectForkOption(
+                        fork.decision_id,
+                        `${CUSTOM_FORK_PREFIX}${e.currentTarget.value}`,
+                      )
+                    }
+                  />
                 )}
               </div>
             );

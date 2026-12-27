@@ -36,6 +36,7 @@ from olympus.core.four_agent_bridge import build_handoff_idempotency_key
 from olympus.core.global_contracts import (
     FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
     EscalationPacket,
+    EscalationRuling,
 )
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
@@ -61,6 +62,7 @@ from olympus.session.runner import (
 from olympus.session.zeus import (
     ZEUS_TOOL_NAMES,
     ZeusConfig,
+    ZeusEscalationResumeResult,
     ZeusProjectDelegationResult,
     ZeusService,
     ZeusToolkit,
@@ -1587,3 +1589,606 @@ def test_promote_to_design_rejects_cancelled_and_completed_target_workflow(
             operation_id="op-promote-completed-target",
             expected_state_revision=int(cur2["state_revision"]),
         )
+
+
+def _seed_blacknote_three_fork_run(
+    *,
+    state_dir: Path,
+    workspace_root: Path,
+) -> tuple[RunStore, str, GoalSpec]:
+    """Seed a paused Stage 1 four-agent run with 3 blocking forks matching blacknote-v2."""
+    from olympus.core.contracts import (
+        AmbiguityItem,
+        CaptainPlan,
+        DeliberationSummary,
+        FourAgentDeliberation,
+        FourAgentRound,
+        HumanDecisionFork,
+        HumanDecisionOption,
+        ResolvedConflict,
+        SpecStatus,
+    )
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    run_store = RunStore(state_dir / "olympus.db")
+    run_id = run_store.create_run(
+        title="blacknote-v2",
+        workflow_name="spec_deliberate",
+        workspace_root=str(workspace_root),
+        workspace_mode="greenfield",
+    )
+    forks = [
+        HumanDecisionFork(
+            decision_id="HD-1",
+            topic="标签体系设计",
+            why_human_must_decide="影响笔记检索方式",
+            blocking=True,
+            options=[
+                HumanDecisionOption(
+                    option_id="opt_hybrid_tags",
+                    label="预设频道 + 自由标签",
+                    summary="兼顾结构与灵活",
+                    recommended=True,
+                ),
+                HumanDecisionOption(
+                    option_id="opt_free_tags",
+                    label="纯自由标签",
+                    summary="极简",
+                ),
+            ],
+        ),
+        HumanDecisionFork(
+            decision_id="HD-2",
+            topic="首页排序策略",
+            why_human_must_decide="决定默认内容流",
+            blocking=True,
+            options=[
+                HumanDecisionOption(
+                    option_id="opt_latest_and_hot",
+                    label="最新 + 热榜切换",
+                    summary="兼顾时效与热度",
+                    recommended=True,
+                ),
+                HumanDecisionOption(
+                    option_id="opt_latest_only",
+                    label="仅按时间倒序",
+                    summary="最简",
+                ),
+            ],
+        ),
+        HumanDecisionFork(
+            decision_id="HD-3",
+            topic="无登录社区发布笔记时，是否允许选填简短作者笔名？",
+            why_human_must_decide="决定匿名发布时的署名",
+            blocking=True,
+            options=[
+                HumanDecisionOption(
+                    option_id="opt_pen_name",
+                    label="允许选填笔名",
+                    summary="带署名展示",
+                    recommended=True,
+                ),
+                HumanDecisionOption(
+                    option_id="opt_pure_anon",
+                    label="纯匿名不填笔名",
+                    summary="零门槛",
+                ),
+            ],
+        ),
+    ]
+    spec_v1 = GoalSpec(
+        spec_id="spec-blacknote-v2",
+        version=1,
+        goal="做一个黑白极简学习笔记社区 blacknote-v2",
+        status=SpecStatus.AWAITING_HUMAN,
+        requirements=[
+            RequirementItem(
+                id="REQ-1",
+                actor="user",
+                description="发布与浏览极简学习笔记",
+                acceptance_criteria=["WHEN 用户提交笔记 THE SYSTEM SHALL 持久化并展示在信息流"],
+            )
+        ],
+        open_ambiguities=[
+            AmbiguityItem(
+                id=f.decision_id,
+                question=f.topic,
+                impact=f.why_human_must_decide,
+                options=[o.label for o in f.options],
+                blocking=True,
+                answer=None,
+            )
+            for f in forks
+        ],
+    )
+    run_store.save_spec(run_id, spec_v1)
+    run_store.set_run_status(run_id, RunStatus.AWAITING_HUMAN, actor="align:captain", stage="align")
+    run_store.append_event(
+        run_id=run_id,
+        stage="session",
+        event_type="session.paused",
+        actor="session",
+        payload={
+            "pause_kind": "approval",
+            "node": "gate_spec",
+            "gate": "spec",
+            "reason": "Awaiting four-agent GoalSpec approval.",
+            "unresolved_blockers": spec_v1.unresolved_blockers(),
+        },
+    )
+    summary = DeliberationSummary(
+        stage="align_deliberation",
+        four_agent=FourAgentDeliberation(
+            active_phase="ready",
+            rounds=[
+                FourAgentRound(
+                    round_index=0,
+                    trigger="initial",
+                    plan=CaptainPlan(
+                        problem_framing=spec_v1.goal,
+                        key_tensions=["发布鉴权与标签策略"],
+                        mandates=[],
+                    ),
+                    executive_summary="初版四角色讨论完成，存在 3 项待拍板分歧。",
+                    resolved_conflicts=[
+                        ResolvedConflict(
+                            conflict_id="RC-1",
+                            topic="首版配色方案",
+                            resolution="采用纯黑白极简高对比度主题",
+                            rationale="契合产品定位",
+                        )
+                    ],
+                    pending_decisions=forks,
+                    spec_version=1,
+                )
+            ],
+        ),
+    )
+    delib_path = state_dir / "runs" / run_id / "deliberation-align.json"
+    delib_path.parent.mkdir(parents=True, exist_ok=True)
+    delib_path.write_text(summary.model_dump_json(indent=2), encoding="utf-8")
+    return run_store, run_id, spec_v1
+
+
+def test_revise_only_real_four_agent_advances_round_clears_stale_forks_and_allows_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1 E2E: revise_only advances round, clears old forks, and unlocks 1-click handoff."""
+    from olympus.core.contracts import RequirementItem as ReqItem
+    from olympus.stages import four_agent_align as fa
+
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, spec_v1 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+
+    def _fake_ruling_turn(**kwargs: Any) -> Any:
+        updated_spec = GoalSpec(
+            spec_id=spec_v1.spec_id,
+            version=spec_v1.version + 1,
+            goal="做一个必须注册登录后发帖的黑白极简学习笔记社区 blacknote-v2",
+            requirements=[
+                ReqItem(
+                    id="REQ-1",
+                    actor="user",
+                    description="预设频道与自由标签笔记发布",
+                    acceptance_criteria=["WHEN 已登录用户发布笔记 THE SYSTEM SHALL 保存并展示标签"],
+                ),
+                ReqItem(
+                    id="REQ-2",
+                    actor="user",
+                    description="轻量账号注册、登录与会话持久化",
+                    acceptance_criteria=[
+                        "WHEN 未登录用户尝试发布笔记 THE SYSTEM SHALL 拦截并引导登录"
+                    ],
+                ),
+            ],
+        )
+        return fa._CaptainRulingOutput(
+            executive_summary=(
+                "已将全部人工拍板与补充指示落实至 GoalSpec v2，取消匿名发布与手动笔名，"
+                "新增轻量注册登录并强制必须登录后方可发布笔记。"
+            ),
+            spec=updated_spec,
+            resolved_decisions=[
+                fa._ResolvedDecisionUpdate(
+                    decision_id="HD-3",
+                    resolution="取消匿名发布与手动笔名，必须登录后方可发布笔记",
+                    rationale="用户补充说明明确否决匿名发布",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(fa, "run_structured_turn", _fake_ruling_turn)
+
+    hermes_calls: list[dict[str, Any]] = []
+
+    def _fake_hermes_handoff(**kwargs: Any) -> ZeusEscalationResumeResult:
+        hermes_calls.append(kwargs)
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="running",
+            summary="已冻结验货单并移交 Hermes 编排实现",
+            dispatched_run_ids=[run_id],
+            handoff_status="dispatched",
+        )
+
+    monkeypatch.setattr(
+        "olympus.session.zeus._handoff_approved_spec_to_hermes",
+        _fake_hermes_handoff,
+    )
+
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=build_default_escalation_resume_bridge(
+            provider=provider,
+            config=config,
+        ),
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    packet_r0 = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+    assert packet_r0.spec_preview is not None
+    assert len(packet_r0.spec_preview.decision_forks) == 3
+
+    res = zeus.resolve_user_escalation(
+        packet_r0.escalation_id,
+        fork_rulings={"HD-1": "opt_hybrid_tags", "HD-2": "opt_latest_and_hot"},
+        selected_option_id="revise_only",
+        post_approve_action="revise_only",
+        ruling_message=(
+            "无登录社区发布笔记时，是否允许选填简短作者笔名？"
+            "这个肯定不允许啊,就是一定要登录之后才能发布笔记"
+        ),
+    )
+    assert res["ok"] is True
+    inbox = zeus.list_user_inbox(thread_id=thread_id)
+    assert len(inbox) == 1
+    packet_r1 = inbox[0]
+    assert packet_r1.escalation_id != packet_r0.escalation_id
+    assert packet_r1.spec_preview is not None
+    assert packet_r1.spec_preview.round_index == 1
+    assert packet_r1.spec_preview.spec_version == 2
+    assert packet_r1.spec_preview.decision_forks == []
+    assert "当前无未决分歧" in packet_r1.question_summary
+    assert "待裁决分歧 3 项" not in packet_r1.question_summary
+    assert "确认即可开工" in packet_r1.question_summary
+
+    # Now 1-click handoff_hermes must succeed cleanly without blocker rejection
+    res_handoff = zeus.resolve_user_escalation(
+        packet_r1.escalation_id,
+        selected_option_id="handoff_hermes",
+        post_approve_action="handoff_hermes",
+        approve_gate=True,
+    )
+    assert res_handoff["ok"] is True
+    assert res_handoff["fenced"] is False
+    assert len(hermes_calls) == 1
+    assert zeus.list_user_inbox(thread_id=thread_id) == []
+
+
+def test_handoff_hermes_with_unresolved_blocker_raises_instead_of_silent_loop(
+    tmp_path: Path,
+) -> None:
+    """Unresolved blockers on handoff_hermes must raise and roll back (no silent loop)."""
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, _spec_v1 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=build_default_escalation_resume_bridge(
+            provider=provider,
+            config=config,
+        ),
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    packet = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+
+    with pytest.raises(ValueError, match="HD-3"):
+        zeus.resolve_user_escalation(
+            packet.escalation_id,
+            selected_option_id="handoff_hermes",
+            post_approve_action="handoff_hermes",
+            approve_gate=True,
+        )
+
+    # Original escalation stays awaiting_user; NO duplicate card was created
+    all_escs = zeus.store.list_escalations(delegation_id=delegation.delegation_id)
+    assert len(all_escs) == 1
+    assert all_escs[0].escalation_id == packet.escalation_id
+    assert all_escs[0].status == "awaiting_user"
+    # Delegation rolled back from running to awaiting_human
+    assert zeus.store.get_delegation(delegation.delegation_id).status == "awaiting_human"
+
+
+def test_custom_fork_and_note_override_allow_direct_handoff_hermes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """custom:<text> fork ruling or explicit ruling_message unlocks 1-step handoff_hermes."""
+    from olympus.stages import four_agent_align as fa
+
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, spec_v1 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+
+    def _fake_ruling_turn(**kwargs: Any) -> Any:
+        updated_spec = spec_v1.model_copy(
+            update={
+                "version": spec_v1.version + 1,
+                "open_ambiguities": [],
+            }
+        )
+        return fa._CaptainRulingOutput(
+            executive_summary="已按自定义裁决更新验货单并消除全部阻断项。",
+            spec=updated_spec,
+        )
+
+    monkeypatch.setattr(fa, "run_structured_turn", _fake_ruling_turn)
+
+    hermes_calls: list[dict[str, Any]] = []
+
+    def _fake_hermes_handoff(**kwargs: Any) -> ZeusEscalationResumeResult:
+        hermes_calls.append(kwargs)
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="running",
+            summary="已冻结验货单并移交 Hermes 编排实现",
+            dispatched_run_ids=[run_id],
+            handoff_status="dispatched",
+        )
+
+    monkeypatch.setattr(
+        "olympus.session.zeus._handoff_approved_spec_to_hermes",
+        _fake_hermes_handoff,
+    )
+
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=build_default_escalation_resume_bridge(
+            provider=provider,
+            config=config,
+        ),
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    packet = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+
+    res = zeus.resolve_user_escalation(
+        packet.escalation_id,
+        fork_rulings={
+            "HD-1": "opt_hybrid_tags",
+            "HD-2": "opt_latest_and_hot",
+            "HD-3": "custom:必须登录后才能发布笔记，取消匿名笔名",
+        },
+        selected_option_id="handoff_hermes",
+        post_approve_action="handoff_hermes",
+        approve_gate=True,
+    )
+    assert res["ok"] is True
+    assert len(hermes_calls) == 1
+    assert zeus.list_user_inbox(thread_id=thread_id) == []
+
+
+def test_resolve_user_escalation_flips_delegation_running_immediately_and_notifies_sse(
+    tmp_path: Path,
+) -> None:
+    """P0-2: resolving an escalation flips delegation to running + bumps SSE immediately."""
+    from olympus.web.server import AriadneApp
+
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, _spec_v1 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+
+    observed_during_resume: list[tuple[str, str, int]] = []
+    state_change_pings: list[int] = []
+
+    def _observing_bridge(
+        _project: ProjectRecord,
+        packet: EscalationPacket,
+        _ruling: EscalationRuling,
+    ) -> ZeusEscalationResumeResult:
+        del _project, _ruling
+        cur_del = zeus.store.get_delegation(packet.delegation_id)
+        observed_during_resume.append(
+            (cur_del.status, cur_del.summary, len(state_change_pings))
+        )
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="running",
+            summary="已收到修改意见，正在推进第 2 轮需求对齐",
+            dispatched_run_ids=[run_id],
+        )
+
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=_observing_bridge,
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    zeus.store.update_delegation(
+        delegation.delegation_id, status="awaiting_human", summary="等待裁决"
+    )
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    packet = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+
+    res = zeus.resolve_user_escalation(
+        packet.escalation_id,
+        selected_option_id="revise_only",
+        post_approve_action="revise_only",
+        ruling_message="新增登录鉴权",
+        on_state_changed=lambda: state_change_pings.append(1),
+    )
+    assert res["ok"] is True
+    assert len(observed_during_resume) == 1
+    in_flight_status, in_flight_summary, pings_before_resume = observed_during_resume[0]
+    assert in_flight_status == "running"
+    assert "第 2 轮需求对齐" in in_flight_summary
+    assert pings_before_resume >= 1
+    assert len(state_change_pings) >= 2
+
+    # Also verify ZeusWebBridge.sync_active_delegations flips stale awaiting_human -> running
+    zeus.store.update_delegation(
+        delegation.delegation_id, status="awaiting_human", summary="旧状态"
+    )
+    run_store.set_run_status(run_id, RunStatus.ALIGNING, actor="align:captain", stage="align")
+    run_store.append_event(
+        run_id=run_id,
+        stage="align",
+        event_type="deliberation.round_started",
+        actor="align:captain",
+        payload={"stage": "align_deliberation", "mode": "four_agent", "round_index": 1},
+    )
+    run_store.append_event(
+        run_id=run_id,
+        stage="align",
+        event_type="deliberation.agent_started",
+        actor="align:captain",
+        payload={
+            "stage": "align_deliberation",
+            "mode": "four_agent",
+            "round_index": 1,
+            "turn_id": "t-r2-cap",
+            "phase": "synthesize",
+            "role": "captain",
+        },
+    )
+    ariadne = AriadneApp(
+        store=RunStore(tmp_path / "ariadne.db"),
+        workspace_root=repo_root,
+        olympus_home=olympus_home,
+    )
+    bridge = ariadne.zeus_bridge
+    ver_before = bridge._version
+    changed = bridge.sync_active_delegations(thread_id=thread_id, force=True)
+    assert changed >= 1
+    assert bridge._version > ver_before
+    synced_del = zeus.store.get_delegation(delegation.delegation_id)
+    assert synced_del.status == "running"
+    assert "第 2 轮需求对齐" in synced_del.summary
+
+
+def test_resolve_user_escalation_fenced_rolls_back_preflipped_delegation(
+    tmp_path: Path,
+) -> None:
+    """When downstream returns fenced (without raising), delegation rolls back to prior status."""
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, _spec_v1 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+    pings: list[int] = []
+
+    def _fencing_bridge(
+        _project: ProjectRecord,
+        _packet: EscalationPacket,
+        _ruling: EscalationRuling,
+    ) -> ZeusEscalationResumeResult:
+        return ZeusEscalationResumeResult(
+            outcome="fenced",
+            status="paused",
+            summary="Artifact hash changed before ruling applied (fenced).",
+        )
+
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=_fencing_bridge,
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    zeus.store.update_delegation(
+        delegation.delegation_id, status="awaiting_human", summary="等待人工拍板"
+    )
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    packet = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+
+    res = zeus.resolve_user_escalation(
+        packet.escalation_id,
+        selected_option_id="handoff_hermes",
+        post_approve_action="handoff_hermes",
+        approve_gate=True,
+        on_state_changed=lambda: pings.append(1),
+    )
+    assert res["ok"] is False
+    assert res["fenced"] is True
+    after_del = zeus.store.get_delegation(delegation.delegation_id)
+    assert after_del.status == "awaiting_human"
+    assert after_del.summary == "等待人工拍板"
+    assert len(pings) >= 2

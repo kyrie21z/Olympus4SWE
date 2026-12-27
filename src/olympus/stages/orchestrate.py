@@ -3521,7 +3521,11 @@ class OrchestrateStage:
             resolve_driver_spec(self.execution_drivers.worker_driver, provider=self.provider),
         )
         reviewer = registry.resolve(
-            resolve_driver_spec(self.execution_drivers.reviewer_driver, provider=self.provider),
+            resolve_driver_spec(
+                self.execution_drivers.reviewer_driver,
+                provider=self.provider,
+                require_read_only=True,
+            ),
         )
         interrupted = Event()
         while True:

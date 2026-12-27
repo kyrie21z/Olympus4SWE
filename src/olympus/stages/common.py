@@ -86,7 +86,9 @@ def resolve_stage_driver(
 ) -> tuple[AgentDriver, str | None]:
     """Resolve the planning-stage external agent driver (never falls back to native)."""
     config = settings or ExecutionDriversConfig.resolve()
-    spec = resolve_driver_spec(config.stage_driver, provider=provider)
+    spec = resolve_driver_spec(
+        config.stage_driver, provider=provider, require_read_only=True
+    )
     resolved_registry = (registry or DriverRegistry()).with_factories(
         default_driver_factories(
             store=store, run_id=run_id, provider=provider, execution_drivers=config

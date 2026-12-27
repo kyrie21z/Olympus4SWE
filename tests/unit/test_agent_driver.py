@@ -186,11 +186,17 @@ def test_auto_falls_back_to_antigravity_when_other_drivers_unavailable(
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
 
-    assert resolve_driver_spec("auto", provider=_StubExternalProvider()) == "antigravity@demo-model"
+    # Without explicit auto@<model>, antigravity must NOT inherit upstream API model_name.
+    assert resolve_driver_spec("auto", provider=_StubExternalProvider()) == "antigravity"
     assert (
         resolve_driver_spec("auto@gemini-4-neon-high", provider=_StubExternalProvider())
         == "antigravity@gemini-4-neon-high"
     )
+    # Read-only control-plane / stage / reviewer resolution must skip antigravity.
+    with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
+        resolve_driver_spec(
+            "auto", provider=_StubExternalProvider(), require_read_only=True
+        )
 
 
 @pytest.mark.real_driver_resolution

@@ -394,7 +394,9 @@ class DeliberationStage:
             else base.stage_driver,
         )
         settings = base.model_copy(update={"stage_driver": chosen})
-        spec = resolve_driver_spec(settings.stage_driver, provider=self.provider)
+        spec = resolve_driver_spec(
+            settings.stage_driver, provider=self.provider, require_read_only=True
+        )
         factories = default_driver_factories(
             store=self.store,
             run_id=run_id,

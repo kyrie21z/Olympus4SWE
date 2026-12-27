@@ -624,7 +624,9 @@ class DesignStage:
         return self.artifacts_root / run_id
 
     def _resolve_driver(self, run_id: str) -> tuple[AgentDriver, str | None]:
-        spec = resolve_driver_spec(self.execution_drivers.stage_driver, provider=self.provider)
+        spec = resolve_driver_spec(
+            self.execution_drivers.stage_driver, provider=self.provider, require_read_only=True
+        )
         factories = default_driver_factories(
             store=self.store,
             run_id=run_id,

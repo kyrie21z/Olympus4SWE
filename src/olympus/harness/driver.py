@@ -723,6 +723,7 @@ def resolve_driver_spec(
     spec: str,
     *,
     provider: LLMProvider | None,
+    require_read_only: bool = False,
 ) -> str:
     """Resolve ``auto``/``auto@<model>`` strictly to an available external agent driver.
 
@@ -732,14 +733,16 @@ def resolve_driver_spec(
     3. ``opencode`` (when ``opencode_available()`` on an external-driver-eligible provider).
     4. ``codebuddy`` (when ``codebuddy_available()`` on an external-driver-eligible provider).
     5. ``zcode`` (when ``zcode_available()`` on an external-driver-eligible provider).
-    6. ``antigravity`` (when ``antigravity_available()`` on an external-driver-eligible provider).
+    6. ``antigravity`` (when ``not require_read_only`` and ``antigravity_available()``;
+       uses explicit ``auto@<model>`` only, never inherits an upstream API model name).
     Raises :class:`ExternalDriverUnavailableError` if none is available.
     """
     cleaned = _reject_native_spec(spec)
     name, _, raw_model = cleaned.partition("@")
     if name != "auto":
         return cleaned
-    model = raw_model.strip() or str(getattr(provider, "model_name", "") or "").strip()
+    explicit_model = raw_model.strip()
+    model = explicit_model or str(getattr(provider, "model_name", "") or "").strip()
 
     with _EXTRA_DRIVERS_LOCK:
         extra_entries = list(_EXTRA_EXTERNAL_DRIVERS.items())
@@ -762,12 +765,16 @@ def resolve_driver_spec(
             return f"codebuddy@{model}" if model else "codebuddy"
         if zcode_available():
             return f"zcode@{model}" if model else "zcode"
-        if antigravity_available():
-            return f"antigravity@{model}" if model else "antigravity"
+        if not require_read_only and antigravity_available():
+            return f"antigravity@{explicit_model}" if explicit_model else "antigravity"
 
+    checked = (
+        "pi, opencode, codebuddy, zcode"
+        if require_read_only
+        else "pi, opencode, codebuddy, zcode, antigravity"
+    )
     raise ExternalDriverUnavailableError(
-        "No external coding agent driver is available "
-        "(checked: pi, opencode, codebuddy, zcode, antigravity). "
+        f"No external coding agent driver is available (checked: {checked}). "
         "Install Pi (https://github.com/badlogic/pi-mono), OpenCode (https://opencode.ai), "
         "CodeBuddy (https://www.codebuddy.ai/docs/cli), ZCode (https://zcode.z.ai/), "
         "or Antigravity (https://antigravity.google/docs/cli/headless/), "

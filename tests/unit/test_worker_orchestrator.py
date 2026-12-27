@@ -688,3 +688,95 @@ def test_shutdown_cancels_active_workers_and_slow_cancel_frees_slot(tmp_path: Pa
         unblock_stubborn.set()
         # shutdown() must cancel w2 via handle.cancel rather than hanging forever
         orch.shutdown(wait=True)
+
+
+@pytest.mark.real_driver_resolution
+def test_read_only_worker_routes_to_reviewer_slot_and_skips_antigravity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.harness.driver import DriverRegistry, ExecutionDriversConfig
+    from olympus.session.worker_orchestrator import WorkerOrchestrator
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    store = RunStore(tmp_path / "state.db")
+
+    class _RemoteProvider:
+        provider_name = "remote"
+        model_name = "gpt-5.4"
+        supports_external_driver = True
+
+    class _NamedDriver:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def run_turn(self, _request: DriverTurnRequest, **_kw: object) -> TurnOutcome:
+            return TurnOutcome(
+                completed=True,
+                stop_reason="final_response",
+                final_content="ok",
+                steps_taken=1,
+                driver_name=self.name,
+            )
+
+    registry = DriverRegistry(
+        drivers={
+            "pi": _NamedDriver("pi"),
+            "antigravity": _NamedDriver("antigravity"),
+        }
+    )
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: True)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+
+    # 1. Worker slot uses antigravity; reviewer slot is pi@review-model -> read_only uses reviewer.
+    orch = WorkerOrchestrator(
+        workspace_root=repo,
+        state_dir=tmp_path / "state1",
+        store=store,
+        provider=_RemoteProvider(),  # type: ignore[arg-type]
+        driver_registry=registry,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            worker_driver="antigravity@gemini-4-neon-high",
+            reviewer_driver="pi@review-model",
+        ),
+    )
+    try:
+        writable_driver, writable_model, _ = orch._resolve_driver_target(
+            WorkerSpec(title="Edit", prompt="edit", write_scope=["src/a.py"], read_only=False),
+            run_id="run-1",
+        )
+        assert writable_driver.name == "antigravity"
+        assert writable_model == "gemini-4-neon-high"
+
+        ro_driver, ro_model, _ = orch._resolve_driver_target(
+            WorkerSpec(title="Inspect", prompt="inspect", read_only=True),
+            run_id="run-1",
+        )
+        assert ro_driver.name == "pi"
+        assert ro_model == "review-model"
+    finally:
+        orch.shutdown()
+
+    # 2. Even if reviewer_driver uses antigravity, read_only falls back to a read-only driver.
+    orch2 = WorkerOrchestrator(
+        workspace_root=repo,
+        state_dir=tmp_path / "state2",
+        store=store,
+        provider=_RemoteProvider(),  # type: ignore[arg-type]
+        driver_registry=registry,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            worker_driver="antigravity@gemini-4-neon-high",
+            reviewer_driver="antigravity@gemini-4-neon-high",
+        ),
+    )
+    try:
+        ro_driver2, _, _ = orch2._resolve_driver_target(
+            WorkerSpec(title="Inspect", prompt="inspect", read_only=True),
+            run_id="run-2",
+        )
+        assert ro_driver2.name == "pi"
+    finally:
+        orch2.shutdown()

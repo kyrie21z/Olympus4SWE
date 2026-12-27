@@ -235,6 +235,15 @@ class RoleModelDefaults(StrictModel):
 
     @model_validator(mode="after")
     def _validate_worker_slot(self) -> RoleModelDefaults:
+        if (
+            self.primary.kind == "driver"
+            and (self.primary.provider or "").strip().lower() in {"antigravity", "agy"}
+        ):
+            raise ValueError(
+                "primary slot cannot use driver 'antigravity' because it does not support "
+                "enforced read-only / no-tools control-plane isolation; "
+                "configure it in the worker slot instead"
+            )
         if self.worker.kind == "api":
             raise ValueError(
                 "worker slot must use 'auto' or an external 'driver' "

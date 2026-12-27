@@ -449,12 +449,54 @@ def test_zeus_probe_drivers_includes_zcode_and_matches_catalog_roster(
 
 
 def test_collect_static_path_dirs_supports_darwin_and_linux_brew(tmp_path: Path) -> None:
+    nvm_bin = tmp_path / ".nvm" / "versions" / "node" / "v24.18.0" / "bin"
+    nvm_bin.mkdir(parents=True)
+
     darwin_dirs = collect_static_path_dirs(home=tmp_path, platform="darwin", only_existing=False)
     linux_dirs = collect_static_path_dirs(home=tmp_path, platform="linux", only_existing=False)
     assert "/opt/homebrew/bin" in darwin_dirs
     assert "/home/linuxbrew/.linuxbrew/bin" in linux_dirs
-    assert str(tmp_path / ".local" / "bin") in linux_dirs
-    assert str(tmp_path / ".opencode" / "bin") in linux_dirs
-    assert str(tmp_path / ".npm-global" / "bin") in linux_dirs
-    assert str(tmp_path / ".bun" / "bin") in linux_dirs
-    assert str(tmp_path / ".local" / "share" / "pnpm") in linux_dirs
+
+    user_dirs = [
+        str(tmp_path / ".local" / "bin"),
+        str(tmp_path / ".opencode" / "bin"),
+        str(tmp_path / ".npm-global" / "bin"),
+        str(tmp_path / ".bun" / "bin"),
+        str(tmp_path / ".local" / "share" / "pnpm"),
+        str(nvm_bin),
+    ]
+    for user_dir in user_dirs:
+        assert user_dir in darwin_dirs
+        assert user_dir in linux_dirs
+        assert darwin_dirs.index(user_dir) < darwin_dirs.index("/opt/homebrew/bin")
+        assert darwin_dirs.index(user_dir) < darwin_dirs.index("/usr/local/bin")
+        assert linux_dirs.index(user_dir) < linux_dirs.index("/home/linuxbrew/.linuxbrew/bin")
+        assert linux_dirs.index(user_dir) < linux_dirs.index("/usr/local/bin")
+
+
+def test_user_nvm_node_takes_precedence_over_system_usr_local_bin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_cli_binary_cache()
+    fake_home = tmp_path / "home"
+    nvm_node = _make_executable(
+        fake_home / ".nvm" / "versions" / "node" / "v24.18.0" / "bin" / "node"
+    )
+    fake_usr_local = tmp_path / "usr_local_bin"
+    _make_executable(fake_usr_local / "node")
+
+    monkeypatch.setattr(cli_env, "_capture_posix_shell_env", lambda *_a, **_kw: {})
+    real_collect = cli_env.collect_static_path_dirs
+
+    def _collect_with_fake_usr_local(**kwargs: object) -> list[str]:
+        dirs = real_collect(**kwargs)  # type: ignore[arg-type]
+        return [str(fake_usr_local) if d == "/usr/local/bin" else d for d in dirs] + (
+            [str(fake_usr_local)] if "/usr/local/bin" not in dirs else []
+        )
+
+    monkeypatch.setattr(cli_env, "collect_static_path_dirs", _collect_with_fake_usr_local)
+
+    env = {"HOME": str(fake_home), "PATH": "/usr/bin:/bin"}
+    fix_path(env=env, platform="linux", home=fake_home)
+    assert resolve_cli_binary("node", env=env, platform="linux") == str(nvm_node)

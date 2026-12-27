@@ -197,8 +197,6 @@ def collect_static_path_dirs(
         )
         candidates.extend(
             [
-                brew_dir,
-                Path("/usr/local/bin"),
                 home_dir / ".local" / "bin",
                 home_dir / ".opencode" / "bin",
                 home_dir / ".npm-global" / "bin",
@@ -218,6 +216,7 @@ def collect_static_path_dirs(
                     candidates.append(version_dir / "bin")
         except OSError:
             pass
+        candidates.extend([brew_dir, Path("/usr/local/bin")])
 
     results: list[str] = []
     seen: set[str] = set()

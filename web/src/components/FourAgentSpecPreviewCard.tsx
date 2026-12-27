@@ -31,6 +31,7 @@ export interface FourAgentSpecPreviewCardProps {
   onSelectForkOption: (decisionId: string, optionId: string) => void;
   onOpenAriadneDebate: () => void;
   disabled?: boolean;
+  defaultExpandedItems?: boolean;
 }
 
 export function FourAgentSpecPreviewCard({
@@ -39,10 +40,11 @@ export function FourAgentSpecPreviewCard({
   onSelectForkOption,
   onOpenAriadneDebate,
   disabled = false,
+  defaultExpandedItems = false,
 }: FourAgentSpecPreviewCardProps) {
   const t = useT();
   const [conflictsOpen, setConflictsOpen] = useState(false);
-  const [showAllItems, setShowAllItems] = useState(false);
+  const [showAllItems, setShowAllItems] = useState(defaultExpandedItems);
 
   const roundNumber = (preview.round_index ?? 0) + 1;
   const resolvedCount = preview.resolved_conflict_count ?? 0;

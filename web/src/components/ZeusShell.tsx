@@ -119,9 +119,15 @@ import {
   writeZeusScrollPosition,
 } from "../lib/zeusScrollMemory";
 import {
+  buildFourAgentRolePills,
+  delegationStatusLabelKey,
+  resolveDelegationSubtitle,
+} from "../lib/delegationDisplay";
+import {
   cleanEscalationDumpFromMessage,
   mergeEscalationDiscussionDraft,
   resolveEscalationDisplay,
+  resolveFourAgentHeadline,
 } from "../lib/escalationDisplay";
 import { downloadChapterMarkdown } from "../lib/exportTranscript";
 import type { View } from "../lib/labels";
@@ -2257,6 +2263,38 @@ export function ZeusShell({
 
   const dockExpanded =
     dockExpandedOverride !== null ? dockExpandedOverride : currentThreadPendingCount > 0;
+  const hasVisibleDock = dockPendingEscalations.length > 0;
+
+  // Keep timeline anchored to bottom when Composer Dock toggles/expands while already near bottom.
+  useLayoutEffect(() => {
+    if (
+      activeMode !== "zeus" ||
+      !targetThreadId ||
+      !hasTargetChapterLoaded ||
+      !hasTimelineContent ||
+      !isNearBottomRef.current
+    ) {
+      return;
+    }
+    const el = timelineScrollRef.current;
+    if (!el || el.clientHeight <= 0 || el.scrollHeight <= 0) return;
+    cancelScrollingToEnd();
+    applyProgrammaticScrollTop(el, el.scrollHeight);
+    setShowScrollToEnd(false);
+    writeZeusScrollPosition(targetThreadId, {
+      scrollTop: el.scrollTop,
+      nearBottom: true,
+    });
+  }, [
+    activeMode,
+    applyProgrammaticScrollTop,
+    cancelScrollingToEnd,
+    dockExpanded,
+    hasTargetChapterLoaded,
+    hasTimelineContent,
+    hasVisibleDock,
+    targetThreadId,
+  ]);
 
   const activeDockEscalation = useMemo(() => {
     if (dockPendingEscalations.length === 0) return null;
@@ -3722,7 +3760,10 @@ export function ZeusShell({
               onWheel={cancelScrollingToEnd}
               onTouchMove={cancelScrollingToEnd}
               onPointerDown={cancelScrollingToEnd}
-              className="flex-1 overflow-y-auto px-4 pt-6 pb-8 sm:px-6"
+              className={cn(
+                "flex-1 overflow-y-auto px-4 pt-6 sm:px-6",
+                hasVisibleDock ? "pb-12" : "pb-8",
+              )}
             >
               <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-5">
                 {isFocusedHistorical && (
@@ -4116,20 +4157,32 @@ export function ZeusShell({
                           const tone = delegationTone(del.status);
                           const primaryRunId = del.dispatched_run_ids?.[0] ?? null;
                           const progress = del.four_agent_progress ?? null;
-                          const progressPhaseLabel = progress
-                            ? progress.active_phase === "decompose"
-                              ? t("队长拆解")
-                              : progress.active_phase === "investigate"
-                                ? t("三专长并行")
-                                : progress.active_phase === "debate"
-                                  ? t("同伴互审辩论")
-                                  : progress.active_phase === "synthesize"
-                                    ? t("队长提炼分歧")
-                                    : t("待拍板定稿")
-                            : "";
                           const completedRoleCount = progress?.roles_completed?.length ?? 0;
                           const runningRoleCount = progress?.roles_running?.length ?? 0;
                           const pendingDecisionCount = progress?.pending_decision_count ?? 0;
+                          const rolePills = progress
+                            ? buildFourAgentRolePills(
+                                progress.roles_completed,
+                                progress.roles_running,
+                              )
+                            : [];
+                          const subtitleMeta = resolveDelegationSubtitle(
+                            {
+                              summary: del.summary,
+                              objective: del.objective,
+                              status: del.status,
+                              progress,
+                              createdAt: del.created_at,
+                              updatedAt: del.updated_at,
+                            },
+                            t,
+                          );
+                          const statusLabel = t(delegationStatusLabelKey(del.status));
+                          const primaryDebateLabel =
+                            progress &&
+                            (pendingDecisionCount > 0 || progress.active_phase === "ready")
+                              ? t("查看验货单")
+                              : t("查看辩论");
                           return (
                             <div
                               key={del.delegation_id}
@@ -4137,7 +4190,7 @@ export function ZeusShell({
                               data-delegation-id={del.delegation_id}
                               data-status={del.status}
                             >
-                              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                              <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <StatusDot
                                     tone={tone}
@@ -4149,11 +4202,6 @@ export function ZeusShell({
                                         ? t("临时任务")
                                         : t("项目委派"))}
                                   </span>
-                                  {primaryRunId && (
-                                    <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-2xs text-muted-foreground">
-                                      {primaryRunId}
-                                    </span>
-                                  )}
                                   <UiBadge
                                     size="sm"
                                     variant={
@@ -4166,66 +4214,140 @@ export function ZeusShell({
                                             : "muted"
                                     }
                                   >
-                                    {del.status}
+                                    {statusLabel}
                                   </UiBadge>
+                                  {subtitleMeta.elapsed && (
+                                    <span className="font-mono text-3xs text-muted-foreground tabular-nums">
+                                      {subtitleMeta.elapsed}
+                                    </span>
+                                  )}
+                                  {primaryRunId && (
+                                    <span
+                                      className="zeus-delegation-run-id truncate font-mono text-3xs text-muted-foreground/75"
+                                      title={primaryRunId}
+                                    >
+                                      {primaryRunId}
+                                    </span>
+                                  )}
                                 </div>
-                                <div className="truncate text-xs text-muted-foreground">
-                                  {del.summary || del.objective}
+                                <div
+                                  className="zeus-delegation-subtitle truncate text-xs text-muted-foreground"
+                                  title={subtitleMeta.tooltip || subtitleMeta.subtitle}
+                                >
+                                  {subtitleMeta.subtitle}
                                 </div>
                                 {progress && (
                                   <div
-                                    className="zeus-four-agent-progress mt-0.5 flex flex-wrap items-center gap-2 rounded-md border border-border/75 bg-secondary/40 px-2 py-1 text-2xs text-foreground"
+                                    className="zeus-four-agent-progress mt-0.5 flex flex-wrap items-center gap-1.5"
                                     data-four-agent-progress="true"
                                     data-phase={progress.active_phase}
                                     data-run-id={progress.run_id}
+                                    data-completed-count={completedRoleCount}
+                                    data-running-count={runningRoleCount}
+                                    aria-label={`${t("四角色对齐")} · ${t("{completed}/4 完成", { completed: completedRoleCount })}`}
                                   >
-                                    <span className="font-medium text-foreground">
-                                      {t("四角色对齐")} · {progressPhaseLabel}
-                                    </span>
-                                    <span className="font-mono text-muted-foreground tabular-nums">
-                                      {t("{completed}/4 完成", { completed: completedRoleCount })}
-                                      {runningRoleCount > 0
-                                        ? ` · ${t("{running} 进行中", { running: runningRoleCount })}`
-                                        : ""}
-                                    </span>
+                                    {rolePills.map((pill) => (
+                                      <span
+                                        key={pill.role}
+                                        className={cn(
+                                          "zeus-role-pill inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium",
+                                          pill.state === "completed"
+                                            ? "border-success/35 bg-success-surface/70 text-foreground"
+                                            : pill.state === "running"
+                                              ? "border-primary/40 bg-primary/10 text-foreground"
+                                              : "border-border/75 bg-secondary/45 text-muted-foreground",
+                                        )}
+                                        data-four-agent-role={pill.role}
+                                        data-role-status={pill.state}
+                                      >
+                                        {pill.state === "completed" ? (
+                                          <Check
+                                            className="size-2.5 shrink-0 text-success"
+                                            aria-hidden="true"
+                                          />
+                                        ) : pill.state === "running" ? (
+                                          <StatusDot tone="live" pulse className="size-1.5" />
+                                        ) : (
+                                          <span
+                                            className="inline-block size-1.5 shrink-0 rounded-full bg-muted-foreground/45"
+                                            aria-hidden="true"
+                                          />
+                                        )}
+                                        <span>{t(pill.labelKey)}</span>
+                                      </span>
+                                    ))}
                                     {pendingDecisionCount > 0 && (
-                                      <UiBadge variant="warning" size="sm" className="tabular-nums">
+                                      <UiBadge
+                                        variant="warning"
+                                        size="sm"
+                                        className="tabular-nums"
+                                      >
                                         {t("{count} 项待拍板", { count: pendingDecisionCount })}
                                       </UiBadge>
                                     )}
-                                    <button
-                                      type="button"
-                                      className="zeus-four-agent-debate-link ml-auto inline-flex cursor-pointer items-center gap-0.5 font-medium text-primary hover:underline"
-                                      onClick={() => handleNavigateRun(progress.run_id, "design")}
-                                    >
-                                      <span>{t("查看辩论 →")}</span>
-                                    </button>
                                   </div>
                                 )}
                               </div>
 
-                              {primaryRunId && (
+                              {(progress || primaryRunId) && (
                                 <div className="flex shrink-0 items-center gap-1.5">
-                                  <Button
-                                    type="button"
-                                    variant="outline"
-                                    size="xs"
-                                    aria-label={t("查看拓扑详情 ↗")}
-                                    onClick={() => handleNavigateRun(primaryRunId, "topology")}
-                                  >
-                                    <span>{t("查看拓扑详情 ↗").replace(/\s*↗$/, "")}</span>
-                                    <ArrowUpRight className="size-3" />
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="xs"
-                                    aria-label={t("架构与评审 ↗")}
-                                    onClick={() => handleNavigateRun(primaryRunId, "design")}
-                                  >
-                                    <span>{t("架构与评审 ↗").replace(/\s*↗$/, "")}</span>
-                                    <ArrowUpRight className="size-3" />
-                                  </Button>
+                                  {progress ? (
+                                    <>
+                                      <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="xs"
+                                        className="zeus-four-agent-debate-link"
+                                        onClick={() => handleNavigateRun(progress.run_id, "design")}
+                                      >
+                                        <span>{primaryDebateLabel}</span>
+                                      </Button>
+                                      {primaryRunId && (
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="xs"
+                                          aria-label={t("查看拓扑详情 ↗")}
+                                          title={t("查看拓扑详情 ↗")}
+                                          onClick={() =>
+                                            handleNavigateRun(primaryRunId, "topology")
+                                          }
+                                        >
+                                          <span>{t("详情")}</span>
+                                          <ArrowUpRight className="size-3" aria-hidden="true" />
+                                        </Button>
+                                      )}
+                                    </>
+                                  ) : (
+                                    primaryRunId && (
+                                      <>
+                                        <Button
+                                          type="button"
+                                          variant="outline"
+                                          size="xs"
+                                          aria-label={t("查看拓扑详情 ↗")}
+                                          title={t("查看拓扑详情 ↗")}
+                                          onClick={() =>
+                                            handleNavigateRun(primaryRunId, "topology")
+                                          }
+                                        >
+                                          <span>{t("详情")}</span>
+                                          <ArrowUpRight className="size-3" aria-hidden="true" />
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="xs"
+                                          aria-label={t("架构与评审 ↗")}
+                                          title={t("架构与评审 ↗")}
+                                          onClick={() => handleNavigateRun(primaryRunId, "design")}
+                                        >
+                                          <span>{t("评审")}</span>
+                                          <ArrowUpRight className="size-3" aria-hidden="true" />
+                                        </Button>
+                                      </>
+                                    )
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -4241,6 +4363,20 @@ export function ZeusShell({
                             item.data.question_summary,
                             item.data.raw_error,
                           );
+                          const escHeadline =
+                            item.data.pause_kind === "four_agent_spec_ruling" &&
+                            item.data.spec_preview
+                              ? resolveFourAgentHeadline(
+                                  {
+                                    headline: escDisplay.headline,
+                                    goalSummary: item.data.spec_preview.goal_summary,
+                                    projectSlug: item.data.project_slug,
+                                    decisionForkCount:
+                                      item.data.spec_preview.decision_forks?.length ?? 0,
+                                  },
+                                  t,
+                                )
+                              : escDisplay.headline;
                           const isFocusedInDock =
                             dockExpanded &&
                             activeDockEscalation?.escalation_id === item.data.escalation_id;
@@ -4269,7 +4405,7 @@ export function ZeusShell({
                                 )}
                               </div>
                               <span className="col-span-2 min-w-0 break-words [overflow-wrap:anywhere] font-medium leading-relaxed text-foreground sm:order-2 sm:col-span-1 sm:flex-1">
-                                <InlineCodeText text={escDisplay.headline} />
+                                <InlineCodeText text={escHeadline} />
                               </span>
                               <div className="col-start-2 row-start-1 shrink-0 sm:order-3">
                                 {isFocusedInDock ? (
@@ -4472,10 +4608,16 @@ export function ZeusShell({
                 type="button"
                 id="zeus-scroll-to-end"
                 data-scroll-to-end="true"
+                data-dock-anchored={hasVisibleDock ? "corner" : "center"}
                 aria-label={t("回到底部")}
                 title={t("回到底部")}
                 onClick={() => scrollToTimelineEnd("smooth")}
-                className="absolute bottom-3 left-1/2 z-20 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border border-border/90 bg-card/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-popover backdrop-blur-xs transition-[transform,background-color] duration-150 ease-[var(--ease-drawer)] hover:bg-accent active:scale-[0.97]"
+                className={cn(
+                  "absolute z-20 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/90 bg-card/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-popover backdrop-blur-xs transition-[transform,background-color] duration-150 ease-[var(--ease-drawer)] hover:bg-accent active:scale-[0.97]",
+                  hasVisibleDock
+                    ? "right-5 bottom-4 sm:right-6"
+                    : "bottom-3 left-1/2 -translate-x-1/2",
+                )}
               >
                 <ArrowDown className="size-3.5 text-primary" aria-hidden="true" />
                 <span>{t("回到底部")}</span>
@@ -4508,7 +4650,10 @@ export function ZeusShell({
                 "w-full shrink-0",
                 isEmptyState
                   ? "max-w-[var(--chat-content-max-width)]"
-                  : "bg-background/95 px-4 pt-2 pb-4 backdrop-blur-xs sm:px-6",
+                  : cn(
+                      "bg-background/95 px-4 pb-4 backdrop-blur-xs sm:px-6",
+                      hasVisibleDock ? "pt-3" : "pt-2",
+                    ),
               )}
             >
               <div

@@ -255,3 +255,70 @@ export function mergeEscalationDiscussionDraft(
   if (!prevDraft.trim()) return normalizedPrefill;
   return `${prevDraft.replace(/\s+$/, "")}\n${normalizedPrefill}`;
 }
+
+export interface FourAgentHeadlineInput {
+  headline: string;
+  goalSummary?: string | null;
+  projectSlug?: string | null;
+  decisionForkCount?: number;
+}
+
+export type HeadlineTranslateFn = (
+  key: string,
+  params?: Record<string, string | number>,
+) => string;
+
+const DEFAULT_HEADLINE_TRANSLATE: HeadlineTranslateFn = (key, params) => {
+  if (!params) return key;
+  return key.replace(/\{(\w+)\}/g, (_match, name: string) =>
+    params[name] !== undefined ? String(params[name]) : `{${name}}`,
+  );
+};
+
+/**
+ * When a four-agent spec ruling headline verbatim-repeats `spec_preview.goal_summary`,
+ * compress the top heading to a concise status summary so the goal is only read once
+ * inside `FourAgentSpecPreviewCard`.
+ */
+export function resolveFourAgentHeadline(
+  input: FourAgentHeadlineInput,
+  t: HeadlineTranslateFn = DEFAULT_HEADLINE_TRANSLATE,
+): string {
+  const rawHeadline = (input.headline || "").trim();
+  const cleanHeadline = rawHeadline.replace(/\s+/g, " ");
+  const cleanGoal = (input.goalSummary || "").replace(/\s+/g, " ").trim();
+  if (!cleanHeadline || !cleanGoal) return rawHeadline;
+
+  let duplicatesGoal = cleanHeadline.includes(cleanGoal);
+  if (!duplicatesGoal) {
+    const colonIdx = Math.max(cleanHeadline.indexOf("："), cleanHeadline.indexOf(":"));
+    if (colonIdx >= 0) {
+      const tail = cleanHeadline
+        .slice(colonIdx + 1)
+        .replace(/[….。]+$/, "")
+        .trim();
+      if (tail.length >= 12 && cleanGoal.startsWith(tail)) {
+        duplicatesGoal = true;
+      }
+    }
+  }
+  if (!duplicatesGoal && cleanGoal.length >= 24) {
+    duplicatesGoal = cleanHeadline.includes(cleanGoal.slice(0, 24));
+  }
+
+  if (!duplicatesGoal) return rawHeadline;
+
+  const slug = (input.projectSlug || "").trim();
+  const forkCount = Math.max(0, input.decisionForkCount ?? 0);
+  if (slug) {
+    return forkCount > 0
+      ? t("{project} 需求已对齐，待你拍板 {count} 项取舍", {
+          project: slug,
+          count: forkCount,
+        })
+      : t("{project} 需求已对齐，请审阅验货单并选择下一步", { project: slug });
+  }
+  return forkCount > 0
+    ? t("需求已对齐，待你拍板 {count} 项取舍", { count: forkCount })
+    : t("需求已对齐，请审阅验货单并选择下一步");
+}

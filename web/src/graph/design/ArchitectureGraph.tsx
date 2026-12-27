@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { Handle, Position, type EdgeTypes, type Node, type NodeProps, type NodeTypes } from "@xyflow/react";
 
 import { useT } from "../../i18n";
-import { GraphCanvas, frameHeight, useMarkerPrefix } from "../canvas/GraphCanvas";
+import { GraphCanvas, MIN_ZOOM, frameHeight, useMarkerPrefix } from "../canvas/GraphCanvas";
 import { useGraphIsland } from "../canvas/useGraphIsland";
 import { OrthogonalEdge, type OrthogonalEdgeType } from "../edges/OrthogonalEdge";
 import type { IslandController } from "../island";
@@ -19,8 +19,11 @@ type ModuleNode = Node<{
   select: () => void;
 }, "module">;
 
+/** 3-line module/workflow cards carry a --text-base title plus two --text-xs mono lines. */
+const MODULE_CARD_H = 92;
+
 async function layoutArchitecture({ nodes, edges }: Structure, signature: string): Promise<Layout> {
-  const heights = cardHeights(nodes, edges);
+  const heights = cardHeights(nodes, edges, MODULE_CARD_H);
   try {
     const geometry = await runElk({
       id: "architecture",
@@ -39,7 +42,7 @@ async function layoutArchitecture({ nodes, edges }: Structure, signature: string
     return { ...geometry, signature, mode: "elk" };
   } catch {
     return { ...layeredGeometry(nodes.map((node, layer) => ({ id: node.id, layer: layer % 2 })), edges,
-      { layerGap: 120, rowGap: 42, top: 0 }), signature, mode: "fallback" };
+      { layerGap: 120, rowGap: 42, top: 0, cardHeight: MODULE_CARD_H }), signature, mode: "fallback" };
   }
 }
 
@@ -104,7 +107,7 @@ export function ArchitectureGraph({ runId, nodes, edges, ariaLabel, showDependen
     };
   }) : [];
   return <GraphCanvas graph="architecture" layout={current}
-    height={frameHeight(current?.height ?? 0, 280, 480)} minFitZoom={0.56}
+    height={frameHeight(current?.height ?? 0, 280, 480)} minFitZoom={MIN_ZOOM}
     ariaLabel={ariaLabel ?? t("模块与接口关系图")} nodes={moduleNodes} edges={dependencyEdges}
     nodeTypes={moduleTypes} edgeTypes={dependencyTypes} markerPrefix={prefix} controller={controller} />;
 }

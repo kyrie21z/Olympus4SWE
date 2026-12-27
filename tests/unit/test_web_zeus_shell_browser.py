@@ -2009,3 +2009,364 @@ def test_browser_escalation_raw_error_folded_and_legacy_defensive_folding(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_zeus_ux_polish_draft_persistence_scroll_to_end_and_message_copy(
+    browser, tmp_path: Path
+) -> None:
+    """Verify per-thread/reload draft persistence, scroll-to-end button, and message/path copy."""
+    expect = playwright.expect
+
+    def _factory(
+        *,
+        olympus_home: Path,
+        provider: Any = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        record_only: bool = False,
+        control_plane: bool = False,
+        **_: Any,
+    ) -> ZeusService:
+        mock_provider = MockLLMProvider(
+            [
+                LLMResponse(
+                    content="Acknowledged draft message.",
+                    usage=UsageStats(input_tokens=10, output_tokens=8),
+                )
+            ]
+        )
+        return ZeusService(
+            provider=mock_provider,
+            config=ZeusConfig(
+                olympus_home=olympus_home,
+                use_external_host_driver=False,
+            ),
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        thread_a = gstore.get_or_create_zeus_thread(
+            thread_id="zt-ux-polish-a", title="UX Polish Thread A"
+        )
+        thread_b = gstore.get_or_create_zeus_thread(
+            thread_id="zt-ux-polish-b", title="UX Polish Thread B"
+        )
+
+        assistant_markdown = (
+            "Please inspect `web/src/components/ZeusShell.tsx` and confirm:\n\n"
+            "- **Draft persistence** survives reloads\n"
+            "- Scroll pill appears when scrolled up"
+        )
+        for idx in range(10):
+            gstore.append_zeus_message(
+                thread_id=thread_a.thread_id,
+                role="user",
+                content=f"User prompt #{idx} for scroll depth validation",
+            )
+            gstore.append_zeus_message(
+                thread_id=thread_a.thread_id,
+                role="assistant",
+                content=(
+                    assistant_markdown
+                    if idx == 9
+                    else f"Detailed assistant reply #{idx}\n\n" + ("Line of output\n" * 6)
+                ),
+            )
+        gstore.append_zeus_message(
+            thread_id=thread_b.thread_id,
+            role="user",
+            content="Thread B opener",
+        )
+
+        page = browser.new_page(viewport={"width": 1280, "height": 760})
+        page.add_init_script(
+            """(() => {
+              window.__copiedTexts = [];
+              const clip = {
+                writeText: async (text) => {
+                  window.__copiedTexts.push(String(text));
+                },
+              };
+              try {
+                Object.defineProperty(navigator, "clipboard", {
+                  value: clip,
+                  configurable: true,
+                });
+              } catch {
+                // fallback if non-configurable
+              }
+            })();"""
+        )
+
+        url = ctx["url"]
+        page.goto(f"{url}/threads/{thread_a.thread_id}")
+        composer = page.locator("#zeus-composer-input")
+        expect(composer).to_be_visible(timeout=10_000)
+
+        # 1. Per-thread & reload draft persistence.
+        composer.fill("Draft persisted for thread A")
+        page.goto(f"{url}/threads/{thread_b.thread_id}")
+        expect(composer).to_have_value("", timeout=10_000)
+        composer.fill("Draft persisted for thread B")
+
+        # Return to thread A -> thread A draft restored, thread B draft kept separately.
+        page.goto(f"{url}/threads/{thread_a.thread_id}")
+        expect(composer).to_have_value("Draft persisted for thread A", timeout=10_000)
+
+        # Reload page -> draft still survives.
+        page.reload()
+        expect(composer).to_have_value("Draft persisted for thread A", timeout=10_000)
+
+        # 2. Scroll-to-end button: hidden at bottom, visible scrolled up, scrolls down on click.
+        timeline = page.locator("#zeus-timeline")
+        expect(timeline).to_be_visible(timeout=10_000)
+        scroll_btn = page.locator('[data-scroll-to-end="true"]')
+        page.evaluate(
+            """() => {
+              const el = document.getElementById("zeus-timeline");
+              if (el) {
+                el.scrollTop = el.scrollHeight;
+                el.dispatchEvent(new Event("scroll"));
+              }
+            }"""
+        )
+        expect(scroll_btn).to_have_count(0, timeout=5_000)
+
+        page.evaluate(
+            """() => {
+              const el = document.getElementById("zeus-timeline");
+              if (el) {
+                el.scrollTop = 0;
+                el.dispatchEvent(new Event("scroll"));
+              }
+            }"""
+        )
+        expect(scroll_btn).to_be_visible(timeout=5_000)
+        scroll_btn.click()
+        expect(scroll_btn).to_have_count(0, timeout=5_000)
+        page.wait_for_function(
+            """() => {
+              const el = document.getElementById("zeus-timeline");
+              return el && (el.scrollHeight - el.scrollTop - el.clientHeight) < 160;
+            }""",
+            timeout=5_000,
+        )
+
+        # 3. Whole-message copy (user + assistant) & inline file-path copy.
+        last_user = page.locator('article[data-role="user"]').last
+        last_user.hover()
+        user_copy = last_user.locator("[data-copy-message]")
+        user_copy.click()
+        expect(user_copy).to_have_attribute("data-copied", "true", timeout=5_000)
+
+        last_assistant = page.locator('article[data-role="assistant"]').last
+        last_assistant.hover()
+        assistant_copy = last_assistant.locator("[data-copy-message]")
+        assistant_copy.click()
+        expect(assistant_copy).to_have_attribute("data-copied", "true", timeout=5_000)
+
+        path_copy = last_assistant.locator(
+            '[data-copy-path="web/src/components/ZeusShell.tsx"]'
+        )
+        path_copy.click(force=True)
+
+        copied = page.evaluate("() => window.__copiedTexts")
+        assert copied[0] == "User prompt #9 for scroll depth validation"
+        assert copied[1] == assistant_markdown
+        assert copied[2] == "web/src/components/ZeusShell.tsx"
+
+        # Submitting clears persisted draft for thread A, while thread B draft remains intact.
+        page.locator("#zeus-composer-send").click()
+        expect(composer).to_have_value("", timeout=10_000)
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Acknowledged draft message.", timeout=10_000
+        )
+        page.reload()
+        expect(composer).to_have_value("", timeout=10_000)
+
+        page.goto(f"{url}/threads/{thread_b.thread_id}")
+        expect(composer).to_have_value("Draft persisted for thread B", timeout=10_000)
+
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_zeus_ux_polish_large_paste_slash_menu_and_unicode_strip(
+    browser, tmp_path: Path
+) -> None:
+    """Verify large paste capsules, slash command autocomplete, and invisible Unicode strip."""
+    expect = playwright.expect
+    received_messages: list[str] = []
+
+    def _factory(
+        *,
+        olympus_home: Path,
+        provider: Any = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        record_only: bool = False,
+        control_plane: bool = False,
+        **_: Any,
+    ) -> ZeusService:
+        mock_provider = MockLLMProvider(
+            [
+                LLMResponse(
+                    content="Received stitched large paste payload.",
+                    usage=UsageStats(input_tokens=20, output_tokens=10),
+                )
+            ]
+        )
+        svc = ZeusService(
+            provider=mock_provider,
+            config=ZeusConfig(
+                olympus_home=olympus_home,
+                use_external_host_driver=False,
+            ),
+        )
+        orig_send = svc.send_message
+
+        def _wrapped_send(message: str, **kwargs: Any):
+            received_messages.append(message)
+            return orig_send(message, **kwargs)
+
+        svc.send_message = _wrapped_send  # type: ignore[method-assign]
+        return svc
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        page = browser.new_page(viewport={"width": 1280, "height": 820})
+        url = ctx["url"]
+        page.goto(f"{url}/")
+        composer = page.locator("#zeus-composer-input")
+        expect(composer).to_be_visible(timeout=10_000)
+
+        # 5. Slash command autocomplete: keyboard nav, Enter/Tab selection, Esc dismiss, IME guard.
+        composer.click()
+        composer.fill("/")
+        slash_menu = page.locator("#zeus-slash-menu")
+        expect(slash_menu).to_be_visible(timeout=5_000)
+        expect(slash_menu.locator('[data-slash-command="/recall"]')).to_be_visible()
+        expect(slash_menu.locator('[data-slash-command="/status"]')).to_be_visible()
+
+        # ArrowDown selects /status (2nd entry), Enter prefills concrete status prompt.
+        composer.press("ArrowDown")
+        expect(slash_menu.locator('[data-slash-command="/status"]')).to_have_attribute(
+            "aria-selected", "true"
+        )
+        composer.press("Enter")
+        expect(slash_menu).to_have_count(0, timeout=5_000)
+        status_val = composer.input_value()
+        assert status_val and not status_val.startswith("/")
+
+        # Filter to /recall and accept with Tab.
+        composer.fill("/re")
+        expect(slash_menu).to_be_visible(timeout=5_000)
+        expect(slash_menu.locator('[role="option"]')).to_have_count(1)
+        composer.press("Tab")
+        expect(composer).to_have_value("/recall ")
+        expect(slash_menu).to_have_count(0)
+
+        # Esc closes menu without changing input.
+        composer.fill("/")
+        expect(slash_menu).to_be_visible(timeout=5_000)
+        composer.press("Escape")
+        expect(slash_menu).to_have_count(0, timeout=5_000)
+        expect(composer).to_have_value("/")
+
+        # IME composition state must not pop up slash menu.
+        composer.fill("")
+        page.evaluate(
+            """() => {
+              const el = document.getElementById("zeus-composer-input");
+              el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+            }"""
+        )
+        composer.fill("/")
+        expect(slash_menu).to_have_count(0)
+        page.evaluate(
+            """() => {
+              const el = document.getElementById("zeus-composer-input");
+              el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+            }"""
+        )
+        expect(slash_menu).to_be_visible(timeout=5_000)
+        composer.fill("")
+
+        # 6. Invisible Unicode stripping on paste (preserves CJK, newlines, and emoji ZWJ).
+        dirty_text = "安全检查\u200b第二行\n\u202e控制符\u2066结束\ufeff 👨‍👩‍👧‍👦"
+        page.evaluate(
+            """(txt) => {
+              const dt = new DataTransfer();
+              dt.setData("text/plain", txt);
+              const ev = new ClipboardEvent("paste", {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt,
+              });
+              document.getElementById("zeus-composer-input").dispatchEvent(ev);
+            }""",
+            dirty_text,
+        )
+        unicode_notice = page.locator("#zeus-composer-unicode-notice")
+        expect(unicode_notice).to_be_visible(timeout=5_000)
+        expect(unicode_notice).to_contain_text("4")
+        cleaned_val = composer.input_value()
+        assert cleaned_val == "安全检查第二行\n控制符结束 👨‍👩‍👧‍👦"
+        for ch in ("\u200b", "\u202e", "\u2066", "\ufeff"):
+            assert ch not in cleaned_val
+
+        # 4. Large text paste (>= 32768 chars) collapses into pasted-text.txt / -2.txt capsules.
+        composer.fill("")
+        large_payload_1 = "HEADER_ONE\n" + ("A" * 33_000) + "\nTAIL_ONE"
+        large_payload_2 = "HEADER_TWO\n" + ("B" * 33_000) + "\nTAIL_TWO"
+        for payload in (large_payload_1, large_payload_2):
+            page.evaluate(
+                """(txt) => {
+                  const dt = new DataTransfer();
+                  dt.setData("text/plain", txt);
+                  const ev = new ClipboardEvent("paste", {
+                    bubbles: true,
+                    cancelable: true,
+                    clipboardData: dt,
+                  });
+                  document.getElementById("zeus-composer-input").dispatchEvent(ev);
+                }""",
+                payload,
+            )
+
+        expect(composer).to_have_value("")
+        capsule_1 = page.locator('[data-pasted-text-name="pasted-text.txt"]')
+        capsule_2 = page.locator('[data-pasted-text-name="pasted-text-2.txt"]')
+        expect(capsule_1).to_be_visible(timeout=5_000)
+        expect(capsule_2).to_be_visible(timeout=5_000)
+
+        # Open preview modal and close with Escape.
+        capsule_1.locator("[data-preview-pasted-text]").click()
+        preview_modal = page.locator("#zeus-pasted-text-preview")
+        expect(preview_modal).to_be_visible(timeout=5_000)
+        expect(preview_modal).to_contain_text("HEADER_ONE")
+        page.keyboard.press("Escape")
+        expect(preview_modal).to_have_count(0, timeout=5_000)
+
+        # Remove second capsule, keep first, add note, and submit -> full text stitched back.
+        capsule_2.locator("[data-remove-pasted-text]").click()
+        expect(capsule_2).to_have_count(0, timeout=5_000)
+        composer.fill("Review attached log")
+        page.locator("#zeus-composer-send").click()
+
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Received stitched large paste payload.", timeout=10_000
+        )
+        expect(page.locator("[data-pasted-text-capsule]")).to_have_count(0, timeout=5_000)
+        assert len(received_messages) == 1
+        sent = received_messages[0]
+        assert "Review attached log" in sent
+        assert "--- pasted-text.txt ---" in sent
+        assert "HEADER_ONE" in sent and "TAIL_ONE" in sent
+        assert len(sent) >= len(large_payload_1)
+
+        page.close()
+    finally:
+        _stop_server(ctx)

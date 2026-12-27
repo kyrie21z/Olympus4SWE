@@ -23,6 +23,7 @@ olympus = "olympus.cli.app:app"
 dev = [
     "mypy>=1.11.0",
     "pytest>=8.3.0",
+    "pytest-xdist>=3.6.0",
     "ruff>=0.6.0",
     "types-pyyaml>=6.0.12",
 ]

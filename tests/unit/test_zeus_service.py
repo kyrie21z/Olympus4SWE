@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -475,76 +476,81 @@ def test_update_global_context_persists_profile_prev_and_flows_to_hermes(tmp_pat
     assert "Alpha core" in project_ctx
 
 
-def test_run_general_task_uses_isolated_scratch_and_blocks_project_hijack(tmp_path: Path) -> None:
+def test_run_general_task_uses_isolated_scratch_and_blocks_project_hijack() -> None:
     scratch_calls: list[tuple[str, str, Path, Path]] = []
-    service, home, projects_root, _provider = _setup_service(
-        tmp_path,
-        responses=[],
-        scratch_calls=scratch_calls,
-    )
-    proj = service.provisioner.create_project(
-        name="Billing API", slug="billing-api", parent_dir=projects_root
-    ).project
+    # Keep project path short so the 200-char tool_trace summary never truncates
+    # the delegate_to_project guidance under xdist's longer popen-gwN tmp_path.
+    with tempfile.TemporaryDirectory(prefix="oz_") as short_dir:
+        service, home, projects_root, _provider = _setup_service(
+            Path(short_dir),
+            responses=[],
+            scratch_calls=scratch_calls,
+        )
+        proj = service.provisioner.create_project(
+            name="Billing API", slug="billing-api", parent_dir=projects_root
+        ).project
 
-    # 1) Legitimate project-unaffiliated chore succeeds in $OLYMPUS_HOME/scratch/<id>/
-    service.provider = MockLLMProvider(
-        responses=[
-            _resp(
-                tool_calls=(
-                    ToolCall(
-                        id="tc1",
-                        name="run_general_task",
-                        arguments={
-                            "prompt": "Write a standalone Python script to convert CSV to JSON.",
-                            "title": "CSV to JSON helper",
-                        },
-                    ),
-                )
-            ),
-            _resp("Started isolated scratch task."),
-        ]
-    )
-    turn_ok = service.send_message("Convert some CSV files to JSON with a quick script.")
-    assert len(turn_ok.delegations) == 1
-    assert turn_ok.delegations[0].kind == "general_scratch"
-    assert turn_ok.delegations[0].project_id is None
-    assert len(scratch_calls) == 1
-    del_id, _prompt, ws_dir, st_dir = scratch_calls[0]
-    assert ws_dir == (home / "scratch" / del_id / "workspace").resolve()
-    assert st_dir == (home / "scratch" / del_id / "state").resolve()
-    assert not ws_dir.is_relative_to(Path(proj.root_path))
+        # 1) Legitimate project-unaffiliated chore succeeds in $OLYMPUS_HOME/scratch/<id>/
+        service.provider = MockLLMProvider(
+            responses=[
+                _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="tc1",
+                            name="run_general_task",
+                            arguments={
+                                "prompt": (
+                                "Write a standalone Python script to convert CSV to JSON."
+                            ),
+                                "title": "CSV to JSON helper",
+                            },
+                        ),
+                    )
+                ),
+                _resp("Started isolated scratch task."),
+            ]
+        )
+        turn_ok = service.send_message("Convert some CSV files to JSON with a quick script.")
+        assert len(turn_ok.delegations) == 1
+        assert turn_ok.delegations[0].kind == "general_scratch"
+        assert turn_ok.delegations[0].project_id is None
+        assert len(scratch_calls) == 1
+        del_id, _prompt, ws_dir, st_dir = scratch_calls[0]
+        assert ws_dir == (home / "scratch" / del_id / "workspace").resolve()
+        assert st_dir == (home / "scratch" / del_id / "state").resolve()
+        assert not ws_dir.is_relative_to(Path(proj.root_path))
 
-    # 2) Anti-hijack blocks both slug + repo intent and direct root_path references
-    service.provider = MockLLMProvider(
-        responses=[
-            _resp(
-                tool_calls=(
-                    ToolCall(
-                        id="tc2",
-                        name="run_general_task",
-                        arguments={
-                            "prompt": "Fix the null pointer bug in billing-api tests",
-                        },
-                    ),
-                    ToolCall(
-                        id="tc3",
-                        name="run_general_task",
-                        arguments={
-                            "prompt": f"Inspect files inside {proj.root_path} and patch them",
-                        },
-                    ),
-                )
-            ),
-            _resp("Blocked both hijacks."),
-        ]
-    )
-    turn_blocked = service.send_message("Try hijacking billing-api via scratch.")
-    assert turn_blocked.delegations == []
-    assert turn_blocked.assistant_message.tool_trace[0]["ok"] is False
-    assert "anti-hijack" in turn_blocked.assistant_message.tool_trace[0]["summary"].lower()
-    assert turn_blocked.assistant_message.tool_trace[1]["ok"] is False
-    assert "delegate_to_project" in turn_blocked.assistant_message.tool_trace[1]["summary"]
-    assert len(scratch_calls) == 1
+        # 2) Anti-hijack blocks both slug + repo intent and direct root_path references
+        service.provider = MockLLMProvider(
+            responses=[
+                _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="tc2",
+                            name="run_general_task",
+                            arguments={
+                                "prompt": "Fix the null pointer bug in billing-api tests",
+                            },
+                        ),
+                        ToolCall(
+                            id="tc3",
+                            name="run_general_task",
+                            arguments={
+                                "prompt": f"Inspect files inside {proj.root_path} and patch them",
+                            },
+                        ),
+                    )
+                ),
+                _resp("Blocked both hijacks."),
+            ]
+        )
+        turn_blocked = service.send_message("Try hijacking billing-api via scratch.")
+        assert turn_blocked.delegations == []
+        assert turn_blocked.assistant_message.tool_trace[0]["ok"] is False
+        assert "anti-hijack" in turn_blocked.assistant_message.tool_trace[0]["summary"].lower()
+        assert turn_blocked.assistant_message.tool_trace[1]["ok"] is False
+        assert "delegate_to_project" in turn_blocked.assistant_message.tool_trace[1]["summary"]
+        assert len(scratch_calls) == 1
 
 
 def test_handoff_writes_prev_increments_generation_and_preserves_full_history(

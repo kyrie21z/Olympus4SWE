@@ -54,41 +54,22 @@ jobs:
           CHECK_JUNIT: ${{ runner.temp }}/check-junit.xml
         run: |
           set +e
-          uv run --no-sync pytest -q -rs \
+          uv run --no-sync pytest -n auto --dist=worksteal -q -rs \
             --ignore-glob="tests/unit/test_web_*_browser.py" \
             -m "not live_api" \
             --junitxml="$CHECK_JUNIT"
           status=$?
           set -e
-          uv run --no-sync python - <<'PY'
-          import os
-          import sys
-          import xml.etree.ElementTree as ET
-
-          report = os.environ["CHECK_JUNIT"]
-          if not os.path.exists(report):
-              sys.exit(f"missing JUnit report: {report}")
-          root = ET.parse(report).getroot()
-          suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
-          if not suites:
-              sys.exit(f"JUnit report has no testsuite: {report}")
-          tests = sum(int(s.get("tests", "0")) for s in suites)
-          skipped = sum(int(s.get("skipped", "0")) for s in suites)
-          errors = sum(int(s.get("errors", "0")) for s in suites)
-          failures = sum(int(s.get("failures", "0")) for s in suites)
-          executed = max(0, tests - skipped - errors)
-          print(
-              f"executed={executed} passed={max(0, executed - failures)} "
-              f"failed={failures} errors={errors} skipped={skipped}"
-          )
-          if tests == 0 or skipped > 0:
-              sys.exit("check suite executed no tests or silently skipped tests")
-          PY
+          uv run --no-sync python -m tests.support.ci_junit "$CHECK_JUNIT" --suite check
           exit "$status"
 
-  browser:
+  browser-shard:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,45 +95,45 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Cache Playwright browsers
+        id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
 
       - name: Install headless Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: uv run --no-sync playwright install --with-deps chromium
 
-      - name: Run browser regression suite
+      - name: Run browser regression shard ${{ matrix.shard }}/4
         env:
           OLYMPUS_REQUIRE_BROWSER_TESTS: "1"
-          BROWSER_JUNIT: ${{ runner.temp }}/browser-junit.xml
+          OLYMPUS_TEST_SHARD_INDEX: ${{ matrix.shard }}
+          OLYMPUS_TEST_SHARD_TOTAL: "4"
+          BROWSER_JUNIT: ${{ runner.temp }}/browser-shard-${{ matrix.shard }}-junit.xml
         run: |
           set +e
-          uv run --no-sync pytest -v -rs --junitxml="$BROWSER_JUNIT" tests/unit/test_web_*_browser.py
+          uv run --no-sync pytest -n 2 --dist=worksteal -v -rs \
+            --junitxml="$BROWSER_JUNIT" \
+            tests/unit/test_web_*_browser.py
           status=$?
           set -e
-          uv run --no-sync python - <<'PY'
-          import os
-          import sys
-          import xml.etree.ElementTree as ET
-
-          report = os.environ["BROWSER_JUNIT"]
-          if not os.path.exists(report):
-              sys.exit(f"missing JUnit report: {report}")
-          root = ET.parse(report).getroot()
-          suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
-          if not suites:
-              sys.exit(f"JUnit report has no testsuite: {report}")
-          tests = sum(int(s.get("tests", "0")) for s in suites)
-          skipped = sum(int(s.get("skipped", "0")) for s in suites)
-          errors = sum(int(s.get("errors", "0")) for s in suites)
-          failures = sum(int(s.get("failures", "0")) for s in suites)
-          executed = max(0, tests - skipped - errors)
-          print(f"executed={executed} passed={max(0, executed - failures)} failed={failures} errors={errors} skipped={skipped}")
-          if tests == 0 or skipped > 0:
-              sys.exit("browser suite executed no tests or silently skipped tests")
-          PY
+          uv run --no-sync python -m tests.support.ci_junit \
+            "$BROWSER_JUNIT" --suite "browser-shard-${{ matrix.shard }}/4"
           exit "$status"
+
+  browser:
+    runs-on: ubuntu-latest
+    needs: [browser-shard]
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Verify all browser shards succeeded
+        run: |
+          if [ "${{ needs.browser-shard.result }}" != "success" ]; then
+            echo "browser-shard finished with result: ${{ needs.browser-shard.result }}"
+            exit 1
+          fi
 
   frontend:
     runs-on: ubuntu-latest

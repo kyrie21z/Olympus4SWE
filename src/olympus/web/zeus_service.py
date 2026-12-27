@@ -772,6 +772,20 @@ class ZeusWebBridge:
             created_at=_iso(digest.created_at) or "",
         )
 
+    def _thread_runtime_state(
+        self, thread_id: str
+    ) -> tuple[ZeusTurnStatus | None, list[ZeusQueuedMessageView]]:
+        with self._lock:
+            turn_id = self._active_turn_by_thread.get(thread_id)
+            active_turn: ZeusTurnStatus | None = None
+            if turn_id is not None:
+                turn = self._turns.get(turn_id)
+                if turn is not None and turn.status == "running":
+                    active_turn = turn.model_copy(deep=True)
+            entries = self._queued_by_thread.get(thread_id)
+            queued = [entry.to_view() for entry in entries] if entries else []
+            return active_turn, queued
+
     def _active_turn_for_thread(self, thread_id: str) -> ZeusTurnStatus | None:
         with self._lock:
             turn_id = self._active_turn_by_thread.get(thread_id)
@@ -999,6 +1013,10 @@ class ZeusWebBridge:
         )
 
     def get_thread_detail(self, thread_id: str) -> ZeusThreadDetailResponse:
+        # Snapshot in-memory turn/queue state under lock *before* reading SQLite so
+        # callers that observe active_turn=None and queued_messages=[] are guaranteed
+        # to see all messages committed before the worker cleared the active turn.
+        active_turn, queued_messages = self._thread_runtime_state(thread_id)
         store = self._readonly_store()
         thread = store.find_zeus_thread(thread_id)
         if thread is None:
@@ -1017,8 +1035,8 @@ class ZeusWebBridge:
             delegations=[self._project_delegation(d, slug_map) for d in delegations],
             escalations=[self._project_escalation(e, slug_map) for e in escalations],
             digests=[self._project_digest(d) for d in digests],
-            active_turn=self._active_turn_for_thread(thread_id),
-            queued_messages=self._queued_views_for_thread(thread_id),
+            active_turn=active_turn,
+            queued_messages=queued_messages,
         )
 
     def rename_thread(

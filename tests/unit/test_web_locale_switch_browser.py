@@ -55,30 +55,6 @@ def locale_server(tmp_path: Path):
         thread.join(timeout=10.0)
 
 
-@pytest.fixture
-def browser():
-    with playwright.sync_playwright() as runtime:
-        chrome_path = os.environ.get("CHROME_PATH")
-        if chrome_path:
-            launched = runtime.chromium.launch(executable_path=chrome_path)
-        else:
-            try:
-                launched = runtime.chromium.launch()
-            except playwright.Error:
-                if os.environ.get("OLYMPUS_REQUIRE_BROWSER_TESTS") == "1":
-                    raise
-                existing = sorted(
-                    Path.home().glob(".cache/ms-playwright/chromium-*/chrome-linux*/chrome")
-                )
-                if not existing:
-                    raise
-                launched = runtime.chromium.launch(executable_path=str(existing[-1]))
-        try:
-            yield launched
-        finally:
-            launched.close()
-
-
 def test_default_locale_is_english_and_toggle_persists(locale_server, browser) -> None:
     url = locale_server
     expect = playwright.expect

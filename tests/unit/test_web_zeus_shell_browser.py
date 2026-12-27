@@ -92,30 +92,6 @@ def _stop_server(ctx: dict[str, Any]) -> None:
     ctx["thread"].join(timeout=10.0)
 
 
-@pytest.fixture
-def browser():
-    with playwright.sync_playwright() as runtime:
-        chrome_path = os.environ.get("CHROME_PATH")
-        if chrome_path:
-            launched = runtime.chromium.launch(executable_path=chrome_path)
-        else:
-            try:
-                launched = runtime.chromium.launch()
-            except playwright.Error:
-                if os.environ.get("OLYMPUS_REQUIRE_BROWSER_TESTS") == "1":
-                    raise
-                existing = sorted(
-                    Path.home().glob(".cache/ms-playwright/chromium-*/chrome-linux*/chrome")
-                )
-                if not existing:
-                    raise
-                launched = runtime.chromium.launch(executable_path=str(existing[-1]))
-        try:
-            yield launched
-        finally:
-            launched.close()
-
-
 def _seed_ariadne_run(store: RunStore, run_id: str, title: str) -> str:
     store.create_run(run_id=run_id, title=title, workflow_name="full_sdlc_tdd")
     goal = GoalSpec(

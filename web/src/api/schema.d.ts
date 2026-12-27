@@ -2314,6 +2314,13 @@ export interface components {
             /** Question Summary */
             question_summary: string;
             /**
+             * Raw Error
+             * @default
+             */
+            raw_error: string;
+            /** Recommended Option Id */
+            recommended_option_id?: string | null;
+            /**
              * Residual Risk
              * @default
              */

@@ -60,6 +60,7 @@ export const EN: Record<string, string> = {
   // Symmetric Escalation Ruling Card
   "Hermes → Zeus 强上报": "Hermes → Zeus Escalation",
   "基线": "Baseline",
+  "建议": "Suggested",
   "失败代价": "Failure cost",
   "补充说明（可选）": "Additional note (optional)",
   "补充裁决说明或约束条件…": "Add ruling note or constraints…",
@@ -68,6 +69,8 @@ export const EN: Record<string, string> = {
   "确认裁决": "Confirm Ruling",
   "确认裁决（选 {opt}）": "Confirm Ruling ({opt})",
   "正在提交裁决…": "Submitting ruling…",
+  "查看原始报错与证据": "View raw error & evidence",
+  "原始报错": "Raw error",
   "证据与局限性": "Evidence & limitations",
   "Hermes 证据": "Hermes evidence",
   "已知局限": "Known limitations",

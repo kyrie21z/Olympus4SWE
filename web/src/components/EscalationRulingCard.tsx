@@ -26,6 +26,7 @@ import {
 } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
+import { resolveEscalationDisplay } from "../lib/escalationDisplay";
 import { isView, type View } from "../lib/labels";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -149,11 +150,19 @@ export function EscalationRulingCard({
     setFencedNotice(escalation.status === "fenced");
   }, [escalation.escalation_id, escalation.profile_rule_suggestion, escalation.status]);
 
+  const display = resolveEscalationDisplay(
+    escalation.question_summary,
+    escalation.raw_error,
+  );
+  const recommendedOptionId = escalation.recommended_option_id || null;
   const evidence = escalation.hermes_evidence || [];
   const limitations = escalation.known_limitations || [];
   const groundingRefs = escalation.grounding_refs || [];
   const hasEvidenceBlock =
-    evidence.length > 0 || limitations.length > 0 || Boolean(escalation.residual_risk?.trim());
+    Boolean(display.rawError) ||
+    evidence.length > 0 ||
+    limitations.length > 0 ||
+    Boolean(escalation.residual_risk?.trim());
 
   const selectedOption = options.find((opt) => opt.option_id === selectedOptionId) || null;
   const canSubmit =
@@ -287,7 +296,7 @@ export function EscalationRulingCard({
               <span>{badge.label}</span>
             </UiBadge>
             <span className="esc-receipt-question text-sm font-medium text-foreground">
-              {escalation.question_summary}
+              {display.headline}
             </span>
             {chosen && (
               <span className="esc-receipt-choice rounded-md border border-border bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
@@ -428,7 +437,7 @@ export function EscalationRulingCard({
       data-escalation-id={escalation.escalation_id}
       data-status={escalation.status}
       data-risk-tier={escalation.risk_tier}
-      aria-label={escalation.question_summary}
+      aria-label={display.headline}
     >
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -464,17 +473,18 @@ export function EscalationRulingCard({
       </header>
 
       <h3 className="esc-question text-sm font-semibold leading-snug tracking-tight text-foreground">
-        {escalation.question_summary}
+        {display.headline}
       </h3>
 
       {options.length > 0 && (
         <div
           className={cn("esc-options-grid grid grid-cols-1 gap-2.5", gridColsClass)}
           role="radiogroup"
-          aria-label={escalation.question_summary}
+          aria-label={display.headline}
         >
           {options.map((opt) => {
             const isSelected = selectedOptionId === opt.option_id;
+            const isRecommended = recommendedOptionId === opt.option_id;
             return (
               <button
                 key={opt.option_id}
@@ -482,19 +492,20 @@ export function EscalationRulingCard({
                 role="radio"
                 aria-checked={isSelected}
                 className={cn(
-                  "esc-option-card group flex flex-col justify-between rounded-lg border p-3 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "esc-option-card group flex min-w-0 flex-col justify-between overflow-hidden rounded-lg border p-3 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   isSelected
                     ? "border-primary bg-primary/[0.04] ring-1 ring-primary"
                     : "border-border bg-background hover:border-input hover:bg-accent/40",
                 )}
                 data-option-id={opt.option_id}
                 data-baseline={opt.is_do_nothing_baseline ? "true" : "false"}
+                data-recommended={isRecommended ? "true" : "false"}
                 data-selected={isSelected ? "true" : "false"}
                 onClick={() => setSelectedOptionId(opt.option_id)}
               >
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2">
+                <div className="flex min-w-0 flex-col gap-2">
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="inline-flex min-w-0 flex-1 items-center gap-2">
                       <span
                         aria-hidden="true"
                         className={cn(
@@ -507,8 +518,9 @@ export function EscalationRulingCard({
                         {isSelected && <span className="size-1.5 rounded-full bg-primary-foreground" />}
                       </span>
                       <span
+                        title={opt.option_id}
                         className={cn(
-                          "inline-flex h-5 min-w-5 items-center justify-center rounded px-1.5 font-mono text-2xs font-semibold",
+                          "inline-block h-5 max-w-full min-w-5 truncate rounded px-1.5 text-center font-mono text-2xs font-semibold leading-5",
                           isSelected
                             ? "bg-primary text-primary-foreground"
                             : "border border-border bg-secondary text-foreground",
@@ -517,11 +529,18 @@ export function EscalationRulingCard({
                         {opt.option_id}
                       </span>
                     </span>
-                    {opt.is_do_nothing_baseline && (
-                      <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
-                        {t("基线")}
-                      </UiBadge>
-                    )}
+                    <span className="inline-flex items-center gap-1 shrink-0">
+                      {isRecommended && (
+                        <UiBadge className="esc-recommended-tag shrink-0" variant="info" size="sm">
+                          {t("建议")}
+                        </UiBadge>
+                      )}
+                      {opt.is_do_nothing_baseline && (
+                        <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
+                          {t("基线")}
+                        </UiBadge>
+                      )}
+                    </span>
                   </div>
                   <strong className="text-xs font-semibold leading-snug text-foreground">
                     {opt.label}
@@ -547,12 +566,28 @@ export function EscalationRulingCard({
       )}
 
       {hasEvidenceBlock && (
-        <details className="esc-evidence group rounded-lg border border-border/80 bg-background/70">
+        <details
+          className="esc-evidence group rounded-lg border border-border/80 bg-background/70"
+          data-has-raw-error={display.rawError ? "true" : "false"}
+          data-legacy-folded={display.isLegacyFolded ? "true" : "false"}
+        >
           <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
             <ChevronRight className="size-3.5 transition-transform duration-150 group-open:rotate-90" />
-            <span>{t("证据与局限性")}</span>
+            <span>
+              {display.rawError ? t("查看原始报错与证据") : t("证据与局限性")}
+            </span>
           </summary>
           <div className="flex flex-col gap-2.5 border-t border-border/70 px-3 py-2.5 text-xs">
+            {display.rawError && (
+              <div>
+                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  {t("原始报错")}
+                </div>
+                <pre className="esc-raw-error m-0 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/70 bg-muted/50 p-2.5 font-mono text-2xs leading-relaxed text-foreground/90">
+                  {display.rawError}
+                </pre>
+              </div>
+            )}
             {evidence.length > 0 && (
               <div>
                 <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">

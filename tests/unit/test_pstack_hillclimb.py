@@ -3942,3 +3942,169 @@ def test_materialize_and_freeze_rejects_unsafe_frozen_paths_fail_closed(
                 execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
                 driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _r: "")}),
             )
+
+
+def test_frozen_harness_r1_filemode_atomic_missing_and_prebaseline_retry(
+    tmp_path: Path,
+) -> None:
+    """Cover Carbon R1 P1s: core.fileMode=false +x preservation, atomic missing/deleted
+    host paths, and clean host HEAD reset on retry after a pre-baseline failure."""
+    from olympus.stages import hillclimb as hillclimb_mod
+
+    repo = tmp_path / "repo_r1"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "core.fileMode", "false")
+    (repo / "solver.py").write_text("VALUE = 100\n", encoding="utf-8")
+    tracked_script = repo / "bench.sh"
+    tracked_script.write_text("#!/bin/sh\necho SCORE=100\n", encoding="utf-8")
+    tracked_script.chmod(0o644)
+    subprocess.run(["git", "add", "solver.py", "bench.sh"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True)
+
+    # 1. core.fileMode=false: chmod +x on tracked file + untracked +x helper both commit as 100755
+    # and survive git reset --hard without losing executable bits.
+    tracked_script.chmod(0o755)
+    untracked_exec = repo / "benchmarks" / "helper.sh"
+    untracked_exec.parent.mkdir(parents=True, exist_ok=True)
+    untracked_exec.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    untracked_exec.chmod(0o755)
+
+    wt_dir = tmp_path / "wt_filemode"
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(wt_dir), "HEAD"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    materialized = hillclimb_mod._materialize_host_frozen_paths(
+        host_root=repo,
+        sandbox_root=wt_dir,
+        frozen_paths=["bench.sh", "benchmarks/helper.sh"],
+    )
+    assert set(materialized) == {"bench.sh", "benchmarks/helper.sh"}
+    base_sha = hillclimb_mod._git_commit_frozen_harness_baseline(
+        wt_dir, ["bench.sh", "benchmarks/helper.sh"]
+    )
+    assert base_sha is not None
+    ls_tree = subprocess.run(
+        ["git", "ls-tree", base_sha, "bench.sh", "benchmarks/helper.sh"],
+        cwd=wt_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "100755" in ls_tree
+    assert ls_tree.count("100755") == 2
+    # Corrupt executable file and revert -> must stay executable after git reset --hard.
+    (wt_dir / "benchmarks" / "helper.sh").unlink()
+    hillclimb_mod._git_revert_to_commit(wt_dir, base_sha)
+    assert bool((wt_dir / "benchmarks" / "helper.sh").stat().st_mode & 0o111)
+
+    # 2. Atomic missing check & uncommitted host deletion fail closed in Phase 1 (no partial write).
+    wt_atomic = tmp_path / "wt_atomic"
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(wt_atomic), "HEAD"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(FileNotFoundError, match="missing_typo.py"):
+        hillclimb_mod._materialize_host_frozen_paths(
+            host_root=repo,
+            sandbox_root=wt_atomic,
+            frozen_paths=["benchmarks/helper.sh", "benchmarks/missing_typo.py"],
+        )
+    assert not (wt_atomic / "benchmarks" / "helper.sh").exists()
+
+    # Delete tracked file on host without committing -> must fail closed even though HEAD has it.
+    tracked_script.unlink()
+    with pytest.raises(FileNotFoundError, match="bench.sh"):
+        hillclimb_mod._materialize_host_frozen_paths(
+            host_root=repo,
+            sandbox_root=wt_atomic,
+            frozen_paths=["bench.sh"],
+        )
+
+    # 3. Pre-baseline retry resets reused worktree to updated host HEAD and promotes.
+    retry_repo = tmp_path / "repo_retry"
+    retry_repo.mkdir()
+    _git(retry_repo, "init")
+    _git(retry_repo, "config", "user.name", "Test")
+    _git(retry_repo, "config", "user.email", "test@example.com")
+    (retry_repo / "solver.py").write_text("VALUE = 100\n", encoding="utf-8")
+    subprocess.run(["git", "add", "solver.py"], cwd=retry_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "h0"], cwd=retry_repo, check=True)
+    bad_bench = retry_repo / "benchmarks" / "bench.py"
+    bad_bench.parent.mkdir(parents=True, exist_ok=True)
+    bad_bench.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+
+    store = RunStore(tmp_path / "olympus_retry.sqlite")
+    run_id = store.create_run(
+        title="Pre-baseline retry",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=retry_repo,
+    )
+    cfg = HillclimbConfig(
+        frozen_harness_paths=["benchmarks/bench.py"],
+        metric_command=f"{sys.executable} benchmarks/bench.py",
+        metric_regex=r"SCORE=([0-9]+(?:\.[0-9]+)?)",
+        direction="minimize",
+        max_iterations=1,
+        plateau_patience=1,
+        write_scope=["solver.py"],
+    )
+    artifacts_root = tmp_path / "artifacts_retry"
+    sandbox_root = tmp_path / "sandboxes_retry"
+
+    # Attempt 1 fails during baseline measurement (after detached commit B1 on H0).
+    with pytest.raises(HillclimbPause, match="Baseline metric"):
+        hillclimb_loop(
+            store=store,
+            workspace_root=retry_repo,
+            provider=_mock_provider([]),
+            run_id=run_id,
+            raw_input="Optimize",
+            config=cfg,
+            artifacts_root=artifacts_root,
+            sandbox_root=sandbox_root,
+            execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _r: "")}),
+        )
+
+    # User advances host HEAD (H0 -> H1 touching solver.py) and fixes untracked benchmark.
+    (retry_repo / "solver.py").write_text("VALUE = 80\n", encoding="utf-8")
+    subprocess.run(["git", "add", "solver.py"], cwd=retry_repo, check=True)
+    subprocess.run(["git", "commit", "-m", "h1"], cwd=retry_repo, check=True)
+    bad_bench.write_text(
+        "import importlib.util\n"
+        "spec = importlib.util.spec_from_file_location('solver', 'solver.py')\n"
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+        "print(f'SCORE={mod.VALUE}')\n",
+        encoding="utf-8",
+    )
+
+    def _improve(req: Any) -> str:
+        (Path(req.workspace_path) / "solver.py").write_text("VALUE = 40\n", encoding="utf-8")
+        return json.dumps({"summary": "halved VALUE"})
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=retry_repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Optimize",
+        config=cfg,
+        artifacts_root=artifacts_root,
+        sandbox_root=sandbox_root,
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_improve)}),
+        apply_to_workspace=True,
+    )
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.baseline_metric == 80.0
+    assert report.best_metric == 40.0
+    assert (retry_repo / "solver.py").read_text(encoding="utf-8") == "VALUE = 40\n"

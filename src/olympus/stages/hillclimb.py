@@ -1263,7 +1263,9 @@ def _git_commit_frozen_harness_baseline(
         raise RuntimeError(
             f"git add -f for frozen harness failed: {add_proc.stderr.strip()}"
         )
-    diff_proc = _run_git(cwd, "diff", "--cached", "--quiet", "--", *materialized_paths)
+    diff_proc = _run_git(
+        cwd, "-c", "core.fileMode=true", "diff", "--cached", "--quiet", "--", *materialized_paths
+    )
     if diff_proc.returncode == 0:
         return None
     if diff_proc.returncode != 1:
@@ -1272,6 +1274,8 @@ def _git_commit_frozen_harness_baseline(
         )
     commit_proc = _run_git(
         cwd,
+        "-c",
+        "core.fileMode=true",
         *_GIT_COMMIT_ENV_ARGS,
         "commit",
         "--no-gpg-sign",
@@ -1422,10 +1426,10 @@ def _materialize_host_frozen_paths(
         host_candidate = host_root / rel_path
         try:
             host_info = os.lstat(host_candidate)
-        except FileNotFoundError:
-            # Missing on host_root; snapshot_frozen_harness validates sandbox_root next
-            # (and fails closed if missing in the worktree too).
-            continue
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"Frozen harness path missing or not a regular file: {rel!r}"
+            ) from exc
         if not stat.S_ISREG(host_info.st_mode):
             raise FileNotFoundError(
                 f"Frozen harness path missing or not a regular file: {rel!r}"
@@ -2995,18 +2999,30 @@ class HillclimbStage:
                     route="blocked",
                     pause_kind="blocked",
                 )
-            # 1. Materialize untracked/dirty host frozen harness files into the isolated worktree
-            # and freeze SHA-256 fingerprints BEFORE iteration 1.
+            # 1. Reset any pre-baseline reused worktree cleanly to host HEAD, materialize
+            # untracked/dirty host frozen harness files, and freeze SHA-256 BEFORE iteration 1.
             try:
-                materialized_frozen = _materialize_host_frozen_paths(
+                host_head = _git_head_sha(self.workspace_root)
+                _git_revert_to_commit(handle.workspace_path, host_head)
+                handle = replace(handle, base_commit=host_head)
+                baseline = snapshot_sandbox_state(handle)
+                save_sandbox_baseline(handle, baseline)
+
+                _materialize_host_frozen_paths(
                     host_root=self.workspace_root,
                     sandbox_root=handle.workspace_path,
                     frozen_paths=cfg.frozen_harness_paths,
                 )
-                if materialized_frozen:
+                validated_frozen = list(
+                    dict.fromkeys(
+                        _validate_frozen_rel_path(rel).as_posix()
+                        for rel in cfg.frozen_harness_paths
+                    )
+                )
+                if validated_frozen:
                     new_base_commit = _git_commit_frozen_harness_baseline(
                         handle.workspace_path,
-                        materialized_frozen,
+                        validated_frozen,
                     )
                     if new_base_commit is not None:
                         handle = replace(handle, base_commit=new_base_commit)

@@ -247,8 +247,9 @@ def test_event_browser_clipboard_fallback_json_copy_and_keyboard_navigation(
     expect(evidence_btn).to_have_attribute("data-copy-state", "failed")
     expect(page.get_by_text("Could not copy event evidence", exact=True)).to_be_visible()
 
-    # 4. j/k and ArrowDown/ArrowUp keyboard navigation + scrollIntoView({ block: 'nearest' })
-    page.evaluate("document.activeElement?.blur(); window.__scrollCalls = [];")
+    # 4. j/k and ArrowDown/ArrowUp keyboard navigation + focus transfer + scrollIntoView
+    # Without blurring activeElement (still on first row's button), j moves focus to row 2
+    page.evaluate("window.__scrollCalls = [];")
     page.keyboard.press("j")
     expect(panel.locator('li[data-selected="true"]')).to_have_attribute(
         "data-event-seq", str(second_seq)
@@ -257,6 +258,12 @@ def test_event_browser_clipboard_fallback_json_copy_and_keyboard_navigation(
     assert any(
         call["seq"] == str(second_seq) and call["arg"] == {"block": "nearest"}
         for call in scroll_calls
+    )
+
+    # Shift+ArrowDown must not hijack selection
+    page.keyboard.press("Shift+ArrowDown")
+    expect(panel.locator('li[data-selected="true"]')).to_have_attribute(
+        "data-event-seq", str(second_seq)
     )
 
     page.keyboard.press("k")
@@ -269,11 +276,44 @@ def test_event_browser_clipboard_fallback_json_copy_and_keyboard_navigation(
         "data-event-seq", str(second_seq)
     )
 
-    # Enter toggles <details> of currently selected event
+    # Enter toggles <details> of currently selected event (real focus on its <summary>)
     second_details = rows.nth(1).locator("details")
     assert second_details.evaluate("el => el.open") is False
     page.keyboard.press("Enter")
     assert second_details.evaluate("el => el.open") is True
+
+    # Real toolbar flow: click "All events" button, then j + Enter opens row 2 without resetting
+    panel.get_by_role("button", name="All events").click()
+    page.keyboard.press("j")
+    third_seq = int(rows.nth(2).get_attribute("data-event-seq") or "0")
+    expect(panel.locator('li[data-selected="true"]')).to_have_attribute(
+        "data-event-seq", str(third_seq)
+    )
+    third_details = rows.nth(2).locator("details")
+    assert third_details.evaluate("el => el.open") is False
+    page.keyboard.press("Enter")
+    assert third_details.evaluate("el => el.open") is True
+
+    # Modal isolation: when replay dialog is open, j/ArrowDown must not mutate background selection
+    rows.nth(2).get_by_role("button", name="View in replay").click()
+    replay_dialog = page.locator("dialog#run-replay[open]")
+    expect(replay_dialog).to_be_visible()
+    page.keyboard.press("j")
+    page.keyboard.press("ArrowDown")
+    expect(panel.locator('li[data-selected="true"]')).to_have_attribute(
+        "data-event-seq", str(third_seq)
+    )
+    replay_dialog.get_by_role("button", name="Back to live").click()
+    expect(replay_dialog).to_be_hidden()
+
+    # External focus isolation: focus outside #view-events (e.g. inspector dock) does not hijack
+    dock_title = page.locator("#dock-title")
+    if dock_title.count() > 0 and dock_title.is_visible():
+        dock_title.focus()
+        page.keyboard.press("j")
+        expect(panel.locator('li[data-selected="true"]')).to_have_attribute(
+            "data-event-seq", str(third_seq)
+        )
 
     # Typing j/k inside search input does not hijack selection
     search_box = panel.get_by_role("searchbox")

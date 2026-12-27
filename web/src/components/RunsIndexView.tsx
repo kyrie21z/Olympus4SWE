@@ -154,9 +154,12 @@ export function RunsIndexView({
     }
     let active = true;
     setLoadingRuns(true);
-    void workbench.ensureRunsLoaded().finally(() => {
-      if (active) setLoadingRuns(false);
-    });
+    void workbench
+      .ensureRunsLoaded()
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) setLoadingRuns(false);
+      });
     return () => {
       active = false;
     };

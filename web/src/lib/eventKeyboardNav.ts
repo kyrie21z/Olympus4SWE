@@ -10,6 +10,7 @@ export interface KeyboardEventLike {
   readonly ctrlKey?: boolean;
   readonly metaKey?: boolean;
   readonly altKey?: boolean;
+  readonly shiftKey?: boolean;
   readonly isComposing?: boolean;
   readonly defaultPrevented?: boolean;
   readonly target?: EventTarget | KeyboardTargetLike | null;
@@ -45,7 +46,7 @@ export function isEditableKeyboardTarget(
 
 export function resolveEventNavDirection(event: KeyboardEventLike): EventNavDirection | null {
   if (event.defaultPrevented || event.isComposing) return null;
-  if (event.ctrlKey || event.metaKey || event.altKey) return null;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return null;
   if (isEditableKeyboardTarget(event.target)) return null;
 
   if (event.key === "j" || event.key === "ArrowDown") return "next";

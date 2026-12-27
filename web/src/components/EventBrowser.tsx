@@ -43,6 +43,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
   const [activeSeq, setActiveSeq] = useState<number | null>(initialSeq ?? null);
   const [copyFeedback, setCopyFeedback] = useState<CopyFeedback | null>(null);
 
+  const sectionRef = useRef<HTMLElement>(null);
   const itemRefs = useRef<Map<number, HTMLLIElement>>(new Map());
   const detailsRefs = useRef<Map<number, HTMLDetailsElement>>(new Map());
   const pendingScrollSeqRef = useRef<number | null>(null);
@@ -90,6 +91,15 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (visible.length === 0) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      if (
+        event.target instanceof Element &&
+        event.target !== document.body &&
+        event.target !== document.documentElement &&
+        !sectionRef.current?.contains(event.target)
+      ) {
+        return;
+      }
 
       const direction = resolveEventNavDirection(event);
       if (direction) {
@@ -125,6 +135,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
         !event.ctrlKey &&
         !event.metaKey &&
         !event.altKey &&
+        !event.shiftKey &&
         activeSeq !== null &&
         !isEditableKeyboardTarget(event.target)
       ) {
@@ -150,6 +161,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
     if (typeof item.scrollIntoView === "function") {
       item.scrollIntoView({ block: "nearest" });
     }
+    item.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
   }, [activeSeq, current, pageItems]);
 
   async function copy(text: string, kind: CopyKind, feedbackKey: string) {
@@ -182,7 +194,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
     return <Copy className="event-browser-icon" aria-hidden="true" />;
   }
 
-  return <section id="view-events" className="view event-browser" aria-labelledby="events-title">
+  return <section ref={sectionRef} id="view-events" className="view event-browser" aria-labelledby="events-title">
     <header className="view-head">
       <h2 className="view-title" id="events-title">{t("运行事件")}</h2>
       {history && <Badge>{t("已读取至事件 #{n}", { n: history.through })}</Badge>}

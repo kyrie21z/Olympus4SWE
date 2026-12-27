@@ -39,6 +39,9 @@ test("resolveEventNavDirection maps j/k and ArrowDown/ArrowUp while ignoring mod
   assert.equal(resolveEventNavDirection({ key: "j", ctrlKey: true }), null);
   assert.equal(resolveEventNavDirection({ key: "k", metaKey: true }), null);
   assert.equal(resolveEventNavDirection({ key: "j", altKey: true }), null);
+  assert.equal(resolveEventNavDirection({ key: "ArrowDown", shiftKey: true }), null);
+  assert.equal(resolveEventNavDirection({ key: "ArrowUp", shiftKey: true }), null);
+  assert.equal(resolveEventNavDirection({ key: "j", shiftKey: true }), null);
   assert.equal(resolveEventNavDirection({ key: "j", isComposing: true }), null);
   assert.equal(resolveEventNavDirection({ key: "j", defaultPrevented: true }), null);
   assert.equal(resolveEventNavDirection({ key: "j", target: { tagName: "INPUT" } }), null);

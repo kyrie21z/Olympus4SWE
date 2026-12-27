@@ -482,3 +482,461 @@ def test_federated_board_sse_stream_and_readonly_change_token(tmp_path: Path) ->
     assert not (proj_state / "olympus.db-shm").exists()
     assert not (late_state / "olympus.db-wal").exists()
     assert not (late_state / "olympus.db-shm").exists()
+
+
+def test_federated_run_commands_approve_pause_resume_revise_and_root_isolation(
+    tmp_path: Path,
+) -> None:
+    """Issue #516: POST /api/runs/{run_id}/command routes federated runs to their project DB."""
+    from olympus.core.contracts import (
+        AmbiguityItem,
+        ApprovalTarget,
+        GoalSpec,
+        RequirementItem,
+        RunStatus,
+    )
+
+    root_ws = tmp_path / "root-ws"
+    root_ws.mkdir()
+    proj_ws = tmp_path / "blacknote-v2"
+    proj_ws.mkdir()
+    olympus_home = tmp_path / "olympus-home"
+
+    proj_state = olympus_home / "projects" / "proj-blacknote"
+    empty_state = olympus_home / "projects" / "proj-empty"
+    global_store = GlobalStore(olympus_home / "global.db")
+    _register_project(
+        global_store,
+        olympus_home,
+        project_id="proj-blacknote",
+        slug="blacknote-v2",
+        root_path=proj_ws,
+        state_dir=proj_state,
+    )
+    _register_project(
+        global_store,
+        olympus_home,
+        project_id="proj-empty",
+        slug="empty-proj",
+        root_path=tmp_path / "empty-ws",
+        state_dir=empty_state,
+    )
+
+    root_store = RunStore(root_ws / ".olympus" / "olympus.db")
+    root_run_id = root_store.create_run(
+        title="Root workspace run",
+        workflow_name="full_sdlc_tdd",
+        workspace_root=root_ws,
+        run_id="run-root-untouched",
+    )
+    root_rev_before = root_store.get_run(root_run_id)["state_revision"]
+    root_runs_before = {r["run_id"] for r in root_store.list_runs(limit=None)}
+
+    proj_store = RunStore(proj_state / "olympus.db")
+    fed_run_id = proj_store.create_run(
+        title="blacknote-v2 Stage 1 align",
+        workflow_name="product_blueprint",
+        workspace_root=proj_ws,
+        run_id="run-f37cac33001a",
+    )
+    draft_spec = GoalSpec(
+        spec_id="spec-blacknote-v3",
+        version=3,
+        goal="Build blacknote-v2 minimalist technical note community.",
+        requirements=[
+            RequirementItem(
+                id="REQ-1",
+                description="Render minimalist black-and-white card stream with Markdown detail.",
+                acceptance_criteria=["Cards render with high-contrast monochrome layout"],
+            )
+        ],
+        out_of_scope=["Email notifications"],
+        constraints=["Single SQLite persistence file"],
+        open_ambiguities=[
+            AmbiguityItem(
+                id="AMB-1",
+                question="Should anonymous users be allowed to bookmark notes?",
+                impact="Affects auth guard on bookmark API",
+                options=["Require login", "Allow local storage"],
+                default_assumption="Require login",
+                blocking=True,
+                answer=None,
+            )
+        ],
+    )
+    proj_store.save_spec(fed_run_id, draft_spec)
+    proj_store.set_run_status(fed_run_id, RunStatus.AWAITING_HUMAN)
+
+    service = AriadneApp(
+        store=root_store,
+        workspace_root=root_ws,
+        artifacts_root=root_ws / ".olympus" / "runs",
+        olympus_home=olympus_home,
+    )
+    with TestClient(create_fastapi_app(service)) as client:
+        # 1. Blocking ambiguity rejects approve_spec when accept_risk=False (400, not 404).
+        snap = proj_store.get_run(fed_run_id)
+        r_blocked = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "approve_spec",
+                "accept_risk": False,
+                "expected_state_revision": snap["state_revision"],
+                "target_hash": draft_spec.content_hash,
+                "auto_advance": False,
+            },
+        )
+        assert r_blocked.status_code == 400
+
+        # 2. approve_spec with accept_risk=True + reason succeeds and persists to project DB.
+        approve_body = {
+            "action": "approve_spec",
+            "accept_risk": True,
+            "reason": "MVP scope confirmed with business; accept open ambiguity.",
+            "expected_state_revision": snap["state_revision"],
+            "target_hash": draft_spec.content_hash,
+            "operation_id": "op-fed-approve-risk-1",
+            "auto_advance": False,
+        }
+        r_approve = client.post(f"/api/runs/{fed_run_id}/command", json=approve_body)
+        assert r_approve.status_code == 200
+        approve_json = r_approve.json()
+        assert approve_json["ok"] is True
+        assert approve_json["projection"]["run_id"] == fed_run_id
+        approved_spec = proj_store.get_run(fed_run_id)["spec"]
+        assert approved_spec is not None
+        assert proj_store.is_approved(
+            run_id=fed_run_id,
+            target=ApprovalTarget.GOAL_SPEC,
+            target_id=approved_spec.spec_id,
+            target_hash=approved_spec.content_hash,
+        )
+        rev_after_approve = proj_store.get_run(fed_run_id)["state_revision"]
+        assert rev_after_approve > snap["state_revision"]
+
+        # 3. Idempotent replay returns deduplicated=True without bumping state_revision.
+        r_replay = client.post(f"/api/runs/{fed_run_id}/command", json=approve_body)
+        assert r_replay.status_code == 200
+        assert r_replay.json()["command_result"].get("deduplicated") is True
+        assert proj_store.get_run(fed_run_id)["state_revision"] == rev_after_approve
+
+        # 4. Stale expected_state_revision yields 409 Conflict with federated projection.
+        r_conflict = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "pause",
+                "expected_state_revision": 0,
+                "operation_id": "op-fed-stale-pause",
+                "auto_advance": False,
+            },
+        )
+        assert r_conflict.status_code == 409
+        assert r_conflict.json()["projection"]["run_id"] == fed_run_id
+
+        # 5. pause and resume mutate project DB only.
+        r_pause = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "pause",
+                "expected_state_revision": rev_after_approve,
+                "operation_id": "op-fed-pause-1",
+                "auto_advance": False,
+            },
+        )
+        assert r_pause.status_code == 200
+        assert proj_store.get_run(fed_run_id)["status"] == RunStatus.PAUSED
+        assert r_pause.json()["projection"]["status"] == "paused"
+
+        rev_after_pause = proj_store.get_run(fed_run_id)["state_revision"]
+        r_resume = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "resume",
+                "expected_state_revision": rev_after_pause,
+                "operation_id": "op-fed-resume-1",
+                "auto_advance": False,
+            },
+        )
+        assert r_resume.status_code == 200
+        assert proj_store.get_run(fed_run_id)["status"] == RunStatus.RUNNING
+        assert r_resume.json()["projection"]["status"] == "running"
+
+        # 6. request_revision (from awaiting_human) records run.revision_requested in project DB.
+        proj_store.set_run_status(fed_run_id, RunStatus.AWAITING_HUMAN)
+        rev_before_revise = proj_store.get_run(fed_run_id)["state_revision"]
+        r_revise = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "request_revision",
+                "feedback": "Tighten tag filtering acceptance criteria.",
+                "expected_state_revision": rev_before_revise,
+                "operation_id": "op-fed-revise-1",
+                "auto_advance": False,
+            },
+        )
+        assert r_revise.status_code == 200
+        proj_event_types = [e.event_type for e in proj_store.list_events(fed_run_id)]
+        assert "run.revision_requested" in proj_event_types
+
+        # 7. approve_plan + promote_to_execute persist in project DB.
+        from olympus.core.contracts import AcceptanceCheck, CheckKind, TaskNode, TaskPlan
+
+        plan = TaskPlan(
+            plan_id="plan-blacknote-1",
+            spec_id=approved_spec.spec_id,
+            spec_hash=approved_spec.content_hash,
+            tasks=[
+                TaskNode(
+                    task_id="T1",
+                    title="Scaffold app",
+                    objective="Create initial app entrypoint",
+                    write_scope=["app.py"],
+                    acceptance_checks=[
+                        AcceptanceCheck(
+                            id="AC-1",
+                            kind=CheckKind.COMMAND,
+                            description="Smoke tests pass",
+                            command="pytest -q",
+                        )
+                    ],
+                    requirement_refs=["REQ-1"],
+                )
+            ],
+        )
+        proj_store.save_plan(fed_run_id, plan)
+        proj_store.set_run_status(fed_run_id, RunStatus.AWAITING_HUMAN)
+        rev_before_plan = proj_store.get_run(fed_run_id)["state_revision"]
+        r_approve_plan = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "approve_plan",
+                "expected_state_revision": rev_before_plan,
+                "target_hash": plan.content_hash,
+                "operation_id": "op-fed-approve-plan-1",
+                "auto_advance": False,
+            },
+        )
+        assert r_approve_plan.status_code == 200
+        proj_store.set_run_status(fed_run_id, RunStatus.COMPLETED)
+        rev_before_promote = proj_store.get_run(fed_run_id)["state_revision"]
+        r_promote = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "promote_to_execute",
+                "workflow_name": "full_sdlc_tdd",
+                "expected_state_revision": rev_before_promote,
+                "operation_id": "op-fed-promote-1",
+                "auto_advance": False,
+            },
+        )
+        assert r_promote.status_code == 200
+        assert proj_store.get_run(fed_run_id)["workflow_name"] == "full_sdlc_tdd"
+
+        # 8. Unknown run_id returns 404 without creating empty project DBs.
+        r_missing = client.post(
+            "/api/runs/run-does-not-exist/command",
+            json={"action": "pause", "auto_advance": False},
+        )
+        assert r_missing.status_code == 404
+
+    # Root DB remains completely isolated and unpolluted; empty project DB was never created.
+    assert {r["run_id"] for r in root_store.list_runs(limit=None)} == root_runs_before
+    assert root_store.get_run(root_run_id)["state_revision"] == root_rev_before
+    assert not (empty_state / "olympus.db").exists()
+
+
+def test_federated_supervised_command_dispatches_project_supervisor_and_cleans_up(
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    """Issue #516: supervised federated runs dispatch via per-project supervisor."""
+    import pytest
+
+    from olympus.core.contracts import GoalSpec, RequirementItem, RunStatus
+    from olympus.web.supervisor import RunSupervisor
+
+    mp = monkeypatch
+    assert isinstance(mp, pytest.MonkeyPatch)
+
+    root_ws = tmp_path / "root-ws"
+    root_ws.mkdir()
+    proj_ws = tmp_path / "proj-alpha-ws"
+    proj_ws.mkdir()
+    olympus_home = tmp_path / "olympus-home"
+    proj_state = olympus_home / "projects" / "proj-alpha"
+    global_store = GlobalStore(olympus_home / "global.db")
+    _register_project(
+        global_store,
+        olympus_home,
+        project_id="proj-alpha",
+        slug="alpha",
+        root_path=proj_ws,
+        state_dir=proj_state,
+    )
+
+    root_store = RunStore(root_ws / ".olympus" / "olympus.db")
+    proj_store = RunStore(proj_state / "olympus.db")
+    fed_run_id = proj_store.create_run(
+        title="Supervised federated run",
+        workflow_name="full_sdlc_tdd",
+        workspace_root=proj_ws,
+        run_id="run-fed-supervised-1",
+    )
+    proj_store.append_event(
+        run_id=fed_run_id,
+        stage="graph",
+        event_type="workflow.started",
+        actor="supervisor",
+        payload={"workflow": "full_sdlc_tdd"},
+    )
+    spec = GoalSpec(
+        spec_id="spec-alpha-1",
+        version=1,
+        goal="Ship alpha API.",
+        requirements=[
+            RequirementItem(
+                id="REQ-1",
+                description="Expose health endpoint.",
+                acceptance_criteria=["Returns 200 OK"],
+            )
+        ],
+        out_of_scope=[],
+        constraints=[],
+        open_ambiguities=[],
+    )
+    proj_store.save_spec(fed_run_id, spec)
+    proj_store.set_run_status(fed_run_id, RunStatus.AWAITING_HUMAN)
+
+    dispatches: list[tuple[str, Path, Path, Path, str]] = []
+
+    def fake_resume(
+        self_sup: RunSupervisor, run_id: str, *, sync: bool = False
+    ) -> dict[str, object]:
+        dispatches.append(
+            (
+                "resume",
+                self_sup.store.db_path.resolve(),
+                self_sup.workspace_root,
+                self_sup.artifacts_root,
+                run_id,
+            )
+        )
+        return {"run_id": run_id, "workflow": "full_sdlc_tdd", "status": "running"}
+
+    def fake_revise(
+        self_sup: RunSupervisor, run_id: str, *, feedback: str, sync: bool = False
+    ) -> dict[str, object]:
+        dispatches.append(
+            (
+                "revise",
+                self_sup.store.db_path.resolve(),
+                self_sup.workspace_root,
+                self_sup.artifacts_root,
+                run_id,
+            )
+        )
+        return {"run_id": run_id, "workflow": "full_sdlc_tdd", "status": "running"}
+
+    def fake_cancel(self_sup: RunSupervisor, run_id: str, *, reason: str) -> None:
+        dispatches.append(
+            (
+                "cancel",
+                self_sup.store.db_path.resolve(),
+                self_sup.workspace_root,
+                self_sup.artifacts_root,
+                run_id,
+            )
+        )
+
+    mp.setattr(RunSupervisor, "resume_run", fake_resume)
+    mp.setattr(RunSupervisor, "revise_run", fake_revise)
+    mp.setattr(RunSupervisor, "cancel_active_turns", fake_cancel)
+
+    service = AriadneApp(
+        store=root_store,
+        workspace_root=root_ws,
+        artifacts_root=root_ws / ".olympus" / "runs",
+        olympus_home=olympus_home,
+    )
+    expected_db = (proj_state / "olympus.db").resolve()
+    expected_artifacts = (proj_state / "runs").resolve()
+
+    with TestClient(create_fastapi_app(service)) as client:
+        # Read-only GET must not eagerly allocate a project supervisor.
+        r_get = client.get(f"/api/runs/{fed_run_id}")
+        assert r_get.status_code == 200
+        assert service._project_supervisors == {}
+
+        # approve_spec with auto_advance=True resumes via per-project supervisor.
+        snap = proj_store.get_run(fed_run_id)
+        r_approve = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "approve_spec",
+                "expected_state_revision": snap["state_revision"],
+                "target_hash": spec.content_hash,
+                "operation_id": "op-sup-approve-1",
+                "auto_advance": True,
+            },
+        )
+        assert r_approve.status_code == 200
+        assert r_approve.json()["command_result"]["workflow"]["status"] == "running"
+        assert dispatches[-1] == (
+            "resume",
+            expected_db,
+            proj_ws.resolve(),
+            expected_artifacts,
+            fed_run_id,
+        )
+        assert expected_db in service._project_supervisors
+
+        # request_revision with auto_advance=True uses the same cached project supervisor.
+        rev_after_approve = proj_store.get_run(fed_run_id)["state_revision"]
+        r_revise = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "request_revision",
+                "feedback": "Add latency SLO",
+                "expected_state_revision": rev_after_approve,
+                "operation_id": "op-sup-revise-1",
+                "auto_advance": True,
+            },
+        )
+        assert r_revise.status_code == 200
+        assert r_revise.json()["command_result"]["workflow"]["status"] == "running"
+        assert dispatches[-1] == (
+            "revise",
+            expected_db,
+            proj_ws.resolve(),
+            expected_artifacts,
+            fed_run_id,
+        )
+
+        # pause cancels active turns on the per-project supervisor.
+        rev_after_revise = proj_store.get_run(fed_run_id)["state_revision"]
+        r_pause = client.post(
+            f"/api/runs/{fed_run_id}/command",
+            json={
+                "action": "pause",
+                "expected_state_revision": rev_after_revise,
+                "operation_id": "op-sup-pause-1",
+            },
+        )
+        assert r_pause.status_code == 200
+        assert dispatches[-1] == (
+            "cancel",
+            expected_db,
+            proj_ws.resolve(),
+            expected_artifacts,
+            fed_run_id,
+        )
+
+        # Live activity snapshot resolves federated project supervisor previews.
+        proj_sup = service._project_supervisors[expected_db]
+        proj_sup.live_activity.update(fed_run_id, "T1", 1, "Running pytest", replace=True)
+        assert service.live_activity_snapshot(fed_run_id) == {
+            "T1": {"attempt": 1, "preview": "Running pytest"}
+        }
+
+    # Lifespan shutdown cleans up and clears cached per-project supervisors.
+    assert service._project_supervisors == {}

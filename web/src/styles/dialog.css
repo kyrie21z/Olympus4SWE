@@ -6,6 +6,9 @@ dialog {
 }
 
 dialog[open] {
+  margin: auto;
+  max-block-size: calc(100dvh - 2 * var(--space-4));
+  overflow: auto;
   padding: var(--space-5);
   border: 1px solid var(--rule-hard);
   border-radius: var(--radius-lg);
@@ -16,11 +19,8 @@ dialog[open] {
 }
 
 dialog:modal {
-  overscroll-behavior: contain;
-}
-
-#hitl-dialog:modal {
   margin: auto;
+  overscroll-behavior: contain;
 }
 
 dialog::backdrop {

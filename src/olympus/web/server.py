@@ -469,6 +469,7 @@ class AriadneApp:
         self._deliberation_locks: dict[str, threading.Lock] = {}
         self._clone_locks: dict[str, threading.Lock] = {}
         self._project_stores: dict[Path, RunStore] = {}
+        self._project_supervisors: dict[Path, RunSupervisor] = {}
         self.default_workspace_id: str | None = None
         self.ensure_default_workspace()
 
@@ -988,6 +989,53 @@ class AriadneApp:
                 self._project_stores[resolved] = cached
             return cached
 
+    def _cached_supervisor_for(self, ctx: _ResolvedRunContext) -> RunSupervisor | None:
+        if ctx.is_root:
+            return self.supervisor
+        resolved = ctx.store.db_path.resolve()
+        with self._retry_guard:
+            return self._project_supervisors.get(resolved)
+
+    def _supervisor_for(self, ctx: _ResolvedRunContext) -> RunSupervisor:
+        if ctx.is_root:
+            return self.supervisor
+        resolved = ctx.store.db_path.resolve()
+        with self._retry_guard:
+            cached = self._project_supervisors.get(resolved)
+            if cached is None:
+                cached = RunSupervisor(
+                    store=ctx.store,
+                    workspace_root=ctx.workspace_root,
+                    artifacts_root=ctx.artifacts_root,
+                    olympus_home=self.olympus_home,
+                    provider_builder=getattr(self.supervisor, "provider_builder", None),
+                    driver_registry=getattr(self.supervisor, "driver_registry", None),
+                )
+                self._project_supervisors[resolved] = cached
+            return cached
+
+    def _control_for(self, ctx: _ResolvedRunContext) -> RunControl:
+        return self.control if ctx.is_root else RunControl(ctx.store)
+
+    def live_activity_snapshot(self, run_id: str) -> dict[str, dict[str, Any]]:
+        previews = self.supervisor.live_activity.snapshot(run_id)
+        if previews:
+            return previews
+        with self._retry_guard:
+            supervisors = tuple(self._project_supervisors.values())
+        for sup in supervisors:
+            previews = sup.live_activity.snapshot(run_id)
+            if previews:
+                return previews
+        return {}
+
+    def shutdown_project_supervisors(self) -> None:
+        with self._retry_guard:
+            supervisors = list(self._project_supervisors.values())
+            self._project_supervisors.clear()
+        for sup in supervisors:
+            sup.shutdown()
+
     def _discover_federated_projects(self) -> tuple[_FederatedProjectSource, ...]:
         """Discover existing project-scoped ``olympus.db`` files without creating any files."""
         root_db = self.store.db_path.resolve()
@@ -1123,28 +1171,30 @@ class AriadneApp:
     def _projection_payload(self, run_id: str) -> dict[str, Any]:
         """Build and validate one projection before it crosses the HTTP seam."""
         ctx = self._resolve_run_context(run_id)
+        sup = self._cached_supervisor_for(ctx)
         proj = build_run_projection(
             ctx.store,
             ctx.workspace_root,
             run_id,
             artifacts_root=ctx.artifacts_root,
-            supervised=self.supervisor.is_supervised(run_id) if ctx.is_root else False,
+            supervised=sup.is_supervised(run_id) if sup is not None else None,
         )
         return RunProjection.model_validate(proj).model_dump(mode="json", by_alias=True)
 
     def _run_payload_from_context(
         self, ctx: _ResolvedRunContext, run_id: str
     ) -> dict[str, Any]:
+        sup = self._cached_supervisor_for(ctx)
         proj = build_run_projection(
             ctx.store,
             ctx.workspace_root,
             run_id,
             artifacts_root=ctx.artifacts_root,
-            supervised=self.supervisor.is_supervised(run_id) if ctx.is_root else False,
+            supervised=sup.is_supervised(run_id) if sup is not None else None,
         )
         payload = RunProjection.model_validate(proj).model_dump(mode="json", by_alias=True)
-        if ctx.is_root and payload["status"] == "running":
-            previews = self.supervisor.live_activity.snapshot(run_id)
+        if sup is not None and payload["status"] == "running":
+            previews = sup.live_activity.snapshot(run_id)
             for task in payload["dag"]["nodes"]:
                 entry = previews.get(task["task_id"])
                 if task["status"] == "running" and entry and entry["attempt"] == task["attempt"]:
@@ -1185,7 +1235,11 @@ class AriadneApp:
 
         operation_id = str(body.get("operation_id") or new_id("op"))
         actor = str(body.get("actor") or "zeus")
-        snap = self.store.get_run(run_id)
+        ctx = self._resolve_run_context(run_id)
+        store = ctx.store
+        control = self._control_for(ctx)
+        supervisor = self._supervisor_for(ctx)
+        snap = store.get_run(run_id)
         expected_rev_raw = body.get("expected_state_revision")
         expected_rev = (
             int(expected_rev_raw) if expected_rev_raw is not None else int(snap["state_revision"])
@@ -1205,7 +1259,7 @@ class AriadneApp:
             dispatch_meta["sync"] = True
 
         if action in ("pause", "resume"):
-            cmd_result = self.control.set_paused(
+            cmd_result = control.set_paused(
                 run_id,
                 paused=action == "pause",
                 operation_id=operation_id,
@@ -1213,9 +1267,9 @@ class AriadneApp:
                 actor=actor,
             )
             if action == "pause" and not cmd_result.get("deduplicated"):
-                self.supervisor.cancel_active_turns(run_id, reason="human_paused")
+                supervisor.cancel_active_turns(run_id, reason="human_paused")
         elif action == "approve_spec":
-            supervised_run = self.supervisor.is_supervised(run_id)
+            supervised_run = supervisor.is_supervised(run_id)
 
             def _check_spec_ready_for_approval(
                 current: Mapping[str, Any], conn: sqlite3.Connection | None
@@ -1224,9 +1278,9 @@ class AriadneApp:
                 if pending_spec is None:
                     return
                 events = (
-                    self.store.list_events_in_tx(conn, run_id)
+                    store.list_events_in_tx(conn, run_id)
                     if conn is not None
-                    else self.store.list_events(run_id)
+                    else store.list_events(run_id)
                 )
                 if has_unfulfilled_revision(events):
                     raise ValueError(
@@ -1234,7 +1288,7 @@ class AriadneApp:
                     )
                 if not supervised_run:
                     return
-                spec_approved = self.store.is_approved(
+                spec_approved = store.is_approved(
                     run_id=run_id,
                     target=ApprovalTarget.GOAL_SPEC,
                     target_id=pending_spec.spec_id,
@@ -1256,7 +1310,7 @@ class AriadneApp:
                         "GoalSpec is awaiting clarification resynthesis before approval"
                     )
 
-            spec_result = self.control.confirm_spec(
+            spec_result = control.confirm_spec(
                 run_id=run_id,
                 approver=actor,
                 accept_risk=bool(body.get("accept_risk", False)),
@@ -1278,7 +1332,7 @@ class AriadneApp:
                 }
             )
         elif action == "approve_design":
-            design_result = self.control.approve_design(
+            design_result = control.approve_design(
                 run_id=run_id,
                 approver=actor,
                 reason=str(body.get("reason", "")),
@@ -1293,7 +1347,7 @@ class AriadneApp:
                 else design_result.model_dump(mode="json")
             )
         elif action == "approve_plan":
-            plan_result = self.control.approve_plan(
+            plan_result = control.approve_plan(
                 run_id=run_id,
                 approver=actor,
                 reason=str(body.get("reason", "")),
@@ -1308,9 +1362,9 @@ class AriadneApp:
                 else plan_result.model_dump(mode="json")
             )
         elif action == "clarify":
-            run_snap = self.store.get_run(run_id)
+            run_snap = store.get_run(run_id)
             if run_snap.get("spec") is None:
-                cmd_result = self.control.clarify_craft(
+                cmd_result = control.clarify_craft(
                     run_id=run_id,
                     answers=dict(body.get("answers") or {}),
                     resolutions=dict(body.get("resolutions") or {}),
@@ -1321,7 +1375,7 @@ class AriadneApp:
                     command_meta=dispatch_meta,
                 )
             else:
-                clarify_result = self.control.clarify_spec(
+                clarify_result = control.clarify_spec(
                     run_id=run_id,
                     answers=dict(body.get("answers") or {}),
                     resolutions=dict(body.get("resolutions") or {}),
@@ -1345,7 +1399,7 @@ class AriadneApp:
             task_id = str(body.get("task_id", "")).strip()
             if not task_id:
                 raise ValueError("retry_task requires non-empty 'task_id'")
-            cmd_result = self.control.retry_task(
+            cmd_result = control.retry_task(
                 run_id,
                 task_id,
                 operation_id=operation_id,
@@ -1361,7 +1415,7 @@ class AriadneApp:
                 raise ValueError("accept_risk requires non-empty 'task_id'")
             if not reason:
                 raise ValueError("accept_risk requires a non-empty 'reason'")
-            cmd_result = self.control.accept_task_risk(
+            cmd_result = control.accept_task_risk(
                 run_id,
                 task_id,
                 operation_id=operation_id,
@@ -1373,7 +1427,7 @@ class AriadneApp:
             task_id = str(body.get("task_id", "")).strip()
             if not task_id:
                 raise ValueError("reassign_human requires non-empty 'task_id'")
-            cmd_result = self.control.reassign_task_human(
+            cmd_result = control.reassign_task_human(
                 run_id,
                 task_id,
                 operation_id=operation_id,
@@ -1385,11 +1439,11 @@ class AriadneApp:
             feedback = str(body.get("feedback", "")).strip()
             if not feedback:
                 raise ValueError("request_revision requires non-empty 'feedback'")
-            if auto_advance and self.supervisor.is_supervised(run_id):
+            if auto_advance and supervisor.is_supervised(run_id):
                 wf_def = load_workflow(snap["workflow_name"])
                 if not any(node.type == "align_goal" for node in wf_def.nodes):
                     raise ValueError(f"Workflow {wf_def.name} has no align stage node")
-            cmd_result = self.control.request_revision(
+            cmd_result = control.request_revision(
                 run_id,
                 feedback=feedback,
                 expected_revision=expected_rev,
@@ -1400,11 +1454,11 @@ class AriadneApp:
             if (
                 auto_advance
                 and not cmd_result.get("deduplicated")
-                and self.supervisor.is_supervised(run_id)
+                and supervisor.is_supervised(run_id)
             ):
                 cmd_result = {
                     **cmd_result,
-                    "workflow": self.supervisor.revise_run(
+                    "workflow": supervisor.revise_run(
                         run_id, feedback=feedback, sync=sync_flag
                     ),
                 }
@@ -1412,11 +1466,11 @@ class AriadneApp:
             feedback = str(body.get("feedback", "")).strip()
             if not feedback:
                 raise ValueError("reopen_run requires non-empty 'feedback'")
-            if auto_advance and self.supervisor.is_supervised(run_id):
+            if auto_advance and supervisor.is_supervised(run_id):
                 wf_def = load_workflow(snap["workflow_name"])
                 if not any(node.type == "align_goal" for node in wf_def.nodes):
                     raise ValueError(f"Workflow {wf_def.name} has no align stage node")
-            cmd_result = self.control.reopen_run(
+            cmd_result = control.reopen_run(
                 run_id,
                 feedback=feedback,
                 expected_revision=expected_rev,
@@ -1427,11 +1481,11 @@ class AriadneApp:
             if (
                 auto_advance
                 and not cmd_result.get("deduplicated")
-                and self.supervisor.is_supervised(run_id)
+                and supervisor.is_supervised(run_id)
             ):
                 cmd_result = {
                     **cmd_result,
-                    "workflow": self.supervisor.revise_run(
+                    "workflow": supervisor.revise_run(
                         run_id, feedback=feedback, sync=sync_flag
                     ),
                 }
@@ -1440,7 +1494,7 @@ class AriadneApp:
             if sync_flag:
                 retry_payload["sync"] = True
             with self._retry_lock_for(operation_id):
-                replay = self.store.lookup_command(
+                replay = store.lookup_command(
                     operation_id=operation_id,
                     run_id=run_id,
                     action="retry_workflow",
@@ -1449,10 +1503,10 @@ class AriadneApp:
                 if replay is not None:
                     cmd_result = replay
                 else:
-                    pre_snap = self.store.get_run(run_id, expected_revision=expected_rev)
+                    pre_snap = store.get_run(run_id, expected_revision=expected_rev)
                     pre_rev = int(pre_snap["state_revision"])
-                    workflow = self.supervisor.resume_run(run_id, sync=sync_flag)
-                    cmd_result = self.control.complete_workflow_retry(
+                    workflow = supervisor.resume_run(run_id, sync=sync_flag)
+                    cmd_result = control.complete_workflow_retry(
                         run_id,
                         operation_id=operation_id,
                         workflow=workflow,
@@ -1476,7 +1530,7 @@ class AriadneApp:
             max_llm_calls = (
                 int(body["max_llm_calls"]) if body.get("max_llm_calls") is not None else None
             )
-            cmd_result = self.control.promote_to_execute(
+            cmd_result = control.promote_to_execute(
                 run_id,
                 target_workflow=target_workflow,
                 current_stop_after=cur_def.stop_after,
@@ -1499,7 +1553,7 @@ class AriadneApp:
             # operation_id) so distinct operation_ids cannot interleave reads/writes on
             # deliberation-design.json.
             with self._deliberation_lock_for(run_id), self._retry_lock_for(operation_id):
-                replay = self.store.lookup_command(
+                replay = store.lookup_command(
                     operation_id=operation_id,
                     run_id=run_id,
                     action=action,
@@ -1508,7 +1562,7 @@ class AriadneApp:
                 if replay is not None:
                     cmd_result = replay
                 else:
-                    if self.supervisor.is_running(run_id):
+                    if supervisor.is_running(run_id):
                         raise ConcurrencyConflictError(
                             f"Run {run_id} has an active workflow turn in progress; "
                             f"wait for pause before running '{action}'."
@@ -1516,14 +1570,14 @@ class AriadneApp:
                     effective_expected_rev = (
                         int(expected_rev_raw)
                         if expected_rev_raw is not None
-                        else int(self.store.get_run(run_id)["state_revision"])
+                        else int(store.get_run(run_id)["state_revision"])
                     )
-                    pre_snap = self.store.get_run(
+                    pre_snap = store.get_run(
                         run_id, expected_revision=effective_expected_rev
                     )
                     pre_rev = int(pre_snap["state_revision"])
                     if action == "ask_and_repair":
-                        raw_result = self.supervisor.execute_ask_and_repair(
+                        raw_result = supervisor.execute_ask_and_repair(
                             run_id,
                             stage=str(body.get("stage") or "design_deliberation"),
                             target_id=body.get("target_id"),
@@ -1545,7 +1599,7 @@ class AriadneApp:
                         raw_disps = [
                             DissentDispositionRecord.model_validate(item) for item in raw_items
                         ]
-                        raw_result = self.supervisor.execute_dispose_dissent(
+                        raw_result = supervisor.execute_dispose_dissent(
                             run_id,
                             dispositions=raw_disps,
                             actor=actor,
@@ -1556,7 +1610,7 @@ class AriadneApp:
                             DissentDispositionRecord.model_validate(item)
                             for item in (body.get("dissent_dispositions") or [])
                         ]
-                        raw_result = self.supervisor.execute_select_direction(
+                        raw_result = supervisor.execute_select_direction(
                             run_id,
                             selected_option_id=str(body.get("selected_option_id") or ""),
                             absorbed_points=list(body.get("absorbed_points") or []),
@@ -1566,7 +1620,7 @@ class AriadneApp:
                             expected_revision=effective_expected_rev,
                         )
                     else:
-                        raw_result = self.supervisor.execute_add_option(
+                        raw_result = supervisor.execute_add_option(
                             run_id,
                             constraint_description=str(body.get("constraint_description") or ""),
                             option_id=body.get("option_id"),
@@ -1594,7 +1648,7 @@ class AriadneApp:
                             return {**raw_result, "state_revision": new_rev}
                         return raw_result
 
-                    cmd_result = self.store.apply_idempotent_command(
+                    cmd_result = store.apply_idempotent_command(
                         operation_id=operation_id,
                         run_id=run_id,
                         actor=actor,
@@ -1620,14 +1674,14 @@ class AriadneApp:
             )
             and auto_advance
             and not cmd_result.get("deduplicated")
-            and (action == "promote_to_execute" or self.supervisor.is_supervised(run_id))
+            and (action == "promote_to_execute" or supervisor.is_supervised(run_id))
         ):
             cmd_result = {
                 **cmd_result,
-                "workflow": self.supervisor.resume_run(run_id, sync=sync_flag),
+                "workflow": supervisor.resume_run(run_id, sync=sync_flag),
             }
 
-        projection = self._projection_payload(run_id)
+        projection = self._run_payload_from_context(ctx, run_id)["projection"]
         return {
             "ok": True,
             "command_result": cmd_result,
@@ -1763,6 +1817,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
             yield
         finally:
             service.zeus_bridge.stop_idle_sweeper()
+            service.shutdown_project_supervisors()
 
     api = _AriadneFastAPI(
         title="Olympus4SWE Ariadne API",
@@ -2796,7 +2851,7 @@ async def _sse_stream(
         elif ticks % 10 == 0:
             yield ": heartbeat\n\n"
         previews = (
-            service.supervisor.live_activity.snapshot(run_id)
+            service.live_activity_snapshot(run_id)
             if nxt["status"] == "running"
             else {}
         )

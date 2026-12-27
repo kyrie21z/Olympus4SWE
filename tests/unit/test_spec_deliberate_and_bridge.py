@@ -252,6 +252,9 @@ def test_spec_deliberate_manifest_and_graph() -> None:
         "gate_spec",
     }
     assert set(graph_desc["routers"]) == {"intake", "align", "critic"}
+    intake_router = next(r for r in definition.routers if r.at == "intake")
+    assert intake_router.rules["goal_ready"] == "critic"
+    assert intake_router.rules["raw"] == "align"
 
     wf_desc = describe_workflow(definition)
     assert wf_desc["stop_after"] == "goal"

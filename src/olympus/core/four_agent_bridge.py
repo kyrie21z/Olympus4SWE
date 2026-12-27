@@ -483,10 +483,18 @@ def project_four_agent_progress(
         resolved_conflict_count = 0
         if last_completed_ev is not None:
             raw_pending = last_completed_ev.payload.get("pending_decision_count")
-            if isinstance(raw_pending, int) and raw_pending >= 0:
+            if (
+                isinstance(raw_pending, int)
+                and not isinstance(raw_pending, bool)
+                and raw_pending >= 0
+            ):
                 pending_decision_count = raw_pending
             raw_resolved = last_completed_ev.payload.get("resolved_conflict_count")
-            if isinstance(raw_resolved, int) and raw_resolved >= 0:
+            if (
+                isinstance(raw_resolved, int)
+                and not isinstance(raw_resolved, bool)
+                and raw_resolved >= 0
+            ):
                 resolved_conflict_count = raw_resolved
 
     return FourAgentProgressSnapshot(

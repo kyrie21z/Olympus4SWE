@@ -53,7 +53,7 @@ routers:
     key: route
     default: align
     rules:
-      goal_ready: gate_spec
+      goal_ready: critic
       raw: align
   - at: align
     key: route

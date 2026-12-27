@@ -201,7 +201,25 @@ export function EscalationRulingCard({
   const specPreview = escalation.spec_preview ?? null;
   const isFourAgentSpecRuling =
     escalation.pause_kind === "four_agent_spec_ruling" && Boolean(specPreview);
-  const canHandoffToHermes = specPreview ? specPreview.can_handoff_to_hermes !== false : true;
+  const isHandoffRetryEscalation =
+    isFourAgentSpecRuling &&
+    (escalation.category === "failed" || escalation.category === "emergency") &&
+    options.some((opt) => opt.option_id === "handoff_hermes") &&
+    options.some((opt) => opt.option_id === "hold_for_now");
+  const canHandoffToHermes = isHandoffRetryEscalation
+    ? true
+    : specPreview
+      ? specPreview.can_handoff_to_hermes !== false
+      : true;
+  const sanitizedFrozenPreview: FourAgentSpecPreview | null =
+    isHandoffRetryEscalation && specPreview
+      ? {
+          ...specPreview,
+          decision_forks: [],
+          can_handoff_to_hermes: true,
+          handoff_blocked_reason: "",
+        }
+      : specPreview;
   const isActionable =
     escalation.scope === "user_inbox" && escalation.status === "awaiting_user";
 
@@ -313,7 +331,7 @@ export function EscalationRulingCard({
     escalation.raw_error,
   );
   const cardHeadline =
-    isFourAgentSpecRuling && specPreview
+    isFourAgentSpecRuling && specPreview && !isHandoffRetryEscalation
       ? resolveFourAgentHeadline(
           {
             headline: display.headline,
@@ -334,27 +352,31 @@ export function EscalationRulingCard({
     limitations.length > 0 ||
     Boolean(escalation.residual_risk?.trim());
 
-  const initialForkRulings = buildInitialForkRulings(specPreview);
+  const initialForkRulings = isHandoffRetryEscalation
+    ? {}
+    : buildInitialForkRulings(specPreview);
   const changedForkRulings: Record<string, string> = {};
   let hasIncompleteCustomFork = false;
-  for (const [decisionId, optionId] of Object.entries(forkRulings)) {
-    const cleanDecisionId = decisionId.trim();
-    const cleanOptionId = optionId.trim();
-    if (!cleanDecisionId || !cleanOptionId) continue;
-    if (isCustomForkValue(cleanOptionId)) {
-      const customText = extractCustomForkText(cleanOptionId).trim();
-      if (!customText) {
-        hasIncompleteCustomFork = true;
+  if (!isHandoffRetryEscalation) {
+    for (const [decisionId, optionId] of Object.entries(forkRulings)) {
+      const cleanDecisionId = decisionId.trim();
+      const cleanOptionId = optionId.trim();
+      if (!cleanDecisionId || !cleanOptionId) continue;
+      if (isCustomForkValue(cleanOptionId)) {
+        const customText = extractCustomForkText(cleanOptionId).trim();
+        if (!customText) {
+          hasIncompleteCustomFork = true;
+          continue;
+        }
+        const normalizedCustom = `custom:${customText}`;
+        if (initialForkRulings[cleanDecisionId] !== normalizedCustom) {
+          changedForkRulings[cleanDecisionId] = normalizedCustom;
+        }
         continue;
       }
-      const normalizedCustom = `custom:${customText}`;
-      if (initialForkRulings[cleanDecisionId] !== normalizedCustom) {
-        changedForkRulings[cleanDecisionId] = normalizedCustom;
+      if (initialForkRulings[cleanDecisionId] !== cleanOptionId) {
+        changedForkRulings[cleanDecisionId] = cleanOptionId;
       }
-      continue;
-    }
-    if (initialForkRulings[cleanDecisionId] !== cleanOptionId) {
-      changedForkRulings[cleanDecisionId] = cleanOptionId;
     }
   }
   const hasForkSelection = Object.keys(changedForkRulings).length > 0;
@@ -364,7 +386,14 @@ export function EscalationRulingCard({
     : Boolean(trimmedNote);
 
   const missingBlockingForks = (() => {
-    if (!isFourAgentSpecRuling || !specPreview || hasSubstantiveNote) return [];
+    if (
+      !isFourAgentSpecRuling ||
+      isHandoffRetryEscalation ||
+      !specPreview ||
+      hasSubstantiveNote
+    ) {
+      return [];
+    }
     return (specPreview.decision_forks ?? []).filter((fork) => {
       if (fork.blocking === false) return false;
       const chosen = (
@@ -849,6 +878,7 @@ export function EscalationRulingCard({
       data-status={escalation.status}
       data-risk-tier={escalation.risk_tier}
       data-reading-mode={readingMode ? "true" : "false"}
+      data-handoff-retry={isHandoffRetryEscalation ? "true" : "false"}
       aria-label={cardHeadline}
     >
       {!embedded && (
@@ -891,6 +921,7 @@ export function EscalationRulingCard({
       </h3>
 
       {(isFourAgentSpecRuling || escalation.gate === "spec") &&
+        !isHandoffRetryEscalation &&
         activeUnresolvedBlockers.length > 0 && (
           <div
             ref={guardrailRef}
@@ -990,7 +1021,7 @@ export function EscalationRulingCard({
           </div>
         )}
 
-      {isFourAgentSpecRuling && specPreview && (
+      {isFourAgentSpecRuling && specPreview && !isHandoffRetryEscalation && (
         <FourAgentSpecPreviewCard
           preview={specPreview}
           forkRulings={forkRulings}
@@ -1126,6 +1157,34 @@ export function EscalationRulingCard({
             );
           })}
         </div>
+      )}
+
+      {isHandoffRetryEscalation && sanitizedFrozenPreview && (
+        <details
+          className="esc-frozen-spec-details group rounded-lg border border-border/80 bg-background/70"
+          data-frozen-spec-disclosure="true"
+        >
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
+              <span>{t("已冻结验货单摘要（点击展开查看）")}</span>
+            </span>
+            <span className="rounded-full bg-secondary/80 px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground">
+              v{sanitizedFrozenPreview.spec_version ?? 1}
+            </span>
+          </summary>
+          <div className="border-t border-border/70 p-2.5">
+            <FourAgentSpecPreviewCard
+              preview={sanitizedFrozenPreview}
+              forkRulings={{}}
+              highlightedDecisionIds={[]}
+              onSelectForkOption={() => {}}
+              onOpenAriadneDebate={() => onNavigateRun(sanitizedFrozenPreview.run_id, "design")}
+              disabled={submitting}
+              defaultExpandedItems={false}
+            />
+          </div>
+        </details>
       )}
 
       {hasEvidenceBlock && (

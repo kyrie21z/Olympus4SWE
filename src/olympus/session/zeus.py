@@ -868,6 +868,12 @@ def _build_hermes_handoff_retry_escalation(
             can_handoff_to_hermes=True,
             handoff_blocked_reason="",
         ).model_dump(mode="json")
+    # AcceptanceSpec is already frozen on a Hermes handoff retry; never carry
+    # stale Stage-1 blocking decision_forks or blocked handoff flags into retry cards.
+    preview_payload["decision_forks"] = []
+    preview_payload["unresolved_blockers"] = []
+    preview_payload["can_handoff_to_hermes"] = True
+    preview_payload["handoff_blocked_reason"] = ""
 
     if clean_err and not contains_forbidden_summary_artifacts(clean_err):
         summary_line = (

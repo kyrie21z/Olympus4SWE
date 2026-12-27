@@ -110,6 +110,7 @@ export const EN: Record<string, string> = {
     "Regarding escalation {id} (none of the current options fit), I'd like to discuss further: ",
   "查看原始报错与证据": "View raw error & evidence",
   "技术细节与证据": "Technical details & evidence",
+  "已冻结验货单摘要（点击展开查看）": "Frozen acceptance spec summary (click to expand)",
   "原始报错": "Raw error",
   "证据与局限性": "Evidence & limitations",
   "Hermes 证据": "Hermes evidence",

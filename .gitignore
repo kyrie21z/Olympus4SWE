@@ -3,6 +3,7 @@ docs/references/
 
 # Local eval run outputs
 tests/evals/results/
+tests/evals/reports/vision_qa/
 
 # Python / uv / local artifacts
 .venv/

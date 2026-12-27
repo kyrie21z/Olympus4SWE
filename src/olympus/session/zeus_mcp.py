@@ -14,18 +14,12 @@ This module serves two roles without importing web/CLI frameworks (Invariant 4):
 from __future__ import annotations
 
 import json
-import os
-import secrets
-import sys
 import threading
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from olympus.core.contracts import DelegationRecord, new_id
 from olympus.core.global_contracts import (
@@ -40,18 +34,20 @@ from olympus.core.host_exec_policy import (
     classify_host_tool_call,
     redact_secrets,
 )
-from olympus.providers.types import ToolSpec
+from olympus.session.mcp_bridge import (
+    MCP_PROTOCOL_VERSION,
+    LocalMcpBridge,
+    ToolkitLike,
+    _infer_tool_output_error,
+    spec_to_mcp_tool,
+)
+from olympus.session.mcp_bridge import (
+    run_stdio_mcp_proxy as _run_generic_stdio_mcp_proxy,
+)
 
-MCP_PROTOCOL_VERSION = "2025-03-26"
 REQUEST_USER_CONFIRMATION_TOOL = "request_user_confirmation"
 
-
-class ZeusToolkitLike(Protocol):
-    """Minimal protocol satisfied by ``ZeusToolkit``."""
-
-    def tool_specs(self) -> Sequence[ToolSpec]: ...
-
-    def execute(self, name: str, arguments: Mapping[str, Any]) -> str: ...
+ZeusToolkitLike = ToolkitLike
 
 
 @dataclass
@@ -229,15 +225,7 @@ def _confirmation_tool_spec() -> dict[str, Any]:
     }
 
 
-def _spec_to_mcp_tool(spec: ToolSpec) -> dict[str, Any]:
-    return {
-        "name": spec.name,
-        "description": spec.description,
-        "inputSchema": dict(spec.parameters),
-    }
-
-
-class ZeusMcpBridge:
+class ZeusMcpBridge(LocalMcpBridge):
     """Ephemeral authenticated localhost Streamable-HTTP MCP server for one Zeus turn."""
 
     def __init__(
@@ -254,6 +242,11 @@ class ZeusMcpBridge:
         approval_timeout_seconds: int = DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS,
         on_tool_call: Callable[[str, dict[str, Any], str], None] | None = None,
     ) -> None:
+        super().__init__(
+            server_name="olympus-zeus",
+            server_version="1.0.0",
+            thread_name="olympus-zeus-mcp",
+        )
         self._toolkit = toolkit
         self._store = store
         self._zeus_thread_id = zeus_thread_id
@@ -266,148 +259,19 @@ class ZeusMcpBridge:
             5, min(int(approval_timeout_seconds), DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS)
         )
         self._on_tool_call = on_tool_call
-        self._token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
         self._approved_hashes: set[str] = set()
         self._pending_confirm_actions: dict[
             str, tuple[str, dict[str, Any], str, HostExecVerdict]
         ] = {}
         self._active_escalation_ids: list[str] = []
-        self._server: ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
         self._mcp_tools_cache: list[dict[str, Any]] = [
-            *(_spec_to_mcp_tool(spec) for spec in toolkit.tool_specs()),
+            *(spec_to_mcp_tool(spec) for spec in toolkit.tool_specs()),
             _confirmation_tool_spec(),
         ]
         self._zeus_tool_names: frozenset[str] = frozenset(
             spec.name for spec in toolkit.tool_specs()
         )
-
-    @property
-    def token(self) -> str:
-        return self._token
-
-    @property
-    def base_url(self) -> str:
-        if self._server is None:
-            raise RuntimeError("ZeusMcpBridge has not been started.")
-        host_raw, port = self._server.server_address[:2]
-        host = (
-            host_raw.decode("utf-8")
-            if isinstance(host_raw, (bytes, bytearray))
-            else str(host_raw)
-        )
-        return f"http://{host}:{int(port)}"
-
-    @property
-    def mcp_url(self) -> str:
-        return f"{self.base_url}/mcp"
-
-    def start(self) -> ZeusMcpBridge:
-        if self._server is not None:
-            return self
-        bridge = self
-
-        class _Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
-
-            def _is_authorized(self) -> bool:
-                auth = str(self.headers.get("Authorization") or "").strip()
-                expected = f"Bearer {bridge._token}"
-                return secrets.compare_digest(auth, expected)
-
-            def _send_json(self, status: int, payload: Any) -> None:
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _send_empty(self, status: int) -> None:
-                self.send_response(status)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def _read_json_body(self) -> tuple[Any | None, str | None]:
-                raw_len = self.headers.get("Content-Length")
-                try:
-                    length = int(raw_len or "0")
-                except ValueError:
-                    return None, "Invalid Content-Length header."
-                if length <= 0:
-                    return {}, None
-                if length > 4 * 1024 * 1024:
-                    return None, "Request body exceeds 4 MiB limit."
-                raw = self.rfile.read(length)
-                try:
-                    return json.loads(raw.decode("utf-8")), None
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    return None, f"Invalid JSON payload: {exc}"
-
-            def do_GET(self) -> None:  # noqa: N802
-                if not self._is_authorized():
-                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
-                    return
-                if self.path == "/health":
-                    self._send_json(HTTPStatus.OK, {"ok": True})
-                    return
-                self._send_empty(HTTPStatus.METHOD_NOT_ALLOWED)
-
-            def do_DELETE(self) -> None:  # noqa: N802
-                if not self._is_authorized():
-                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
-                    return
-                self._send_empty(HTTPStatus.OK)
-
-            def do_POST(self) -> None:  # noqa: N802
-                if not self._is_authorized():
-                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
-                    return
-                payload, err = self._read_json_body()
-                if err is not None:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": err})
-                    return
-
-                if self.path == "/mcp":
-                    response = bridge._handle_mcp_rpc(payload)
-                    if response is None:
-                        self._send_empty(HTTPStatus.ACCEPTED)
-                    else:
-                        self._send_json(HTTPStatus.OK, response)
-                    return
-
-                if self.path == "/policy/check":
-                    if not isinstance(payload, dict):
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expected object"})
-                        return
-                    self._send_json(HTTPStatus.OK, bridge.check_policy(payload))
-                    return
-
-                if self.path == "/policy/redact":
-                    if not isinstance(payload, dict):
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expected object"})
-                        return
-                    text = str(payload.get("text") or "")
-                    self._send_json(HTTPStatus.OK, {"text": redact_secrets(text)})
-                    return
-
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown path {self.path}"})
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        server.daemon_threads = True
-        self._server = server
-        self._thread = threading.Thread(
-            target=server.serve_forever,
-            kwargs={"poll_interval": 0.1},
-            daemon=True,
-            name="olympus-zeus-mcp",
-        )
-        self._thread.start()
-        return self
 
     def close(self) -> None:
         with self._lock:
@@ -415,21 +279,22 @@ class ZeusMcpBridge:
             self._active_escalation_ids.clear()
         if pending_ids:
             self._broker.cancel_many(pending_ids, reason="Zeus turn ended before confirmation.")
-        server = self._server
-        self._server = None
-        if server is not None:
-            server.shutdown()
-            server.server_close()
-        thread = self._thread
-        self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        super().close()
 
-    def __enter__(self) -> ZeusMcpBridge:
-        return self.start()
+    def _list_mcp_tools(self) -> list[dict[str, Any]]:
+        return self._mcp_tools_cache
 
-    def __exit__(self, *_exc: Any) -> None:
-        self.close()
+    def _handle_extra_post(self, path: str, payload: Any) -> tuple[int, Any] | None:
+        if path == "/policy/check":
+            if not isinstance(payload, dict):
+                return HTTPStatus.BAD_REQUEST, {"error": "expected object"}
+            return HTTPStatus.OK, self.check_policy(payload)
+        if path == "/policy/redact":
+            if not isinstance(payload, dict):
+                return HTTPStatus.BAD_REQUEST, {"error": "expected object"}
+            text = str(payload.get("text") or "")
+            return HTTPStatus.OK, {"text": redact_secrets(text)}
+        return None
 
     # ---- Policy helpers -----------------------------------------------------
 
@@ -471,67 +336,7 @@ class ZeusMcpBridge:
                 )
         return verdict.to_dict()
 
-    # ---- MCP JSON-RPC 2.0 handling -----------------------------------------
-
-    def _handle_mcp_rpc(self, payload: Any) -> dict[str, Any] | None:
-        if not isinstance(payload, dict):
-            return self._rpc_error(None, -32600, "Invalid Request: expected JSON object.")
-        req_id = payload.get("id")
-        method = str(payload.get("method") or "").strip()
-        raw_params = payload.get("params")
-        params: dict[str, Any] = dict(raw_params) if isinstance(raw_params, Mapping) else {}
-
-        # Notifications have no id and expect HTTP 202 with no body.
-        if req_id is None and method.startswith("notifications/"):
-            return None
-
-        if method == "initialize":
-            client_version = str(params.get("protocolVersion") or MCP_PROTOCOL_VERSION)
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": client_version,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "olympus-zeus", "version": "1.0.0"},
-                },
-            }
-
-        if method == "ping":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
-
-        if method == "tools/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"tools": self._mcp_tools_cache},
-            }
-
-        if method == "tools/call":
-            tool_name = str(params.get("name") or "").strip()
-            raw_args = params.get("arguments")
-            arguments = dict(raw_args) if isinstance(raw_args, Mapping) else {}
-            if not tool_name:
-                return self._rpc_error(req_id, -32602, "tools/call requires non-empty 'name'.")
-            result_text, is_error = self._execute_mcp_tool(tool_name, arguments)
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": result_text}],
-                    "isError": is_error,
-                },
-            }
-
-        return self._rpc_error(req_id, -32601, f"Method not found: {method}")
-
-    @staticmethod
-    def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": code, "message": message},
-        }
+    # ---- MCP tool execution -------------------------------------------------
 
     def _execute_mcp_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         if tool_name == REQUEST_USER_CONFIRMATION_TOOL:
@@ -546,14 +351,7 @@ class ZeusMcpBridge:
             redacted = redact_secrets(output)
             if self._on_tool_call is not None:
                 self._on_tool_call(tool_name, arguments, redacted)
-            is_err = False
-            try:
-                parsed = json.loads(redacted)
-                if isinstance(parsed, dict) and parsed.get("ok") is False:
-                    is_err = True
-            except json.JSONDecodeError:
-                pass
-            return redacted, is_err
+            return redacted, _infer_tool_output_error(redacted)
 
         return json.dumps(
             {"ok": False, "error": f"Unknown Zeus MCP tool '{tool_name}'."},
@@ -742,65 +540,13 @@ class ZeusMcpBridge:
 
 def run_stdio_mcp_proxy() -> int:
     """Line-delimited JSON-RPC stdio proxy forwarding to ``OLYMPUS_ZEUS_MCP_URL``."""
-    url = (os.environ.get("OLYMPUS_ZEUS_MCP_URL") or "").strip()
-    token = (os.environ.get("OLYMPUS_ZEUS_MCP_TOKEN") or "").strip()
-    if not url or not token:
-        sys.stderr.write(
-            "OLYMPUS_ZEUS_MCP_URL and OLYMPUS_ZEUS_MCP_TOKEN must be set for stdio MCP proxy.\n"
-        )
-        return 2
-
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        req = urllib.request.Request(
-            url,
-            data=line.encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {token}",
-            },
-            method="POST",
-        )
-        try:
-            timeout = DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS + 30
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8").strip()
-                if body:
-                    sys.stdout.write(body + "\n")
-                    sys.stdout.flush()
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(line)
-                req_id = parsed.get("id") if isinstance(parsed, dict) else None
-            except json.JSONDecodeError:
-                req_id = None
-            if req_id is not None:
-                err_resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32000, "message": f"HTTP {exc.code}: {err_body[:240]}"},
-                }
-                sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-        except Exception as exc:  # noqa: BLE001
-            try:
-                parsed = json.loads(line)
-                req_id = parsed.get("id") if isinstance(parsed, dict) else None
-            except json.JSONDecodeError:
-                req_id = None
-            if req_id is not None:
-                err_resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32000, "message": f"MCP proxy error: {exc}"},
-                }
-                sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-    return 0
+    return _run_generic_stdio_mcp_proxy(
+        url_env="OLYMPUS_ZEUS_MCP_URL",
+        token_env="OLYMPUS_ZEUS_MCP_TOKEN",
+        fallback_url_envs=(),
+        fallback_token_envs=(),
+        timeout_seconds=DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS + 30,
+    )
 
 
 __all__ = [

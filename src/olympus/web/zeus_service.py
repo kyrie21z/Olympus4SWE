@@ -992,7 +992,14 @@ class ZeusWebBridge:
         ):
             projected_options = build_default_blocked_options()
         projected_blockers: list[UnresolvedBlockerInfo] = []
-        if packet.spec_preview is not None:
+        is_handoff_retry_card = (
+            packet.category == "failed"
+            and bool(packet.raw_error.strip())
+            and any(opt.option_id == "hold_for_now" for opt in projected_options)
+        )
+        if is_handoff_retry_card:
+            projected_blockers = []
+        elif packet.spec_preview is not None:
             if packet.spec_preview.unresolved_blockers:
                 projected_blockers = list(packet.spec_preview.unresolved_blockers)
             else:

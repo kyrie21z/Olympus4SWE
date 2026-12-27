@@ -410,7 +410,7 @@ export function EscalationRulingCard({
   })();
 
   const activeUnresolvedBlockers: UnresolvedBlockerInfo[] = (() => {
-    if (hasSubstantiveNote) return [];
+    if (isHandoffRetryEscalation || hasSubstantiveNote) return [];
     if (serverBlockedItems.length > 0) return serverBlockedItems;
     const byId = new Map<string, UnresolvedBlockerInfo>();
     for (const fork of missingBlockingForks) {

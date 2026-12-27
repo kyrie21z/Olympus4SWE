@@ -2537,3 +2537,132 @@ def test_pstack_bugfix_graph_e2e_strict_scope_without_sketch(tmp_path: Path) -> 
         "assert(version === 2);\n"
     )
 
+
+def test_craft_strict_state_blocks_escaping_architect_sketch_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """P0 regression: strict state['scope_paths'] blocks escaping ArchitectSketch before promote."""
+    from olympus.core.contracts import ArchitectSketch, CandidateShape
+    from olympus.stages.craft import CraftPause, CraftStage
+
+    repo = tmp_path / "repo"
+    _init_scoped_web_repo(repo)
+
+    store = RunStore(tmp_path / "state.db")
+    run_id = store.create_run(title="escaping sketch", mode=RunMode.EXECUTION)
+    stage = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _req: "ok")}),
+    )
+    handle, _ = stage._ensure_sandbox(run_id)
+    (handle.workspace_path / "public" / "app.js").write_text(
+        "export const version = 2;\n", encoding="utf-8"
+    )
+    (handle.workspace_path / "README.md").write_text("ESCAPED\n", encoding="utf-8")
+
+    escaping_sketch = ArchitectSketch(
+        chosen_shape="minimal",
+        rationale="test",
+        candidate_shapes=[
+            CandidateShape(name="minimal", data_flow="s1", tradeoffs="t1"),
+            CandidateShape(name="alt", data_flow="s2", tradeoffs="t2"),
+        ],
+        write_scope=["public/app.js", "README.md"],
+        verification_plan=["python3 -c 'print(1)'"],
+    )
+    stage._save_persisted(run_id, {"architect_sketch": escaping_sketch.model_dump(mode="json")})
+
+    strict_state = {
+        "scope_enforcement": "strict",
+        "scope_paths": ["public/app.js"],
+    }
+    with pytest.raises(CraftPause, match="escapes strict authorized scope_paths"):
+        stage.verify_surface(
+            run_id=run_id,
+            state=strict_state,
+            require_commands=False,
+            apply_to_workspace=True,
+        )
+    # Host README.md must remain untouched
+    assert (repo / "README.md").read_text(encoding="utf-8") == "# Demo\n"
+
+    # hygiene_pass must also fail closed when sketch escapes strict scope_paths
+    with pytest.raises(CraftPause, match="escapes strict authorized scope_paths"):
+        stage.hygiene_pass(run_id=run_id, state=strict_state)
+
+
+def test_craft_advisory_scope_does_not_escalate_or_widen_locked_strict_scope(
+    tmp_path: Path,
+) -> None:
+    """P0 regression: advisory scope_paths neither escalates nor widens persisted strict."""
+    from olympus.stages.craft import CraftPause, CraftStage, _resolve_effective_scope
+
+    # 1. Explicit strict_scope=False cannot downgrade strict state lock
+    scope_locked, strict_locked = _resolve_effective_scope(
+        sketch=None,
+        state={"scope_enforcement": "strict", "scope_paths": ["public/app.js"]},
+        explicit_strict=False,
+    )
+    assert scope_locked == ["public/app.js"]
+    assert strict_locked is True
+
+    # 2. Advisory state scope_paths cannot widen persisted strict write_scope
+    scope_no_widen, strict_no_widen = _resolve_effective_scope(
+        sketch=None,
+        state={"scope_enforcement": "advisory", "scope_paths": ["public/app.js", "README.md"]},
+        persisted_state={"strict_scope": True, "write_scope": ["public/app.js"]},
+    )
+    assert scope_no_widen == ["public/app.js"]
+    assert strict_no_widen is True
+
+    # 3. Advisory mode without persisted strict lock stays non-strict in verify_surface
+    repo = tmp_path / "repo_advisory"
+    _init_scoped_web_repo(repo)
+
+    store = RunStore(tmp_path / "state.db")
+    run_id = store.create_run(title="advisory scope", mode=RunMode.EXECUTION)
+    stage = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _req: "ok")}),
+    )
+    handle, _ = stage._ensure_sandbox(run_id)
+    (handle.workspace_path / "README.md").write_text("updated docs\n", encoding="utf-8")
+    stage._save_persisted(run_id, {"strict_scope": False, "write_scope": ["public/app.js"]})
+
+    res = stage.verify_surface(
+        run_id=run_id,
+        state={"scope_enforcement": "advisory", "scope_paths": ["public/app.js"]},
+        require_commands=False,
+        apply_to_workspace=True,
+    )
+    assert res["surface_verification"]["passed"] is True
+    assert (repo / "README.md").read_text(encoding="utf-8") == "updated docs\n"
+
+    # 4. Persisted strict scope still rejects README.md even if advisory state lists README.md
+    run_id_locked = store.create_run(title="locked strict scope", mode=RunMode.EXECUTION)
+    handle2, _ = stage._ensure_sandbox(run_id_locked)
+    (handle2.workspace_path / "README.md").write_text("sneaky\n", encoding="utf-8")
+    stage._save_persisted(
+        run_id_locked, {"strict_scope": True, "write_scope": ["public/app.js"]}
+    )
+    with pytest.raises(CraftPause, match="diff_gate"):
+        stage.verify_surface(
+            run_id=run_id_locked,
+            state={
+                "scope_enforcement": "advisory",
+                "scope_paths": ["public/app.js", "README.md"],
+            },
+            require_commands=False,
+            apply_to_workspace=True,
+        )
+    assert (repo / "README.md").read_text(encoding="utf-8") == "updated docs\n"

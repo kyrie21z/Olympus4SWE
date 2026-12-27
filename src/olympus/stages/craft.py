@@ -1554,12 +1554,72 @@ def _normalize_scope_paths(raw: Any) -> list[str]:
     return [str(p).strip() for p in raw if p is not None and str(p).strip()]
 
 
+def _normalize_rel_scope_entry(raw: str) -> str:
+    clean = raw.replace("\\", "/").strip()
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.rstrip("/")
+
+
+def _craft_scope_within_bounds(candidate: str, allowed_scope: Sequence[str]) -> bool:
+    clean_cand = _normalize_rel_scope_entry(candidate)
+    if not clean_cand:
+        return False
+    cand_parts = PurePosixPath(clean_cand).parts
+    if ".." in cand_parts:
+        return False
+    for raw_allowed in allowed_scope:
+        clean_allowed = _normalize_rel_scope_entry(str(raw_allowed))
+        if not clean_allowed:
+            continue
+        if clean_cand == clean_allowed:
+            return True
+        if clean_allowed.endswith("/**"):
+            prefix = clean_allowed[:-3].rstrip("/")
+            if not prefix or clean_cand == prefix or clean_cand.startswith(f"{prefix}/"):
+                return True
+        if clean_allowed.endswith("/*"):
+            prefix = clean_allowed[:-2].rstrip("/")
+            if not prefix or clean_cand == prefix or clean_cand.startswith(f"{prefix}/"):
+                return True
+        if clean_cand.startswith(f"{clean_allowed}/"):
+            return True
+    return False
+
+
+def _assert_sketch_within_strict_scope(
+    sketch: ArchitectSketch,
+    state: Mapping[str, Any],
+    *,
+    node_name: str,
+) -> None:
+    if state.get("scope_enforcement") != "strict":
+        return
+    state_scope_paths = _normalize_scope_paths(state.get("scope_paths"))
+    if not state_scope_paths:
+        return
+    escaped = [
+        entry
+        for entry in sketch.write_scope
+        if not _craft_scope_within_bounds(entry, state_scope_paths)
+    ]
+    if escaped:
+        raise CraftPause(
+            node_name,
+            f"ArchitectSketch write_scope {escaped} escapes strict authorized "
+            f"scope_paths {state_scope_paths}",
+            route="blocked",
+            pause_kind="blocked",
+        )
+
+
 def _resolve_effective_scope(
     *,
     sketch: ArchitectSketch | None,
     state: Mapping[str, Any],
     persisted_state: Mapping[str, Any] | None = None,
     explicit_strict: bool | None = None,
+    node_name: str = "verify_surface",
 ) -> tuple[list[str], bool]:
     state_scope_paths = _normalize_scope_paths(state.get("scope_paths"))
     persisted_write_scope = (
@@ -1567,25 +1627,30 @@ def _resolve_effective_scope(
         if persisted_state is not None
         else []
     )
-    if sketch is not None:
-        effective_write_scope = list(sketch.write_scope)
-    elif state_scope_paths:
-        effective_write_scope = state_scope_paths
-    else:
-        effective_write_scope = persisted_write_scope
+    state_strict = state.get("scope_enforcement") == "strict" and bool(state_scope_paths)
+    persisted_strict = (
+        persisted_state.get("strict_scope") if persisted_state is not None else None
+    )
+    persisted_locked = persisted_strict is True and bool(persisted_write_scope)
 
-    if explicit_strict is not None:
-        raw_strict = explicit_strict
+    if sketch is not None:
+        _assert_sketch_within_strict_scope(sketch, state, node_name=node_name)
+        effective_write_scope = list(sketch.write_scope)
+    elif state_strict:
+        effective_write_scope = state_scope_paths
+    elif persisted_locked:
+        effective_write_scope = persisted_write_scope
     else:
-        persisted_strict = (
-            persisted_state.get("strict_scope") if persisted_state is not None else None
-        )
-        state_strict = state.get("scope_enforcement") == "strict" and bool(state_scope_paths)
-        raw_strict = (
-            (persisted_strict or state_strict)
-            if isinstance(persisted_strict, bool)
-            else (sketch is not None or state_strict)
-        )
+        effective_write_scope = state_scope_paths or persisted_write_scope
+
+    if state_strict or persisted_locked:
+        raw_strict = True
+    elif explicit_strict is not None:
+        raw_strict = explicit_strict
+    elif isinstance(persisted_strict, bool):
+        raw_strict = persisted_strict
+    else:
+        raw_strict = sketch is not None
 
     effective_strict_scope = (
         raw_strict if (sketch is not None or bool(effective_write_scope)) else False
@@ -1888,9 +1953,9 @@ class CraftStage:
         allowed_write_scope: Sequence[str] | None = None,
     ) -> list[str]:
         allowed_scope = (
-            list(sketch.write_scope)
-            if sketch is not None
-            else _normalize_scope_paths(allowed_write_scope)
+            _normalize_scope_paths(allowed_write_scope)
+            if allowed_write_scope is not None
+            else (list(sketch.write_scope) if sketch is not None else [])
         )
         effective_strict = (
             (sketch is not None or bool(allowed_scope))
@@ -2645,6 +2710,7 @@ class CraftStage:
                     "verification_plan": valid_cmds,
                 }
             )
+        _assert_sketch_within_strict_scope(sketch, state, node_name=node_name)
         dumped = sketch.model_dump(mode="json")
         self._save_persisted(run_id, {"architect_sketch": dumped})
         self.store.append_event(
@@ -3280,10 +3346,13 @@ class CraftStage:
         prior_review = self._hydrate_model(run_id, state, "interrogate_report", InterrogateReport)
         handle, baseline = self._ensure_sandbox(run_id)
 
+        persisted_state = self._load_persisted(run_id)
         effective_write_scope, effective_strict_scope = _resolve_effective_scope(
             sketch=sketch,
             state=state,
+            persisted_state=persisted_state,
             explicit_strict=strict_scope,
+            node_name=node_name,
         )
         effective_forbidden = list(sketch.forbidden_globs) if sketch is not None else []
         cleanup_write_scope: Sequence[str] | None = (
@@ -3691,6 +3760,7 @@ class CraftStage:
         sketch = self._hydrate_model(run_id, state, "architect_sketch", ArchitectSketch)
         if sketch is None:
             return {"route": "clean"}
+        _assert_sketch_within_strict_scope(sketch, state, node_name=node_name)
         handle, baseline = self._ensure_sandbox(run_id)
         diff = capture_sandbox_diff(handle, baseline)
         if not diff.strip():
@@ -4369,6 +4439,7 @@ class CraftStage:
             sketch=sketch,
             state=state,
             persisted_state=persisted_state,
+            node_name=node_name,
         )
         cleanup_write_scope: Sequence[str] | None = (
             effective_write_scope if effective_strict_scope else None

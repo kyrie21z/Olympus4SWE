@@ -12,11 +12,17 @@ Hermes mirrors the T3 Chief-of-Staff workflow natively inside Olympus4SWE:
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import inspect
 import json
 import os
 import re
 import shlex
+import shutil
 import sqlite3
+import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -41,6 +47,7 @@ from olympus.core.contracts import (
 )
 from olympus.core.global_context import GlobalContextError, GlobalContextStore
 from olympus.core.global_store import GlobalStore, GlobalStoreError, resolve_olympus_home
+from olympus.core.host_exec_policy import redact_secrets
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.core.verification_contracts import FastCheckSpec
 from olympus.graph.loader import (
@@ -49,7 +56,13 @@ from olympus.graph.loader import (
     load_workflow,
     scope_entry_within_bounds,
 )
-from olympus.harness.driver import ExecutionDriversConfig
+from olympus.harness.driver import (
+    ActiveTurnHandle,
+    AgentDriver,
+    DriverTurnRequest,
+    ExecutionDriversConfig,
+    McpServerSpec,
+)
 from olympus.memory import (
     NyxMemoryError,
     NyxVault,
@@ -58,6 +71,7 @@ from olympus.memory import (
 )
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
+from olympus.session.hermes_mcp import HermesMcpBridge
 from olympus.session.skills import discover_project_skills, format_project_skills_index
 from olympus.session.stall_guard import (
     DEFAULT_SAFETY_MAX_STEPS,
@@ -398,6 +412,8 @@ class HermesConfig:
     include_deprecated_workflows: bool | None = None
     project_slug: str | None = None
     olympus_home: Path | None = None
+    native_session_persistence: bool = True
+    on_tool_event: Callable[[dict[str, Any]], None] | None = None
 
 
 def resolve_hermes_context_snippets(
@@ -3325,6 +3341,382 @@ class HermesService:
         messages.append(ChatMessage(role="user", content=user_message))
         return messages
 
+    def _resolve_native_driver(self) -> tuple[AgentDriver, dict[str, Any]] | None:
+        """Return ``(driver, driver_opts)`` when ``self.provider`` wraps a read-only MCP driver."""
+        if not getattr(self.provider, "supports_external_driver", False):
+            return None
+        unwrapped = getattr(self.provider, "driver", None)
+        if unwrapped is None:
+            return None
+        if not getattr(unwrapped, "supports_read_only", True):
+            return None
+        if not getattr(unwrapped, "supports_mcp_servers", False):
+            return None
+        target = getattr(self.provider, "target", None)
+        effective_pi = (
+            target.effective_pi_provider()
+            if target is not None and hasattr(target, "effective_pi_provider")
+            else self.config.pi_provider
+        )
+        raw_model = getattr(target, "model", None)
+        if not raw_model and hasattr(self.provider, "model_name"):
+            raw_model = getattr(self.provider, "model_name", None)
+        thinking_level = (
+            getattr(target, "thinking_level", None)
+            or getattr(self.provider, "thinking_level", None)
+            or self.config.thinking_level
+        )
+        return unwrapped, {
+            "model": raw_model,
+            "pi_provider": effective_pi,
+            "thinking_level": thinking_level,
+            "context_window": getattr(target, "context_window", None),
+        }
+
+    def _emit_live_tool_event(
+        self,
+        *,
+        thread: HermesThread,
+        toolkit: HermesToolkit,
+        orchestrator: WorkerOrchestrator | None,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        output: str,
+        ok: bool,
+        tool_call_index: int,
+    ) -> None:
+        """Persist a live ``hermes.tool_called`` SQLite event and invoke optional callback."""
+        compact_args: dict[str, Any] = {}
+        for key, value in arguments.items():
+            if isinstance(value, str) and len(value) > 200:
+                compact_args[key] = value[:200] + "..."
+            else:
+                compact_args[key] = value
+        payload: dict[str, Any] = {
+            "thread_id": thread.thread_id,
+            "tool_name": tool_name,
+            "ok": ok,
+            "arguments": compact_args,
+            "summary": redact_secrets(output)[:240],
+            "tool_call_index": tool_call_index,
+        }
+
+        orch_run_id: str | None = None
+        for card in reversed(toolkit.dispatched_runs):
+            if card.workflow_name == "hermes_orchestrator" and card.run_id:
+                orch_run_id = card.run_id
+                break
+        if orch_run_id is None and orchestrator is not None:
+            with contextlib.suppress(Exception):
+                orch_run_id = orchestrator._find_persisted_run_id(thread.thread_id)
+            if orch_run_id is None and self.config.caller_mode == "zeus_supervised":
+                with contextlib.suppress(Exception):
+                    orch_run_id = orchestrator._ensure_backing_run(thread.thread_id)
+
+        if orch_run_id is not None:
+            payload["run_id"] = orch_run_id
+            with contextlib.suppress(Exception):
+                self.store.append_event(
+                    run_id=orch_run_id,
+                    stage="hermes_orchestrator",
+                    event_type="hermes.tool_called",
+                    actor="hermes",
+                    payload=payload,
+                )
+
+        if self.config.on_tool_event is not None:
+            with contextlib.suppress(Exception):
+                self.config.on_tool_event(dict(payload))
+
+    def _run_hermes_driver_turn(
+        self,
+        *,
+        driver: AgentDriver,
+        driver_opts: Mapping[str, Any],
+        toolkit: HermesToolkit,
+        orchestrator: WorkerOrchestrator | None,
+        thread: HermesThread,
+        effective_ws_root: Path | None,
+        initial_messages: Sequence[ChatMessage],
+        incremental_user_prompt: str,
+        max_steps: int,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> _HermesRouterOutcome:
+        """Run one Hermes turn natively on an external CLI with ``HermesMcpBridge``."""
+        if cancel_event is not None and cancel_event.is_set():
+            return _HermesRouterOutcome(
+                final_content="",
+                steps_taken=0,
+                stop_reason="cancelled",
+                total_input_tokens=0,
+                total_output_tokens=0,
+            )
+
+        temp_unbound_dir: Path | None = None
+        if effective_ws_root is not None and effective_ws_root.is_dir():
+            workspace_cwd = effective_ws_root.resolve()
+        else:
+            temp_unbound_dir = Path(tempfile.mkdtemp(prefix="olympus-hermes-ro-"))
+            workspace_cwd = temp_unbound_dir.resolve()
+
+        raw_driver_name = str(getattr(driver, "name", "") or "external").strip().lower()
+        model_name = driver_opts.get("model")
+        pi_provider = driver_opts.get("pi_provider")
+        # Never silently downgrade thinking_level across retries or session rebuilds.
+        thinking_level = driver_opts.get("thinking_level")
+        context_window = driver_opts.get("context_window")
+
+        session_dir: Path | None = None
+        session_id: str | None = None
+        if self.config.native_session_persistence:
+            session_dir, session_id = _resolve_hermes_session_dir(
+                olympus_home=self.config.olympus_home,
+                workspace_root=effective_ws_root,
+                thread_id=thread.thread_id,
+                generation=thread.generation,
+                driver_name=raw_driver_name,
+                model=model_name,
+                pi_provider=pi_provider,
+            )
+
+        has_native_session = False
+        if session_dir is not None:
+            has_native_session = _validate_or_reset_hermes_session_dir(
+                session_dir=session_dir,
+                thread_id=thread.thread_id,
+                generation=thread.generation,
+                driver_name=raw_driver_name,
+                model=model_name,
+                pi_provider=pi_provider,
+            )
+
+        system_parts = [
+            msg.content.strip()
+            for msg in initial_messages
+            if msg.role == "system" and msg.content.strip()
+        ]
+        system_parts.append(_HERMES_NATIVE_MCP_ADDENDUM)
+        system_prompt = "\n\n".join(system_parts)
+
+        full_history_prompt = _render_hermes_history_prompt(
+            initial_messages,
+            fallback=incremental_user_prompt,
+        )
+
+        total_in = 0
+        total_out = 0
+        total_steps = 0
+        transient_retries = 0
+        max_transient_retries = 2
+        rebuilt_after_resume_failure = False
+        attempts = 0
+
+        def _publish_handle(handle: ActiveTurnHandle) -> None:
+            if on_handle is not None:
+                with contextlib.suppress(Exception):
+                    on_handle(handle)
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(Exception):
+                    handle.cancel(reason="cancelled")
+
+        def _on_tool_call(
+            tool_name: str,
+            arguments: dict[str, Any],
+            output: str,
+            ok: bool,
+        ) -> None:
+            self._emit_live_tool_event(
+                thread=thread,
+                toolkit=toolkit,
+                orchestrator=orchestrator,
+                tool_name=tool_name,
+                arguments=arguments,
+                output=output,
+                ok=ok,
+                tool_call_index=bridge.tool_calls_executed,
+            )
+
+        try:
+            with HermesMcpBridge(
+                toolkit=toolkit,
+                max_tool_calls=max(1, max_steps),
+                on_tool_call=_on_tool_call,
+            ) as bridge:
+                mcp_spec = McpServerSpec(
+                    name="olympus_hermes",
+                    transport="http",
+                    url=bridge.mcp_url,
+                    bearer_token_env_var="OLYMPUS_HERMES_MCP_TOKEN",
+                    description=(
+                        "Olympus Hermes read-only project control-plane tools "
+                        "(workflow discovery, worker orchestration, verification, and receipts)."
+                    ),
+                    exposure="direct",
+                    timeout_seconds=300,
+                )
+                extra_env = {
+                    "OLYMPUS_HERMES_MCP_TOKEN": bridge.token,
+                    "OLYMPUS_HERMES_MCP_URL": bridge.mcp_url,
+                }
+
+                while True:
+                    attempts += 1
+                    user_prompt = (
+                        incremental_user_prompt
+                        if has_native_session
+                        else full_history_prompt
+                    )
+                    request = DriverTurnRequest(
+                        workspace_path=workspace_cwd,
+                        env_root=workspace_cwd,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        actor="hermes",
+                        read_only=True,
+                        disable_tools=False,
+                        write_scope=[],
+                        strict_scope=True,
+                        isolation_profile="hermetic",
+                        session_dir=session_dir,
+                        session_id=session_id,
+                        mcp_servers=[mcp_spec],
+                        extra_env=extra_env,
+                        host_exec_mode=False,
+                        model=model_name,
+                        pi_provider=pi_provider,
+                        thinking_level=thinking_level,
+                        context_window=context_window,
+                    )
+                    try:
+                        if _driver_accepts_on_handle(driver):
+                            turn_outcome = driver.run_turn(request, on_handle=_publish_handle)
+                        else:
+                            turn_outcome = driver.run_turn(request)
+                    except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and telemetry
+                        if cancel_event is not None and cancel_event.is_set():
+                            if session_dir is not None:
+                                shutil.rmtree(session_dir, ignore_errors=True)
+                            return _HermesRouterOutcome(
+                                final_content="",
+                                steps_taken=max(1, total_steps or attempts),
+                                stop_reason="cancelled",
+                                total_input_tokens=total_in,
+                                total_output_tokens=total_out,
+                            )
+                        if (
+                            has_native_session
+                            and not rebuilt_after_resume_failure
+                            and session_dir is not None
+                        ):
+                            shutil.rmtree(session_dir, ignore_errors=True)
+                            has_native_session = False
+                            rebuilt_after_resume_failure = True
+                            continue
+                        if (
+                            transient_retries < max_transient_retries
+                            and _is_transient_provider_error(exc)
+                        ):
+                            transient_retries += 1
+                            _sleep_transient_retry(transient_retries)
+                            continue
+                        return _HermesRouterOutcome(
+                            final_content="",
+                            steps_taken=max(1, total_steps or attempts),
+                            stop_reason=f"provider_error: {exc}",
+                            total_input_tokens=total_in,
+                            total_output_tokens=total_out,
+                        )
+
+                    total_in += turn_outcome.total_input_tokens
+                    total_out += turn_outcome.total_output_tokens
+                    total_steps += max(1, turn_outcome.steps_taken)
+
+                    is_cancelled = turn_outcome.stop_reason in _HERMES_CANCELLED_STOP_REASONS or (
+                        cancel_event is not None and cancel_event.is_set()
+                    )
+                    if is_cancelled:
+                        if session_dir is not None:
+                            shutil.rmtree(session_dir, ignore_errors=True)
+                        return _HermesRouterOutcome(
+                            final_content=redact_secrets(turn_outcome.final_content),
+                            steps_taken=max(1, total_steps),
+                            stop_reason="cancelled",
+                            total_input_tokens=total_in,
+                            total_output_tokens=total_out,
+                        )
+
+                    if not turn_outcome.completed:
+                        if bridge.stall_halt is not None:
+                            return _HermesRouterOutcome(
+                                final_content=redact_secrets(turn_outcome.final_content),
+                                steps_taken=max(1, total_steps, bridge.tool_calls_executed),
+                                stop_reason=f"stalled:{bridge.stall_halt.reason or 'unknown'}",
+                                total_input_tokens=total_in,
+                                total_output_tokens=total_out,
+                            )
+                        if (
+                            has_native_session
+                            and not rebuilt_after_resume_failure
+                            and session_dir is not None
+                            and not turn_outcome.final_content.strip()
+                        ):
+                            shutil.rmtree(session_dir, ignore_errors=True)
+                            has_native_session = False
+                            rebuilt_after_resume_failure = True
+                            continue
+                        if (
+                            transient_retries < max_transient_retries
+                            and not turn_outcome.final_content.strip()
+                            and _is_transient_stop_reason(turn_outcome.stop_reason)
+                        ):
+                            transient_retries += 1
+                            _sleep_transient_retry(transient_retries)
+                            continue
+                        return _HermesRouterOutcome(
+                            final_content=redact_secrets(turn_outcome.final_content),
+                            steps_taken=max(1, total_steps, bridge.tool_calls_executed),
+                            stop_reason=f"provider_error: {turn_outcome.stop_reason}",
+                            total_input_tokens=total_in,
+                            total_output_tokens=total_out,
+                        )
+
+                    if (
+                        session_dir is not None
+                        and turn_outcome.completed
+                        and turn_outcome.native_session_persisted
+                    ):
+                        _write_hermes_session_meta(
+                            session_dir=session_dir,
+                            thread_id=thread.thread_id,
+                            generation=thread.generation,
+                            driver_name=raw_driver_name,
+                            model=model_name,
+                            pi_provider=pi_provider,
+                            session_id=turn_outcome.session_id or session_id,
+                        )
+
+                    if bridge.stall_halt is not None:
+                        final_stop = f"stalled:{bridge.stall_halt.reason or 'unknown'}"
+                    elif (
+                        bridge.circuit_breaker_tripped
+                        and not turn_outcome.final_content.strip()
+                    ):
+                        final_stop = "safety_circuit_breaker"
+                    else:
+                        final_stop = "completed"
+
+                    return _HermesRouterOutcome(
+                        final_content=redact_secrets(turn_outcome.final_content),
+                        steps_taken=max(1, total_steps, bridge.tool_calls_executed),
+                        stop_reason=final_stop,
+                        total_input_tokens=total_in,
+                        total_output_tokens=total_out,
+                    )
+        finally:
+            if temp_unbound_dir is not None:
+                shutil.rmtree(temp_unbound_dir, ignore_errors=True)
+
     def send_message(
         self,
         message: str,
@@ -3333,6 +3725,8 @@ class HermesService:
         constraints: Sequence[str] = (),
         hillclimb_config: Mapping[str, Any] | None = None,
         run_dispatcher: HermesRunDispatcher | None = None,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[HermesTurnResult, list[HermesDispatchRequest]]:
         """Process one user turn through Hermes and persist both turns in SQLite.
 
@@ -3420,13 +3814,30 @@ class HermesService:
             orchestrator_active=orchestrator is not None,
             include_deprecated=include_deprecated,
         )
-        loop_result = _run_hermes_router_turn(
-            provider=self.provider,
-            toolkit=toolkit,
-            initial_messages=initial_messages,
-            max_steps=self.config.max_steps,
-            temperature=self.config.temperature,
-        )
+        native_driver_info = self._resolve_native_driver()
+        if native_driver_info is not None:
+            native_driver, native_driver_opts = native_driver_info
+            loop_result = self._run_hermes_driver_turn(
+                driver=native_driver,
+                driver_opts=native_driver_opts,
+                toolkit=toolkit,
+                orchestrator=orchestrator,
+                thread=thread,
+                effective_ws_root=effective_ws_root,
+                initial_messages=initial_messages,
+                incremental_user_prompt=clean_message,
+                max_steps=self.config.max_steps,
+                on_handle=on_handle,
+                cancel_event=cancel_event,
+            )
+        else:
+            loop_result = _run_hermes_router_turn(
+                provider=self.provider,
+                toolkit=toolkit,
+                initial_messages=initial_messages,
+                max_steps=self.config.max_steps,
+                temperature=self.config.temperature,
+            )
         reply_text = loop_result.final_content.strip()
         stop_reason = loop_result.stop_reason
         total_in = loop_result.total_input_tokens
@@ -3439,29 +3850,43 @@ class HermesService:
             dispatched_runs=toolkit.dispatched_runs,
         )
         if unverified_claims and not stop_reason.startswith("provider_error"):
+            correction_prompt = (
+                "[UNVERIFIED CLAIM BLOCKED] Your reply asserted side-effect completion "
+                f"({', '.join(unverified_claims)}), but no execution tool "
+                "(spawn_worker / dispatch_run / promote_worker_changes) succeeded in this "
+                "turn. Either call the required tool now (use spawn_worker with "
+                "worker_role='ops' and workspace_isolation='shared' for git commits, "
+                "starting servers, or local diagnostics) or honestly state that the "
+                "action has NOT been executed."
+            )
             correction_messages = [
                 *initial_messages,
                 ChatMessage(role="assistant", content=reply_text),
-                ChatMessage(
-                    role="user",
-                    content=(
-                        "[UNVERIFIED CLAIM BLOCKED] Your reply asserted side-effect completion "
-                        f"({', '.join(unverified_claims)}), but no execution tool "
-                        "(spawn_worker / dispatch_run / promote_worker_changes) succeeded in this "
-                        "turn. Either call the required tool now (use spawn_worker with "
-                        "worker_role='ops' and workspace_isolation='shared' for git commits, "
-                        "starting servers, or local diagnostics) or honestly state that the "
-                        "action has NOT been executed."
-                    ),
-                ),
+                ChatMessage(role="user", content=correction_prompt),
             ]
-            retry_result = _run_hermes_router_turn(
-                provider=self.provider,
-                toolkit=toolkit,
-                initial_messages=correction_messages,
-                max_steps=min(4, self.config.max_steps),
-                temperature=self.config.temperature,
-            )
+            if native_driver_info is not None:
+                native_driver, native_driver_opts = native_driver_info
+                retry_result = self._run_hermes_driver_turn(
+                    driver=native_driver,
+                    driver_opts=native_driver_opts,
+                    toolkit=toolkit,
+                    orchestrator=orchestrator,
+                    thread=thread,
+                    effective_ws_root=effective_ws_root,
+                    initial_messages=correction_messages,
+                    incremental_user_prompt=correction_prompt,
+                    max_steps=min(4, self.config.max_steps),
+                    on_handle=on_handle,
+                    cancel_event=cancel_event,
+                )
+            else:
+                retry_result = _run_hermes_router_turn(
+                    provider=self.provider,
+                    toolkit=toolkit,
+                    initial_messages=correction_messages,
+                    max_steps=min(4, self.config.max_steps),
+                    temperature=self.config.temperature,
+                )
             total_in += retry_result.total_input_tokens
             total_out += retry_result.total_output_tokens
             total_steps += retry_result.steps_taken
@@ -3812,6 +4237,221 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
 def _sleep_transient_retry(attempt: int) -> None:
     """Sleep briefly with bounded linear backoff before a transient provider retry."""
     time.sleep(min(2.0 * attempt, 4.0))
+
+
+_HERMES_CANCELLED_STOP_REASONS: frozenset[str] = frozenset(
+    {"cancelled", "canceled", "user_cancelled", "aborted"}
+)
+_HERMES_SESSION_META_FILE = ".session_meta.json"
+_HERMES_NATIVE_MCP_ADDENDUM = (
+    "## Native CLI + Olympus Hermes MCP Runtime (Mandatory)\n"
+    "- You are running inside a strictly READ-ONLY external CLI session with Olympus Hermes "
+    "control-plane tools mounted via MCP server `olympus_hermes`.\n"
+    "- NEVER attempt to edit, write, or run shell commands directly in the repository; "
+    "all repository mutations and command execution MUST be delegated via MCP tools "
+    "(`spawn_worker`, `dispatch_run`, `promote_worker_changes`, `run_local_fast_checks`, "
+    "`run_independent_verification`).\n"
+    "- Call MCP tools incrementally as you inspect and orchestrate so live progress is "
+    "recorded at every step."
+)
+
+
+def _driver_accepts_on_handle(driver: Any) -> bool:
+    try:
+        sig = inspect.signature(driver.run_turn)
+    except (TypeError, ValueError):
+        return False
+    return "on_handle" in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
+
+
+def _is_transient_stop_reason(stop_reason: str) -> bool:
+    """Return True when a non-completed driver ``stop_reason`` indicates a transient failure."""
+    lowered = (stop_reason or "").strip().lower()
+    if not lowered:
+        return False
+    if (
+        any(marker in lowered for marker in _PERMANENT_PROVIDER_ERROR_MARKERS)
+        or bool(_PERMANENT_HTTP_CODE_RE.search(lowered))
+    ):
+        return False
+    return (
+        any(marker in lowered for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
+        or bool(_TRANSIENT_HTTP_CODE_RE.search(lowered))
+        or bool(_TRANSIENT_EOF_RE.search(lowered))
+        or "timed out" in lowered
+        or "timeout" in lowered
+    )
+
+
+def _sanitize_session_segment(raw: str | None, *, default: str, max_len: int = 64) -> str:
+    cleaned = "".join(
+        ch if ch.isalnum() or ch in ("_", "-") else "_"
+        for ch in str(raw or "").strip().lower()
+    ).strip("_-")
+    return cleaned[:max_len] or default
+
+
+def _resolve_hermes_session_dir(
+    *,
+    olympus_home: Path | None,
+    workspace_root: Path | None,
+    thread_id: str,
+    generation: int,
+    driver_name: str,
+    model: str | None,
+    pi_provider: str | None,
+) -> tuple[Path, str]:
+    """Compute a deterministic session cache directory strictly under ``$OLYMPUS_HOME``."""
+    base_root = resolve_olympus_home(olympus_home) / "hermes_sessions"
+    if workspace_root is not None:
+        resolved_ws = workspace_root.resolve()
+        try:
+            base_root.resolve().relative_to(resolved_ws)
+        except ValueError:
+            pass
+        else:
+            ws_digest = hashlib.sha256(str(resolved_ws).encode("utf-8")).hexdigest()[:12]
+            base_root = Path(tempfile.gettempdir()) / "olympus-hermes-sessions" / ws_digest
+
+    thread_seg = _sanitize_session_segment(thread_id, default="thread", max_len=64)
+    driver_seg = _sanitize_session_segment(driver_name, default="external", max_len=32)
+    model_raw = str(model or "default").strip() or "default"
+    model_seg = _sanitize_session_segment(model_raw, default="default", max_len=40)
+    pi_prov_raw = str(pi_provider or "").strip()
+    key_digest = hashlib.sha256(
+        json.dumps(
+            [thread_id, int(generation), driver_name, pi_prov_raw, model_raw],
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    session_dir = (
+        base_root
+        / thread_seg
+        / f"g{int(generation)}"
+        / driver_seg
+        / f"{model_seg}-{key_digest}"
+    )
+    session_id = f"{thread_seg}-g{int(generation)}-{driver_seg}-{key_digest}"
+    return session_dir, session_id
+
+
+def _session_artifacts_healthy(session_dir: Path, *, driver_name: str) -> bool:
+    """Detect obvious corruption in cached native CLI session files."""
+    if not session_dir.is_dir():
+        return False
+    jsonl_files = sorted(session_dir.rglob("*.jsonl"))
+    for jf in jsonl_files:
+        try:
+            raw = jf.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        non_empty_lines = [line for line in raw.splitlines() if line.strip()]
+        if not non_empty_lines:
+            return False
+        for line in non_empty_lines:
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                return False
+            if not isinstance(parsed, dict):
+                return False
+    if driver_name == "pi" and not jsonl_files:
+        return False
+    sid_file = session_dir / "session_id.txt"
+    if sid_file.exists():
+        try:
+            if not sid_file.read_text(encoding="utf-8").strip():
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _validate_or_reset_hermes_session_dir(
+    *,
+    session_dir: Path,
+    thread_id: str,
+    generation: int,
+    driver_name: str,
+    model: str | None,
+    pi_provider: str | None,
+) -> bool:
+    """Return True if ``session_dir`` is a valid warm cache; wipe and return False otherwise."""
+    meta_file = session_dir / _HERMES_SESSION_META_FILE
+    if not meta_file.is_file():
+        if session_dir.exists():
+            shutil.rmtree(session_dir, ignore_errors=True)
+        return False
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        shutil.rmtree(session_dir, ignore_errors=True)
+        return False
+    expected = {
+        "thread_id": thread_id,
+        "generation": int(generation),
+        "driver_name": driver_name,
+        "model": str(model or "default").strip() or "default",
+        "pi_provider": str(pi_provider or "").strip(),
+    }
+    if (
+        not isinstance(meta, dict)
+        or meta.get("ready") is not True
+        or any(meta.get(k) != v for k, v in expected.items())
+        or not _session_artifacts_healthy(session_dir, driver_name=driver_name)
+    ):
+        shutil.rmtree(session_dir, ignore_errors=True)
+        return False
+    return True
+
+
+def _write_hermes_session_meta(
+    *,
+    session_dir: Path,
+    thread_id: str,
+    generation: int,
+    driver_name: str,
+    model: str | None,
+    pi_provider: str | None,
+    session_id: str | None,
+) -> None:
+    meta = {
+        "ready": True,
+        "thread_id": thread_id,
+        "generation": int(generation),
+        "driver_name": driver_name,
+        "model": str(model or "default").strip() or "default",
+        "pi_provider": str(pi_provider or "").strip(),
+        "session_id": session_id or "",
+    }
+    with contextlib.suppress(OSError):
+        session_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = session_dir / f"{_HERMES_SESSION_META_FILE}.tmp"
+        tmp_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        tmp_path.replace(session_dir / _HERMES_SESSION_META_FILE)
+
+
+def _render_hermes_history_prompt(
+    initial_messages: Sequence[ChatMessage],
+    *,
+    fallback: str,
+) -> str:
+    """Render SQLite-backed conversation history for cold-start or rebuilt CLI sessions."""
+    parts: list[str] = []
+    for msg in initial_messages:
+        if msg.role == "system":
+            continue
+        if msg.role == "user":
+            parts.append(f"[USER]\n{msg.content}")
+        elif msg.role == "assistant":
+            parts.append(f"[ASSISTANT]\n{msg.content}")
+    return "\n\n".join(parts) if parts else fallback
 
 
 _ACTION_HERMES_TOOLS: frozenset[str] = frozenset(

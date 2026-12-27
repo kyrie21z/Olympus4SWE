@@ -1157,6 +1157,11 @@ def _hermes_progress_summary(
     step_suffix = f"（{steps} 步）" if steps > 0 else ""
     raw_err = payload.get("error_message")
     err_reason = _scrub_worker_text(str(raw_err), max_chars=80) if isinstance(raw_err, str) else ""
+    if kind == "hermes.tool_called":
+        tool_name = str(payload.get("tool_name") or "tool").strip() or "tool"
+        ok = payload.get("ok")
+        status_note = "" if ok is not False else "（受阻/失败）"
+        return f"Hermes 调用 {tool_name}{status_note}"
     if kind == "hermes.worker_spawned":
         return f"{label} 运行中"
     if kind == "hermes.worker_completed":
@@ -1208,6 +1213,7 @@ def _build_run_progress(
         "product.verified",
         "post_dag.repro_rechecked", "post_dag.repair_turn_completed",
         "post_dag.repair_applied", "post_dag.repair_rejected",
+        "hermes.tool_called",
         "hermes.worker_spawned", "hermes.worker_completed",
         "hermes.worker_failed", "hermes.worker_timed_out",
         "hermes.worker_cancelled", "hermes.worker_promoted",

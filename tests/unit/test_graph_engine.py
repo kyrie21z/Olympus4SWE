@@ -421,3 +421,89 @@ def test_cli_plan_and_resume_node_enforce_workflow_topology(tmp_path, monkeypatc
     )
     definition = load_workflow("full_sdlc_tdd")
     assert resolve_resume_node(definition, store.get_run(run_id), store=store) == "validate_plan"
+
+
+def test_graph_engine_propagates_explicit_pause_kind_to_observer_events() -> None:
+    """GraphPaused.state_updates['pause_kind'] is emitted on node_paused and graph_paused."""
+    # Single-node wave
+    g_single = Graph(name="single-pause-kind")
+    g_single.add_node(
+        "deliberate_design",
+        lambda _s: (_ for _ in ()).throw(
+            GraphPaused(
+                "deliberate_design",
+                "Deliberation provider timeout",
+                {"route": "blocked", "pause_kind": "blocked"},
+            )
+        ),
+    )
+    g_single.add_edge(START, "deliberate_design")
+    g_single.add_edge("deliberate_design", END)
+
+    seen_single: list[tuple[str, dict[str, object]]] = []
+    result_single = run_graph(
+        g_single,
+        {},
+        observer=lambda ev, payload: seen_single.append((ev, dict(payload))),
+    )
+    assert result_single["_paused_node"] == "deliberate_design"
+    assert result_single["pause_kind"] == "blocked"
+    node_paused_events = [p for ev, p in seen_single if ev == "node_paused"]
+    graph_paused_events = [p for ev, p in seen_single if ev == "graph_paused"]
+    assert node_paused_events == [
+        {
+            "node": "deliberate_design",
+            "reason": "Deliberation provider timeout",
+            "pause_kind": "blocked",
+        }
+    ]
+    assert graph_paused_events == [
+        {
+            "node": "deliberate_design",
+            "reason": "Deliberation provider timeout",
+            "pause_kind": "blocked",
+        }
+    ]
+
+    # Parallel wave
+    g_parallel = Graph(name="parallel-pause-kind")
+    g_parallel.add_node("left", lambda _s: {"left_done": True})
+    g_parallel.add_node(
+        "right",
+        lambda _s: (_ for _ in ()).throw(
+            GraphPaused("right", "Need clarification", {"pause_kind": "clarify"})
+        ),
+    )
+    g_parallel.add_edge(START, "left")
+    g_parallel.add_edge(START, "right")
+    g_parallel.add_edge("left", END)
+    g_parallel.add_edge("right", END)
+
+    seen_parallel: list[tuple[str, dict[str, object]]] = []
+    result_parallel = run_graph(
+        g_parallel,
+        {},
+        observer=lambda ev, payload: seen_parallel.append((ev, dict(payload))),
+    )
+    assert result_parallel["pause_kind"] == "clarify"
+    assert [p for ev, p in seen_parallel if ev == "node_paused"] == [
+        {"node": "right", "reason": "Need clarification", "pause_kind": "clarify"}
+    ]
+    assert [p for ev, p in seen_parallel if ev == "graph_paused"] == [
+        {"node": "right", "reason": "Need clarification", "pause_kind": "clarify"}
+    ]
+
+    # Empty / omitted pause_kind is not injected
+    g_plain = Graph(name="plain-pause")
+    g_plain.add_node(
+        "gate_spec",
+        lambda _s: (_ for _ in ()).throw(
+            GraphPaused("gate_spec", "human_gate", {"pause_kind": "  "})
+        ),
+    )
+    g_plain.add_edge(START, "gate_spec")
+    g_plain.add_edge("gate_spec", END)
+    seen_plain: list[tuple[str, dict[str, object]]] = []
+    run_graph(g_plain, {}, observer=lambda ev, payload: seen_plain.append((ev, dict(payload))))
+    assert "pause_kind" not in [p for ev, p in seen_plain if ev == "node_paused"][0]
+    assert "pause_kind" not in [p for ev, p in seen_plain if ev == "graph_paused"][0]

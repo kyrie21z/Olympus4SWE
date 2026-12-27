@@ -207,6 +207,14 @@ def _normalize_targets(targets: Iterable[str]) -> list[str]:
     return ordered
 
 
+def _pause_event_payload(node_name: str, paused: GraphPaused) -> dict[str, Any]:
+    payload: dict[str, Any] = {"node": node_name, "reason": paused.reason}
+    raw_kind = paused.state_updates.get("pause_kind")
+    if isinstance(raw_kind, str) and raw_kind.strip():
+        payload["pause_kind"] = raw_kind.strip()
+    return payload
+
+
 def _run_wave(
     graph: Graph,
     wave: list[str],
@@ -221,7 +229,7 @@ def _run_wave(
         try:
             update = node.fn(dict(state))
         except GraphPaused as paused:
-            _notify(observer, "node_paused", {"node": name, "reason": paused.reason})
+            _notify(observer, "node_paused", _pause_event_payload(name, paused))
             return {}, paused, {}
         except BaseException as exc:  # noqa: BLE001 - routed or re-raised by the caller
             return {}, None, {name: exc}
@@ -249,7 +257,7 @@ def _run_wave(
 
     for name, failure in errors.items():
         if isinstance(failure, GraphPaused):
-            _notify(observer, "node_paused", {"node": name, "reason": failure.reason})
+            _notify(observer, "node_paused", _pause_event_payload(name, failure))
             return {}, failure, {}
 
     written: dict[str, list[str]] = {}
@@ -334,7 +342,7 @@ def run_graph(
             _notify(
                 observer,
                 "graph_paused",
-                {"node": paused.node_name, "reason": paused.reason},
+                _pause_event_payload(paused.node_name, paused),
             )
             return working
 

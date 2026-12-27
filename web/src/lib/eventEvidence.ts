@@ -1,6 +1,13 @@
 import type { RunEvent } from "../api/types";
 import { publicActor, publicEvidenceSummary, publicId } from "./evidenceId";
-import { extractPauseEventDetail, isPauseOrErrorEvent } from "./pauseDetails";
+import {
+  extractPauseEventDetail,
+  isClarifyPauseEvent,
+  isPauseOrErrorEvent,
+  nextCraftQuestionsState,
+  publicPauseDetail,
+  type PauseClassificationContext,
+} from "./pauseDetails";
 import { classifyMilestone } from "./replayMilestones";
 import { positiveAttempt } from "./taskIncidents";
 import { toolCompletion } from "./toolUsage";
@@ -28,7 +35,7 @@ function hermesEventSummary(type: string | undefined, p: Record<string, unknown>
     type === "hermes.worker_failed" ||
     type === "hermes.worker_timed_out"
   ) {
-    const err = publicEvidenceSummary(p.error_message);
+    const err = publicPauseDetail(p.error_message, 180);
     if (err) parts.push(err);
   }
   return parts.length ? parts.join(" · ") : undefined;
@@ -53,26 +60,33 @@ const routine = new Map([
 ]);
 
 /** Project a public record once. Search, display and copy all use this same allowlist. */
-export function eventEvidence(event: RunEvent) {
+export function eventEvidence(event: RunEvent, context?: PauseClassificationContext) {
   const p = event.payload ?? {};
   const type = publicId(event.event_type) ? event.event_type : undefined;
-  const milestone = classifyMilestone(event);
+  const milestone = classifyMilestone(event, context);
   const phase = type ? phases.get(type) : undefined;
   const date = event.created_at ? Date.parse(event.created_at) : NaN;
   const tool = toolCompletion(event);
   const pauseDetail = isPauseOrErrorEvent(event) ? extractPauseEventDetail(event) : undefined;
+  const effectivePauseDetail = pauseDetail
+    ? {
+        ...pauseDetail,
+        pauseKind:
+          pauseDetail.pauseKind ?? (isClarifyPauseEvent(event, context) ? "clarify" : undefined),
+      }
+    : undefined;
   const summary = type === "agent.swimlane"
     ? publicEvidenceSummary(p.summary)
-    : hermesEventSummary(type, p) ?? (pauseDetail ? pauseOrErrorSummary(pauseDetail) : undefined);
+    : hermesEventSummary(type, p) ?? (effectivePauseDetail ? pauseOrErrorSummary(effectivePauseDetail) : undefined);
   const record = {
     event_seq: event.event_seq,
     event_type: type,
     stage: publicId(event.stage) ? event.stage : undefined,
     actor: publicActor(event.actor),
     task_id: publicId(p.task_id) ? p.task_id : (publicId(p.worker_id) ? p.worker_id : undefined),
-    node: pauseDetail?.node,
-    pause_kind: pauseDetail?.pauseKind,
-    reason: pauseDetail?.reason,
+    node: effectivePauseDetail?.node,
+    pause_kind: effectivePauseDetail?.pauseKind,
+    reason: effectivePauseDetail?.reason,
     created_at: Number.isFinite(date) ? new Date(date).toISOString() : undefined,
     attempt: positiveAttempt(type === "agent.swimlane" ? p.attempts : p.attempt),
     lease_generation: positiveAttempt(p.lease_generation),
@@ -88,4 +102,13 @@ export function eventEvidence(event: RunEvent) {
   };
   return { record, keyEvent: Boolean(milestone || phase), category: milestone?.[0],
     label: milestone?.[1] ?? phase ?? (type ? routine.get(type) : undefined) };
+}
+
+/** Stateful chronological projector preserving legacy craft clarification context. */
+export function createEventEvidenceProjector() {
+  let pendingCraftQuestions = false;
+  return (event: RunEvent) => {
+    pendingCraftQuestions = nextCraftQuestionsState(pendingCraftQuestions, event);
+    return eventEvidence(event, { hasCraftQuestions: pendingCraftQuestions });
+  };
 }

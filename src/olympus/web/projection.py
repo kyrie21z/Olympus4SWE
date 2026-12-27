@@ -257,9 +257,11 @@ def _extract_active_pause(
 
     explicit_matches: list[tuple[int, RunEvent]] = []
     status_matches: list[tuple[int, RunEvent]] = []
+    hit_boundary = False
     for idx in range(len(events) - 1, -1, -1):
         ev = events[idx]
         if ev.event_type in _PAUSE_BOUNDARY_EVENTS:
+            hit_boundary = True
             break
         if ev.event_type == "graph.started" and (explicit_matches or status_matches):
             break
@@ -282,8 +284,15 @@ def _extract_active_pause(
             status_matches.append((idx, ev))
 
     ordered_matches = explicit_matches + status_matches
+    saw_graph_pause = any(
+        ev.event_type in ("graph.paused", "graph.node_paused") for _, ev in explicit_matches
+    )
     wf_paused = workflow_view.get("paused")
-    wf_paused_map = wf_paused if isinstance(wf_paused, Mapping) else None
+    wf_paused_map = (
+        wf_paused
+        if isinstance(wf_paused, Mapping) and not (hit_boundary and not saw_graph_pause)
+        else None
+    )
 
     if not ordered_matches and wf_paused_map is None:
         return None
@@ -362,6 +371,28 @@ def _extract_active_pause(
     return pause_entry
 
 
+def _clear_stale_paused_nodes(
+    workflow_view: dict[str, Any],
+    *,
+    keep_node: str | None = None,
+    replacement_status: str = "pending",
+) -> None:
+    node_statuses = workflow_view.get("node_statuses")
+    if isinstance(node_statuses, dict):
+        for name, status in list(node_statuses.items()):
+            if status == "paused" and name != keep_node:
+                node_statuses[name] = replacement_status
+    nodes = workflow_view.get("nodes")
+    if isinstance(nodes, list):
+        for entry in nodes:
+            if (
+                isinstance(entry, dict)
+                and entry.get("status") == "paused"
+                and entry.get("name") != keep_node
+            ):
+                entry["status"] = replacement_status
+
+
 def _build_failure_summary(
     events: Sequence[RunEvent],
     active_pause: Mapping[str, Any] | None,
@@ -369,6 +400,7 @@ def _build_failure_summary(
     failure_count = 0
     human_intervention_count = 0
     last_blocked_node_pause: tuple[str | None, str | None] | None = None
+    last_intervention_node_pause: tuple[str, str | None, str | None] | None = None
 
     for idx, ev in enumerate(events):
         et = ev.event_type
@@ -390,6 +422,7 @@ def _build_failure_summary(
         ):
             failure_count += 1
             last_blocked_node_pause = None
+            last_intervention_node_pause = None
             continue
         if et == "agent.swimlane" and p.get("status") in ("blocked", "failed"):
             failure_count += 1
@@ -421,6 +454,7 @@ def _build_failure_summary(
         ):
             human_intervention_count += 1
             last_blocked_node_pause = None
+            last_intervention_node_pause = None
             continue
         if _is_explicit_pause_event(ev):
             node = _extract_pause_node(p)
@@ -444,7 +478,16 @@ def _build_failure_summary(
             )
             if kind in _NON_ERROR_PAUSE_KINDS:
                 if kind in ("clarify", "manual_pause"):
-                    human_intervention_count += 1
+                    intervention_pair = (kind, node, reason)
+                    if et == "graph.paused" and last_intervention_node_pause == intervention_pair:
+                        last_intervention_node_pause = None
+                    else:
+                        human_intervention_count += 1
+                        last_intervention_node_pause = (
+                            intervention_pair if et == "graph.node_paused" else None
+                        )
+                else:
+                    last_intervention_node_pause = None
                 last_blocked_node_pause = None
             else:
                 pair = (node, reason)
@@ -454,9 +497,11 @@ def _build_failure_summary(
                 else:
                     failure_count += 1
                     last_blocked_node_pause = pair if et == "graph.node_paused" else None
+                last_intervention_node_pause = None
             continue
         if et in _PAUSE_BOUNDARY_EVENTS:
             last_blocked_node_pause = None
+            last_intervention_node_pause = None
 
     active_blocked = _is_error_pause(active_pause)
     if active_blocked:
@@ -2845,6 +2890,9 @@ def build_run_projection(
         design_approved=design_approved,
         plan_approved=plan_approved,
     )
+    raw_last_error = workflow_view.get("last_error")
+    if isinstance(raw_last_error, str) and raw_last_error.strip():
+        workflow_view["last_error"] = redact_secrets(raw_last_error.strip())
     active_pause = _extract_active_pause(
         snap,
         events,
@@ -2852,21 +2900,64 @@ def build_run_projection(
         spec=spec,
         spec_approved=spec_approved,
     )
-    if active_pause is not None and (
-        workflow_view.get("paused") is not None
-        or active_pause.get("node") is not None
-        or active_pause.get("reason") is not None
+    if active_pause is None or (
+        active_pause.get("node") is None and active_pause.get("reason") is None
     ):
-        workflow_view["paused"] = dict(active_pause)
-        paused_node_name = active_pause.get("node")
+        preserve_legacy_paused = False
         if (
-            isinstance(paused_node_name, str)
-            and paused_node_name in workflow_view.get("node_statuses", {})
-            and workflow_view["node_statuses"][paused_node_name] != "paused"
+            active_pause is None
+            and snap["status"]
+            not in (
+                RunStatus.RUNNING,
+                RunStatus.COMPLETED,
+                RunStatus.FAILED,
+                RunStatus.CANCELLED,
+                RunStatus.AWAITING_HUMAN,
+                RunStatus.PAUSED,
+            )
+            and isinstance(workflow_view.get("paused"), Mapping)
         ):
-            workflow_view["node_statuses"][paused_node_name] = "paused"
+            for ev in reversed(events):
+                if ev.event_type in _PAUSE_BOUNDARY_EVENTS:
+                    break
+                if ev.event_type in ("graph.paused", "graph.node_paused"):
+                    preserve_legacy_paused = True
+                    break
+        if preserve_legacy_paused:
+            wf_paused_copy = dict(workflow_view["paused"])
+            raw_wf_reason = wf_paused_copy.get("reason")
+            if isinstance(raw_wf_reason, str) and raw_wf_reason.strip():
+                wf_paused_copy["reason"] = redact_secrets(raw_wf_reason.strip())
+            workflow_view["paused"] = wf_paused_copy
+        else:
+            workflow_view["paused"] = None
+            fallback_status = {
+                RunStatus.RUNNING: "running",
+                RunStatus.COMPLETED: "completed",
+                RunStatus.FAILED: "failed",
+            }.get(snap["status"], "pending")
+            _clear_stale_paused_nodes(workflow_view, replacement_status=fallback_status)
+    else:
+        paused_node_name = active_pause.get("node")
+        keep_node = (
+            paused_node_name
+            if isinstance(paused_node_name, str) and paused_node_name
+            else None
+        )
+        _clear_stale_paused_nodes(
+            workflow_view,
+            keep_node=keep_node,
+            replacement_status="pending",
+        )
+        workflow_view["paused"] = dict(active_pause)
+        if (
+            keep_node is not None
+            and keep_node in workflow_view.get("node_statuses", {})
+            and workflow_view["node_statuses"][keep_node] != "paused"
+        ):
+            workflow_view["node_statuses"][keep_node] = "paused"
             for entry in workflow_view.get("nodes", []):
-                if isinstance(entry, dict) and entry.get("name") == paused_node_name:
+                if isinstance(entry, dict) and entry.get("name") == keep_node:
                     entry["status"] = "paused"
     failure_summary = _build_failure_summary(events, active_pause)
     blueprint_completed = is_blueprint_completed(
@@ -2906,7 +2997,8 @@ def build_run_projection(
         for event in reversed(events):
             if event.event_type == "spec.resynthesis_failed":
                 if event.payload.get("spec_id") in (None, "", spec.spec_id):
-                    resynthesis_error = str(event.payload.get("error") or "").strip() or None
+                    raw_resynth_err = str(event.payload.get("error") or "").strip()
+                    resynthesis_error = redact_secrets(raw_resynth_err) if raw_resynth_err else None
                     break
                 continue
             if event.event_type in ("spec.resynthesized", "spec.saved") and (
@@ -3296,7 +3388,9 @@ def build_run_projection(
                 "detail": "；".join(deduped_pieces),
                 "actions": ["retry_workflow"],
             }
-        elif compute_dispatchable_tasks(plan, max_concurrent=1):
+        elif compute_dispatchable_tasks(plan, max_concurrent=1) and not _is_error_pause(
+            active_pause
+        ):
             hitl_banner = {
                 "kind": "ready_to_resume",
                 "tone": "info",
@@ -3305,8 +3399,9 @@ def build_run_projection(
                 "detail": "点击「从断点重试」即可继续调度剩余就绪任务。",
                 "actions": ["retry_workflow"],
             }
-    elif (
-        snap["status"] == RunStatus.AWAITING_HUMAN
+    if (
+        hitl_banner is None
+        and snap["status"] == RunStatus.AWAITING_HUMAN
         and not stage2_running
         and _is_error_pause(active_pause)
         and active_pause is not None

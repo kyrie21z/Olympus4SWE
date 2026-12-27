@@ -656,6 +656,13 @@ class RunSupervisor:
                 if paused_node:
                     if latest["status"] in (RunStatus.PAUSED, RunStatus.CANCELLED):
                         break
+                    pause_detail: dict[str, Any] = {
+                        "paused_node": paused_node,
+                        "pause_reason": result.get("_pause_reason"),
+                    }
+                    raw_pause_kind = result.get("pause_kind")
+                    if isinstance(raw_pause_kind, str) and raw_pause_kind.strip():
+                        pause_detail["pause_kind"] = raw_pause_kind.strip()
                     try:
                         self.store.set_run_status(
                             run_id,
@@ -663,10 +670,7 @@ class RunSupervisor:
                             expected_revision=int(latest["state_revision"]),
                             actor="supervisor",
                             stage="graph",
-                            detail={
-                                "paused_node": paused_node,
-                                "pause_reason": result.get("_pause_reason"),
-                            },
+                            detail=pause_detail,
                         )
                         break
                     except ConcurrencyConflictError:

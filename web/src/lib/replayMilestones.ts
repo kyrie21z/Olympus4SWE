@@ -4,6 +4,9 @@ import {
   extractPauseEventDetail,
   isBlockedPauseEvent,
   isClarifyPauseEvent,
+  isManualPauseEvent,
+  nextCraftQuestionsState,
+  type PauseClassificationContext,
 } from "./pauseDetails";
 import { positiveAttempt, taskFailureLabel } from "./taskIncidents";
 
@@ -24,17 +27,23 @@ const PAUSE_RESET_EVENTS = new Set([
   "craft.recovery_reset",
 ]);
 
-export function classifyMilestone(event: RunEvent): [MilestoneCategory, string] | undefined {
+export function classifyMilestone(
+  event: RunEvent,
+  context?: PauseClassificationContext,
+): [MilestoneCategory, string] | undefined {
   const p = event.payload ?? {};
   const failure = taskFailureLabel(event);
   if (failure) return ["故障", failure];
-  if (isBlockedPauseEvent(event)) {
+  if (isBlockedPauseEvent(event, context)) {
     if (event.event_type === "graph.node_paused") return ["故障", "节点执行受阻暂停"];
     if (event.event_type === "run.paused") return ["故障", "运行异常暂停"];
     return ["故障", "工作流受阻暂停"];
   }
-  if (isClarifyPauseEvent(event)) {
+  if (isClarifyPauseEvent(event, context)) {
     return ["人工干预", "等待人工澄清"];
+  }
+  if (isManualPauseEvent(event, context)) {
+    return ["人工干预", "运行已暂停"];
   }
   switch (event.event_type) {
     case "approval.recorded":
@@ -97,16 +106,22 @@ export function indexMilestones(events: RunEvent[]) {
   const stops: Milestone[] = [];
   const groups = new Map(milestoneCategories.map(category => [category, [] as Milestone[]]));
   let lastBlockedNodePause: { node?: string; reason?: string } | null = null;
+  let lastInterventionNodePause: { kind: string; node?: string; reason?: string } | null = null;
+  let pendingCraftQuestions = false;
   for (const event of events) {
     if (PAUSE_RESET_EVENTS.has(event.event_type)) {
       lastBlockedNodePause = null;
+      lastInterventionNodePause = null;
     }
-    const classified = classifyMilestone(event);
+    pendingCraftQuestions = nextCraftQuestionsState(pendingCraftQuestions, event);
+    const context: PauseClassificationContext = { hasCraftQuestions: pendingCraftQuestions };
+    const classified = classifyMilestone(event, context);
     if (!classified) continue;
     let [category, label] = classified;
     const p = event.payload ?? {};
-    if (isBlockedPauseEvent(event)) {
+    if (isBlockedPauseEvent(event, context)) {
       const detail = extractPauseEventDetail(event);
+      lastInterventionNodePause = null;
       if (
         event.event_type === "graph.paused" &&
         lastBlockedNodePause &&
@@ -121,6 +136,27 @@ export function indexMilestones(events: RunEvent[]) {
       } else {
         lastBlockedNodePause = null;
       }
+    } else if (isClarifyPauseEvent(event, context) || isManualPauseEvent(event, context)) {
+      const detail = extractPauseEventDetail(event);
+      const kind = isClarifyPauseEvent(event, context) ? "clarify" : "manual_pause";
+      lastBlockedNodePause = null;
+      if (
+        event.event_type === "graph.paused" &&
+        lastInterventionNodePause &&
+        lastInterventionNodePause.kind === kind &&
+        lastInterventionNodePause.node === detail.node &&
+        lastInterventionNodePause.reason === detail.reason
+      ) {
+        lastInterventionNodePause = null;
+        continue;
+      }
+      lastInterventionNodePause =
+        event.event_type === "graph.node_paused"
+          ? { kind, node: detail.node, reason: detail.reason }
+          : null;
+    } else {
+      lastBlockedNodePause = null;
+      lastInterventionNodePause = null;
     }
     const target = event.event_type === "approval.recorded"
       ? (publicId(p.target_id) ? p.target_id : p.target)

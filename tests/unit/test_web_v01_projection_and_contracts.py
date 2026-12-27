@@ -1169,3 +1169,392 @@ def test_pstack_craft_node_paused_only_and_clarify_pause_classification(
     assert err_paused_proj["hitl_banner"]["tone"] == "warn"
     assert err_paused_proj["hitl_banner"]["detail"] == "Sandbox worktree creation failed"
     assert err_paused_proj["failure_summary"]["active_pause_blocked"] is True
+
+
+def test_resumed_pause_clears_stale_workflow_paused_and_blocks_cross_boundary_leak(
+    tmp_path: Path,
+) -> None:
+    """PR #580 P1 #1: resume clears workflow.paused + secret; later manual pause stays clean."""
+    store = RunStore(tmp_path / "runs.db")
+    run_id = store.create_run(
+        run_id="run-hillclimb-resume-boundary",
+        title="Hillclimb resume boundary",
+        workflow_name="pstack_hillclimb",
+    )
+    leaked_secret = "sk-secret-hillclimb-9876543210abcdef"
+    reason = f"Eval harness failed with key {leaked_secret}"
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.node_started",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "kind": "hillclimb_loop"},
+    )
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.node_paused",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "reason": reason, "pause_kind": "blocked"},
+    )
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.paused",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "reason": reason, "pause_kind": "blocked"},
+    )
+    store.set_run_status(
+        run_id,
+        RunStatus.AWAITING_HUMAN,
+        actor="supervisor",
+        stage="graph",
+        detail={"paused_node": "hillclimb", "pause_reason": reason, "pause_kind": "blocked"},
+    )
+
+    # 1. Resuming to RUNNING clears workflow.paused, stale paused node status, and any secret.
+    store.append_event(
+        run_id=run_id,
+        stage="web",
+        event_type="run.resumed",
+        actor="human:operator",
+        payload={"status": "running"},
+    )
+    store.set_run_status(run_id, RunStatus.RUNNING, actor="human:operator", stage="web")
+
+    resumed_proj = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(resumed_proj)
+    assert resumed_proj["active_pause"] is None
+    assert resumed_proj["workflow"]["paused"] is None
+    assert resumed_proj["workflow"]["node_statuses"]["hillclimb"] != "paused"
+    assert all(n["status"] != "paused" for n in resumed_proj["workflow"]["nodes"])
+    assert leaked_secret not in str(resumed_proj["workflow"])
+
+    # 2. A subsequent plain manual run.paused must NOT resurrect pre-resume hillclimb error.
+    store.append_event(
+        run_id=run_id,
+        stage="web",
+        event_type="run.paused",
+        actor="human:operator",
+        payload={"status": "paused"},
+    )
+    store.set_run_status(run_id, RunStatus.PAUSED, actor="human:operator", stage="web")
+
+    manual_proj = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(manual_proj)
+    assert manual_proj["active_pause"] is not None
+    assert manual_proj["active_pause"]["pause_kind"] == "manual_pause"
+    assert manual_proj["active_pause"]["node"] is None
+    assert manual_proj["active_pause"]["reason"] is None
+    assert manual_proj["workflow"]["paused"] is None
+    assert manual_proj["workflow"]["node_statuses"]["hillclimb"] != "paused"
+    assert manual_proj["hitl_banner"]["kind"] == "run_paused"
+    assert manual_proj["hitl_banner"]["tone"] == "info"
+    assert manual_proj["failure_summary"]["active_pause_blocked"] is False
+    assert leaked_secret not in str(manual_proj["workflow"])
+    assert leaked_secret not in str(manual_proj["active_pause"])
+    assert leaked_secret not in str(manual_proj["hitl_banner"])
+
+
+def test_pause_kind_deliberate_design_clarify_dedup_and_post_plan_banner_precedence(
+    tmp_path: Path,
+) -> None:
+    """PR #580 P1 #2: explicit pause_kind, clarify pair dedup, and post-plan stage_paused."""
+    store = RunStore(tmp_path / "runs.db")
+
+    # 1. deliberate_design with explicit pause_kind='blocked' classifies as blocked, not direction.
+    delib_id = store.create_run(
+        run_id="run-delib-blocked",
+        title="Deliberation blocked",
+        workflow_name="full_sdlc_tdd",
+    )
+    store.append_event(
+        run_id=delib_id,
+        stage="graph",
+        event_type="graph.node_paused",
+        actor="workflow_engine",
+        payload={
+            "node": "deliberate_design",
+            "reason": "Deliberation provider failed with HTTP 503",
+            "pause_kind": "blocked",
+        },
+    )
+    store.append_event(
+        run_id=delib_id,
+        stage="graph",
+        event_type="graph.paused",
+        actor="workflow_engine",
+        payload={
+            "node": "deliberate_design",
+            "reason": "Deliberation provider failed with HTTP 503",
+            "pause_kind": "blocked",
+        },
+    )
+    store.set_run_status(
+        delib_id,
+        RunStatus.AWAITING_HUMAN,
+        actor="supervisor",
+        stage="graph",
+        detail={
+            "paused_node": "deliberate_design",
+            "pause_reason": "Deliberation provider failed with HTTP 503",
+            "pause_kind": "blocked",
+        },
+    )
+
+    delib_proj = build_run_projection(store, tmp_path, delib_id)
+    RunProjection.model_validate(delib_proj)
+    assert delib_proj["active_pause"] is not None
+    assert delib_proj["active_pause"]["pause_kind"] == "blocked"
+    assert delib_proj["hitl_banner"] is not None
+    assert delib_proj["hitl_banner"]["kind"] == "stage_paused"
+    assert delib_proj["failure_summary"] == {
+        "failure_count": 1,
+        "human_intervention_count": 1,
+        "active_pause_blocked": True,
+    }
+
+    # 2. explore clarify pause emitting both graph.node_paused + graph.paused counts as 1, not 2.
+    clarify_pair_id = store.create_run(
+        run_id="run-craft-clarify-pair",
+        title="Clarify pair dedup",
+        workflow_name="pstack_craft",
+    )
+    store.append_event(
+        run_id=clarify_pair_id,
+        stage="craft",
+        event_type="craft.evidence_recorded",
+        actor="prometheus",
+        payload={"unresolved_questions": ["Should empty input return 0?"]},
+    )
+    store.append_event(
+        run_id=clarify_pair_id,
+        stage="graph",
+        event_type="graph.node_paused",
+        actor="workflow_engine",
+        payload={
+            "node": "explore",
+            "reason": "Should empty input return 0?",
+            "pause_kind": "clarify",
+        },
+    )
+    store.append_event(
+        run_id=clarify_pair_id,
+        stage="graph",
+        event_type="graph.paused",
+        actor="workflow_engine",
+        payload={
+            "node": "explore",
+            "reason": "Should empty input return 0?",
+            "pause_kind": "clarify",
+        },
+    )
+    store.set_run_status(
+        clarify_pair_id, RunStatus.AWAITING_HUMAN, actor="supervisor", stage="graph"
+    )
+    clarify_pair_proj = build_run_projection(store, tmp_path, clarify_pair_id)
+    RunProjection.model_validate(clarify_pair_proj)
+    assert clarify_pair_proj["failure_summary"] == {
+        "failure_count": 0,
+        "human_intervention_count": 1,
+        "active_pause_blocked": False,
+    }
+
+    # 3. plan_approved=True + execute blocked pause surfaces stage_paused (not swallowed by elif).
+    exec_id = store.create_run(
+        run_id="run-post-plan-blocked",
+        title="Post-plan execute blocked",
+        workflow_name="full_sdlc_tdd",
+    )
+    spec = GoalSpec(
+        spec_id="spec-post-plan",
+        goal="Implement feature X",
+        requirements=[
+            RequirementItem(
+                id="R1",
+                description="Feature X works",
+                acceptance_criteria=["pytest passes"],
+            )
+        ],
+    )
+    store.save_spec(exec_id, spec)
+    store.record_approval(
+        ApprovalRecord(
+            run_id=exec_id,
+            target=ApprovalTarget.GOAL_SPEC,
+            target_id=spec.spec_id,
+            target_hash=spec.content_hash,
+            approver="human",
+            decision=ApprovalDecision.APPROVED,
+        )
+    )
+    plan = TaskPlan(
+        plan_id="plan-post-plan",
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+        tasks=[
+            TaskNode(
+                task_id="T1",
+                title="Implement X",
+                objective="Write X",
+                requirement_refs=["R1"],
+                write_scope=["src/x.py"],
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id="C1",
+                        kind="command",
+                        description="Run pytest",
+                        command="pytest -q",
+                    )
+                ],
+            )
+        ],
+    )
+    store.save_plan(exec_id, plan)
+    store.record_approval(
+        ApprovalRecord(
+            run_id=exec_id,
+            target=ApprovalTarget.TASK_PLAN,
+            target_id=plan.plan_id,
+            target_hash=plan.content_hash,
+            approver="human",
+            decision=ApprovalDecision.APPROVED,
+        )
+    )
+    store.append_event(
+        run_id=exec_id,
+        stage="graph",
+        event_type="graph.node_paused",
+        actor="workflow_engine",
+        payload={
+            "node": "execute",
+            "reason": "Worktree checkout dirty in repo root",
+            "pause_kind": "blocked",
+        },
+    )
+    store.append_event(
+        run_id=exec_id,
+        stage="graph",
+        event_type="graph.paused",
+        actor="workflow_engine",
+        payload={
+            "node": "execute",
+            "reason": "Worktree checkout dirty in repo root",
+            "pause_kind": "blocked",
+        },
+    )
+    store.set_run_status(
+        exec_id,
+        RunStatus.AWAITING_HUMAN,
+        actor="supervisor",
+        stage="graph",
+        detail={
+            "paused_node": "execute",
+            "pause_reason": "Worktree checkout dirty in repo root",
+            "pause_kind": "blocked",
+        },
+    )
+    exec_proj = build_run_projection(store, tmp_path, exec_id)
+    RunProjection.model_validate(exec_proj)
+    assert exec_proj["plan_approved"] is True
+    assert exec_proj["hitl_banner"] is not None
+    assert exec_proj["hitl_banner"]["kind"] == "stage_paused"
+    assert exec_proj["hitl_banner"]["failed_node"] == "execute"
+    assert exec_proj["hitl_banner"]["detail"] == "Worktree checkout dirty in repo root"
+
+
+def test_projection_redacts_resynthesis_error_and_workflow_last_error(
+    tmp_path: Path,
+) -> None:
+    """PR #580 P1 #3: resynthesis_error and workflow.last_error never leak raw secrets."""
+    store = RunStore(tmp_path / "runs.db")
+    jwt_secret = (
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    )
+    pem_secret = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEowIBAAKCAQEA1234567890\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    google_key = "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGtQe"
+
+    # 1. resynthesis_error redaction
+    resynth_id = store.create_run(
+        run_id="run-resynth-secret",
+        title="Resynth secret redaction",
+        workflow_name="full_sdlc_tdd",
+    )
+    spec = GoalSpec(
+        spec_id="spec-resynth-secret",
+        goal="Build API",
+        requirements=[
+            RequirementItem(id="R1", description="Expose endpoint", acceptance_criteria=["200 OK"])
+        ],
+    )
+    store.save_spec(resynth_id, spec)
+    store.append_event(
+        run_id=resynth_id,
+        stage="align",
+        event_type="spec.clarification_note_added",
+        actor="human",
+        payload={"spec_id": spec.spec_id, "feedback": "Use strict auth"},
+    )
+    store.append_event(
+        run_id=resynth_id,
+        stage="align",
+        event_type="spec.resynthesis_failed",
+        actor="supervisor",
+        payload={
+            "spec_id": spec.spec_id,
+            "error": (
+                f"Provider failed: postgres://admin:supersecret99@db.local/app "
+                f"dsn=mysql://root:pass1234@host/db jwt={jwt_secret} key={google_key}"
+            ),
+        },
+    )
+    resynth_proj = build_run_projection(store, tmp_path, resynth_id)
+    RunProjection.model_validate(resynth_proj)
+    resynth_err = resynth_proj["resynthesis_error"] or ""
+    assert "supersecret99" not in resynth_err
+    assert "pass1234" not in resynth_err
+    assert jwt_secret not in resynth_err
+    assert google_key not in resynth_err
+    assert "[REDACTED:" in resynth_err
+
+    # 2. workflow_view["last_error"] and run_failed banner redaction
+    failed_id = store.create_run(
+        run_id="run-failed-secret",
+        title="Failed secret redaction",
+        workflow_name="pstack_hillclimb",
+    )
+    store.append_event(
+        run_id=failed_id,
+        stage="graph",
+        event_type="graph.node_started",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "kind": "hillclimb_loop"},
+    )
+    store.append_event(
+        run_id=failed_id,
+        stage="graph",
+        event_type="graph.failed",
+        actor="workflow_engine",
+        payload={
+            "node": "hillclimb",
+            "error": (
+                f"Crash loading key {pem_secret} with passwd=hunter299 "
+                f"cookie=session_abc123456789"
+            ),
+        },
+    )
+    store.set_run_status(failed_id, RunStatus.FAILED, actor="supervisor", stage="graph")
+    failed_proj = build_run_projection(store, tmp_path, failed_id)
+    RunProjection.model_validate(failed_proj)
+    last_error = failed_proj["workflow"]["last_error"] or ""
+    banner_detail = (failed_proj["hitl_banner"] or {}).get("detail") or ""
+    for text in (last_error, banner_detail):
+        assert "MIIEowIBAAKCAQEA1234567890" not in text
+        assert "hunter299" not in text
+        assert "session_abc123456789" not in text
+        assert "[REDACTED" in text

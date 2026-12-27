@@ -1,6 +1,11 @@
 import type { RunEvent } from "../api/types";
 import { publicEvidenceSummary, publicId } from "./evidenceId";
-import { extractPauseEventDetail, isBlockedPauseEvent } from "./pauseDetails";
+import {
+  extractPauseEventDetail,
+  isBlockedPauseEvent,
+  nextCraftQuestionsState,
+  type PauseClassificationContext,
+} from "./pauseDetails";
 
 type Note = { seq: number; actor: string; label: string };
 export type AttemptRef = { number: number; seq: number };
@@ -31,8 +36,11 @@ export function taskFailureLabel(event: RunEvent) {
   }
 }
 
-function stageIncidentLabel(event: RunEvent): string | undefined {
-  if (isBlockedPauseEvent(event)) {
+function stageIncidentLabel(
+  event: RunEvent,
+  context?: PauseClassificationContext,
+): string | undefined {
+  if (isBlockedPauseEvent(event, context)) {
     if (event.event_type === "graph.node_paused") return "节点执行受阻暂停";
     if (event.event_type === "run.paused") return "运行异常暂停";
     return "工作流受阻暂停";
@@ -53,14 +61,18 @@ export function indexIncidents(events: RunEvent[]) {
   }
   const attempts = new Map<string, number>();
   const activeStageIds = new Set<string>();
+  let pendingCraftQuestions = false;
   for (const event of events) {
+    pendingCraftQuestions = nextCraftQuestionsState(pendingCraftQuestions, event);
     const p = event.payload ?? {};
     const kind = event.event_type;
     const seq = event.event_seq;
     const actor = event.actor;
     const id = p.task_id;
     if (typeof id !== "string" || !id) {
-      const stageFailure = stageIncidentLabel(event);
+      const stageFailure = stageIncidentLabel(event, {
+        hasCraftQuestions: pendingCraftQuestions,
+      });
       if (stageFailure) {
         const detail = extractPauseEventDetail(event);
         const stageId = detail.node ?? detail.stage ?? "workflow";

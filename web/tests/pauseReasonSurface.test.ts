@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import type { RunEvent, RunProjection } from "../src/api/types.ts";
 import {
@@ -10,6 +13,28 @@ import {
   pauseKindDisplayKey,
   publicPauseDetail,
 } from "../src/lib/pauseDetails.ts";
+
+// Allow Node's native TS loader to resolve Vite-style extensionless relative imports inside src/lib/.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    try {
+      return nextResolve(specifier, context);
+    } catch (err) {
+      if (specifier.startsWith(".") && !specifier.endsWith(".ts") && context.parentURL) {
+        const candidate = `${specifier}.ts`;
+        const candidateUrl = new URL(candidate, context.parentURL);
+        if (existsSync(fileURLToPath(candidateUrl))) {
+          return nextResolve(candidate, context);
+        }
+      }
+      throw err;
+    }
+  },
+});
+
+const { createEventEvidenceProjector, eventEvidence } = await import("../src/lib/eventEvidence.ts");
+const { indexMilestones } = await import("../src/lib/replayMilestones.ts");
+const { indexIncidents } = await import("../src/lib/taskIncidents.ts");
 
 function makeEvent(overrides: Partial<RunEvent>): RunEvent {
   return {
@@ -195,13 +220,85 @@ test("isBlockedPauseEvent distinguishes stage errors from SDLC gates and clarify
   );
 });
 
-test("publicPauseDetail preserves diagnostic paths while blocking secret-like values", () => {
+test("publicPauseDetail preserves diagnostic paths while redacting all secret shapes", () => {
   assert.equal(
     publicPauseDetail("Failed to freeze harness: path 'scripts/eval_metric.py' missing\ncheck repo"),
     "Failed to freeze harness: path 'scripts/eval_metric.py' missing check repo",
   );
-  assert.equal(publicPauseDetail("Auth failed with sk-secret-token-12345"), undefined);
-  assert.equal(publicPauseDetail("Authorization: Bearer abcdef"), undefined);
+
+  const authMsg = publicPauseDetail("Auth failed with sk-secret-token-12345");
+  assert.equal(authMsg, "Auth failed with [REDACTED]");
+
+  const bearerMsg = publicPauseDetail("Authorization: Bearer abcdef");
+  assert.equal(bearerMsg, "Authorization: Bearer [REDACTED]");
+
+  const pemRaw =
+    "Key load error:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA12345\n-----END RSA PRIVATE KEY-----\nin config/tls.py";
+  const pemRedacted = publicPauseDetail(pemRaw) ?? "";
+  assert.ok(!pemRedacted.includes("MIIEowIBAAKCAQEA12345"));
+  assert.ok(pemRedacted.includes("[REDACTED]"));
+  assert.ok(pemRedacted.includes("config/tls.py"));
+
+  const jwtRaw =
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+  const jwtRedacted = publicPauseDetail(`Rejected JWT ${jwtRaw} at api/auth.ts`) ?? "";
+  assert.ok(!jwtRedacted.includes(jwtRaw));
+  assert.ok(jwtRedacted.includes("[REDACTED]"));
+  assert.ok(jwtRedacted.includes("api/auth.ts"));
+
+  const urlRedacted =
+    publicPauseDetail("Connect failed: postgres://admin:s3cr3tPass!@db.internal:5432/app") ?? "";
+  assert.ok(!urlRedacted.includes("s3cr3tPass!"));
+  assert.ok(urlRedacted.includes("postgres://admin:[REDACTED]@db.internal:5432/app"));
+
+  const googleKey = "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGtQe";
+  const kvInput = [
+    "dsn=postgres://host/db",
+    "database_url=postgresql://host/prod",
+    "passwd=hunter299",
+    "password=topsecret",
+    "cookie=sess_99887766",
+    "private_key=myprivkeyvalue",
+    "access_key=myaccesskeyval",
+    "auth_key=myauthkeyvalue",
+    "token=tok_abcdef12345",
+    "secret=sec_abcdef12345",
+    "api_key=key_abcdef12345",
+    googleKey,
+  ].join(" ");
+  const kvRedacted = publicPauseDetail(kvInput) ?? "";
+  for (const raw of [
+    "postgres://host/db",
+    "postgresql://host/prod",
+    "hunter299",
+    "topsecret",
+    "sess_99887766",
+    "myprivkeyvalue",
+    "myaccesskeyval",
+    "myauthkeyvalue",
+    "tok_abcdef12345",
+    "sec_abcdef12345",
+    "key_abcdef12345",
+    googleKey,
+  ]) {
+    assert.ok(!kvRedacted.includes(raw), `Expected raw secret to be redacted: ${raw}`);
+  }
+  assert.ok(kvRedacted.includes("[REDACTED]"));
+
+  const ev = eventEvidence(
+    makeEvent({
+      event_type: "graph.paused",
+      payload: {
+        node: "hillclimb",
+        reason: `Failed with ${jwtRaw} and passwd=hunter299 on scripts/eval.py`,
+      },
+    }),
+  );
+  assert.ok(ev.record.reason && !ev.record.reason.includes(jwtRaw));
+  assert.ok(ev.record.reason && !ev.record.reason.includes("hunter299"));
+  assert.ok(ev.record.reason && ev.record.reason.includes("scripts/eval.py"));
+  assert.ok(ev.record.summary && !ev.record.summary.includes(jwtRaw));
+
   const extracted = extractPauseEventDetail(
     makeEvent({
       event_type: "run.paused",
@@ -216,4 +313,117 @@ test("publicPauseDetail preserves diagnostic paths while blocking secret-like va
     reason: "Worktree setup failed",
   });
   assert.equal(pauseKindDisplayKey("blocked"), "受阻拦截");
+});
+
+test("HitlBanner precedence preserves budget_exhausted, review_delivery, and resynthesis_failed", () => {
+  for (const kind of ["budget_exhausted", "review_delivery", "resynthesis_failed"]) {
+    const blocked = activeNonClarificationPause(
+      makeProjection({
+        hitl_banner: {
+          kind,
+          tone: "warn",
+          task_id: null,
+          headline: `Banner ${kind}`,
+          detail: "Higher priority banner",
+          actions: [],
+        },
+      }),
+    );
+    assert.equal(blocked, null, `Pause card must not override ${kind}`);
+  }
+
+  for (const kind of ["stage_paused", "run_paused"]) {
+    const allowed = activeNonClarificationPause(
+      makeProjection({
+        hitl_banner: {
+          kind,
+          tone: "warn",
+          task_id: null,
+          headline: `Banner ${kind}`,
+          detail: "Pause banner",
+          actions: ["retry_workflow"],
+        },
+      }),
+    );
+    assert.ok(allowed !== null, `Pause card should surface for ${kind}`);
+  }
+});
+
+test("legacy pstack_craft clarify pause, deliberate_design blocked, and clarify/manual_pause dedup", () => {
+  // 1. deliberate_design with explicit pause_kind='blocked' classifies as blocked.
+  assert.equal(
+    isBlockedPauseEvent(
+      makeEvent({
+        event_type: "graph.paused",
+        payload: {
+          node: "deliberate_design",
+          reason: "Deliberation LLM timeout",
+          pause_kind: "blocked",
+        },
+      }),
+    ),
+    true,
+  );
+
+  // 2. Legacy pstack_craft explore clarify pause without pause_kind is NOT a failure.
+  const legacyClarifyEvents: RunEvent[] = [
+    makeEvent({
+      event_seq: 1,
+      event_type: "graph.node_started",
+      payload: { node: "explore" },
+    }),
+    makeEvent({
+      event_seq: 2,
+      event_type: "craft.evidence_recorded",
+      stage: "craft",
+      actor: "prometheus",
+      payload: { unresolved_questions: ["Support decimal numbers?"] },
+    }),
+    makeEvent({
+      event_seq: 3,
+      event_type: "graph.node_paused",
+      payload: { node: "explore", reason: "Support decimal numbers?" },
+    }),
+    makeEvent({
+      event_seq: 4,
+      event_type: "graph.paused",
+      payload: { node: "explore", reason: "Support decimal numbers?" },
+    }),
+  ];
+
+  // Failure review incidents must stay empty.
+  const incidentsAt = indexIncidents(legacyClarifyEvents);
+  assert.deepEqual(incidentsAt(4), []);
+
+  // Milestones must classify as 1 human intervention (deduplicated) and 0 failures.
+  const milestones = indexMilestones(legacyClarifyEvents);
+  const categories = milestones.categoriesAt(4);
+  assert.equal(categories.find((c) => c.category === "故障")?.count, 0);
+  assert.equal(categories.find((c) => c.category === "人工干预")?.count, 1);
+
+  // EventBrowser stateful projector must classify explore pause as clarify, not failure.
+  const project = createEventEvidenceProjector();
+  const projected = legacyClarifyEvents.map(project);
+  assert.equal(projected[2].category, "人工干预");
+  assert.equal(projected[2].label, "等待人工澄清");
+  assert.equal(projected[2].record.pause_kind, "clarify");
+  assert.equal(projected[3].category, "人工干预");
+  assert.equal(projected[3].record.pause_kind, "clarify");
+
+  // 3. Explicit manual_pause pair deduplicates to 1 intervention in indexMilestones.
+  const manualPairEvents: RunEvent[] = [
+    makeEvent({
+      event_seq: 1,
+      event_type: "graph.node_paused",
+      payload: { node: "execute", reason: "paused_by_human", pause_kind: "manual_pause" },
+    }),
+    makeEvent({
+      event_seq: 2,
+      event_type: "graph.paused",
+      payload: { node: "execute", reason: "paused_by_human", pause_kind: "manual_pause" },
+    }),
+  ];
+  const manualCategories = indexMilestones(manualPairEvents).categoriesAt(2);
+  assert.equal(manualCategories.find((c) => c.category === "故障")?.count, 0);
+  assert.equal(manualCategories.find((c) => c.category === "人工干预")?.count, 1);
 });

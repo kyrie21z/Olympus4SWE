@@ -8,6 +8,7 @@ import { useT } from "../i18n";
 import { statusMeta } from "../lib/labels";
 import { publicActor, publicId } from "../lib/evidenceId";
 import { eventEvidence } from "../lib/eventEvidence";
+import { hasCraftUnresolvedQuestionsBefore } from "../lib/pauseDetails";
 import { buildReplayReport, downloadReplayReport } from "../lib/replayReport";
 import { indexReplay } from "../lib/taskReplay";
 import "../styles/replay.css";
@@ -62,7 +63,13 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
     if (raw && focusSelected.current && eventHeading.current) focusEvent();
   }, [raw, cursor, index]);
   const source = index?.events[cursor - 1];
-  const event = source && eventEvidence(source).record;
+  const event =
+    source &&
+    eventEvidence(source, {
+      hasCraftQuestions: index
+        ? hasCraftUnresolvedQuestionsBefore(index.events, cursor - 1)
+        : false,
+    }).record;
   const milestones = raw ? index?.milestonesAt(cursor) : undefined;
   const currentStop = milestones?.current;
   const step = (delta: number) => setCursor(value => Math.max(0, Math.min(value + delta, horizon)));

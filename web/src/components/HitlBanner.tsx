@@ -385,7 +385,11 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
     .trim();
   const localized = blocker ? cleanDetail : localizeError(cleanDetail);
   const nonClarificationPause =
-    !blocker && reviews.size === 0 ? activeNonClarificationPause(projection) : null;
+    !blocker &&
+    reviews.size === 0 &&
+    (!gateBanner || gateBanner.kind === "stage_paused" || gateBanner.kind === "run_paused")
+      ? activeNonClarificationPause(projection)
+      : null;
 
   if (nonClarificationPause) {
     const rawNode = nonClarificationPause.node || nonClarificationPause.stage || "workflow";

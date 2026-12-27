@@ -4,7 +4,9 @@
 .ag-island {
   position: relative;
   inline-size: 100%;
+  max-inline-size: 100%;
   min-inline-size: 0;
+  overflow: hidden;
   color: var(--text-ink);
   font-family: var(--face-sans);
 }
@@ -91,12 +93,13 @@
   display: grid;
   grid-template-rows: auto auto auto;
   align-content: center;
-  row-gap: 3px;
+  row-gap: 2px;
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--rule-hard);
   border-radius: var(--radius);
   background: var(--surface-raised);
   color: var(--text-ink);
+  line-height: 1.3;
   cursor: pointer;
   pointer-events: all;
   outline: 2px solid transparent;
@@ -146,7 +149,9 @@
 
 .ag-card-id,
 .ag-card-meta {
+  min-block-size: max-content;
   overflow: hidden;
+  line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--face-mono);
@@ -323,6 +328,7 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  max-inline-size: calc(100% - var(--space-4));
   padding: 2px;
   border: 1px solid var(--rule);
   border-radius: var(--radius);

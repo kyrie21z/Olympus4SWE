@@ -36,14 +36,17 @@ export interface LayerBox {
   rowGap: number;
   /** Vertical offset of the first card row (e.g. a header band). */
   top: number;
+  /** Minimum card height for this graph (defaults to CARD_H). */
+  cardHeight?: number;
 }
 
 export const edgeKey = (source: string, target: string): string => JSON.stringify([source, target]);
 
-/** Compute card heights: standard 76px for normal fan-in/out, taller only when side ports exceed capacity. */
+/** Compute card heights: at least baseHeight (default 76px), taller when side ports exceed capacity. */
 export function cardHeights(
   nodes: readonly { id: string }[],
   edges: readonly LayoutEdgeRef[],
+  baseHeight: number = CARD_H,
 ): Map<string, number> {
   const incoming = new Map<string, number>();
   const outgoing = new Map<string, number>();
@@ -54,7 +57,7 @@ export function cardHeights(
   return new Map(
     nodes.map((node) => {
       const maxSide = Math.max(incoming.get(node.id) || 0, outgoing.get(node.id) || 0);
-      return [node.id, Math.max(CARD_H, (maxSide + 1) * PORT_STEP)];
+      return [node.id, Math.max(baseHeight, (maxSide + 1) * PORT_STEP)];
     }),
   );
 }
@@ -100,15 +103,16 @@ export function layeredGeometry(
   edges: LayoutEdgeRef[],
   box: LayerBox,
 ): Geometry {
+  const baseHeight = box.cardHeight ?? CARD_H;
   const column = columnsOf(nodes);
-  const heights = cardHeights(nodes, edges);
+  const heights = cardHeights(nodes, edges, baseHeight);
   const cursorY = new Map<number, number>();
   const positions = new Map<string, Point>();
   const colOf = new Map<string, number>();
   nodes.forEach((node) => {
     const col = column.get(node.layer) ?? 0;
     const y = cursorY.get(col) ?? box.top;
-    const h = heights.get(node.id) ?? CARD_H;
+    const h = heights.get(node.id) ?? baseHeight;
     cursorY.set(col, y + h + box.rowGap);
     colOf.set(node.id, col);
     positions.set(node.id, { x: col * (CARD_W + box.layerGap), y });
@@ -124,15 +128,15 @@ export function layeredGeometry(
     outgoing.set(node.id, edges.filter((e) => e.source === node.id).sort(byY("target")).map((e) => e.id));
   });
   let bottom = Math.max(
-    ...nodes.map((node) => ((positions.get(node.id) as Point).y + (heights.get(node.id) ?? CARD_H))),
+    ...nodes.map((node) => ((positions.get(node.id) as Point).y + (heights.get(node.id) ?? baseHeight))),
   );
   const routes = new Map<string, Point[]>();
   let rail = 0;
   edges.forEach((edge, index) => {
     const s = positions.get(edge.source) as Point;
     const t = positions.get(edge.target) as Point;
-    const sy = portY(outgoing.get(edge.source) || [], edge.id, s.y, heights.get(edge.source) ?? CARD_H);
-    const ty = portY(incoming.get(edge.target) || [], edge.id, t.y, heights.get(edge.target) ?? CARD_H);
+    const sy = portY(outgoing.get(edge.source) || [], edge.id, s.y, heights.get(edge.source) ?? baseHeight);
+    const ty = portY(incoming.get(edge.target) || [], edge.id, t.y, heights.get(edge.target) ?? baseHeight);
     const start = { x: s.x + CARD_W, y: sy };
     const end = { x: t.x, y: ty };
     if ((colOf.get(edge.target) ?? 0) - (colOf.get(edge.source) ?? 0) === 1) {

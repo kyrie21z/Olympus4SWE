@@ -28,7 +28,7 @@ export const PAD = 24;
  * open at the same crisp 1:1 card scale, and a graph larger than its frame pans instead.
  */
 export const DEFAULT_MIN_FIT_ZOOM = 1;
-const MIN_ZOOM = 0.1;
+export const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 2;
 const ZOOM_STEP = 1.2;
 
@@ -55,7 +55,7 @@ export function frameHeight(graphHeight: number, min: number, max: number): numb
 
 /** Center when the graph fits; otherwise keep `focus` in view, clamped to the graph's edges. */
 function axisOffset(size: number, extent: number, focus: number | null, zoom: number): number {
-  if (extent + PAD * 2 <= size) return (size - extent) / 2;
+  if (extent + PAD * 2 <= size + 0.5) return (size - extent) / 2;
   if (focus === null) return PAD;
   return Math.min(PAD, Math.max(size - PAD - extent, size / 2 - focus * zoom));
 }
@@ -88,7 +88,7 @@ function AutoFit({
     if (!layout || !root || !flow.viewportInitialized) return false;
     const width = root.clientWidth;
     const height = root.clientHeight;
-    if (!width || !height) return false;
+    if (!width || !height || !layout.width || !layout.height) return false;
     const zoom = Math.max(
       minZoom,
       Math.min(1, (width - PAD * 2) / layout.width, (height - PAD * 2) / layout.height),
@@ -181,7 +181,7 @@ function ViewportControls({
     );
     const x = (width - layout.width * zoom) / 2;
     const y = (height - layout.height * zoom) / 2;
-    userMoved.current = true;
+    userMoved.current = false;
     void flow.setViewport({ x: Math.round(x), y: Math.round(y), zoom });
   }, [flow, layout, rootRef, userMoved]);
 

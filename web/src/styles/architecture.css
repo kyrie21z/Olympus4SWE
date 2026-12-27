@@ -36,6 +36,9 @@
 .architecture-grid {
   display: grid;
   grid-template-columns: minmax(0, 2fr) minmax(19rem, 1fr);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow: hidden;
   border: 1px solid var(--rule);
   border-radius: var(--radius-lg);
   background: var(--surface-paper);
@@ -62,6 +65,8 @@
   display: flex;
   flex: 1;
   flex-direction: column;
+  inline-size: 100%;
+  max-inline-size: 100%;
   background-color: var(--surface-bg);
   background-image: radial-gradient(color-mix(in srgb, var(--rule-hard) 44%, transparent) 1px, transparent 1px);
   background-size: 18px 18px;
@@ -173,8 +178,10 @@
 }
 .ag-design-module .ag-card-id { color: var(--text-secondary); font-size: var(--text-xs); }
 .ag-design-module-name {
+  min-block-size: max-content;
   overflow: hidden;
   font-size: var(--text-base);
+  line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

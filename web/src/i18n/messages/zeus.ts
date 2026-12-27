@@ -85,6 +85,11 @@ export const EN: Record<string, string> = {
   "确认裁决": "Confirm Ruling",
   "确认裁决（选 {opt}）": "Confirm Ruling ({opt})",
   "正在提交裁决…": "Submitting ruling…",
+  "都不满意，继续聊": "None fit, keep discussing",
+  "关于 {project} 待裁决项 {id}（当前选项都不满意），我想继续讨论：":
+    "Regarding {project} escalation {id} (none of the current options fit), I'd like to discuss further: ",
+  "关于待裁决项 {id}（当前选项都不满意），我想继续讨论：":
+    "Regarding escalation {id} (none of the current options fit), I'd like to discuss further: ",
   "查看原始报错与证据": "View raw error & evidence",
   "技术细节与证据": "Technical details & evidence",
   "原始报错": "Raw error",

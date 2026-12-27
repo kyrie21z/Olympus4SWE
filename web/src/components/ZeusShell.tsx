@@ -118,7 +118,11 @@ import {
   resolveRestoreScrollTarget,
   writeZeusScrollPosition,
 } from "../lib/zeusScrollMemory";
-import { cleanEscalationDumpFromMessage, resolveEscalationDisplay } from "../lib/escalationDisplay";
+import {
+  cleanEscalationDumpFromMessage,
+  mergeEscalationDiscussionDraft,
+  resolveEscalationDisplay,
+} from "../lib/escalationDisplay";
 import { downloadChapterMarkdown } from "../lib/exportTranscript";
 import type { View } from "../lib/labels";
 import { extractToolName } from "../lib/toolCallFormat";
@@ -2137,6 +2141,35 @@ export function ZeusShell({
     }
     void loadChapters(visibleChapterIds, targetThreadId);
     void refreshPendingEscalations();
+  }
+
+  function handleDiscussEscalationInChat(escalation: EscalationView) {
+    setDockExpandedOverride(false);
+    if (activeMode !== "zeus") {
+      onNavigate({ kind: "zeus" });
+    }
+    const projectLabel =
+      escalation.project_slug ||
+      projects.find((p) => p.project_id === escalation.project_id)?.slug ||
+      "";
+    const prefill = projectLabel
+      ? t("关于 {project} 待裁决项 {id}（当前选项都不满意），我想继续讨论：", {
+          project: projectLabel,
+          id: escalation.escalation_id,
+        })
+      : t("关于待裁决项 {id}（当前选项都不满意），我想继续讨论：", {
+          id: escalation.escalation_id,
+        });
+    setDraft((prev) =>
+      mergeEscalationDiscussionDraft(prev, escalation.escalation_id, prefill),
+    );
+    window.setTimeout(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus();
+      const endPos = el.value.length;
+      el.setSelectionRange(endPos, endPos);
+    }, 0);
   }
 
   function handleOpenNyxRef(ref: string) {
@@ -4222,6 +4255,7 @@ export function ZeusShell({
                               onConflictRefresh={handleEscalationResolved}
                               onNavigateRun={handleNavigateRun}
                               onOpenNyxDoc={handleOpenNyxRef}
+                              onDiscussInChat={handleDiscussEscalationInChat}
                             />
                           </div>
                         );
@@ -4453,6 +4487,7 @@ export function ZeusShell({
                       onNavigateRun={handleNavigateRun}
                       onOpenNyxDoc={handleOpenNyxRef}
                       onJumpToThread={(tid) => onNavigate({ kind: "zeus", threadId: tid })}
+                      onDiscussInChat={handleDiscussEscalationInChat}
                     />
                   </div>
                 )}

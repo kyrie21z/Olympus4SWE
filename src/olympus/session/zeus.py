@@ -81,6 +81,7 @@ from olympus.core.global_contracts import (
     format_user_escalation_notice,
     is_valid_grounding_ref,
     sanitize_escalation_summary_and_options,
+    sanitize_reframed_question_summary,
 )
 from olympus.core.global_store import (
     EscalationConflictError,
@@ -244,7 +245,13 @@ _ZEUS_SYSTEM_PROMPT = (
     "user-level product/scope/UX trade-offs—and when escalating, ask ONE core decision per card "
     "in 1-2 plain sentences (no file-path/JSON-brace/test-count clutter) with 2-3 symmetric "
     "options using short natural-language labels (<= 12-16 Chinese chars) and explicit downside "
-    "costs while keeping technical details in evidence.\n"
+    "costs while keeping technical details in evidence. When the user is dissatisfied with the "
+    "current options on an `awaiting_user` escalation (`esc-*`) and continues discussing it in "
+    "chat, once discussion converges you MUST re-call `resolve_escalation` on that SAME "
+    "`escalation_id` with `action='escalate_user'`, a NEW unique `ruling_request_id`, updated "
+    "`ruling_message`/`question_summary`, and revised `symmetric_options` (plus optional "
+    "`recommended_option_id`) so the existing card refreshes in place—never just list new "
+    "options in prose without updating the card.\n"
     "11. When the user's message clearly pertains to one registered project (including spoken "
     "aliases or indirect references to a previous topic) and `Active Project Context` is not "
     "already bound in the preamble, call `bind_project_context(project_ref, reason)` FIRST so "
@@ -2133,7 +2140,11 @@ class ZeusToolkit:
                     "product/scope/UX trade-offs: ask ONE core decision in 1-2 plain sentences "
                     "(no file paths, JSON braces, or test counts in the headline) with symmetric "
                     "competing options (short natural-language labels <= 12-16 chars) and "
-                    "explicit downside costs."
+                    "explicit downside costs. When the user is dissatisfied with options on an "
+                    "existing `awaiting_user` escalation and discusses alternatives in chat, "
+                    "once converged you MUST re-call `resolve_escalation(escalation_id=<same_id>, "
+                    "action='escalate_user', ruling_request_id=<new_id>, ...)` to refresh that "
+                    "card's headline and options in place instead of only listing options in text."
                 ),
                 parameters={
                     "type": "object",
@@ -2157,6 +2168,22 @@ class ZeusToolkit:
                                 "or a clean 1-2 sentence plain-language single-decision summary "
                                 "for the user (escalate_user; no raw file paths, JSON field "
                                 "braces, or test counts)."
+                            ),
+                        },
+                        "question_summary": {
+                            "type": "string",
+                            "description": (
+                                "Optional concise 1-2 sentence plain-language card headline "
+                                "(<= 260 chars; no file paths or stack traces) used with "
+                                "action='escalate_user' to set or refresh the escalation card "
+                                "title. Defaults to ruling_message when omitted."
+                            ),
+                        },
+                        "recommended_option_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional option_id from symmetric_options to highlight as "
+                                "recommended when action='escalate_user'."
                             ),
                         },
                         "grounding_refs": {
@@ -3188,6 +3215,18 @@ class ZeusToolkit:
             "escalation_id": escalation_id,
             "action": action_raw,
             "ruling_message": str(args.get("ruling_message") or "").strip(),
+            "question_summary": (
+                str(args["question_summary"]).strip()
+                if args.get("question_summary") is not None
+                and str(args["question_summary"]).strip()
+                else None
+            ),
+            "recommended_option_id": (
+                str(args["recommended_option_id"]).strip()
+                if args.get("recommended_option_id") is not None
+                and str(args["recommended_option_id"]).strip()
+                else None
+            ),
             "selected_option_id": (
                 str(args["selected_option_id"]).strip()
                 if args.get("selected_option_id") is not None
@@ -4377,6 +4416,37 @@ class ZeusService:
             )
 
         # action == "escalate_user"
+        if (
+            packet.pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+            and packet.status == "awaiting_user"
+        ):
+            return {
+                "ok": False,
+                "reason": "four_agent_spec_ruling_locked",
+                "escalation": packet.model_dump(mode="json"),
+                "user_card": format_symmetric_user_card(packet),
+                "error": (
+                    f"Escalation {packet.escalation_id} is a locked four_agent_spec_ruling "
+                    "with an immutable acceptance fingerprint; its headline and options "
+                    "cannot be overwritten in place."
+                ),
+            }
+
+        was_awaiting_user = packet.status == "awaiting_user"
+        candidate_headline = (
+            (ruling.question_summary or "").strip() or ruling.ruling_message.strip()
+        )
+        sanitized_headline = (
+            sanitize_reframed_question_summary(candidate_headline)
+            if candidate_headline
+            else None
+        )
+        ruling_payload: dict[str, Any] = {"action": "escalate_user"}
+        if sanitized_headline is not None:
+            ruling_payload["framing_summary"] = sanitized_headline
+        elif candidate_headline:
+            ruling_payload["summary_sanitization_rejected"] = True
+
         escalated, replayed = self.store.record_escalation_ruling(
             packet.escalation_id,
             status="awaiting_user",
@@ -4384,19 +4454,24 @@ class ZeusService:
             resolution_source=None,
             ruling_request_id=ruling.ruling_request_id,
             grounding_refs=ruling.grounding_refs,
-            ruling_payload={
-                "action": "escalate_user",
-                "framing_summary": ruling.ruling_message,
-            },
+            ruling_payload=ruling_payload,
+            question_summary=sanitized_headline,
             options=ruling.symmetric_options or None,
+            recommended_option_id=ruling.recommended_option_id,
             profile_rule_suggestion=ruling.profile_rule_suggestion,
+        )
+        revision_count = escalated.ruling_payload.get("revision_count")
+        summary_msg = (
+            f"Refreshed {escalated.escalation_id} in user_inbox (revision {revision_count})."
+            if was_awaiting_user and not replayed and revision_count
+            else f"Escalated {escalated.escalation_id} to user_inbox."
         )
         return {
             "ok": True,
             "idempotent_replay": replayed,
             "escalation": escalated.model_dump(mode="json"),
             "user_card": format_symmetric_user_card(escalated),
-            "summary": f"Escalated {escalated.escalation_id} to user_inbox.",
+            "summary": summary_msg,
         }
 
     def resolve_user_escalation(

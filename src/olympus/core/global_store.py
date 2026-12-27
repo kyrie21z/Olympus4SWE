@@ -26,12 +26,15 @@ from olympus.core.contracts import (
     utc_now,
 )
 from olympus.core.global_contracts import (
+    FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+    MAX_ESCALATION_SUMMARY_CHARS,
     EscalationPacket,
     EscalationResolutionSource,
     EscalationScope,
     EscalationStatus,
     FourAgentSpecPreview,
     SymmetricOption,
+    sanitize_reframed_question_summary,
 )
 
 
@@ -1905,7 +1908,9 @@ class GlobalStore:
         ruling_request_id: str | None = None,
         grounding_refs: Sequence[str] | None = None,
         ruling_payload: Mapping[str, Any] | None = None,
+        question_summary: str | None = None,
         options: Sequence[SymmetricOption] | None = None,
+        recommended_option_id: str | None = None,
         profile_rule_suggestion: str | None = None,
         increment_round: bool = False,
     ) -> tuple[EscalationPacket, bool]:
@@ -1936,6 +1941,27 @@ class GlobalStore:
             if existing is None:
                 raise EscalationNotFoundError(f"Escalation {escalation_id!r} not found")
 
+            existing_keys = set(existing.keys())
+            existing_status = str(existing["status"])
+            if existing_status in ("applied", "fenced", "superseded"):
+                raise EscalationConflictError(
+                    f"Escalation {escalation_id!r} is already terminal (status={existing_status})"
+                )
+            existing_pause_kind = (
+                str(existing["pause_kind"] or "")
+                if "pause_kind" in existing_keys
+                else ""
+            )
+            if (
+                existing_pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+                and existing_status == "awaiting_user"
+                and status == "awaiting_user"
+            ):
+                raise EscalationConflictError(
+                    f"Escalation {escalation_id!r} is a locked four_agent_spec_ruling "
+                    "and cannot be reframed in place"
+                )
+
             new_round = int(existing["round_index"] or 0) + (1 if increment_round else 0)
             new_source = (
                 resolution_source
@@ -1951,24 +1977,94 @@ class GlobalStore:
                 if grounding_refs is not None
                 else str(existing["grounding_refs_json"] or "[]")
             )
-            merged_payload = dict(json.loads(str(existing["ruling_payload_json"] or "{}")))
-            if ruling_payload:
-                merged_payload.update(dict(ruling_payload))
-            new_options_json = (
-                json.dumps(
+            existing_summary = str(existing["question_summary"])
+            safe_summary = (
+                sanitize_reframed_question_summary(question_summary)
+                if question_summary is not None
+                else None
+            )
+            new_question_summary = safe_summary if safe_summary is not None else existing_summary
+
+            existing_options_json = str(existing["options_json"] or "[]")
+            existing_opts_raw = json.loads(existing_options_json)
+            if options is not None:
+                effective_option_ids = {opt.option_id for opt in options}
+                new_options_json = json.dumps(
                     [opt.model_dump(mode="json") for opt in options],
                     ensure_ascii=False,
                 )
-                if options is not None
-                else str(existing["options_json"] or "[]")
-            )
-            existing_keys = set(existing.keys())
+            else:
+                effective_option_ids = {
+                    str(item.get("option_id") or "")
+                    for item in existing_opts_raw
+                    if isinstance(item, Mapping)
+                }
+                new_options_json = existing_options_json
+
             existing_rec = (
                 str(existing["recommended_option_id"])
                 if "recommended_option_id" in existing_keys and existing["recommended_option_id"]
                 else None
             )
-            new_recommended_option_id = None if options is not None else existing_rec
+            clean_rec = (
+                recommended_option_id.strip()
+                if isinstance(recommended_option_id, str) and recommended_option_id.strip()
+                else None
+            )
+            if clean_rec is not None:
+                new_recommended_option_id = (
+                    clean_rec if clean_rec in effective_option_ids else None
+                )
+            elif options is not None:
+                new_recommended_option_id = None
+            else:
+                new_recommended_option_id = existing_rec
+
+            merged_payload = dict(json.loads(str(existing["ruling_payload_json"] or "{}")))
+            seen_req_ids = [
+                str(item)
+                for item in (merged_payload.get("seen_ruling_request_ids") or [])
+                if str(item).strip()
+            ]
+            if clean_req_id and clean_req_id in seen_req_ids:
+                return self._escalation_from_row(existing), True
+
+            prev_rev = int(merged_payload.get("revision_count") or 0)
+            if ruling_payload:
+                merged_payload.update(dict(ruling_payload))
+            if (
+                existing_status == "awaiting_user"
+                and status == "awaiting_user"
+                and scope == "user_inbox"
+            ):
+                prev_opt_labels = [
+                    str(item.get("label") or item.get("option_id") or "")[:40]
+                    for item in existing_opts_raw
+                    if isinstance(item, Mapping)
+                ]
+                prev_req_id = (
+                    str(existing["ruling_request_id"])
+                    if existing["ruling_request_id"]
+                    else None
+                )
+                merged_payload["previous_framing"] = {
+                    "question_summary": existing_summary[:MAX_ESCALATION_SUMMARY_CHARS],
+                    "option_labels": prev_opt_labels,
+                    "ruling_request_id": prev_req_id,
+                    "replaced_at": now_iso,
+                }
+                merged_payload["revision_count"] = prev_rev + 1
+                updated_seen = list(seen_req_ids)
+                for req_token in (prev_req_id, clean_req_id):
+                    if req_token and req_token not in updated_seen:
+                        updated_seen.append(req_token)
+                merged_payload["seen_ruling_request_ids"] = updated_seen[-20:]
+            elif clean_req_id:
+                updated_seen = list(seen_req_ids)
+                if clean_req_id not in updated_seen:
+                    updated_seen.append(clean_req_id)
+                merged_payload["seen_ruling_request_ids"] = updated_seen[-20:]
+
             new_suggestion = (
                 profile_rule_suggestion
                 if profile_rule_suggestion is not None
@@ -1979,7 +2075,7 @@ class GlobalStore:
                 UPDATE escalations
                 SET status = ?, scope = ?, round_index = ?, resolution_source = ?,
                     ruling_request_id = ?, grounding_refs_json = ?, ruling_payload_json = ?,
-                    options_json = ?, recommended_option_id = ?,
+                    question_summary = ?, options_json = ?, recommended_option_id = ?,
                     profile_rule_suggestion = ?, updated_at = ?
                 WHERE escalation_id = ?
                 """,
@@ -1991,6 +2087,7 @@ class GlobalStore:
                     new_req_id,
                     new_refs_json,
                     json.dumps(merged_payload, ensure_ascii=False),
+                    new_question_summary,
                     new_options_json,
                     new_recommended_option_id,
                     new_suggestion,

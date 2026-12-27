@@ -242,3 +242,16 @@ export function cleanEscalationDumpFromMessage(
   const notices = matches.map((block) => parseDumpBlockToConciseNotice(block));
   return stripped ? `${stripped}\n\n${notices.join("\n\n")}` : notices.join("\n\n");
 }
+
+export function mergeEscalationDiscussionDraft(
+  prevDraft: string,
+  escalationId: string,
+  prefill: string,
+): string {
+  const cleanId = escalationId.trim();
+  const cleanPrefill = prefill.trim();
+  if (!cleanPrefill) return prevDraft;
+  if (cleanId && prevDraft.includes(cleanId)) return prevDraft;
+  if (!prevDraft.trim()) return cleanPrefill;
+  return `${prevDraft.replace(/\s+$/, "")}\n${cleanPrefill}`;
+}

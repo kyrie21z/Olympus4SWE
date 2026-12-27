@@ -36,6 +36,7 @@ export interface ComposerEscalationDockProps {
   onNavigateRun: (runId: string, view?: View) => void;
   onOpenNyxDoc: (ref: string) => void;
   onJumpToThread: (threadId: string) => void;
+  onDiscussInChat?: (escalation: EscalationView) => void;
 }
 
 export function ComposerEscalationDock({
@@ -51,6 +52,7 @@ export function ComposerEscalationDock({
   onNavigateRun,
   onOpenNyxDoc,
   onJumpToThread,
+  onDiscussInChat,
 }: ComposerEscalationDockProps) {
   const t = useT();
 
@@ -285,6 +287,7 @@ export function ComposerEscalationDock({
           onConflictRefresh={onConflictRefresh}
           onNavigateRun={onNavigateRun}
           onOpenNyxDoc={onOpenNyxDoc}
+          onDiscussInChat={onDiscussInChat}
         />
       </div>
     </div>

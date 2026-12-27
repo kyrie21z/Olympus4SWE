@@ -2219,3 +2219,312 @@ def test_escalation_prompts_enforce_engineering_autonomy_and_single_decision(
     assert len(legacy_dirty.options) == 2
     assert legacy_dirty.recommended_option_id == "opt-1"
     assert "{ active, count }" in legacy_dirty.question_summary
+
+
+def test_awaiting_user_escalate_user_reframes_headline_and_options_preserving_locks(
+    tmp_path: Path,
+) -> None:
+    """action='escalate_user' refreshes awaiting_user headline/options with audit & locks intact."""
+    from olympus.core.contracts import DelegationRecord
+    from olympus.core.global_contracts import FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+    from olympus.session.zeus import _ZEUS_SYSTEM_PROMPT, ZeusToolkit
+
+    olympus_home, _, provisioner = _init_project(tmp_path)
+    zeus = ZeusService(
+        provider=_ScriptedProvider([]),
+        config=ZeusConfig(olympus_home=olympus_home),
+        provisioner=provisioner,
+    )
+    thread = zeus.get_or_create_thread()
+    _project = zeus.store.get_project("demo-app")
+    delegation = zeus.store.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=_project.project_id,
+            kind="project_hermes",
+            objective="Decide release strategy",
+        )
+    )
+    pkt = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=_project.project_id,
+            scope="user_inbox",
+            status="awaiting_user",
+            ruling_request_id="rreq-init-v1",
+            question_summary="请选择初始发布方案",
+            recommended_option_id="opt_a",
+            options=[
+                SymmetricOption(
+                    option_id="opt_a",
+                    label="全量立即发布",
+                    summary="一次性全量上线",
+                    failure_cost="出问题影响全量用户",
+                ),
+                SymmetricOption(
+                    option_id="opt_b",
+                    label="暂缓发布",
+                    summary="先不上线",
+                    failure_cost="延迟交付",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+
+    # 1. Reframe awaiting_user card via resolve_escalation tool with a new ruling_request_id
+    toolkit = ZeusToolkit(
+        service=zeus,
+        thread_id=thread.thread_id,
+        user_message_id="zmsg-reframe-1",
+    )
+    resolve_spec = next(s for s in toolkit.tool_specs() if s.name == "resolve_escalation")
+    assert "question_summary" in resolve_spec.parameters["properties"]
+    assert "recommended_option_id" in resolve_spec.parameters["properties"]
+    assert "ruling_request_id" in resolve_spec.description
+    assert "ruling_request_id" in _ZEUS_SYSTEM_PROMPT
+
+    tool_out = json.loads(
+        toolkit.execute(
+            "resolve_escalation",
+            {
+                "escalation_id": pkt.escalation_id,
+                "action": "escalate_user",
+                "ruling_request_id": "rreq-reframe-v2",
+                "ruling_message": "讨论收敛后，请选择新的分阶段发布方案",
+                "recommended_option_id": "opt_canary",
+                "symmetric_options": [
+                    {
+                        "option_id": "opt_canary",
+                        "label": "10% 灰度先行",
+                        "summary": "先灰度 10% 流量观察 24 小时",
+                        "failure_cost": "全量上线延后 1 天",
+                    },
+                    {
+                        "option_id": "opt_beta",
+                        "label": "仅内部开关体验",
+                        "summary": "只对白名单开启",
+                        "failure_cost": "缺少真实流量验证",
+                        "is_do_nothing_baseline": True,
+                    },
+                ],
+            },
+        )
+    )
+    assert tool_out["ok"] is True
+    assert tool_out["idempotent_replay"] is False
+    refreshed = zeus.store.get_escalation(pkt.escalation_id)
+    assert refreshed.status == "awaiting_user"
+    assert refreshed.scope == "user_inbox"
+    assert refreshed.question_summary == "讨论收敛后，请选择新的分阶段发布方案"
+    assert [opt.option_id for opt in refreshed.options] == ["opt_canary", "opt_beta"]
+    assert refreshed.recommended_option_id == "opt_canary"
+    assert refreshed.ruling_payload["revision_count"] == 1
+    assert refreshed.ruling_payload["previous_framing"]["question_summary"] == "请选择初始发布方案"
+    assert refreshed.ruling_payload["previous_framing"]["option_labels"] == [
+        "全量立即发布",
+        "暂缓发布",
+    ]
+    assert refreshed.ruling_payload["previous_framing"]["ruling_request_id"] == "rreq-init-v1"
+    assert "讨论收敛后，请选择新的分阶段发布方案" in tool_out["user_card"]
+    assert "10% 灰度先行" in tool_out["user_card"]
+
+    # 2. Explicit question_summary overrides headline; omitting recommended clears stale rec
+    v3_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-reframe-v3",
+            ruling_message="按二次讨论结果更新",
+            question_summary="最终确认：先灰度还是先做影子流量？",
+            symmetric_options=[
+                SymmetricOption(
+                    option_id="opt_shadow",
+                    label="影子流量验证",
+                    summary="旁路回放生产请求",
+                    failure_cost="需额外搭建旁路",
+                ),
+                SymmetricOption(
+                    option_id="opt_hold",
+                    label="维持现状",
+                    summary="暂不改动",
+                    failure_cost="延后验证",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    assert v3_res["ok"] is True
+    assert v3_res["idempotent_replay"] is False
+    v3_pkt = zeus.store.get_escalation(pkt.escalation_id)
+    assert v3_pkt.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert v3_pkt.recommended_option_id is None
+    assert v3_pkt.ruling_payload["revision_count"] == 2
+    assert (
+        v3_pkt.ruling_payload["previous_framing"]["question_summary"]
+        == "讨论收敛后，请选择新的分阶段发布方案"
+    )
+
+    # 3. Same ruling_request_id (latest or earlier seen) replays idempotently without mutating
+    replay_latest = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-reframe-v3",
+            ruling_message="should not overwrite",
+        )
+    )
+    assert replay_latest["ok"] is True
+    assert replay_latest["idempotent_replay"] is True
+    assert zeus.store.get_escalation(pkt.escalation_id).ruling_payload["revision_count"] == 2
+
+    replay_older = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-reframe-v2",
+            ruling_message="stale retry should not rollback",
+        )
+    )
+    assert replay_older["ok"] is True
+    assert replay_older["idempotent_replay"] is True
+    still_v3 = zeus.store.get_escalation(pkt.escalation_id)
+    assert still_v3.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert still_v3.ruling_payload["revision_count"] == 2
+
+    # 4. Sanitization rejects stack traces and absolute paths for question_summary
+    dirty_trace_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-dirty-trace",
+            ruling_message=(
+                "Traceback (most recent call last):\n"
+                '  File "/home/kyrie/app/main.py", line 42, in run\n'
+                "RuntimeError: boom"
+            ),
+        )
+    )
+    assert dirty_trace_res["ok"] is True
+    after_trace = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_trace.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert after_trace.ruling_payload.get("summary_sanitization_rejected") is True
+
+    dirty_path_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-dirty-path",
+            question_summary="请确认是否修改 /home/kyrie/repo/config.yaml 文件",
+        )
+    )
+    assert dirty_path_res["ok"] is True
+    after_path = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_path.question_summary == "最终确认：先灰度还是先做影子流量？"
+
+    # 5. awaiting_user_locked still hard-blocks auto_resolve and bounce_hermes
+    auto_blocked = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="auto_resolve",
+            ruling_request_id="rreq-hijack-auto",
+            ruling_message="尝试越权自动结案",
+            grounding_refs=["profile.md"],
+        )
+    )
+    assert auto_blocked["ok"] is False
+    assert auto_blocked["reason"] == "awaiting_user_locked"
+
+    bounce_blocked = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="bounce_hermes",
+            ruling_request_id="rreq-hijack-bounce",
+            ruling_message="退回重查",
+        )
+    )
+    assert bounce_blocked["ok"] is False
+    assert bounce_blocked["reason"] == "awaiting_user_locked"
+
+    # 6. Terminal states (applied / fenced / superseded) cannot be modified
+    zeus.store.mark_escalation_applied(pkt.escalation_id, status="applied")
+    terminal_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-after-terminal",
+            ruling_message="终态后试图刷新",
+        )
+    )
+    assert terminal_res["ok"] is False
+    assert "terminal" in terminal_res["error"]
+    with pytest.raises(EscalationConflictError):
+        zeus.store.record_escalation_ruling(
+            pkt.escalation_id,
+            status="awaiting_user",
+            scope="user_inbox",
+            ruling_request_id="rreq-store-after-terminal",
+            question_summary="不应生效",
+        )
+
+    # 7. four_agent_spec_ruling immutable acceptance fingerprint & options are locked
+    four_agent_pkt = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=_project.project_id,
+            pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+            gate="spec",
+            artifact_hash="sha256:frozen-acceptance-fingerprint",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="四体共识验货单已生成，请拍板是否移交 Hermes",
+            recommended_option_id="handoff_hermes",
+            options=[
+                SymmetricOption(
+                    option_id="handoff_hermes",
+                    label="批准并移交 Hermes",
+                    summary="冻结验货单并开始实现",
+                    failure_cost="开始消耗执行成本",
+                ),
+                SymmetricOption(
+                    option_id="revise_only",
+                    label="仅修订规格",
+                    summary="补充意见继续修订",
+                    failure_cost="延迟进入实现",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    locked_4a = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=four_agent_pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-4a-overwrite",
+            ruling_message="试图改写四体验货单选项",
+            symmetric_options=[
+                SymmetricOption(
+                    option_id="fake_opt",
+                    label="伪造选项",
+                    summary="不应覆盖",
+                    failure_cost="破坏不可变验货单",
+                ),
+            ],
+        )
+    )
+    assert locked_4a["ok"] is False
+    assert locked_4a["reason"] == "four_agent_spec_ruling_locked"
+    unchanged_4a = zeus.store.get_escalation(four_agent_pkt.escalation_id)
+    assert unchanged_4a.artifact_hash == "sha256:frozen-acceptance-fingerprint"
+    assert unchanged_4a.question_summary == "四体共识验货单已生成，请拍板是否移交 Hermes"
+    assert [o.option_id for o in unchanged_4a.options] == ["handoff_hermes", "revise_only"]
+    with pytest.raises(EscalationConflictError):
+        zeus.store.record_escalation_ruling(
+            four_agent_pkt.escalation_id,
+            status="awaiting_user",
+            scope="user_inbox",
+            ruling_request_id="rreq-4a-store-overwrite",
+            question_summary="不应覆盖",
+        )

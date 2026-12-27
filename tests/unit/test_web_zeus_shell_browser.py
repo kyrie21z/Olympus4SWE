@@ -3879,3 +3879,147 @@ def test_browser_escalation_four_option_2x2_grid_and_legacy_blocked_fallback(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_escalation_discuss_in_chat_button_and_in_place_reframe(
+    tmp_path: Path,
+    browser,
+) -> None:
+    """Discuss button collapses dock, focuses composer, keeps draft, and shows reframed options."""
+    from olympus.core.global_contracts import EscalationRuling
+
+    ctx = _start_server(tmp_path)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        repo = tmp_path / "discuss-repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="demo-app",
+                name="Demo App",
+                root_path=str(repo),
+                state_dir=str(repo / ".olympus"),
+                context_path=str(ctx["olympus_home"] / "context" / "projects" / "demo-app.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(title="Discuss Escalation")
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Choose deployment rollout",
+            )
+        )
+        esc = gstore.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-discuss-01",
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                scope="user_inbox",
+                status="awaiting_user",
+                ruling_request_id="rreq-browser-v1",
+                question_summary="请选择初始部署策略",
+                recommended_option_id="opt_all",
+                options=[
+                    SymmetricOption(
+                        option_id="opt_all",
+                        label="全量直发",
+                        summary="立即全量切换。",
+                        failure_cost="回滚影响面较大。",
+                    ),
+                    SymmetricOption(
+                        option_id="opt_defer",
+                        label="暂缓部署",
+                        summary="维持旧版本不动。",
+                        failure_cost="新功能延迟交付。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+            )
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{ctx['url']}/threads/{thread.thread_id}?nosse=1")
+
+        dock = page.locator("#zeus-escalation-dock")
+        expect(dock).to_be_visible(timeout=10_000)
+        expect(dock).to_have_attribute("data-dock-state", "expanded")
+
+        card = dock.locator(f".esc-card[data-escalation-id='{esc.escalation_id}']")
+        discuss_btn = card.locator(".esc-discuss-btn")
+        expect(discuss_btn).to_be_visible()
+
+        # 1. Empty composer: collapses dock, focuses input, prefills project + esc-id, caret at end
+        discuss_btn.click()
+        expect(dock).to_have_attribute("data-dock-state", "collapsed")
+        composer = page.locator("#zeus-composer-input")
+        expect(composer).to_be_focused()
+        prefilled = composer.input_value()
+        assert "demo-app" in prefilled
+        assert esc.escalation_id in prefilled
+        caret = composer.evaluate("el => [el.selectionStart, el.selectionEnd, el.value.length]")
+        assert caret == [len(prefilled), len(prefilled), len(prefilled)]
+
+        # 2. Existing user draft is preserved (appended on a new line, never overwritten)
+        composer.fill("我倾向于先在测试租户试跑")
+        expand_re = re.compile(r"(展开裁决|Expand|展开处理|Review)")
+        discuss_sel = f".esc-card[data-escalation-id='{esc.escalation_id}'] .esc-discuss-btn"
+        dock.get_by_role("button", name=expand_re).click()
+        expect(dock).to_have_attribute("data-dock-state", "expanded")
+        dock.locator(discuss_sel).click()
+        expect(dock).to_have_attribute("data-dock-state", "collapsed")
+        expect(composer).to_be_focused()
+        merged = composer.input_value()
+        assert merged.startswith("我倾向于先在测试租户试跑\n")
+        assert esc.escalation_id in merged
+
+        # 3. Clicking again when esc-id is already present keeps draft untouched (no duplicate)
+        dock.get_by_role("button", name=expand_re).click()
+        expect(dock).to_have_attribute("data-dock-state", "expanded")
+        dock.locator(discuss_sel).click()
+        assert composer.input_value() == merged
+
+        # 4. After Zeus reframes the escalation in place, UI shows refreshed headline & options
+        zeus = ZeusService(
+            config=ZeusConfig(olympus_home=ctx["olympus_home"]),
+            provider=MockLLMProvider(),
+        )
+        reframe_res = zeus.apply_zeus_escalation_ruling(
+            EscalationRuling(
+                escalation_id=esc.escalation_id,
+                action="escalate_user",
+                ruling_request_id="rreq-browser-v2",
+                ruling_message="讨论后重出方案：是否采用测试租户灰度？",
+                recommended_option_id="opt_tenant_canary",
+                symmetric_options=[
+                    SymmetricOption(
+                        option_id="opt_tenant_canary",
+                        label="测试租户灰度",
+                        summary="先向测试租户开放 24 小时。",
+                        failure_cost="全量时间延后 1 天。",
+                    ),
+                    SymmetricOption(
+                        option_id="opt_shadow_replay",
+                        label="影子流量回放",
+                        summary="旁路对比核心接口响应。",
+                        failure_cost="需要额外配置旁路规则。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+            )
+        )
+        assert reframe_res["ok"] is True
+
+        page.reload()
+        expect(dock).to_be_visible(timeout=10_000)
+        refreshed_card = dock.locator(f".esc-card[data-escalation-id='{esc.escalation_id}']")
+        expect(refreshed_card).to_contain_text("讨论后重出方案：是否采用测试租户灰度？")
+        expect(refreshed_card.locator("[data-option-id='opt_tenant_canary']")).to_be_visible()
+        expect(refreshed_card.locator("[data-option-id='opt_shadow_replay']")).to_be_visible()
+
+        page.close()
+    finally:
+        _stop_server(ctx)

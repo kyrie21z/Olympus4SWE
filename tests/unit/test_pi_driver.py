@@ -1927,6 +1927,119 @@ for raw in sys.stdin:
     assert outcome.final_content == '{"ok": true}'
 
 
+def test_pi_driver_max_steps_one_recovers_after_transient_error_retry(tmp_path: Path) -> None:
+    fake = tmp_path / "fake-pi-max-steps-retry"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+if "--help" in sys.argv:
+    print("--mode json rpc")
+    sys.exit(0)
+for raw in sys.stdin:
+    cmd = json.loads(raw)
+    if cmd.get("type") == "prompt":
+        print(json.dumps({"type": "response", "command": "prompt", "success": True}), flush=True)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "429 rate limited",
+                "content": [],
+                "usage": {"input": 4, "output": 0},
+            },
+        }), flush=True)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": '{"recovered": true}'}],
+                "usage": {"input": 10, "output": 6},
+            },
+        }), flush=True)
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+        break
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    outcome = PiDriver(binary=str(fake)).run_turn(
+        DriverTurnRequest(
+            workspace_path=tmp_path,
+            env_root=tmp_path,
+            actor="zeus:direct",
+            system_prompt="",
+            user_prompt="test",
+            read_only=True,
+            disable_tools=True,
+            max_steps=1,
+        )
+    )
+    assert outcome.completed is True
+    assert outcome.stop_reason == "final_response"
+    assert outcome.steps_taken == 1
+    assert outcome.final_content == '{"recovered": true}'
+    assert outcome.total_input_tokens == 14
+    assert outcome.total_output_tokens == 6
+
+
+def test_pi_driver_max_steps_one_consecutive_errors_surface_pi_error(tmp_path: Path) -> None:
+    fake = tmp_path / "fake-pi-max-steps-errors"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+if "--help" in sys.argv:
+    print("--mode json rpc")
+    sys.exit(0)
+for raw in sys.stdin:
+    cmd = json.loads(raw)
+    if cmd.get("type") == "prompt":
+        print(json.dumps({"type": "response", "command": "prompt", "success": True}), flush=True)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "429 rate limited",
+                "content": [],
+                "usage": {"input": 3, "output": 0},
+            },
+        }), flush=True)
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "503 upstream unavailable",
+                "content": [],
+                "usage": {"input": 5, "output": 0},
+            },
+        }), flush=True)
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+        break
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    outcome = PiDriver(binary=str(fake)).run_turn(
+        DriverTurnRequest(
+            workspace_path=tmp_path,
+            env_root=tmp_path,
+            actor="zeus:direct",
+            system_prompt="",
+            user_prompt="test",
+            read_only=True,
+            disable_tools=True,
+            max_steps=1,
+        )
+    )
+    assert outcome.completed is False
+    assert outcome.stop_reason == "pi_error: 503 upstream unavailable"
+    assert outcome.steps_taken == 0
+    assert outcome.total_input_tokens == 8
+
+
 @pytest.mark.real_driver_resolution
 def test_auto_driver_rejects_unconfigured_mock_and_invalidates_path_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -1648,8 +1648,10 @@ class _PiTurn:
         cache_write_tokens = _non_negative_int(usage.get("cacheWrite"))
         reasoning_tokens = _non_negative_int(usage.get("reasoning"))
         stop_reason = str(message.get("stopReason") or "")
+        is_error_msg = stop_reason == "error"
         with self._lock:
-            self._steps += 1
+            if not is_error_msg:
+                self._steps += 1
             step = self._steps
             self._last_stop_reason = stop_reason
             self._total_input_tokens += input_tokens
@@ -1659,7 +1661,6 @@ class _PiTurn:
             self._total_reasoning_tokens += reasoning_tokens
             # Track whether the *latest* assistant message errored so a transient
             # transport error that Pi retries and recovers from does not fail the turn.
-            is_error_msg = message.get("stopReason") == "error"
             self._saw_error_message = is_error_msg
             if is_error_msg:
                 raw_err = str(message.get("errorMessage") or message.get("error") or "").strip()
@@ -1722,7 +1723,7 @@ class _PiTurn:
             with self._lock:
                 self._budget_exhausted_reason = "budget_exhausted: Pi exceeded configured budget"
             self.cancel(reason="budget_exhausted")
-        elif self._request.max_steps is not None:
+        elif not is_error_msg and self._request.max_steps is not None:
             warn_steps = {
                 s for s in (self._request.max_steps - 3, self._request.max_steps - 1) if s >= 1
             }

@@ -17,6 +17,7 @@ import email.parser
 import email.policy
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Iterable, Sequence
@@ -29,9 +30,24 @@ AllowedImageMime = Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
 
 MAX_ATTACHMENT_BYTES: int = 10 * 1024 * 1024  # 10 MiB
 MAX_ATTACHMENTS_PER_MESSAGE: int = 6
+MAX_PENDING_ATTACHMENTS: int = 64
+MAX_PENDING_TOTAL_BYTES: int = 128 * 1024 * 1024  # 128 MiB
 PART_TTL_SECONDS: int = 3600  # 1 hour
 PENDING_TTL_SECONDS: int = 24 * 3600  # 24 hours
 MULTIPART_OVERHEAD_BYTES: int = 64 * 1024  # header framing allowance
+
+_STORE_LOCKS_GUARD = threading.Lock()
+_STORE_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _store_lock(root_resolved: Path) -> threading.Lock:
+    """Return a process-wide mutex keyed by canonical attachments directory."""
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(root_resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _STORE_LOCKS[root_resolved] = lock
+        return lock
 
 _ALLOWED_EXTENSIONS = ("png", "jpg", "gif", "webp")
 _ATTACHMENT_ID_RE = re.compile(
@@ -150,9 +166,17 @@ def parse_multipart_first_file(body: bytes, content_type: str) -> tuple[bytes, s
 class ZeusAttachmentStore:
     """Manages validated image attachments under ``$OLYMPUS_HOME/attachments/``."""
 
-    def __init__(self, olympus_home: Path | str) -> None:
+    def __init__(
+        self,
+        olympus_home: Path | str,
+        *,
+        max_pending_files: int = MAX_PENDING_ATTACHMENTS,
+        max_pending_bytes: int = MAX_PENDING_TOTAL_BYTES,
+    ) -> None:
         self._olympus_home = Path(olympus_home).expanduser().resolve()
         self._root = self._olympus_home / "attachments"
+        self._max_pending_files = max(1, int(max_pending_files))
+        self._max_pending_bytes = max(1, int(max_pending_bytes))
 
     @property
     def root_dir(self) -> Path:
@@ -190,17 +214,53 @@ class ZeusAttachmentStore:
         resolved = candidate.resolve()
         if resolved.parent != root_resolved or not resolved.is_file():
             raise AttachmentValidationError("Attachment path escapes attachments directory.")
-        stat = resolved.stat()
-        if stat.st_size <= 0:
-            raise AttachmentValidationError("Attachment file is empty.")
-        if stat.st_size > MAX_ATTACHMENT_BYTES:
-            raise AttachmentTooLargeError(
-                f"Attachment exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes."
-            )
-        with resolved.open("rb") as fh:
-            header = fh.read(32)
+        try:
+            stat = resolved.stat()
+            if stat.st_size <= 0:
+                raise AttachmentValidationError("Attachment file is empty.")
+            if stat.st_size > MAX_ATTACHMENT_BYTES:
+                raise AttachmentTooLargeError(
+                    f"Attachment exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes."
+                )
+            with resolved.open("rb") as fh:
+                header = fh.read(32)
+        except FileNotFoundError as exc:
+            raise AttachmentNotFoundError(f"Attachment {attachment_id!r} not found.") from exc
         mime_type, _ = sniff_image_magic(header)
         return resolved, mime_type, stat.st_size
+
+    def _enforce_pending_quota_locked(self, root_resolved: Path, *, incoming_bytes: int) -> None:
+        """Evict oldest unclaimed ``pending-*`` files to stay within file-count and byte quotas."""
+        if incoming_bytes > self._max_pending_bytes:
+            raise AttachmentTooLargeError(
+                "Image exceeds pending attachment storage quota."
+            )
+        pending_entries: list[tuple[float, int, Path]] = []
+        total_pending_bytes = 0
+        for entry in root_resolved.iterdir():
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if not entry.name.startswith("pending-"):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            pending_entries.append((st.st_mtime, st.st_size, entry))
+            total_pending_bytes += st.st_size
+
+        pending_entries.sort(key=lambda item: item[0])
+        remaining_count = len(pending_entries)
+        for _mtime, size, path in pending_entries:
+            if (
+                remaining_count < self._max_pending_files
+                and total_pending_bytes + incoming_bytes <= self._max_pending_bytes
+            ):
+                break
+            with contextlib.suppress(OSError):
+                path.unlink()
+                remaining_count -= 1
+                total_pending_bytes -= size
 
     def save_pending(
         self,
@@ -239,17 +299,17 @@ class ZeusAttachmentStore:
             mime_type, ext = sniff_image_magic(bytes(header_buf))
             attachment_id = f"pending-{uid}.{ext}"
             final_path = root_resolved / attachment_id
-            os.replace(part_path, final_path)
-            with contextlib.suppress(OSError):
-                os.chmod(final_path, 0o600)
+            with _store_lock(root_resolved):
+                with contextlib.suppress(OSError):
+                    self.cleanup_expired()
+                self._enforce_pending_quota_locked(root_resolved, incoming_bytes=total_bytes)
+                os.replace(part_path, final_path)
+                with contextlib.suppress(OSError):
+                    os.chmod(final_path, 0o600)
         except Exception:
             with contextlib.suppress(OSError):
                 part_path.unlink(missing_ok=True)
             raise
-
-        # Best-effort sweep of expired temp/pending artifacts after upload.
-        with contextlib.suppress(OSError):
-            self.cleanup_expired()
 
         display_name = sanitize_attachment_name(filename, ext)
         return ZeusAttachment(
@@ -280,7 +340,6 @@ class ZeusAttachmentStore:
         safe_thread = sanitize_thread_segment(thread_id)
         root_resolved = self._ensure_root()
 
-        # Phase 1: validate every reference before mutating any file on disk.
         deduped: list[tuple[str, str | None]] = []
         seen_ids: set[str] = set()
         for raw_id, raw_name in refs:
@@ -289,58 +348,89 @@ class ZeusAttachmentStore:
             seen_ids.add(raw_id)
             deduped.append((raw_id, raw_name))
 
-        planned: list[tuple[Path, Path, str, str, AllowedImageMime, int, bool]] = []
-        for raw_id, raw_name in deduped:
-            match = self.validate_attachment_id(raw_id)
-            prefix = match.group("prefix")
-            uid = match.group("uid")
-            ext = match.group("ext")
-            src_path, mime_type, size_bytes = self.resolve_existing_path(raw_id)
-            if prefix == "pending":
-                claimed_id = f"{safe_thread}-{uid}.{ext}"
-                dst_path = root_resolved / claimed_id
-                if dst_path.is_symlink():
-                    raise AttachmentValidationError("Destination attachment path is a symlink.")
-                needs_move = True
-            elif prefix == safe_thread:
-                claimed_id = raw_id
-                dst_path = src_path
-                needs_move = False
-            else:
-                raise AttachmentValidationError(
-                    f"Attachment {raw_id!r} belongs to another thread and cannot be reused."
+        with _store_lock(root_resolved):
+            # Phase 1: validate every reference before mutating any file on disk.
+            planned: list[tuple[str, Path, Path, str, str, AllowedImageMime, int, bool]] = []
+            for raw_id, raw_name in deduped:
+                match = self.validate_attachment_id(raw_id)
+                prefix = match.group("prefix")
+                uid = match.group("uid")
+                ext = match.group("ext")
+                src_path, mime_type, size_bytes = self.resolve_existing_path(raw_id)
+                if prefix == "pending":
+                    claimed_id = f"{safe_thread}-{uid}.{ext}"
+                    dst_path = root_resolved / claimed_id
+                    if dst_path.is_symlink():
+                        raise AttachmentValidationError(
+                            "Destination attachment path is a symlink."
+                        )
+                    needs_move = True
+                elif prefix == safe_thread:
+                    claimed_id = raw_id
+                    dst_path = src_path
+                    needs_move = False
+                else:
+                    raise AttachmentValidationError(
+                        f"Attachment {raw_id!r} belongs to another thread and cannot be reused."
+                    )
+                display_name = sanitize_attachment_name(raw_name, ext)
+                planned.append(
+                    (
+                        raw_id,
+                        src_path,
+                        dst_path,
+                        claimed_id,
+                        display_name,
+                        mime_type,
+                        size_bytes,
+                        needs_move,
+                    )
                 )
-            display_name = sanitize_attachment_name(raw_name, ext)
-            planned.append(
-                (src_path, dst_path, claimed_id, display_name, mime_type, size_bytes, needs_move)
-            )
 
-        # Phase 2: atomic rename for pending files.
-        results: list[tuple[ZeusAttachment, Path]] = []
-        for (
-            src_path,
-            dst_path,
-            claimed_id,
-            display_name,
-            mime_type,
-            size_bytes,
-            needs_move,
-        ) in planned:
-            if needs_move:
-                os.replace(src_path, dst_path)
-            results.append(
-                (
-                    ZeusAttachment(
-                        attachment_id=claimed_id,
-                        name=display_name,
-                        mime_type=mime_type,
-                        size_bytes=size_bytes,
-                        url=attachment_url(claimed_id),
-                    ),
-                    dst_path.resolve(),
+            # Phase 2: atomic rename for pending files, with rollback on failure.
+            results: list[tuple[ZeusAttachment, Path]] = []
+            moved: list[tuple[Path, Path]] = []
+            for (
+                raw_id,
+                src_path,
+                dst_path,
+                claimed_id,
+                display_name,
+                mime_type,
+                size_bytes,
+                needs_move,
+            ) in planned:
+                if needs_move:
+                    try:
+                        os.replace(src_path, dst_path)
+                        moved.append((src_path, dst_path))
+                    except FileNotFoundError as exc:
+                        for prev_src, prev_dst in reversed(moved):
+                            with contextlib.suppress(OSError):
+                                os.replace(prev_dst, prev_src)
+                        raise AttachmentNotFoundError(
+                            f"Attachment {raw_id!r} not found."
+                        ) from exc
+                    except OSError as exc:
+                        for prev_src, prev_dst in reversed(moved):
+                            with contextlib.suppress(OSError):
+                                os.replace(prev_dst, prev_src)
+                        raise AttachmentValidationError(
+                            f"Failed to bind attachment {raw_id!r}."
+                        ) from exc
+                results.append(
+                    (
+                        ZeusAttachment(
+                            attachment_id=claimed_id,
+                            name=display_name,
+                            mime_type=mime_type,
+                            size_bytes=size_bytes,
+                            url=attachment_url(claimed_id),
+                        ),
+                        dst_path.resolve(),
+                    )
                 )
-            )
-        return results
+            return results
 
     def read_attachment(self, attachment_id: str) -> tuple[bytes, AllowedImageMime, bool]:
         """Read validated attachment bytes and return ``(data, mime_type, is_claimed)``."""

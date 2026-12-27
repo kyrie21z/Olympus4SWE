@@ -814,6 +814,13 @@ class ZeusWebBridge:
         self._version += 1
         return turn, cancel_event
 
+    def _release_reserved_turn_locked(self, thread_id: str, turn_id: str) -> None:
+        self._turns.pop(turn_id, None)
+        self._cancel_events_by_turn.pop(turn_id, None)
+        if self._active_turn_by_thread.get(thread_id) == turn_id:
+            self._active_turn_by_thread.pop(thread_id, None)
+        self._version += 1
+
     def _maybe_derive_thread_title(
         self, thread_id: str, existing_title: str, clean_message: str
     ) -> None:
@@ -1141,27 +1148,6 @@ class ZeusWebBridge:
         if existing_thread is None:
             raise NotFoundError(f"Zeus thread '{thread_id}' not found")
 
-        claimed_attachments, _ = self._claim_request_attachments(thread_id, req.attachments)
-        title_seed = clean_message or (
-            f"[Image] {claimed_attachments[0].name}" if claimed_attachments else ""
-        )
-
-        entry = _QueuedTurnEntry(
-            queue_id=new_id("zqueue"),
-            thread_id=thread_id,
-            message=clean_message,
-            mode="queue",
-            created_at=utc_now().isoformat(),
-            attachments=claimed_attachments,
-            provider=req.provider,
-            model=req.model,
-            base_url=req.base_url,
-            record_only=req.record_only,
-            target_project_slug=req.target_project_slug,
-            router_provider=req.router_provider,
-            router_model=req.router_model,
-            idle_distill_minutes=req.idle_distill_minutes,
-        )
         with self._lock:
             existing_turn_id = self._active_turn_by_thread.get(thread_id)
             if existing_turn_id is not None:
@@ -1174,12 +1160,39 @@ class ZeusWebBridge:
             turn, cancel_event = self._reserve_turn_locked(thread_id)
             turn_snap = turn.model_copy(deep=True)
 
-        self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
-        self._spawn_turn_worker(
-            turn_id=turn.turn_id,
-            entry=entry,
-            cancel_event=cancel_event,
-        )
+        try:
+            claimed_attachments, _ = self._claim_request_attachments(
+                thread_id, req.attachments
+            )
+            title_seed = clean_message or (
+                f"[Image] {claimed_attachments[0].name}" if claimed_attachments else ""
+            )
+            entry = _QueuedTurnEntry(
+                queue_id=new_id("zqueue"),
+                thread_id=thread_id,
+                message=clean_message,
+                mode="queue",
+                created_at=utc_now().isoformat(),
+                attachments=claimed_attachments,
+                provider=req.provider,
+                model=req.model,
+                base_url=req.base_url,
+                record_only=req.record_only,
+                target_project_slug=req.target_project_slug,
+                router_provider=req.router_provider,
+                router_model=req.router_model,
+                idle_distill_minutes=req.idle_distill_minutes,
+            )
+            self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
+            self._spawn_turn_worker(
+                turn_id=turn.turn_id,
+                entry=entry,
+                cancel_event=cancel_event,
+            )
+        except BaseException:
+            with self._lock:
+                self._release_reserved_turn_locked(thread_id, turn.turn_id)
+            raise
         return ZeusTurnAcceptedResponse(turn=turn_snap)
 
     def steer_thread(

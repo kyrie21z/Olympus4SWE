@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -515,8 +516,247 @@ def test_zeus_attachment_http_endpoints_and_message_echo(
     assert claimed_att["mime_type"] == "image/png"
     assert claimed_att["name"] == "pasted-shot.png"
 
-    # Claimed attachment URL serves immutable cache headers.
+    # Claimed attachment URL serves immutable cache headers + CORP same-origin.
     claimed_get = client.get(claimed_att["url"])
     assert claimed_get.status_code == 200
     assert claimed_get.content == _PNG_1X1
     assert "immutable" in claimed_get.headers["cache-control"]
+    assert claimed_get.headers["cross-origin-resource-policy"] == "same-origin"
+
+
+def test_attachment_upload_rejects_cross_site_and_origin_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    olympus_home = tmp_path / "home"
+    monkeypatch.setenv("OLYMPUS_HOME", str(olympus_home))
+    store = RunStore(tmp_path / ".olympus" / "state.db")
+    app = create_fastapi_app(
+        AriadneApp(store=store, workspace_root=tmp_path, olympus_home=olympus_home)
+    )
+    client = TestClient(app)
+
+    for bad_headers in [
+        {"Content-Type": "image/png", "Sec-Fetch-Site": "cross-site"},
+        {"Content-Type": "image/png", "Sec-Fetch-Site": "same-site"},
+        {"Content-Type": "image/png", "Origin": "https://evil.example"},
+        {"Content-Type": "image/png", "Origin": "null"},
+        {"Content-Type": "image/png", "Origin": "http://testserver:9999"},
+    ]:
+        resp = client.post("/api/zeus/attachments", content=_PNG_1X1, headers=bad_headers)
+        assert resp.status_code == 403, f"expected 403 for headers {bad_headers}"
+
+    # Same-origin browser upload is allowed.
+    ok_resp = client.post(
+        "/api/zeus/attachments",
+        content=_PNG_1X1,
+        headers={
+            "Content-Type": "image/png",
+            "Sec-Fetch-Site": "same-origin",
+            "Origin": "http://testserver",
+        },
+    )
+    assert ok_resp.status_code == 200
+
+
+def test_pending_quota_evicts_oldest_and_preserves_claimed(tmp_path: Path) -> None:
+    store = ZeusAttachmentStore(
+        tmp_path,
+        max_pending_files=3,
+        max_pending_bytes=len(_PNG_1X1) * 3,
+    )
+    claimed_seed = store.save_pending(_PNG_1X1, filename="keep-claimed.png")
+    claimed_att, _ = store.claim_attachments(
+        "zeus_keep", [(claimed_seed.attachment_id, claimed_seed.name)]
+    )[0]
+
+    saved_ids: list[str] = []
+    base_ts = time.time() - 100
+    for idx in range(5):
+        att = store.save_pending(_PNG_1X1, filename=f"p-{idx}.png")
+        os.utime(store.root_dir / att.attachment_id, (base_ts + idx, base_ts + idx))
+        saved_ids.append(att.attachment_id)
+
+    remaining_pending = sorted(
+        p.name for p in store.root_dir.iterdir() if p.name.startswith("pending-")
+    )
+    assert len(remaining_pending) == 3
+    assert saved_ids[0] not in remaining_pending
+    assert saved_ids[1] not in remaining_pending
+    assert set(saved_ids[2:]) == set(remaining_pending)
+    assert (store.root_dir / claimed_att.attachment_id).is_file()
+
+    # Single payload larger than pending byte quota is rejected.
+    tiny_store = ZeusAttachmentStore(tmp_path / "tiny", max_pending_bytes=16)
+    with pytest.raises(AttachmentTooLargeError):
+        tiny_store.save_pending(_PNG_1X1, filename="too-big-for-quota.png")
+
+
+def test_concurrent_claim_and_batch_rollback_do_not_leak_host_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ZeusAttachmentStore(tmp_path)
+    saved = store.save_pending(_PNG_1X1, filename="race.png")
+
+    barrier = threading.Barrier(2)
+    successes: list[str] = []
+    errors: list[Exception] = []
+    lock = threading.Lock()
+
+    def _worker(tid: str) -> None:
+        barrier.wait()
+        try:
+            res = store.claim_attachments(tid, [(saved.attachment_id, saved.name)])
+            with lock:
+                successes.append(res[0][0].attachment_id)
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=("zeus_a",))
+    t2 = threading.Thread(target=_worker, args=("zeus_b",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(successes) == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], AttachmentNotFoundError)
+    assert str(tmp_path) not in str(errors[0])
+
+    # Batch claim rollback: if the 2nd os.replace raises FileNotFoundError, the 1st is restored.
+    a1 = store.save_pending(_PNG_1X1, filename="one.png")
+    a2 = store.save_pending(_PNG_1X1, filename="two.png")
+    real_replace = os.replace
+    calls = 0
+
+    def _flaky_replace(src: Any, dst: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise FileNotFoundError(2, "No such file", str(src))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _flaky_replace)
+    with pytest.raises(AttachmentNotFoundError) as exc_info:
+        store.claim_attachments(
+            "zeus_batch",
+            [(a1.attachment_id, a1.name), (a2.attachment_id, a2.name)],
+        )
+    assert str(tmp_path) not in str(exc_info.value)
+    assert (store.root_dir / a1.attachment_id).is_file()
+    assert not any(p.name.startswith("zeus_batch-") for p in store.root_dir.iterdir())
+
+
+def test_send_message_409_preserves_pending_for_steer_fallback_and_releases_on_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.providers.types import LLMResponse, MockLLMProvider, UsageStats
+    from olympus.session.zeus import ZeusConfig, ZeusService
+
+    olympus_home = tmp_path / "home"
+    monkeypatch.setenv("OLYMPUS_HOME", str(olympus_home))
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _factory(**kwargs: Any) -> ZeusService:
+        svc = ZeusService(
+            provider=MockLLMProvider(
+                [
+                    LLMResponse(
+                        content="Done",
+                        usage=UsageStats(input_tokens=5, output_tokens=5),
+                    )
+                ]
+            ),
+            config=ZeusConfig(
+                olympus_home=kwargs["olympus_home"],
+                use_external_host_driver=False,
+            ),
+        )
+        orig_send = svc.send_message
+
+        def _blocking_send(message: str, **send_kwargs: Any):
+            if message == "HOLD_TURN":
+                started_ev.set()
+                release_ev.wait(timeout=5.0)
+            return orig_send(message, **send_kwargs)
+
+        svc.send_message = _blocking_send  # type: ignore[method-assign]
+        return svc
+
+    store = RunStore(tmp_path / ".olympus" / "state.db")
+    app = create_fastapi_app(
+        AriadneApp(
+            store=store,
+            workspace_root=tmp_path,
+            olympus_home=olympus_home,
+            zeus_service_factory=_factory,
+        )
+    )
+    client = TestClient(app)
+
+    thread_id = client.post("/api/zeus/threads", json={"title": "Conflict Test"}).json()[
+        "thread"
+    ]["thread_id"]
+
+    # Invalid attachment in send_message must release the reserved turn (no sticky 409).
+    bad_resp = client.post(
+        f"/api/zeus/threads/{thread_id}/messages",
+        json={
+            "message": "bad attachment",
+            "attachments": [{"attachment_id": f"pending-{'0' * 32}.png", "name": "missing.png"}],
+        },
+    )
+    assert bad_resp.status_code == 404
+
+    # Start a long-running active turn on the same thread (proves reservation was released).
+    first = client.post(
+        f"/api/zeus/threads/{thread_id}/messages",
+        json={"message": "HOLD_TURN"},
+    )
+    assert first.status_code == 200
+    assert started_ev.wait(timeout=5.0)
+
+    # Upload pending attachment and hit 409 on send_message.
+    up = client.post(
+        "/api/zeus/attachments",
+        content=_PNG_1X1,
+        headers={"Content-Type": "image/png", "X-Attachment-Name": "retry.png"},
+    )
+    assert up.status_code == 200
+    pending_att = up.json()["attachment"]
+    pending_path = olympus_home / "attachments" / pending_att["attachment_id"]
+
+    conflict = client.post(
+        f"/api/zeus/threads/{thread_id}/messages",
+        json={
+            "message": "Follow-up with screenshot",
+            "attachments": [
+                {"attachment_id": pending_att["attachment_id"], "name": pending_att["name"]}
+            ],
+        },
+    )
+    assert conflict.status_code == 409
+    # Crucial: pending file was NOT prematurely renamed on 409.
+    assert pending_path.is_file()
+
+    # Fallback to steer with the same pending attachment succeeds and claims it.
+    steer = client.post(
+        f"/api/zeus/threads/{thread_id}/steer",
+        json={
+            "message": "Follow-up with screenshot",
+            "mode": "steer",
+            "attachments": [
+                {"attachment_id": pending_att["attachment_id"], "name": pending_att["name"]}
+            ],
+        },
+    )
+    assert steer.status_code == 200
+    assert not pending_path.exists()
+    queued = steer.json().get("queued_message")
+    assert queued is not None
+    assert len(queued["attachments"]) == 1
+    assert not queued["attachments"][0]["attachment_id"].startswith("pending-")
+
+    release_ev.set()

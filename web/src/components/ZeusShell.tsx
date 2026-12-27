@@ -1215,6 +1215,15 @@ export function ZeusShell({
     setAttachmentNotice(null);
   }, []);
 
+  const prevTargetThreadIdRef = useRef<string | null>(targetThreadId);
+  useEffect(() => {
+    const prev = prevTargetThreadIdRef.current;
+    prevTargetThreadIdRef.current = targetThreadId;
+    if (prev !== null && prev !== targetThreadId) {
+      clearComposerAttachments();
+    }
+  }, [targetThreadId, clearComposerAttachments]);
+
   useEffect(() => {
     composerAttachmentsRef.current = composerAttachments;
   }, [composerAttachments]);
@@ -1465,6 +1474,7 @@ export function ZeusShell({
     setSending(true);
     setSendError(null);
     setAttachmentNotice(null);
+    let activeSendTargetId = targetThreadId;
     try {
       let sendTargetId = targetThreadId;
       let nextIds = visibleChapterIds;
@@ -1474,6 +1484,7 @@ export function ZeusShell({
         mergeThreadIntoSnapshot(created.thread);
         nextIds = [sendTargetId];
       }
+      activeSendTargetId = sendTargetId;
       lastSubmittedRef.current = { threadId: sendTargetId, text };
       const modelPayload = {
         ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
@@ -1527,9 +1538,10 @@ export function ZeusShell({
         mergeThreadIntoSnapshot(refreshedHead.thread);
       }
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && targetThreadId) {
+      const conflictThreadId = activeSendTargetId ?? targetThreadId;
+      if (err instanceof ApiError && err.status === 409 && conflictThreadId) {
         try {
-          const fallback = await steerZeusThread(targetThreadId, {
+          const fallback = await steerZeusThread(conflictThreadId, {
             message: text,
             mode: "steer",
             ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
@@ -1539,7 +1551,7 @@ export function ZeusShell({
           setDraft("");
           clearComposerAttachments();
           if (fallback.turn) setTrackedTurn(fallback.turn);
-          await loadChapters(visibleChapterIds, targetThreadId);
+          await loadChapters(visibleChapterIds, conflictThreadId);
           return;
         } catch (fallbackErr) {
           setSendError(

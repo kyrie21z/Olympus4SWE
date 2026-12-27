@@ -2345,12 +2345,50 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     def distill_zeus_thread(thread_id: str) -> ZeusDigestResponse:
         return service.zeus_bridge.distill_thread(thread_id)
 
+    def _enforce_same_origin_upload(request: Request) -> None:
+        """Reject cross-site browser requests (including CORS simple requests) with 403."""
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site in ("cross-site", "same-site"):
+            raise StarletteHTTPException(
+                status_code=403,
+                detail="Cross-site attachment uploads are forbidden.",
+            )
+        origin = (request.headers.get("origin") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                raise StarletteHTTPException(
+                    status_code=403,
+                    detail="Cross-origin attachment uploads are forbidden.",
+                )
+            parsed = urlsplit(origin)
+            origin_host = (parsed.hostname or "").lower()
+            origin_port = parsed.port
+            if origin_port is None:
+                origin_port = 443 if parsed.scheme.lower() == "https" else 80
+            raw_host = (request.headers.get("host") or "").strip()
+            host_parsed = urlsplit(f"http://{raw_host}") if raw_host else None
+            req_host = (host_parsed.hostname or "").lower() if host_parsed else ""
+            req_port = host_parsed.port if host_parsed else None
+            if req_port is None:
+                req_port = 443 if request.url.scheme.lower() == "https" else 80
+            if (
+                not origin_host
+                or not req_host
+                or origin_host != req_host
+                or origin_port != req_port
+            ):
+                raise StarletteHTTPException(
+                    status_code=403,
+                    detail="Cross-origin attachment uploads are forbidden.",
+                )
+
     @api.post(
         "/api/zeus/attachments",
         response_model=ZeusAttachmentUploadResponse,
         responses=write_responses,
     )
     async def upload_zeus_attachment(request: Request) -> ZeusAttachmentUploadResponse:
+        _enforce_same_origin_upload(request)
         content_type = request.headers.get("content-type", "")
         is_multipart = "multipart/form-data" in content_type.lower()
         max_wire_bytes = (
@@ -2403,6 +2441,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
                 "X-Content-Type-Options": "nosniff",
                 "Cache-Control": cache_control,
                 "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Cross-Origin-Resource-Policy": "same-origin",
             },
         )
 

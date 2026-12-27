@@ -1548,6 +1548,51 @@ def _checkout_base_ref(repo_root: Path, sandbox_path: Path, base_ref: str) -> st
     return resolved_sha
 
 
+def _normalize_scope_paths(raw: Any) -> list[str]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        return []
+    return [str(p).strip() for p in raw if p is not None and str(p).strip()]
+
+
+def _resolve_effective_scope(
+    *,
+    sketch: ArchitectSketch | None,
+    state: Mapping[str, Any],
+    persisted_state: Mapping[str, Any] | None = None,
+    explicit_strict: bool | None = None,
+) -> tuple[list[str], bool]:
+    state_scope_paths = _normalize_scope_paths(state.get("scope_paths"))
+    persisted_write_scope = (
+        _normalize_scope_paths(persisted_state.get("write_scope"))
+        if persisted_state is not None
+        else []
+    )
+    if sketch is not None:
+        effective_write_scope = list(sketch.write_scope)
+    elif state_scope_paths:
+        effective_write_scope = state_scope_paths
+    else:
+        effective_write_scope = persisted_write_scope
+
+    if explicit_strict is not None:
+        raw_strict = explicit_strict
+    else:
+        persisted_strict = (
+            persisted_state.get("strict_scope") if persisted_state is not None else None
+        )
+        state_strict = state.get("scope_enforcement") == "strict" and bool(state_scope_paths)
+        raw_strict = (
+            (persisted_strict or state_strict)
+            if isinstance(persisted_strict, bool)
+            else (sketch is not None or state_strict)
+        )
+
+    effective_strict_scope = (
+        raw_strict if (sketch is not None or bool(effective_write_scope)) else False
+    )
+    return effective_write_scope, effective_strict_scope
+
+
 class CraftStage:
     """Cohesive handler for all six orthogonal evidence-first craft primitives."""
 
@@ -1840,9 +1885,18 @@ class CraftStage:
         *,
         node_name: str = "verify_surface",
         strict_scope: bool | None = None,
+        allowed_write_scope: Sequence[str] | None = None,
     ) -> list[str]:
-        effective_strict = (sketch is not None) if strict_scope is None else strict_scope
-        allowed_scope = list(sketch.write_scope) if sketch is not None else []
+        allowed_scope = (
+            list(sketch.write_scope)
+            if sketch is not None
+            else _normalize_scope_paths(allowed_write_scope)
+        )
+        effective_strict = (
+            (sketch is not None or bool(allowed_scope))
+            if strict_scope is None
+            else (strict_scope and (sketch is not None or bool(allowed_scope)))
+        )
         forbidden_globs = list(sketch.forbidden_globs) if sketch is not None else []
         strict_gate = run_diff_gate(
             handle,
@@ -1860,9 +1914,7 @@ class CraftStage:
             )
         changed = collect_sandbox_changes(handle, baseline)
         policy = WorkspacePolicy(
-            allowed_write_scope=(
-                list(sketch.write_scope) if (sketch is not None and effective_strict) else None
-            ),
+            allowed_write_scope=allowed_scope if effective_strict else None,
             forbidden_write_scope=forbidden_globs,
         )
         ws_root = self.workspace_root.resolve()
@@ -3228,19 +3280,12 @@ class CraftStage:
         prior_review = self._hydrate_model(run_id, state, "interrogate_report", InterrogateReport)
         handle, baseline = self._ensure_sandbox(run_id)
 
-        raw_scope_paths = state.get("scope_paths", [])
-        state_scope_paths = (
-            [str(p).strip() for p in raw_scope_paths if str(p).strip()]
-            if isinstance(raw_scope_paths, list)
-            else []
-        )
-        effective_write_scope = (
-            list(sketch.write_scope) if sketch is not None else state_scope_paths
+        effective_write_scope, effective_strict_scope = _resolve_effective_scope(
+            sketch=sketch,
+            state=state,
+            explicit_strict=strict_scope,
         )
         effective_forbidden = list(sketch.forbidden_globs) if sketch is not None else []
-        effective_strict_scope = (
-            strict_scope if (sketch is not None or bool(effective_write_scope)) else False
-        )
         cleanup_write_scope: Sequence[str] | None = (
             effective_write_scope if effective_strict_scope else None
         )
@@ -3588,6 +3633,7 @@ class CraftStage:
             "craft_changed_paths": list(gate_result.changed_paths),
             "sandbox_path": str(handle.workspace_path),
             "strict_scope": effective_strict_scope,
+            "write_scope": list(effective_write_scope),
         }
         failing_test_receipt: dict[str, Any] | None = None
         if red_test_receipt is not None and green_test_receipt is not None:
@@ -4319,19 +4365,19 @@ class CraftStage:
                 )
 
         persisted_state = self._load_persisted(run_id)
-        persisted_strict = persisted_state.get("strict_scope")
-        effective_strict_scope = (
-            persisted_strict if isinstance(persisted_strict, bool) else (sketch is not None)
+        effective_write_scope, effective_strict_scope = _resolve_effective_scope(
+            sketch=sketch,
+            state=state,
+            persisted_state=persisted_state,
+        )
+        cleanup_write_scope: Sequence[str] | None = (
+            effective_write_scope if effective_strict_scope else None
         )
         if not require_commands:
             clean_ephemeral_artifacts(
                 handle,
                 baseline,
-                write_scope=(
-                    list(sketch.write_scope)
-                    if (sketch is not None and effective_strict_scope)
-                    else None
-                ),
+                write_scope=cleanup_write_scope,
             )
             changed = collect_sandbox_changes(handle, baseline)
             if not changed:
@@ -4348,7 +4394,7 @@ class CraftStage:
                 gate = run_diff_gate(
                     handle,
                     baseline,
-                    allowed_write_scope=list(sketch.write_scope) if sketch is not None else [],
+                    allowed_write_scope=effective_write_scope,
                     forbidden_globs=list(sketch.forbidden_globs) if sketch is not None else [],
                     strict_scope=effective_strict_scope,
                 )
@@ -4435,11 +4481,7 @@ class CraftStage:
             clean_ephemeral_artifacts(
                 handle,
                 baseline,
-                write_scope=(
-                    list(sketch.write_scope)
-                    if (sketch is not None and effective_strict_scope)
-                    else None
-                ),
+                write_scope=cleanup_write_scope,
             )
             applied_paths = self._promote_sandbox_to_workspace(
                 handle,
@@ -4447,6 +4489,7 @@ class CraftStage:
                 sketch,
                 node_name=node_name,
                 strict_scope=effective_strict_scope,
+                allowed_write_scope=effective_write_scope,
             )
             remove_sandbox(handle)
         return {

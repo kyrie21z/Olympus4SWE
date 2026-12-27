@@ -4,6 +4,7 @@ for Issue #190 (`pstack_bugfix`, `investigate`, and non-overlapping builtin mani
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -2247,3 +2248,292 @@ def test_pstack_bugfix_uncapped_max_steps_and_legacy_hash_compat(tmp_path: Path)
         max_steps=None,
     )
     assert seen_max_steps == [None]
+
+
+def _init_scoped_web_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "public").mkdir(parents=True, exist_ok=True)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    (repo / "public" / "app.js").write_text("export const version = 1;\n", encoding="utf-8")
+    (repo / "tests" / "test_app.js").write_text("assert(version === 1);\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+
+def test_pstack_bugfix_strict_scope_without_sketch_verifies_and_promotes(
+    tmp_path: Path,
+) -> None:
+    """Issue #567: sketchless build_direct + verify_surface preserves state/persisted write_scope
+    under strict scope enforcement and promotes in-scope edits cleanly."""
+    scope_paths = ["public/app.js", "tests/**"]
+    state = {"scope_enforcement": "strict", "scope_paths": scope_paths}
+
+    for idx, verify_state in enumerate((state, {})):
+        repo = tmp_path / f"repo_{idx}"
+        _init_scoped_web_repo(repo)
+        store = RunStore(tmp_path / f"olympus_567_ok_{idx}.sqlite")
+
+        def _worker(req: DriverTurnRequest) -> str:
+            (req.workspace_path / "public" / "app.js").write_text(
+                "export const version = 2;\n", encoding="utf-8"
+            )
+            (req.workspace_path / "tests" / "test_app.js").write_text(
+                "assert(version === 2);\n", encoding="utf-8"
+            )
+            return "updated in-scope files"
+
+        run_id = store.create_run(
+            title=f"Strict sketchless bugfix ok #{idx}",
+            mode=RunMode.EXECUTION,
+            workflow_name="pstack_bugfix",
+            workspace_root=repo,
+        )
+        artifacts_root = tmp_path / f"artifacts_{idx}"
+        stage = CraftStage(
+            store=store,
+            workspace_root=repo,
+            artifacts_root=artifacts_root,
+            sandbox_root=tmp_path / f"sandboxes_{idx}",
+            provider=_mock_provider([]),
+            execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        )
+        stage.build_direct(
+            run_id=run_id,
+            raw_input="Bump version to 2",
+            state=state,
+            require_sketch=False,
+            strict_scope=True,
+        )
+        persisted = json.loads(
+            (artifacts_root / run_id / "craft" / "state.json").read_text(encoding="utf-8")
+        )
+        assert persisted["strict_scope"] is True
+        assert persisted["write_scope"] == scope_paths
+
+        out = stage.verify_surface(
+            run_id=run_id,
+            state=verify_state,
+            require_commands=False,
+            apply_to_workspace=True,
+        )
+        assert out["surface_verification"]["passed"] is True
+        assert sorted(out["applied_paths"]) == ["public/app.js", "tests/test_app.js"]
+        assert (repo / "public" / "app.js").read_text(encoding="utf-8") == (
+            "export const version = 2;\n"
+        )
+        assert (repo / "tests" / "test_app.js").read_text(encoding="utf-8") == (
+            "assert(version === 2);\n"
+        )
+
+
+def test_pstack_bugfix_strict_scope_without_sketch_rejects_out_of_scope_files(
+    tmp_path: Path,
+) -> None:
+    """Issue #567: sketchless strict verify_surface and _promote_sandbox_to_workspace still
+    reject edits outside scope_paths (from state or persisted write_scope)."""
+    repo = tmp_path / "repo"
+    _init_scoped_web_repo(repo)
+    store = RunStore(tmp_path / "olympus_567_reject.sqlite")
+    scope_paths = ["public/app.js", "tests/**"]
+    state = {"scope_enforcement": "strict", "scope_paths": scope_paths}
+
+    def _worker(req: DriverTurnRequest) -> str:
+        (req.workspace_path / "public" / "app.js").write_text(
+            "export const version = 2;\n", encoding="utf-8"
+        )
+        return "updated app.js"
+
+    run_id = store.create_run(
+        title="Strict sketchless bugfix reject",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=repo,
+    )
+    stage = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+    )
+    stage.build_direct(
+        run_id=run_id,
+        raw_input="Bump version to 2",
+        state=state,
+        require_sketch=False,
+        strict_scope=True,
+    )
+    handle, baseline = stage._ensure_sandbox(run_id)
+    (handle.workspace_path / "README.md").write_text("# Unauthorized edit\n", encoding="utf-8")
+
+    for verify_state in (state, {}):
+        with pytest.raises(CraftPause) as exc_info:
+            stage.verify_surface(
+                run_id=run_id,
+                state=verify_state,
+                require_commands=False,
+                apply_to_workspace=True,
+            )
+        assert exc_info.value.state_updates["route"] == "blocked"
+        assert "workspace_diff (diff_gate)=fail (exit=1)" in exc_info.value.reason
+        checks = exc_info.value.state_updates["surface_verification"]["checks"]
+        assert any(
+            c["surface"] == "workspace_diff" and "README.md" in c["evidence"] for c in checks
+        )
+
+    with pytest.raises(CraftPause) as promo_exc:
+        stage._promote_sandbox_to_workspace(
+            handle,
+            baseline,
+            None,
+            strict_scope=True,
+            allowed_write_scope=scope_paths,
+        )
+    assert promo_exc.value.state_updates["route"] == "blocked"
+    assert "README.md" in promo_exc.value.reason
+    assert (repo / "README.md").read_text(encoding="utf-8") == "# Demo\n"
+    assert (repo / "public" / "app.js").read_text(encoding="utf-8") == "export const version = 1;\n"
+
+
+def test_verify_surface_sketchless_legacy_persisted_strict_without_scope_does_not_deadlock(
+    tmp_path: Path,
+) -> None:
+    """Issue #567: legacy/defensive persisted strict_scope=True with empty write_scope when
+    sketch is None must never deadlock run_diff_gate or promotion with allowed_write_scope=[]."""
+    fixed_code = (
+        "def apply_discount(price: int, percent: int) -> int:\n"
+        "    return price - (price * percent // 100)\n"
+    )
+    for idx, direct_promote in enumerate((False, True)):
+        repo = tmp_path / f"repo_{idx}"
+        _init_buggy_repo(repo, with_failing_test=False)
+        store = RunStore(tmp_path / f"olympus_567_legacy_{idx}.sqlite")
+
+        def _worker(req: DriverTurnRequest) -> str:
+            (req.workspace_path / "pricing.py").write_text(fixed_code, encoding="utf-8")
+            return "fixed"
+
+        run_id = store.create_run(
+            title=f"Legacy persisted strict without scope #{idx}",
+            mode=RunMode.EXECUTION,
+            workflow_name="pstack_bugfix",
+            workspace_root=repo,
+        )
+        artifacts_root = tmp_path / f"artifacts_{idx}"
+        stage = CraftStage(
+            store=store,
+            workspace_root=repo,
+            artifacts_root=artifacts_root,
+            sandbox_root=tmp_path / f"sandboxes_{idx}",
+            provider=_mock_provider([]),
+            execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        )
+        stage.build_direct(
+            run_id=run_id,
+            raw_input="Fix apply_discount",
+            state={},
+            require_sketch=False,
+            strict_scope=False,
+        )
+        state_path = artifacts_root / run_id / "craft" / "state.json"
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        persisted["strict_scope"] = True
+        persisted.pop("write_scope", None)
+        state_path.write_text(json.dumps(persisted), encoding="utf-8")
+
+        if direct_promote:
+            handle, baseline = stage._ensure_sandbox(run_id)
+            applied = stage._promote_sandbox_to_workspace(
+                handle,
+                baseline,
+                None,
+                strict_scope=True,
+                allowed_write_scope=[],
+            )
+            assert applied == ["pricing.py"]
+        else:
+            out = stage.verify_surface(
+                run_id=run_id,
+                state={},
+                require_commands=False,
+                apply_to_workspace=True,
+            )
+            assert out["surface_verification"]["passed"] is True
+            assert out["applied_paths"] == ["pricing.py"]
+        assert (repo / "pricing.py").read_text(encoding="utf-8") == fixed_code
+
+
+def test_pstack_bugfix_graph_e2e_strict_scope_without_sketch(tmp_path: Path) -> None:
+    """Issue #567 E2E: pstack_bugfix graph run with scope_enforcement='strict' and explicit
+    scope_paths passes build -> interrogate -> verify_surface and promotes cleanly."""
+    repo = tmp_path / "repo"
+    _init_scoped_web_repo(repo)
+    store = RunStore(tmp_path / "olympus_567_e2e.sqlite")
+
+    def _driver(req: DriverTurnRequest) -> str:
+        if req.actor == "hephaestus:build":
+            (req.workspace_path / "public" / "app.js").write_text(
+                "export const version = 2;\n", encoding="utf-8"
+            )
+            (req.workspace_path / "tests" / "test_app.js").write_text(
+                "assert(version === 2);\n", encoding="utf-8"
+            )
+            return "fixed version"
+        if req.actor.startswith("momus"):
+            return InterrogateReport(
+                verdict="pass",
+                findings=[],
+                summary="Changes verified in scope.",
+            ).model_dump_json()
+        raise AssertionError(f"Unexpected actor: {req.actor}")
+
+    wf = load_workflow("pstack_bugfix")
+    run_id = store.create_run(
+        title="pstack_bugfix strict scope E2E",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=repo,
+        scope_paths=["public/app.js", "tests/**"],
+    )
+    runtime = WorkflowRuntime(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        apply_to_workspace=True,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="scripted",
+            worker_driver="scripted",
+            reviewer_driver="scripted",
+        ),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_driver)}),
+    )
+    result = run_graph(
+        build_graph(wf),
+        {
+            "run_id": run_id,
+            "raw_input": "Bump version to 2 in public/app.js and tests/test_app.js",
+            "scope_enforcement": "strict",
+            "scope_paths": ["public/app.js", "tests/**"],
+            "_runtime": runtime,
+        },
+    )
+    assert result.get("_paused_node") is None
+    assert result["surface_verification"]["passed"] is True
+    assert sorted(result["applied_paths"]) == ["public/app.js", "tests/test_app.js"]
+    assert (repo / "public" / "app.js").read_text(encoding="utf-8") == (
+        "export const version = 2;\n"
+    )
+    assert (repo / "tests" / "test_app.js").read_text(encoding="utf-8") == (
+        "assert(version === 2);\n"
+    )
+

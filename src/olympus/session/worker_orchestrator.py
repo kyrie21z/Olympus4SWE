@@ -565,7 +565,18 @@ class WorkerOrchestrator:
 
         registry = self._driver_registry_for(run_id)
         needs_read_only = bool(spec.read_only or spec.worker_role == "verifier")
-        role_slot = "reviewer" if needs_read_only else "worker"
+        if spec.worker_role == "verifier":
+            role_slot = "reviewer"
+        elif spec.read_only:
+            worker_slot_target = self.execution_drivers.resolve_target_for_role("worker")
+            reviewer_slot_target = self.execution_drivers.resolve_target_for_role("reviewer")
+            use_reviewer = (
+                reviewer_slot_target.driver != "auto"
+                or worker_slot_target.driver in {"auto", "antigravity", "agy"}
+            )
+            role_slot = "reviewer" if use_reviewer else "worker"
+        else:
+            role_slot = "worker"
         slot_target = self.execution_drivers.resolve_target_for_role(role_slot)
         if spec.driver and spec.driver.strip():
             raw_spec = spec.driver.strip()

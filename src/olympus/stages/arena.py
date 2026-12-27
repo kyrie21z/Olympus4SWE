@@ -1221,7 +1221,9 @@ class ArenaStage:
             return self.model_provider(model)
         return self.provider
 
-    def _resolve_role_driver_spec(self, role: str) -> tuple[str, str]:
+    def _resolve_role_driver_spec(
+        self, role: str, *, require_read_only: bool = False
+    ) -> tuple[str, str]:
         normalized = role.strip().lower()
         if normalized in self.execution_drivers.role_drivers:
             raw_spec = self.execution_drivers.role_drivers[normalized]
@@ -1232,7 +1234,9 @@ class ArenaStage:
             raw_spec = self.execution_drivers.role_drivers["arena_runner"]
         else:
             raw_spec = self.execution_drivers.resolve_driver_for_role(normalized)
-        resolved_spec = resolve_driver_spec(raw_spec, provider=self.provider)
+        resolved_spec = resolve_driver_spec(
+            raw_spec, provider=self.provider, require_read_only=require_read_only
+        )
         return normalized, resolved_spec
 
     def _resolve_role_driver(
@@ -1242,8 +1246,11 @@ class ArenaStage:
         node_name: str,
         role: str,
         cold_start: bool = True,
+        require_read_only: bool = False,
     ) -> tuple[AgentDriver, str | None, str]:
-        normalized, resolved_spec = self._resolve_role_driver_spec(role)
+        normalized, resolved_spec = self._resolve_role_driver_spec(
+            role, require_read_only=require_read_only
+        )
         self._append_event(
             run_id=run_id,
             event_type="arena.role_dispatched",
@@ -1297,6 +1304,7 @@ class ArenaStage:
             node_name=node_name,
             role=role,
             cold_start=True,
+            require_read_only=True,
         )
         trace_path = self._arena_dir(run_id) / f"{trace_name}.jsonl"
         prompt = user_prompt

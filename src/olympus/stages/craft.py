@@ -1670,9 +1670,12 @@ class CraftStage:
         node_name: str,
         role: str,
         cold_start: bool = True,
+        require_read_only: bool = False,
     ) -> tuple[AgentDriver, str | None, str]:
         raw_spec = self.execution_drivers.resolve_driver_for_role(role)
-        resolved_spec = resolve_driver_spec(raw_spec, provider=self.provider)
+        resolved_spec = resolve_driver_spec(
+            raw_spec, provider=self.provider, require_read_only=require_read_only
+        )
         self.store.append_event(
             run_id=run_id,
             stage="craft",
@@ -1729,6 +1732,7 @@ class CraftStage:
             node_name=node_name,
             role=role,
             cold_start=True,
+            require_read_only=True,
         )
         trace_path = (
             self._craft_dir(run_id, read_only_workspace=read_only_workspace)

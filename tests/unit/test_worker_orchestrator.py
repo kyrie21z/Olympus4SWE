@@ -780,3 +780,26 @@ def test_read_only_worker_routes_to_reviewer_slot_and_skips_antigravity(
         assert ro_driver2.name == "pi"
     finally:
         orch2.shutdown()
+
+    # 3. Explicit read-only-capable worker_driver with reviewer_driver="auto" preserves worker slot.
+    fake_registry = DriverRegistry(drivers={"fake_ext": _NamedDriver("fake_ext")})
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
+    orch3 = WorkerOrchestrator(
+        workspace_root=repo,
+        state_dir=tmp_path / "state3",
+        store=store,
+        provider=None,
+        driver_registry=fake_registry,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            worker_driver="fake_ext",
+            reviewer_driver="auto",
+        ),
+    )
+    try:
+        ro_driver3, _, _ = orch3._resolve_driver_target(
+            WorkerSpec(title="Inspect", prompt="inspect", read_only=True),
+            run_id="run-3",
+        )
+        assert ro_driver3.name == "fake_ext"
+    finally:
+        orch3.shutdown()

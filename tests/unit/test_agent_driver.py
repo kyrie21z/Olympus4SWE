@@ -253,3 +253,51 @@ def test_register_external_driver_supports_future_agents(
         assert outcome.completed and outcome.driver_name == "custom_cli"
     finally:
         unregister_external_driver("custom_cli")
+
+
+@pytest.mark.real_driver_resolution
+def test_craft_and_arena_structured_resolution_skips_antigravity_while_runners_allow_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.core.store import RunStore
+    from olympus.stages.arena import ArenaStage
+    from olympus.stages.craft import CraftStage
+
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+
+    store = RunStore(tmp_path / "state.db")
+    provider = _StubExternalProvider()
+    cfg = ExecutionDriversConfig.resolve()
+
+    arena = ArenaStage(
+        store=store,
+        provider=provider,
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "artifacts",
+        execution_drivers=cfg,
+    )
+    # Writable runner resolution allows antigravity.
+    _, runner_spec = arena._resolve_role_driver_spec("arena_runner_1")
+    assert runner_spec == "antigravity"
+    # Read-only structured resolution skips antigravity.
+    with pytest.raises(ExternalDriverUnavailableError):
+        arena._resolve_role_driver_spec("judge", require_read_only=True)
+
+    craft = CraftStage(
+        store=store,
+        provider=provider,
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "artifacts",
+        execution_drivers=cfg,
+    )
+    with pytest.raises(ExternalDriverUnavailableError):
+        craft._resolve_role_driver(
+            run_id="run-1",
+            node_name="brief",
+            role="architect",
+            require_read_only=True,
+        )

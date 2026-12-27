@@ -11,6 +11,7 @@ import type {
 } from "../api/types";
 import { localized } from "../i18n/localized";
 import { tr } from "../i18n/translate";
+import { localizeHermesProgressSummary } from "./hermesStageStrip";
 
 export const VIEWS = ["topology", "design", "matrix", "collaboration", "waterfall", "analysis", "events"] as const;
 export type View = (typeof VIEWS)[number];
@@ -318,9 +319,11 @@ const PROGRESS_LABELS = localized<Record<string, string>>({
   "hermes.worker_promotion_rejected": "Hermes Worker 合入被拦截",
 });
 
+export { localizeHermesProgressSummary };
+
 export function progressText(event: RunProgressItem | null | undefined): string {
   if (!event) return tr("等待首条运行记录");
-  if (event.summary) return event.summary;
+  if (event.summary) return localizeHermesProgressSummary(event.summary, tr);
   const node = (event.node && NODE_LABELS[event.node]) || event.node || tr("工作流");
   const template = PROGRESS_LABELS[event.event_type] || "已记录运行更新";
   return tr(template, {

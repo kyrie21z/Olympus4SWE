@@ -210,6 +210,12 @@ export function ZeusHandoffExecutionCard({
         {steps.map((step, idx) => {
           const isDone = idx < vm.activeStepIndex;
           const isCurrent = idx === vm.activeStepIndex;
+          const activeStepClass =
+            step.key === "verify"
+              ? vm.phase === "repairing"
+                ? "border-warning/45 bg-warning-surface/85 text-warning-foreground"
+                : "border-info/45 bg-info-surface/85 text-info-foreground"
+              : "border-foreground/25 bg-card text-foreground";
           return (
             <div key={step.key} className="inline-flex items-center gap-1.5">
               <span
@@ -218,9 +224,10 @@ export function ZeusHandoffExecutionCard({
                   isDone
                     ? "border-success/35 bg-card/80 text-success-foreground"
                     : isCurrent
-                      ? "border-foreground/25 bg-card text-foreground"
+                      ? activeStepClass
                       : "border-border/70 bg-card/45 text-muted-foreground",
                 )}
+                data-step-key={step.key}
                 data-step-state={isDone ? "done" : isCurrent ? "active" : "pending"}
               >
                 {isDone ? (
@@ -261,13 +268,19 @@ export function ZeusHandoffExecutionCard({
                 total: vm.totalWorkers,
               })}
             </span>
-            <span className="font-mono tabular-nums">
+            <span className="zeus-handoff-worker-breakdown font-mono tabular-nums">
               {t("{running} 运行中 · {done} 已完成", {
                 running: vm.runningWorkers,
                 done: vm.completedWorkers,
               })}
               {vm.failedWorkers > 0
                 ? ` · ${t("{failed} 异常", { failed: vm.failedWorkers })}`
+                : ""}
+              {vm.cancelledWorkers > 0
+                ? ` · ${t("{cancelled} 已取消", { cancelled: vm.cancelledWorkers })}`
+                : ""}
+              {vm.queuedWorkers > 0
+                ? ` · ${t("{queued} 排队中", { queued: vm.queuedWorkers })}`
                 : ""}
             </span>
           </div>

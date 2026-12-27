@@ -781,3 +781,119 @@ test("finished explorer orch-* never preempts an actively running workflow in pr
     { kind: "run", runId: "run-impl-2" },
   );
 });
+
+test("resolveHandoffExecutionViewModel reconciles cancelled and queued worker counts with total", () => {
+  const delegation: ZeusDelegationView = {
+    delegation_id: "del-reconcile",
+    zeus_thread_id: "th-reconcile",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Deliver blacknote-v2",
+    status: "running",
+    dispatched_run_ids: ["orch-reconcile-1"],
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:05:00Z",
+  };
+  const projection = {
+    run_id: "orch-reconcile-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    stage_pipeline: [],
+    hermes_workers: [
+      { worker_id: "w-run", role: "builder", title: "Build UI", status: "running", step_count: 3 },
+      { worker_id: "w-done-1", role: "backend", title: "API", status: "completed", step_count: 5 },
+      { worker_id: "w-done-2", role: "ops", title: "Seed", status: "completed", step_count: 4 },
+      { worker_id: "w-fail", role: "ops", title: "Smoke", status: "failed", step_count: 2 },
+      { worker_id: "w-cancel-1", role: "builder", title: "Old draft 1", status: "cancelled", step_count: 1 },
+      { worker_id: "w-cancel-2", role: "builder", title: "Old draft 2", status: "cancelled", step_count: 1 },
+      { worker_id: "w-queue", role: "qa", title: "Pending check", status: "queued", step_count: 0 },
+    ],
+  } as unknown as RunProjection;
+
+  const vm = resolveHandoffExecutionViewModel({ delegation, projection });
+  assert.equal(vm.totalWorkers, 7);
+  assert.equal(vm.runningWorkers, 1);
+  assert.equal(vm.completedWorkers, 2);
+  assert.equal(vm.failedWorkers, 1);
+  assert.equal(vm.cancelledWorkers, 2);
+  assert.equal(vm.queuedWorkers, 1);
+  assert.equal(
+    vm.runningWorkers +
+      vm.completedWorkers +
+      vm.failedWorkers +
+      vm.cancelledWorkers +
+      vm.queuedWorkers,
+    vm.totalWorkers,
+  );
+});
+
+test("resolveHandoffExecutionViewModel highlights verification step during verifier worker and Round 2 rework", () => {
+  const delegation: ZeusDelegationView = {
+    delegation_id: "del-verify-step",
+    zeus_thread_id: "th-verify-step",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Verify and rework",
+    status: "running",
+    dispatched_run_ids: ["orch-verify-1"],
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:05:00Z",
+  };
+
+  // Case 1: Active verifier worker transitions phase to verifying & activeStepIndex = 1
+  const verifyingVm = resolveHandoffExecutionViewModel({
+    delegation,
+    projection: {
+      run_id: "orch-verify-1",
+      workflow_name: "hermes_orchestrator",
+      status: "running",
+      stage_pipeline: [],
+      hermes_workers: [
+        { worker_id: "w-build", role: "builder", title: "Implement", status: "completed", step_count: 6 },
+        { worker_id: "w-ver", role: "verifier", title: "Independent Verifier", status: "running", step_count: 2 },
+      ],
+    } as unknown as RunProjection,
+  });
+  assert.equal(verifyingVm.phase, "verifying");
+  assert.equal(verifyingVm.activeStepIndex, 1);
+
+  // Case 2: Round 2 rework after Round 1 receipt keeps phase=executing while highlighting step 1
+  const round1Receipt = makeReceipt({
+    receipt_id: "rcpt-r1",
+    run_id: "orch-verify-1",
+    round_index: 1,
+    verdict: "fail",
+    blocking_count: 1,
+  });
+  const reworkVm = resolveHandoffExecutionViewModel({
+    delegation,
+    latestReceipt: round1Receipt,
+    projection: {
+      run_id: "orch-verify-1",
+      workflow_name: "hermes_orchestrator",
+      status: "running",
+      stage_pipeline: [],
+      hermes_workers: [
+        { worker_id: "w-build-r2", role: "builder", title: "Round 2 fix", status: "running", step_count: 2 },
+      ],
+    } as unknown as RunProjection,
+  });
+  assert.equal(reworkVm.phase, "executing");
+  assert.equal(reworkVm.activeStepIndex, 1);
+
+  // Case 3: Pure initial execution without verifier or receipt keeps activeStepIndex = 0
+  const initialVm = resolveHandoffExecutionViewModel({
+    delegation,
+    projection: {
+      run_id: "orch-verify-1",
+      workflow_name: "hermes_orchestrator",
+      status: "running",
+      stage_pipeline: [],
+      hermes_workers: [
+        { worker_id: "w-build-r1", role: "builder", title: "Initial build", status: "running", step_count: 1 },
+      ],
+    } as unknown as RunProjection,
+  });
+  assert.equal(initialVm.phase, "executing");
+  assert.equal(initialVm.activeStepIndex, 0);
+});

@@ -113,6 +113,8 @@ export interface HandoffExecutionViewModel {
   runningWorkers: number;
   completedWorkers: number;
   failedWorkers: number;
+  cancelledWorkers: number;
+  queuedWorkers: number;
   workers: HandoffWorkerRow[];
 }
 
@@ -867,6 +869,14 @@ export function resolveHandoffExecutionViewModel(args: {
   const failedWorkers = workers.filter(
     (w) => w.status === "failed" || w.status === "timed_out",
   ).length;
+  const cancelledWorkers = workers.filter((w) => w.status === "cancelled").length;
+  const queuedWorkers = workers.filter((w) => w.status === "queued").length;
+
+  const hasRunningVerifierWorker = workers.some(
+    (w) => w.role === "verifier" && w.status === "running",
+  );
+  const hasVerifierWorker = workers.some((w) => w.role === "verifier");
+  const hasVerificationReceipt = Boolean(args.latestReceipt);
 
   const detectedPhase = detectProjectionPhase(args.projection, args.delegation);
   const summaryText = (args.delegation?.summary ?? "").trim();
@@ -899,7 +909,7 @@ export function resolveHandoffExecutionViewModel(args: {
   let phase: HandoffPhaseKind;
   if (detectedPhase === "repairing" || mentionsRepairing) {
     phase = "repairing";
-  } else if (detectedPhase === "verifying" || mentionsVerifying) {
+  } else if (detectedPhase === "verifying" || mentionsVerifying || hasRunningVerifierWorker) {
     phase = "verifying";
   } else if (detectedPhase === "completed") {
     phase = "completed";
@@ -911,6 +921,16 @@ export function resolveHandoffExecutionViewModel(args: {
     phase = "handoff_preparing";
   }
 
+  const workerCounts = {
+    totalWorkers: workers.length,
+    runningWorkers,
+    completedWorkers,
+    failedWorkers,
+    cancelledWorkers,
+    queuedWorkers,
+    workers,
+  };
+
   if (phase === "verifying") {
     return {
       isHermesFlow,
@@ -921,11 +941,7 @@ export function resolveHandoffExecutionViewModel(args: {
       activeStepIndex: 1,
       roundIndex,
       maxRounds,
-      totalWorkers: workers.length,
-      runningWorkers,
-      completedWorkers,
-      failedWorkers,
-      workers,
+      ...workerCounts,
     };
   }
 
@@ -942,11 +958,7 @@ export function resolveHandoffExecutionViewModel(args: {
       activeStepIndex: 1,
       roundIndex,
       maxRounds,
-      totalWorkers: workers.length,
-      runningWorkers,
-      completedWorkers,
-      failedWorkers,
-      workers,
+      ...workerCounts,
     };
   }
 
@@ -960,11 +972,7 @@ export function resolveHandoffExecutionViewModel(args: {
       activeStepIndex: 2,
       roundIndex,
       maxRounds,
-      totalWorkers: workers.length,
-      runningWorkers,
-      completedWorkers,
-      failedWorkers,
-      workers,
+      ...workerCounts,
     };
   }
 
@@ -978,15 +986,12 @@ export function resolveHandoffExecutionViewModel(args: {
       activeStepIndex: 1,
       roundIndex,
       maxRounds,
-      totalWorkers: workers.length,
-      runningWorkers,
-      completedWorkers,
-      failedWorkers,
-      workers,
+      ...workerCounts,
     };
   }
 
-  // `handoff_preparing` or `executing`
+  // `handoff_preparing` or `executing`: highlight verification step once a
+  // round receipt or verifier worker exists (e.g. Round 2 rework after Round 1).
   const liveHeadline =
     summaryText || t("已冻结验货单，Hermes 正在编排实现");
   return {
@@ -997,14 +1002,10 @@ export function resolveHandoffExecutionViewModel(args: {
     subcopy: t(
       "已确认验货单并交棒给 Hermes 开始实现，完成后将由独立验货员真跑验收并出具证据包。",
     ),
-    activeStepIndex: 0,
+    activeStepIndex: hasVerificationReceipt || hasVerifierWorker ? 1 : 0,
     roundIndex,
     maxRounds,
-    totalWorkers: workers.length,
-    runningWorkers,
-    completedWorkers,
-    failedWorkers,
-    workers,
+    ...workerCounts,
   };
 }
 

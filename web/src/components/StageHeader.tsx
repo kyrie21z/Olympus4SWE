@@ -1,6 +1,7 @@
 import { Fragment } from "react";
 
 import { localized, useT } from "../i18n";
+import { resolveHeaderStagePipeline } from "../lib/hermesStageStrip";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { statusMeta, VIEWS, type View } from "../lib/labels";
 import { highlightProgress } from "../lib/readingPosition";
@@ -42,6 +43,18 @@ const STAGES: Record<string, { label: string; icon: string; view: View; target: 
     label: "验收", view: "topology", target: "delivery-title",
     icon: "M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
   },
+  hermes_dispatch: {
+    label: "Hermes 派工", view: "topology", target: "workflow-graph",
+    icon: "M2 9h6v6H2zM16 3h6v6h-6zM16 15h6v6h-6zM8 12h4m4-6h-4v12h4",
+  },
+  hermes_execute: {
+    label: "Worker 实现", view: "topology", target: "workflow-graph",
+    icon: "m9 5 4-3 9 9-4 4-3-3L6 21a2 2 0 0 1-3-3l9-9z",
+  },
+  hermes_verify: {
+    label: "独立验货", view: "topology", target: "workflow-graph",
+    icon: "M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
+  },
 };
 
 function focusStage(target: HTMLElement) {
@@ -72,7 +85,8 @@ export function StageHeader({ workbench, state, onReplay }: {
   const showPause = Boolean(projection && hasTasks && (projection.status === "running" || paused));
   const canReopen = Boolean(projection && projection.status === "completed");
   const hasFailedDeliveryCriteria = (projection?.delivery_acceptance?.counts.failed ?? 0) > 0;
-  const stages = projection?.stage_pipeline || [];
+  const headerPipeline = resolveHeaderStagePipeline(projection);
+  const stages = headerPipeline.stages;
 
   function jumpToStage(id: string, status: string) {
     const destination = STAGES[id];
@@ -174,14 +188,19 @@ export function StageHeader({ workbench, state, onReplay }: {
         </div>
       </div>
       <div className="stage-bar-row">
-        <nav className="stage-pipeline" id="stage-pipeline" aria-label={t("阶段进度")}>
+        <nav
+          className="stage-pipeline"
+          id="stage-pipeline"
+          data-stage-mode={headerPipeline.mode}
+          aria-label={t("阶段进度")}
+        >
           {stages.map((stage, index) => {
             const destination = STAGES[stage.id];
-            const label = destination ? t(destination.label) : stage.label;
+            const label = destination ? t(destination.label) : t(stage.label);
             const status = t(STAGE_STATUS[stage.status] ?? "◷ 等待");
             return (
               <Fragment key={stage.id || index}>
-                <button type="button" className="stage-step" data-status={stage.status}
+                <button type="button" className="stage-step" data-stage-id={stage.id} data-status={stage.status}
                   disabled={!destination || projection?.run_id !== state.runId}
                   title={`${label} · ${status}`} aria-label={`${label} · ${status}`}
                   onClick={() => jumpToStage(stage.id, stage.status)}>

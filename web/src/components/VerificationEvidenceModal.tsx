@@ -4,7 +4,7 @@
  * light/dark theme tokens, Esc & backdrop close, real screenshot gallery +
  * lightbox zoom, on-demand redacted log preview, and collapsed L2 audit metadata.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -29,6 +29,7 @@ import {
 import { useT } from "../i18n";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
+import { tokenizeInlineCode, tokenizeInlineMarkdown } from "../lib/inlineCode";
 import {
   collectAllFindings,
   computeReceiptMetrics,
@@ -67,12 +68,62 @@ function isolationLabel(
   return t("策略与完整性校验 (policy_plus_integrity)");
 }
 
+function renderInlineCodeNodes(text: string, keyPrefix: string) {
+  return tokenizeInlineCode(text).map((tok, idx) =>
+    tok.kind === "code" ? (
+      <code
+        key={`${keyPrefix}-c-${idx}`}
+        className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
+      >
+        {tok.value}
+      </code>
+    ) : (
+      <Fragment key={`${keyPrefix}-t-${idx}`}>{tok.value}</Fragment>
+    ),
+  );
+}
+
+/**
+ * Pure React inline Markdown renderer (`**strong**` and `` `code` ``) with
+ * zero `dangerouslySetInnerHTML`, ensuring finding descriptions, repro steps,
+ * fix hints, and summaries never leak raw Markdown markers.
+ */
+function InlineEvidenceMarkdown({ text }: { text: string }) {
+  const tokens = tokenizeInlineMarkdown(text);
+  if (tokens.length === 0) return null;
+  return (
+    <>
+      {tokens.map((tok, idx) => {
+        if (tok.kind === "code") {
+          return (
+            <code
+              key={idx}
+              className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
+            >
+              {tok.value}
+            </code>
+          );
+        }
+        if (tok.kind === "strong") {
+          return (
+            <strong key={idx} className="font-semibold text-foreground">
+              {renderInlineCodeNodes(tok.value, `s-${idx}`)}
+            </strong>
+          );
+        }
+        return <Fragment key={idx}>{tok.value}</Fragment>;
+      })}
+    </>
+  );
+}
+
 export function VerificationEvidenceModal({
   receipt,
   onClose,
 }: VerificationEvidenceModalProps) {
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -110,6 +161,13 @@ export function VerificationEvidenceModal({
     setLogLoadingUrl(null);
     setCopiedLog(false);
   }, [receipt?.receipt_id]);
+
+  // Reset modal body scroll position whenever the active tab or receipt changes
+  useEffect(() => {
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+  }, [section, receipt?.receipt_id]);
 
   // Synchronize native `<dialog>` top-layer lifecycle, Esc, and backdrop dismiss.
   // Keyed on `Boolean(receipt)` rather than `receipt_id` so switching receipts while
@@ -260,7 +318,9 @@ export function VerificationEvidenceModal({
             <UiBadge variant={isBlocking ? "error" : "warning"} size="sm">
               {isBlocking ? t("红牌阻塞") : t("黄牌建议")}
             </UiBadge>
-            <span className="font-medium text-foreground">{finding.title}</span>
+            <span className="font-medium text-foreground">
+              <InlineEvidenceMarkdown text={finding.title} />
+            </span>
           </div>
           {finding.evidence_url && (
             <Button
@@ -274,7 +334,9 @@ export function VerificationEvidenceModal({
           )}
         </div>
         {finding.description && (
-          <p className="m-0 leading-relaxed text-foreground/90">{finding.description}</p>
+          <p className="m-0 leading-relaxed text-foreground/90">
+            <InlineEvidenceMarkdown text={finding.description} />
+          </p>
         )}
         {(finding.repro_steps?.length ?? 0) > 0 && (
           <div className="flex flex-col gap-1 rounded-md border border-border/60 bg-card/85 px-2.5 py-2">
@@ -283,7 +345,9 @@ export function VerificationEvidenceModal({
             </span>
             <ol className="m-0 flex list-decimal flex-col gap-1 pl-4 text-xs text-foreground/90">
               {(finding.repro_steps ?? []).map((step, idx) => (
-                <li key={`${finding.finding_id}-step-${idx}`}>{step}</li>
+                <li key={`${finding.finding_id}-step-${idx}`}>
+                  <InlineEvidenceMarkdown text={step} />
+                </li>
               ))}
             </ol>
           </div>
@@ -291,7 +355,9 @@ export function VerificationEvidenceModal({
         {finding.remediation_hint && (
           <div className="rounded-md border border-border/60 bg-card/75 px-2.5 py-1.5 text-xs text-muted-foreground">
             <span className="font-medium text-foreground">{t("修复建议：")}</span>
-            <span>{finding.remediation_hint}</span>
+            <span>
+              <InlineEvidenceMarkdown text={finding.remediation_hint} />
+            </span>
           </div>
         )}
       </div>
@@ -334,8 +400,8 @@ export function VerificationEvidenceModal({
               >
                 {t("完整验货证据包")}
               </h2>
-              <p className="m-0 text-xs text-muted-foreground">
-                {receipt.summary || verdict.headline}
+              <p className="verification-modal-summary m-0 text-xs text-muted-foreground">
+                <InlineEvidenceMarkdown text={receipt.summary || verdict.headline} />
               </p>
             </div>
             <Button
@@ -411,7 +477,10 @@ export function VerificationEvidenceModal({
         </header>
 
         {/* Scrollable L1 Content Body */}
-        <div className="flex flex-1 flex-col gap-5 overflow-y-auto px-5 py-4">
+        <div
+          ref={bodyRef}
+          className="verification-modal-body flex flex-1 flex-col gap-5 overflow-y-auto px-5 py-4"
+        >
           {/* Unverified external dependencies banner (if any) */}
           {(receipt.unverified_dependencies?.length ?? 0) > 0 && (
             <section
@@ -506,7 +575,7 @@ export function VerificationEvidenceModal({
                                     {badge.label}
                                   </UiBadge>
                                   <span className="font-medium text-foreground">
-                                    {item.title}
+                                    <InlineEvidenceMarkdown text={item.title} />
                                   </span>
                                   {item.external_dep_name && (
                                     <UiBadge variant="outline" size="sm" className="font-mono">
@@ -528,14 +597,16 @@ export function VerificationEvidenceModal({
                               </div>
                               {item.evidence_summary && (
                                 <p className="m-0 leading-relaxed text-muted-foreground">
-                                  {item.evidence_summary}
+                                  <InlineEvidenceMarkdown text={item.evidence_summary} />
                                 </p>
                               )}
                               {item.unverified_reason && (
                                 <p className="m-0 rounded-md border border-error/25 bg-error-surface/40 px-2 py-1 text-2xs leading-relaxed text-error-foreground">
-                                  {t("未验证原因：{reason}", {
-                                    reason: item.unverified_reason,
-                                  })}
+                                  <InlineEvidenceMarkdown
+                                    text={t("未验证原因：{reason}", {
+                                      reason: item.unverified_reason,
+                                    })}
+                                  />
                                 </p>
                               )}
                             </div>

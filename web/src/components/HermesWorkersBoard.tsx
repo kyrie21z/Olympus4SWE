@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { HermesWorkerView, RunEvent, RunProjection } from "../api/types";
 import { useI18n } from "../i18n";
 import { eventEvidence } from "../lib/eventEvidence";
+import { resolveWorkerCardBadgeVisibility } from "../lib/hermesStageStrip";
 import { formatTokens, WORKFLOW_LABELS } from "../lib/labels";
 
 const STALE_ACTIVITY_SECONDS = 90;
@@ -124,6 +125,7 @@ function HermesWorkerCard({
     : "";
   const totalTokens = (worker.input_tokens ?? 0) + (worker.output_tokens ?? 0);
   const workerEvents = useMemo(() => workerEventsFor(worker.worker_id, events), [worker.worker_id, events]);
+  const { showWorktreeChip, showDetailsWorkerId } = resolveWorkerCardBadgeVisibility(worker);
 
   return (
     <article
@@ -177,7 +179,7 @@ function HermesWorkerCard({
             {t("{count} 文件变更", { count: worker.changed_files_count ?? 0 })}
           </span>
         ) : null}
-        {worker.worktree_label ? (
+        {showWorktreeChip && worker.worktree_label ? (
           <span className="wf-hermes-chip wf-hermes-mono" title={worker.worktree_path || worker.worktree_label}>
             {worker.worktree_label}
           </span>
@@ -191,7 +193,9 @@ function HermesWorkerCard({
       <details className="wf-hermes-details">
         <summary className="wf-hermes-details-toggle">
           <span>{t("展开 Worker 详情")}</span>
-          <span className="wf-hermes-details-id">{worker.worker_id}</span>
+          {showDetailsWorkerId ? (
+            <span className="wf-hermes-details-id">{worker.worker_id}</span>
+          ) : null}
         </summary>
         <div className="wf-hermes-detail-body">
           <dl className="wf-hermes-dl">

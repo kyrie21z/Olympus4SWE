@@ -7,7 +7,7 @@ import type {
   RunProjection,
 } from "../api/types";
 import { productArtifactUrl } from "../api/client";
-import { tr, useT } from "../i18n";
+import { tr, useI18n, useT } from "../i18n";
 import { dagGraphProps } from "../lib/graphProps";
 import { taskDispatchStates } from "../lib/taskDispatch";
 import {
@@ -214,7 +214,7 @@ export function DeliveryOutputBanner({
 }
 
 function StageLivePanel({ workbench, state, projection }: { workbench: Workbench; state: WorkbenchState; projection: RunProjection | null }) {
-  const t = useT();
+  const { locale, t } = useI18n();
   if (!projection) {
     return <section className="stage-live-panel card" id="stage-live-panel" hidden aria-labelledby="run-progress-title" />;
   }
@@ -263,7 +263,7 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
       <p className="run-progress-note">
         <span id="run-recent-progress">{t("最近确认 · {progress}", { progress: progressText(recent) })}</span>{" "}
         <time id="run-progress-time" dateTime={stamp}>
-          {stamp ? new Date(stamp).toLocaleString("zh-CN") : ""}
+          {stamp ? new Date(stamp).toLocaleString(locale === "zh" ? "zh-CN" : "en-US") : ""}
         </time>
       </p>
       <div id="run-key-output" className="stage-activity-item" hidden={!latest}>

@@ -2894,6 +2894,87 @@ def test_hermes_does_not_retry_permanent_auth_or_format_errors(
     assert outcome.stop_reason == f"provider_error: {error_msg}"
 
 
+def test_is_transient_provider_error_uses_structured_status_code_and_word_boundary_regex() -> None:
+    import httpx
+
+    from olympus.providers.types import HttpStatusError, ProviderError
+    from olympus.session.hermes import _is_transient_provider_error
+
+    # Structured transient status codes ignore digits in model names / request IDs.
+    assert _is_transient_provider_error(
+        HttpStatusError(
+            503,
+            "https://api.anthropic.com/v1/messages",
+            '{"error":{"message":"claude-3-haiku-20240307 overloaded"}}',
+        )
+    )
+    assert _is_transient_provider_error(
+        HttpStatusError(
+            503,
+            "https://api.openai.com/v1/chat/completions",
+            '{"request_id":"req_84019a","error":"Service Unavailable"}',
+        )
+    )
+    assert _is_transient_provider_error(
+        httpx.ReadTimeout("Read timed out (url=http://127.0.0.1:4010/v1/chat/completions)")
+    )
+    assert _is_transient_provider_error(EOFError("401 unexpected stream close"))
+    for transient_code in (408, 429, 500, 502, 503, 504, 529):
+        assert _is_transient_provider_error(
+            HttpStatusError(transient_code, "https://api.example.com/v1", "upstream failure")
+        )
+
+    # Structured permanent 4xx status codes must not fall through to text substring matching.
+    assert not _is_transient_provider_error(
+        HttpStatusError(
+            400,
+            "https://api.anthropic.com/v1/messages",
+            '{"error":{"message":"model claude-3-7-sonnet-20250219 does not support parameter"}}',
+        )
+    )
+    assert not _is_transient_provider_error(
+        HttpStatusError(
+            404,
+            "https://api.openai.com/v1/chat/completions",
+            '{"request_id":"req_95031b","error":"model not found"}',
+        )
+    )
+    assert not _is_transient_provider_error(
+        HttpStatusError(400, "https://api.example.com/v1", '{"error":"overloaded param"}')
+    )
+
+    # Structured status_code is respected across __cause__ chains.
+    wrapped_503 = ProviderError("upstream failed")
+    wrapped_503.__cause__ = HttpStatusError(
+        503,
+        "https://api.anthropic.com/v1/messages",
+        '{"error":{"message":"claude-3-haiku-20240307"}}',
+    )
+    assert _is_transient_provider_error(wrapped_503)
+
+    wrapped_400 = ProviderError("upstream failed")
+    wrapped_400.__cause__ = HttpStatusError(
+        400,
+        "https://api.anthropic.com/v1/messages",
+        '{"error":{"message":"claude-3-7-sonnet-20250219"}}',
+    )
+    assert not _is_transient_provider_error(wrapped_400)
+
+    # Unstructured text errors use port-excluding word-boundary regexes for HTTP codes.
+    assert not _is_transient_provider_error(
+        RuntimeError("connection error on http://127.0.0.1:502/v1/messages")
+    )
+    assert _is_transient_provider_error(
+        RuntimeError("upstream proxy http://127.0.0.1:401/v1 returned 503")
+    )
+    assert _is_transient_provider_error(
+        RuntimeError("claude-3-haiku-20240307 overloaded")
+    )
+    assert not _is_transient_provider_error(
+        RuntimeError("model claude-3-7-sonnet-20250219 invalid")
+    )
+
+
 def test_hermes_spawn_worker_schema_and_prompt_warn_read_only_has_no_bash(tmp_path: Path) -> None:
     from olympus.session.worker_orchestrator import WorkerOrchestrator
 

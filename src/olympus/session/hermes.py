@@ -3696,27 +3696,24 @@ class _HermesRouterOutcome:
 _ACCEPTED_SPEC_HANDOFF_PREFIX = "[ACCEPTED_SPEC_HANDOFF]"
 _HANDOFF_KEY_LINE_RE = re.compile(r"(?m)^\s*handoff_key\s*:\s*(\S+)\s*$")
 
+_TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504, 529})
+
 _PERMANENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
     "api key",
     "invalid_api_key",
     "unauthorized",
-    "401",
-    "403",
     "forbidden",
     "authentication",
     "invalid tool-call payload",
     "invalid_request_error",
     "invalid argument",
 )
+_PERMANENT_HTTP_CODE_RE = re.compile(r"(?<!:)\b(?:401|403)\b")
 
 _TRANSIENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
     "interaction ended with status failed",
-    "502",
-    "503",
-    "504",
     "overloaded",
     "rate limit",
-    "429",
     "temporarily unavailable",
     "connection reset",
     "connection closed",
@@ -3724,6 +3721,7 @@ _TRANSIENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
     "bad gateway",
     "service unavailable",
 )
+_TRANSIENT_HTTP_CODE_RE = re.compile(r"(?<!:)\b(?:429|502|503|504)\b")
 _TRANSIENT_EOF_RE = re.compile(r"\beof\b")
 
 
@@ -3766,6 +3764,7 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
     seen: set[int] = set()
     pending: list[BaseException] = [exc]
     messages: list[str] = []
+    status_codes: list[int] = []
     has_eof_error = False
     while pending:
         cur = pending.pop()
@@ -3774,24 +3773,34 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
         seen.add(id(cur))
         if isinstance(cur, EOFError):
             has_eof_error = True
+        status_code = getattr(cur, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            status_codes.append(status_code)
         messages.append(str(cur).lower())
-        if cur.__cause__ is not None:
-            pending.append(cur.__cause__)
         if cur.__context__ is not None:
             pending.append(cur.__context__)
-
-    if any(
-        marker in msg
-        for msg in messages
-        for marker in _PERMANENT_PROVIDER_ERROR_MARKERS
-    ):
-        return False
+        if cur.__cause__ is not None:
+            pending.append(cur.__cause__)
 
     if _is_transient_timeout(exc) or has_eof_error:
         return True
 
+    for status_code in status_codes:
+        if status_code in _TRANSIENT_HTTP_STATUS_CODES:
+            return True
+        if 400 <= status_code < 500:
+            return False
+
+    if any(
+        any(marker in msg for marker in _PERMANENT_PROVIDER_ERROR_MARKERS)
+        or bool(_PERMANENT_HTTP_CODE_RE.search(msg))
+        for msg in messages
+    ):
+        return False
+
     return any(
         any(marker in msg for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
+        or bool(_TRANSIENT_HTTP_CODE_RE.search(msg))
         or bool(_TRANSIENT_EOF_RE.search(msg))
         for msg in messages
     )

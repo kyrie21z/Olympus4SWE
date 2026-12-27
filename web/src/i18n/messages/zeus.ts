@@ -687,6 +687,41 @@ export const EN: Record<string, string> = {
   "{running} 进行中": "{running} running",
   "{count} 项待拍板": "{count} pending decisions",
   "查看辩论 →": "View debate →",
+  "需求对齐 · 第 {round} 轮": "Spec Alignment · Round {round}",
+  "需求对齐": "Spec Alignment",
+  "全流程开发": "Full SDLC",
+  "定向执行": "Direct Execution",
+  "缺陷修复": "Bug Fix",
+  "问题排查": "Investigation",
+  "快速修复": "Quick Fix",
+  "后台执行": "Background Run",
+  "已派发": "Dispatched",
+  "进行中": "Running",
+  "待拍板": "Needs Ruling",
+  "已暂停": "Paused",
+  "已完成": "Completed",
+  "执行失败": "Failed",
+  "已取消": "Cancelled",
+  "队长": "Captain",
+  "调研": "Researcher",
+  "逻辑": "Logician",
+  "反方": "Contrarian",
+  "查看验货单": "View Spec",
+  "查看辩论": "View Debate",
+  "详情": "Details",
+  "评审": "Review",
+  "放大阅读": "Expand reader",
+  "退出放大阅读": "Exit expanded reader",
+  "返回停靠栏": "Back to dock",
+  "已在放大阅读窗口打开": "Opened in expanded reader",
+  "{project} 需求已对齐，待你拍板 {count} 项取舍":
+    "{project} alignment complete — {count} trade-offs awaiting your decision",
+  "{project} 需求已对齐，请审阅验货单并选择下一步":
+    "{project} alignment complete — review the spec and choose next step",
+  "需求已对齐，待你拍板 {count} 项取舍":
+    "Alignment complete — {count} trade-offs awaiting your decision",
+  "需求已对齐，请审阅验货单并选择下一步":
+    "Alignment complete — review the spec and choose next step",
 };
 
 export const ZH: Record<string, string> = {};

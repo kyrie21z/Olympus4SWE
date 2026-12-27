@@ -9,15 +9,28 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Maximize2,
+  Minimize2,
   Scale,
+  X,
 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import type { EscalationResolveResponse, EscalationView } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
-import { resolveEscalationDisplay } from "../lib/escalationDisplay";
+import { isImeComposingEvent } from "../lib/commandPalette";
+import {
+  resolveEscalationDisplay,
+  resolveFourAgentHeadline,
+} from "../lib/escalationDisplay";
 import type { View } from "../lib/labels";
-import { EscalationRulingCard } from "./EscalationRulingCard";
+import {
+  createInitialEscalationDraft,
+  EscalationRulingCard,
+  type EscalationRulingDraft,
+} from "./EscalationRulingCard";
 import { InlineCodeText } from "./InlineCodeText";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -55,15 +68,94 @@ export function ComposerEscalationDock({
   onDiscussInChat,
 }: ComposerEscalationDockProps) {
   const t = useT();
-
-  if (escalations.length === 0) return null;
+  const [zoomOpen, setZoomOpen] = useState(false);
+  const [draftsById, setDraftsById] = useState<Record<string, EscalationRulingDraft>>({});
+  const zoomBtnRef = useRef<HTMLButtonElement | null>(null);
+  const modalCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const activeIndexRaw = activeEscalationId
     ? escalations.findIndex((item) => item.escalation_id === activeEscalationId)
     : 0;
   const activeIndex = activeIndexRaw >= 0 ? activeIndexRaw : 0;
-  const active = escalations[activeIndex] ?? escalations[0];
+  const active = escalations[activeIndex] ?? escalations[0] ?? null;
   const total = escalations.length;
+
+  const closeZoomModal = useCallback(() => {
+    const prev = previousFocusRef.current;
+    previousFocusRef.current = null;
+    setZoomOpen(false);
+    const restoreTarget = prev && prev.isConnected ? prev : zoomBtnRef.current;
+    if (restoreTarget && restoreTarget.isConnected) {
+      window.requestAnimationFrame(() => restoreTarget.focus());
+    }
+  }, []);
+
+  useEffect(() => {
+    if ((total === 0 || !expanded) && zoomOpen) {
+      setZoomOpen(false);
+    }
+  }, [expanded, total, zoomOpen]);
+
+  useEffect(() => {
+    if (!zoomOpen) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = window.requestAnimationFrame(() => {
+      modalCloseBtnRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [zoomOpen]);
+
+  useEffect(() => {
+    if (!zoomOpen) return;
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposingEvent(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeZoomModal();
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown, true);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
+  }, [zoomOpen, closeZoomModal]);
+
+  const activeDraft = useMemo(() => {
+    if (!active) return null;
+    return draftsById[active.escalation_id] ?? createInitialEscalationDraft(active);
+  }, [active, draftsById]);
+
+  const handleActiveDraftChange = useCallback(
+    (updater: (prev: EscalationRulingDraft) => EscalationRulingDraft) => {
+      if (!active) return;
+      const escId = active.escalation_id;
+      setDraftsById((prevMap) => {
+        const base = prevMap[escId] ?? createInitialEscalationDraft(active);
+        return { ...prevMap, [escId]: updater(base) };
+      });
+    },
+    [active],
+  );
+
+  const handleCardResolved = useCallback(
+    (resolvedEsc: EscalationView, result?: EscalationResolveResponse) => {
+      setDraftsById((prevMap) => {
+        if (!(resolvedEsc.escalation_id in prevMap)) return prevMap;
+        const next = { ...prevMap };
+        delete next[resolvedEsc.escalation_id];
+        return next;
+      });
+      if (total <= 1) {
+        setZoomOpen(false);
+      }
+      onResolved(resolvedEsc, result);
+    },
+    [onResolved, total],
+  );
+
+  if (!active || !activeDraft) return null;
+
   const isCurrentThread = Boolean(
     currentThreadId && active.zeus_thread_id && active.zeus_thread_id === currentThreadId,
   );
@@ -72,6 +164,18 @@ export function ComposerEscalationDock({
   ).length;
   const otherOnly = currentThreadCount === 0;
   const display = resolveEscalationDisplay(active.question_summary, active.raw_error);
+  const conciseHeadline =
+    active.pause_kind === "four_agent_spec_ruling" && active.spec_preview
+      ? resolveFourAgentHeadline(
+          {
+            headline: display.headline,
+            goalSummary: active.spec_preview.goal_summary,
+            projectSlug: active.project_slug,
+            decisionForkCount: active.spec_preview.decision_forks?.length ?? 0,
+          },
+          t,
+        )
+      : display.headline;
 
   const stepPrev = () => {
     const prevIdx = (activeIndex - 1 + total) % total;
@@ -130,9 +234,9 @@ export function ComposerEscalationDock({
             type="button"
             onClick={() => onToggleExpanded(true)}
             className="min-w-0 flex-1 cursor-pointer truncate text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
-            title={display.headline}
+            title={conciseHeadline}
           >
-            <InlineCodeText text={display.headline} />
+            <InlineCodeText text={conciseHeadline} />
           </button>
         </div>
 
@@ -264,6 +368,22 @@ export function ComposerEscalationDock({
           )}
 
           <Button
+            ref={zoomBtnRef}
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="esc-dock-zoom gap-1 text-muted-foreground hover:text-foreground"
+            aria-label={t("放大阅读")}
+            title={t("放大阅读")}
+            aria-haspopup="dialog"
+            aria-expanded={zoomOpen}
+            onClick={() => setZoomOpen(true)}
+          >
+            <Maximize2 className="size-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">{t("放大阅读")}</span>
+          </Button>
+
+          <Button
             type="button"
             variant="ghost"
             size="xs"
@@ -278,18 +398,172 @@ export function ComposerEscalationDock({
         </div>
       </header>
 
-      <div className="max-h-[min(56dvh,540px)] overflow-y-auto">
-        <EscalationRulingCard
-          key={active.escalation_id}
-          escalation={active}
-          embedded
-          onResolved={onResolved}
-          onConflictRefresh={onConflictRefresh}
-          onNavigateRun={onNavigateRun}
-          onOpenNyxDoc={onOpenNyxDoc}
-          onDiscussInChat={onDiscussInChat}
-        />
-      </div>
+      {zoomOpen ? (
+        <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs text-muted-foreground">
+          <span>{t("已在放大阅读窗口打开")}</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="gap-1 text-primary"
+            onClick={closeZoomModal}
+          >
+            <Minimize2 className="size-3.5" aria-hidden="true" />
+            <span>{t("返回停靠栏")}</span>
+          </Button>
+        </div>
+      ) : (
+        <div className="max-h-[min(56dvh,540px)] overflow-y-auto">
+          <EscalationRulingCard
+            key={active.escalation_id}
+            escalation={active}
+            embedded
+            draft={activeDraft}
+            onDraftChange={handleActiveDraftChange}
+            onResolved={handleCardResolved}
+            onConflictRefresh={onConflictRefresh}
+            onNavigateRun={onNavigateRun}
+            onOpenNyxDoc={onOpenNyxDoc}
+            onDiscussInChat={onDiscussInChat}
+          />
+        </div>
+      )}
+
+      {zoomOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            id="zeus-escalation-zoom-backdrop"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 px-4 py-6 backdrop-blur-[2px]"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) {
+                closeZoomModal();
+              }
+            }}
+          >
+            <div
+              id="zeus-escalation-zoom-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="zeus-escalation-zoom-title"
+              data-escalation-id={active.escalation_id}
+              className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-warning/45 bg-card text-card-foreground shadow-lg"
+            >
+              <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-warning-surface/50 px-5 py-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <UiBadge variant="warning" size="default" className="shrink-0">
+                    <Scale className="size-3" aria-hidden="true" />
+                    <span>
+                      {isCurrentThread ? t("待裁决") : t("其他对话待裁决")}
+                    </span>
+                  </UiBadge>
+                  {active.project_slug && (
+                    <UiBadge variant="secondary" size="default" className="shrink-0 font-mono">
+                      {active.project_slug}
+                    </UiBadge>
+                  )}
+                  <span
+                    id="zeus-escalation-zoom-title"
+                    className="font-mono text-2xs text-muted-foreground tabular-nums"
+                  >
+                    {active.escalation_id} · {active.risk_tier}
+                  </span>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {total > 1 && (
+                    <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/75 bg-background/80 px-1 py-0.5">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        className="size-5"
+                        aria-label={t("上一项待裁决")}
+                        onClick={stepPrev}
+                      >
+                        <ChevronLeft className="size-3.5" />
+                      </Button>
+                      <span className="px-1 font-mono text-2xs font-medium tabular-nums text-foreground">
+                        {activeIndex + 1} / {total}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        className="size-5"
+                        aria-label={t("下一项待裁决")}
+                        onClick={stepNext}
+                      >
+                        <ChevronRight className="size-3.5" />
+                      </Button>
+                    </div>
+                  )}
+
+                  {!isCurrentThread && active.zeus_thread_id && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="text-primary"
+                      onClick={() => {
+                        setZoomOpen(false);
+                        onJumpToThread(active.zeus_thread_id);
+                      }}
+                    >
+                      <span>{t("前往对应对话")}</span>
+                      <ArrowUpRight className="size-3" />
+                    </Button>
+                  )}
+
+                  <Button
+                    ref={modalCloseBtnRef}
+                    id="zeus-escalation-zoom-close"
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="gap-1 text-muted-foreground hover:text-foreground"
+                    aria-label={t("退出放大阅读")}
+                    title={t("退出放大阅读")}
+                    onClick={closeZoomModal}
+                  >
+                    <X className="size-3.5" aria-hidden="true" />
+                    <span className="hidden sm:inline">{t("返回停靠栏")}</span>
+                  </Button>
+                </div>
+              </header>
+
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <EscalationRulingCard
+                  key={active.escalation_id}
+                  escalation={active}
+                  embedded
+                  readingMode
+                  draft={activeDraft}
+                  onDraftChange={handleActiveDraftChange}
+                  onResolved={handleCardResolved}
+                  onConflictRefresh={onConflictRefresh}
+                  onNavigateRun={(runId, view) => {
+                    setZoomOpen(false);
+                    onNavigateRun(runId, view);
+                  }}
+                  onOpenNyxDoc={(ref) => {
+                    setZoomOpen(false);
+                    onOpenNyxDoc(ref);
+                  }}
+                  onDiscussInChat={
+                    onDiscussInChat
+                      ? (esc) => {
+                          setZoomOpen(false);
+                          onDiscussInChat(esc);
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

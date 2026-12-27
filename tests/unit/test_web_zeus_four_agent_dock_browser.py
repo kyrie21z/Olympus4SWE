@@ -516,16 +516,44 @@ def test_browser_four_agent_dock_ruling_and_progress_capsule(
                 wait_until="networkidle",
             )
 
-            # 1. Verify delegation capsule four_agent_progress strip + Ariadne debate deep link
-            progress_row = page.locator(
-                f'.zeus-delegation-capsule[data-delegation-id="{delegation.delegation_id}"] '
-                '[data-four-agent-progress="true"]'
+            # 1. Verify delegation capsule de-robotized subtitle, 4-role pills & consolidated link
+            capsule = page.locator(
+                f'.zeus-delegation-capsule[data-delegation-id="{delegation.delegation_id}"]'
             )
+            capsule.wait_for(state="visible", timeout=10000)
+            subtitle = capsule.locator(".zeus-delegation-subtitle")
+            assert "需求对齐 · 第 1 轮 · 同伴互审辩论" in (subtitle.text_content() or "")
+            assert "queued" not in (capsule.text_content() or "")
+
+            progress_row = capsule.locator('[data-four-agent-progress="true"]')
             progress_row.wait_for(state="visible", timeout=10000)
-            assert "四角色对齐" in (progress_row.text_content() or "")
-            assert "同伴互审辩论" in (progress_row.text_content() or "")
-            assert "2/4 完成" in (progress_row.text_content() or "")
-            assert progress_row.locator(".zeus-four-agent-debate-link").is_visible()
+            assert progress_row.locator(".zeus-role-pill").count() == 4
+            assert (
+                progress_row.locator('[data-four-agent-role="captain"]').get_attribute(
+                    "data-role-status"
+                )
+                == "completed"
+            )
+            assert (
+                progress_row.locator('[data-four-agent-role="researcher"]').get_attribute(
+                    "data-role-status"
+                )
+                == "completed"
+            )
+            assert (
+                progress_row.locator('[data-four-agent-role="logician"]').get_attribute(
+                    "data-role-status"
+                )
+                == "running"
+            )
+            assert (
+                progress_row.locator('[data-four-agent-role="contrarian"]').get_attribute(
+                    "data-role-status"
+                )
+                == "pending"
+            )
+            assert capsule.locator(".zeus-four-agent-debate-link").is_visible()
+            assert capsule.locator("button").count() == 2
 
             # 2. Verify ComposerEscalationDock renders FourAgentSpecPreviewCard
             dock = page.locator("#zeus-escalation-dock")
@@ -575,7 +603,7 @@ def test_browser_four_agent_dock_ruling_and_progress_capsule(
             assert captured_rulings[0].post_approve_action == "handoff_hermes"
 
             # 4. Clicking delegation capsule Ariadne link opens /runs/<run_id>/design
-            progress_row.locator(".zeus-four-agent-debate-link").click()
+            capsule.locator(".zeus-four-agent-debate-link").click()
             page.wait_for_url(f"**/runs/{run_id}/design*#design", timeout=10000)
         finally:
             page.close()
@@ -1090,3 +1118,312 @@ def test_sync_active_delegations_nonblocking_skips_resolving_and_supersedes_comp
     all_escs = gstore.list_escalations(delegation_id=delegation.delegation_id)
     assert len(all_escs) == 1
     assert all_escs[0].status == "superseded"
+
+
+def test_browser_zeus_progress_card_dock_zoom_state_sync_and_scroll_clearance(
+    tmp_path: Path, browser
+) -> None:
+    """Issue #509: progress card 4-role pills, zoom modal state sync, deduped headline & scroll."""
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        project_root = tmp_path / "blacknote-v2"
+        project_root.mkdir(parents=True, exist_ok=True)
+        project_state = olympus_home / "projects" / "blacknote-v2" / "state"
+        project_state.mkdir(parents=True, exist_ok=True)
+
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="blacknote-v2",
+                name="BlackNote v2",
+                root_path=str(project_root),
+                state_dir=str(project_state),
+                context_path=str(olympus_home / "context" / "projects" / "blacknote-v2.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(
+            thread_id="zeus-thread-issue-509",
+            title="BlackNote v2 Alignment",
+            pinned=True,
+        )
+
+        # Seed enough messages so #zeus-timeline overflows when Composer Dock is expanded
+        for idx in range(8):
+            gstore.append_zeus_message(
+                thread_id=thread.thread_id,
+                role="user" if idx % 2 == 0 else "assistant",
+                content=(
+                    f"[MSG {idx + 1}] "
+                    + "帮我推进 blacknote-v2 极简黑白技术笔记社区的需求对齐与首版验收清单梳理。"
+                    * 3
+                ),
+            )
+
+        run_id = "run-f37cac33001a"
+        pstore = RunStore(project_state / "olympus.db")
+        pstore.create_run(
+            run_id=run_id,
+            title="BlackNote v2 Spec Alignment",
+            workflow_name="spec_deliberate",
+            workspace_root=str(project_root),
+            workspace_mode="greenfield",
+        )
+        pstore.set_run_status(run_id, RunStatus.RUNNING)
+        pstore.append_event(
+            run_id=run_id,
+            stage="align_deliberation",
+            event_type="deliberation.round_started",
+            actor="captain",
+            payload={"mode": "four_agent", "round_index": 0},
+        )
+        for role, phase in (
+            ("captain", "decompose"),
+            ("researcher", "investigate"),
+            ("logician", "investigate"),
+        ):
+            pstore.append_event(
+                run_id=run_id,
+                stage="align_deliberation",
+                event_type="deliberation.agent_completed",
+                actor=role,
+                payload={"turn_id": f"t-{role}", "phase": phase, "role": role},
+            )
+        pstore.append_event(
+            run_id=run_id,
+            stage="align_deliberation",
+            event_type="deliberation.agent_started",
+            actor="contrarian",
+            payload={"turn_id": "t-contrarian", "phase": "synthesize", "role": "contrarian"},
+        )
+
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="对齐 blacknote-v2 极简黑白技术笔记社区需求",
+                summary=f"spec_deliberate:{run_id} (queued)",
+                status="running",
+                dispatched_run_ids=[run_id],
+            )
+        )
+
+        goal_summary = (
+            "构建 blacknote-v2：面向 AI 工程师与 CS 方向大学生的极简黑白高对比技术笔记社区"
+            "（类似极简版小红书的卡片流阅读体验），在首版完整交付黑白卡片流浏览与 Markdown "
+            "详情深读、技术笔记发布与发前预览、技术标签筛选、关键词组合搜索以及跨刷新和"
+            "跨服务重启持久保存的无登录点赞体验。"
+        )
+        spec_preview = FourAgentSpecPreview(
+            run_id=run_id,
+            round_index=0,
+            spec_version=1,
+            goal_spec_hash="sha256:blacknote-spec-v1",
+            goal_summary=goal_summary,
+            executive_summary=(
+                "团队已敲定发布校验、筛选态发文自动回全量列表、访客点赞防重等基础规则，"
+                "剩余 2 项影响产品体验的取舍待你拍板后即可锁定规格进入实现。"
+            ),
+            acceptance_items=[
+                FourAgentAcceptanceItemPreview(
+                    id=f"BN-{i + 1}",
+                    title=f"验收条款 {i + 1}",
+                    actor="Reader",
+                    criteria=[f"满足第 {i + 1} 项黑白极简卡片流与持久化标准"],
+                )
+                for i in range(6)
+            ],
+            resolved_conflict_count=4,
+            resolved_conflict_summaries=["统一使用 SQLite 持久化点赞与笔记数据"],
+            decision_forks=[
+                FourAgentForkPreview(
+                    decision_id="fork-tags",
+                    topic="标签自由度",
+                    blocking=True,
+                    options=[
+                        FourAgentForkOptionPreview(
+                            option_id="preset_only",
+                            label="仅预设标签",
+                            summary="收敛分类，减少噪声",
+                        ),
+                        FourAgentForkOptionPreview(
+                            option_id="preset_plus_custom",
+                            label="预设 + 自定义标签",
+                            summary="兼顾发现效率与自由表达",
+                        ),
+                    ],
+                ),
+                FourAgentForkPreview(
+                    decision_id="fork-sort",
+                    topic="是否增加热门排序",
+                    blocking=False,
+                    options=[
+                        FourAgentForkOptionPreview(
+                            option_id="latest_only",
+                            label="仅按最新排序",
+                            summary="首版保持极简",
+                        ),
+                        FourAgentForkOptionPreview(
+                            option_id="latest_and_hot",
+                            label="支持最新与热门切换",
+                            summary="突出高赞技术笔记",
+                        ),
+                    ],
+                ),
+            ],
+            can_handoff_to_hermes=True,
+        )
+        gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                run_id=run_id,
+                gate="spec",
+                artifact_hash="sha256:blacknote-spec-v1",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary=(
+                    "四体需求对齐已完成（待裁决分歧 2 项），"
+                    f"请审阅验货单并选择下一步：{goal_summary}"
+                ),
+                recommended_option_id="handoff_hermes",
+                options=_four_agent_options(),
+                spec_preview=spec_preview,
+            )
+        )
+
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        try:
+            page.goto(
+                f"{ctx['url']}/threads/{thread.thread_id}?nosse=1&lang=zh",
+                wait_until="networkidle",
+            )
+
+            # 1. Progress card: no machine receipt, 4 compact role pills, 2 consolidated buttons
+            capsule = page.locator(
+                f'.zeus-delegation-capsule[data-delegation-id="{delegation.delegation_id}"]'
+            )
+            capsule.wait_for(state="visible", timeout=10000)
+            capsule_text = capsule.text_content() or ""
+            assert "spec_deliberate:" not in capsule_text
+            assert "(queued)" not in capsule_text
+            assert "需求对齐 · 第 1 轮 · 队长提炼分歧" in capsule_text
+            assert capsule.locator(".zeus-role-pill").count() == 4
+            for role, expected_state in (
+                ("captain", "completed"),
+                ("researcher", "completed"),
+                ("logician", "completed"),
+                ("contrarian", "running"),
+            ):
+                pill = capsule.locator(f'[data-four-agent-role="{role}"]')
+                assert pill.get_attribute("data-role-status") == expected_state
+            assert capsule.locator("button").count() == 2
+
+            # 2. Composer Dock: deduplicated headline (no verbatim goal_summary repetition)
+            dock = page.locator("#zeus-escalation-dock")
+            dock.wait_for(state="visible", timeout=10000)
+            headline_text = dock.locator(".esc-question").text_content() or ""
+            assert "blacknote-v2 需求已对齐，待你拍板 2 项取舍" in headline_text
+            assert "类似极简版小红书的卡片流阅读体验" not in headline_text
+            assert (dock.text_content() or "").count("类似极简版小红书的卡片流阅读体验") == 1
+
+            # 3. Scroll timeline up -> verify scroll-to-end button does NOT overlap Composer Dock
+            page.evaluate(
+                """() => {
+                  const el = document.getElementById("zeus-timeline");
+                  if (el) {
+                    el.scrollTop = 0;
+                    el.dispatchEvent(new Event("scroll"));
+                  }
+                }"""
+            )
+            scroll_btn = page.locator("#zeus-scroll-to-end")
+            scroll_btn.wait_for(state="visible", timeout=5000)
+            assert scroll_btn.get_attribute("data-dock-anchored") == "corner"
+            scroll_box = scroll_btn.bounding_box()
+            dock_box = dock.bounding_box()
+            assert scroll_box is not None and dock_box is not None
+            assert scroll_box["y"] + scroll_box["height"] <= dock_box["y"] - 8
+
+            # 4. Select fork option + enter draft note in Dock, then open Zoom Reader modal
+            dock.locator(
+                '.four-agent-fork-option[data-decision-id="fork-tags"]'
+                '[data-fork-option-id="preset_plus_custom"]'
+            ).click()
+            note_input_dock = dock.locator('input[aria-label="补充说明（可选）"]')
+            note_input_dock.fill("首版优先保证深浅主题高对比")
+
+            zoom_btn = dock.locator(".esc-dock-zoom")
+            assert zoom_btn.get_attribute("aria-label") == "放大阅读"
+            zoom_btn.click()
+
+            modal = page.locator("#zeus-escalation-zoom-modal")
+            modal.wait_for(state="visible", timeout=5000)
+            assert modal.get_attribute("role") == "dialog"
+            # Full acceptance checklist expanded by default in modal
+            assert modal.locator(".four-agent-acceptance-item").count() == 6
+            # State selected in Dock is preserved in Modal
+            assert (
+                modal.locator(
+                    '.four-agent-fork-option[data-decision-id="fork-tags"]'
+                    '[data-fork-option-id="preset_plus_custom"]'
+                ).get_attribute("aria-checked")
+                == "true"
+            )
+            assert (
+                modal.locator('input[aria-label="补充说明（可选）"]').input_value()
+                == "首版优先保证深浅主题高对比"
+            )
+
+            # Mutate selection & note inside Modal, then close via Escape
+            modal.locator(
+                '.four-agent-fork-option[data-decision-id="fork-sort"]'
+                '[data-fork-option-id="latest_and_hot"]'
+            ).click()
+            modal.locator('input[aria-label="补充说明（可选）"]').fill(
+                "首版优先保证深浅主题高对比 + 支持热门排序"
+            )
+            page.keyboard.press("Escape")
+            modal.wait_for(state="detached", timeout=5000)
+
+            # Verify Dock immediately reflects all changes made inside Modal
+            assert (
+                dock.locator(
+                    '.four-agent-fork-option[data-decision-id="fork-tags"]'
+                    '[data-fork-option-id="preset_plus_custom"]'
+                ).get_attribute("aria-checked")
+                == "true"
+            )
+            assert (
+                dock.locator(
+                    '.four-agent-fork-option[data-decision-id="fork-sort"]'
+                    '[data-fork-option-id="latest_and_hot"]'
+                ).get_attribute("aria-checked")
+                == "true"
+            )
+            assert (
+                dock.locator('input[aria-label="补充说明（可选）"]').input_value()
+                == "首版优先保证深浅主题高对比 + 支持热门排序"
+            )
+
+            # Re-open Modal and close via backdrop click
+            dock.locator(".esc-dock-zoom").click()
+            modal.wait_for(state="visible", timeout=5000)
+            page.locator("#zeus-escalation-zoom-backdrop").click(position={"x": 12, "y": 12})
+            modal.wait_for(state="detached", timeout=5000)
+            assert (
+                dock.locator(
+                    '.four-agent-fork-option[data-decision-id="fork-sort"]'
+                    '[data-fork-option-id="latest_and_hot"]'
+                ).get_attribute("aria-checked")
+                == "true"
+            )
+        finally:
+            page.close()
+    finally:
+        _stop_server(ctx)

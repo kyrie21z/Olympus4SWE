@@ -34,6 +34,7 @@ import {
   getDistinctOptionSummary,
   isPlaceholderFailureCost,
   resolveEscalationDisplay,
+  resolveFourAgentHeadline,
 } from "../lib/escalationDisplay";
 import { isView, type View } from "../lib/labels";
 import { FourAgentSpecPreviewCard } from "./FourAgentSpecPreviewCard";
@@ -41,10 +42,23 @@ import { InlineCodeText } from "./InlineCodeText";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 
+export interface EscalationRulingDraft {
+  selectedOptionId: string | null;
+  forkRulings: Record<string, string>;
+  rulingMessage: string;
+  saveProfileRule: boolean;
+  profileRuleText: string;
+}
+
 export interface EscalationRulingCardProps {
   escalation: EscalationView;
   compact?: boolean;
   embedded?: boolean;
+  readingMode?: boolean;
+  draft?: EscalationRulingDraft;
+  onDraftChange?: (
+    updater: (prev: EscalationRulingDraft) => EscalationRulingDraft,
+  ) => void;
   onResolved: (escalation: EscalationView, result?: EscalationResolveResponse) => void;
   onConflictRefresh: () => void;
   onNavigateRun: (runId: string, view?: View) => void;
@@ -96,6 +110,18 @@ function buildInitialForkRulings(
     }
   }
   return initial;
+}
+
+export function createInitialEscalationDraft(
+  escalation: EscalationView,
+): EscalationRulingDraft {
+  return {
+    selectedOptionId: null,
+    forkRulings: buildInitialForkRulings(escalation.spec_preview),
+    rulingMessage: "",
+    saveProfileRule: false,
+    profileRuleText: escalation.profile_rule_suggestion || "",
+  };
 }
 
 function toPostApproveAction(optionId: string | null): PostApproveAction | null {
@@ -154,6 +180,9 @@ export function EscalationRulingCard({
   escalation,
   compact = false,
   embedded = false,
+  readingMode = false,
+  draft: controlledDraft,
+  onDraftChange,
   onResolved,
   onConflictRefresh,
   onNavigateRun,
@@ -170,15 +199,50 @@ export function EscalationRulingCard({
   const isActionable =
     escalation.scope === "user_inbox" && escalation.status === "awaiting_user";
 
-  const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
-  const [forkRulings, setForkRulings] = useState<Record<string, string>>(() =>
-    buildInitialForkRulings(escalation.spec_preview),
+  const [internalDraft, setInternalDraft] = useState<EscalationRulingDraft>(() =>
+    createInitialEscalationDraft(escalation),
   );
-  const [rulingMessage, setRulingMessage] = useState("");
-  const [saveProfileRule, setSaveProfileRule] = useState(false);
-  const [profileRuleText, setProfileRuleText] = useState(
-    escalation.profile_rule_suggestion || "",
-  );
+  const isControlled = controlledDraft !== undefined && onDraftChange !== undefined;
+  const activeDraft = isControlled ? controlledDraft : internalDraft;
+  const updateDraft = (
+    updater: (prev: EscalationRulingDraft) => EscalationRulingDraft,
+  ) => {
+    if (isControlled && onDraftChange) {
+      onDraftChange(updater);
+    } else {
+      setInternalDraft(updater);
+    }
+  };
+
+  const selectedOptionId = activeDraft.selectedOptionId;
+  const forkRulings = activeDraft.forkRulings;
+  const rulingMessage = activeDraft.rulingMessage;
+  const saveProfileRule = activeDraft.saveProfileRule;
+  const profileRuleText = activeDraft.profileRuleText;
+
+  const setSelectedOptionId = (
+    next: string | null | ((prev: string | null) => string | null),
+  ) =>
+    updateDraft((prev) => ({
+      ...prev,
+      selectedOptionId: typeof next === "function" ? next(prev.selectedOptionId) : next,
+    }));
+  const setForkRulings = (
+    next:
+      | Record<string, string>
+      | ((prev: Record<string, string>) => Record<string, string>),
+  ) =>
+    updateDraft((prev) => ({
+      ...prev,
+      forkRulings: typeof next === "function" ? next(prev.forkRulings) : next,
+    }));
+  const setRulingMessage = (next: string) =>
+    updateDraft((prev) => ({ ...prev, rulingMessage: next }));
+  const setSaveProfileRule = (next: boolean) =>
+    updateDraft((prev) => ({ ...prev, saveProfileRule: next }));
+  const setProfileRuleText = (next: string) =>
+    updateDraft((prev) => ({ ...prev, profileRuleText: next }));
+
   const requestIdRef = useRef<{ draftKey: string; requestId: string } | null>(null);
   const submittingRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
@@ -196,28 +260,54 @@ export function EscalationRulingCard({
   const [overriding, setOverriding] = useState(false);
 
   useEffect(() => {
-    setSelectedOptionId(null);
-    setRulingMessage("");
-    setForkRulings(buildInitialForkRulings(escalation.spec_preview));
+    if (!isControlled) {
+      setInternalDraft(createInitialEscalationDraft(escalation));
+    }
     setError(null);
     requestIdRef.current = null;
-  }, [escalation.escalation_id]);
+  }, [escalation.escalation_id, isControlled]);
 
   useEffect(() => {
-    setProfileRuleText(escalation.profile_rule_suggestion || "");
+    if (!isControlled) {
+      setInternalDraft((prev) => ({
+        ...prev,
+        profileRuleText: escalation.profile_rule_suggestion || "",
+      }));
+    }
     setFencedNotice(escalation.status === "fenced");
-  }, [escalation.escalation_id, escalation.profile_rule_suggestion, escalation.status]);
+  }, [
+    escalation.escalation_id,
+    escalation.profile_rule_suggestion,
+    escalation.status,
+    isControlled,
+  ]);
 
   useEffect(() => {
     if (selectedOptionId && !options.some((opt) => opt.option_id === selectedOptionId)) {
-      setSelectedOptionId(null);
+      if (isControlled && onDraftChange) {
+        onDraftChange((prev) => ({ ...prev, selectedOptionId: null }));
+      } else {
+        setInternalDraft((prev) => ({ ...prev, selectedOptionId: null }));
+      }
     }
-  }, [options, selectedOptionId]);
+  }, [isControlled, onDraftChange, options, selectedOptionId]);
 
   const display = resolveEscalationDisplay(
     escalation.question_summary,
     escalation.raw_error,
   );
+  const cardHeadline =
+    isFourAgentSpecRuling && specPreview
+      ? resolveFourAgentHeadline(
+          {
+            headline: display.headline,
+            goalSummary: specPreview.goal_summary,
+            projectSlug: escalation.project_slug,
+            decisionForkCount: specPreview.decision_forks?.length ?? 0,
+          },
+          t,
+        )
+      : display.headline;
   const recommendedOptionId = escalation.recommended_option_id || null;
   const evidence = escalation.hermes_evidence || [];
   const limitations = escalation.known_limitations || [];
@@ -584,15 +674,18 @@ export function EscalationRulingCard({
   return (
     <section
       className={cn(
-        "esc-card @container flex min-w-0 flex-col gap-3",
-        embedded
-          ? "p-3.5 sm:px-4 sm:py-3.5"
-          : cn("rounded-xl border border-border bg-card shadow-2xs", compact ? "p-3.5" : "p-4"),
+        "esc-card @container flex min-w-0 flex-col",
+        readingMode
+          ? "gap-4 p-5 sm:p-6"
+          : embedded
+            ? "gap-3 p-3.5 sm:px-4 sm:py-3.5"
+            : cn("gap-3 rounded-xl border border-border bg-card shadow-2xs", compact ? "p-3.5" : "p-4"),
       )}
       data-escalation-id={escalation.escalation_id}
       data-status={escalation.status}
       data-risk-tier={escalation.risk_tier}
-      aria-label={display.headline}
+      data-reading-mode={readingMode ? "true" : "false"}
+      aria-label={cardHeadline}
     >
       {!embedded && (
         <header className="flex flex-wrap items-center justify-between gap-2">
@@ -630,7 +723,7 @@ export function EscalationRulingCard({
       )}
 
       <h3 className="esc-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-semibold leading-relaxed tracking-tight text-foreground">
-        <InlineCodeText text={display.headline} />
+        <InlineCodeText text={cardHeadline} />
       </h3>
 
       {isFourAgentSpecRuling && specPreview && (
@@ -642,6 +735,7 @@ export function EscalationRulingCard({
           }
           onOpenAriadneDebate={() => onNavigateRun(specPreview.run_id, "design")}
           disabled={submitting}
+          defaultExpandedItems={readingMode}
         />
       )}
 
@@ -649,7 +743,7 @@ export function EscalationRulingCard({
         <div
           className={cn("esc-options-grid grid min-w-0 grid-cols-1 gap-2.5", gridColsClass)}
           role="radiogroup"
-          aria-label={display.headline}
+          aria-label={cardHeadline}
         >
           {options.map((opt) => {
             const isSelected = selectedOptionId === opt.option_id;
@@ -872,7 +966,13 @@ export function EscalationRulingCard({
         </div>
       )}
 
-      <footer className="esc-card-foot flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
+      <footer
+        className={cn(
+          "esc-card-foot flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3",
+          readingMode &&
+            "sticky bottom-0 z-10 -mx-5 -mb-5 bg-card/95 px-5 py-3 backdrop-blur-xs sm:-mx-6 sm:-mb-6 sm:px-6",
+        )}
+      >
         <div className="flex flex-wrap items-center gap-1.5">
           {onDiscussInChat &&
             escalation.pause_kind !== "four_agent_spec_ruling" &&

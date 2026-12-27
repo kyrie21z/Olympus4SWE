@@ -839,3 +839,208 @@ def test_zeus_l0_receipt_cards_and_l1_evidence_modal_click_flow(
         context.close()
     finally:
         _stop_server(ctx)
+
+
+def test_zeus_two_run_handoff_binding_and_multi_chapter_receipt_dedup(
+    tmp_path: Path, browser: Any
+) -> None:
+    """Regression for Carbon R1 P1-1 & P1-2 against real FastAPI + Chromium.
+
+    1. Two-run `handoff_hermes`: `dispatched_run_ids = [run_align (completed), run_impl (running)]`
+       while `escalation.run_id == run_align` must bind to `run_impl` (live workers,
+       `data-handoff-phase="executing"`, never falsely `completed`) and match `run_impl`'s receipt.
+    2. Multi-chapter continuous view (`chapter1` + `chapter2` both referencing `shop-app`):
+       `VerificationReceiptCard` for `run_impl` renders strictly ONCE (zero duplicates)
+       and stays in place beneath the resolved escalation card once completed.
+    """
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        proj_root = tmp_path / "shop-repo"
+        proj_root.mkdir(parents=True, exist_ok=True)
+        proj_state_dir = olympus_home / "projects" / "shop-app"
+        proj_state_dir.mkdir(parents=True, exist_ok=True)
+
+        global_store = GlobalStore(olympus_home / "global.db")
+        project = ProjectRecord(
+            project_id="proj-shop",
+            slug="shop-app",
+            name="Shop App",
+            root_path=str(proj_root),
+            state_dir=str(proj_state_dir),
+            context_path=str(proj_state_dir / "context.md"),
+        )
+        global_store.create_project(project)
+
+        proj_store = RunStore(proj_state_dir / "olympus.db")
+        run_align = "run-align-stage1"
+        run_impl = "run-impl-stage2"
+        proj_store.create_run(
+            run_id=run_align,
+            title="Stage 1 Alignment",
+            workflow_name="spec_deliberate",
+            workspace_root=str(proj_root),
+        )
+        proj_store.set_run_status(run_align, RunStatus.COMPLETED)
+
+        proj_store.create_run(
+            run_id=run_impl,
+            title="Stage 2 Hermes Implementation",
+            workflow_name="full_sdlc_tdd",
+            workspace_root=str(proj_root),
+        )
+        proj_store.set_run_status(run_impl, RunStatus.RUNNING)
+        proj_store.create_hermes_worker(
+            WorkerRecord(
+                worker_id="wrk-two-run-1",
+                thread_id="hth-shop-2",
+                run_id=run_impl,
+                title="实现双 Run 联调模块",
+                worker_role="builder",
+                status="running",
+                steps_taken=3,
+                last_action="Running integration suite",
+            )
+        )
+
+        # Seed real verification receipt for run_impl
+        vault = HoldoutVault("shop-app", olympus_home=olympus_home)
+        vault.ensure_layout()
+        art_dir = vault.run_artifacts_dir(run_impl) / "round_1"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        shot_impl = art_dir / "impl_pass.png"
+        shot_impl.write_bytes(_make_valid_png(320, 180, accent_rgb=(36, 174, 118)))
+        receipt_impl, _ = validate_and_normalize_receipt(
+            VerificationReceipt(
+                receipt_id="rcpt-two-run-impl",
+                run_id=run_impl,
+                project_slug="shop-app",
+                round_index=1,
+                max_rounds=2,
+                risk_tier="standard",
+                acceptance_spec_hash="sha256:spec_two_run",
+                holdout_manifest_hash="sha256:man_two_run",
+                isolation_level="os_bwrap",
+                items=[
+                    VerificationItemResult(
+                        item_id="acc-two-1",
+                        source="acceptance_spec",
+                        title="双 Run 交棒实现实机通过",
+                        status="passed",
+                        evidence_ref=str(shot_impl.resolve()),
+                        observed="Verified live implementation run",
+                    )
+                ],
+                findings=[],
+                artifact_paths=[str(shot_impl.resolve())],
+                summary="实现 Run 独立验货已实跑通过。",
+                created_at=datetime(2026, 12, 27, 11, 0, 0, tzinfo=UTC),
+                duration_ms=3200,
+            ),
+            existing_artifact_paths=[str(shot_impl.resolve())],
+        )
+        vault.save_receipt(receipt_impl)
+
+        # Create two continuous chapters both referencing shop-app
+        ch1 = global_store.get_or_create_zeus_thread(
+            thread_id="zeus-ch1-earlier",
+            title="Earlier Shop Context",
+            pinned=True,
+        )
+        global_store.append_zeus_message(
+            thread_id=ch1.thread_id,
+            role="user",
+            content="第一章节：讨论 shop-app 背景。",
+            project_id=project.project_id,
+            project_slug=project.slug,
+        )
+
+        ch2 = global_store.get_or_create_zeus_thread(
+            thread_id="zeus-ch2-current",
+            title="Current Shop Delivery",
+            pinned=True,
+        )
+        global_store.append_zeus_message(
+            thread_id=ch2.thread_id,
+            role="user",
+            content="第二章节：确认交棒并验收 shop-app。",
+            project_id=project.project_id,
+            project_slug=project.slug,
+        )
+
+        del_two_run = DelegationRecord(
+            delegation_id="del-two-run-001",
+            zeus_thread_id=ch2.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Two-run handoff and verification",
+            status="running",
+            dispatched_run_ids=[run_align, run_impl],
+            summary="已冻结验货单，Hermes 正在编排实现",
+        )
+        global_store.create_delegation(del_two_run)
+        global_store.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-two-run-001",
+                delegation_id=del_two_run.delegation_id,
+                zeus_thread_id=ch2.thread_id,
+                run_id=run_align,
+                project_id=project.project_id,
+                scope="user_inbox",
+                category="approval",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                status="user_resolved",
+                question_summary="确认验货单并交棒给 Hermes",
+                ruling_payload={
+                    "selected_option_id": "handoff_hermes",
+                    "post_approve_action": "handoff_hermes",
+                },
+            )
+        )
+
+        context = browser.new_context(viewport={"width": 1360, "height": 900})
+        page = context.new_page()
+        console_errors, bad_responses = _attach_error_collectors(page)
+
+        # Open root Zeus continuous timeline (loads both ch1 and ch2)
+        page.goto(f"{ctx['url']}/#/zeus", wait_until="domcontentloaded")
+
+        # 1. Verify two-run handoff binds to run_impl (executing + live worker), NOT completed align
+        handoff_card = page.locator(
+            '.zeus-handoff-execution-card[data-delegation-id="del-two-run-001"]'
+        )
+        handoff_card.wait_for(state="visible", timeout=15000)
+        handoff_card.locator(".zeus-handoff-workers").wait_for(state="visible", timeout=15000)
+        assert handoff_card.get_attribute("data-handoff-phase") == "executing"
+        assert "实现双 Run 联调模块" in handoff_card.inner_text()
+        assert "交货阶段完成" not in handoff_card.inner_text()
+
+        # 2. Verify receipt renders strictly ONCE across multi-chapter DOM (no dup in ch1!)
+        all_rcpt_cards = page.locator(
+            '.zeus-verification-receipt-card[data-receipt-id="rcpt-two-run-impl"]'
+        )
+        all_rcpt_cards.first.wait_for(state="visible", timeout=15000)
+        assert all_rcpt_cards.count() == 1, (
+            f"Expected exactly 1 receipt card across chapters, got {all_rcpt_cards.count()}"
+        )
+
+        # And verify it sits inside the resolved escalation's container in ch2, not ch1
+        ch1_section = page.locator('section[data-chapter-id="zeus-ch1-earlier"]')
+        assert ch1_section.locator(".zeus-verification-receipt-card").count() == 0
+
+        ch2_section = page.locator('section[data-chapter-id="zeus-ch2-current"]')
+        esc_container = ch2_section.locator(
+            'div:has(> [data-escalation-id="esc-two-run-001"])'
+        )
+        assert (
+            esc_container.locator(
+                '.zeus-verification-receipt-card[data-receipt-id="rcpt-two-run-impl"]'
+            ).count()
+            == 1
+        )
+
+        assert console_errors == [], f"Unexpected console errors: {console_errors}"
+        assert bad_responses == [], f"Unexpected 4xx/5xx responses: {bad_responses}"
+        context.close()
+    finally:
+        _stop_server(ctx)

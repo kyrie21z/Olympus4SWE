@@ -15,8 +15,10 @@ import {
   matchLatestReceiptForRunIds,
   partitionVerificationArtifacts,
   pickUnattachedProjectReceipts,
+  planChapterReceiptOwnership,
   resolveHandoffExecutionViewModel,
   resolveVerdictPresentation,
+  selectActiveProjectionForDelegation,
 } from "../src/lib/verificationTrustFlow.ts";
 
 function makeReceipt(
@@ -334,4 +336,146 @@ test("matchLatestReceiptForRunIds and pickUnattachedProjectReceipts deduplicate 
     unattached.map((r) => r.receipt_id),
     ["rcpt-3"],
   );
+});
+
+test("selectActiveProjectionForDelegation prefers active run_impl over completed Stage-1 run_align", () => {
+  const alignCompleted = {
+    run_id: "run-align-1",
+    status: "completed",
+    stage_pipeline: [],
+    hermes_workers: [],
+  } as unknown as RunProjection;
+  const implRunning = {
+    run_id: "run-impl-2",
+    status: "running",
+    stage_pipeline: [],
+    hermes_workers: [
+      {
+        worker_id: "w-1",
+        role: "builder",
+        title: "Implement feature",
+        status: "running",
+        step_count: 2,
+        last_action: "Editing app.tsx",
+      },
+    ],
+  } as unknown as RunProjection;
+
+  const selected = selectActiveProjectionForDelegation(
+    ["run-align-1", "run-impl-2"],
+    "run-align-1",
+    { "run-align-1": alignCompleted, "run-impl-2": implRunning },
+  );
+  assert.equal(selected?.run_id, "run-impl-2");
+
+  // Even before run_impl is persisted, an actively running delegation must not flip to completed
+  const activeDelegation: ZeusDelegationView = {
+    delegation_id: "del-two-run",
+    zeus_thread_id: "th-1",
+    project_slug: "demo-app",
+    kind: "project_hermes",
+    objective: "Ship checkout",
+    status: "running",
+    dispatched_run_ids: ["run-align-1"],
+    summary: "已冻结验货单，Hermes 正在编排实现",
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:01:00Z",
+  };
+  const handoffEsc: EscalationView = {
+    escalation_id: "esc-two-run",
+    delegation_id: "del-two-run",
+    zeus_thread_id: "th-1",
+    run_id: "run-align-1",
+    project_slug: "demo-app",
+    scope: "user_inbox",
+    category: "approval",
+    status: "user_resolved",
+    question_summary: "Confirm spec",
+    ruling_payload: { post_approve_action: "handoff_hermes" },
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:00:30Z",
+  };
+  const vmWhileAlignCompleted = resolveHandoffExecutionViewModel({
+    delegation: activeDelegation,
+    escalation: handoffEsc,
+    projection: alignCompleted,
+  });
+  assert.notEqual(vmWhileAlignCompleted.phase, "completed");
+  assert.equal(vmWhileAlignCompleted.phase, "handoff_preparing");
+});
+
+test("planChapterReceiptOwnership prevents multi-chapter duplicates and keeps receipt in place under resolved escalation", () => {
+  const rcptImpl = makeReceipt({ receipt_id: "rcpt-impl", run_id: "run-impl-2" });
+  const rcptUnattached = makeReceipt({ receipt_id: "rcpt-extra", run_id: "run-other-9" });
+
+  const chapter1 = {
+    messages: [{ project_slug: "demo-app" }],
+    delegations: [],
+    escalations: [],
+  };
+  const chapter2 = {
+    messages: [{ project_slug: "demo-app" }],
+    delegations: [
+      {
+        delegation_id: "del-2",
+        zeus_thread_id: "th-2",
+        project_slug: "demo-app",
+        kind: "project_hermes" as const,
+        objective: "Ship feature",
+        status: "completed" as const,
+        dispatched_run_ids: ["run-align-1", "run-impl-2"],
+        created_at: "2026-12-27T10:00:00Z",
+        updated_at: "2026-12-27T10:05:00Z",
+      },
+    ],
+    escalations: [
+      {
+        escalation_id: "esc-2",
+        delegation_id: "del-2",
+        zeus_thread_id: "th-2",
+        run_id: "run-align-1",
+        project_slug: "demo-app",
+        scope: "user_inbox" as const,
+        category: "approval" as const,
+        status: "user_resolved" as const,
+        question_summary: "Confirm spec",
+        ruling_payload: { post_approve_action: "handoff_hermes" },
+        created_at: "2026-12-27T10:00:00Z",
+        updated_at: "2026-12-27T10:01:00Z",
+      },
+    ],
+  };
+
+  const plan = planChapterReceiptOwnership([chapter1, chapter2], {
+    "demo-app": [rcptImpl, rcptUnattached],
+  });
+
+  // Escalation owns the receipt in-place; delegation yields it; chapter1 has ZERO unattached cards
+  assert.equal(plan.receiptByEscalationId.get("esc-2")?.receipt_id, "rcpt-impl");
+  assert.equal(plan.receiptByDelegationId.has("del-2"), false);
+  assert.equal(plan.unattachedReceiptsByChapterIdx.has(0), false);
+  assert.deepEqual(
+    (plan.unattachedReceiptsByChapterIdx.get(1) ?? []).map((r) => r.receipt_id),
+    ["rcpt-extra"],
+  );
+  assert.equal(plan.assignedReceiptIds.size, 2);
+});
+
+test("resolveVerdictPresentation uses Math.max across count and list lengths for zero false-green", () => {
+  const receiptWithZeroCountButBlockingList = makeReceipt({
+    verdict: "pass",
+    blocking_count: 0,
+    blocking_findings: [
+      {
+        finding_id: "b-1",
+        severity: "blocking",
+        title: "Unhandled 500",
+        description: "Crash on checkout",
+      },
+    ],
+  });
+  const pres = resolveVerdictPresentation(receiptWithZeroCountButBlockingList);
+  assert.equal(pres.kind, "fail");
+  assert.equal(pres.tone, "error");
+  assert.equal(pres.isGreenAllowed, false);
 });

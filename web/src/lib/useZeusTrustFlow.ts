@@ -47,8 +47,9 @@ export function useZeusTrustFlow({
   const [refreshNonce, setRefreshNonce] = useState(0);
   const seqRef = useRef(0);
 
-  const { projectSlugs, candidateRunIds, chapterSig } = useMemo(() => {
+  const { projectSlugs, priorityRunIds, candidateRunIds, chapterSig } = useMemo(() => {
     const slugSet = new Set<string>();
+    const priorityRunSet = new Set<string>();
     const runSet = new Set<string>();
     const sigParts: string[] = [];
 
@@ -56,13 +57,20 @@ export function useZeusTrustFlow({
       slugSet.add(activeProjectSlug.trim());
     }
 
+    const activeStatuses = new Set(["running", "dispatched", "queued", "pending"]);
+
     for (const id of visibleChapterIds) {
       const detail = chaptersById[id];
       if (!detail) continue;
       for (const del of detail.delegations ?? []) {
         if (del.project_slug) slugSet.add(del.project_slug);
-        for (const runId of del.dispatched_run_ids ?? []) {
-          if (runId && runId.trim()) runSet.add(runId.trim());
+        const isActiveDel = activeStatuses.has(del.status);
+        const dispatched = del.dispatched_run_ids ?? [];
+        for (let i = dispatched.length - 1; i >= 0; i -= 1) {
+          const runId = dispatched[i]?.trim();
+          if (!runId) continue;
+          runSet.add(runId);
+          if (isActiveDel) priorityRunSet.add(runId);
         }
         sigParts.push(`${del.delegation_id}:${del.status}:${del.updated_at}`);
       }
@@ -77,9 +85,11 @@ export function useZeusTrustFlow({
     }
 
     const sortedSlugs = [...slugSet].sort();
+    const orderedPriorityRuns = [...priorityRunSet];
     const sortedRuns = [...runSet].sort();
     return {
       projectSlugs: sortedSlugs,
+      priorityRunIds: orderedPriorityRuns,
       candidateRunIds: sortedRuns,
       chapterSig: `${sortedSlugs.join(",")}|${sortedRuns.join(",")}|${sigParts.join(";")}`,
     };
@@ -111,11 +121,31 @@ export function useZeusTrustFlow({
         if (candidateRunIds.length === 0) return [];
         try {
           const runsRes = await listRuns({ includeArchived: true, limit: 100 });
-          const existingIds = new Set((runsRes.runs ?? []).map((r) => r.run_id));
-          const confirmed = candidateRunIds.filter((id) => existingIds.has(id)).slice(0, 8);
-          if (confirmed.length === 0) return [];
+          const serverRuns = runsRes.runs ?? [];
+          const existingIds = new Set(serverRuns.map((r) => r.run_id));
+          const candidateSet = new Set(candidateRunIds);
+          const confirmed: string[] = [];
+          const picked = new Set<string>();
+          for (const id of priorityRunIds) {
+            if (existingIds.has(id) && !picked.has(id)) {
+              picked.add(id);
+              confirmed.push(id);
+            }
+          }
+          for (const run of serverRuns) {
+            if (
+              candidateSet.has(run.run_id) &&
+              !picked.has(run.run_id) &&
+              confirmed.length < 8
+            ) {
+              picked.add(run.run_id);
+              confirmed.push(run.run_id);
+            }
+          }
+          const bounded = confirmed.slice(0, 8);
+          if (bounded.length === 0) return [];
           const settled = await Promise.all(
-            confirmed.map(async (runId) => {
+            bounded.map(async (runId) => {
               try {
                 const projection = await fetchSnapshot(runId);
                 return [runId, projection] as const;
@@ -184,7 +214,7 @@ export function useZeusTrustFlow({
     return () => {
       cancelled = true;
     };
-  }, [candidateRunIds, chapterSig, enabled, projectSlugs, refreshNonce]);
+  }, [candidateRunIds, chapterSig, enabled, priorityRunIds, projectSlugs, refreshNonce]);
 
   useEffect(() => {
     if (!enabled || !hasActivelyRunningDelegation) return;

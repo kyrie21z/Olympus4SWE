@@ -81,6 +81,7 @@ export function VerificationEvidenceModal({
   const lightboxIndexRef = useRef<number | null>(null);
   lightboxIndexRef.current = lightboxIndex;
   const [selectedLogRelpath, setSelectedLogRelpath] = useState<string | null>(null);
+  const activeLogUrlRef = useRef<string | null>(null);
   const [logCache, setLogCache] = useState<Record<string, string>>({});
   const [logLoadingUrl, setLogLoadingUrl] = useState<string | null>(null);
   const [logError, setLogError] = useState<string | null>(null);
@@ -104,15 +105,19 @@ export function VerificationEvidenceModal({
     setSection("all");
     setLightboxIndex(null);
     setSelectedLogRelpath(null);
+    activeLogUrlRef.current = null;
     setLogError(null);
     setLogLoadingUrl(null);
     setCopiedLog(false);
   }, [receipt?.receipt_id]);
 
-  // Synchronize native `<dialog>` top-layer lifecycle, Esc, and backdrop dismiss
+  // Synchronize native `<dialog>` top-layer lifecycle, Esc, and backdrop dismiss.
+  // Keyed on `Boolean(receipt)` rather than `receipt_id` so switching receipts while
+  // open never calls `dialog.close()` and queues a spurious async `close` event.
+  const isOpen = Boolean(receipt);
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog || !receipt) return undefined;
+    if (!dialog || !isOpen) return undefined;
 
     if (!dialog.open) {
       dialog.showModal();
@@ -152,21 +157,28 @@ export function VerificationEvidenceModal({
       dialog.removeEventListener("click", handleBackdropClick);
       if (dialog.open) dialog.close();
     };
-  }, [receipt?.receipt_id]);
+  }, [isOpen]);
 
   const handleLoadTextArtifact = async (artifact: VerificationArtifactItem) => {
     setSelectedLogRelpath(artifact.relpath);
+    activeLogUrlRef.current = artifact.url;
     setLogError(null);
     setCopiedLog(false);
     if (Object.prototype.hasOwnProperty.call(logCache, artifact.url)) {
+      setLogLoadingUrl(null);
       return;
     }
     setLogLoadingUrl(artifact.url);
     try {
       const content = await fetchVerificationArtifactText(artifact.url);
       setLogCache((prev) => ({ ...prev, [artifact.url]: content }));
+      if (activeLogUrlRef.current === artifact.url) {
+        setLogError(null);
+      }
     } catch (err) {
-      setLogError(err instanceof Error ? err.message : t("加载脱敏日志失败"));
+      if (activeLogUrlRef.current === artifact.url) {
+        setLogError(err instanceof Error ? err.message : t("加载脱敏日志失败"));
+      }
     } finally {
       setLogLoadingUrl((cur) => (cur === artifact.url ? null : cur));
     }

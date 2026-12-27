@@ -146,9 +146,22 @@ export function resolveVerdictPresentation(
   receipt: VerificationReceiptView,
   t: TrustTranslateFn = defaultTranslate,
 ): VerdictPresentation {
-  const blocking = receipt.blocking_count ?? receipt.blocking_findings?.length ?? 0;
-  const advisory = receipt.advisory_count ?? receipt.advisory_findings?.length ?? 0;
-  const unverified = receipt.unverified_count ?? receipt.acceptance_unverified ?? 0;
+  const blocking = Math.max(
+    receipt.blocking_count ?? 0,
+    receipt.blocking_findings?.length ?? 0,
+  );
+  const advisory = Math.max(
+    receipt.advisory_count ?? 0,
+    receipt.advisory_findings?.length ?? 0,
+  );
+  const unverifiedItemCount = (receipt.items ?? []).filter(
+    (item) => item.status === "unverified",
+  ).length;
+  const unverified = Math.max(
+    receipt.unverified_count ?? 0,
+    receipt.acceptance_unverified ?? 0,
+    unverifiedItemCount,
+  );
 
   if (receipt.verdict === "fail" || blocking > 0) {
     return {
@@ -464,12 +477,81 @@ function summarizeWorkerRow(
   };
 }
 
+const ACTIVE_DELEGATION_STATUSES = new Set([
+  "running",
+  "dispatched",
+  "queued",
+  "pending",
+]);
+
+const ACTIVE_PROJECTION_STATUSES = new Set([
+  "queued",
+  "aligning",
+  "designing",
+  "planning",
+  "running",
+  "executing",
+  "verifying",
+  "repairing",
+]);
+
+/**
+ * Pick the most relevant RunProjection for a delegation/escalation across
+ * multi-run handoffs (e.g. `[run_align (completed), run_impl (running)]`).
+ * Scans `dispatched_run_ids` newest-first (tail to head), falling back to
+ * `fallbackRunId` last, and prefers an actively running run or one carrying
+ * live `hermes_workers` / active `post_dag` over an older completed stage run.
+ */
+export function selectActiveProjectionForDelegation(
+  dispatchedRunIds: readonly string[],
+  fallbackRunId: string | null | undefined,
+  projectionsByRunId: Readonly<Record<string, RunProjection>>,
+): RunProjection | null {
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  for (let i = dispatchedRunIds.length - 1; i >= 0; i -= 1) {
+    const id = dispatchedRunIds[i]?.trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      orderedIds.push(id);
+    }
+  }
+  const fb = fallbackRunId?.trim();
+  if (fb && !seen.has(fb)) {
+    seen.add(fb);
+    orderedIds.push(fb);
+  }
+
+  let bestFallback: RunProjection | null = null;
+  for (const id of orderedIds) {
+    const proj = projectionsByRunId[id];
+    if (!proj) continue;
+    if (!bestFallback) bestFallback = proj;
+    const rawStatus = (proj.status ?? "").toLowerCase();
+    const postDagStatus = (proj.post_dag?.status ?? "").toLowerCase();
+    const hasWorkers = (proj.hermes_workers?.length ?? 0) > 0;
+    const hasActivePostDag =
+      postDagStatus === "verifying" || postDagStatus === "repairing";
+    if (
+      ACTIVE_PROJECTION_STATUSES.has(rawStatus) ||
+      hasActivePostDag ||
+      hasWorkers
+    ) {
+      return proj;
+    }
+  }
+  return bestFallback;
+}
+
 function detectProjectionPhase(
   projection: RunProjection | null | undefined,
   delegation: ZeusDelegationView | null | undefined,
 ): HandoffPhaseKind | null {
   const rawRunStatus = (projection?.status ?? "").toLowerCase();
   const postDagStatus = (projection?.post_dag?.status ?? "").toLowerCase();
+  const delegationActive = Boolean(
+    delegation && ACTIVE_DELEGATION_STATUSES.has(delegation.status),
+  );
 
   if (postDagStatus === "repairing" || rawRunStatus === "repairing") {
     return "repairing";
@@ -487,9 +569,16 @@ function detectProjectionPhase(
     return "executing";
   }
   if (rawRunStatus === "completed" || delegation?.status === "completed") {
+    // Never let an older completed Stage-1 run mark an actively running handoff as completed.
+    if (delegationActive) {
+      return null;
+    }
     return "completed";
   }
   if (rawRunStatus === "failed" || delegation?.status === "failed") {
+    if (delegationActive) {
+      return null;
+    }
     return "failed";
   }
   return null;
@@ -722,4 +811,139 @@ export function collectAllFindings(
     ...(receipt.blocking_findings ?? []),
     ...(receipt.advisory_findings ?? []),
   ];
+}
+
+export interface ChapterTrustFlowInput {
+  delegations?: readonly ZeusDelegationView[];
+  escalations?: readonly EscalationView[];
+  messages?: readonly { project_slug?: string | null }[];
+}
+
+export interface ChapterReceiptOwnershipPlan {
+  /** Receipt assigned to render inline beneath a specific delegation capsule. */
+  receiptByDelegationId: Map<string, VerificationReceiptView>;
+  /** Receipt assigned to render inline beneath a specific resolved escalation card. */
+  receiptByEscalationId: Map<string, VerificationReceiptView>;
+  /** Unattached project receipts rendered once at the project's last visible chapter. */
+  unattachedReceiptsByChapterIdx: Map<number, VerificationReceiptView[]>;
+  /** All receipt IDs accounted for across visible chapters (guaranteed unique). */
+  assignedReceiptIds: Set<string>;
+}
+
+/**
+ * Deterministic cross-chapter planner guaranteeing:
+ * 1. Every `VerificationReceiptView` renders at most ONCE across all visible chapters.
+ * 2. When a delegation has a latest resolved escalation (`user_resolved` / `applied`)
+ *    in the chapter, that escalation owns the continuous trust slot (both handoff card
+ *    and subsequent L0 receipt card) so the receipt replaces the handoff card in place
+ *    instead of jumping back to the top delegation capsule.
+ * 3. Unattached project receipts render only at the bottom of the last visible chapter
+ *    referencing that `project_slug`, after excluding all globally attached receipts.
+ */
+export function planChapterReceiptOwnership(
+  chapters: readonly ChapterTrustFlowInput[],
+  receiptsByProject: Readonly<Record<string, readonly VerificationReceiptView[]>>,
+  maxUnattachedPerProject = 2,
+): ChapterReceiptOwnershipPlan {
+  const receiptByDelegationId = new Map<string, VerificationReceiptView>();
+  const receiptByEscalationId = new Map<string, VerificationReceiptView>();
+  const unattachedReceiptsByChapterIdx = new Map<number, VerificationReceiptView[]>();
+  const assignedReceiptIds = new Set<string>();
+  const lastChapterIdxByProjectSlug = new Map<string, number>();
+
+  // Pass 1: assign attached receipts across all chapters before computing unattached ones.
+  chapters.forEach((chapter, chapterIdx) => {
+    const delegations = chapter.delegations ?? [];
+    const escalations = chapter.escalations ?? [];
+    const delegationById = new Map<string, ZeusDelegationView>();
+
+    for (const del of delegations) {
+      delegationById.set(del.delegation_id, del);
+      if (del.project_slug) {
+        lastChapterIdxByProjectSlug.set(del.project_slug, chapterIdx);
+      }
+    }
+    for (const esc of escalations) {
+      if (esc.project_slug) {
+        lastChapterIdxByProjectSlug.set(esc.project_slug, chapterIdx);
+      }
+    }
+    for (const msg of chapter.messages ?? []) {
+      if (msg.project_slug) {
+        lastChapterIdxByProjectSlug.set(msg.project_slug, chapterIdx);
+      }
+    }
+
+    // Latest resolved escalation per delegation owns the inline receipt slot in this chapter.
+    const latestResolvedEscByDelegation = new Map<string, EscalationView>();
+    for (const esc of escalations) {
+      if (
+        esc.delegation_id &&
+        (esc.status === "user_resolved" || esc.status === "applied")
+      ) {
+        latestResolvedEscByDelegation.set(esc.delegation_id, esc);
+      }
+    }
+
+    for (const del of delegations) {
+      const slug = del.project_slug ?? "";
+      const projectReceipts = slug ? receiptsByProject[slug] ?? [] : [];
+      const ownerEsc = latestResolvedEscByDelegation.get(del.delegation_id) ?? null;
+      const runIds = [
+        ...(del.dispatched_run_ids ?? []),
+        ...(ownerEsc?.run_id ? [ownerEsc.run_id] : []),
+      ];
+      const matched = matchLatestReceiptForRunIds(projectReceipts, runIds);
+      if (!matched || assignedReceiptIds.has(matched.receipt_id)) continue;
+
+      assignedReceiptIds.add(matched.receipt_id);
+      if (ownerEsc) {
+        receiptByEscalationId.set(ownerEsc.escalation_id, matched);
+      } else {
+        receiptByDelegationId.set(del.delegation_id, matched);
+      }
+    }
+
+    // Also handle standalone resolved escalations without a matching delegation in the chapter.
+    for (const esc of escalations) {
+      if (esc.status !== "user_resolved" && esc.status !== "applied") continue;
+      if (receiptByEscalationId.has(esc.escalation_id)) continue;
+      const linked = esc.delegation_id
+        ? delegationById.get(esc.delegation_id) ?? null
+        : null;
+      if (linked) continue;
+      const slug = esc.project_slug ?? "";
+      const projectReceipts = slug ? receiptsByProject[slug] ?? [] : [];
+      const runIds = esc.run_id ? [esc.run_id] : [];
+      const matched = matchLatestReceiptForRunIds(projectReceipts, runIds);
+      if (!matched || assignedReceiptIds.has(matched.receipt_id)) continue;
+
+      assignedReceiptIds.add(matched.receipt_id);
+      receiptByEscalationId.set(esc.escalation_id, matched);
+    }
+  });
+
+  // Pass 2: place unattached project receipts strictly once at each project's last visible chapter.
+  for (const [slug, lastIdx] of lastChapterIdxByProjectSlug.entries()) {
+    const projectReceipts = receiptsByProject[slug] ?? [];
+    const picked = pickUnattachedProjectReceipts(
+      projectReceipts,
+      assignedReceiptIds,
+      maxUnattachedPerProject,
+    );
+    if (picked.length === 0) continue;
+    const bucket = unattachedReceiptsByChapterIdx.get(lastIdx) ?? [];
+    for (const receipt of picked) {
+      assignedReceiptIds.add(receipt.receipt_id);
+      bucket.push(receipt);
+    }
+    unattachedReceiptsByChapterIdx.set(lastIdx, bucket);
+  }
+
+  return {
+    receiptByDelegationId,
+    receiptByEscalationId,
+    unattachedReceiptsByChapterIdx,
+    assignedReceiptIds,
+  };
 }

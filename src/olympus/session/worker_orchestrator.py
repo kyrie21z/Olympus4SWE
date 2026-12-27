@@ -1741,11 +1741,10 @@ class WorkerOrchestrator:
             )
 
     def _snapshot_vault_hash_with_migration(self) -> str:
-        """Snapshot vault integrity hash, advancing baselines on legacy manifest backfill."""
-        stored_before = self.holdout_vault.load_manifest()
-        new_hash = self.holdout_vault.snapshot_integrity_hash()
-        if stored_before is not None and stored_before.content_hash != new_hash:
-            self._advance_worker_vault_baselines(stored_before.content_hash, new_hash)
+        """Snapshot vault integrity hash, advancing baselines on verified legacy migration."""
+        new_hash, migrated_from_hash = self.holdout_vault.snapshot_integrity_with_migration()
+        if migrated_from_hash is not None and migrated_from_hash != new_hash:
+            self._advance_worker_vault_baselines(migrated_from_hash, new_hash)
         return new_hash
 
     def _assert_vault_and_sandbox_clean(

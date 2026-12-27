@@ -49,6 +49,18 @@ class HoldoutIntegrityError(HoldoutVaultError):
     """Raised when on-disk holdout files diverge from their expected SHA-256 baseline."""
 
 
+def _legacy_v0_manifest_hash(manifest: HoldoutManifest) -> str:
+    """Compute the pre-spec_hashes 4-field manifest content hash (v0 format)."""
+    return content_hash(
+        {
+            "project_slug": manifest.project_slug,
+            "version": manifest.version,
+            "case_hashes": dict(sorted(manifest.case_hashes.items())),
+            "launch_card_hash": manifest.launch_card_hash,
+        }
+    )
+
+
 def _validate_safe_id(value: str, label: str) -> str:
     cleaned = value.strip()
     if (
@@ -350,6 +362,23 @@ class HoldoutVault:
             return None
         return HoldoutManifest.model_validate_json(self.manifest_path.read_text(encoding="utf-8"))
 
+    def _load_stored_manifest_raw(self) -> tuple[HoldoutManifest, dict[str, Any]] | None:
+        if not self.manifest_path.is_file():
+            return None
+        try:
+            loaded_raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HoldoutIntegrityError(
+                f"Holdout manifest.json could not be parsed: {exc}"
+            ) from exc
+        if not isinstance(loaded_raw, dict):
+            raise HoldoutIntegrityError("Holdout manifest.json must be a JSON object.")
+        try:
+            manifest = HoldoutManifest.model_validate(loaded_raw)
+        except Exception as exc:
+            raise HoldoutIntegrityError(f"Holdout manifest.json failed validation: {exc}") from exc
+        return manifest, loaded_raw
+
     def _write_manifest(self, manifest: HoldoutManifest) -> HoldoutManifest:
         _atomic_write_text(
             self.manifest_path,
@@ -362,56 +391,87 @@ class HoldoutVault:
         next_version = (existing.version + 1) if existing is not None else 1
         return self._write_manifest(self.compute_live_manifest(version=next_version))
 
-    def snapshot_integrity_hash(self) -> str:
-        """Capture an exact SHA-256 snapshot of all verification holdout + launch card state."""
+    def snapshot_integrity_with_migration(self) -> tuple[str, str | None]:
+        """Capture an exact SHA-256 snapshot, migrating verified legacy 4-field manifests.
+
+        Returns ``(current_hash, migrated_from_legacy_hash)``. When an authentic
+        pre-``spec_hashes`` 4-field ``manifest.json`` is upgraded on disk,
+        ``migrated_from_legacy_hash`` is its verified original 4-field ``content_hash``;
+        otherwise it is ``None``.
+        """
         self.ensure_layout()
-        live = self.compute_live_manifest()
-        stored = self.load_manifest()
-        if stored is not None and stored.content_hash != live.content_hash:
-            # One-time safe upgrade for pre-spec_hashes manifests on disk:
-            # only backfill when manifest.json lacked the 'spec_hashes' key AND
-            # holdout cases + launch card match AND specs/*.json has no unexpected files.
-            raw_manifest: dict[str, Any] = {}
-            with suppress(OSError, ValueError):
-                loaded_raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_raw, dict):
-                    raw_manifest = loaded_raw
-            is_legacy_without_specs = (
-                "spec_hashes" not in raw_manifest
+        loaded = self._load_stored_manifest_raw()
+        if loaded is None:
+            live = self.compute_live_manifest(version=1)
+            return live.content_hash, None
+
+        stored, raw_manifest = loaded
+        live = self.compute_live_manifest(version=stored.version)
+
+        if "spec_hashes" not in raw_manifest:
+            expected_v0_hash = _legacy_v0_manifest_hash(stored)
+            raw_content_hash = raw_manifest.get("content_hash")
+            is_verified_legacy = (
+                isinstance(raw_content_hash, str)
+                and raw_content_hash == expected_v0_hash
+                and stored.project_slug == live.project_slug
                 and stored.case_hashes == live.case_hashes
                 and stored.launch_card_hash == live.launch_card_hash
                 and not any(k.startswith("__unexpected__:") for k in live.spec_hashes)
             )
-            if is_legacy_without_specs:
-                upgraded = self.compute_live_manifest(version=stored.version)
-                self._write_manifest(upgraded)
-                return upgraded.content_hash
+            if is_verified_legacy:
+                self._write_manifest(live)
+                return live.content_hash, expected_v0_hash
+            raise HoldoutIntegrityError(
+                "Out-of-repo holdout vault failed legacy manifest integrity check: "
+                f"stored content_hash={raw_content_hash!r} != verified legacy "
+                f"v0={expected_v0_hash!r} or live disk={live.content_hash} diverged."
+            )
+
+        raw_content_hash = raw_manifest.get("content_hash")
+        if raw_content_hash != stored.content_hash or stored.content_hash != live.content_hash:
             raise HoldoutIntegrityError(
                 "Out-of-repo holdout vault failed pre-flight integrity check: "
-                f"stored manifest={stored.content_hash} != live disk={live.content_hash}."
+                f"stored manifest={raw_content_hash or stored.content_hash} "
+                f"!= live disk={live.content_hash}."
             )
-        return live.content_hash
+        return live.content_hash, None
+
+    def snapshot_integrity_hash(self) -> str:
+        """Capture an exact SHA-256 snapshot of all verification holdout + launch card state."""
+        current_hash, _ = self.snapshot_integrity_with_migration()
+        return current_hash
 
     def verify_integrity(self, expected_manifest_hash: str) -> tuple[bool, str]:
         """Verify holdout cases + launch card remained byte-for-byte intact after a worker turn."""
         try:
-            live = self.compute_live_manifest()
+            loaded = self._load_stored_manifest_raw()
+        except HoldoutIntegrityError as exc:
+            return False, f"P0 holdout tamper detected: {exc}"
+        if loaded is None:
+            return False, "Holdout manifest.json is missing after worker execution."
+        stored, raw_manifest = loaded
+        try:
+            live = self.compute_live_manifest(version=stored.version)
         except Exception as exc:
             return False, f"Holdout vault integrity check failed to parse files: {exc}"
-        stored = self.load_manifest()
-        if stored is None:
-            return False, "Holdout manifest.json is missing after worker execution."
         if live.content_hash != expected_manifest_hash:
             return (
                 False,
                 "P0 holdout tamper detected: disk state changed during builder execution "
                 f"(expected {expected_manifest_hash}, got {live.content_hash}).",
             )
-        if stored.content_hash != expected_manifest_hash:
+        raw_content_hash = raw_manifest.get("content_hash")
+        if (
+            "spec_hashes" not in raw_manifest
+            or raw_content_hash != expected_manifest_hash
+            or stored.content_hash != expected_manifest_hash
+        ):
+            got_hash = raw_content_hash or stored.content_hash
             return (
                 False,
                 "P0 holdout tamper detected: manifest.json changed during builder execution "
-                f"(expected {expected_manifest_hash}, got {stored.content_hash}).",
+                f"(expected {expected_manifest_hash}, got {got_hash}).",
             )
         return True, live.content_hash
 

@@ -1166,7 +1166,13 @@ def _handoff_approved_spec_to_hermes(
         executor.shutdown(wait=wait)
 
     if turn.stop_reason.startswith("provider_error"):
-        err_msg = turn.assistant_message.content.strip()[:300] or turn.stop_reason
+        stop_err = turn.stop_reason.strip()[:300]
+        assistant_content = turn.assistant_message.content.strip()
+        stop_err_head = stop_err[:80]
+        if assistant_content and stop_err_head and stop_err_head in assistant_content[:300]:
+            err_msg = assistant_content[:300]
+        else:
+            err_msg = stop_err or assistant_content[:300]
         run_store.append_event(
             run_id=run_id,
             stage="handoff",

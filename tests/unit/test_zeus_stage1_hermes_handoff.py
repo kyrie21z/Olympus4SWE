@@ -2727,3 +2727,179 @@ def test_build_hermes_handoff_retry_escalation_sanitizes_stale_stage1_forks_and_
     assert sanitized_b.decision_forks == []
     assert sanitized_b.can_handoff_to_hermes is True
     assert sanitized_b.handoff_blocked_reason == ""
+
+
+def test_handoff_provider_error_surfaces_real_error_in_retry_escalation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_handoff_approved_spec_to_hermes surfaces real provider_error in raw_error & summary."""
+    from olympus.core.contracts import HermesDispatchedRun, HermesMessage, HermesTurnResult
+
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, spec = _seed_paused_spec_deliberate_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+    hermes_thread = run_store.get_or_create_hermes_thread(workspace_root=repo_root)
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    packet = EscalationPacket(
+        delegation_id="del-prov-err",
+        zeus_thread_id="zt-prov-err",
+        project_id=project.project_id,
+        hermes_thread_id=hermes_thread.thread_id,
+        run_id=run_id,
+        gate="spec",
+        artifact_hash=spec.content_hash,
+        pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        question_summary="Review spec",
+    )
+    provider = _ScriptedProvider([])
+
+    # Case 1: assistant_message.content omits provider_error (misleading "Dispatched ..." text).
+    def _send_with_misleading_content(
+        self: HermesService,
+        message: str,
+        *,
+        thread_id: str | None = None,
+        **_kwargs: Any,
+    ) -> tuple[HermesTurnResult, list[Any]]:
+        thread = self.get_or_create_thread() if thread_id is None else self.get_thread(thread_id)
+        assert thread is not None
+        user_msg = HermesMessage(
+            message_id="hm-u-1",
+            thread_id=thread.thread_id,
+            seq=1,
+            role="user",
+            content=message,
+        )
+        asst_msg = HermesMessage(
+            message_id="hm-a-1",
+            thread_id=thread.thread_id,
+            seq=2,
+            role="assistant",
+            content="Dispatched hermes_orchestrator (orch-abc123): Hermes orchestration",
+            dispatched_runs=[
+                HermesDispatchedRun(
+                    run_id="orch-abc123",
+                    title="Hermes orchestration",
+                    workflow_name="hermes_orchestrator",
+                    workflow_family="orchestrator",
+                    status="failed",
+                )
+            ],
+        )
+        return (
+            HermesTurnResult(
+                thread=thread,
+                user_message=user_msg,
+                assistant_message=asst_msg,
+                dispatched_runs=list(asst_msg.dispatched_runs),
+                steps_taken=2,
+                stop_reason="provider_error: upstream 503 service unavailable",
+            ),
+            [],
+        )
+
+    monkeypatch.setattr(HermesService, "send_message", _send_with_misleading_content)
+    res_misleading = _handoff_approved_spec_to_hermes(
+        project=project,
+        packet=packet,
+        run_store=run_store,
+        project_root=repo_root,
+        project_state_dir=state_dir,
+        provider=provider,
+        config=config,
+    )
+    assert res_misleading.status == "failed"
+    assert res_misleading.handoff_status == "failed"
+    assert res_misleading.next_escalation is not None
+    assert (
+        "provider_error: upstream 503 service unavailable"
+        in res_misleading.next_escalation["raw_error"]
+    )
+    assert "Dispatched hermes_orchestrator" not in res_misleading.next_escalation["raw_error"]
+    assert (
+        "provider_error: upstream 503 service unavailable"
+        in res_misleading.next_escalation["question_summary"]
+    )
+    assert any(
+        "handoff_error=provider_error: upstream 503 service unavailable" in ev
+        for ev in res_misleading.next_escalation["hermes_evidence"]
+    )
+    assert "provider_error: upstream 503 service unavailable" in res_misleading.summary
+    failed_events = [
+        e for e in run_store.list_events(run_id) if e.event_type == "handoff.hermes_failed"
+    ]
+    assert failed_events
+    assert "provider_error: upstream 503 service unavailable" in str(
+        failed_events[-1].payload.get("error", "")
+    )
+
+    # Case 2: assistant_message.content preserves both stop_reason and dispatched run context.
+    def _send_with_preserved_error(
+        self: HermesService,
+        message: str,
+        *,
+        thread_id: str | None = None,
+        **_kwargs: Any,
+    ) -> tuple[HermesTurnResult, list[Any]]:
+        thread = self.get_or_create_thread() if thread_id is None else self.get_thread(thread_id)
+        assert thread is not None
+        user_msg = HermesMessage(
+            message_id="hm-u-2",
+            thread_id=thread.thread_id,
+            seq=3,
+            role="user",
+            content=message,
+        )
+        asst_msg = HermesMessage(
+            message_id="hm-a-2",
+            thread_id=thread.thread_id,
+            seq=4,
+            role="assistant",
+            content=(
+                "Hermes stopped (provider_error: upstream 503 service unavailable) "
+                "after dispatching hermes_orchestrator (orch-def456)."
+            ),
+        )
+        return (
+            HermesTurnResult(
+                thread=thread,
+                user_message=user_msg,
+                assistant_message=asst_msg,
+                dispatched_runs=[],
+                steps_taken=2,
+                stop_reason="provider_error: upstream 503 service unavailable",
+            ),
+            [],
+        )
+
+    monkeypatch.setattr(HermesService, "send_message", _send_with_preserved_error)
+    res_preserved = _handoff_approved_spec_to_hermes(
+        project=project,
+        packet=packet,
+        run_store=run_store,
+        project_root=repo_root,
+        project_state_dir=state_dir,
+        provider=provider,
+        config=config,
+    )
+    assert res_preserved.status == "failed"
+    assert res_preserved.next_escalation is not None
+    assert (
+        "provider_error: upstream 503 service unavailable"
+        in res_preserved.next_escalation["raw_error"]
+    )
+    assert "orch-def456" in res_preserved.next_escalation["raw_error"]
+    assert (
+        "provider_error: upstream 503 service unavailable"
+        in res_preserved.next_escalation["question_summary"]
+    )
+    assert "orch-def456" in res_preserved.next_escalation["question_summary"]

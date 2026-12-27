@@ -2843,6 +2843,35 @@ class HermesService:
             self._worker_orchestrator = None
             self._owns_worker_orchestrator = False
 
+    def _mark_orchestrator_run_failed(self, run_id: str, *, reason: str) -> None:
+        """Persist FAILED status on a backing ``hermes_orchestrator`` run after a provider error."""
+        summary = re.sub(r"\s+", " ", reason).strip()[:300] or "provider_error"
+        for _ in range(2):
+            try:
+                snap = self.store.get_run(run_id)
+            except NotFoundError:
+                return
+            if snap["status"] not in (
+                RunStatus.CREATED,
+                RunStatus.RUNNING,
+                RunStatus.PAUSED,
+            ):
+                return
+            try:
+                self.store.set_run_status(
+                    run_id,
+                    RunStatus.FAILED,
+                    expected_revision=int(snap["state_revision"]),
+                    actor="hermes",
+                    stage="hermes_orchestrator",
+                    detail={"reason": summary, "error": summary},
+                )
+                return
+            except ConcurrencyConflictError:
+                continue
+            except Exception:  # noqa: BLE001 - never fail turn completion on status persistence
+                return
+
     def build_workflow_catalog(self) -> list[dict[str, Any]]:
         catalog = load_workflow_catalog(self.config.custom_workflows)
         return summarize_workflow_catalog(catalog)
@@ -3443,7 +3472,16 @@ class HermesService:
                 reason="Stopped active workers before escalating to Zeus/user",
             )
         if not reply_text:
-            if toolkit.dispatched_runs:
+            if stop_reason.startswith("provider_error"):
+                if toolkit.dispatched_runs:
+                    latest = toolkit.dispatched_runs[-1]
+                    reply_text = (
+                        f"Hermes stopped ({stop_reason}) after dispatching "
+                        f"{latest.workflow_name} ({latest.run_id})."
+                    )
+                else:
+                    reply_text = f"Hermes stopped ({stop_reason}) without a response."
+            elif toolkit.dispatched_runs:
                 latest = toolkit.dispatched_runs[-1]
                 reply_text = (
                     f"Dispatched {latest.workflow_name} ({latest.run_id}): {latest.title}"
@@ -3461,7 +3499,19 @@ class HermesService:
             active_worker_ids = set(
                 orchestrator.active_worker_ids(thread_id=thread.thread_id)
             )
-            orch_status = "running" if active_worker_ids else "completed"
+            if active_worker_ids:
+                orch_status = "running"
+            elif stop_reason.startswith("provider_error"):
+                orch_status = "failed"
+            else:
+                orch_status = "completed"
+            if orch_status == "failed":
+                for card in toolkit.dispatched_runs:
+                    if card.workflow_name == "hermes_orchestrator" and card.run_id:
+                        self._mark_orchestrator_run_failed(
+                            card.run_id,
+                            reason=stop_reason,
+                        )
             toolkit.dispatched_runs = [
                 (
                     card.model_copy(update={"status": orch_status})

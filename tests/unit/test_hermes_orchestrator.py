@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from olympus.core.contracts import RunStatus
 from olympus.core.store import RunStore
 from olympus.harness.driver import (
     ActiveTurnHandle,
@@ -736,5 +737,97 @@ def test_hermes_spawn_worker_records_orch_backing_run_in_dispatched_runs(
         assert card.run_id.startswith("orch-")
         assert card.workflow_name == "hermes_orchestrator"
         assert card.status == "completed"
+    finally:
+        orch.shutdown()
+
+
+def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_failed(
+    tmp_path: Path,
+) -> None:
+    """Provider error after dispatching a worker preserves stop_reason and marks orch-* failed."""
+    repo = tmp_path / "repo"
+    _init_repo_with_skill(repo)
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=state_dir,
+        execution_drivers=ExecutionDriversConfig(worker_driver="fake_ext"),
+        driver_registry=DriverRegistry(
+            drivers={
+                "fake_ext": _FakeDriver(
+                    lambda _req, _cancelled: TurnOutcome(
+                        completed=True, stop_reason="done", final_content="ok", steps_taken=1
+                    )
+                )
+            }
+        ),
+    )
+
+    step = {"i": 0}
+
+    def _llm(_messages: Sequence[ChatMessage], _tools: Sequence[ToolSpec]) -> LLMResponse:
+        step["i"] += 1
+        if step["i"] == 1:
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-spawn-err",
+                        name="spawn_worker",
+                        arguments={
+                            "title": "Worker A",
+                            "prompt": "Inspect repo",
+                            "worker_role": "explorer",
+                            "workspace_isolation": "shared",
+                            "read_only": True,
+                        },
+                    ),
+                ],
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            )
+        if step["i"] == 2:
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-wait-err",
+                        name="check_workers",
+                        arguments={"wait": True, "wait_for": "all", "wait_timeout_s": 10},
+                    ),
+                ],
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            )
+        raise RuntimeError("upstream 503 unavailable")
+
+    hermes = HermesService(
+        store=store,
+        provider=_ScriptedProvider(_llm),
+        config=HermesConfig(workspace_root=repo, max_steps=6),
+        worker_orchestrator=orch,
+    )
+    try:
+        turn, _ = hermes.send_message("Inspect repo and summarize")
+        hermes.close()
+        assert turn.stop_reason == "provider_error: upstream 503 unavailable"
+        assert len(turn.dispatched_runs) == 1
+        card = turn.dispatched_runs[0]
+        assert card.run_id.startswith("orch-")
+        assert card.workflow_name == "hermes_orchestrator"
+        assert card.status == "failed"
+        assert "provider_error: upstream 503 unavailable" in turn.assistant_message.content
+        assert card.run_id in turn.assistant_message.content
+        assert not turn.assistant_message.content.startswith("Dispatched ")
+
+        # RunStore must persist terminal FAILED (not zombie RUNNING or COMPLETED) after close().
+        snap = store.get_run(card.run_id)
+        assert snap["status"] == RunStatus.FAILED
+        status_events = [
+            e for e in store.list_events(card.run_id) if e.event_type == "run.status_changed"
+        ]
+        assert status_events
+        assert status_events[-1].payload["to"] == RunStatus.FAILED.value
+        assert "upstream 503 unavailable" in str(status_events[-1].payload.get("reason", ""))
     finally:
         orch.shutdown()

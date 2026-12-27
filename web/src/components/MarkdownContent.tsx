@@ -18,6 +18,7 @@ import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 
 import { useT } from "../i18n";
+import { copyTextToClipboard, looksLikeCopyableFilePath } from "../lib/clipboard";
 import { cn } from "../lib/cn";
 
 export interface MarkdownContentProps {
@@ -86,33 +87,71 @@ function extractNodeText(node: ReactNode): string {
   return "";
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to legacy textarea copy when clipboard API is restricted.
+function CopyableInlinePath({
+  rawPath,
+  className,
+  children,
+}: {
+  rawPath: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    const ok = await copyTextToClipboard(rawPath);
+    if (!ok) return;
+    setCopied(true);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
     }
-  }
-  if (typeof document === "undefined") return false;
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  textarea.style.pointerEvents = "none";
-  document.body.appendChild(textarea);
-  textarea.select();
-  let ok = false;
-  try {
-    ok = document.execCommand("copy");
-  } catch {
-    ok = false;
-  } finally {
-    document.body.removeChild(textarea);
-  }
-  return ok;
+    timerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      timerRef.current = null;
+    }, 1600);
+  }, [rawPath]);
+
+  return (
+    <span className="group/path inline-flex max-w-full items-center gap-0.5 align-baseline">
+      <code
+        className={cn(
+          "rounded-sm border border-border/70 bg-secondary/80 px-1 py-0.5 font-mono text-[0.86em] break-words text-foreground",
+          className,
+        )}
+      >
+        {children}
+      </code>
+      <button
+        type="button"
+        data-copy-path={rawPath}
+        onClick={() => void handleCopy()}
+        title={copied ? t("已复制路径") : t("复制路径")}
+        aria-label={copied ? t("已复制路径") : `${t("复制路径")}: ${rawPath}`}
+        className={cn(
+          "inline-flex size-4.5 shrink-0 cursor-pointer items-center justify-center rounded-sm transition-opacity duration-150 active:scale-[0.95]",
+          copied
+            ? "text-success-foreground opacity-100"
+            : "text-muted-foreground opacity-0 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/path:opacity-100",
+        )}
+      >
+        {copied ? (
+          <Check className="size-2.5" aria-hidden="true" />
+        ) : (
+          <Copy className="size-2.5" aria-hidden="true" />
+        )}
+      </button>
+    </span>
+  );
 }
 
 interface CodeBlockProps {
@@ -395,6 +434,17 @@ function buildMarkdownComponents(compact: boolean, taskItemLabel: string): Compo
       return <del className="text-muted-foreground line-through">{children}</del>;
     },
     code({ children, className }) {
+      const isFenced = Boolean(className && (LANGUAGE_CLASS_RE.test(className) || className.includes("hljs")));
+      if (!isFenced) {
+        const text = extractNodeText(children).trim();
+        if (looksLikeCopyableFilePath(text)) {
+          return (
+            <CopyableInlinePath rawPath={text} className={className}>
+              {children}
+            </CopyableInlinePath>
+          );
+        }
+      }
       return (
         <code
           className={cn(

@@ -528,6 +528,30 @@ export const EN: Record<string, string> = {
   "在新标签页打开原图": "Open original in new tab",
   "关闭预览": "Close preview",
   "查看图片": "Preview image",
+  "回到底部": "Scroll to bottom",
+  "复制消息": "Copy message",
+  "复制路径": "Copy path",
+  "已复制路径": "Path copied",
+  "复制全部": "Copy all",
+  "查看粘贴文本": "Preview pasted text",
+  "移除粘贴文本": "Remove pasted text",
+  "最多附加 8 份大段粘贴文本": "Up to 8 large pasted text snippets can be attached",
+  "{chars} 字符 · {lines} 行": "{chars} chars · {lines} lines",
+  "大段文本已自动折叠为 {name}，发送时将拼回完整正文":
+    "Large paste collapsed into {name}; full text will be stitched back on send",
+  "已移除 {count} 个不可见字符": "Removed {count} invisible characters",
+  "关闭提示": "Dismiss notice",
+  "斜杠命令": "Slash commands",
+  "快捷模板": "Template",
+  "命令": "Command",
+  "检索 Nyx 记忆上下文": "Search Nyx memory context",
+  "<关键词>": "<query>",
+  "预填当前项目、委派与升级状态巡检指令": "Prefill active projects, delegations & escalations status check",
+  "请汇总当前所有活跃项目、运行中委派任务和待处理升级的状态。":
+    "Summarize active projects, running delegations, and pending escalations.",
+  "打开 Nyx 记忆便签面板": "Open Nyx sticky-notes board",
+  "查看全部运行记录": "View all runs",
+  "打开模型与快捷键设置": "Open model & shortcut settings",
 };
 
 export const ZH: Record<string, string> = {};

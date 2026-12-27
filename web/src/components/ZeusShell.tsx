@@ -6,13 +6,16 @@
  */
 import {
   AlertCircle,
+  ArrowDown,
   ArrowUp,
   ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
+  FileText,
   FolderGit2,
   History,
   ImagePlus,
@@ -25,6 +28,7 @@ import {
   RefreshCw,
   RotateCcw,
   Settings,
+  ShieldAlert,
   Sparkles,
   Square,
   StickyNote,
@@ -62,7 +66,25 @@ import {
   type ZeusTurnStatus,
 } from "../api/zeusClient";
 import { LocaleToggle, useT } from "../i18n";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
+import {
+  clearComposerDraft,
+  composeMessageWithPastedTexts,
+  createPastedTextItem,
+  filterSlashCommands,
+  formatPastedByteSize,
+  LARGE_PASTE_CHAR_THRESHOLD,
+  matchSlashCommandQuery,
+  MAX_PASTE_TEXT_ITEMS,
+  NEW_THREAD_DRAFT_KEY,
+  readComposerDraft,
+  resolveDraftStorageKey,
+  stripInvisibleUnicode,
+  writeComposerDraft,
+  type PastedTextItem,
+  type SlashCommandEntry,
+} from "../lib/composerUtils";
 import { cleanEscalationDumpFromMessage } from "../lib/escalationDisplay";
 import type { View } from "../lib/labels";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
@@ -123,6 +145,71 @@ function isCaretOnLastLine(el: HTMLTextAreaElement): boolean {
 const MESSAGE_NAV_HIGHLIGHT_MS = 1200;
 
 const INITIAL_CONTINUOUS_CHAPTERS = 3;
+const SCROLL_TO_END_THRESHOLD = 120;
+const PASTED_TEXT_PREVIEW_CHAR_LIMIT = 120_000;
+
+function MessageCopyButton({
+  messageId,
+  text,
+}: {
+  messageId: string;
+  text: string;
+}) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    if (!ok) return;
+    setCopied(true);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      timerRef.current = null;
+    }, 1800);
+  }, [text]);
+
+  return (
+    <button
+      type="button"
+      data-copy-message={messageId}
+      data-copied={copied ? "true" : undefined}
+      onClick={() => void handleCopy()}
+      aria-label={copied ? t("已复制") : t("复制消息")}
+      title={copied ? t("已复制") : t("复制消息")}
+      className={cn(
+        "inline-flex cursor-pointer items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-3xs font-medium transition-[opacity,colors,transform] duration-150 active:scale-[0.97]",
+        copied
+          ? "border-success/25 bg-success-surface text-success-foreground opacity-100"
+          : "text-muted-foreground opacity-0 hover:border-border/70 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
+      )}
+    >
+      {copied ? (
+        <>
+          <Check className="size-3" aria-hidden="true" />
+          <span>{t("已复制")}</span>
+        </>
+      ) : (
+        <>
+          <Copy className="size-3" aria-hidden="true" />
+          <span>{t("复制")}</span>
+        </>
+      )}
+    </button>
+  );
+}
 
 function extractToolName(call: Record<string, unknown>): string {
   for (const key of ["name", "tool", "tool_name"]) {
@@ -437,7 +524,22 @@ export function ZeusShell({
   useEffect(() => {
     return () => clearHoverCloseTimer();
   }, [clearHoverCloseTimer]);
-  const [draft, setDraft] = useState("");
+  const initialDraftKey = resolveDraftStorageKey(threadId);
+  const initialStoredDraft = useMemo(() => readComposerDraft(initialDraftKey), []);
+  const [draft, setDraft] = useState(initialStoredDraft.text);
+  const [pastedTexts, setPastedTexts] = useState<PastedTextItem[]>(
+    initialStoredDraft.pastedTexts,
+  );
+  const pastedTextsRef = useRef<PastedTextItem[]>(initialStoredDraft.pastedTexts);
+  const [previewPastedText, setPreviewPastedText] = useState<PastedTextItem | null>(null);
+  const [previewCopied, setPreviewCopied] = useState(false);
+  const [unicodeNotice, setUnicodeNotice] = useState<string | null>(null);
+  const unicodeNoticeTimerRef = useRef<number | null>(null);
+  const [isComposing, setIsComposing] = useState(false);
+  const [slashDismissedQuery, setSlashDismissedQuery] = useState<string | null>(null);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+  const hydratedDraftKeyRef = useRef<string>(initialDraftKey);
+  const draftRef = useRef<string>(initialStoredDraft.text);
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
@@ -472,6 +574,9 @@ export function ZeusShell({
   const [isDraggingImages, setIsDraggingImages] = useState(false);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [lightboxAttachment, setLightboxAttachment] = useState<LightboxAttachment | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const [showScrollToEnd, setShowScrollToEnd] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const lastFingerprintRef = useRef<string>("");
   const loadSeqRef = useRef<number>(0);
@@ -498,6 +603,73 @@ export function ZeusShell({
   const headThreadId = threads[0]?.thread_id ?? null;
   const isFocusedHistorical = Boolean(threadId && headThreadId && threadId !== headThreadId);
   const targetThreadId = threadId ?? headThreadId;
+  const draftStorageKey = resolveDraftStorageKey(targetThreadId);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    pastedTextsRef.current = pastedTexts;
+  }, [pastedTexts]);
+
+  // Restore per-thread draft when switching threads (and migrate initial "__new__" input
+  // when the homepage first resolves its head thread id without wiping user typing).
+  useEffect(() => {
+    const prevKey = hydratedDraftKeyRef.current;
+    if (prevKey === draftStorageKey) return;
+
+    const restored = readComposerDraft(draftStorageKey);
+    const hasCurrentInput =
+      draftRef.current.length > 0 || pastedTextsRef.current.length > 0;
+    const resolvingInitialHead =
+      prevKey === NEW_THREAD_DRAFT_KEY &&
+      draftStorageKey !== NEW_THREAD_DRAFT_KEY &&
+      !threadId;
+
+    if (
+      resolvingInitialHead &&
+      hasCurrentInput &&
+      !restored.text &&
+      restored.pastedTexts.length === 0
+    ) {
+      clearComposerDraft(NEW_THREAD_DRAFT_KEY);
+      writeComposerDraft(draftStorageKey, draftRef.current, pastedTextsRef.current);
+      hydratedDraftKeyRef.current = draftStorageKey;
+      return;
+    }
+
+    hydratedDraftKeyRef.current = draftStorageKey;
+    setDraft(restored.text);
+    setPastedTexts(restored.pastedTexts);
+    setSlashDismissedQuery(null);
+    setSlashActiveIndex(0);
+  }, [draftStorageKey, threadId]);
+
+  // Persist current thread draft whenever it changes after hydration settles.
+  useEffect(() => {
+    if (hydratedDraftKeyRef.current !== draftStorageKey) return;
+    writeComposerDraft(draftStorageKey, draft, pastedTexts);
+  }, [draft, pastedTexts, draftStorageKey]);
+
+  useEffect(() => {
+    return () => {
+      if (unicodeNoticeTimerRef.current !== null) {
+        window.clearTimeout(unicodeNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showUnicodeNotice = useCallback((message: string) => {
+    setUnicodeNotice(message);
+    if (unicodeNoticeTimerRef.current !== null) {
+      window.clearTimeout(unicodeNoticeTimerRef.current);
+    }
+    unicodeNoticeTimerRef.current = window.setTimeout(() => {
+      setUnicodeNotice(null);
+      unicodeNoticeTimerRef.current = null;
+    }, 6000);
+  }, []);
 
   const visibleChapterIds = useMemo(() => {
     if (isFocusedHistorical && threadId) {
@@ -1126,13 +1298,76 @@ export function ZeusShell({
     }
   }, [projectRailSlug, allChronologicalMessages.length]);
 
+  const handleTimelineScroll = useCallback(() => {
+    const el = timelineScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= SCROLL_TO_END_THRESHOLD;
+    isNearBottomRef.current = nearBottom;
+    const hasOverflow = el.scrollHeight > el.clientHeight + 80;
+    setShowScrollToEnd(!nearBottom && hasOverflow);
+  }, []);
+
+  const scrollToTimelineEnd = useCallback((behavior: ScrollBehavior = "smooth") => {
+    isNearBottomRef.current = true;
+    setShowScrollToEnd(false);
+    const el = timelineScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    } else {
+      endRef.current?.scrollIntoView({ behavior, block: "end" });
+    }
+  }, []);
+
   useEffect(() => {
-    if (activeMode === "zeus" && totalRenderedItems > 0) {
+    isNearBottomRef.current = true;
+    setShowScrollToEnd(false);
+  }, [targetThreadId, activeMode]);
+
+  useEffect(() => {
+    if (activeMode === "zeus" && totalRenderedItems > 0 && isNearBottomRef.current) {
       endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }
   }, [activeMode, totalRenderedItems]);
 
-  const mentionMatch = /(?:^|\s)@([A-Za-z0-9_-]*)$/.exec(draft);
+  const slashQuery = !isComposing ? matchSlashCommandQuery(draft) : null;
+  const slashSuggestions = useMemo(() => {
+    if (slashQuery === null) return [];
+    if (slashDismissedQuery === slashQuery) return [];
+    return filterSlashCommands(slashQuery);
+  }, [slashQuery, slashDismissedQuery]);
+
+  const safeSlashIndex =
+    slashSuggestions.length > 0
+      ? Math.min(slashActiveIndex, slashSuggestions.length - 1)
+      : 0;
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [slashQuery]);
+
+  const applySlashCommand = useCallback(
+    (entry: SlashCommandEntry) => {
+      const nextText = entry.localizedInsertTextKey
+        ? t(entry.localizedInsertTextKey)
+        : (entry.insertText ?? `${entry.command} `);
+      historyCursorRef.current = null;
+      setSlashDismissedQuery(null);
+      setSlashActiveIndex(0);
+      setDraft(nextText);
+      window.setTimeout(() => {
+        const el = composerRef.current;
+        if (!el) return;
+        el.focus();
+        const endPos = nextText.length;
+        el.setSelectionRange(endPos, endPos);
+      }, 0);
+    },
+    [t],
+  );
+
+  const mentionMatch =
+    slashSuggestions.length === 0 ? /(?:^|\s)@([A-Za-z0-9_-]*)$/.exec(draft) : null;
   const mentionSuggestions = useMemo(() => {
     if (!mentionMatch) return [];
     const prefix = mentionMatch[1].toLowerCase();
@@ -1238,15 +1473,16 @@ export function ZeusShell({
   }, []);
 
   useEffect(() => {
-    if (!lightboxAttachment) return;
+    if (!lightboxAttachment && !previewPastedText) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setLightboxAttachment(null);
+        setPreviewPastedText(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxAttachment]);
+  }, [lightboxAttachment, previewPastedText]);
 
   const startAttachmentUpload = useCallback(
     (localId: string, file: File) => {
@@ -1364,6 +1600,11 @@ export function ZeusShell({
     [startAttachmentUpload],
   );
 
+  const removePastedText = useCallback((pasteId: string) => {
+    setPastedTexts((prev) => prev.filter((item) => item.id !== pasteId));
+    setPreviewPastedText((prev) => (prev?.id === pasteId ? null : prev));
+  }, []);
+
   const handleComposerPaste = useCallback(
     (e: ClipboardEvent<HTMLElement>) => {
       const { files, hadUnsupportedImage, readFailed } = extractClipboardImageFiles(
@@ -1374,16 +1615,54 @@ export function ZeusShell({
       } else if (hadUnsupportedImage && files.length === 0) {
         setAttachmentNotice(t("仅支持 PNG、JPEG、GIF、WebP 图片（不支持 SVG）"));
       }
-      if (files.length === 0) {
-        return;
+      if (files.length > 0) {
+        enqueueImageFiles(files);
       }
+
       const plainText = e.clipboardData?.getData("text/plain") ?? "";
       if (!plainText) {
-        e.preventDefault();
+        if (files.length > 0) {
+          e.preventDefault();
+        }
+        return;
       }
-      enqueueImageFiles(files);
+
+      const { cleaned, removedCount } = stripInvisibleUnicode(plainText);
+      if (removedCount > 0) {
+        showUnicodeNotice(t("已移除 {count} 个不可见字符", { count: removedCount }));
+      }
+
+      if (cleaned.length >= LARGE_PASTE_CHAR_THRESHOLD) {
+        e.preventDefault();
+        if (pastedTextsRef.current.length >= MAX_PASTE_TEXT_ITEMS) {
+          setAttachmentNotice(t("最多附加 8 份大段粘贴文本"));
+          return;
+        }
+        const created = createPastedTextItem(cleaned, pastedTextsRef.current);
+        setPastedTexts((prev) => [...prev, created]);
+        return;
+      }
+
+      if (removedCount > 0) {
+        e.preventDefault();
+        const el = composerRef.current;
+        const current = draftRef.current;
+        const start = el ? el.selectionStart : current.length;
+        const end = el ? el.selectionEnd : current.length;
+        const nextDraft = `${current.slice(0, start)}${cleaned}${current.slice(end)}`;
+        historyCursorRef.current = null;
+        setSlashDismissedQuery(null);
+        setDraft(nextDraft);
+        const nextCursor = start + cleaned.length;
+        window.requestAnimationFrame(() => {
+          const targetEl = composerRef.current;
+          if (!targetEl) return;
+          targetEl.focus();
+          targetEl.setSelectionRange(nextCursor, nextCursor);
+        });
+      }
     },
-    [enqueueImageFiles, t],
+    [enqueueImageFiles, showUnicodeNotice, t],
   );
 
   const handleComposerDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
@@ -1441,13 +1720,13 @@ export function ZeusShell({
     !sending &&
     !hasUploadingAttachments &&
     !hasFailedAttachments &&
-    (Boolean(draft.trim()) || readyComposerAttachments.length > 0);
+    (Boolean(draft.trim()) || readyComposerAttachments.length > 0 || pastedTexts.length > 0);
 
   async function submitMessage(
     rawText: string,
     intent?: "send" | "steer" | "queue",
   ) {
-    const text = rawText.trim();
+    const trimmedRaw = rawText.trim();
     if (sending) return;
     if (hasUploadingAttachments || hasFailedAttachments) {
       setAttachmentNotice(t("请等待图片上传完成或移除失败图片后再发送"));
@@ -1457,17 +1736,61 @@ export function ZeusShell({
       attachment_id: att.attachment_id,
       name: att.name,
     }));
+    const currentPastedTexts = pastedTextsRef.current;
+    const clearAllDraftState = (resolvedId?: string | null) => {
+      setDraft("");
+      setPastedTexts([]);
+      setPreviewPastedText(null);
+      setSlashDismissedQuery(null);
+      clearComposerDraft(draftStorageKey);
+      if (resolvedId) {
+        clearComposerDraft(resolveDraftStorageKey(resolvedId));
+      }
+    };
+
+    if (attachmentRefs.length === 0 && currentPastedTexts.length === 0) {
+      if (trimmedRaw === "/recall" || trimmedRaw.startsWith("/recall ")) {
+        const query = trimmedRaw.slice("/recall".length).trim();
+        historyCursorRef.current = null;
+        draftBeforeHistoryRef.current = "";
+        clearAllDraftState();
+        onOpenNyx({ tab: "search", searchQuery: query });
+        return;
+      }
+      if (trimmedRaw === "/context") {
+        historyCursorRef.current = null;
+        draftBeforeHistoryRef.current = "";
+        clearAllDraftState();
+        onNavigate({ kind: "context" });
+        return;
+      }
+      if (trimmedRaw === "/runs") {
+        historyCursorRef.current = null;
+        draftBeforeHistoryRef.current = "";
+        clearAllDraftState();
+        onNavigate({ kind: "runs" });
+        return;
+      }
+      if (trimmedRaw === "/settings") {
+        historyCursorRef.current = null;
+        draftBeforeHistoryRef.current = "";
+        clearAllDraftState();
+        onNavigate({ kind: "settings" });
+        return;
+      }
+    }
+
+    const expandedRaw =
+      trimmedRaw === "/status"
+        ? t("请汇总当前所有活跃项目、运行中委派任务和待处理升级的状态。")
+        : rawText;
+    const text = composeMessageWithPastedTexts(expandedRaw, currentPastedTexts);
     if (!text && attachmentRefs.length === 0) return;
 
     historyCursorRef.current = null;
     draftBeforeHistoryRef.current = "";
-
-    if (attachmentRefs.length === 0 && (text === "/recall" || text.startsWith("/recall "))) {
-      const query = text.slice("/recall".length).trim();
-      setDraft("");
-      onOpenNyx({ tab: "search", searchQuery: query });
-      return;
-    }
+    isNearBottomRef.current = true;
+    setShowScrollToEnd(false);
 
     const effectiveIntent =
       intent ?? (isActiveTurnRunning ? "steer" : "send");
@@ -1502,7 +1825,7 @@ export function ZeusShell({
           ...attachmentPayload,
           ...modelPayload,
         });
-        setDraft("");
+        clearAllDraftState(sendTargetId);
         clearComposerAttachments();
         if (steered.turn) {
           setTrackedTurn(steered.turn);
@@ -1531,7 +1854,7 @@ export function ZeusShell({
           ...attachmentPayload,
           ...modelPayload,
         });
-        setDraft("");
+        clearAllDraftState(sendTargetId);
         clearComposerAttachments();
         setTrackedTurn(accepted.turn);
         await loadChapters(nextIds, sendTargetId);
@@ -1549,7 +1872,7 @@ export function ZeusShell({
             ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
             ...(prefs.defaultModel ? { model: prefs.defaultModel } : {}),
           });
-          setDraft("");
+          clearAllDraftState(conflictThreadId);
           clearComposerAttachments();
           if (fallback.turn) setTrackedTurn(fallback.turn);
           await loadChapters(visibleChapterIds, conflictThreadId);
@@ -1635,19 +1958,92 @@ export function ZeusShell({
     : t("对 Zeus 下达意图、@项目 委派，或 /recall 检索记忆…");
 
   const composerBox = (
-    <div
-      id="zeus-composer"
-      data-dragging={isDraggingImages ? "true" : undefined}
-      onPaste={handleComposerPaste}
-      onDragEnter={handleComposerDragEnter}
-      onDragOver={handleComposerDragOver}
-      onDragLeave={handleComposerDragLeave}
-      onDrop={handleComposerDrop}
-      className={cn(
-        "relative w-full min-w-0 max-w-[var(--chat-content-max-width)] overflow-hidden rounded-2xl border border-input bg-card shadow-composer transition-colors focus-within:border-ring/70 focus-within:ring-2 focus-within:ring-ring/15",
-        isDraggingImages && "border-primary bg-primary/[0.04] ring-2 ring-primary/30",
+    <div className="relative w-full min-w-0 max-w-[var(--chat-content-max-width)]">
+      {slashSuggestions.length > 0 && (
+        <div
+          id="zeus-slash-menu"
+          role="listbox"
+          aria-label={t("斜杠命令")}
+          className="absolute bottom-full left-3 z-30 mb-2 flex w-96 max-w-[calc(100%-1.5rem)] flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
+        >
+          {slashSuggestions.map((entry, idx) => {
+            const isSelected = idx === safeSlashIndex;
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                data-slash-command={entry.command}
+                onMouseEnter={() => setSlashActiveIndex(idx)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applySlashCommand(entry);
+                }}
+                className={cn(
+                  "flex cursor-pointer items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                  isSelected
+                    ? "bg-accent text-accent-foreground"
+                    : "text-popover-foreground hover:bg-accent/70",
+                )}
+              >
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono font-semibold">{entry.command}</span>
+                    {entry.argsHintKey && (
+                      <span className="font-mono text-3xs text-muted-foreground">
+                        {t(entry.argsHintKey)}
+                      </span>
+                    )}
+                  </div>
+                  <span className="truncate text-3xs text-muted-foreground">
+                    {t(entry.descriptionKey)}
+                  </span>
+                </div>
+                <span className="shrink-0 rounded-md border border-border/70 bg-secondary/70 px-1.5 py-0.5 text-3xs text-muted-foreground">
+                  {entry.kind === "template" ? t("快捷模板") : t("命令")}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       )}
-    >
+
+      {mentionSuggestions.length > 0 && (
+        <div
+          id="zeus-mention-menu"
+          role="listbox"
+          aria-label={t("项目")}
+          className="absolute bottom-full left-3 z-30 mb-2 flex w-64 flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
+        >
+          {mentionSuggestions.map((proj) => (
+            <button
+              key={proj.project_id}
+              type="button"
+              role="option"
+              className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-popover-foreground transition-colors hover:bg-accent"
+              onClick={() => insertProjectMention(proj.slug)}
+            >
+              <span className="font-mono font-medium">@{proj.slug}</span>
+              <span className="truncate text-muted-foreground">{proj.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div
+        id="zeus-composer"
+        data-dragging={isDraggingImages ? "true" : undefined}
+        onPaste={handleComposerPaste}
+        onDragEnter={handleComposerDragEnter}
+        onDragOver={handleComposerDragOver}
+        onDragLeave={handleComposerDragLeave}
+        onDrop={handleComposerDrop}
+        className={cn(
+          "relative w-full min-w-0 overflow-hidden rounded-2xl border border-input bg-card shadow-composer transition-colors focus-within:border-ring/70 focus-within:ring-2 focus-within:ring-ring/15",
+          isDraggingImages && "border-primary bg-primary/[0.04] ring-2 ring-primary/30",
+        )}
+      >
       <input
         ref={fileInputRef}
         id="zeus-composer-file-input"
@@ -1673,29 +2069,10 @@ export function ZeusShell({
         </div>
       )}
 
-      {mentionSuggestions.length > 0 && (
-        <div
-          id="zeus-mention-menu"
-          role="listbox"
-          aria-label={t("项目")}
-          className="absolute bottom-full left-3 z-20 mb-2 flex w-64 flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
-        >
-          {mentionSuggestions.map((proj) => (
-            <button
-              key={proj.project_id}
-              type="button"
-              role="option"
-              className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-popover-foreground transition-colors hover:bg-accent"
-              onClick={() => insertProjectMention(proj.slug)}
-            >
-              <span className="font-mono font-medium">@{proj.slug}</span>
-              <span className="truncate text-muted-foreground">{proj.name}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {(composerAttachments.length > 0 || attachmentNotice) && (
+      {(composerAttachments.length > 0 ||
+        pastedTexts.length > 0 ||
+        attachmentNotice ||
+        unicodeNotice) && (
         <div
           id="zeus-composer-attachments"
           className="flex flex-col gap-2 border-b border-border/50 px-3 pt-2.5 pb-2"
@@ -1789,6 +2166,75 @@ export function ZeusShell({
             </div>
           )}
 
+          {pastedTexts.length > 0 && (
+            <div
+              id="zeus-composer-pasted-texts"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {pastedTexts.map((item) => (
+                <div
+                  key={item.id}
+                  data-pasted-text-capsule={item.id}
+                  data-pasted-text-name={item.name}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-border/80 bg-secondary/60 px-2.5 py-1 text-2xs text-foreground transition-colors hover:border-ring/60"
+                >
+                  <button
+                    type="button"
+                    data-preview-pasted-text={item.id}
+                    onClick={() => {
+                      setPreviewCopied(false);
+                      setPreviewPastedText(item);
+                    }}
+                    title={t("查看粘贴文本")}
+                    className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-left focus:outline-none"
+                  >
+                    <FileText className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="truncate font-mono font-medium">{item.name}</span>
+                    <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                      {formatPastedByteSize(item.byteSize)} ·{" "}
+                      {t("{chars} 字符 · {lines} 行", {
+                        chars: item.charCount.toLocaleString(),
+                        lines: item.lineCount.toLocaleString(),
+                      })}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-remove-pasted-text={item.id}
+                    aria-label={`${t("移除粘贴文本")}: ${item.name}`}
+                    title={t("移除粘贴文本")}
+                    onClick={() => removePastedText(item.id)}
+                    className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-destructive hover:text-destructive-foreground active:scale-[0.95]"
+                  >
+                    <X className="size-2.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {unicodeNotice && (
+            <div
+              id="zeus-composer-unicode-notice"
+              data-notice-kind="unicode"
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning-surface px-2.5 py-1 text-2xs text-warning-foreground"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">{unicodeNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUnicodeNotice(null)}
+                aria-label={t("关闭提示")}
+                className="shrink-0 cursor-pointer rounded p-0.5 hover:bg-background/30"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          )}
+
           {attachmentNotice && (
             <div
               id="zeus-composer-attachment-notice"
@@ -1819,12 +2265,46 @@ export function ZeusShell({
         rows={isEmptyState ? 3 : 2}
         placeholder={composerPlaceholder}
         value={draft}
+        onCompositionStart={() => setIsComposing(true)}
+        onCompositionEnd={() => setIsComposing(false)}
         onChange={(e) => {
           historyCursorRef.current = null;
+          setSlashDismissedQuery(null);
           setDraft(e.currentTarget.value);
         }}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.nativeEvent.isComposing || isComposing || e.keyCode === 229) return;
+
+          if (slashSuggestions.length > 0) {
+            if (e.key === "ArrowDown" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              e.preventDefault();
+              setSlashActiveIndex((idx) => (idx + 1) % slashSuggestions.length);
+              return;
+            }
+            if (e.key === "ArrowUp" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              e.preventDefault();
+              setSlashActiveIndex(
+                (idx) => (idx - 1 + slashSuggestions.length) % slashSuggestions.length,
+              );
+              return;
+            }
+            if (
+              (e.key === "Tab" || e.key === "Enter") &&
+              !e.shiftKey &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.altKey
+            ) {
+              e.preventDefault();
+              applySlashCommand(slashSuggestions[safeSlashIndex]);
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setSlashDismissedQuery(slashQuery);
+              return;
+            }
+          }
 
           if (
             (e.key === "ArrowUp" || e.key === "ArrowDown") &&
@@ -2004,6 +2484,7 @@ export function ZeusShell({
             </Kbd>
           </Button>
         </div>
+      </div>
       </div>
     </div>
   );
@@ -2642,8 +3123,11 @@ export function ZeusShell({
           ) : (
           /* ── Continuous Zeus Conversation Timeline ── */
           <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
             <div
+              ref={timelineScrollRef}
               id="zeus-timeline"
+              onScroll={handleTimelineScroll}
               className="flex-1 overflow-y-auto px-4 pt-6 pb-8 sm:px-6"
             >
               <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-5">
@@ -2752,22 +3236,30 @@ export function ZeusShell({
                                 data-message-id={msg.message_id}
                                 data-role="user"
                                 data-highlighted={isHighlighted ? "true" : undefined}
-                                className="flex flex-col items-end gap-1"
+                                className="group/msg flex flex-col items-end gap-1"
                               >
-                                {msg.project_slug && (
-                                  <button
-                                    type="button"
-                                    data-msg-project-pill={msg.project_slug}
-                                    onClick={() =>
-                                      openProjectRail(msg.project_slug!, { autoPulled: false })
-                                    }
-                                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2 py-0.5 font-mono text-3xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
-                                    title={t("在右侧查看该项目历史问答")}
-                                  >
-                                    <FolderGit2 className="size-2.5 text-primary/80" />
-                                    <span>#{msg.project_slug}</span>
-                                  </button>
-                                )}
+                                <div className="flex items-center gap-1.5">
+                                  {msg.content.trim() && (
+                                    <MessageCopyButton
+                                      messageId={msg.message_id}
+                                      text={msg.content}
+                                    />
+                                  )}
+                                  {msg.project_slug && (
+                                    <button
+                                      type="button"
+                                      data-msg-project-pill={msg.project_slug}
+                                      onClick={() =>
+                                        openProjectRail(msg.project_slug!, { autoPulled: false })
+                                      }
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2 py-0.5 font-mono text-3xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                                      title={t("在右侧查看该项目历史问答")}
+                                    >
+                                      <FolderGit2 className="size-2.5 text-primary/80" />
+                                      <span>#{msg.project_slug}</span>
+                                    </button>
+                                  )}
+                                </div>
                                 <div
                                   className={cn(
                                     "max-w-[82%] rounded-2xl border border-border/60 bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground transition-all",
@@ -2829,6 +3321,10 @@ export function ZeusShell({
                               ? msg.metadata.model.trim()
                               : null;
                           const isHighlighted = highlightedMessageId === msg.message_id;
+                          const renderedAssistantMarkdown = cleanEscalationDumpFromMessage(
+                            msg.content,
+                            chapterHasEscalations,
+                          );
 
                           return (
                             <article
@@ -2837,7 +3333,7 @@ export function ZeusShell({
                               data-role={msg.role}
                               data-highlighted={isHighlighted ? "true" : undefined}
                               className={cn(
-                                "-mx-2 flex min-w-0 flex-col gap-2 rounded-xl px-2 py-1.5 transition-all",
+                                "group/msg -mx-2 flex min-w-0 flex-col gap-2 rounded-xl px-2 py-1.5 transition-all",
                                 isHighlighted && "bg-primary/[0.07] ring-2 ring-primary/55",
                               )}
                             >
@@ -2865,15 +3361,18 @@ export function ZeusShell({
                                     {modelMeta}
                                   </span>
                                 )}
+                                {renderedAssistantMarkdown.trim() && (
+                                  <div className="ml-auto">
+                                    <MessageCopyButton
+                                      messageId={msg.message_id}
+                                      text={renderedAssistantMarkdown}
+                                    />
+                                  </div>
+                                )}
                               </div>
 
                               <div className="zeus-assistant-text min-w-0 pl-6 text-sm leading-relaxed break-words text-foreground">
-                                <MarkdownContent
-                                  content={cleanEscalationDumpFromMessage(
-                                    msg.content,
-                                    chapterHasEscalations,
-                                  )}
-                                />
+                                <MarkdownContent content={renderedAssistantMarkdown} />
                               </div>
 
                               {msg.tool_calls && msg.tool_calls.length > 0 && (
@@ -3270,6 +3769,22 @@ export function ZeusShell({
               </div>
             </div>
 
+            {showScrollToEnd && slashSuggestions.length === 0 && mentionSuggestions.length === 0 && (
+              <button
+                type="button"
+                id="zeus-scroll-to-end"
+                data-scroll-to-end="true"
+                aria-label={t("回到底部")}
+                title={t("回到底部")}
+                onClick={() => scrollToTimelineEnd("smooth")}
+                className="absolute bottom-3 left-1/2 z-20 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1.5 rounded-full border border-border/90 bg-card/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-popover backdrop-blur-xs transition-[transform,background-color] duration-150 ease-[var(--ease-drawer)] hover:bg-accent active:scale-[0.97]"
+              >
+                <ArrowDown className="size-3.5 text-primary" aria-hidden="true" />
+                <span>{t("回到底部")}</span>
+              </button>
+            )}
+            </div>
+
             {/* Bottom Docked Composer */}
             <div className="shrink-0 bg-background/95 px-4 pt-2 pb-4 backdrop-blur-xs sm:px-6">
               <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-2">
@@ -3307,6 +3822,78 @@ export function ZeusShell({
           </div>
         )}
       </div>
+
+      {previewPastedText && (
+        <div
+          id="zeus-pasted-text-preview"
+          role="dialog"
+          aria-modal="true"
+          aria-label={previewPastedText.name}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+          onClick={() => setPreviewPastedText(null)}
+        >
+          <div
+            className="relative flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-border/70 px-4 py-2.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <FileText className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                <span className="truncate font-mono font-medium text-foreground">
+                  {previewPastedText.name}
+                </span>
+                <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                  {formatPastedByteSize(previewPastedText.byteSize)} ·{" "}
+                  {t("{chars} 字符 · {lines} 行", {
+                    chars: previewPastedText.charCount.toLocaleString(),
+                    lines: previewPastedText.lineCount.toLocaleString(),
+                  })}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(previewPastedText.content);
+                    if (ok) {
+                      setPreviewCopied(true);
+                      window.setTimeout(() => setPreviewCopied(false), 1600);
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border px-2 py-1 text-2xs font-medium text-foreground transition-colors hover:bg-accent active:scale-[0.97]"
+                >
+                  {previewCopied ? (
+                    <>
+                      <Check className="size-3 text-success-foreground" aria-hidden="true" />
+                      <span>{t("已复制")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="size-3" aria-hidden="true" />
+                      <span>{t("复制全部")}</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label={t("关闭预览")}
+                  onClick={() => setPreviewPastedText(null)}
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto bg-background/70 p-4">
+              <pre className="m-0 whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-foreground">
+                {previewPastedText.content.length > PASTED_TEXT_PREVIEW_CHAR_LIMIT
+                  ? `${previewPastedText.content.slice(0, PASTED_TEXT_PREVIEW_CHAR_LIMIT)}\n…`
+                  : previewPastedText.content}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
 
       {lightboxAttachment && (
         <div

@@ -1045,13 +1045,22 @@ def test_right_project_qa_drawer_auto_pull_digest_divider_and_routing_settings(
         expect(rail).to_have_count(0)
 
         # 5. Settings page shows Smart Context & Project Routing section and persists idle=15.
-        page.goto(f"{url}/settings")
+        def _is_runtime_cfg_get(res) -> bool:
+            return (
+                res.url.endswith("/api/zeus/runtime-config")
+                and res.request.method == "GET"
+                and res.status == 200
+            )
+
+        with page.expect_response(_is_runtime_cfg_get, timeout=10_000):
+            page.goto(f"{url}/settings")
         expect(page.locator("#settings-context-routing-section")).to_be_visible(timeout=10_000)
         page.locator("[data-settings-idle-minutes='15']").click()
         expect(page.locator("[data-settings-idle-minutes='15']")).to_have_attribute(
             "aria-checked", "true", timeout=10_000
         )
-        page.reload()
+        with page.expect_response(_is_runtime_cfg_get, timeout=10_000):
+            page.reload()
         expect(page.locator("[data-settings-idle-minutes='15']")).to_have_attribute(
             "aria-checked", "true", timeout=10_000
         )

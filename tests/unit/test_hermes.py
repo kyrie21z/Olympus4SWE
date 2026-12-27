@@ -156,6 +156,7 @@ def test_investigate_manifest_is_read_only_and_catalog_exposes_all_workflows() -
         "full_sdlc_tdd_review",
         "product_blueprint",
         "deliberative_blueprint",
+        "spec_deliberate",
         "repo_fast_patch",
         "investigate",
         "pstack_bugfix",

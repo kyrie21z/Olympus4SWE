@@ -30,6 +30,7 @@ from olympus.core.global_contracts import (
     EscalationResolutionSource,
     EscalationScope,
     EscalationStatus,
+    FourAgentSpecPreview,
     SymmetricOption,
 )
 
@@ -171,6 +172,7 @@ CREATE TABLE IF NOT EXISTS escalations (
     raw_error TEXT NOT NULL DEFAULT '',
     recommended_option_id TEXT,
     options_json TEXT NOT NULL DEFAULT '[]',
+    spec_preview_json TEXT,
     hermes_evidence_json TEXT NOT NULL DEFAULT '[]',
     known_limitations_json TEXT NOT NULL DEFAULT '[]',
     residual_risk TEXT NOT NULL DEFAULT '',
@@ -439,7 +441,7 @@ class GlobalStore:
 
     @classmethod
     def _migrate_escalations_columns(cls, conn: sqlite3.Connection) -> None:
-        """Idempotently add raw_error and recommended_option_id columns to escalations."""
+        """Idempotently add additive columns to escalations for legacy DB compatibility."""
         if not cls._table_exists(conn, "escalations"):
             return
         cols = cls._table_columns(conn, "escalations")
@@ -449,6 +451,8 @@ class GlobalStore:
             )
         if "recommended_option_id" not in cols:
             conn.execute("ALTER TABLE escalations ADD COLUMN recommended_option_id TEXT")
+        if "spec_preview_json" not in cols:
+            conn.execute("ALTER TABLE escalations ADD COLUMN spec_preview_json TEXT")
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -1632,6 +1636,14 @@ class GlobalStore:
             if "recommended_option_id" in row_keys and row["recommended_option_id"]
             else None
         )
+        raw_spec_preview = (
+            row["spec_preview_json"] if "spec_preview_json" in row_keys else None
+        )
+        spec_preview = (
+            FourAgentSpecPreview.model_validate_json(str(raw_spec_preview))
+            if raw_spec_preview
+            else None
+        )
         return EscalationPacket(
             escalation_id=str(row["escalation_id"]),
             delegation_id=str(row["delegation_id"]),
@@ -1651,6 +1663,7 @@ class GlobalStore:
             raw_error=raw_error,
             recommended_option_id=recommended_option_id,
             options=options,
+            spec_preview=spec_preview,
             hermes_evidence=list(json.loads(str(row["hermes_evidence_json"] or "[]"))),
             known_limitations=list(json.loads(str(row["known_limitations_json"] or "[]"))),
             residual_risk=str(row["residual_risk"] or ""),
@@ -1688,14 +1701,15 @@ class GlobalStore:
                         hermes_thread_id, run_id, gate, artifact_hash, pause_kind,
                         category, risk_tier, scope, status, round_index, question_summary,
                         raw_error, recommended_option_id,
-                        options_json, hermes_evidence_json, known_limitations_json,
+                        options_json, spec_preview_json,
+                        hermes_evidence_json, known_limitations_json,
                         residual_risk, ruling_request_id, resolution_source,
                         grounding_refs_json, ruling_payload_json, profile_rule_suggestion,
                         ack_at, stale_after_seconds, created_at, updated_at, applied_at
                     )
                     VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -1719,6 +1733,11 @@ class GlobalStore:
                         json.dumps(
                             [opt.model_dump(mode="json") for opt in packet.options],
                             ensure_ascii=False,
+                        ),
+                        (
+                            packet.spec_preview.model_dump_json()
+                            if packet.spec_preview is not None
+                            else None
                         ),
                         json.dumps(packet.hermes_evidence, ensure_ascii=False),
                         json.dumps(packet.known_limitations, ensure_ascii=False),

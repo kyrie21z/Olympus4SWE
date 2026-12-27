@@ -546,15 +546,22 @@ class AcceptanceSpec(FingerprintedModel):
     pilot_checklist_ids: list[str] = Field(default_factory=list)
     frozen_by: Literal["user", "hermes_low_risk_auto"] = "user"
     frozen_at: datetime = Field(default_factory=utc_now)
+    source_goal_spec_hash: str | None = None
+    source_run_id: str | None = None
 
     def _hash_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "project_slug": self.project_slug,
             "task_summary": self.task_summary,
             "risk_tier": self.risk_tier,
             "criteria": [c.model_dump(mode="python") for c in self.criteria],
             "pilot_checklist_ids": sorted(self.pilot_checklist_ids),
         }
+        if self.source_goal_spec_hash is not None:
+            payload["source_goal_spec_hash"] = self.source_goal_spec_hash
+        if self.source_run_id is not None:
+            payload["source_run_id"] = self.source_run_id
+        return payload
 
 
 class FastCheckSpec(StrictModel):

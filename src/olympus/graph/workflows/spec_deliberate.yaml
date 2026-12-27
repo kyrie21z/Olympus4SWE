@@ -1,0 +1,71 @@
+name: spec_deliberate
+description: >-
+  Lightweight Stage 1 four-agent alignment workflow: triages input, runs four-agent
+  GoalSpec deliberation, and stops after human approval at gate_spec.
+family: sdlc
+autonomy: gated
+cost_tier: medium
+routing_cue: >-
+  Stage 1 four-agent spec alignment only (zero code edits, no Stage 2 design/plan):
+  triangulate ambiguous requirements via four-agent deliberation and freeze an approved
+  GoalSpec ready for Hermes AcceptanceSpec handoff (四体需求对齐/快速规格对齐/先锁需求再交付).
+applicable_scenarios:
+  - ambiguous requirements needing lightweight Stage 1 four-agent GoalSpec alignment before Hermes delivery handoff (四体轻量需求对齐并交接验收规格)
+  - spec-only requirement convergence stopping at approved GoalSpec without Stage 2 architecture debate or TaskPlan generation
+anti_patterns:
+  - direct code implementation, patch writing, or runtime verification (use full_sdlc_tdd, pstack_craft, or repo_fast_patch)
+  - competing-route Stage 2 architecture debate and TaskPlan blueprints (use deliberative_blueprint or product_blueprint)
+  - read-only forensic investigation of an existing defect (use investigate)
+stop_after: goal
+topology: modular_product
+gate_policy:
+  gate_spec: require_human
+nodes:
+  - name: intake
+    type: intake_triage
+  - name: align
+    type: align_goal
+    params:
+      strict_canonical: true
+      critique: false
+      pause_on_blockers: true
+  - name: critic
+    type: critic_parallel
+    params:
+      deliberation: true
+      four_agent: true
+      strict_canonical: true
+  - name: gate_spec
+    type: human_gate
+    params:
+      gate: spec
+edges:
+  - source: START
+    target: intake
+  - source: align
+    target: critic
+  - source: critic
+    target: gate_spec
+  - source: gate_spec
+    target: END
+routers:
+  - at: intake
+    key: route
+    default: align
+    rules:
+      goal_ready: gate_spec
+      raw: align
+  - at: align
+    key: route
+    default: critic
+    rules:
+      blocked: critic
+      ready: critic
+  - at: critic
+    key: route
+    default: gate_spec
+    rules:
+      blocked: gate_spec
+      ready: gate_spec
+gates:
+  approve_spec: true

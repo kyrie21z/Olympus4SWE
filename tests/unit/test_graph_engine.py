@@ -173,6 +173,7 @@ def test_all_builtin_workflows_load_and_describe() -> None:
     assert set(names) == {
         "product_blueprint",
         "deliberative_blueprint",
+        "spec_deliberate",
         "full_sdlc_tdd",
         "full_sdlc_tdd_review",
         "repo_fast_patch",

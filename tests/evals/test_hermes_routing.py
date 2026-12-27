@@ -11,12 +11,16 @@ from tests.evals.hermes_routing import (
     score_case,
 )
 
+# Stage 1 four-agent alignment workflow (Issue #483 PR 1) is dispatched via Zeus/Stage 1
+# handoff rather than the historical v1/v2 Hermes routing datasets.
+_NON_ROUTING_EVAL_WORKFLOWS: frozenset[str] = frozenset({"spec_deliberate"})
+
 
 def test_hermes_routing_dataset_covers_all_builtin_workflows_and_boundaries() -> None:
     cases = load_hermes_routing_dataset()
     assert len(cases) >= 34
     expected_workflows = {c.expected_workflow for c in cases if c.expected_workflow is not None}
-    assert expected_workflows == set(list_builtin_workflows())
+    assert expected_workflows == set(list_builtin_workflows()) - _NON_ROUTING_EVAL_WORKFLOWS
 
     categories = {c.category for c in cases}
     assert categories == {"clear", "boundary", "anti_over_clarify", "missing_prereq", "ambiguous"}
@@ -188,7 +192,7 @@ def test_hermes_routing_v2_dataset_covers_all_workflows_spoiler_free_and_scorer_
     assert len(cases) >= 50
     builtins = set(list_builtin_workflows())
     expected_wfs = {c.expected_workflow for c in cases if c.expected_workflow is not None}
-    assert expected_wfs == builtins
+    assert expected_wfs == builtins - _NON_ROUTING_EVAL_WORKFLOWS
 
     # Zero spoiler leakage: no prompt may name any built-in workflow.
     for case in cases:

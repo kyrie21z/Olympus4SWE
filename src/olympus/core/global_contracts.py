@@ -36,11 +36,13 @@ EscalationStatus = Literal[
 ]
 EscalationResolutionSource = Literal["zeus_auto", "user"]
 EscalationRulingAction = Literal["auto_resolve", "escalate_user", "bounce_hermes"]
+PostApproveAction = Literal["handoff_hermes", "promote_design", "revise_only"]
 
 MAX_ESCALATION_ROUNDS = 2
 MAX_BOUNCE_ROUNDS = 1
 DEFAULT_STALE_AFTER_SECONDS = 14_400
 HOST_EXEC_APPROVAL_PAUSE_KIND = "host_exec_approval"
+FOUR_AGENT_SPEC_RULING_PAUSE_KIND = "four_agent_spec_ruling"
 DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS = 900
 MAX_ESCALATION_SUMMARY_CHARS = 260
 MAX_RAW_ERROR_CHARS = 16_000
@@ -126,6 +128,72 @@ class SymmetricOption(StrictModel):
     is_do_nothing_baseline: bool = False
 
 
+class FourAgentForkOptionPreview(StrictModel):
+    """Read-only preview of one human-decision option produced by four-agent deliberation."""
+
+    option_id: str
+    label: str
+    summary: str = ""
+    tradeoff: str = ""
+    is_recommended: bool = False
+
+
+class FourAgentForkPreview(StrictModel):
+    """Read-only preview of a blocking/non-blocking human decision fork."""
+
+    decision_id: str
+    topic: str
+    why_human_must_decide: str = ""
+    blocking: bool = True
+    options: list[FourAgentForkOptionPreview] = Field(default_factory=list)
+    chosen_option_id: str | None = None
+    chosen_answer: str | None = None
+
+
+class FourAgentAcceptanceItemPreview(StrictModel):
+    """Read-only preview of one requirement and its acceptance criteria."""
+
+    id: str
+    title: str
+    criteria: list[str] = Field(default_factory=list)
+    actor: str = ""
+
+
+class FourAgentSpecPreview(StrictModel):
+    """Compact read-only summary of a Stage 1 four-agent GoalSpec for Zeus/User rulings."""
+
+    run_id: str
+    round_index: int = Field(default=0, ge=0)
+    spec_version: int = Field(default=1, ge=1)
+    goal_spec_hash: str = ""
+    goal_summary: str
+    executive_summary: str = ""
+    acceptance_items: list[FourAgentAcceptanceItemPreview] = Field(default_factory=list)
+    out_of_scope: list[str] = Field(default_factory=list)
+    observable_surfaces: list[str] = Field(default_factory=list)
+    resolved_conflict_count: int = Field(default=0, ge=0)
+    resolved_conflict_summaries: list[str] = Field(default_factory=list)
+    decision_forks: list[FourAgentForkPreview] = Field(default_factory=list)
+    can_handoff_to_hermes: bool = True
+    handoff_blocked_reason: str = ""
+    ariadne_deep_link: str = ""
+
+
+class FourAgentProgressSnapshot(StrictModel):
+    """Compact read-only progress snapshot projected from Stage 1 four-agent events/state."""
+
+    run_id: str
+    active_phase: Literal["decompose", "investigate", "debate", "synthesize", "ready"] = (
+        "decompose"
+    )
+    round_index: int = Field(default=0, ge=0)
+    roles_completed: list[str] = Field(default_factory=list)
+    roles_running: list[str] = Field(default_factory=list)
+    pending_decision_count: int = Field(default=0, ge=0)
+    resolved_conflict_count: int = Field(default=0, ge=0)
+    ariadne_deep_link: str = ""
+
+
 class EscalationPacket(StrictModel):
     """Persistent escalation ticket bridging Hermes/Workflow pauses -> Zeus -> User."""
 
@@ -147,6 +215,7 @@ class EscalationPacket(StrictModel):
     raw_error: str = ""
     recommended_option_id: str | None = None
     options: list[SymmetricOption] = Field(default_factory=list)
+    spec_preview: FourAgentSpecPreview | None = None
     hermes_evidence: list[str] = Field(default_factory=list)
     known_limitations: list[str] = Field(default_factory=list)
     residual_risk: str = ""
@@ -174,6 +243,8 @@ class EscalationRuling(StrictModel):
     grounding_refs: list[str] = Field(default_factory=list)
     profile_rule_suggestion: str | None = None
     symmetric_options: list[SymmetricOption] = Field(default_factory=list)
+    fork_rulings: dict[str, str] = Field(default_factory=dict)
+    post_approve_action: PostApproveAction | None = None
 
 
 def classify_escalation_risk_and_category(
@@ -195,6 +266,8 @@ def classify_escalation_risk_and_category(
         category: EscalationCategory = explicit_category
     elif pause_kind == HOST_EXEC_APPROVAL_PAUSE_KIND:
         return "approval", "high"
+    elif pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND:
+        category = "decision"
     elif pause_kind == "infra_error":
         category = "infra_error"
     elif pause_kind == "approval" or gate in ("spec", "direction", "design", "plan"):

@@ -2064,3 +2064,139 @@ def test_review_r1_p1_fixes_no_llm_raw_error_forgery_and_clean_python_traceback(
         ],
     )
     assert updated_pkt.recommended_option_id is None
+
+
+def test_escalation_prompts_enforce_engineering_autonomy_and_single_decision(
+    tmp_path: Path,
+) -> None:
+    """Hermes and Zeus prompts separate internal engineering choices from user-level rulings."""
+    from olympus.core.global_contracts import sanitize_escalation_summary_and_options
+    from olympus.session.hermes import (
+        HermesConfig,
+        HermesService,
+        summarize_escalation_with_hermes,
+    )
+    from olympus.session.zeus import _ZEUS_SYSTEM_PROMPT, ZeusConfig, ZeusService, ZeusToolkit
+
+    captured_messages: list[list[ChatMessage]] = []
+
+    class _CaptureProvider:
+        def complete(
+            self,
+            messages: list[ChatMessage],
+            tools: tuple[object, ...] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            captured_messages.append(list(messages))
+            return LLMResponse(
+                content=(
+                    '{"question_summary":"点赞与收藏接口存在两套命名约定，请确认是否统一对外返回格式。",'
+                    '"options":['
+                    '{"option_id":"unify","label":"统一新格式","summary":"新旧接口保持一致返回结构。",'
+                    '"failure_cost":"需同步更新前端调用方。","is_do_nothing_baseline":false},'
+                    '{"option_id":"keep","label":"保持现状暂缓","summary":"暂停改动，等待进一步确认。",'
+                    '"failure_cost":"接口命名继续不一致。","is_do_nothing_baseline":true}'
+                    '],'
+                    '"recommended_option_id":"unify",'
+                    '"evidence":['
+                    '"web/src/api/likes.ts: { active, count } vs { liked, likeCount }"]}'
+                )
+            )
+
+    stub_provider = _CaptureProvider()
+
+    # 1. Hermes supervision system prompt
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    hstore = RunStore(tmp_path / "hermes-prompt.db")
+    hermes = HermesService(
+        store=hstore,
+        config=HermesConfig(
+            workspace_root=repo,
+            caller_mode="zeus_supervised",
+        ),
+        provider=stub_provider,  # type: ignore[arg-type]
+    )
+    hthread = hstore.get_or_create_hermes_thread(workspace_root=str(repo), title="Prompt check")
+    hermes_sys = hermes._build_context_preamble(
+        thread=hthread,
+        catalog_summary=(),
+        constraints=(),
+    )
+    assert "internal implementation details autonomously" in hermes_sys
+    assert "ONE core decision" in hermes_sys
+    assert "12-16" in hermes_sys
+    assert "evidence" in hermes_sys
+
+    # 2. Hermes blocked-summary LLM prompt
+    summary_res = summarize_escalation_with_hermes(
+        provider=stub_provider,  # type: ignore[arg-type]
+        snapshot={
+            "run_id": "run-prompt-check",
+            "pause_kind": "blocked",
+            "gate": "verify",
+            "question_summary": "AssertionError: response mismatch",
+            "raw_error": "AssertionError: expected {active, count} got {liked, likeCount}",
+            "options": [],
+            "hermes_evidence": [],
+        },
+        hermes_reply="",
+    )
+    assert len(captured_messages) == 1
+    summary_sys = captured_messages[0][0].content
+    assert "ONE core decision" in summary_sys
+    assert "internal implementation minutiae" in summary_sys
+    assert "12-16" in summary_sys
+    assert "evidence" in summary_sys
+    assert summary_res["question_summary"].startswith("点赞与收藏接口")
+    assert any("likes.ts" in item for item in summary_res["hermes_evidence"])
+
+    # 3. Zeus system prompt & resolve_escalation tool spec
+    assert "internal engineering choices" in _ZEUS_SYSTEM_PROMPT
+    assert "ONE core decision" in _ZEUS_SYSTEM_PROMPT
+    assert "auto_resolve" in _ZEUS_SYSTEM_PROMPT
+
+    zeus = ZeusService(
+        config=ZeusConfig(olympus_home=tmp_path / "olympus-home"),
+        provider=stub_provider,  # type: ignore[arg-type]
+    )
+    registry = ZeusToolkit(
+        service=zeus,
+        thread_id="zth-prompt-check",
+        user_message_id="zmsg-prompt-check",
+    )
+    resolve_spec = next(s for s in registry.tool_specs() if s.name == "resolve_escalation")
+    assert "internal engineering choices" in resolve_spec.description
+    assert "ONE core decision" in resolve_spec.description
+    ruling_msg_desc = resolve_spec.parameters["properties"]["ruling_message"]["description"]
+    assert "single-decision" in ruling_msg_desc
+
+    # 4. Legacy stored summary with inline backticks and field names stays backward-compatible
+    legacy_dirty = sanitize_escalation_summary_and_options(
+        candidate_summary=(
+            "交互接口存在 `{ active, count }` 与 `{ liked, likeCount }` 分歧，"
+            "且 `POST /api/notes/:id/like` 有重复路由；24 项测试通过。"
+        ),
+        candidate_options=[
+            {
+                "option_id": "opt-1",
+                "label": "统一为 `{ active, count }`",
+                "summary": "重构为统一字段并移除重复路由",
+                "failure_cost": "需同步调整 2 处前端调用",
+                "is_do_nothing_baseline": False,
+            },
+            {
+                "option_id": "opt-2",
+                "label": "保持现状暂缓处理",
+                "summary": "暂不修改接口字段",
+                "failure_cost": "长期存在维护分叉",
+                "is_do_nothing_baseline": True,
+            },
+        ],
+        candidate_recommended_option_id="opt-1",
+        pause_kind="clarify",
+    )
+    assert len(legacy_dirty.options) == 2
+    assert legacy_dirty.recommended_option_id == "opt-1"
+    assert "{ active, count }" in legacy_dirty.question_summary
+

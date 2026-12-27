@@ -3988,6 +3988,8 @@ def summarize_escalation_with_hermes(
     deterministic control plane and can never be overwritten or forged by LLM output.
     """
     from olympus.core.global_contracts import (
+        FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        SymmetricOption,
         classify_escalation_risk_and_category,
         contains_forbidden_summary_artifacts,
         fence_untrusted_data,
@@ -3997,6 +3999,7 @@ def summarize_escalation_with_hermes(
 
     result = dict(snapshot)
     pause_kind = str(result.get("pause_kind") or "clarify")
+    is_four_agent_ruling = pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
     gate = str(result["gate"]) if result.get("gate") else None
     run_id = str(result["run_id"]) if result.get("run_id") else None
     existing_summary = str(result.get("question_summary") or "").strip()
@@ -4015,6 +4018,9 @@ def summarize_escalation_with_hermes(
     candidate_rec: str | None = (
         str(result["recommended_option_id"]) if result.get("recommended_option_id") else None
     )
+    locked_options = list(existing_options) if is_four_agent_ruling else None
+    locked_rec = candidate_rec if is_four_agent_ruling else None
+    locked_spec_preview = result.get("spec_preview") if is_four_agent_ruling else None
     extra_evidence: list[str] = []
 
     marker = _parse_structured_escalation_marker(hermes_reply) if hermes_reply else None
@@ -4033,9 +4039,9 @@ def summarize_escalation_with_hermes(
         if m_question or m_options:
             if m_question and not contains_forbidden_summary_artifacts(m_question):
                 candidate_summary = m_question
-            if m_options:
+            if m_options and not is_four_agent_ruling:
                 candidate_options = list(m_options)
-            if m_rec:
+            if m_rec and not is_four_agent_ruling:
                 candidate_rec = m_rec
             marker_applied = True
 
@@ -4109,9 +4115,9 @@ def summarize_escalation_with_hermes(
                 )
             if llm_q:
                 candidate_summary = llm_q
-            if llm_opts:
+            if llm_opts and not is_four_agent_ruling:
                 candidate_options = list(llm_opts)
-            if llm_rec:
+            if llm_rec and not is_four_agent_ruling:
                 candidate_rec = llm_rec
 
     sanitized = sanitize_escalation_summary_and_options(
@@ -4160,8 +4166,21 @@ def summarize_escalation_with_hermes(
     result["risk_tier"] = risk_tier
     result["question_summary"] = sanitized.question_summary
     result["raw_error"] = sanitized.raw_error
-    result["options"] = [opt.model_dump(mode="json") for opt in sanitized.options]
-    result["recommended_option_id"] = sanitized.recommended_option_id
+    if is_four_agent_ruling:
+        if locked_options:
+            result["options"] = [
+                opt.model_dump(mode="json") if isinstance(opt, SymmetricOption) else dict(opt)
+                for opt in locked_options
+                if isinstance(opt, (SymmetricOption, Mapping))
+            ]
+        else:
+            result["options"] = [opt.model_dump(mode="json") for opt in sanitized.options]
+        result["recommended_option_id"] = locked_rec
+        if locked_spec_preview is not None:
+            result["spec_preview"] = locked_spec_preview
+    else:
+        result["options"] = [opt.model_dump(mode="json") for opt in sanitized.options]
+        result["recommended_option_id"] = sanitized.recommended_option_id
     result["hermes_evidence"] = merged_evidence
     return result
 

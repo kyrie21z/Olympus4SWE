@@ -7,6 +7,7 @@ as the Web supervisor does, but exposes one blocking call per CLI invocation.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
@@ -2619,6 +2620,26 @@ class SessionRunner:
         post_approve_action: PostApproveAction | None = None,
     ) -> tuple[Literal["applied", "fenced"], SessionEnvelope | None]:
         """Deterministically push a Zeus/User ruling into a paused run with hash fencing."""
+        if self.config.workflow_explicit and _yaml_workflow_path(self.config.workflow) is None:
+            try:
+                persisted_snap = self.store.get_run(run_id)
+            except NotFoundError:
+                return "fenced", None
+            persisted_workflow = str(persisted_snap.get("workflow_name") or "")
+            if persisted_workflow and persisted_workflow != self.config.workflow:
+                delegated = SessionRunner(
+                    dataclasses.replace(self.config, workflow_explicit=False)
+                )
+                return delegated.apply_escalation_ruling(
+                    run_id=run_id,
+                    expected_artifact_hash=expected_artifact_hash,
+                    ruling_message=ruling_message,
+                    approve_gate=approve_gate,
+                    selected_option_id=selected_option_id,
+                    fork_rulings=fork_rulings,
+                    post_approve_action=post_approve_action,
+                )
+
         snapshot = extract_run_pause_snapshot(self.store, run_id)
         if snapshot is None:
             return "fenced", None
@@ -2714,6 +2735,8 @@ class SessionRunner:
         if effective_action == "revise_only" and not clean_forks and not clean_msg:
             return "fenced", None
 
+        gate_node = str(snapshot.get("node") or "gate_spec")
+
         if clean_forks or clean_msg:
             definition = self._workflow_for_run(run_id, snap)
             effective_def = self._effective_definition(definition)
@@ -2761,21 +2784,35 @@ class SessionRunner:
             if clean_msg:
                 ruling_obj["note"] = clean_msg
                 ruling_obj["user_followup"] = clean_msg
-            stage.handle_four_agent_ask_and_repair(
-                run_id=run_id,
-                raw_goal=self._current_input(run_id, snap),
-                constraints=self._constraints(run_id),
-                workspace_mode=ws_mode or None,
-                target_id="human_rulings",
-                message=json.dumps(ruling_obj, ensure_ascii=False),
-                strict_canonical=_workflow_strict_canonical(effective_def),
-            )
+            try:
+                stage.handle_four_agent_ask_and_repair(
+                    run_id=run_id,
+                    raw_goal=self._current_input(run_id, snap),
+                    constraints=self._constraints(run_id),
+                    workspace_mode=ws_mode or None,
+                    target_id="human_rulings",
+                    message=json.dumps(ruling_obj, ensure_ascii=False),
+                    strict_canonical=_workflow_strict_canonical(effective_def),
+                )
+            except ConcurrencyConflictError:
+                return "fenced", None
+            except Exception as exc:  # noqa: BLE001 - emit refreshed card on repair/driver error
+                err_msg = str(exc).strip() or type(exc).__name__
+                envelope = self._emit_pause(
+                    run_id,
+                    PauseKind.APPROVAL,
+                    node=gate_node,
+                    gate="spec",
+                    reason=err_msg,
+                    message=err_msg,
+                )
+                return "applied", envelope
 
         if effective_action == "revise_only":
             envelope = self._emit_pause(
                 run_id,
                 PauseKind.APPROVAL,
-                node=str(snapshot.get("node") or "gate_spec"),
+                node=gate_node,
                 gate="spec",
                 reason="GoalSpec updated from four-agent ruling; awaiting user confirmation.",
             )
@@ -2796,8 +2833,18 @@ class SessionRunner:
                 "spec",
                 expected_revision=int(latest_snap["state_revision"]),
             )
-        except (ValueError, ConcurrencyConflictError):
+        except ConcurrencyConflictError:
             return "fenced", None
+        except ValueError as exc:
+            envelope = self._emit_pause(
+                run_id,
+                PauseKind.APPROVAL,
+                node=gate_node,
+                gate="spec",
+                reason=str(exc),
+                message=str(exc),
+            )
+            return "applied", envelope
 
         approved_snap = self.store.get_run(run_id)
         approved_spec: GoalSpec | None = approved_snap.get("spec")
@@ -2813,8 +2860,18 @@ class SessionRunner:
                 auto_advance=True,
                 actor="zeus",
             )
-        except (ValueError, ConcurrencyConflictError):
+        except ConcurrencyConflictError:
             return "fenced", None
+        except ValueError as exc:
+            envelope = self._emit_pause(
+                run_id,
+                PauseKind.APPROVAL,
+                node=gate_node,
+                gate="spec",
+                reason=str(exc),
+                message=str(exc),
+            )
+            return "applied", envelope
 
         promoted_def = load_workflow("full_sdlc_tdd")
         envelope = self._continue(run_id, promoted_def)

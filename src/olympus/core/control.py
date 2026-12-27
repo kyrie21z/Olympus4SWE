@@ -1460,6 +1460,17 @@ class RunControl:
 
         def handler(conn: sqlite3.Connection, cur_rev: int) -> dict[str, Any]:
             snap = self.store.get_run_in_tx(conn, run_id)
+            if snap["status"] == RunStatus.CANCELLED:
+                raise ValueError(
+                    f"Run {run_id} is cancelled and cannot be promoted to design"
+                )
+            if (
+                snap["workflow_name"] == target_workflow
+                and snap["status"] == RunStatus.COMPLETED
+            ):
+                raise ValueError(
+                    f"Run {run_id} already completed target workflow '{target_workflow}'"
+                )
             if snap["status"] in _ACTIVE_STATUSES:
                 raise ValueError(
                     f"Run {run_id} is currently active ({snap['status'].value})"

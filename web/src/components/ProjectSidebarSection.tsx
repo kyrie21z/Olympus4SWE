@@ -14,6 +14,7 @@ import {
   MoreHorizontal,
   PanelRightOpen,
   Pencil,
+  Search,
   X,
 } from "lucide-react";
 import {
@@ -37,6 +38,7 @@ import {
 } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
+import { filterSidebarProjects, isImeComposingEvent } from "../lib/commandPalette";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
 
@@ -87,24 +89,50 @@ export function ProjectSidebarSection({
   const t = useT();
   const [interaction, setInteraction] = useState<ProjectRowInteraction>({ kind: "idle" });
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [archivedFilterOverride, setArchivedFilterOverride] = useState<boolean | null>(null);
+  const [projectQuery, setProjectQuery] = useState("");
+  const [filterFocused, setFilterFocused] = useState(false);
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [rowError, setRowError] = useState<{ slug: string; message: string } | null>(null);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const rowRefs = useRef<Record<string, HTMLElement | null>>({});
   const composingRef = useRef(false);
+  const filterComposingRef = useRef(false);
 
-  const activeProjects = useMemo(
-    () => projects.filter((project) => !project.is_archived),
+  const filteredProjects = useMemo(
+    () => filterSidebarProjects(projects, projectQuery),
+    [projects, projectQuery],
+  );
+  const activeProjects = filteredProjects.active;
+  const archivedProjects = filteredProjects.archived;
+  const totalActiveCount = useMemo(
+    () => projects.reduce((count, project) => count + (project.is_archived ? 0 : 1), 0),
     [projects],
   );
-  const archivedProjects = useMemo(
-    () => projects.filter((project) => project.is_archived),
-    [projects],
-  );
+  const showArchivedList = filteredProjects.hasQuery
+    ? (archivedFilterOverride ?? archivedProjects.length > 0)
+    : archivedOpen;
+
+  useEffect(() => {
+    setArchivedFilterOverride(null);
+  }, [projectQuery]);
+
+  useEffect(() => {
+    if (interaction.kind === "idle") return;
+    if ("submitting" in interaction && interaction.submitting) return;
+    const isVisible =
+      activeProjects.some((p) => p.slug === interaction.slug) ||
+      (showArchivedList && archivedProjects.some((p) => p.slug === interaction.slug));
+    if (!isVisible) {
+      setInteraction({ kind: "idle" });
+      setMenuPos(null);
+    }
+  }, [activeProjects, archivedProjects, interaction, showArchivedList]);
 
   const projectBySlug = useMemo(() => {
     const map = new Map<string, ZeusProjectView>();
@@ -118,8 +146,10 @@ export function ProjectSidebarSection({
     interaction.kind === "menu" ? (projectBySlug.get(interaction.slug) ?? null) : null;
 
   useEffect(() => {
-    onInteractionActiveChange?.(interaction.kind !== "idle" || busySlug !== null);
-  }, [interaction.kind, busySlug, onInteractionActiveChange]);
+    onInteractionActiveChange?.(
+      interaction.kind !== "idle" || busySlug !== null || filterFocused,
+    );
+  }, [interaction.kind, busySlug, filterFocused, onInteractionActiveChange]);
 
   useEffect(() => {
     return () => {
@@ -228,17 +258,14 @@ export function ProjectSidebarSection({
     };
   }, [interaction, closeInteraction]);
 
-  // Focus & select inline rename input when entering rename mode.
+  // Focus & select inline rename input immediately after commit when entering rename mode.
   useEffect(() => {
     if (interaction.kind !== "renaming") return;
-    const frame = window.requestAnimationFrame(() => {
-      const input = renameInputRef.current;
-      if (input) {
-        input.focus();
-        input.select();
-      }
-    });
-    return () => window.cancelAnimationFrame(frame);
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
   }, [interaction.kind, interaction.kind === "renaming" ? interaction.slug : ""]);
 
   const describeActiveWork = useCallback(
@@ -716,20 +743,100 @@ export function ProjectSidebarSection({
 
   return (
     <section className="flex flex-col gap-1" id="zeus-projects-section">
-      <div className="px-2.5 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground">
-        {t("项目")}
+      <div className="flex items-center justify-between gap-1.5 px-2.5 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground">
+        <span>{t("项目")}</span>
+        {projects.length > 0 && (
+          <span className="font-mono text-3xs font-normal opacity-75">
+            {filteredProjects.hasQuery
+              ? `${filteredProjects.totalMatched}/${projects.length}`
+              : totalActiveCount}
+          </span>
+        )}
       </div>
+
+      {projects.length > 0 && (
+        <div className="px-1.5 pb-0.5">
+          <div className="flex h-7 items-center gap-1.5 rounded-lg border border-sidebar-border/80 bg-sidebar-row-hover/55 px-2 text-xs text-sidebar-foreground transition-colors focus-within:border-ring focus-within:bg-card">
+            <Search
+              className="size-3 shrink-0 text-sidebar-muted-foreground"
+              aria-hidden="true"
+            />
+            <input
+              ref={filterInputRef}
+              id="zeus-project-filter-input"
+              type="text"
+              value={projectQuery}
+              aria-label={t("过滤项目")}
+              placeholder={t("过滤项目名或 slug…")}
+              autoComplete="off"
+              spellCheck={false}
+              className="min-w-0 flex-1 bg-transparent text-xs text-sidebar-foreground placeholder:text-sidebar-muted-foreground/75 outline-none"
+              onChange={(e) => setProjectQuery(e.currentTarget.value)}
+              onFocus={() => setFilterFocused(true)}
+              onBlur={() => setFilterFocused(false)}
+              onCompositionStart={() => {
+                filterComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                filterComposingRef.current = false;
+              }}
+              onKeyDown={(e) => {
+                if (filterComposingRef.current || isImeComposingEvent(e.nativeEvent)) return;
+                if (e.key === "Escape" && projectQuery) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setProjectQuery("");
+                }
+              }}
+            />
+            {filteredProjects.hasQuery && (
+              <button
+                type="button"
+                id="zeus-project-filter-clear"
+                aria-label={t("清除项目过滤")}
+                title={t("清除项目过滤")}
+                className="inline-flex size-4.5 shrink-0 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
+                onClick={() => {
+                  setProjectQuery("");
+                  filterInputRef.current?.focus();
+                }}
+              >
+                <X className="size-3" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {projects.length === 0 ? (
         <p className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">
           {t("暂无注册项目")}
         </p>
+      ) : filteredProjects.hasQuery && filteredProjects.totalMatched === 0 ? (
+        <div
+          id="zeus-project-filter-empty"
+          className="flex flex-col items-start gap-1.5 rounded-lg px-2.5 py-2 text-xs text-sidebar-muted-foreground"
+        >
+          <span>{t("未找到匹配「{query}」的项目", { query: projectQuery.trim() })}</span>
+          <button
+            type="button"
+            className="cursor-pointer rounded px-1.5 py-0.5 text-2xs font-medium text-primary transition-colors hover:bg-sidebar-row-hover"
+            onClick={() => {
+              setProjectQuery("");
+              filterInputRef.current?.focus();
+            }}
+          >
+            {t("清除过滤")}
+          </button>
+        </div>
       ) : (
         <>
           {activeProjects.length === 0 ? (
-            <p className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">
-              {t("暂无活跃项目")}
-            </p>
+            !filteredProjects.hasQuery && (
+              <p className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">
+                {t("暂无活跃项目")}
+              </p>
+            )
           ) : (
             <ul className="m-0 flex list-none flex-col gap-0.5 p-0" id="zeus-active-project-list">
               {activeProjects.map((proj) => renderProjectRow(proj, false))}
@@ -742,11 +849,17 @@ export function ProjectSidebarSection({
                 <button
                   type="button"
                   id="zeus-archived-projects-toggle"
-                  aria-expanded={archivedOpen}
+                  aria-expanded={showArchivedList}
                   className="inline-flex min-w-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded px-0.5 py-0.5 text-3xs font-semibold uppercase tracking-wide text-sidebar-muted-foreground hover:text-sidebar-foreground"
-                  onClick={() => setArchivedOpen((prev) => !prev)}
+                  onClick={() => {
+                    if (filteredProjects.hasQuery) {
+                      setArchivedFilterOverride((prev) => !(prev ?? archivedProjects.length > 0));
+                    } else {
+                      setArchivedOpen((prev) => !prev);
+                    }
+                  }}
                 >
-                  {archivedOpen ? (
+                  {showArchivedList ? (
                     <ChevronDown className="size-3 shrink-0" />
                   ) : (
                     <ChevronRight className="size-3 shrink-0" />
@@ -758,7 +871,7 @@ export function ProjectSidebarSection({
                 </button>
               </div>
 
-              {archivedOpen && (
+              {showArchivedList && (
                 <ul
                   className="m-0 flex list-none flex-col gap-0.5 p-0"
                   id="zeus-archived-project-list"

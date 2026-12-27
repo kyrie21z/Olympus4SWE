@@ -564,8 +564,11 @@ def test_nyx_context_drawer_profile_edit_projects_lessons_and_hybrid_search(
         page.goto(f"{url}/")
         expect(page.locator("#zeus-shell")).to_be_visible()
 
-        # Open full-page Nyx Sticky-Notes Board via Cmd/Ctrl+K shortcut.
+        # Open full-page Nyx Sticky-Notes Board via Cmd/Ctrl+K Command Palette -> Nyx.
         page.keyboard.press("Control+k")
+        expect(page.locator("#command-palette")).to_be_visible()
+        page.locator("#command-palette-input").fill("nyx")
+        page.locator("#command-palette-input").press("Enter")
         board = page.locator("#nyx-context-board")
         expect(board).to_be_visible()
         expect(board.locator("#nyx-verify-badge")).to_contain_text("verify ok")
@@ -2863,6 +2866,200 @@ def test_composer_dock_nosse_cross_thread_ruling_syncs_topbar_and_removes_card(
         expect(capsule).to_have_attribute("data-pending", "false", timeout=10_000)
         expect(capsule).to_contain_text("0 awaiting ruling")
         assert capsule.get_attribute("aria-controls") is None
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_command_palette_shortcuts_and_sidebar_project_filter(
+    tmp_path: Path, browser
+) -> None:
+    """Verify Ctrl+K Command Palette, ? Shortcuts Dialog, IME guard, and sidebar project filter."""
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        repo: Path = ctx["repo"]
+        gstore = GlobalStore(olympus_home / "global.db")
+
+        gstore.create_project(
+            ProjectRecord(
+                slug="olympus4swe",
+                name="Olympus Core",
+                root_path=str(repo),
+                state_dir=str(repo / ".olympus"),
+                context_path=str(olympus_home / "context" / "projects" / "olympus4swe.md"),
+            )
+        )
+        gstore.create_project(
+            ProjectRecord(
+                slug="blacknote-beta",
+                name="BlackNote Studio",
+                root_path=str(repo / "blacknote"),
+                state_dir=str(repo / "blacknote" / ".olympus"),
+                context_path=str(olympus_home / "context" / "projects" / "blacknote-beta.md"),
+            )
+        )
+        gstore.create_project(
+            ProjectRecord(
+                slug="legacy-archive",
+                name="Legacy Archive",
+                root_path=str(repo / "legacy"),
+                state_dir=str(repo / "legacy" / ".olympus"),
+                context_path=str(olympus_home / "context" / "projects" / "legacy-archive.md"),
+                status="archived",
+            )
+        )
+
+        ch_old = gstore.get_or_create_zeus_thread(
+            thread_id="zth-palette-old",
+            title="Design Review Chapter",
+        )
+        gstore.append_zeus_message(
+            thread_id=ch_old.thread_id,
+            role="user",
+            content="Old chapter marker message",
+        )
+        ch_head = gstore.get_or_create_zeus_thread(
+            thread_id="zth-palette-head",
+            title="Current Active Chapter",
+        )
+        gstore.append_zeus_message(
+            thread_id=ch_head.thread_id,
+            role="user",
+            content="Current active marker message",
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{ctx['url']}/")
+        expect(page.locator("#zeus-shell")).to_be_visible()
+
+        # Pin sidebar so the project filter is visible and interactive.
+        page.locator("#zeus-sidebar-toggle").click()
+        expect(page.locator("#zeus-active-project-list [data-project-row]")).to_have_count(
+            2, timeout=10_000
+        )
+
+        # 1. Sidebar live project filter: active match, archived auto-reveal, empty state, clear.
+        filter_input = page.locator("#zeus-project-filter-input")
+        filter_input.fill("blacknote")
+        expect(page.locator("#zeus-active-project-list [data-project-row]")).to_have_count(1)
+        expect(
+            page.locator('#zeus-active-project-list [data-project-row="blacknote-beta"]')
+        ).to_be_visible()
+
+        filter_input.fill("legacy")
+        expect(page.locator("#zeus-active-project-list")).to_have_count(0)
+        expect(
+            page.locator('#zeus-archived-project-list [data-project-row="legacy-archive"]')
+        ).to_be_visible()
+
+        filter_input.fill("no-such-project-999")
+        expect(page.locator("#zeus-project-filter-empty")).to_be_visible()
+        page.locator("#zeus-project-filter-clear").click()
+        expect(page.locator("#zeus-active-project-list [data-project-row]")).to_have_count(2)
+
+        # 2. IME composition guard: Ctrl+K with isComposing=true must NOT open Command Palette.
+        page.evaluate(
+            """() => {
+                window.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: 'k', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true
+                }));
+            }"""
+        )
+        expect(page.locator("#command-palette")).to_have_count(0)
+
+        # 3. Ctrl+K opens Command Palette; ArrowDown/Up + Enter navigates and toggles theme.
+        page.keyboard.press("Control+k")
+        palette = page.locator("#command-palette")
+        expect(palette).to_be_visible()
+        palette_input = page.locator("#command-palette-input")
+        expect(palette_input).to_be_focused()
+
+        # Escape closes Command Palette.
+        page.keyboard.press("Escape")
+        expect(palette).to_have_count(0)
+
+        # Toggle theme via Command Palette and verify both light and dark modes.
+        initial_theme = page.evaluate("() => document.documentElement.dataset.theme")
+        page.keyboard.press("Control+k")
+        palette_input.fill("theme")
+        expect(page.locator('[data-command-id="action-toggle-theme"]')).to_be_visible()
+        palette_input.press("Enter")
+        expect(palette).to_have_count(0)
+        toggled_theme = page.evaluate("() => document.documentElement.dataset.theme")
+        assert toggled_theme != initial_theme
+
+        # Jump to Settings via Command Palette.
+        page.keyboard.press("Control+k")
+        palette_input.fill("settings")
+        palette_input.press("Enter")
+        expect(page.locator("#settings-page")).to_be_visible(timeout=10_000)
+
+        # Jump back to Zeus via Command Palette.
+        page.keyboard.press("Control+k")
+        palette_input.fill("zeus")
+        palette_input.press("Enter")
+        expect(page.locator("#zeus-composer-input")).to_be_visible(timeout=10_000)
+
+        # Jump to Runs via Command Palette, and confirm Ctrl+K works on Runs route too.
+        page.keyboard.press("Control+k")
+        palette_input.fill("runs")
+        palette_input.press("Enter")
+        expect(page.locator("#runs-index-page")).to_be_visible(timeout=10_000)
+        page.keyboard.press("Control+k")
+        expect(palette).to_be_visible()
+        palette_input.fill("zeus")
+        palette_input.press("Enter")
+        expect(page.locator("#zeus-composer-input")).to_be_visible(timeout=10_000)
+
+        # 4. '?' inside composer input must NOT open Shortcuts Dialog (types '?' normally).
+        composer = page.locator("#zeus-composer-input")
+        composer.click()
+        composer.type("keep draft?")
+        expect(page.locator("#shortcuts-dialog")).to_have_count(0)
+        expect(composer).to_have_value("keep draft?")
+
+        # Executing /runs from Command Palette preserves unsent composer draft.
+        page.keyboard.press("Control+k")
+        palette_input.fill("/runs")
+        palette_input.press("Enter")
+        expect(page.locator("#runs-index-page")).to_be_visible(timeout=10_000)
+        page.keyboard.press("Control+k")
+        palette_input.fill("zeus")
+        palette_input.press("Enter")
+        expect(composer).to_have_value("keep draft?", timeout=10_000)
+
+        # Clear composer via Command Palette.
+        page.keyboard.press("Control+k")
+        palette_input.fill("clear")
+        palette_input.press("Enter")
+        expect(composer).to_have_value("")
+
+        # Filtering out an actively renaming project resets rename state so sidebar stays clean.
+        page.locator("#zeus-sidebar-toggle").click()
+        page.locator('[data-project-row="olympus4swe"]').hover()
+        page.locator('[data-project-menu-trigger="olympus4swe"]').click()
+        page.locator(
+            '[data-project-context-menu="olympus4swe"] [data-project-action="rename"]'
+        ).click()
+        expect(page.locator('[data-project-rename-input="olympus4swe"]')).to_be_visible()
+        filter_input.fill("blacknote")
+        expect(page.locator('[data-project-rename-input="olympus4swe"]')).to_have_count(0)
+        page.locator("#zeus-project-filter-clear").click()
+        expect(page.locator('[data-project-rename-input="olympus4swe"]')).to_have_count(0)
+
+        # 5. '?' outside editable inputs opens Shortcuts Dialog with real shortcuts; Esc closes it.
+        page.locator("#zeus-shell header").click()
+        page.keyboard.press("?")
+        shortcuts = page.locator("#shortcuts-dialog")
+        expect(shortcuts).to_be_visible()
+        expect(shortcuts.locator('[data-shortcut-id="command-palette"]')).to_be_visible()
+        expect(shortcuts.locator('[data-shortcut-id="composer-send"]')).to_be_visible()
+        expect(shortcuts.locator('[data-shortcut-id="timeline-jump"]')).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(shortcuts).to_have_count(0)
+
         page.close()
     finally:
         _stop_server(ctx)

@@ -2457,7 +2457,9 @@ def build_run_projection(
     )
 
     is_supervised = (
-        any(ev.stage == "graph" for ev in events) if supervised is None else supervised
+        any(ev.stage == "graph" and ev.actor != "session" for ev in events)
+        if supervised is None
+        else supervised
     )
     try:
         strict_canonical = load_workflow(workflow_name).align_strict_canonical()

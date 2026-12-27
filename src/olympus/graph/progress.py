@@ -32,7 +32,7 @@ from olympus.core.dag import (
     validate_plan_topology,
 )
 from olympus.core.store import RunStore
-from olympus.graph.engine import START
+from olympus.graph.engine import END, START
 
 if TYPE_CHECKING:
     from olympus.graph.loader import WorkflowDefinition
@@ -449,6 +449,110 @@ def _acyclic_forward_adjacency(
     return adjacency
 
 
+_VIRTUAL_START = "__olympus_start__"
+_VIRTUAL_END = "__olympus_end__"
+
+
+def _mandatory_completed_nodes(
+    nodes: Sequence[str],
+    forward_adj: Mapping[str, Sequence[str]],
+    declared: Sequence[tuple[str, str]],
+    starts: Sequence[str],
+    observed_visited: set[str],
+) -> set[str]:
+    """Return nodes on every acyclic START -> END path covering ``observed_visited``.
+
+    Linear workflows backfill every required step while untaken conditional branches
+    and bypassed optional nodes remain ``pending`` for ``_derive_skipped``.
+    """
+    if not nodes:
+        return set()
+    known = set(nodes)
+    indegree: dict[str, int] = {name: 0 for name in nodes}
+    for src, targets in forward_adj.items():
+        if src not in known:
+            continue
+        for dst in targets:
+            if dst in known:
+                indegree[dst] += 1
+
+    roots = [name for name in starts if name in known]
+    if not roots:
+        roots = [name for name in nodes if indegree[name] == 0]
+    if not roots:
+        return set()
+
+    end_nodes = [src for src, dst in declared if dst == END and src in known]
+    if not end_nodes:
+        end_nodes = [name for name in nodes if not forward_adj.get(name)]
+    if not end_nodes:
+        return set()
+
+    adj: dict[str, list[str]] = {
+        name: [dst for dst in forward_adj.get(name, ()) if dst in known]
+        for name in nodes
+    }
+    adj[_VIRTUAL_START] = list(dict.fromkeys(roots))
+    adj[_VIRTUAL_END] = []
+    for end_node in dict.fromkeys(end_nodes):
+        adj[end_node].append(_VIRTUAL_END)
+
+    rev_adj: dict[str, list[str]] = {name: [] for name in adj}
+    for src, targets in adj.items():
+        for dst in targets:
+            rev_adj[dst].append(src)
+
+    def _reachable(start: str, graph: Mapping[str, Sequence[str]]) -> set[str]:
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nxt in graph.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return seen
+
+    def _dominators_between(source: str, target: str) -> set[str]:
+        fwd = _reachable(source, adj)
+        if target not in fwd:
+            return set()
+        bwd = _reachable(target, rev_adj)
+        sub = fwd & bwd
+        in_deg = {
+            node: sum(1 for pred in rev_adj[node] if pred in sub)
+            for node in sub
+        }
+        queue = [source]
+        dom: dict[str, set[str]] = {source: {source}}
+        idx = 0
+        while idx < len(queue):
+            cur = queue[idx]
+            idx += 1
+            for nxt in adj[cur]:
+                if nxt not in sub:
+                    continue
+                in_deg[nxt] -= 1
+                if in_deg[nxt] == 0:
+                    preds = [p for p in rev_adj[nxt] if p in sub and p in dom]
+                    common = set.intersection(*(dom[p] for p in preds)) if preds else set()
+                    dom[nxt] = common | {nxt}
+                    queue.append(nxt)
+        return dom.get(target, set()) - {_VIRTUAL_START, _VIRTUAL_END}
+
+    mandatory = _dominators_between(_VIRTUAL_START, _VIRTUAL_END)
+    visited_known = [name for name in nodes if name in observed_visited]
+    for node in visited_known:
+        mandatory |= _dominators_between(_VIRTUAL_START, node)
+        mandatory |= _dominators_between(node, _VIRTUAL_END)
+    for src in visited_known:
+        src_reach = _reachable(src, adj)
+        for dst in visited_known:
+            if src != dst and dst in src_reach:
+                mandatory |= _dominators_between(src, dst)
+    return mandatory
+
+
 def _derive_skipped(
     statuses: Mapping[str, str],
     declared: Sequence[tuple[str, str]],
@@ -554,6 +658,9 @@ def _reconcile_domain_workflow_state(
     spec_approved: bool,
     design_approved: bool,
     plan_approved: bool,
+    declared_edges: Sequence[tuple[str, str]] = (),
+    start_nodes: Sequence[str] = (),
+    forward_adj: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None, str | None, str | None, bool]:
     """Derive per-node workflow statuses from domain events when no graph.* events exist.
 
@@ -562,6 +669,11 @@ def _reconcile_domain_workflow_state(
     events. Reconciling those deterministic milestones keeps the workflow view aligned
     with ``stage_pipeline``.
     """
+    adj = (
+        forward_adj
+        if forward_adj is not None
+        else _acyclic_forward_adjacency(list(statuses), declared_edges, start_nodes)
+    )
     has_intake = False
     has_spec = spec_approved
     has_critic = False
@@ -580,6 +692,20 @@ def _reconcile_domain_workflow_state(
         if node in statuses:
             statuses[node] = status
 
+    def reset_downstream(anchor: str, *, include_self: bool) -> None:
+        nonlocal active_domain_node, failed_domain_node
+        targets = _forward_reachable(anchor, adj)
+        if include_self:
+            targets = targets | {anchor}
+        for name in targets:
+            if name in statuses:
+                statuses[name] = "pending"
+            dispatched_domain_nodes.discard(name)
+        if active_domain_node in targets:
+            active_domain_node = None
+        if failed_domain_node in targets:
+            failed_domain_node = None
+
     def resolve_domain_node(payload: Mapping[str, Any], *fallbacks: str) -> str | None:
         raw = payload.get("node")
         if isinstance(raw, str) and raw in statuses:
@@ -594,6 +720,8 @@ def _reconcile_domain_workflow_state(
         if node not in statuses:
             return
         has_domain_events = True
+        if statuses.get(node) in _VISITED_STATUSES and statuses.get(node) != "running":
+            reset_downstream(node, include_self=False)
         if (
             active_domain_node is not None
             and active_domain_node != node
@@ -667,7 +795,7 @@ def _reconcile_domain_workflow_state(
             "craft.diff_gate_rejected",
         ):
             target = resolve_domain_node(event.payload, "build")
-            if target is not None and statuses.get(target) == "pending":
+            if target is not None and statuses.get(target) != "running":
                 mark_domain_running(target)
         elif kind == "craft.build_completed":
             target = resolve_domain_node(event.payload, "build", "direct_turn")
@@ -683,7 +811,7 @@ def _reconcile_domain_workflow_state(
                 mark_domain_completed(target)
         elif kind in ("arena.candidate_completed", "arena.judged"):
             target = resolve_domain_node(event.payload, "arena_race")
-            if target is not None and statuses.get(target) == "pending":
+            if target is not None and statuses.get(target) != "running":
                 mark_domain_running(target)
         elif kind == "arena.grafted":
             target = resolve_domain_node(event.payload, "arena_race")
@@ -691,12 +819,25 @@ def _reconcile_domain_workflow_state(
                 mark_domain_completed(target)
         elif kind in ("hillclimb.baseline_recorded", "hillclimb.iteration_recorded"):
             target = resolve_domain_node(event.payload, "hillclimb")
-            if target is not None and statuses.get(target) == "pending":
+            if target is not None and statuses.get(target) != "running":
                 mark_domain_running(target)
         elif kind == "hillclimb.completed":
             target = resolve_domain_node(event.payload, "hillclimb")
             if target is not None:
                 mark_domain_completed(target)
+        elif kind == "craft.recovery_reset":
+            has_domain_events = True
+            has_session_completed = False
+            last_pause = None
+            last_fail = None
+            failed_domain_node = None
+            target = resolve_domain_node(event.payload, "build")
+            if target is None:
+                raw_paused = event.payload.get("paused_node")
+                if isinstance(raw_paused, str) and raw_paused in statuses:
+                    target = raw_paused
+            if target is not None:
+                reset_downstream(target, include_self=True)
         elif kind == "craft.verify_recorded":
             target = resolve_domain_node(event.payload, "verify_surface")
             if target is not None:
@@ -809,14 +950,19 @@ def _reconcile_domain_workflow_state(
                     status == "pending" and name in dispatched_domain_nodes
                 ):
                     statuses[name] = "completed"
-            if (
-                run_status == RunStatus.COMPLETED
-                or has_session_completed
-                or statuses.get("verify_surface") == "completed"
-            ):
-                for name, status in list(statuses.items()):
-                    if status == "pending":
-                        statuses[name] = "completed"
+            observed_visited = {
+                name for name, status in statuses.items() if status in _VISITED_STATUSES
+            }
+            mandatory = _mandatory_completed_nodes(
+                list(statuses),
+                adj,
+                declared_edges,
+                start_nodes,
+                observed_visited,
+            )
+            for name, status in list(statuses.items()):
+                if status == "pending" and name in mandatory:
+                    statuses[name] = "completed"
             active_domain_node = None
         elif (
             run_status == RunStatus.RUNNING
@@ -970,12 +1116,35 @@ def build_workflow_view(
     has_domain_events = any(
         ev.event_type.startswith(_DOMAIN_LIFECYCLE_PREFIXES) for ev in events
     )
+    declared_edges = _declared_edges(description)
+    start_nodes = [
+        name for name in ((description or {}).get("start") or ()) if isinstance(name, str)
+    ]
+    forward_adj = _acyclic_forward_adjacency(node_names, declared_edges, start_nodes)
     if has_graph_events:
         for event in events:
             payload = event.payload
             node = payload.get("node")
             if event.event_type == "graph.started":
                 finished = False
+                start_from = payload.get("start_from")
+                if (
+                    isinstance(start_from, str)
+                    and start_from in statuses
+                    and statuses[start_from] in _VISITED_STATUSES
+                ):
+                    downstream = _forward_reachable(start_from, forward_adj)
+                    reset_nodes = downstream | {start_from}
+                    for downstream_node in downstream:
+                        if downstream_node in statuses:
+                            statuses[downstream_node] = "pending"
+                    if paused is not None and paused.get("node") in reset_nodes:
+                        paused = None
+                    if failed_node in reset_nodes:
+                        failed_node = None
+                        last_error = None
+                    if current_node in downstream:
+                        current_node = None
             elif event.event_type == "graph.node_started" and isinstance(node, str):
                 finished = False
                 paused = None
@@ -983,10 +1152,16 @@ def build_workflow_view(
                 last_error = None
                 current_node = node
                 if node in statuses:
+                    if statuses[node] in _VISITED_STATUSES:
+                        for downstream_node in _forward_reachable(node, forward_adj):
+                            if downstream_node in statuses:
+                                statuses[downstream_node] = "pending"
                     statuses[node] = "running"
             elif event.event_type == "graph.node_finished" and isinstance(node, str):
                 if node in statuses:
                     statuses[node] = "completed"
+                if current_node == node:
+                    current_node = None
             elif event.event_type == "graph.paused":
                 paused = {
                     "node": node,
@@ -1023,6 +1198,9 @@ def build_workflow_view(
                 spec_approved=spec_approved,
                 design_approved=design_approved,
                 plan_approved=plan_approved,
+                declared_edges=declared_edges,
+                start_nodes=start_nodes,
+                forward_adj=forward_adj,
             )
         )
 
@@ -1050,10 +1228,6 @@ def build_workflow_view(
         if last_error is None:
             last_error = "工作流执行异常中断"
 
-    declared_edges = _declared_edges(description)
-    start_nodes = [
-        name for name in ((description or {}).get("start") or ()) if isinstance(name, str)
-    ]
     traversed_edges = _derive_traversed_edges(events, declared_edges)
     if not has_graph_events and (has_session_events or has_domain_events) and not traversed_edges:
         traversed_edges = [

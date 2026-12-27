@@ -1437,13 +1437,15 @@ class SessionRunner:
             if last_started_node[0] is not None:
                 fail_payload["node"] = last_started_node[0]
             with suppress(Exception):
-                self.store.append_event(
-                    run_id=run_id,
-                    stage="graph",
-                    event_type="graph.failed",
-                    actor="session",
-                    payload=fail_payload,
-                )
+                cur_status = self.store.get_run(run_id)["status"]
+                if cur_status not in (RunStatus.PAUSED, RunStatus.CANCELLED):
+                    self.store.append_event(
+                        run_id=run_id,
+                        stage="graph",
+                        event_type="graph.failed",
+                        actor="session",
+                        payload=fail_payload,
+                    )
             return self._fail(run_id, exc)
 
         paused_node = result.get("_paused_node")
@@ -2363,6 +2365,9 @@ class SessionRunner:
                 node = payload.get("node")
                 if event == "node_started" and isinstance(node, str):
                     last_started_node[0] = node
+                elif event in ("node_finished", "node_paused"):
+                    if isinstance(node, str) and last_started_node[0] == node:
+                        last_started_node[0] = None
                 elif event in ("graph_paused", "graph_finished"):
                     last_started_node[0] = None
             try:

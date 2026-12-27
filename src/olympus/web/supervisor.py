@@ -350,7 +350,7 @@ class RunSupervisor:
             if run_id in self._managed_runs:
                 return True
         events = self.store.list_events(run_id, after_seq=0)
-        supervised = any(ev.stage == "graph" for ev in events)
+        supervised = any(ev.stage == "graph" and ev.actor != "session" for ev in events)
         if supervised:
             with self._guard:
                 self._managed_runs.add(run_id)

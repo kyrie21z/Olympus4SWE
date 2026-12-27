@@ -232,7 +232,7 @@ def test_spec_deliberate_manifest_and_graph() -> None:
     assert node_by_name["align"].params == {
         "strict_canonical": True,
         "critique": False,
-        "pause_on_blockers": True,
+        "pause_on_blockers": False,
     }
     assert node_by_name["critic"].type == "critic_parallel"
     assert node_by_name["critic"].params == {

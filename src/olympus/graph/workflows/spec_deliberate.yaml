@@ -28,7 +28,7 @@ nodes:
     params:
       strict_canonical: true
       critique: false
-      pause_on_blockers: true
+      pause_on_blockers: false
   - name: critic
     type: critic_parallel
     params:

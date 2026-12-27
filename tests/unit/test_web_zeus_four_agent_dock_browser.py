@@ -876,3 +876,107 @@ def test_browser_four_agent_round2_prechosen_fork_delta_and_approve_note_guard(
             page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_api_web_auto_syncs_paused_four_agent_delegation_and_materializes_escalation(
+    tmp_path: Path,
+) -> None:
+    """Issue #505: Web GET /api/zeus/threads/{id} auto-reconciles paused spec_deliberate runs."""
+    olympus_home = tmp_path / "olympus-home"
+    olympus_home.mkdir(parents=True, exist_ok=True)
+    repo_root = tmp_path / "blacknote-v2"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    project_state = olympus_home / "projects" / "blacknote-v2" / "state"
+    project_state.mkdir(parents=True, exist_ok=True)
+
+    gstore = GlobalStore(olympus_home / "global.db")
+    project = gstore.create_project(
+        ProjectRecord(
+            slug="blacknote-v2",
+            name="BlackNote v2",
+            root_path=str(repo_root),
+            state_dir=str(project_state),
+            context_path=str(olympus_home / "context" / "projects" / "blacknote-v2.md"),
+        )
+    )
+    thread = gstore.get_or_create_zeus_thread(
+        thread_id="zeus-thread-auto-sync",
+        title="BlackNote v2 Auto Sync",
+        pinned=True,
+    )
+
+    run_id = "run_spec_deliberate_bg"
+    pstore = RunStore(project_state / "olympus.db")
+    pstore.create_run(
+        run_id=run_id,
+        title="BlackNote v2 Spec Deliberation",
+        workflow_name="spec_deliberate",
+        workspace_root=str(repo_root),
+        workspace_mode="greenfield",
+    )
+    spec = GoalSpec(
+        spec_id="spec-bn-v2",
+        version=1,
+        goal="Minimal monochrome CS/AI study notes web community",
+        requirements=[
+            RequirementItem(
+                id="REQ-1",
+                actor="reader",
+                description="Publish and browse monochrome study notes",
+                acceptance_criteria=["WHEN user submits a note THE SYSTEM SHALL display it"],
+            )
+        ],
+        out_of_scope=["Paid subscriptions"],
+        observable_surfaces=["GET /", "POST /api/notes"],
+    )
+    pstore.save_spec(run_id, spec)
+    pstore.set_run_status(run_id, RunStatus.AWAITING_HUMAN, actor="graph", stage="gate_spec")
+    pstore.append_event(
+        run_id=run_id,
+        event_type="session.paused",
+        actor="runner",
+        stage="gate_spec",
+        payload={
+            "pause_kind": "approval",
+            "gate": "spec",
+            "node": "gate_spec",
+            "message": "GoalSpec ready for human approval",
+        },
+    )
+
+    # Delegation still marked "running" with ZERO escalations in global.db
+    delegation = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Align BlackNote v2 acceptance checklist",
+            status="running",
+            dispatched_run_ids=[run_id],
+        )
+    )
+    assert gstore.list_escalations(delegation_id=delegation.delegation_id) == []
+
+    ariadne = AriadneApp(
+        store=RunStore(tmp_path / "ariadne.db"),
+        workspace_root=repo_root,
+        olympus_home=olympus_home,
+    )
+    client = TestClient(create_fastapi_app(ariadne))
+
+    resp = client.get(f"/api/zeus/threads/{thread.thread_id}")
+    assert resp.status_code == 200
+    body = resp.json()
+    dels = {d["delegation_id"]: d for d in body["delegations"]}
+    assert dels[delegation.delegation_id]["status"] == "awaiting_human"
+
+    escs = body["escalations"]
+    assert len(escs) == 1
+    esc = escs[0]
+    assert esc["run_id"] == run_id
+    assert esc["pause_kind"] == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+    assert esc["scope"] == "user_inbox"
+    assert esc["status"] == "awaiting_user"
+    assert esc["spec_preview"] is not None
+    assert esc["spec_preview"]["run_id"] == run_id
+    assert esc["spec_preview"]["can_handoff_to_hermes"] is True

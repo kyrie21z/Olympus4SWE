@@ -15,6 +15,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -324,6 +325,8 @@ class ZeusWebBridge:
         self._zeus_service_factory = zeus_service_factory
         self._lock = threading.Lock()
         self._runtime_config_lock = threading.Lock()
+        self._delegation_sync_lock = threading.Lock()
+        self._delegation_sync_last: dict[str, float] = {}
         self._escalation_locks: dict[str, threading.Lock] = {}
         self._turns: dict[str, ZeusTurnStatus] = {}
         self._active_turn_by_thread: dict[str, str] = {}
@@ -403,17 +406,31 @@ class ZeusWebBridge:
         self._bump_version()
         return ZeusRuntimeConfigResponse(config=updated)
 
-    def start_idle_sweeper(self, *, interval_seconds: float = 30.0) -> None:
-        """Start background idle-distillation sweeper thread (idempotent)."""
+    def start_idle_sweeper(
+        self,
+        *,
+        interval_seconds: float = 30.0,
+        delegation_sync_interval_seconds: float = 2.5,
+    ) -> None:
+        """Start background idle-distillation & delegation-sync sweeper thread (idempotent)."""
         with self._lock:
             if self._sweeper_thread is not None and self._sweeper_thread.is_alive():
                 return
             self._sweeper_stop.clear()
 
+            idle_every = max(1.0, float(interval_seconds))
+            sync_every = max(0.5, min(float(delegation_sync_interval_seconds), idle_every))
+
             def _loop() -> None:
-                while not self._sweeper_stop.wait(max(1.0, float(interval_seconds))):
+                last_idle = time.monotonic()
+                while not self._sweeper_stop.wait(sync_every):
                     with contextlib.suppress(Exception):
-                        self.sweep_idle_threads()
+                        self.sync_active_delegations(min_interval_seconds=0.0, force=True)
+                    now_mono = time.monotonic()
+                    if now_mono - last_idle >= idle_every:
+                        last_idle = now_mono
+                        with contextlib.suppress(Exception):
+                            self.sweep_idle_threads()
 
             thread = threading.Thread(
                 target=_loop,
@@ -422,6 +439,101 @@ class ZeusWebBridge:
             )
             self._sweeper_thread = thread
             thread.start()
+
+    def sync_active_delegations(
+        self,
+        *,
+        thread_id: str | None = None,
+        project_id: str | None = None,
+        min_interval_seconds: float = 1.5,
+        force: bool = False,
+    ) -> int:
+        """Reconcile active background delegations against project RunStores and escalations.
+
+        Strictly no-op when ``global.db`` does not exist or when no active delegation has
+        dispatched runs with an existing backing ``olympus.db``.
+        """
+        if not self.global_db_path.is_file():
+            return 0
+        scope_key = (
+            f"thread:{thread_id}"
+            if thread_id
+            else (f"project:{project_id}" if project_id else "all")
+        )
+        now_mono = time.monotonic()
+        with self._delegation_sync_lock:
+            last_ts = self._delegation_sync_last.get(scope_key, 0.0)
+            if (
+                not force
+                and min_interval_seconds > 0
+                and (now_mono - last_ts) < min_interval_seconds
+            ):
+                return 0
+            self._delegation_sync_last[scope_key] = now_mono
+
+            try:
+                ro_store = self._readonly_store()
+                all_delegations = ro_store.list_delegations(
+                    zeus_thread_id=thread_id,
+                    project_id=project_id,
+                )
+            except Exception:  # noqa: BLE001 - defensive read-only probe
+                return 0
+
+            active_statuses = {
+                "queued",
+                "pending",
+                "dispatched",
+                "running",
+                "awaiting_human",
+                "paused",
+            }
+            candidates = [
+                d
+                for d in all_delegations
+                if d.status in active_statuses and d.dispatched_run_ids
+            ]
+            if not candidates:
+                return 0
+
+            state_dir_map = self._project_state_dir_map(ro_store)
+            runnable: list[DelegationRecord] = []
+            for d in candidates:
+                if d.project_id:
+                    sdir = state_dir_map.get(d.project_id)
+                elif d.kind == "general_scratch":
+                    sdir = self.olympus_home / "scratch" / d.delegation_id / "state"
+                else:
+                    sdir = None
+                if sdir is not None and (sdir / "olympus.db").is_file():
+                    runnable.append(d)
+            if not runnable:
+                return 0
+
+            pre_state: dict[str, tuple[str, int]] = {}
+            for d in runnable:
+                esc_count = len(ro_store.list_escalations(delegation_id=d.delegation_id))
+                pre_state[d.delegation_id] = (d.status, esc_count)
+
+            try:
+                zeus = self._build_zeus_service(control_plane=True)
+            except Exception:  # noqa: BLE001 - offline/unconfigured fallback
+                return 0
+
+            changed = 0
+            for d in runnable:
+                with contextlib.suppress(Exception):
+                    res = zeus.refresh_delegation(d.delegation_id)
+                    new_status = str(res.get("status") or d.status)
+                    post_esc_count = len(
+                        self._readonly_store().list_escalations(delegation_id=d.delegation_id)
+                    )
+                    if (new_status, post_esc_count) != pre_state[d.delegation_id]:
+                        changed += 1
+
+        if changed > 0:
+            self._bump_version()
+        return changed
 
     def stop_idle_sweeper(self) -> None:
         """Signal the background idle sweeper to stop cleanly."""
@@ -1090,6 +1202,10 @@ class ZeusWebBridge:
         )
 
     def get_thread_detail(self, thread_id: str) -> ZeusThreadDetailResponse:
+        # Reconcile active background delegations against project RunStores (throttled)
+        # so paused runs (e.g. Stage 1 four-agent gate_spec) materialize escalations
+        # automatically in Web mode without requiring CLI refresh_delegation.
+        self.sync_active_delegations(thread_id=thread_id)
         # Snapshot in-memory turn/queue state under lock *before* reading SQLite so
         # callers that observe active_turn=None and queued_messages=[] are guaranteed
         # to see all messages committed before the worker cleared the active turn.
@@ -2107,6 +2223,7 @@ class ZeusWebBridge:
         project_id: str | None = None,
         thread_id: str | None = None,
     ) -> EscalationListResponse:
+        self.sync_active_delegations(thread_id=thread_id, project_id=project_id)
         store = self._readonly_store()
         slug_map = self._project_slug_map(store)
         items = store.list_escalations(

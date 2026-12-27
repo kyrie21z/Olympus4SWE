@@ -897,5 +897,62 @@ def test_control_plane_spec_freeze_advances_worker_baseline_and_unknown_spec_fai
     )
     fast = orch_reloaded.run_local_fast_checks(t1, worker_id=w1.worker_id)
     assert fast.passed is True
+
+    # Cold-start orchestrator freezing a new spec BEFORE hydrating t1 must still advance
+    # persisted w1's baseline rather than triggering false P0 holdout tamper.
+    orch_cold = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="baseline-advance",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    frozen_cold = orch_cold.prepare_acceptance_spec(
+        "thread-b2",
+        task_summary="Cross-thread cold freeze",
+        risk_tier="light",
+        custom_criteria=[{"criterion_id": "crit-2", "title": "Other check", "description": "ok"}],
+        freeze=True,
+        frozen_by="user",
+    )
+    assert frozen_cold["frozen"] is True
+    assert orch_cold.run_local_fast_checks(t1, worker_id=w1.worker_id).passed is True
+
+    # Legacy on-disk manifest.json (without 'spec_hashes') + persisted worker baseline
+    # pointing to the legacy manifest hash must migrate seamlessly without false tamper.
+    raw_manifest = json.loads(orch_cold.holdout_vault.manifest_path.read_text(encoding="utf-8"))
+    raw_manifest.pop("spec_hashes", None)
+    orch_cold.holdout_vault.manifest_path.write_text(
+        json.dumps(raw_manifest, indent=2), encoding="utf-8"
+    )
+    legacy_loaded = orch_cold.holdout_vault.load_manifest()
+    assert legacy_loaded is not None
+    run_id_t1 = orch_cold._ensure_backing_run(t1)
+    orch_cold._emit_event(
+        run_id_t1,
+        event_type="hermes.worker_vault_baseline",
+        actor="hermes",
+        payload={
+            "worker_id": w1.worker_id,
+            "thread_id": t1,
+            "vault_manifest_hash": legacy_loaded.content_hash,
+        },
+    )
+    orch_legacy = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=exec_drivers,
+        driver_registry=registry,
+        project_slug="baseline-advance",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+    assert orch_legacy.run_local_fast_checks(t1, worker_id=w1.worker_id).passed is True
+    orch_legacy.shutdown()
+    orch_cold.shutdown()
     orch_reloaded.shutdown()
     orch.shutdown()

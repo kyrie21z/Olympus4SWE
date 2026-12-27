@@ -776,7 +776,7 @@ class WorkerOrchestrator:
                     )
                 if self.config.enable_holdout_isolation and self.holdout_vault.root.is_dir():
                     try:
-                        pre_flight_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+                        pre_flight_vault_hash = self._snapshot_vault_hash_with_migration()
                         active_spec = frozen_spec or self._thread_specs.get(thread_id)
                         tier: VerificationRiskTier = (
                             active_spec.risk_tier if active_spec is not None else "standard"
@@ -1475,6 +1475,9 @@ class WorkerOrchestrator:
 
             # Stage 0: Verify out-of-repo holdout vault was not tampered with during builder turn.
             self._hydrate_verification_state(record.thread_id)
+            if self.holdout_vault.root.is_dir():
+                with suppress(HoldoutIntegrityError):
+                    self._snapshot_vault_hash_with_migration()
             expected_vault_hash = self._worker_vault_baselines.get(worker_id)
             if expected_vault_hash is not None:
                 intact, integrity_detail = self.holdout_vault.verify_integrity(expected_vault_hash)
@@ -1706,6 +1709,14 @@ class WorkerOrchestrator:
         """Advance tracked worker vault baselines after a legitimate control-plane vault write."""
         if not prev_hash or not new_hash or prev_hash == new_hash:
             return
+        # Ensure persisted workers across threads/restarts are hydrated before advancing.
+        persisted_threads: set[str] = set()
+        for rec in self.store.list_hermes_workers(limit=500):
+            if rec.thread_id:
+                persisted_threads.add(rec.thread_id)
+        for tid in persisted_threads:
+            self._hydrate_verification_state(tid)
+
         updated_workers: list[str] = []
         with self._lock:
             for wid, tracked in list(self._worker_vault_baselines.items()):
@@ -1729,6 +1740,14 @@ class WorkerOrchestrator:
                 },
             )
 
+    def _snapshot_vault_hash_with_migration(self) -> str:
+        """Snapshot vault integrity hash, advancing baselines on legacy manifest backfill."""
+        stored_before = self.holdout_vault.load_manifest()
+        new_hash = self.holdout_vault.snapshot_integrity_hash()
+        if stored_before is not None and stored_before.content_hash != new_hash:
+            self._advance_worker_vault_baselines(stored_before.content_hash, new_hash)
+        return new_hash
+
     def _assert_vault_and_sandbox_clean(
         self,
         thread_id: str,
@@ -1741,7 +1760,7 @@ class WorkerOrchestrator:
         self._hydrate_verification_state(thread_id)
         if self.holdout_vault.root.is_dir():
             try:
-                self.holdout_vault.snapshot_integrity_hash()
+                self._snapshot_vault_hash_with_migration()
             except HoldoutIntegrityError as exc:
                 raise WorkerGuardrailError(str(exc)) from exc
             if worker_id is not None:
@@ -1943,7 +1962,7 @@ class WorkerOrchestrator:
         prev_vault_hash = ""
         if self.holdout_vault.root.is_dir():
             try:
-                prev_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+                prev_vault_hash = self._snapshot_vault_hash_with_migration()
             except HoldoutIntegrityError as exc:
                 raise WorkerGuardrailError(str(exc)) from exc
         spec_path = self.holdout_vault.save_acceptance_spec(spec)
@@ -2431,7 +2450,7 @@ class WorkerOrchestrator:
             and card.auto_accept_new_holdout
         ):
             try:
-                prev_vault_hash = self.holdout_vault.snapshot_integrity_hash()
+                prev_vault_hash = self._snapshot_vault_hash_with_migration()
             except HoldoutIntegrityError as exc:
                 raise WorkerGuardrailError(str(exc)) from exc
             updated_manifest, reason = self.holdout_vault.apply_proposal(

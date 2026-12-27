@@ -78,10 +78,18 @@ class _MergedConflictUpdate(StrictModel):
     rationale: str = Field(default="")
 
 
+class _ResolvedDecisionUpdate(StrictModel):
+    decision_id: str = Field(min_length=1)
+    resolution: str = Field(min_length=1)
+    rationale: str = Field(default="")
+
+
 class _CaptainRulingOutput(StrictModel):
     executive_summary: str = Field(min_length=1)
     spec: GoalSpec
     merged_conflicts: list[_MergedConflictUpdate] = Field(default_factory=list)
+    resolved_decisions: list[_ResolvedDecisionUpdate] = Field(default_factory=list)
+    new_pending_decisions: list[HumanDecisionFork] = Field(default_factory=list)
 
 
 def _mirror_pending_decisions(decisions: Sequence[HumanDecisionFork]) -> list[AmbiguityItem]:
@@ -575,7 +583,14 @@ Rules:
    while preserving unaffected clauses) and rewrite `rationale` so it aligns with the merged human
    decision. Emit one item in `merged_conflicts` for each overridden `conflict_id` (and ONLY for
    conflicts explicitly overridden by the human).
-6. Output ONLY valid JSON matching _CaptainRulingOutput with no extra keys."""
+6. For EVERY unselected prior `HD-*` decision listed below that the human's follow-up note resolves
+   or makes obsolete (for example, cancelling an anonymous mode makes a guest-pen-name fork moot),
+   emit a matching item in `resolved_decisions` with its `decision_id`, concise `resolution`, and
+   `rationale` so it is cleared from pending decisions.
+7. Only emit `new_pending_decisions` if the human's new requirements genuinely introduce a fresh
+   unresolved product fork that cannot be deduced safely; otherwise leave
+   `new_pending_decisions: []`.
+8. Output ONLY valid JSON matching _CaptainRulingOutput with no extra keys."""
 
 _ROLE_LABELS: dict[FourAgentRole, str] = {
     "captain": "总控队长 Agent",
@@ -1122,6 +1137,63 @@ class PreparedFourAgentRuling:
     historical_ruling_lines: list[str]
     ruling_lines: list[str]
     overridden_conflict_ids: frozenset[str] = field(default_factory=frozenset)
+    ruled_decision_ids: frozenset[str] = field(default_factory=frozenset)
+    extra_note: str = ""
+    resolve_unselected_with_note: bool = False
+
+
+_CUSTOM_RULING_PREFIX = "custom:"
+_NOTE_STOP_CHARS = frozenset(
+    "，。！？、；：（）()[]【】《》“”\"'‘’,.!?;:/\\|-_ \t\r\n的是否在时与和或中了要可以允许"
+)
+
+
+def _extract_custom_ruling(raw_val: str) -> tuple[str | None, str]:
+    """Parse an explicit custom:<text> ruling or plain-text decision answer."""
+    cleaned = raw_val.strip()
+    if cleaned.lower().startswith(_CUSTOM_RULING_PREFIX):
+        custom_text = cleaned[len(_CUSTOM_RULING_PREFIX) :].strip()
+        if not custom_text:
+            raise ValueError("Custom fork ruling text after 'custom:' must be non-empty")
+        return "custom", custom_text
+    return None, cleaned
+
+
+def _note_addresses_fork(extra_note: str, fork: HumanDecisionFork) -> bool:
+    """Deterministically detect when a user's follow-up note explicitly addresses a prior fork."""
+    note_clean = extra_note.strip()
+    if not note_clean:
+        return False
+    note_lower = note_clean.lower()
+    if fork.decision_id.strip().lower() in note_lower:
+        return True
+    topic = fork.topic.strip()
+    if not topic:
+        return False
+    topic_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", topic).lower()
+    note_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", note_clean).lower()
+    if len(topic_norm) >= 6 and topic_norm in note_norm:
+        return True
+    # Check meaningful ASCII word overlap (len >= 3)
+    ascii_tokens = [
+        tok
+        for tok in re.findall(r"[a-z0-9]{3,}", topic.lower())
+        if tok not in {"the", "and", "for"}
+    ]
+    if ascii_tokens:
+        ascii_hits = sum(1 for tok in set(ascii_tokens) if tok in note_lower)
+        if ascii_hits >= min(2, len(set(ascii_tokens))):
+            return True
+    # Check CJK bigram overlap on informative characters from topic (and option labels)
+    topic_cjk = "".join(
+        ch for ch in topic if "\u3400" <= ch <= "\u9fff" and ch not in _NOTE_STOP_CHARS
+    )
+    if len(topic_cjk) >= 4:
+        bigrams = {topic_cjk[i : i + 2] for i in range(len(topic_cjk) - 1)}
+        hits = sum(1 for bg in bigrams if bg in note_norm)
+        if hits >= 2 or (len(bigrams) > 0 and hits / len(bigrams) >= 0.35):
+            return True
+    return False
 
 
 def is_four_agent_fast_ruling_payload(
@@ -1166,6 +1238,7 @@ def _parse_ruling_payload(
     str,
     int | None,
     str | None,
+    bool,
 ]:
     """Parse human decision rulings, overrides, and optional round/spec_hash bindings."""
     fork_rulings: dict[str, tuple[str | None, str]] = {}
@@ -1173,6 +1246,7 @@ def _parse_ruling_payload(
     extra_note = ""
     expected_round_index: int | None = None
     expected_spec_hash: str | None = None
+    resolve_unselected_with_note = False
     raw = message.strip()
     parsed: Any = None
     if raw.startswith("{"):
@@ -1195,6 +1269,14 @@ def _parse_ruling_payload(
             if not isinstance(raw_spec_hash, str) or not raw_spec_hash.strip():
                 raise ValueError("Ruling 'spec_hash' must be a non-empty string")
             expected_spec_hash = raw_spec_hash.strip()
+        if (
+            "resolve_unselected_with_note" in parsed
+            and parsed["resolve_unselected_with_note"] is not None
+        ):
+            raw_flag = parsed["resolve_unselected_with_note"]
+            if not isinstance(raw_flag, bool):
+                raise ValueError("Ruling 'resolve_unselected_with_note' must be a boolean")
+            resolve_unselected_with_note = raw_flag
         if "rulings" in parsed and parsed["rulings"] is not None:
             raw_rulings = parsed["rulings"]
             if not isinstance(raw_rulings, dict):
@@ -1211,9 +1293,10 @@ def _parse_ruling_payload(
                     if raw_oid is not None and not isinstance(raw_oid, str):
                         raise ValueError(f"Ruling option_id for '{key}' must be a string or null")
                     oid = raw_oid.strip() or None if isinstance(raw_oid, str) else None
-                    fork_rulings[key] = (oid, raw_ans.strip())
+                    parsed_oid, parsed_ans = _extract_custom_ruling(raw_ans)
+                    fork_rulings[key] = (oid or parsed_oid, parsed_ans)
                 elif isinstance(item, str) and item.strip():
-                    fork_rulings[key] = (None, item.strip())
+                    fork_rulings[key] = _extract_custom_ruling(item)
                 else:
                     raise ValueError(f"Ruling value for '{key}' must be a non-empty string")
         if "conflict_id" in parsed or "override" in parsed:
@@ -1266,6 +1349,7 @@ def _parse_ruling_payload(
         extra_note,
         expected_round_index,
         expected_spec_hash,
+        resolve_unselected_with_note,
     )
 
 
@@ -1289,6 +1373,7 @@ def validate_four_agent_ruling_request(
         extra_note,
         expected_round_index,
         expected_spec_hash,
+        resolve_unselected_with_note,
     ) = _parse_ruling_payload(
         target_id=target_id,
         message=message,
@@ -1397,6 +1482,9 @@ def validate_four_agent_ruling_request(
         historical_ruling_lines=historical_ruling_lines,
         ruling_lines=ruling_lines,
         overridden_conflict_ids=frozenset(overridden_ids),
+        ruled_decision_ids=frozenset(fork_rulings.keys()),
+        extra_note=extra_note,
+        resolve_unselected_with_note=resolve_unselected_with_note,
     )
 
 
@@ -1436,6 +1524,7 @@ def apply_four_agent_human_ruling(
         message=message,
     )
     latest = plan_ruling.latest_round
+    next_round_index = latest.round_index + 1
     updated_decisions = plan_ruling.updated_decisions
     updated_conflicts = plan_ruling.updated_conflicts
 
@@ -1444,7 +1533,7 @@ def apply_four_agent_human_ruling(
     turn_id = new_id("fa_rul")
     started_at = _now_iso()
     t0 = time.monotonic()
-    actor = f"align:captain:ruling:r{latest.round_index}_{len(session.agent_runs)}"
+    actor = f"align:captain:ruling:r{next_round_index}_{len(session.agent_runs)}"
 
     store.append_event(
         run_id=run_id,
@@ -1453,7 +1542,7 @@ def apply_four_agent_human_ruling(
         actor="align:captain",
         payload={
             "stage": "align_deliberation",
-            "round_index": latest.round_index,
+            "round_index": next_round_index,
             "trigger": "human_ruling",
             "mode": "four_agent",
         },
@@ -1469,7 +1558,7 @@ def apply_four_agent_human_ruling(
             actor=actor,
             payload={
                 "stage": "align_deliberation",
-                "round_index": latest.round_index,
+                "round_index": next_round_index,
                 "turn_id": turn_id,
                 "phase": "synthesize",
                 "role": "captain",
@@ -1484,6 +1573,20 @@ def apply_four_agent_human_ruling(
             + "\n".join(plan_ruling.historical_ruling_lines)
             + "\n\n"
             if plan_ruling.historical_ruling_lines
+            else ""
+        )
+        unselected_forks = [
+            fork
+            for fork in updated_decisions
+            if fork.decision_id not in plan_ruling.ruled_decision_ids
+            and not (fork.chosen_answer or "").strip()
+        ]
+        unselected_block = (
+            "=== PRIOR PENDING DECISIONS NOT EXPLICITLY CLICKED ===\n"
+            + "\n".join(f"- [{fork.decision_id}] {fork.topic}" for fork in unselected_forks)
+            + "\nFor each item above that the human's note already resolves or makes obsolete, "
+            "emit a matching entry in `resolved_decisions` so it is cleared from pending forks.\n\n"
+            if unselected_forks and plan_ruling.extra_note
             else ""
         )
         override_merge_note = (
@@ -1501,7 +1604,9 @@ def apply_four_agent_human_ruling(
             f"{historical_block}"
             "=== AUTHORITATIVE HUMAN RULINGS & OVERRIDES (CURRENT ROUND) ===\n"
             + "\n".join(plan_ruling.ruling_lines)
-            + "\n\nApply EVERY human ruling above verbatim into `spec` without dropping any "
+            + "\n\n"
+            f"{unselected_block}"
+            "Apply EVERY human ruling above verbatim into `spec` without dropping any "
             f"historical locked decision. Preserve `spec_id` as '{spec.spec_id}', keep 4-7 "
             "focused MVP requirements with concise testable `ears_criteria`, and set "
             "`spec.open_ambiguities: []` and `spec.minority_notes: []`.\n"
@@ -1528,7 +1633,7 @@ def apply_four_agent_human_ruling(
             return candidate
 
         trace_path = (
-            trace_dir / run_id / f"four-agent-r{latest.round_index}-ruling-{turn_id}.jsonl"
+            trace_dir / run_id / f"four-agent-r{next_round_index}-ruling-{turn_id}.jsonl"
             if trace_dir is not None
             else None
         )
@@ -1564,7 +1669,7 @@ def apply_four_agent_human_ruling(
                 actor=actor,
                 payload={
                     "stage": "align_deliberation",
-                    "round_index": latest.round_index,
+                    "round_index": next_round_index,
                     "turn_id": turn_id,
                     "phase": "synthesize",
                     "role": "captain",
@@ -1601,7 +1706,7 @@ def apply_four_agent_human_ruling(
             actor=actor,
             payload={
                 "stage": "align_deliberation",
-                "round_index": latest.round_index,
+                "round_index": next_round_index,
                 **metric.model_dump(mode="json"),
             },
         )
@@ -1629,18 +1734,6 @@ def apply_four_agent_human_ruling(
                 "GoalSpec human ruling failed validation: " + "; ".join(exhausted_violations)
             )
 
-        merged_ambiguities = _merge_ambiguities(spec.open_ambiguities, updated_decisions)
-        next_version = spec.version + 1
-        final_spec = ruling_out.spec.model_copy(
-            update={
-                "spec_id": spec.spec_id,
-                "version": next_version,
-                "status": SpecStatus.AWAITING_HUMAN,
-                "open_ambiguities": merged_ambiguities,
-                "minority_notes": [],
-            }
-        )
-
         merged_by_id = {
             item.conflict_id.strip(): item
             for item in ruling_out.merged_conflicts
@@ -1663,18 +1756,150 @@ def apply_four_agent_human_ruling(
             else:
                 final_conflicts.append(cf)
 
-        updated_round = latest.model_copy(
+        captain_resolved_decisions = {
+            item.decision_id.strip(): item
+            for item in ruling_out.resolved_decisions
+            if item.decision_id.strip()
+        }
+        existing_rc_ids: set[str] = {
+            cf.conflict_id
+            for prior in session.rounds
+            for cf in prior.resolved_conflicts
+        }
+        existing_rc_ids.update(cf.conflict_id for cf in final_conflicts)
+        all_historical_hd_ids: set[str] = {
+            fork.decision_id
+            for prior in session.rounds
+            for fork in prior.pending_decisions
+        }
+        all_historical_hd_ids.update(fork.decision_id for fork in updated_decisions)
+
+        newly_resolved_from_forks: list[ResolvedConflict] = []
+        remaining_pending: list[HumanDecisionFork] = []
+        archived_decisions: list[HumanDecisionFork] = []
+        for fork in updated_decisions:
+            explicit_ans = (fork.chosen_answer or "").strip()
+            captain_res = captain_resolved_decisions.get(fork.decision_id)
+            if fork.decision_id in plan_ruling.ruled_decision_ids or explicit_ans:
+                resolution_text = explicit_ans or (
+                    captain_res.resolution.strip() if captain_res is not None else ""
+                )
+                rationale_text = (
+                    captain_res.rationale.strip()
+                    if captain_res is not None and captain_res.rationale.strip()
+                    else f"人工拍板（原分歧 {fork.decision_id}）"
+                )
+                newly_resolved_from_forks.append(
+                    ResolvedConflict(
+                        conflict_id="RC-NEW",
+                        topic=fork.topic,
+                        parties=list(fork.parties),
+                        resolution=resolution_text or "已按人工拍板落实",
+                        rationale=rationale_text,
+                        overridden_by_human=True,
+                    )
+                )
+                archived_decisions.append(fork)
+            elif captain_res is not None:
+                res_text = (
+                    captain_res.resolution.strip()
+                    or plan_ruling.extra_note
+                    or "已由人工修订消解"
+                )
+                rat_text = (
+                    captain_res.rationale.strip()
+                    or f"人工补充指示已消解原分歧 {fork.decision_id}"
+                )
+                newly_resolved_from_forks.append(
+                    ResolvedConflict(
+                        conflict_id="RC-NEW",
+                        topic=fork.topic,
+                        parties=list(fork.parties),
+                        resolution=res_text,
+                        rationale=rat_text,
+                        overridden_by_human=True,
+                    )
+                )
+                archived_decisions.append(
+                    fork.model_copy(
+                        update={"chosen_option_id": "custom", "chosen_answer": res_text}
+                    )
+                )
+            elif plan_ruling.extra_note and (
+                plan_ruling.resolve_unselected_with_note
+                or _note_addresses_fork(plan_ruling.extra_note, fork)
+            ):
+                note_text = plan_ruling.extra_note
+                newly_resolved_from_forks.append(
+                    ResolvedConflict(
+                        conflict_id="RC-NEW",
+                        topic=fork.topic,
+                        parties=list(fork.parties),
+                        resolution=note_text,
+                        rationale=f"人工补充裁决覆盖（原分歧 {fork.decision_id}）",
+                        overridden_by_human=True,
+                    )
+                )
+                archived_decisions.append(
+                    fork.model_copy(
+                        update={"chosen_option_id": "custom", "chosen_answer": note_text}
+                    )
+                )
+            else:
+                remaining_pending.append(fork)
+                archived_decisions.append(fork)
+
+        if newly_resolved_from_forks:
+            norm_newly_resolved = _normalize_resolved_conflicts(
+                newly_resolved_from_forks,
+                existing_ids=existing_rc_ids,
+            )
+            final_conflicts.extend(norm_newly_resolved)
+
+        normalized_new_forks = _normalize_decision_forks(
+            ruling_out.new_pending_decisions,
+            locked_ids=all_historical_hd_ids,
+        )
+        next_pending_decisions = [*remaining_pending, *normalized_new_forks]
+
+        merged_ambiguities = _merge_ambiguities(spec.open_ambiguities, next_pending_decisions)
+        next_version = spec.version + 1
+        final_spec = ruling_out.spec.model_copy(
             update={
-                "executive_summary": ruling_out.executive_summary,
-                "resolved_conflicts": final_conflicts,
-                "pending_decisions": updated_decisions,
-                "spec_version": final_spec.version,
+                "spec_id": spec.spec_id,
+                "version": next_version,
+                "status": SpecStatus.AWAITING_HUMAN,
+                "open_ambiguities": merged_ambiguities,
+                "minority_notes": [],
             }
+        )
+
+        archived_latest = latest.model_copy(
+            update={
+                "pending_decisions": archived_decisions,
+            }
+        )
+        next_round = FourAgentRound(
+            round_index=next_round_index,
+            trigger="human_followup",
+            user_followup=(
+                plan_ruling.extra_note
+                or "; ".join(plan_ruling.ruling_lines)[:400]
+            ),
+            shared_prefix_chars=latest.shared_prefix_chars,
+            plan=latest.plan,
+            reports=[],
+            debate_messages=[],
+            executive_summary=ruling_out.executive_summary,
+            resolved_conflicts=final_conflicts,
+            pending_decisions=next_pending_decisions,
+            adopted_insights=list(latest.adopted_insights),
+            spec_version=final_spec.version,
         )
         updated_session = session.model_copy(
             update={
                 "active_phase": "ready",
-                "rounds": [*session.rounds[:-1], updated_round],
+                "rounds": [*session.rounds[:-1], archived_latest, next_round],
                 "agent_runs": [*session.agent_runs, metric],
             }
         )
@@ -1708,12 +1933,13 @@ def apply_four_agent_human_ruling(
                     "deliberation.round_completed",
                     {
                         "stage": "align_deliberation",
-                        "round_index": latest.round_index,
+                        "round_index": next_round_index,
                         "trigger": "human_ruling",
                         "mode": "four_agent",
                         "spec_version": final_spec.version,
-                        "debate_message_count": len(updated_round.debate_messages),
-                        "resolved_conflict_count": len(updated_conflicts),
+                        "debate_message_count": len(next_round.debate_messages),
+                        "pending_decision_count": len(next_pending_decisions),
+                        "resolved_conflict_count": len(final_conflicts),
                     },
                 ),
             ],
@@ -1747,7 +1973,7 @@ def apply_four_agent_human_ruling(
                     actor="align:captain",
                     payload={
                         "stage": "align_deliberation",
-                        "round_index": latest.round_index,
+                        "round_index": next_round_index,
                         "trigger": "human_ruling",
                         "mode": "four_agent",
                         "error": str(exc)[:240],

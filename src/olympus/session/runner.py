@@ -2724,11 +2724,15 @@ class SessionRunner:
         ):
             return "fenced", None
 
-        clean_forks = {
-            str(k).strip(): str(v).strip()
-            for k, v in (fork_rulings or {}).items()
-            if str(k).strip() and str(v).strip()
-        }
+        clean_forks: dict[str, str] = {}
+        for k, v in (fork_rulings or {}).items():
+            ck = str(k).strip()
+            cv = str(v).strip()
+            if not ck or not cv:
+                continue
+            if cv.lower().startswith("custom:") and not cv[7:].strip():
+                continue
+            clean_forks[ck] = cv
         raw_msg = ruling_message.strip()
         clean_msg = "" if raw_msg.lower() == "approve" else raw_msg
 
@@ -2736,6 +2740,8 @@ class SessionRunner:
             return "fenced", None
 
         gate_node = str(snapshot.get("node") or "gate_spec")
+        initial_spec: GoalSpec | None = snap.get("spec")
+        initial_spec_hash = initial_spec.content_hash if initial_spec is not None else ""
 
         if clean_forks or clean_msg:
             definition = self._workflow_for_run(run_id, snap)
@@ -2773,17 +2779,29 @@ class SessionRunner:
                 formatted_rulings: dict[str, Any] = {}
                 for did, val in clean_forks.items():
                     known_opts = fork_option_labels.get(did, {})
-                    if val in known_opts:
+                    if val.lower().startswith("custom:"):
+                        custom_text = val[7:].strip()
+                        if custom_text:
+                            formatted_rulings[did] = {
+                                "option_id": "custom",
+                                "answer": custom_text,
+                            }
+                    elif val in known_opts:
                         formatted_rulings[did] = {
                             "option_id": val,
                             "answer": known_opts[val],
                         }
                     else:
-                        formatted_rulings[did] = val
+                        formatted_rulings[did] = {
+                            "option_id": "custom",
+                            "answer": val,
+                        }
                 ruling_obj["rulings"] = formatted_rulings
             if clean_msg:
                 ruling_obj["note"] = clean_msg
                 ruling_obj["user_followup"] = clean_msg
+                if effective_action in ("handoff_hermes", "promote_design"):
+                    ruling_obj["resolve_unselected_with_note"] = True
             try:
                 stage.handle_four_agent_ask_and_repair(
                     run_id=run_id,
@@ -2818,15 +2836,46 @@ class SessionRunner:
             )
             return "applied", envelope
 
-        if effective_action == "handoff_hermes":
-            envelope = self.reply(run_id=run_id, message="approve")
-            return "applied", envelope
-
-        # effective_action == "promote_design"
         latest_snap = self.store.get_run(run_id)
         latest_spec: GoalSpec | None = latest_snap.get("spec")
         if latest_spec is None:
             return "fenced", None
+
+        remaining_blockers = list(latest_spec.unresolved_blockers())
+        if remaining_blockers:
+            if not initial_spec_hash or latest_spec.content_hash == initial_spec_hash:
+                blocker_ids = ", ".join(
+                    b.removeprefix("ambiguity:") for b in remaining_blockers
+                )
+                raise ValueError(
+                    f"仍有未裁决的阻断分歧（{blocker_ids}），请先为每个阻断分歧选择方案、"
+                    "填写自定义决定，或在底部补充明确裁决后再确认。"
+                    f" (unresolved blockers: {', '.join(remaining_blockers)})"
+                )
+            envelope = self._emit_pause(
+                run_id,
+                PauseKind.APPROVAL,
+                node=gate_node,
+                gate="spec",
+                reason="GoalSpec updated with new pending decisions; awaiting user ruling.",
+            )
+            return "applied", envelope
+
+        if effective_action == "handoff_hermes":
+            envelope = self.reply(run_id=run_id, message="approve")
+            if (
+                envelope.status == SessionStatus.NEEDS_INPUT
+                and envelope.unresolved_blockers
+                and (not initial_spec_hash or latest_spec.content_hash == initial_spec_hash)
+            ):
+                raise ValueError(
+                    envelope.message
+                    or f"Cannot confirm spec with unresolved blockers: "
+                    f"{', '.join(envelope.unresolved_blockers)}"
+                )
+            return "applied", envelope
+
+        # effective_action == "promote_design"
         try:
             self._approve_gate(
                 run_id,
@@ -2836,6 +2885,8 @@ class SessionRunner:
         except ConcurrencyConflictError:
             return "fenced", None
         except ValueError as exc:
+            if not initial_spec_hash or latest_spec.content_hash == initial_spec_hash:
+                raise
             envelope = self._emit_pause(
                 run_id,
                 PauseKind.APPROVAL,
@@ -3149,10 +3200,22 @@ def _build_pause_snapshot_dict(
         ]
         recommended_id = "handoff_hermes" if can_handoff else "revise_only"
         goal_excerpt = preview.goal_summary.strip()[:180]
+        is_revised_round = preview.round_index > 0 or preview.spec_version > 1
         if preview.decision_forks:
+            if is_revised_round:
+                four_agent_summary = (
+                    f"已按你的意见更新验货单（v{preview.spec_version}，待裁决分歧 "
+                    f"{len(preview.decision_forks)} 项），请审阅并确认下一步：{goal_excerpt}"
+                )
+            else:
+                four_agent_summary = (
+                    f"四体需求对齐已完成（待裁决分歧 {len(preview.decision_forks)} 项），"
+                    f"请审阅验货单并选择下一步：{goal_excerpt}"
+                )
+        elif is_revised_round:
             four_agent_summary = (
-                f"四体需求对齐已完成（待裁决分歧 {len(preview.decision_forks)} 项），"
-                f"请审阅验货单并选择下一步：{goal_excerpt}"
+                f"已按你的意见更新验货单（v{preview.spec_version}，当前无未决分歧），"
+                f"确认即可开工：{goal_excerpt}"
             )
         else:
             four_agent_summary = (

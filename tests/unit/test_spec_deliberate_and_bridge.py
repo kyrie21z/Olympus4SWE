@@ -471,7 +471,8 @@ def test_build_four_agent_spec_preview_multi_round_and_blocked_handoff() -> None
     assert preview.resolved_conflict_count == 2
     assert len(preview.resolved_conflict_summaries) == 2
     assert "Retry cap" in preview.resolved_conflict_summaries[0]
-    assert len(preview.decision_forks) == 2
+    assert len(preview.decision_forks) == 1
+    assert [f.decision_id for f in preview.decision_forks] == ["HD-1"]
 
     fork1 = preview.decision_forks[0]
     assert fork1.decision_id == "HD-1"

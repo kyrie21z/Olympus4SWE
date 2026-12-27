@@ -259,6 +259,10 @@ def build_four_agent_spec_preview(
             if summary:
                 resolved_conflict_summaries.append(summary)
         for fork in latest_round.pending_decisions:
+            if fork.chosen_option_id is not None or (
+                fork.chosen_answer is not None and fork.chosen_answer.strip()
+            ):
+                continue
             decision_forks.append(
                 FourAgentForkPreview(
                     decision_id=fork.decision_id,

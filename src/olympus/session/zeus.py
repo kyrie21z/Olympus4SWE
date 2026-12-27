@@ -187,8 +187,75 @@ _DELEGATION_STATUS_PRECEDENCE: tuple[DelegationStatus, ...] = (
 )
 
 _ACTIVE_RAW_RUN_STATUSES: frozenset[str] = frozenset(
-    {"queued", "aligning", "designing", "planning", "running"}
+    {
+        "queued",
+        "aligning",
+        "designing",
+        "planning",
+        "running",
+        "executing",
+        "verifying",
+        "repairing",
+    }
 )
+
+
+def _build_in_flight_ruling_summary(
+    packet: EscalationPacket,
+    *,
+    post_approve_action: PostApproveAction | None,
+    selected_option_id: str | None,
+    approve_gate: bool | None,
+) -> str:
+    """Return a concise human-readable progress summary immediately after a user ruling."""
+    if packet.pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND:
+        effective_action: PostApproveAction
+        if post_approve_action in ("handoff_hermes", "promote_design", "revise_only"):
+            effective_action = post_approve_action
+        elif selected_option_id in ("handoff_hermes", "promote_design", "revise_only"):
+            effective_action = cast(PostApproveAction, selected_option_id)
+        elif approve_gate is True:
+            effective_action = "handoff_hermes"
+        else:
+            effective_action = "revise_only"
+        if effective_action == "revise_only":
+            base_round = (
+                packet.spec_preview.round_index
+                if packet.spec_preview is not None
+                else packet.round_index
+            )
+            return f"已收到修改意见，正在推进第 {base_round + 2} 轮需求对齐"
+        if effective_action == "handoff_hermes":
+            return "已冻结验货单，Hermes 正在编排实现"
+        return "已确认验货单，正在推进 Stage 2 架构设计与任务拆解"
+    return "已收到人工裁决，正在恢复后台执行"
+
+
+def _build_active_run_progress_summary(runs: Sequence[Mapping[str, Any]]) -> str | None:
+    """Build a concise progress summary when a delegation's underlying run flips back to running."""
+    phase_labels = {
+        "decompose": "拆解议题",
+        "investigate": "调研分析",
+        "debate": "同伴辩论",
+        "synthesize": "队长综合修订",
+    }
+    for run_entry in reversed(runs):
+        progress = run_entry.get("four_agent_progress")
+        if isinstance(progress, Mapping):
+            active_phase = str(progress.get("active_phase") or "")
+            if active_phase and active_phase != "ready":
+                raw_round = progress.get("round_index")
+                round_num = int(raw_round) + 1 if isinstance(raw_round, int) else 1
+                phase_zh = phase_labels.get(active_phase, active_phase)
+                return f"正在推进第 {round_num} 轮需求对齐（{phase_zh}）"
+        status_str = str(run_entry.get("status") or "").lower()
+        if status_str == "aligning":
+            return "正在重新对齐需求并更新验货单"
+        if status_str in ("designing", "planning"):
+            return "正在推进架构设计与任务拆解"
+        if status_str in ("running", "executing", "verifying", "repairing"):
+            return "Hermes 正在编排执行并验证交付"
+    return None
 
 _ZEUS_SYSTEM_PROMPT = (
     "You are Olympus Zeus (Global Chief of Staff), the user's fast, direct second self "
@@ -4522,6 +4589,7 @@ class ZeusService:
         post_approve_action: PostApproveAction | None = None,
         persist_profile_rule: str | None = None,
         apply_suggested_rule: bool = False,
+        on_state_changed: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Apply a User ruling to an awaiting_user escalation and optionally update profile.md."""
         req_id = (ruling_request_id or "").strip() or new_id("ureq")
@@ -4656,6 +4724,30 @@ class ZeusService:
                 ),
             }
         else:
+            prev_delegation_status: DelegationStatus | None = None
+            prev_delegation_summary: str | None = None
+            marked_running = False
+            if recorded.delegation_id:
+                with contextlib.suppress(Exception):
+                    cur_del = self.store.get_delegation(recorded.delegation_id)
+                    if cur_del.status not in ("completed", "cancelled"):
+                        prev_delegation_status = cur_del.status
+                        prev_delegation_summary = cur_del.summary
+                        in_flight_summary = _build_in_flight_ruling_summary(
+                            recorded,
+                            post_approve_action=post_approve_action,
+                            selected_option_id=selected_option_id,
+                            approve_gate=approve_gate,
+                        )
+                        self.store.update_delegation(
+                            recorded.delegation_id,
+                            status="running",
+                            summary=in_flight_summary,
+                        )
+                        marked_running = True
+            if on_state_changed is not None:
+                with contextlib.suppress(Exception):
+                    on_state_changed()
             try:
                 res = self._push_ruling_downward(
                     packet=recorded,
@@ -4673,7 +4765,20 @@ class ZeusService:
                             "failed_ruling_request_id": req_id,
                         },
                     )
+                if marked_running and prev_delegation_status is not None:
+                    with contextlib.suppress(Exception):
+                        self.store.update_delegation(
+                            recorded.delegation_id,
+                            status=prev_delegation_status,
+                            summary=prev_delegation_summary or "",
+                        )
+                if on_state_changed is not None:
+                    with contextlib.suppress(Exception):
+                        on_state_changed()
                 raise
+            if on_state_changed is not None:
+                with contextlib.suppress(Exception):
+                    on_state_changed()
         rule_text = (persist_profile_rule or "").strip()
         if not rule_text and apply_suggested_rule and recorded.profile_rule_suggestion:
             rule_text = recorded.profile_rule_suggestion.strip()
@@ -5424,14 +5529,26 @@ class ZeusService:
                     effective_statuses,
                     fallback=delegation.status,
                 )
-                if new_status != delegation.status:
+                live_summary = (
+                    _build_active_run_progress_summary(runs)
+                    if new_status == "running"
+                    else None
+                )
+                should_update_summary = (
+                    live_summary is not None and live_summary != delegation.summary
+                )
+                if new_status != delegation.status or should_update_summary:
                     if not self.store.read_only:
                         delegation = self.store.update_delegation(
                             delegation.delegation_id,
                             status=new_status,
+                            summary=live_summary if should_update_summary else None,
                         )
                     else:
-                        delegation = delegation.model_copy(update={"status": new_status})
+                        updates: dict[str, Any] = {"status": new_status}
+                        if should_update_summary and live_summary is not None:
+                            updates["summary"] = live_summary
+                        delegation = delegation.model_copy(update=updates)
 
             if (
                 not self.store.read_only
@@ -5465,6 +5582,10 @@ class ZeusService:
                             ruling_payload_patch={"superseded_reason": "run_completed"},
                         )
                 tracked_keys = {(esc.run_id, esc.artifact_hash) for esc in existing_tracked}
+                max_tracked_round = max(
+                    (esc.round_index for esc in existing_tracked),
+                    default=-1,
+                )
                 for run_id in delegation.dispatched_run_ids:
                     snap = extract_run_pause_snapshot_readonly(db_path, run_id)
                     if snap is None:
@@ -5476,12 +5597,21 @@ class ZeusService:
                             provider=self.provider if allow_llm_summary else None,
                             snapshot=snap,
                         )
+                        preview_obj = enriched_snap.get("spec_preview")
+                        preview_round = (
+                            int(preview_obj["round_index"])
+                            if isinstance(preview_obj, Mapping)
+                            and isinstance(preview_obj.get("round_index"), int)
+                            else 0
+                        )
+                        next_esc_round = max(preview_round, max_tracked_round + 1, 0)
                         self._materialize_escalation_packet(
                             delegation=delegation,
                             zeus_thread_id=delegation.zeus_thread_id,
                             draft=enriched_snap,
-                            round_index=0,
+                            round_index=next_esc_round,
                         )
+                        max_tracked_round = max(max_tracked_round, next_esc_round)
                         tracked_keys.add(key)
 
         open_escalations = self.store.list_escalations(

@@ -507,17 +507,19 @@ def test_headless_ask_and_repair_routes_ruling_override_and_round_two(tmp_path: 
     assert any("分页" in item for item in ruled_spec.constraints)
     s_after = stage.load_deliberation_summary(rid)
     assert s_after is not None and s_after.four_agent is not None
-    assert len(s_after.four_agent.rounds) == 1
+    assert len(s_after.four_agent.rounds) == 2
     assert s_after.four_agent.rounds[0].pending_decisions[0].chosen_option_id == "opt-b"
+    assert s_after.four_agent.rounds[-1].round_index == 1
+    assert s_after.four_agent.rounds[-1].pending_decisions == []
 
-    # 2. One-click human override on CF-1
+    # 2. One-click human override on CF-1 (against latest round_index=1)
     vetoed_spec = stage.handle_four_agent_ask_and_repair(
         run_id=rid,
         raw_goal="做一个小红书",
         target_id="CF-1",
         message=json.dumps(
             {
-                "round_index": 0,
+                "round_index": 1,
                 "spec_hash": ruled_spec.content_hash,
                 "conflict_id": "CF-1",
                 "override": "首版保留收藏按钮与我的收藏列表页",
@@ -528,9 +530,10 @@ def test_headless_ask_and_repair_routes_ruling_override_and_round_two(tmp_path: 
     assert any("保留收藏" in item for item in vetoed_spec.constraints)
     s_veto = stage.load_deliberation_summary(rid)
     assert s_veto is not None and s_veto.four_agent is not None
-    assert s_veto.four_agent.rounds[0].resolved_conflicts[0].overridden_by_human is True
+    assert s_veto.four_agent.rounds[-1].round_index == 2
+    assert s_veto.four_agent.rounds[-1].resolved_conflicts[0].overridden_by_human is True
 
-    # 3. Open-ended follow-up triggers Round 2
+    # 3. Open-ended follow-up triggers next full four-agent round
     r2_spec = stage.handle_four_agent_ask_and_repair(
         run_id=rid,
         raw_goal="做一个小红书",
@@ -541,8 +544,8 @@ def test_headless_ask_and_repair_routes_ruling_override_and_round_two(tmp_path: 
     assert r2_spec.version > vetoed_spec.version
     s_r2 = stage.load_deliberation_summary(rid)
     assert s_r2 is not None and s_r2.four_agent is not None
-    assert len(s_r2.four_agent.rounds) == 2
-    assert s_r2.four_agent.rounds[1].trigger == "human_followup"
+    assert len(s_r2.four_agent.rounds) == 4
+    assert s_r2.four_agent.rounds[-1].trigger == "human_followup"
 
 
 def test_four_agent_rejects_stale_write_on_concurrent_pause(tmp_path: Path) -> None:
@@ -857,11 +860,13 @@ def test_four_agent_round_two_monotonic_ids_and_preserves_round_one_rulings(
     )
     summary = stage.load_deliberation_summary(rid)
     assert summary is not None and summary.four_agent is not None
-    assert len(summary.four_agent.rounds) == 2
-    assert summary.four_agent.rounds[1].pending_decisions[0].decision_id == "HD-2"
-    assert summary.four_agent.rounds[1].resolved_conflicts[0].conflict_id == "RC-2"
+    assert len(summary.four_agent.rounds) == 4
+    latest_r = summary.four_agent.rounds[-1]
+    assert latest_r.round_index == 3
+    assert latest_r.pending_decisions[0].decision_id == "HD-2"
+    assert latest_r.resolved_conflicts[0].conflict_id in ("RC-2", "RC-3")
 
-    # Submitting stale HD-1 against Round 2 must fail cleanly
+    # Submitting stale HD-1 against latest round must fail cleanly
     with pytest.raises(ValueError, match="Unknown or stale ruling target ID"):
         stage.apply_four_agent_ruling(
             run_id=rid,
@@ -870,14 +875,14 @@ def test_four_agent_round_two_monotonic_ids_and_preserves_round_one_rulings(
             message=json.dumps({"rulings": {"HD-1": {"answer": "过期"}}}, ensure_ascii=False),
         )
 
-    # Fast ruling on Round 2 HD-2 must retain Round 1 HD-1 ruling & CF-1 override in Captain prompt
+    # Fast ruling on Round HD-2 must retain Round 1 HD-1 ruling & CF-1 override in Captain prompt
     stage.apply_four_agent_ruling(
         run_id=rid,
         raw_goal="做一个小红书",
         target_id="human_rulings",
         message=json.dumps(
             {
-                "round_index": 1,
+                "round_index": latest_r.round_index,
                 "spec_hash": r2_spec.content_hash,
                 "rulings": {"HD-2": {"option_id": "opt-a", "answer": "热榜按近7天点赞数排序"}},
             },
@@ -1215,7 +1220,8 @@ def test_four_agent_conflict_override_merges_into_resolution_instead_of_overwrit
     )
     summary_merged = stage.load_deliberation_summary(rid)
     assert summary_merged is not None and summary_merged.four_agent is not None
-    rc1, rc2 = summary_merged.four_agent.rounds[0].resolved_conflicts
+    assert summary_merged.four_agent.rounds[-1].round_index == 1
+    rc1, rc2 = summary_merged.four_agent.rounds[-1].resolved_conflicts
     assert rc1.overridden_by_human is True
     assert "两位小数" in rc1.resolution and "1亿元" in rc1.resolution
     assert "幂等键按用户与类型隔离" in rc1.resolution
@@ -1232,7 +1238,7 @@ def test_four_agent_conflict_override_merges_into_resolution_instead_of_overwrit
         target_id="RC-2",
         message=json.dumps(
             {
-                "round_index": 0,
+                "round_index": 1,
                 "spec_hash": s2.content_hash,
                 "conflict_id": "RC-2",
                 "override": "同时记录审计日志",
@@ -1242,7 +1248,8 @@ def test_four_agent_conflict_override_merges_into_resolution_instead_of_overwrit
     )
     summary_fb = stage.load_deliberation_summary(rid)
     assert summary_fb is not None and summary_fb.four_agent is not None
-    rc2_after = summary_fb.four_agent.rounds[0].resolved_conflicts[1]
+    assert summary_fb.four_agent.rounds[-1].round_index == 2
+    rc2_after = summary_fb.four_agent.rounds[-1].resolved_conflicts[1]
     assert rc2_after.overridden_by_human is True
     assert "余额不足前置返回400且不写入分录" in rc2_after.resolution
     assert "同时记录审计日志" in rc2_after.resolution
@@ -1297,7 +1304,8 @@ def test_four_agent_whitespace_merged_conflict_falls_back_cleanly(tmp_path: Path
 
     reloaded = stage.load_deliberation_summary(rid)
     assert reloaded is not None and reloaded.four_agent is not None
-    cf1 = reloaded.four_agent.rounds[0].resolved_conflicts[0]
+    assert reloaded.four_agent.rounds[-1].round_index == 1
+    cf1 = reloaded.four_agent.rounds[-1].resolved_conflicts[0]
     assert cf1.overridden_by_human is True
     assert cf1.resolution.strip() != ""
     assert "首版保留收藏夹并支持查看我的收藏" in cf1.resolution
@@ -1452,3 +1460,246 @@ def test_align_without_critique_strips_phantom_minority_notes_before_critic(
     )
     assert spec.minority_notes == []
     assert spec.unresolved_blockers() == ["ambiguity:AMB-1"]
+
+
+def test_four_agent_ruling_advances_round_clears_ruled_and_note_resolved_forks(
+    tmp_path: Path,
+) -> None:
+    """Reproduces blacknote-v2 P0-1: 3 Round-0 forks -> 2 clicked + 1 note -> Round 1 0 forks."""
+    from olympus.core.four_agent_bridge import build_four_agent_spec_preview
+
+    store = RunStore(tmp_path / "olympus.db")
+    rid = store.create_run(title="blacknote-v2 需求对齐", workflow_name="spec_deliberate")
+    base = _four_agent_responder(with_pending_decision=True)
+
+    def blacknote_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "Step 4 (Final Synthesis)" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["pending_decisions"] = [
+                {
+                    "decision_id": "HD-1",
+                    "topic": "标签体系设计",
+                    "why_human_must_decide": "影响笔记组织方式",
+                    "parties": ["researcher", "logician"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_hybrid_tags",
+                            "label": "预设频道 + 自由标签",
+                            "summary": "兼顾结构与灵活",
+                            "supported_by": ["researcher"],
+                            "recommended": True,
+                        },
+                        {
+                            "option_id": "opt_free_tags",
+                            "label": "纯自由标签",
+                            "summary": "极简",
+                            "supported_by": ["contrarian"],
+                            "recommended": False,
+                        },
+                    ],
+                },
+                {
+                    "decision_id": "HD-2",
+                    "topic": "首页排序策略",
+                    "why_human_must_decide": "决定内容分发逻辑",
+                    "parties": ["logician", "contrarian"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_latest_and_hot",
+                            "label": "支持最新与热榜切换",
+                            "summary": "兼顾时效与热度",
+                            "supported_by": ["logician"],
+                            "recommended": True,
+                        },
+                        {
+                            "option_id": "opt_latest_only",
+                            "label": "仅按最新时间流",
+                            "summary": "最简单",
+                            "supported_by": ["contrarian"],
+                            "recommended": False,
+                        },
+                    ],
+                },
+                {
+                    "decision_id": "HD-3",
+                    "topic": "无登录社区发布笔记时，是否允许选填简短作者笔名？",
+                    "why_human_must_decide": "决定匿名发布时的署名展示",
+                    "parties": ["researcher", "contrarian"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_allow_pen_name",
+                            "label": "允许选填简短笔名",
+                            "summary": "匿名社区增强归属感",
+                            "supported_by": ["researcher"],
+                            "recommended": True,
+                        },
+                        {
+                            "option_id": "opt_pure_anon",
+                            "label": "完全匿名不填笔名",
+                            "summary": "发帖零门槛",
+                            "supported_by": ["contrarian"],
+                            "recommended": False,
+                        },
+                    ],
+                },
+            ]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        if "applying authoritative HUMAN rulings" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["executive_summary"] = (
+                "已将全部人工拍板与补充指示落实至 GoalSpec v2：取消匿名发布与手动笔名，"
+                "新增轻量账号注册、登录与会话持久化，必须登录后方可发布笔记。"
+            )
+            payload["resolved_decisions"] = [
+                {
+                    "decision_id": "HD-3",
+                    "resolution": "取消匿名发布与手动笔名，改为必须注册登录后方可发布笔记",
+                    "rationale": "用户明确否决无登录发布，原笔名分歧前提已失效",
+                }
+            ]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=blacknote_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个黑白极简学习笔记社区 blacknote-v2")
+    r0_spec = stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个黑白极简学习笔记社区 blacknote-v2", workspace_mode="greenfield"
+    )
+    assert set(r0_spec.unresolved_blockers()) == {
+        "ambiguity:HD-1",
+        "ambiguity:HD-2",
+        "ambiguity:HD-3",
+    }
+
+    r1_spec = stage.handle_four_agent_ask_and_repair(
+        run_id=rid,
+        raw_goal="做一个黑白极简学习笔记社区 blacknote-v2",
+        target_id="human_rulings",
+        message=json.dumps(
+            {
+                "rulings": {
+                    "HD-1": {"option_id": "opt_hybrid_tags", "answer": "预设频道 + 自由标签"},
+                    "HD-2": {"option_id": "opt_latest_and_hot", "answer": "支持最新与热榜切换"},
+                },
+                "note": (
+                    "无登录社区发布笔记时，是否允许选填简短作者笔名？"
+                    "这个肯定不允许啊,就是一定要登录之后才能发布笔记"
+                ),
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    assert r1_spec.version == r0_spec.version + 1
+    assert r1_spec.unresolved_blockers() == []
+    assert all(amb.id != "HD-3" for amb in r1_spec.open_ambiguities)
+
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    assert len(summary.four_agent.rounds) == 2
+    latest = summary.four_agent.rounds[-1]
+    assert latest.round_index == 1
+    assert latest.pending_decisions == []
+    assert any("必须注册登录" in cf.resolution for cf in latest.resolved_conflicts)
+    assert any("预设频道" in cf.resolution for cf in latest.resolved_conflicts)
+
+    preview = build_four_agent_spec_preview(
+        run_id=rid,
+        goal_spec=r1_spec,
+        deliberation_summary=summary,
+    )
+    assert preview.round_index == 1
+    assert preview.spec_version == r1_spec.version
+    assert preview.decision_forks == []
+
+
+def test_four_agent_custom_fork_ruling_and_new_pending_fork_monotonic_id(
+    tmp_path: Path,
+) -> None:
+    """custom:<text> resolves old fork into resolved_conflicts; new forks get monotonic IDs."""
+    store = RunStore(tmp_path / "olympus.db")
+    rid = store.create_run(title="自定义分歧与新增分歧测试", workflow_name="spec_deliberate")
+    base = _four_agent_responder(with_pending_decision=True)
+
+    def custom_and_new_fork_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "applying authoritative HUMAN rulings" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["executive_summary"] = "已落实自定义裁决，并就新增登录方式提出一条新分歧。"
+            payload["new_pending_decisions"] = [
+                {
+                    "decision_id": "HD-1",  # intentionally colliding; engine must renumber to HD-2
+                    "topic": "登录认证方式选择",
+                    "why_human_must_decide": "决定账号系统复杂度",
+                    "parties": ["logician", "contrarian"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_email_pw",
+                            "label": "邮箱 + 密码",
+                            "summary": "经典账号体系",
+                            "supported_by": ["logician"],
+                            "recommended": True,
+                        },
+                        {
+                            "option_id": "opt_magic_link",
+                            "label": "邮箱一次性验证码",
+                            "summary": "免记密码",
+                            "supported_by": ["contrarian"],
+                            "recommended": False,
+                        },
+                    ],
+                }
+            ]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=custom_and_new_fork_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个小红书")
+    stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个小红书", workspace_mode="greenfield"
+    )
+
+    r1_spec = stage.apply_four_agent_ruling(
+        run_id=rid,
+        raw_goal="做一个小红书",
+        target_id="human_rulings",
+        message=json.dumps(
+            {"rulings": {"HD-1": "custom:必须先登录后再加载游标分页信息流"}},
+            ensure_ascii=False,
+        ),
+    )
+
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    assert summary.four_agent.rounds[0].pending_decisions[0].chosen_option_id == "custom"
+    assert (
+        summary.four_agent.rounds[0].pending_decisions[0].chosen_answer
+        == "必须先登录后再加载游标分页信息流"
+    )
+    latest = summary.four_agent.rounds[-1]
+    assert latest.round_index == 1
+    assert [f.decision_id for f in latest.pending_decisions] == ["HD-2"]
+    assert all(f.decision_id != "HD-1" for f in latest.pending_decisions)
+    assert any("游标分页信息流" in cf.resolution for cf in latest.resolved_conflicts)
+    assert r1_spec.unresolved_blockers() == ["ambiguity:HD-2"]

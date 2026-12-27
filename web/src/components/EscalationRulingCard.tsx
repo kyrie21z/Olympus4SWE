@@ -37,7 +37,12 @@ import {
   resolveFourAgentHeadline,
 } from "../lib/escalationDisplay";
 import { isView, type View } from "../lib/labels";
-import { FourAgentSpecPreviewCard } from "./FourAgentSpecPreviewCard";
+import { EscalationLiveProgressStrip } from "./EscalationLiveProgressStrip";
+import {
+  extractCustomForkText,
+  FourAgentSpecPreviewCard,
+  isCustomForkValue,
+} from "./FourAgentSpecPreviewCard";
 import { InlineCodeText } from "./InlineCodeText";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -243,9 +248,12 @@ export function EscalationRulingCard({
   const setProfileRuleText = (next: string) =>
     updateDraft((prev) => ({ ...prev, profileRuleText: next }));
 
+  const cardRef = useRef<HTMLElement | null>(null);
   const requestIdRef = useRef<{ draftKey: string; requestId: string } | null>(null);
   const submittingRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submittingAction, setSubmittingAction] = useState<string | null>(null);
+  const [highlightedForkIds, setHighlightedForkIds] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [fencedNotice, setFencedNotice] = useState(escalation.status === "fenced");
 
@@ -263,6 +271,7 @@ export function EscalationRulingCard({
     if (!isControlled) {
       setInternalDraft(createInitialEscalationDraft(escalation));
     }
+    setHighlightedForkIds([]);
     setError(null);
     requestIdRef.current = null;
   }, [escalation.escalation_id, isControlled]);
@@ -320,14 +329,24 @@ export function EscalationRulingCard({
 
   const initialForkRulings = buildInitialForkRulings(specPreview);
   const changedForkRulings: Record<string, string> = {};
+  let hasIncompleteCustomFork = false;
   for (const [decisionId, optionId] of Object.entries(forkRulings)) {
     const cleanDecisionId = decisionId.trim();
     const cleanOptionId = optionId.trim();
-    if (
-      cleanDecisionId &&
-      cleanOptionId &&
-      initialForkRulings[cleanDecisionId] !== cleanOptionId
-    ) {
+    if (!cleanDecisionId || !cleanOptionId) continue;
+    if (isCustomForkValue(cleanOptionId)) {
+      const customText = extractCustomForkText(cleanOptionId).trim();
+      if (!customText) {
+        hasIncompleteCustomFork = true;
+        continue;
+      }
+      const normalizedCustom = `custom:${customText}`;
+      if (initialForkRulings[cleanDecisionId] !== normalizedCustom) {
+        changedForkRulings[cleanDecisionId] = normalizedCustom;
+      }
+      continue;
+    }
+    if (initialForkRulings[cleanDecisionId] !== cleanOptionId) {
       changedForkRulings[cleanDecisionId] = cleanOptionId;
     }
   }
@@ -337,8 +356,25 @@ export function EscalationRulingCard({
     ? Boolean(trimmedNote) && trimmedNote.toLowerCase() !== "approve"
     : Boolean(trimmedNote);
 
+  const missingBlockingForks = (() => {
+    if (!isFourAgentSpecRuling || !specPreview || hasSubstantiveNote) return [];
+    return (specPreview.decision_forks ?? []).filter((fork) => {
+      if (fork.blocking === false) return false;
+      const chosen = (
+        forkRulings[fork.decision_id] ??
+        fork.chosen_option_id ??
+        ""
+      ).trim();
+      if (!chosen) return true;
+      if (isCustomForkValue(chosen)) {
+        return !extractCustomForkText(chosen).trim();
+      }
+      return false;
+    });
+  })();
+
   const canSubmit = (() => {
-    if (submitting) return false;
+    if (submitting || hasIncompleteCustomFork) return false;
     if (isFourAgentSpecRuling) {
       if (selectedOptionId === "handoff_hermes" || selectedOptionId === "promote_design") {
         return canHandoffToHermes;
@@ -362,11 +398,38 @@ export function EscalationRulingCard({
     const effectiveOption =
       options.find((opt) => opt.option_id === effectiveOptionId) || null;
     if (submitting || submittingRef.current) return;
+    if (hasIncompleteCustomFork) {
+      setError(t("请先填写已选自定义分歧的具体裁决内容，或改选预设选项。"));
+      return;
+    }
     if (isFourAgentSpecRuling) {
       if (
         (effectiveOptionId === "handoff_hermes" || effectiveOptionId === "promote_design") &&
         !canHandoffToHermes
       ) {
+        return;
+      }
+      if (
+        (effectiveOptionId === "handoff_hermes" || effectiveOptionId === "promote_design") &&
+        missingBlockingForks.length > 0
+      ) {
+        const missingIds = missingBlockingForks.map((f) => f.decision_id);
+        setHighlightedForkIds(missingIds);
+        const firstMissing = missingBlockingForks[0]!;
+        const suffix =
+          missingBlockingForks.length > 1
+            ? t("（共 {count} 项阻断分歧未裁决）", { count: missingBlockingForks.length })
+            : "";
+        setError(
+          t("请先为「{topic}」选择方案、填写自定义决定，或在底部补充明确裁决后再确认{suffix}", {
+            topic: firstMissing.topic,
+            suffix,
+          }),
+        );
+        const targetEl = cardRef.current?.querySelector<HTMLElement>(
+          `.four-agent-fork-card[data-decision-id="${CSS.escape(firstMissing.decision_id)}"]`,
+        );
+        targetEl?.scrollIntoView({ behavior: "smooth", block: "center" });
         return;
       }
       if (
@@ -385,8 +448,15 @@ export function EscalationRulingCard({
       if (!allowed) return;
     }
 
+    setHighlightedForkIds([]);
+
     submittingRef.current = true;
     setSubmitting(true);
+    setSubmittingAction(
+      isFourAgentSpecRuling
+        ? toPostApproveAction(effectiveOptionId) ?? effectiveOptionId ?? "revise_only"
+        : effectiveOptionId ?? "resume",
+    );
     setError(null);
     const effectiveMessage = isFourAgentSpecRuling
       ? trimmedNote
@@ -442,6 +512,7 @@ export function EscalationRulingCard({
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
+      setSubmittingAction(null);
     }
   }
 
@@ -580,7 +651,14 @@ export function EscalationRulingCard({
           </div>
         )}
 
-        {error && (
+        {submitting && (
+        <EscalationLiveProgressStrip
+          actionHint={submittingAction}
+          escalation={escalation}
+        />
+      )}
+
+      {error && (
           <p className="esc-error text-xs text-error-foreground" role="alert">
             {error}
           </p>
@@ -673,6 +751,7 @@ export function EscalationRulingCard({
 
   return (
     <section
+      ref={cardRef}
       className={cn(
         "esc-card @container flex min-w-0 flex-col",
         readingMode
@@ -730,9 +809,12 @@ export function EscalationRulingCard({
         <FourAgentSpecPreviewCard
           preview={specPreview}
           forkRulings={forkRulings}
-          onSelectForkOption={(decisionId, optionId) =>
-            setForkRulings((prev) => ({ ...prev, [decisionId]: optionId }))
-          }
+          highlightedDecisionIds={highlightedForkIds}
+          onSelectForkOption={(decisionId, optionId) => {
+            setForkRulings((prev) => ({ ...prev, [decisionId]: optionId }));
+            setHighlightedForkIds((prev) => prev.filter((id) => id !== decisionId));
+            setError(null);
+          }}
           onOpenAriadneDebate={() => onNavigateRun(specPreview.run_id, "design")}
           disabled={submitting}
           defaultExpandedItems={readingMode}
@@ -942,7 +1024,13 @@ export function EscalationRulingCard({
               : t("补充裁决说明或约束条件…")
           }
           aria-label={t("补充说明（可选）")}
-          onChange={(e) => setRulingMessage(e.currentTarget.value)}
+          onChange={(e) => {
+            setRulingMessage(e.currentTarget.value);
+            if (e.currentTarget.value.trim()) {
+              setHighlightedForkIds([]);
+              setError(null);
+            }
+          }}
         />
 
         {saveProfileRule && (
@@ -955,6 +1043,13 @@ export function EscalationRulingCard({
           />
         )}
       </div>
+
+      {submitting && (
+        <EscalationLiveProgressStrip
+          actionHint={submittingAction}
+          escalation={escalation}
+        />
+      )}
 
       {error && (
         <div

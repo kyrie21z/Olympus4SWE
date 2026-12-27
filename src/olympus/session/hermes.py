@@ -3765,14 +3765,15 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
     pending: list[BaseException] = [exc]
     messages: list[str] = []
     status_codes: list[int] = []
-    has_eof_error = False
+    has_typed_transient = False
     while pending:
         cur = pending.pop()
         if id(cur) in seen:
             continue
         seen.add(id(cur))
-        if isinstance(cur, EOFError):
-            has_eof_error = True
+        cls_name = type(cur).__name__.lower()
+        if isinstance(cur, (TimeoutError, EOFError)) or "timeout" in cls_name:
+            has_typed_transient = True
         status_code = getattr(cur, "status_code", None)
         if isinstance(status_code, int) and not isinstance(status_code, bool):
             status_codes.append(status_code)
@@ -3782,7 +3783,7 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
         if cur.__cause__ is not None:
             pending.append(cur.__cause__)
 
-    if _is_transient_timeout(exc) or has_eof_error:
+    if has_typed_transient:
         return True
 
     for status_code in status_codes:
@@ -3802,6 +3803,8 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
         any(marker in msg for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
         or bool(_TRANSIENT_HTTP_CODE_RE.search(msg))
         or bool(_TRANSIENT_EOF_RE.search(msg))
+        or "timed out" in msg
+        or "timeout" in msg
         for msg in messages
     )
 

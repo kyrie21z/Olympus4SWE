@@ -2940,6 +2940,23 @@ def test_is_transient_provider_error_uses_structured_status_code_and_word_bounda
         )
     )
     assert not _is_transient_provider_error(
+        HttpStatusError(
+            400,
+            "https://api.anthropic.com/v1/messages",
+            '{"error":{"type":"invalid_request_error","message":"wait_timeout_s invalid"}}',
+        )
+    )
+    assert not _is_transient_provider_error(
+        HttpStatusError(
+            401,
+            "https://api.openai.com/v1/chat/completions",
+            '{"error":{"message":"Unauthorized: token expired after session timeout"}}',
+        )
+    )
+    assert not _is_transient_provider_error(
+        ProviderError("driver:pi returned invalid tool-call payload: Unknown tool 'set_timeout'")
+    )
+    assert not _is_transient_provider_error(
         HttpStatusError(400, "https://api.example.com/v1", '{"error":"overloaded param"}')
     )
 

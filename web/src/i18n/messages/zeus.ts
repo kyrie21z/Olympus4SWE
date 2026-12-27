@@ -481,6 +481,27 @@ export const EN: Record<string, string> = {
   "回溯已发送历史（首/末行触发）": "Recall sent history (first/last line)",
   "在对话消息间快速跳转": "Jump between conversation messages",
   "历史态下还原草稿": "Restore draft from history",
+  "重命名项目失败": "Failed to rename project",
+  "归档项目失败": "Failed to archive project",
+  "恢复项目失败": "Failed to restore project",
+  "项目操作": "Project actions",
+  "重命名": "Rename",
+  "重命名项目": "Rename project",
+  "项目名称不能为空": "Project name cannot be empty",
+  "归档项目": "Archive project",
+  "恢复项目": "Restore project",
+  "已归档项目": "Archived projects",
+  "暂无活跃项目": "No active projects",
+  "仍要归档": "Archive anyway",
+  "归档中…": "Archiving…",
+  "该项目有 {runs} 个运行中任务和 {delegations} 个活跃委派。归档仅隐藏项目，不会删除本地文件。":
+    "This project has {runs} active run(s) and {delegations} active delegation(s). Archiving hides it without deleting local files.",
+  "该项目有 {runs} 个运行中任务。归档仅隐藏项目，不会删除本地文件。":
+    "This project has {runs} active run(s). Archiving hides it without deleting local files.",
+  "该项目有 {delegations} 个活跃委派。归档仅隐藏项目，不会删除本地文件。":
+    "This project has {delegations} active delegation(s). Archiving hides it without deleting local files.",
+  "该项目仍有活跃任务。归档仅隐藏项目，不会删除本地文件。":
+    "This project still has active work. Archiving hides it without deleting local files.",
 };
 
 export const ZH: Record<string, string> = {};

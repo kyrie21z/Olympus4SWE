@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from olympus.core.contracts import DelegationRecord, ProjectRecord
+from olympus.core.contracts import DelegationRecord, ProjectRecord, RunStatus
 from olympus.core.global_contracts import EscalationPacket, SymmetricOption
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
@@ -19,6 +19,7 @@ from olympus.memory.contracts import DreamReport, MemoryVerificationReport
 from olympus.memory.dream import persist_dream_report
 from olympus.memory.vault import NyxVault
 from olympus.providers.types import LLMResponse, MockLLMProvider, UsageStats
+from olympus.session.provisioning import ProjectProvisioner
 from olympus.session.zeus import ZeusConfig, ZeusEscalationResumeResult, ZeusService
 from olympus.web.server import AriadneApp, create_fastapi_app
 
@@ -1694,3 +1695,98 @@ def test_zeus_chat_and_bridge_project_rename_sync_primary_run_store(tmp_path: Pa
     ]
     assert len(ws_after_bridge) == 1
     assert ws_after_bridge[0]["name"] == "Blacknote Studio"
+
+
+def test_zeus_project_archive_unarchive_and_include_archived_filters(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    proj_a = provisioner.create_project(
+        name="Blacknote", slug="blacknote-a", init_git=False
+    ).project
+    proj_b = provisioner.create_project(
+        name="Blacknote", slug="blacknote-b", init_git=False
+    ).project
+    keep_file = Path(proj_b.root_path) / "README.md"
+    original_readme = keep_file.read_text(encoding="utf-8")
+
+    app, client = _make_client(tmp_path, olympus_home=home)
+    app.store.register_workspace(name=proj_a.name, root_path=proj_a.root_path, is_git_repo=False)
+    app.store.register_workspace(name=proj_b.name, root_path=proj_b.root_path, is_git_repo=False)
+
+    # Archive proj_b without touching files on disk.
+    arch = client.post("/api/zeus/projects/blacknote-b/archive", json={})
+    assert arch.status_code == 200, arch.text
+    assert arch.json()["project"]["is_archived"] is True
+    assert keep_file.read_text(encoding="utf-8") == original_readme
+
+    # Idempotent repeat archive succeeds.
+    arch_again = client.post("/api/zeus/projects/blacknote-b/archive")
+    assert arch_again.status_code == 200
+    assert arch_again.json()["project"]["is_archived"] is True
+
+    # GET /api/zeus/projects supports include_archived filtering (default True).
+    all_projects = client.get("/api/zeus/projects").json()["projects"]
+    assert {p["slug"]: p["is_archived"] for p in all_projects} == {
+        "blacknote-a": False,
+        "blacknote-b": True,
+    }
+    active_only = client.get("/api/zeus/projects?include_archived=false").json()["projects"]
+    assert [p["slug"] for p in active_only] == ["blacknote-a"]
+
+    # GET /api/workspaces exposes is_archived and supports include_archived=false.
+    all_ws = client.get("/api/workspaces").json()["workspaces"]
+    by_root = {ws["root_path"]: ws for ws in all_ws}
+    assert by_root[proj_a.root_path]["is_archived"] is False
+    assert by_root[proj_b.root_path]["is_archived"] is True
+    active_ws = client.get("/api/workspaces?include_archived=false").json()["workspaces"]
+    active_roots = {ws["root_path"] for ws in active_ws}
+    assert proj_a.root_path in active_roots
+    assert proj_b.root_path not in active_roots
+
+    # Unarchive restores active status idempotently.
+    unarch = client.post("/api/zeus/projects/blacknote-b/unarchive")
+    assert unarch.status_code == 200, unarch.text
+    assert unarch.json()["project"]["is_archived"] is False
+    unarch_again = client.post("/api/zeus/projects/blacknote-b/unarchive")
+    assert unarch_again.status_code == 200
+    assert unarch_again.json()["project"]["is_archived"] is False
+
+    # Unknown slug -> 404.
+    assert client.post("/api/zeus/projects/no-such-slug/archive").status_code == 404
+    assert client.post("/api/zeus/projects/no-such-slug/unarchive").status_code == 404
+
+
+def test_zeus_project_archive_guards_active_runs_and_delegations(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    proj = provisioner.create_project(
+        name="Active Service", slug="active-svc", init_git=False
+    ).project
+
+    app, client = _make_client(tmp_path, olympus_home=home)
+    app.store.create_run(
+        run_id="run-active-archive-guard",
+        title="Live execution",
+        workspace_root=proj.root_path,
+    )
+    app.store.set_run_status("run-active-archive-guard", RunStatus.RUNNING)
+
+    listed = client.get("/api/zeus/projects").json()["projects"]
+    assert len(listed) == 1
+    assert listed[0]["active_run_count"] == 1
+
+    # Archiving without force=true is blocked with 409 Conflict.
+    blocked = client.post("/api/zeus/projects/active-svc/archive", json={"force": False})
+    assert blocked.status_code == 409, blocked.text
+    assert "force=true" in blocked.json()["error"]
+    assert client.get("/api/zeus/projects").json()["projects"][0]["is_archived"] is False
+
+    # Explicit force=true archives without deleting files on disk.
+    forced = client.post("/api/zeus/projects/active-svc/archive", json={"force": True})
+    assert forced.status_code == 200, forced.text
+    assert forced.json()["project"]["is_archived"] is True
+    assert Path(proj.root_path).is_dir()

@@ -198,6 +198,7 @@ class WorkspaceSummary(StrictModel):
     updated_at: str
     active_oracle_count: int = 0
     pending_ruling_count: int = 0
+    is_archived: bool = False
 
 
 class WorkspaceListResponse(StrictModel):

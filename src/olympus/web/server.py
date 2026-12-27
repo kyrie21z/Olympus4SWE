@@ -78,6 +78,7 @@ from olympus.web.schemas import (
 )
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_schemas import (
+    ArchiveProjectRequest,
     CancelZeusTurnRequest,
     CreateZeusThreadRequest,
     EscalationListResponse,
@@ -486,7 +487,31 @@ class AriadneApp:
         self.default_workspace_id = str(workspace["workspace_id"])
         return workspace
 
-    def list_workspaces_payload(self) -> dict[str, Any]:
+    def _archived_project_keys(self) -> tuple[set[str], set[str]]:
+        archived_ids: set[str] = set()
+        archived_roots: set[str] = set()
+        global_db = self.olympus_home / "global.db"
+        if not global_db.is_file():
+            return archived_ids, archived_roots
+        try:
+            with contextlib.closing(open_sqlite_readonly(global_db)) as conn:
+                rows = conn.execute(
+                    "SELECT project_id, root_path FROM projects WHERE status = 'archived'"
+                ).fetchall()
+        except sqlite3.Error:
+            return archived_ids, archived_roots
+        for row in rows:
+            pid = str(row["project_id"] or "").strip()
+            if pid:
+                archived_ids.add(pid)
+            raw_root = str(row["root_path"] or "").strip()
+            if raw_root:
+                with contextlib.suppress(OSError):
+                    archived_roots.add(str(Path(raw_root).expanduser().resolve()))
+                archived_roots.add(raw_root)
+        return archived_ids, archived_roots
+
+    def list_workspaces_payload(self, *, include_archived: bool = True) -> dict[str, Any]:
         extra_stores, fallback_workspaces = self._federated_store_inputs()
         ws_index = build_federated_workspace_index(
             (self.store, *extra_stores),
@@ -498,10 +523,25 @@ class AriadneApp:
             fallback_workspaces=fallback_workspaces,
             workspace_index=ws_index,
         )
-        workspaces = [
-            {**workspace, **counts.get(str(workspace["workspace_id"]), {})}
-            for workspace in ws_index.workspaces
-        ]
+        archived_ids, archived_roots = self._archived_project_keys()
+        workspaces: list[dict[str, Any]] = []
+        for workspace in ws_index.workspaces:
+            ws_id = str(workspace["workspace_id"])
+            raw_root = str(workspace.get("root_path") or "").strip()
+            resolved_root = raw_root
+            if raw_root:
+                with contextlib.suppress(OSError):
+                    resolved_root = str(Path(raw_root).expanduser().resolve())
+            is_archived = (
+                ws_id in archived_ids
+                or raw_root in archived_roots
+                or resolved_root in archived_roots
+            )
+            if not include_archived and is_archived:
+                continue
+            workspaces.append(
+                {**workspace, **counts.get(ws_id, {}), "is_archived": is_archived}
+            )
         return {"ok": True, "workspaces": workspaces}
 
     def create_workspace(self, payload: CreateWorkspaceRequest) -> dict[str, Any]:
@@ -1987,8 +2027,8 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         )
 
     @api.get("/api/workspaces", response_model=WorkspaceListResponse, responses=error_responses)
-    def list_workspaces() -> dict[str, Any]:
-        return service.list_workspaces_payload()
+    def list_workspaces(include_archived: bool = True) -> dict[str, Any]:
+        return service.list_workspaces_payload(include_archived=include_archived)
 
     @api.post("/api/workspaces", response_model=WorkspaceResponse, responses=error_responses)
     def create_workspace(payload: CreateWorkspaceRequest) -> dict[str, Any]:
@@ -2324,8 +2364,8 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         response_model=ZeusProjectListResponse,
         responses=error_responses,
     )
-    def list_zeus_projects() -> ZeusProjectListResponse:
-        return service.zeus_bridge.list_projects()
+    def list_zeus_projects(include_archived: bool = True) -> ZeusProjectListResponse:
+        return service.zeus_bridge.list_projects(include_archived=include_archived)
 
     @api.get(
         "/api/zeus/projects/{slug}/messages",
@@ -2349,6 +2389,25 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
             payload,
             extra_run_stores=(service.store,),
         )
+
+    @api.post(
+        "/api/zeus/projects/{slug}/archive",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def archive_zeus_project(
+        slug: str,
+        payload: ArchiveProjectRequest | None = None,
+    ) -> ZeusProjectResponse:
+        return service.zeus_bridge.archive_project(slug, payload)
+
+    @api.post(
+        "/api/zeus/projects/{slug}/unarchive",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def unarchive_zeus_project(slug: str) -> ZeusProjectResponse:
+        return service.zeus_bridge.unarchive_project(slug)
 
     @api.patch(
         "/api/zeus/projects/{slug}/aliases",

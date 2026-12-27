@@ -799,8 +799,25 @@ class ProjectProvisioner:
 
     def archive_project(self, project_ref: str) -> ProjectRecord:
         """Archive a project without deleting its repository or isolated state directory."""
-        project = self.store.get_project(project_ref)
-        return self.store.update_project_status(project.project_id, "archived")
+        if self.read_only:
+            raise GlobalStoreError("ProjectProvisioner is read-only and cannot archive projects.")
+        with self._provision_lock():
+            project = self.store.get_project(project_ref)
+            if project.status == "archived":
+                return project
+            return self.store.update_project_status(project.project_id, "archived")
+
+    def unarchive_project(self, project_ref: str) -> ProjectRecord:
+        """Restore an archived project to active status without touching disk files."""
+        if self.read_only:
+            raise GlobalStoreError(
+                "ProjectProvisioner is read-only and cannot unarchive projects."
+            )
+        with self._provision_lock():
+            project = self.store.get_project(project_ref)
+            if project.status == "active":
+                return project
+            return self.store.update_project_status(project.project_id, "active")
 
     def get_project_status(
         self,

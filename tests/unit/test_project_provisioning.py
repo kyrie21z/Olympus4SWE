@@ -902,3 +902,39 @@ def test_rename_project_corrupt_subdb_and_missing_subdb_and_errors(tmp_path: Pat
     ro_provisioner = ProjectProvisioner(olympus_home=home, read_only=True)
     with pytest.raises(GlobalStoreError, match="read-only"):
         ro_provisioner.rename_project(proj.slug, "Blocked Name")
+
+
+def test_archive_and_unarchive_project_idempotent_and_guards(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    proj = provisioner.create_project(name="Archive Target", init_git=False).project
+    marker = Path(proj.root_path) / "keep.txt"
+    marker.write_text("preserved", encoding="utf-8")
+
+    archived = provisioner.archive_project(proj.slug)
+    assert archived.status == "archived"
+    assert marker.read_text(encoding="utf-8") == "preserved"
+    assert Path(proj.state_dir).is_dir()
+
+    # Idempotent repeat archive
+    archived_again = provisioner.archive_project(proj.slug)
+    assert archived_again.status == "archived"
+
+    restored = provisioner.unarchive_project(proj.slug)
+    assert restored.status == "active"
+    assert marker.read_text(encoding="utf-8") == "preserved"
+
+    # Idempotent repeat unarchive
+    restored_again = provisioner.unarchive_project(proj.slug)
+    assert restored_again.status == "active"
+
+    with pytest.raises(ProjectNotFoundError):
+        provisioner.unarchive_project("missing-slug")
+
+    ro_provisioner = ProjectProvisioner(olympus_home=home, read_only=True)
+    with pytest.raises(GlobalStoreError, match="read-only"):
+        ro_provisioner.archive_project(proj.slug)
+    with pytest.raises(GlobalStoreError, match="read-only"):
+        ro_provisioner.unarchive_project(proj.slug)

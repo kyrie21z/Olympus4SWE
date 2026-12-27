@@ -1511,3 +1511,155 @@ def test_zeus_running_steer_queue_cancel_and_composer_shortcuts(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_zeus_sidebar_project_rename_archive_unarchive_and_ime_guard(
+    tmp_path: Path, browser
+) -> None:
+    """Sidebar actions: hover ..., right-click, Shift+F10, inline rename, and archive/restore."""
+    expect = playwright.expect
+    ctx = _start_server(tmp_path)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        url = ctx["url"]
+
+        def _reg(pid: str, slug: str, name: str, *, status: str = "active") -> Path:
+            root = tmp_path / "repos" / slug
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "README.md").write_text(f"# {name}\n", encoding="utf-8")
+            state_dir = ctx["olympus_home"] / "projects" / slug
+            state_dir.mkdir(parents=True, exist_ok=True)
+            gstore.create_project(
+                ProjectRecord(
+                    project_id=pid,
+                    slug=slug,
+                    name=name,
+                    root_path=str(root),
+                    state_dir=str(state_dir),
+                    context_path=str(ctx["olympus_home"] / "context" / "projects" / f"{slug}.md"),
+                    status=status,
+                )
+            )
+            return root
+
+        _reg("proj_bn_a", "blacknote-alpha", "Blacknote")
+        _reg("proj_bn_b", "blacknote-beta", "Blacknote")
+        live_root = _reg("proj_live", "hermes-live", "Hermes Live")
+        _reg("proj_old", "legacy-kit", "Legacy Kit", status="archived")
+
+        ctx["store"].create_run(
+            run_id="run-sidebar-live-1",
+            title="Live run for archive guard",
+            workspace_root=str(live_root),
+        )
+        ctx["store"].set_run_status("run-sidebar-live-1", RunStatus.RUNNING)
+
+        page = browser.new_page(viewport={"width": 1360, "height": 860})
+        page.goto(f"{url}/?lang=zh")
+
+        # Pin sidebar open and verify active vs default-collapsed archived section.
+        page.locator("#zeus-sidebar-toggle").click()
+        expect(page.locator("#zeus-active-project-list")).to_be_visible(timeout=10_000)
+        expect(page.locator('#zeus-active-project-list [data-project-row]')).to_have_count(3)
+        archived_toggle = page.locator("#zeus-archived-projects-toggle")
+        expect(archived_toggle).to_be_visible()
+        expect(archived_toggle).to_contain_text("(1)")
+        expect(page.locator("#zeus-archived-project-list")).to_have_count(0)
+
+        # 1. Hover ... menu trigger opens menu with @slug disambiguation and Escape closes it.
+        row_a = page.locator('[data-project-row="blacknote-alpha"]')
+        row_a.hover()
+        page.locator('[data-project-menu-trigger="blacknote-alpha"]').click()
+        menu_a = page.locator('[data-project-context-menu="blacknote-alpha"]')
+        expect(menu_a).to_be_visible()
+        expect(menu_a).to_contain_text("@blacknote-alpha")
+        page.keyboard.press("Escape")
+        expect(menu_a).to_have_count(0)
+
+        # 2. Right-click context menu -> inline rename with IME guard + empty validation + commit.
+        row_b = page.locator('[data-project-row="blacknote-beta"]')
+        row_b.click(button="right")
+        menu_b = page.locator('[data-project-context-menu="blacknote-beta"]')
+        expect(menu_b).to_be_visible()
+        menu_b.locator('[data-project-action="rename"]').click()
+
+        rename_input = page.locator('[data-project-rename-input="blacknote-beta"]')
+        expect(rename_input).to_be_visible()
+
+        # IME composing Enter must NOT submit.
+        rename_input.fill("Blacknote 草稿")
+        rename_input.evaluate(
+            """(el) => {
+                el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                el.dispatchEvent(
+                    new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+                );
+                el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+            }"""
+        )
+        expect(rename_input).to_be_visible()
+
+        # Blank name shows inline validation error and keeps edit open.
+        rename_input.fill("   ")
+        rename_input.press("Enter")
+        expect(page.locator('#zeus-projects-section [role="alert"]')).to_be_visible()
+        expect(rename_input).to_be_visible()
+
+        # Commit valid rename.
+        rename_input.fill("Blacknote Studio")
+        rename_input.press("Enter")
+        expect(rename_input).to_have_count(0, timeout=5_000)
+        expect(page.locator('[data-project-slug="blacknote-beta"]')).to_contain_text(
+            "Blacknote Studio"
+        )
+        persisted = {
+            p["slug"]: p["name"]
+            for p in httpx.get(f"{url}/api/zeus/projects").json()["projects"]
+        }
+        assert persisted["blacknote-beta"] == "Blacknote Studio"
+
+        # 3. Shift+F10 keyboard menu -> archive idle project -> moves to archived section (2).
+        page.locator('[data-project-slug="blacknote-beta"]').focus()
+        page.keyboard.press("Shift+F10")
+        expect(menu_b).to_be_visible()
+        menu_b.locator('[data-project-action="archive"]').click()
+        expect(archived_toggle).to_contain_text("(2)", timeout=5_000)
+        expect(
+            page.locator('#zeus-active-project-list [data-project-row="blacknote-beta"]')
+        ).to_have_count(0)
+
+        # 4. Active-run project shows inline archive confirmation before archiving.
+        page.locator('[data-project-row="hermes-live"]').click(button="right")
+        page.locator(
+            '[data-project-context-menu="hermes-live"] [data-project-action="archive"]'
+        ).click()
+        confirm_card = page.locator('[data-project-archive-confirm="hermes-live"]')
+        expect(confirm_card).to_be_visible()
+        expect(confirm_card).to_contain_text("1")
+        # Still active until confirmed.
+        assert (
+            next(
+                p["is_archived"]
+                for p in httpx.get(f"{url}/api/zeus/projects").json()["projects"]
+                if p["slug"] == "hermes-live"
+            )
+            is False
+        )
+        page.locator('[data-project-archive-force="hermes-live"]').click()
+        expect(archived_toggle).to_contain_text("(3)", timeout=5_000)
+        assert (live_root / "README.md").is_file()
+
+        # 5. Expand archived section and one-click restore blacknote-beta.
+        archived_toggle.click()
+        archived_list = page.locator("#zeus-archived-project-list")
+        expect(archived_list).to_be_visible()
+        expect(archived_list.locator('[data-project-row="blacknote-beta"]')).to_be_visible()
+        page.locator('[data-unarchive-project="blacknote-beta"]').click()
+        expect(archived_toggle).to_contain_text("(2)", timeout=5_000)
+        expect(
+            page.locator('#zeus-active-project-list [data-project-row="blacknote-beta"]')
+        ).to_be_visible()
+
+        page.close()
+    finally:
+        _stop_server(ctx)

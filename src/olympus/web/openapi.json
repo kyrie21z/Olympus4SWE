@@ -750,6 +750,18 @@
         "title": "ApproveSpecCommand",
         "type": "object"
       },
+      "ArchiveProjectRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "force": {
+            "default": false,
+            "title": "Force",
+            "type": "boolean"
+          }
+        },
+        "title": "ArchiveProjectRequest",
+        "type": "object"
+      },
       "AskAndRepairCommand": {
         "additionalProperties": false,
         "properties": {
@@ -10658,6 +10670,11 @@
             ],
             "title": "Default Branch"
           },
+          "is_archived": {
+            "default": false,
+            "title": "Is Archived",
+            "type": "boolean"
+          },
           "is_git_repo": {
             "title": "Is Git Repo",
             "type": "boolean"
@@ -11254,6 +11271,11 @@
           "active_delegation_count": {
             "default": 0,
             "title": "Active Delegation Count",
+            "type": "integer"
+          },
+          "active_run_count": {
+            "default": 0,
+            "title": "Active Run Count",
             "type": "integer"
           },
           "aliases": {
@@ -13671,6 +13693,18 @@
     "/api/workspaces": {
       "get": {
         "operationId": "list_workspaces_api_workspaces_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -13918,6 +13952,18 @@
     "/api/zeus/projects": {
       "get": {
         "operationId": "list_zeus_projects_api_zeus_projects_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -14081,6 +14127,82 @@
         "summary": "Update Zeus Project Aliases"
       }
     },
+    "/api/zeus/projects/{slug}/archive": {
+      "post": {
+        "operationId": "archive_zeus_project_api_zeus_projects__slug__archive_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ArchiveProjectRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Archive Zeus Project"
+      }
+    },
     "/api/zeus/projects/{slug}/messages": {
       "get": {
         "operationId": "get_zeus_project_messages_api_zeus_projects__slug__messages_get",
@@ -14138,6 +14260,65 @@
           }
         },
         "summary": "Get Zeus Project Messages"
+      }
+    },
+    "/api/zeus/projects/{slug}/unarchive": {
+      "post": {
+        "operationId": "unarchive_zeus_project_api_zeus_projects__slug__unarchive_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Unarchive Zeus Project"
       }
     },
     "/api/zeus/runtime-config": {

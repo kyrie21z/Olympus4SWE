@@ -221,6 +221,7 @@ class ZeusProjectView(StrictModel):
     is_archived: bool
     updated_at: str
     active_delegation_count: int = 0
+    active_run_count: int = 0
     pending_escalation_count: int = 0
     latest_run_id: str | None = None
 
@@ -346,6 +347,10 @@ class UpdateProjectAliasesRequest(StrictModel):
 class RenameProjectRequest(StrictModel):
     name: str = Field(min_length=1)
     keep_old_alias: bool = True
+
+
+class ArchiveProjectRequest(StrictModel):
+    force: bool = False
 
 
 class ZeusProjectMessagesResponse(StrictModel):

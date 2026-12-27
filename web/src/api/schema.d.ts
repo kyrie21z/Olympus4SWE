@@ -619,6 +619,23 @@ export interface paths {
         patch: operations["update_zeus_project_aliases_api_zeus_projects__slug__aliases_patch"];
         trace?: never;
     };
+    "/api/zeus/projects/{slug}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Archive Zeus Project */
+        post: operations["archive_zeus_project_api_zeus_projects__slug__archive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/zeus/projects/{slug}/messages": {
         parameters: {
             query?: never;
@@ -630,6 +647,23 @@ export interface paths {
         get: operations["get_zeus_project_messages_api_zeus_projects__slug__messages_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/projects/{slug}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Unarchive Zeus Project */
+        post: operations["unarchive_zeus_project_api_zeus_projects__slug__unarchive_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1122,6 +1156,14 @@ export interface components {
             sync: boolean;
             /** Target Hash */
             target_hash?: string | null;
+        };
+        /** ArchiveProjectRequest */
+        ArchiveProjectRequest: {
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
         };
         /** AskAndRepairCommand */
         AskAndRepairCommand: {
@@ -4707,6 +4749,11 @@ export interface components {
             created_at: string;
             /** Default Branch */
             default_branch?: string | null;
+            /**
+             * Is Archived
+             * @default false
+             */
+            is_archived: boolean;
             /** Is Git Repo */
             is_git_repo: boolean;
             /** Name */
@@ -4945,6 +4992,11 @@ export interface components {
              * @default 0
              */
             active_delegation_count: number;
+            /**
+             * Active Run Count
+             * @default 0
+             */
+            active_run_count: number;
             /** Aliases */
             aliases?: string[];
             /**
@@ -6388,7 +6440,9 @@ export interface operations {
     };
     list_workspaces_api_workspaces_get: {
         parameters: {
-            query?: never;
+            query?: {
+                include_archived?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6586,7 +6640,9 @@ export interface operations {
     };
     list_zeus_projects_api_zeus_projects_get: {
         parameters: {
-            query?: never;
+            query?: {
+                include_archived?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6719,6 +6775,59 @@ export interface operations {
             };
         };
     };
+    archive_zeus_project_api_zeus_projects__slug__archive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ArchiveProjectRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
     get_zeus_project_messages_api_zeus_projects__slug__messages_get: {
         parameters: {
             query?: {
@@ -6757,6 +6866,55 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    unarchive_zeus_project_api_zeus_projects__slug__unarchive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
                 };
             };
         };

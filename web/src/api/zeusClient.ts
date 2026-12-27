@@ -25,6 +25,8 @@ export type ZeusProjectListResponse = Schemas["ZeusProjectListResponse"];
 export type ZeusProjectResponse = Schemas["ZeusProjectResponse"];
 export type ZeusProjectMessagesResponse = Schemas["ZeusProjectMessagesResponse"];
 export type UpdateProjectAliasesRequest = Schemas["UpdateProjectAliasesRequest"];
+export type RenameProjectRequest = Schemas["RenameProjectRequest"];
+export type ArchiveProjectRequest = Schemas["ArchiveProjectRequest"];
 export type ZeusRuntimeConfig = Schemas["ZeusRuntimeConfig"];
 export type UpdateZeusRuntimeConfigRequest = Schemas["UpdateZeusRuntimeConfigRequest"];
 export type ZeusRuntimeConfigResponse = Schemas["ZeusRuntimeConfigResponse"];
@@ -161,6 +163,45 @@ export async function updateZeusProjectAliases(
   return parseResponse<ZeusProjectResponse>(res, tr("更新项目口语别名失败"));
 }
 
+export async function renameZeusProject(
+  slug: string,
+  name: string,
+  options?: { keepOldAlias?: boolean },
+): Promise<ZeusProjectResponse> {
+  const body: RenameProjectRequest = {
+    name,
+    keep_old_alias: options?.keepOldAlias ?? true,
+  };
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("重命名项目失败"));
+}
+
+export async function archiveZeusProject(
+  slug: string,
+  options?: { force?: boolean },
+): Promise<ZeusProjectResponse> {
+  const body: ArchiveProjectRequest = {
+    force: options?.force ?? false,
+  };
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}/archive`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("归档项目失败"));
+}
+
+export async function unarchiveZeusProject(slug: string): Promise<ZeusProjectResponse> {
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}/unarchive`, {
+    method: "POST",
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("恢复项目失败"));
+}
+
 export async function listZeusDigests(
   threadId?: string,
   limit = 12,
@@ -243,8 +284,14 @@ export async function cancelZeusTurn(
 
 // ── Projects & Engine ───────────────────────────────────────────────────
 
-export async function listZeusProjects(): Promise<ZeusProjectListResponse> {
-  const res = await fetch("/api/zeus/projects", { cache: "no-store" });
+export async function listZeusProjects(options?: {
+  includeArchived?: boolean;
+}): Promise<ZeusProjectListResponse> {
+  const url =
+    options?.includeArchived === false
+      ? "/api/zeus/projects?include_archived=false"
+      : "/api/zeus/projects";
+  const res = await fetch(url, { cache: "no-store" });
   return parseResponse<ZeusProjectListResponse>(res, tr("加载项目列表失败"));
 }
 

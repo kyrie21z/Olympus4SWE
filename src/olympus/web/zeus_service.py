@@ -12,6 +12,7 @@ import inspect
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 from collections.abc import Callable, Sequence
@@ -42,6 +43,7 @@ from olympus.core.global_store import (
     GlobalStore,
     GlobalStoreError,
     ProjectNotFoundError,
+    open_sqlite_readonly,
 )
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.harness.driver import ActiveTurnHandle
@@ -63,6 +65,7 @@ from olympus.session.provisioning import ProjectProvisioner
 from olympus.session.zeus import ZeusConfig, ZeusService, ZeusTurnCancelledError
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_schemas import (
+    ArchiveProjectRequest,
     CancelZeusTurnRequest,
     CreateZeusThreadRequest,
     EscalationListResponse,
@@ -860,6 +863,34 @@ class ZeusWebBridge:
             pending_escalation_count=pending_escalation_count,
         )
 
+    def _count_active_runs_for_project(self, project: ProjectRecord) -> int:
+        active_run_ids: set[str] = set()
+        with contextlib.suppress(Exception):
+            runs = self.run_store.list_runs(
+                workspace_root=project.root_path,
+                limit=None,
+                include_archived=False,
+            )
+            for row in runs:
+                if str(row.get("status") or "") in _ACTIVE_RUN_STATUSES:
+                    active_run_ids.add(str(row["run_id"]))
+
+        sub_db = Path(project.state_dir) / "olympus.db"
+        if sub_db.is_file():
+            same_db = False
+            with contextlib.suppress(OSError):
+                same_db = sub_db.resolve() == Path(self.run_store.db_path).resolve()
+            if not same_db:
+                with (
+                    contextlib.suppress(sqlite3.Error, OSError),
+                    contextlib.closing(open_sqlite_readonly(sub_db, timeout=2.0)) as conn,
+                ):
+                    rows = conn.execute("SELECT run_id, status FROM runs").fetchall()
+                    for row in rows:
+                        if str(row["status"] or "") in _ACTIVE_RUN_STATUSES:
+                            active_run_ids.add(str(row["run_id"]))
+        return len(active_run_ids)
+
     def _project_project_view(
         self,
         project: ProjectRecord,
@@ -874,6 +905,7 @@ class ZeusWebBridge:
             for d in delegations
             if d.project_id == project.project_id and d.status in _ACTIVE_DELEGATION_STATUSES
         )
+        active_run_count = self._count_active_runs_for_project(project)
         pending_esc_count = sum(
             1
             for e in escalations
@@ -910,6 +942,7 @@ class ZeusWebBridge:
             is_archived=(project.status == "archived"),
             updated_at=_iso(project.updated_at) or "",
             active_delegation_count=active_del_count,
+            active_run_count=active_run_count,
             pending_escalation_count=pending_esc_count,
             latest_run_id=latest_run_id,
         )
@@ -1503,10 +1536,10 @@ class ZeusWebBridge:
             snapshot = turn.model_copy(deep=True)
         return ZeusTurnStatusResponse(turn=snapshot)
 
-    def list_projects(self) -> ZeusProjectListResponse:
+    def list_projects(self, *, include_archived: bool = True) -> ZeusProjectListResponse:
         store = self._readonly_store()
         vault = self._vault()
-        projects = store.list_projects(include_archived=True)
+        projects = store.list_projects(include_archived=include_archived)
         delegations = store.list_delegations()
         escalations = store.list_escalations()
         msg_counts = store.count_project_zeus_messages()
@@ -1588,6 +1621,70 @@ class ZeusWebBridge:
         return ZeusProjectResponse(
             project=self._project_project_view(
                 result.project,
+                vault=vault,
+                delegations=delegations,
+                escalations=escalations,
+                message_counts=msg_counts,
+            )
+        )
+
+    def archive_project(
+        self,
+        slug: str,
+        req: ArchiveProjectRequest | None = None,
+    ) -> ZeusProjectResponse:
+        provisioner = ProjectProvisioner(olympus_home=self.olympus_home)
+        store = provisioner.store
+        project = store.find_project(slug)
+        if project is None:
+            raise NotFoundError(f"Project '{slug}' not found")
+        delegations = store.list_delegations()
+        if project.status != "archived" and not (req is not None and req.force):
+            active_del_count = sum(
+                1
+                for d in delegations
+                if d.project_id == project.project_id and d.status in _ACTIVE_DELEGATION_STATUSES
+            )
+            active_run_count = self._count_active_runs_for_project(project)
+            if active_run_count > 0 or active_del_count > 0:
+                raise ConcurrencyConflictError(
+                    f"Project '{project.slug}' has {active_run_count} active run(s) and "
+                    f"{active_del_count} active delegation(s). Confirm with force=true to "
+                    "archive without deleting files."
+                )
+        try:
+            updated = provisioner.archive_project(project.slug)
+        except ProjectNotFoundError as exc:
+            raise NotFoundError(f"Project '{slug}' not found") from exc
+        vault = self._vault()
+        escalations = store.list_escalations()
+        msg_counts = store.count_project_zeus_messages()
+        self._bump_version()
+        return ZeusProjectResponse(
+            project=self._project_project_view(
+                updated,
+                vault=vault,
+                delegations=delegations,
+                escalations=escalations,
+                message_counts=msg_counts,
+            )
+        )
+
+    def unarchive_project(self, slug: str) -> ZeusProjectResponse:
+        provisioner = ProjectProvisioner(olympus_home=self.olympus_home)
+        try:
+            updated = provisioner.unarchive_project(slug)
+        except ProjectNotFoundError as exc:
+            raise NotFoundError(f"Project '{slug}' not found") from exc
+        store = provisioner.store
+        vault = self._vault()
+        delegations = store.list_delegations()
+        escalations = store.list_escalations()
+        msg_counts = store.count_project_zeus_messages()
+        self._bump_version()
+        return ZeusProjectResponse(
+            project=self._project_project_view(
+                updated,
                 vault=vault,
                 delegations=delegations,
                 escalations=escalations,

@@ -18,7 +18,6 @@ import {
   Layers,
   Moon,
   PanelLeft,
-  PanelRightOpen,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -63,6 +62,7 @@ import { isMacPlatform, usePreferences, useSendShortcut } from "../state/prefere
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
 import { EscalationRulingCard } from "./EscalationRulingCard";
+import { ProjectSidebarSection } from "./ProjectSidebarSection";
 import { MarkdownContent } from "./MarkdownContent";
 import { ModelSwitcherPopover } from "./ModelSwitcherPopover";
 import { NyxContextBoard } from "./NyxContextBoard";
@@ -157,12 +157,6 @@ function delegationTone(status: ZeusDelegationView["status"]): "ok" | "warn" | "
   if (status === "awaiting_human" || status === "paused") return "warn";
   if (status === "running" || status === "dispatched" || status === "completed") return "ok";
   if (status === "failed") return "bad";
-  return "muted";
-}
-
-function projectTone(project: ZeusProjectView): "warn" | "ok" | "muted" {
-  if (project.pending_escalation_count > 0) return "warn";
-  if (project.active_delegation_count > 0) return "ok";
   return "muted";
 }
 
@@ -282,6 +276,7 @@ export function ZeusShell({
   const [sidebarHovered, setSidebarHovered] = useState(false);
   const suppressHoverRef = useRef(false);
   const hoverCloseTimerRef = useRef<number | null>(null);
+  const projectInteractionActiveRef = useRef(false);
   const [peekOpen, setPeekOpen] = useState(false);
 
   const isSidebarPeek = !sidebarPinned && sidebarHovered;
@@ -301,9 +296,11 @@ export function ZeusShell({
   }, [clearHoverCloseTimer, sidebarPinned]);
 
   const scheduleCloseHoverPeek = useCallback(() => {
+    if (projectInteractionActiveRef.current) return;
     clearHoverCloseTimer();
     hoverCloseTimerRef.current = window.setTimeout(() => {
       hoverCloseTimerRef.current = null;
+      if (projectInteractionActiveRef.current) return;
       suppressHoverRef.current = false;
       setSidebarHovered(false);
     }, 140);
@@ -447,6 +444,37 @@ export function ZeusShell({
       }
     },
     [],
+  );
+
+  const mergeProjectIntoSnapshot = useCallback(
+    (incoming: ZeusProjectView) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const idx = prev.projects.findIndex((p) => p.project_id === incoming.project_id);
+        const nextProjects =
+          idx >= 0
+            ? prev.projects.map((p, i) => (i === idx ? incoming : p))
+            : [...prev.projects, incoming];
+        return {
+          ...prev,
+          projects: nextProjects,
+        };
+      });
+      if (projectRailSlug === incoming.slug) {
+        setProjectRailRefresh((n) => n + 1);
+      }
+    },
+    [projectRailSlug],
+  );
+
+  const handleProjectInteractionActiveChange = useCallback(
+    (active: boolean) => {
+      projectInteractionActiveRef.current = active;
+      if (active) {
+        clearHoverCloseTimer();
+      }
+    },
+    [clearHoverCloseTimer],
   );
 
   const loadChapters = useCallback(
@@ -1612,68 +1640,24 @@ export function ZeusShell({
             </nav>
 
             {/* Projects */}
-            <section className="flex flex-col gap-1">
-              <div className="px-2.5 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground">
-                {t("项目")}
-              </div>
-              {projects.length === 0 ? (
-                <p className="px-2.5 py-1 text-xs text-sidebar-muted-foreground">
-                  {t("暂无注册项目")}
-                </p>
-              ) : (
-                <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
-                  {projects.map((proj) => (
-                    <li
-                      key={proj.project_id}
-                      className="group flex items-center gap-1 rounded-lg transition-colors hover:bg-sidebar-row-hover"
-                    >
-                      <button
-                        type="button"
-                        data-project-slug={proj.slug}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left text-xs text-sidebar-foreground"
-                        onClick={() => {
-                          dismissPeekOnSelect();
-                          insertProjectMention(proj.slug);
-                        }}
-                        title={`@${proj.slug}`}
-                      >
-                        <StatusDot tone={projectTone(proj)} />
-                        <FolderGit2 className="size-3.5 shrink-0 text-primary/80" />
-                        <span className="truncate font-medium">{proj.name}</span>
-                        {(proj.message_count ?? 0) > 0 && (
-                          <span className="ml-auto shrink-0 font-mono text-3xs text-sidebar-muted-foreground">
-                            {Math.ceil((proj.message_count ?? 0) / 2)}
-                          </span>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        data-open-project-rail={proj.slug}
-                        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-60 transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground group-hover:opacity-100"
-                        title={t("打开同项目历史问答")}
-                        aria-label={`${proj.name} ${t("打开同项目历史问答")}`}
-                        onClick={() => {
-                          dismissPeekOnSelect();
-                          if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
-                          openProjectRail(proj.slug, { autoPulled: false });
-                        }}
-                      >
-                        <PanelRightOpen className="size-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        className="mr-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-60 transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground group-hover:opacity-100"
-                        title={t("查看项目运行")}
-                        aria-label={`${proj.name} ${t("查看项目运行")}`}
-                        onClick={() => onNavigate({ kind: "runs", projectSlug: proj.slug })}
-                      >
-                        <ArrowUpRight className="size-3.5" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
+            <ProjectSidebarSection
+              projects={projects}
+              onMentionProject={(slug) => {
+                dismissPeekOnSelect();
+                insertProjectMention(slug);
+              }}
+              onOpenProjectRail={(slug) => {
+                dismissPeekOnSelect();
+                if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
+                openProjectRail(slug, { autoPulled: false });
+              }}
+              onOpenProjectRuns={(slug) => {
+                dismissPeekOnSelect();
+                onNavigate({ kind: "runs", projectSlug: slug });
+              }}
+              onProjectUpdated={mergeProjectIntoSnapshot}
+              onInteractionActiveChange={handleProjectInteractionActiveChange}
+            />
 
             {/* Collapsible Auto-Titled Chapter Archive */}
             <section className="flex flex-col gap-1">

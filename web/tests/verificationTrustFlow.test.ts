@@ -672,3 +672,112 @@ test("resolveHandoffDetailTarget prefers active orch-* run and falls back cleanl
     { kind: "runs", projectSlug: "blacknote-v2" },
   );
 });
+
+test("findMatchingHermesOrchestratorRunIds skips completed delegations and stale running orch-* rows", () => {
+  const liveOrch = makeRunSummary({
+    run_id: "orch-live-new",
+    title: "Hermes orchestration (hermes-df79097094ab)",
+    status: "running",
+    created_at: "2026-12-27T11:00:00Z",
+    updated_at: "2026-12-27T11:05:00Z",
+  });
+  const staleRunningOrch = makeRunSummary({
+    run_id: "orch-stale-running",
+    title: "Hermes orchestration (hermes-df79097094ab)",
+    status: "running",
+    created_at: "2026-12-26T08:00:00Z",
+    updated_at: "2026-12-26T08:15:00Z",
+  });
+
+  // Completed historical delegation must NEVER match newer orch-* runs on same thread
+  const completedDel: ZeusDelegationView = {
+    delegation_id: "del-completed-old",
+    zeus_thread_id: "th-1",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Earlier completed work",
+    status: "completed",
+    hermes_thread_id: "hermes-df79097094ab",
+    dispatched_run_ids: ["orch-stale-running"],
+    created_at: "2026-12-26T07:55:00Z",
+    updated_at: "2026-12-26T08:20:00Z",
+  };
+  assert.deepEqual(
+    findMatchingHermesOrchestratorRunIds(completedDel, [staleRunningOrch, liveOrch]),
+    [],
+  );
+
+  // Fresh active delegation must NOT absorb an idle orch-* whose updated_at predates created_at
+  const freshActiveDel: ZeusDelegationView = {
+    delegation_id: "del-fresh",
+    zeus_thread_id: "th-1",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "New task in Stage-1",
+    status: "running",
+    hermes_thread_id: "hermes-df79097094ab",
+    dispatched_run_ids: ["run-stage1-new"],
+    created_at: "2026-12-27T10:30:00Z",
+    updated_at: "2026-12-27T10:31:00Z",
+  };
+  assert.deepEqual(
+    findMatchingHermesOrchestratorRunIds(freshActiveDel, [staleRunningOrch]),
+    [],
+  );
+  assert.deepEqual(
+    findMatchingHermesOrchestratorRunIds(freshActiveDel, [staleRunningOrch, liveOrch]),
+    ["orch-live-new"],
+  );
+});
+
+test("finished explorer orch-* never preempts an actively running workflow in projection or detail jump", () => {
+  const finishedExplorerOrch = {
+    run_id: "orch-explorer-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    hermes_workers: [
+      {
+        worker_id: "wrk-exp-1",
+        title: "Read-only repo scan",
+        worker_role: "explorer",
+        status: "completed",
+        steps_taken: 2,
+      },
+    ],
+  } as unknown as RunProjection;
+  const activeSdlcRun = {
+    run_id: "run-impl-2",
+    workflow_name: "full_sdlc_tdd",
+    status: "running",
+    hermes_workers: [],
+  } as unknown as RunProjection;
+
+  const picked = selectActiveProjectionForDelegation(
+    ["orch-explorer-1", "run-impl-2"],
+    null,
+    {
+      "orch-explorer-1": finishedExplorerOrch,
+      "run-impl-2": activeSdlcRun,
+    },
+  );
+  assert.equal(picked?.run_id, "run-impl-2");
+
+  assert.deepEqual(
+    resolveHandoffDetailTarget({
+      delegation: {
+        delegation_id: "del-mixed",
+        zeus_thread_id: "th-1",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes",
+        objective: "Explore then run SDLC",
+        status: "running",
+        dispatched_run_ids: ["orch-explorer-1", "run-impl-2"],
+        created_at: "2026-12-27T10:00:00Z",
+        updated_at: "2026-12-27T10:05:00Z",
+      },
+      projection: picked,
+      resolvedRunIds: ["orch-explorer-1", "run-impl-2"],
+    }),
+    { kind: "run", runId: "run-impl-2" },
+  );
+});

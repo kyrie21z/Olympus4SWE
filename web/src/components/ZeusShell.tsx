@@ -27,6 +27,7 @@ import {
   Pencil,
   RefreshCw,
   RotateCcw,
+  Scale,
   Settings,
   ShieldAlert,
   Sparkles,
@@ -89,12 +90,14 @@ import {
   type PastedTextItem,
   type SlashCommandEntry,
 } from "../lib/composerUtils";
-import { cleanEscalationDumpFromMessage } from "../lib/escalationDisplay";
+import { cleanEscalationDumpFromMessage, resolveEscalationDisplay } from "../lib/escalationDisplay";
 import type { View } from "../lib/labels";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
+import { ComposerEscalationDock } from "./ComposerEscalationDock";
 import { EscalationRulingCard } from "./EscalationRulingCard";
+import { InlineCodeText } from "./InlineCodeText";
 import { ProjectSidebarSection } from "./ProjectSidebarSection";
 import { MarkdownContent } from "./MarkdownContent";
 import { ModelSwitcherPopover } from "./ModelSwitcherPopover";
@@ -105,7 +108,6 @@ import { SettingsView } from "./SettingsView";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
-import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "./ui/popover";
 import { ScrollArea } from "./ui/scroll-area";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
@@ -407,7 +409,12 @@ export function ZeusShell({
   const hoverCloseTimerRef = useRef<number | null>(null);
   const projectInteractionActiveRef = useRef(false);
   const sidebarPointerInsideRef = useRef(false);
-  const [peekOpen, setPeekOpen] = useState(false);
+  const [dockExpandedOverride, setDockExpandedOverride] = useState<boolean | null>(null);
+  const [activeDockEscalationId, setActiveDockEscalationId] = useState<string | null>(null);
+  const [dockHighlighted, setDockHighlighted] = useState(false);
+  const dockContainerRef = useRef<HTMLDivElement>(null);
+  const dockHighlightTimerRef = useRef<number | null>(null);
+  const prevCurrentThreadPendingRef = useRef<number>(0);
 
   const isSidebarPeek = !sidebarPinned && sidebarHovered;
   const isSidebarVisible = sidebarPinned || isSidebarPeek;
@@ -1884,6 +1891,107 @@ export function ZeusShell({
     onOpenNyx({ docRef: ref });
   }
 
+  const dockPendingEscalations = useMemo(() => {
+    const resolvedInActive = new Set(
+      (activeDetail?.escalations ?? [])
+        .filter((e) => e.status !== "awaiting_user")
+        .map((e) => e.escalation_id),
+    );
+    const byId = new Map<string, EscalationView>();
+    for (const esc of activeDetail?.escalations ?? []) {
+      if (esc.scope === "user_inbox" && esc.status === "awaiting_user") {
+        byId.set(esc.escalation_id, esc);
+      }
+    }
+    for (const esc of pendingEscalations) {
+      if (
+        esc.scope === "user_inbox" &&
+        esc.status === "awaiting_user" &&
+        !resolvedInActive.has(esc.escalation_id) &&
+        !byId.has(esc.escalation_id)
+      ) {
+        byId.set(esc.escalation_id, esc);
+      }
+    }
+    const currentList: EscalationView[] = [];
+    const otherList: EscalationView[] = [];
+    for (const esc of byId.values()) {
+      if (targetThreadId && esc.zeus_thread_id === targetThreadId) {
+        currentList.push(esc);
+      } else {
+        otherList.push(esc);
+      }
+    }
+    return [...currentList, ...otherList];
+  }, [activeDetail?.escalations, pendingEscalations, targetThreadId]);
+
+  const currentThreadPendingCount = useMemo(
+    () =>
+      dockPendingEscalations.filter(
+        (esc) => targetThreadId && esc.zeus_thread_id === targetThreadId,
+      ).length,
+    [dockPendingEscalations, targetThreadId],
+  );
+
+  const dockExpanded =
+    dockExpandedOverride !== null ? dockExpandedOverride : currentThreadPendingCount > 0;
+
+  const activeDockEscalation = useMemo(() => {
+    if (dockPendingEscalations.length === 0) return null;
+    if (activeDockEscalationId) {
+      const found = dockPendingEscalations.find(
+        (esc) => esc.escalation_id === activeDockEscalationId,
+      );
+      if (found) return found;
+    }
+    return dockPendingEscalations[0] ?? null;
+  }, [activeDockEscalationId, dockPendingEscalations]);
+
+  useEffect(() => {
+    setDockExpandedOverride(null);
+    setActiveDockEscalationId(null);
+    prevCurrentThreadPendingRef.current = 0;
+  }, [targetThreadId]);
+
+  useEffect(() => {
+    if (currentThreadPendingCount > 0 && prevCurrentThreadPendingRef.current === 0) {
+      setDockExpandedOverride(null);
+    }
+    prevCurrentThreadPendingRef.current = currentThreadPendingCount;
+  }, [currentThreadPendingCount]);
+
+  useEffect(() => {
+    return () => {
+      if (dockHighlightTimerRef.current !== null) {
+        window.clearTimeout(dockHighlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const focusEscalationDock = useCallback(
+    (escalationId?: string) => {
+      if (activeMode !== "zeus") {
+        onNavigate({ kind: "zeus", threadId: targetThreadId ?? undefined });
+      }
+      if (escalationId) {
+        setActiveDockEscalationId(escalationId);
+      }
+      setDockExpandedOverride(true);
+      setDockHighlighted(true);
+      if (dockHighlightTimerRef.current !== null) {
+        window.clearTimeout(dockHighlightTimerRef.current);
+      }
+      dockHighlightTimerRef.current = window.setTimeout(() => {
+        dockHighlightTimerRef.current = null;
+        setDockHighlighted(false);
+      }, 1400);
+      window.requestAnimationFrame(() => {
+        dockContainerRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    },
+    [activeMode, onNavigate, targetThreadId],
+  );
+
   function handleSelectChapter(th: ZeusThreadSummary) {
     if (th.thread_id === headThreadId) {
       onNavigate({ kind: "zeus" });
@@ -2565,8 +2673,11 @@ export function ZeusShell({
                 )}
                 onClick={() => {
                   dismissPeekOnSelect();
-                  if (activeMode !== "zeus") onNavigate({ kind: "zeus" });
-                  setPeekOpen((prev) => !prev);
+                  if (pendingCount > 0 || dockPendingEscalations.length > 0) {
+                    focusEscalationDock();
+                  } else if (activeMode !== "zeus") {
+                    onNavigate({ kind: "zeus" });
+                  }
                 }}
               >
                 <span className="inline-flex items-center gap-2">
@@ -2826,121 +2937,41 @@ export function ZeusShell({
 
                 <Separator orientation="vertical" className="mx-1 hidden sm:block" />
 
-                {/* Live Attention Capsule & Peek Popover */}
-                <Popover open={peekOpen} onOpenChange={setPeekOpen}>
-                  <PopoverTrigger
-                    render={
-                      <Button
-                        type="button"
-                        id="zeus-live-capsule"
-                        variant={pendingCount > 0 ? "outline" : "ghost"}
-                        size="compact"
-                        data-pending={pendingCount > 0 ? "true" : "false"}
-                        aria-expanded={peekOpen}
-                        aria-haspopup="dialog"
-                        className={cn(
-                          "gap-1.5 text-xs font-medium tabular-nums",
-                          pendingCount > 0
-                            ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      />
+                {/* Live Attention Capsule — minimalist status badge focusing Composer Dock */}
+                <Button
+                  type="button"
+                  id="zeus-live-capsule"
+                  variant={pendingCount > 0 ? "outline" : "ghost"}
+                  size="compact"
+                  data-pending={pendingCount > 0 ? "true" : "false"}
+                  aria-expanded={pendingCount > 0 ? dockExpanded : undefined}
+                  aria-controls={pendingCount > 0 ? "zeus-escalation-dock" : undefined}
+                  title={
+                    pendingCount > 0 ? t("点击展开输入框上方的裁决台") : undefined
+                  }
+                  onClick={() => {
+                    if (pendingCount > 0 || dockPendingEscalations.length > 0) {
+                      focusEscalationDock();
                     }
-                  >
-                    <StatusDot
-                      tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "muted"}
-                      pulse={runningCount > 0}
-                    />
-                    <span className="truncate">
-                      {t("{running} 项推进中 · {pending} 项待裁决", {
-                        running: runningCount,
-                        pending: pendingCount,
-                      })}
-                    </span>
-                  </PopoverTrigger>
-
-                  <PopoverPopup
-                    id="zeus-peek-popover"
-                    align="start"
-                    side="bottom"
-                    sideOffset={8}
-                    role="dialog"
-                    aria-label={t("快速裁决收件箱")}
-                    className="w-[min(560px,calc(100vw-2rem))] overflow-hidden p-0"
-                  >
-                    <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-                      <div className="flex items-center gap-2">
-                        <Inbox className="size-3.5 text-muted-foreground" />
-                        <PopoverTitle className="text-xs font-semibold">
-                          {t("快速裁决收件箱")}
-                        </PopoverTitle>
-                        {pendingCount > 0 && (
-                          <UiBadge size="sm" variant="warning">
-                            {pendingCount}
-                          </UiBadge>
-                        )}
-                      </div>
-                      <PopoverClose
-                        render={
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label={t("关闭")}
-                          />
-                        }
-                      >
-                        <X className="size-3.5" />
-                      </PopoverClose>
-                    </header>
-
-                    <div className="max-h-[65dvh] overflow-y-auto p-3.5">
-                      {pendingEscalations.length === 0 ? (
-                        <p className="py-6 text-center text-xs text-muted-foreground">
-                          {t("当前没有待拍板的强上报。")}
-                        </p>
-                      ) : (
-                        <div className="flex flex-col gap-3">
-                          {pendingEscalations.map((esc) => (
-                            <div key={esc.escalation_id} className="flex flex-col gap-1.5">
-                              <EscalationRulingCard
-                                escalation={esc}
-                                compact
-                                onResolved={() => {
-                                  handleEscalationResolved();
-                                  if (pendingEscalations.length <= 1) setPeekOpen(false);
-                                }}
-                                onConflictRefresh={handleEscalationResolved}
-                                onNavigateRun={(runId, view) => {
-                                  setPeekOpen(false);
-                                  handleNavigateRun(runId, view);
-                                }}
-                                onOpenNyxDoc={(ref) => {
-                                  setPeekOpen(false);
-                                  handleOpenNyxRef(ref);
-                                }}
-                              />
-                              {esc.zeus_thread_id && esc.zeus_thread_id !== targetThreadId && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="xs"
-                                  className="self-end text-primary hover:underline"
-                                  onClick={() => {
-                                    setPeekOpen(false);
-                                    onNavigate({ kind: "zeus", threadId: esc.zeus_thread_id });
-                                  }}
-                                >
-                                  {t("前往对应对话")} →
-                                </Button>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </PopoverPopup>
-                </Popover>
+                  }}
+                  className={cn(
+                    "gap-1.5 text-xs font-medium tabular-nums",
+                    pendingCount > 0
+                      ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <StatusDot
+                    tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "muted"}
+                    pulse={runningCount > 0}
+                  />
+                  <span className="truncate">
+                    {t("{running} 项推进中 · {pending} 项待裁决", {
+                      running: runningCount,
+                      pending: pendingCount,
+                    })}
+                  </span>
+                </Button>
               </>
             )}
 
@@ -3043,6 +3074,25 @@ export function ZeusShell({
                   )}
                 </p>
               </div>
+
+              {dockPendingEscalations.length > 0 && (
+                <div ref={dockContainerRef} className="mb-2.5 w-full">
+                  <ComposerEscalationDock
+                    escalations={dockPendingEscalations}
+                    activeEscalationId={activeDockEscalation?.escalation_id ?? null}
+                    currentThreadId={targetThreadId}
+                    expanded={dockExpanded}
+                    highlighted={dockHighlighted}
+                    onToggleExpanded={setDockExpandedOverride}
+                    onSelectEscalationId={setActiveDockEscalationId}
+                    onResolved={handleEscalationResolved}
+                    onConflictRefresh={handleEscalationResolved}
+                    onNavigateRun={handleNavigateRun}
+                    onOpenNyxDoc={handleOpenNyxRef}
+                    onJumpToThread={(tid) => onNavigate({ kind: "zeus", threadId: tid })}
+                  />
+                </div>
+              )}
 
               {composerBox}
 
@@ -3565,6 +3615,66 @@ export function ZeusShell({
                           );
                         }
 
+                        const isActionableEsc =
+                          item.data.scope === "user_inbox" &&
+                          item.data.status === "awaiting_user";
+
+                        if (isActionableEsc) {
+                          const escDisplay = resolveEscalationDisplay(
+                            item.data.question_summary,
+                            item.data.raw_error,
+                          );
+                          const isFocusedInDock =
+                            dockExpanded &&
+                            activeDockEscalation?.escalation_id === item.data.escalation_id;
+                          return (
+                            <div
+                              key={item.data.escalation_id}
+                              className={cn(
+                                "esc-timeline-anchor ml-0 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1.5 rounded-xl border px-3.5 py-2.5 text-xs transition-colors sm:ml-6 sm:flex sm:items-center sm:justify-between",
+                                isFocusedInDock
+                                  ? "border-warning/45 bg-warning-surface/45"
+                                  : "border-border bg-card/90 hover:border-warning/40",
+                              )}
+                              data-escalation-id={item.data.escalation_id}
+                              data-status={item.data.status}
+                              data-dock-active={isFocusedInDock ? "true" : "false"}
+                            >
+                              <div className="flex min-w-0 items-center gap-1.5 sm:shrink-0">
+                                <UiBadge variant="warning" size="sm" className="shrink-0">
+                                  <Scale className="size-3" aria-hidden="true" />
+                                  <span>{t("待裁决")}</span>
+                                </UiBadge>
+                                {item.data.project_slug && (
+                                  <UiBadge variant="secondary" size="sm" className="shrink-0 font-mono">
+                                    {item.data.project_slug}
+                                  </UiBadge>
+                                )}
+                              </div>
+                              <span className="col-span-2 min-w-0 break-words [overflow-wrap:anywhere] font-medium leading-relaxed text-foreground sm:order-2 sm:col-span-1 sm:flex-1">
+                                <InlineCodeText text={escDisplay.headline} />
+                              </span>
+                              <div className="col-start-2 row-start-1 shrink-0 sm:order-3">
+                                {isFocusedInDock ? (
+                                  <span className="text-2xs font-medium text-warning-foreground">
+                                    {t("已在下方裁决台展开")}
+                                  </span>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="xs"
+                                    className="esc-anchor-open"
+                                    onClick={() => focusEscalationDock(item.data.escalation_id)}
+                                  >
+                                    {t("在下方裁决台处理")}
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        }
+
                         return (
                           <div key={item.data.escalation_id} className="ml-0 sm:ml-6">
                             <EscalationRulingCard
@@ -3755,9 +3865,27 @@ export function ZeusShell({
             )}
             </div>
 
-            {/* Bottom Docked Composer */}
+            {/* Bottom Docked Escalation Tray + Composer */}
             <div className="shrink-0 bg-background/95 px-4 pt-2 pb-4 backdrop-blur-xs sm:px-6">
               <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-2">
+                {dockPendingEscalations.length > 0 && (
+                  <div ref={dockContainerRef} className="w-full">
+                    <ComposerEscalationDock
+                      escalations={dockPendingEscalations}
+                      activeEscalationId={activeDockEscalation?.escalation_id ?? null}
+                      currentThreadId={targetThreadId}
+                      expanded={dockExpanded}
+                      highlighted={dockHighlighted}
+                      onToggleExpanded={setDockExpandedOverride}
+                      onSelectEscalationId={setActiveDockEscalationId}
+                      onResolved={handleEscalationResolved}
+                      onConflictRefresh={handleEscalationResolved}
+                      onNavigateRun={handleNavigateRun}
+                      onOpenNyxDoc={handleOpenNyxRef}
+                      onJumpToThread={(tid) => onNavigate({ kind: "zeus", threadId: tid })}
+                    />
+                  </div>
+                )}
                 {sendError && (
                   <div
                     className="flex items-start gap-2 rounded-xl border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"

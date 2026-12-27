@@ -493,17 +493,27 @@ def test_symmetric_escalation_card_profile_save_override_and_peek_reply(
         overrides = httpx.get(f"{url}/api/context/overrides").json()["overrides"]
         assert any(o["escalation_id"] == esc_main.escalation_id for o in overrides)
 
-        # Background Peek & Reply resolves esc_bg in place without leaving thread_main.
-        expect(capsule).to_contain_text("1 awaiting ruling")
+        # After resolving thread_main's escalation, only other-thread esc_bg remains:
+        # Composer Dock collapses to a 1-line cross-thread bar (no narrow topbar popover).
+        expect(capsule).to_contain_text("1 awaiting ruling", timeout=10_000)
+        dock = page.locator("#zeus-escalation-dock")
+        expect(dock).to_be_visible()
+        expect(dock).to_have_attribute("data-dock-state", "collapsed")
+        expect(dock).to_have_attribute("data-dock-scope", "other")
+        expect(page.locator("#zeus-peek-popover")).to_have_count(0)
+
+        # Clicking the minimalist topbar status capsule expands the Composer Dock in place
+        # so esc_bg can be resolved without leaving thread_main.
         capsule.click()
-        popover = page.locator("#zeus-peek-popover")
-        expect(popover).to_be_visible()
-        bg_card = popover.locator(f".esc-card[data-escalation-id='{esc_bg.escalation_id}']")
+        expect(dock).to_have_attribute("data-dock-state", "expanded")
+        expect(page.locator("#zeus-peek-popover")).to_have_count(0)
+        bg_card = dock.locator(f".esc-card[data-escalation-id='{esc_bg.escalation_id}']")
         expect(bg_card).to_be_visible()
         bg_card.locator("[data-option-id='A']").click()
         bg_card.locator(".esc-confirm-btn").click()
 
         expect(capsule).to_contain_text("0 awaiting ruling", timeout=10_000)
+        expect(dock).to_have_count(0, timeout=10_000)
         assert f"/threads/{thread_main.thread_id}" in page.url
         page.close()
     finally:
@@ -1957,9 +1967,26 @@ def test_browser_escalation_raw_error_folded_and_legacy_defensive_folding(
         expect(assistant_bubble).not_to_contain_text("Observed evidence:")
         expect(assistant_bubble).not_to_contain_text("Not explicitly analyzed")
 
+        # Composer Dock holds the single authoritative ruling form (3 queued, no duplicate cards).
+        dock = page.locator("#zeus-escalation-dock")
+        expect(dock).to_be_visible(timeout=10_000)
+        expect(dock).to_have_attribute("data-dock-state", "expanded")
+        expect(dock.locator(".esc-dock-counter")).to_have_text("1 / 3")
+        expect(page.locator(".esc-card")).to_have_count(1)
+        expect(page.locator(".esc-timeline-anchor")).to_have_count(3)
+
+        def _focus_in_dock(esc_id: str):
+            anchor = page.locator(f".esc-timeline-anchor[data-escalation-id='{esc_id}']")
+            expect(anchor).to_be_visible()
+            open_btn = anchor.locator(".esc-anchor-open")
+            if open_btn.count() > 0:
+                open_btn.click()
+            card = dock.locator(f".esc-card[data-escalation-id='{esc_id}']")
+            expect(card).to_be_visible(timeout=10_000)
+            return card
+
         # 0b. Card esc-3cb535a7e292 omits duplicate summary==label and English placeholder cost
-        card_dup = page.locator(f".esc-card[data-escalation-id='{esc_dup.escalation_id}']")
-        expect(card_dup).to_be_visible()
+        card_dup = _focus_in_dock(esc_dup.escalation_id)
         opt1 = card_dup.locator("[data-option-id='opt-1']")
         expect(opt1.locator("strong")).to_have_text(dup_label)
         expect(opt1.locator("p")).to_have_count(0)
@@ -1967,8 +1994,7 @@ def test_browser_escalation_raw_error_folded_and_legacy_defensive_folding(
         expect(card_dup.locator("[data-option-id='opt-2'] .esc-failure-cost")).to_be_visible()
 
         # 1. New Hermes-summarized escalation: clean h3, recommended tag, collapsed raw_error
-        card_new = page.locator(f".esc-card[data-escalation-id='{esc_new.escalation_id}']")
-        expect(card_new).to_be_visible(timeout=10_000)
+        card_new = _focus_in_dock(esc_new.escalation_id)
         expect(card_new.locator(".esc-question")).to_contain_text("slice-2-note-detail")
         expect(card_new.locator(".esc-question")).not_to_contain_text("AssertionError")
         expect(card_new.locator(".esc-option-card")).to_have_count(3)
@@ -1992,8 +2018,7 @@ def test_browser_escalation_raw_error_folded_and_legacy_defensive_folding(
         )
 
         # 2. Legacy record (esc-f377b52dee2e): defensively folded into <details>
-        card_legacy = page.locator(f".esc-card[data-escalation-id='{esc_legacy.escalation_id}']")
-        expect(card_legacy).to_be_visible()
+        card_legacy = _focus_in_dock(esc_legacy.escalation_id)
         expect(card_legacy.locator(".esc-question")).to_contain_text("slice-2-note-detail")
         expect(card_legacy.locator(".esc-question")).not_to_contain_text("AssertionError")
         expect(card_legacy.locator(".esc-question")).not_to_contain_text(
@@ -2547,6 +2572,197 @@ def test_zeus_ux_polish_spa_thread_switch_no_draft_leak_and_inflight_send_isolat
         alpha_nav.click()
         expect(composer).to_have_value("", timeout=5_000)
 
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_composer_escalation_dock_collapse_inline_code_and_no_clipping(
+    tmp_path: Path, browser
+) -> None:
+    """Composer Dock sits above composer, renders inline code, collapses cleanly, no clip."""
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        repo: Path = ctx["repo"]
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="blacknote",
+                name="BlackNote",
+                root_path=str(repo),
+                state_dir=str(repo / ".olympus"),
+                context_path=str(olympus_home / "context" / "projects" / "blacknote.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(title="BlackNote API Alignment")
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Align like/collect interaction contract",
+                status="awaiting_human",
+            )
+        )
+        esc = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind="clarify",
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary=(
+                    "点赞与收藏接口对外返回结构存在历史分歧（`{ active, count }` 与 "
+                    "`{ liked, likeCount }`），请决定是否统一对外契约。"
+                ),
+                recommended_option_id="opt-1",
+                options=[
+                    SymmetricOption(
+                        option_id="opt-1",
+                        label="统一新契约 `{ active, count }`",
+                        summary=(
+                            "全部交互接口统一返回 `{ active, count }` 并下线旧路由 "
+                            "`POST /api/notes/:id/like-legacy`。"
+                        ),
+                        failure_cost="需同步更新 2 处旧前端调用方并回归验证。",
+                        is_do_nothing_baseline=False,
+                    ),
+                    SymmetricOption(
+                        option_id="opt-2",
+                        label="双字段兼容过渡",
+                        summary=(
+                            "响应同时返回 `{ active, count }` 与 `{ liked, likeCount }`，"
+                            "保障旧客户端无缝过渡且避免接口突发破坏。"
+                        ),
+                        failure_cost="响应体积略增，需在下个迭代清理兼容字段。",
+                        is_do_nothing_baseline=False,
+                    ),
+                    SymmetricOption(
+                        option_id="opt-3",
+                        label="保持现状暂缓",
+                        summary="暂停本次契约重构，维持现有两套字段与路由行为不变。",
+                        failure_cost="两套命名继续并存，后续维护成本更高。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+                hermes_evidence=[
+                    "路由冲突：`server/routes/detail.ts:48` 与 `server/routes/interactions.ts:112`",
+                    "当前受影响单元测试：`test/interactions.test.mjs` 共 24 项通过",
+                ],
+            )
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{ctx['url']}/threads/{thread.thread_id}")
+
+        dock = page.locator("#zeus-escalation-dock")
+        composer = page.locator("#zeus-composer")
+        expect(dock).to_be_visible(timeout=10_000)
+        expect(dock).to_have_attribute("data-dock-state", "expanded")
+        expect(composer).to_be_visible()
+
+        # 1. Dock sits directly above #zeus-composer.
+        dock_box = dock.bounding_box()
+        comp_box = composer.bounding_box()
+        assert dock_box is not None and comp_box is not None
+        assert dock_box["y"] + dock_box["height"] <= comp_box["y"] + 4
+
+        # 2. Inline backticks are rendered as <code> elements with zero raw backticks leaked.
+        card = dock.locator(f".esc-card[data-escalation-id='{esc.escalation_id}']")
+        expect(card.locator(".esc-question code")).to_have_count(2)
+        expect(card.locator("[data-option-id='opt-1'] code")).to_have_count(3)
+        expect(card.locator("[data-option-id='opt-2'] code")).to_have_count(2)
+        assert "`" not in card.inner_text()
+
+        # 3. Zero horizontal clipping across all 3 option cards on desktop and narrow mobile.
+        for vp in ({"width": 1440, "height": 900}, {"width": 390, "height": 844}):
+            page.set_viewport_size(vp)
+            page.wait_for_timeout(150)
+            overflow_report = card.evaluate(
+                """(root) => {
+                  const cards = Array.from(root.querySelectorAll('.esc-option-card'));
+                  return cards.map((el) => ({
+                    id: el.getAttribute('data-option-id'),
+                    scrollW: el.scrollWidth,
+                    clientW: el.clientWidth,
+                    rectW: Math.round(el.getBoundingClientRect().width),
+                  }));
+                }"""
+            )
+            assert len(overflow_report) == 3
+            for item in overflow_report:
+                assert item["scrollW"] <= item["clientW"] + 1, f"Clipped option at {vp}: {item}"
+
+        # 4. Collapse to 1-line compact bar and expand back cleanly.
+        page.set_viewport_size({"width": 1440, "height": 900})
+        dock.locator(".esc-dock-collapse").click()
+        expect(dock).to_have_attribute("data-dock-state", "collapsed")
+        collapsed_box = dock.bounding_box()
+        assert collapsed_box is not None and collapsed_box["height"] <= 64
+        expect(dock.locator(".esc-card")).to_have_count(0)
+
+        dock.locator(".esc-dock-expand").click()
+        expect(dock).to_have_attribute("data-dock-state", "expanded")
+        expect(card).to_be_visible()
+
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_zeus_composer_paste_dedupes_items_and_files_with_different_metadata(
+    tmp_path: Path, browser
+) -> None:
+    """Ctrl+V with duplicate clipboardData.items and files attaches once."""
+    ctx = _start_server(tmp_path)
+    try:
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 860})
+        page.goto(f"{ctx['url']}/")
+        composer = page.locator("#zeus-composer-input")
+        expect(composer).to_be_visible(timeout=10_000)
+
+        png_b64 = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+            "AAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        )
+        page.evaluate(
+            """(b64) => {
+              const bin = atob(b64);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              const fromItems = new File([bytes], "image.png", {
+                type: "image/png",
+                lastModified: 1700000000100,
+              });
+              const fromFiles = new File([bytes], "screenshot-dup.png", {
+                type: "image/png",
+                lastModified: 1700000000999,
+              });
+              const ev = new Event("paste", { bubbles: true, cancelable: true });
+              Object.defineProperty(ev, "clipboardData", {
+                value: {
+                  items: [{ kind: "file", type: "image/png", getAsFile: () => fromItems }],
+                  files: [fromFiles],
+                  getData: () => "",
+                },
+              });
+              document.getElementById("zeus-composer-input").dispatchEvent(ev);
+            }""",
+            png_b64,
+        )
+
+        thumbs = page.locator('#zeus-composer-attachments [data-attachment-status="ready"]')
+        expect(thumbs).to_have_count(1, timeout=10_000)
+        page.wait_for_timeout(300)
+        expect(page.locator("#zeus-composer-attachments [data-composer-attachment]")).to_have_count(
+            1
+        )
         page.close()
     finally:
         _stop_server(ctx)

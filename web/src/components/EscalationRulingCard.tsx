@@ -13,6 +13,7 @@ import {
   PenLine,
   Scale,
   ShieldAlert,
+  Sparkles,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -32,12 +33,14 @@ import {
   resolveEscalationDisplay,
 } from "../lib/escalationDisplay";
 import { isView, type View } from "../lib/labels";
+import { InlineCodeText } from "./InlineCodeText";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 
 export interface EscalationRulingCardProps {
   escalation: EscalationView;
   compact?: boolean;
+  embedded?: boolean;
   onResolved: (escalation: EscalationView, result?: EscalationResolveResponse) => void;
   onConflictRefresh: () => void;
   onNavigateRun: (runId: string, view?: View) => void;
@@ -117,6 +120,7 @@ function extractChosenLabel(escalation: EscalationView): string {
 export function EscalationRulingCard({
   escalation,
   compact = false,
+  embedded = false,
   onResolved,
   onConflictRefresh,
   onNavigateRun,
@@ -299,12 +303,12 @@ export function EscalationRulingCard({
               <Check className="size-3" />
               <span>{badge.label}</span>
             </UiBadge>
-            <span className="esc-receipt-question text-sm font-medium text-foreground">
-              {display.headline}
+            <span className="esc-receipt-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium text-foreground">
+              <InlineCodeText text={display.headline} />
             </span>
             {chosen && (
-              <span className="esc-receipt-choice rounded-md border border-border bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
-                {chosen}
+              <span className="esc-receipt-choice max-w-full break-words [overflow-wrap:anywhere] rounded-md border border-border bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
+                <InlineCodeText text={chosen} />
               </span>
             )}
           </div>
@@ -427,62 +431,71 @@ export function EscalationRulingCard({
 
   const gridColsClass =
     options.length === 2
-      ? "sm:grid-cols-2"
+      ? "@[500px]:grid-cols-2"
       : options.length >= 3
-        ? "sm:grid-cols-3"
-        : "grid-cols-1";
+        ? "@[520px]:grid-cols-2 @[720px]:grid-cols-3"
+        : "";
+  const detailCount =
+    (display.rawError ? 1 : 0) +
+    evidence.length +
+    limitations.length +
+    (escalation.residual_risk ? 1 : 0);
 
   return (
     <section
       className={cn(
-        "esc-card flex flex-col gap-3.5 rounded-xl border border-border bg-card shadow-2xs",
-        compact ? "p-3.5" : "p-4",
+        "esc-card @container flex min-w-0 flex-col gap-3",
+        embedded
+          ? "p-3.5 sm:px-4 sm:py-3.5"
+          : cn("rounded-xl border border-border bg-card shadow-2xs", compact ? "p-3.5" : "p-4"),
       )}
       data-escalation-id={escalation.escalation_id}
       data-status={escalation.status}
       data-risk-tier={escalation.risk_tier}
       aria-label={display.headline}
     >
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <UiBadge variant="warning" size="default">
-            <Scale className="size-3" />
-            <span>
-              {t("Hermes → Zeus 强上报")} · {escalation.status}
-            </span>
-          </UiBadge>
-          {escalation.project_slug && (
-            <UiBadge variant="secondary" size="default" className="font-mono">
-              {escalation.project_slug}
+      {!embedded && (
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <UiBadge variant="warning" size="default">
+              <Scale className="size-3" />
+              <span>
+                {t("Hermes → Zeus 强上报")} · {escalation.status}
+              </span>
             </UiBadge>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="font-mono text-2xs text-muted-foreground tabular-nums">
-            {escalation.escalation_id} · {escalation.risk_tier}
-          </span>
-          {onJumpToThread && escalation.zeus_thread_id && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              className="esc-jump-thread"
-              onClick={() => onJumpToThread(escalation.zeus_thread_id)}
-            >
-              <span>{t("前往对应对话")}</span>
-              <ArrowUpRight className="size-3" />
-            </Button>
-          )}
-        </div>
-      </header>
+            {escalation.project_slug && (
+              <UiBadge variant="secondary" size="default" className="font-mono">
+                {escalation.project_slug}
+              </UiBadge>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-2xs text-muted-foreground tabular-nums">
+              {escalation.escalation_id} · {escalation.risk_tier}
+            </span>
+            {onJumpToThread && escalation.zeus_thread_id && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="esc-jump-thread"
+                onClick={() => onJumpToThread(escalation.zeus_thread_id)}
+              >
+                <span>{t("前往对应对话")}</span>
+                <ArrowUpRight className="size-3" />
+              </Button>
+            )}
+          </div>
+        </header>
+      )}
 
-      <h3 className="esc-question text-sm font-semibold leading-snug tracking-tight text-foreground">
-        {display.headline}
+      <h3 className="esc-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-semibold leading-relaxed tracking-tight text-foreground">
+        <InlineCodeText text={display.headline} />
       </h3>
 
       {options.length > 0 && (
         <div
-          className={cn("esc-options-grid grid grid-cols-1 gap-2.5", gridColsClass)}
+          className={cn("esc-options-grid grid min-w-0 grid-cols-1 gap-2.5", gridColsClass)}
           role="radiogroup"
           aria-label={display.headline}
         >
@@ -498,10 +511,12 @@ export function EscalationRulingCard({
                 role="radio"
                 aria-checked={isSelected}
                 className={cn(
-                  "esc-option-card group flex min-w-0 flex-col justify-between overflow-hidden rounded-lg border p-3 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "esc-option-card group flex min-w-0 cursor-pointer flex-col justify-between rounded-lg border p-3 text-left transition-[border-color,background-color,box-shadow,transform] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.99]",
                   isSelected
-                    ? "border-primary bg-primary/[0.04] ring-1 ring-primary"
-                    : "border-border bg-background hover:border-input hover:bg-accent/40",
+                    ? "border-primary bg-primary/[0.05] ring-1 ring-primary shadow-2xs"
+                    : isRecommended
+                      ? "border-primary/40 bg-primary/[0.02] hover:border-primary/65 hover:bg-primary/[0.045]"
+                      : "border-border bg-background hover:border-input hover:bg-accent/40",
                 )}
                 data-option-id={opt.option_id}
                 data-baseline={opt.is_do_nothing_baseline ? "true" : "false"}
@@ -510,8 +525,8 @@ export function EscalationRulingCard({
                 onClick={() => setSelectedOptionId(opt.option_id)}
               >
                 <div className="flex min-w-0 flex-col gap-2">
-                  <div className="flex min-w-0 items-center justify-between gap-2">
-                    <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
+                    <span className="inline-flex min-w-0 items-center gap-2">
                       <span
                         aria-hidden="true"
                         className={cn(
@@ -526,7 +541,7 @@ export function EscalationRulingCard({
                       <span
                         title={opt.option_id}
                         className={cn(
-                          "inline-block h-5 max-w-full min-w-5 truncate rounded px-1.5 text-center font-mono text-2xs font-semibold leading-5",
+                          "inline-block max-w-full break-all rounded px-1.5 py-0.5 font-mono text-2xs font-semibold leading-tight",
                           isSelected
                             ? "bg-primary text-primary-foreground"
                             : "border border-border bg-secondary text-foreground",
@@ -535,10 +550,15 @@ export function EscalationRulingCard({
                         {opt.option_id}
                       </span>
                     </span>
-                    <span className="inline-flex items-center gap-1 shrink-0">
+                    <span className="inline-flex flex-wrap items-center gap-1 shrink-0">
                       {isRecommended && (
-                        <UiBadge className="esc-recommended-tag shrink-0" variant="info" size="sm">
-                          {t("建议")}
+                        <UiBadge
+                          className="esc-recommended-tag shrink-0 font-semibold"
+                          variant="info"
+                          size="sm"
+                        >
+                          <Sparkles className="size-2.5 shrink-0" aria-hidden="true" />
+                          <span>{t("建议")}</span>
                         </UiBadge>
                       )}
                       {opt.is_do_nothing_baseline && (
@@ -548,24 +568,24 @@ export function EscalationRulingCard({
                       )}
                     </span>
                   </div>
-                  <strong className="text-xs font-semibold leading-snug text-foreground">
-                    {opt.label}
+                  <strong className="min-w-0 break-words [overflow-wrap:anywhere] text-[13px] font-semibold leading-snug text-foreground">
+                    <InlineCodeText text={opt.label} />
                   </strong>
                   {distinctSummary && (
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      {distinctSummary}
+                    <p className="min-w-0 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-muted-foreground">
+                      <InlineCodeText text={distinctSummary} />
                     </p>
                   )}
                 </div>
 
                 {showFailureCost && (
-                  <div className="esc-failure-cost mt-3 flex flex-col gap-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-2">
+                  <div className="esc-failure-cost mt-3 flex min-w-0 flex-col gap-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-2">
                     <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
                       <AlertTriangle className="size-3 shrink-0 text-warning" />
                       <span>{t("失败代价")}</span>
                     </span>
-                    <span className="text-xs leading-snug text-foreground/85">
-                      {opt.failure_cost}
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs leading-snug text-foreground/85">
+                      <InlineCodeText text={opt.failure_cost} />
                     </span>
                   </div>
                 )}
@@ -581,11 +601,18 @@ export function EscalationRulingCard({
           data-has-raw-error={display.rawError ? "true" : "false"}
           data-legacy-folded={display.isLegacyFolded ? "true" : "false"}
         >
-          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
-            <ChevronRight className="size-3.5 transition-transform duration-150 group-open:rotate-90" />
-            <span>
-              {display.rawError ? t("查看原始报错与证据") : t("证据与局限性")}
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
+              <span>
+                {display.rawError ? t("查看原始报错与证据") : t("技术细节与证据")}
+              </span>
             </span>
+            {detailCount > 0 && (
+              <span className="rounded-full bg-secondary/80 px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground">
+                {detailCount}
+              </span>
+            )}
           </summary>
           <div className="flex flex-col gap-2.5 border-t border-border/70 px-3 py-2.5 text-xs">
             {display.rawError && (
@@ -605,7 +632,9 @@ export function EscalationRulingCard({
                 </div>
                 <ul className="m-0 flex flex-col gap-1 pl-4 text-foreground/90">
                   {evidence.map((item, idx) => (
-                    <li key={idx}>{item}</li>
+                    <li key={idx} className="min-w-0 break-words [overflow-wrap:anywhere]">
+                      <InlineCodeText text={item} />
+                    </li>
                   ))}
                 </ul>
               </div>
@@ -617,7 +646,9 @@ export function EscalationRulingCard({
                 </div>
                 <ul className="m-0 flex flex-col gap-1 pl-4 text-foreground/90">
                   {limitations.map((item, idx) => (
-                    <li key={idx}>{item}</li>
+                    <li key={idx} className="min-w-0 break-words [overflow-wrap:anywhere]">
+                      <InlineCodeText text={item} />
+                    </li>
                   ))}
                 </ul>
               </div>
@@ -627,7 +658,9 @@ export function EscalationRulingCard({
                 <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
                   {t("残余风险")}
                 </div>
-                <p className="text-foreground/90">{escalation.residual_risk}</p>
+                <p className="min-w-0 break-words [overflow-wrap:anywhere] text-foreground/90">
+                  <InlineCodeText text={escalation.residual_risk} />
+                </p>
               </div>
             )}
           </div>

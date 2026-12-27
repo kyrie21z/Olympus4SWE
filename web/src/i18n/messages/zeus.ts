@@ -17,11 +17,27 @@ export const EN: Record<string, string> = {
   "固定展开侧边栏": "Pin sidebar open",
   "查看项目运行": "View project runs",
 
-  // Peek & Reply Popover
+  // Peek & Reply / Composer Escalation Dock
   "快速裁决收件箱": "Peek & Reply Inbox",
   "当前没有待拍板的强上报。": "No escalations awaiting your ruling.",
   "前往对应对话": "Open thread",
   "关闭": "Close",
+  "待裁决停靠栏": "Escalation Ruling Dock",
+  "待裁决": "Awaiting Ruling",
+  "待裁决 {count}": "{count} awaiting",
+  "待裁决 {index}/{total}": "Ruling {index}/{total}",
+  "其他对话待裁决": "Other Thread Ruling",
+  "其他对话有 {count} 项待裁决": "{count} awaiting in other threads",
+  "展开裁决": "Expand",
+  "展开处理": "Review",
+  "收起裁决台": "Collapse ruling dock",
+  "收起": "Collapse",
+  "前往": "Open",
+  "上一项待裁决": "Previous escalation",
+  "下一项待裁决": "Next escalation",
+  "已在下方裁决台展开": "Open in composer dock below",
+  "在下方裁决台处理": "Review in dock",
+  "点击展开输入框上方的裁决台": "Focus ruling dock above composer",
 
   // Engine / Budget Pill
   "引擎": "Engine",
@@ -70,6 +86,7 @@ export const EN: Record<string, string> = {
   "确认裁决（选 {opt}）": "Confirm Ruling ({opt})",
   "正在提交裁决…": "Submitting ruling…",
   "查看原始报错与证据": "View raw error & evidence",
+  "技术细节与证据": "Technical details & evidence",
   "原始报错": "Raw error",
   "证据与局限性": "Evidence & limitations",
   "Hermes 证据": "Hermes evidence",

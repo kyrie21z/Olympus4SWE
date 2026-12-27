@@ -13,7 +13,7 @@ import {
   Tag,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   getZeusProjectMessages,
@@ -23,6 +23,7 @@ import {
 } from "../api/zeusClient";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
+import { tokenizeInlineCode, tokenizeInlineMarkdown } from "../lib/inlineCode";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Separator } from "./ui/separator";
@@ -91,6 +92,50 @@ export interface ProjectContextRailProps {
   onOpenRuns: (projectSlug: string) => void;
   onContinueProject: (projectSlug: string) => void;
   onAliasesUpdated?: () => void;
+}
+
+function renderInlineCodeNodes(text: string, keyPrefix: string) {
+  return tokenizeInlineCode(text).map((tok, idx) =>
+    tok.kind === "code" ? (
+      <code
+        key={`${keyPrefix}-c-${idx}`}
+        className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.9em] font-medium text-foreground [box-decoration-break:clone]"
+      >
+        {tok.value}
+      </code>
+    ) : (
+      <Fragment key={`${keyPrefix}-t-${idx}`}>{tok.value}</Fragment>
+    ),
+  );
+}
+
+function InlinePreviewMarkdown({ text }: { text: string }) {
+  const tokens = tokenizeInlineMarkdown(text);
+  if (tokens.length === 0) return null;
+  return (
+    <>
+      {tokens.map((tok, idx) => {
+        if (tok.kind === "code") {
+          return (
+            <code
+              key={idx}
+              className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.9em] font-medium text-foreground [box-decoration-break:clone]"
+            >
+              {tok.value}
+            </code>
+          );
+        }
+        if (tok.kind === "strong") {
+          return (
+            <strong key={idx} className="font-semibold text-foreground">
+              {renderInlineCodeNodes(tok.value, `s-${idx}`)}
+            </strong>
+          );
+        }
+        return <Fragment key={idx}>{tok.value}</Fragment>;
+      })}
+    </>
+  );
 }
 
 export function ProjectContextRail({
@@ -360,7 +405,7 @@ export function ProjectContextRail({
                     <div className="text-xs font-medium leading-snug text-foreground">
                       <span className="mr-1 text-primary">{t("问")}：</span>
                       <span className="line-clamp-3 whitespace-pre-wrap break-words">
-                        {pair.user.content}
+                        <InlinePreviewMarkdown text={pair.user.content} />
                       </span>
                     </div>
                   )}
@@ -371,7 +416,7 @@ export function ProjectContextRail({
                       <div className="text-2xs leading-relaxed text-muted-foreground">
                         <span className="mr-1 font-medium text-foreground/80">{t("答")}：</span>
                         <span className="line-clamp-4 whitespace-pre-wrap break-words">
-                          {pair.assistant.content}
+                          <InlinePreviewMarkdown text={pair.assistant.content} />
                         </span>
                       </div>
                     </>

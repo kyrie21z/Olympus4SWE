@@ -66,6 +66,7 @@ from olympus.session.zeus import (
     ZeusProjectDelegationResult,
     ZeusService,
     ZeusToolkit,
+    _build_hermes_handoff_retry_escalation,
     _handoff_approved_spec_to_hermes,
     build_default_escalation_resume_bridge,
 )
@@ -2192,3 +2193,87 @@ def test_resolve_user_escalation_fenced_rolls_back_preflipped_delegation(
     assert after_del.status == "awaiting_human"
     assert after_del.summary == "等待人工拍板"
     assert len(pings) >= 2
+
+
+def test_build_hermes_handoff_retry_escalation_sanitizes_stale_stage1_forks_and_blocks(
+    tmp_path: Path,
+) -> None:
+    """Issue #537: retry escalation clears stale Stage-1 decision_forks and handoff blocks."""
+    from olympus.core.four_agent_bridge import build_four_agent_spec_preview
+    from olympus.core.global_contracts import FourAgentSpecPreview
+
+    _olympus_home, _repo_root, project, _gstore = _init_project(tmp_path)
+    goal_spec = _make_goal_spec(version=2)
+    delib_summary = _make_deliberation_summary(spec_version=2, include_fork=True)
+
+    # Path A: packet already has a stale Stage-1 spec_preview with blocking decision_forks
+    # and can_handoff_to_hermes=False.
+    stale_preview = build_four_agent_spec_preview(
+        run_id="run-stale-01",
+        goal_spec=goal_spec,
+        deliberation_summary=delib_summary,
+        can_handoff_to_hermes=False,
+        handoff_blocked_reason="need workspace binding",
+    )
+    assert len(stale_preview.decision_forks) == 1
+    assert stale_preview.decision_forks[0].blocking is True
+    assert stale_preview.can_handoff_to_hermes is False
+
+    packet_with_stale_preview = EscalationPacket(
+        escalation_id="esc-stage1-stale",
+        delegation_id="del-stage1-stale",
+        zeus_thread_id="zeus-thread-1",
+        project_id=project.project_id,
+        run_id="run-stale-01",
+        pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        question_summary="Stage 1 spec ruling",
+        spec_preview=stale_preview,
+    )
+    retry_from_packet = _build_hermes_handoff_retry_escalation(
+        run_id="run-stale-01",
+        goal_spec=goal_spec,
+        goal_spec_hash=goal_spec.content_hash,
+        acceptance_spec_hash="sha256:abcdef1234567890abcd",
+        handoff_key="hk-001",
+        target_hermes_thread_id="hermes-thread-1",
+        error_summary="provider_error: upstream 503",
+        packet=packet_with_stale_preview,
+        delib_summary=delib_summary,
+    )
+    assert retry_from_packet["category"] == "failed"
+    assert [opt["option_id"] for opt in retry_from_packet["options"]] == [
+        "handoff_hermes",
+        "hold_for_now",
+    ]
+    sanitized_a = FourAgentSpecPreview.model_validate(retry_from_packet["spec_preview"])
+    assert sanitized_a.decision_forks == []
+    assert sanitized_a.can_handoff_to_hermes is True
+    assert sanitized_a.handoff_blocked_reason == ""
+
+    # Path B: fallback build_four_agent_spec_preview when packet.spec_preview is None
+    # must also strip unresolved pending_decisions from delib_summary.
+    packet_without_preview = EscalationPacket(
+        escalation_id="esc-stage1-noprev",
+        delegation_id="del-stage1-noprev",
+        zeus_thread_id="zeus-thread-1",
+        project_id=project.project_id,
+        run_id="run-stale-02",
+        pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        question_summary="Stage 1 spec ruling",
+        spec_preview=None,
+    )
+    retry_fallback = _build_hermes_handoff_retry_escalation(
+        run_id="run-stale-02",
+        goal_spec=goal_spec,
+        goal_spec_hash=goal_spec.content_hash,
+        acceptance_spec_hash="sha256:1234567890abcdef1234",
+        handoff_key="hk-002",
+        target_hermes_thread_id="hermes-thread-1",
+        error_summary="provider_error: timeout",
+        packet=packet_without_preview,
+        delib_summary=delib_summary,
+    )
+    sanitized_b = FourAgentSpecPreview.model_validate(retry_fallback["spec_preview"])
+    assert sanitized_b.decision_forks == []
+    assert sanitized_b.can_handoff_to_hermes is True
+    assert sanitized_b.handoff_blocked_reason == ""

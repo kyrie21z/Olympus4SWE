@@ -24,11 +24,13 @@ from olympus.harness.driver import (
 )
 from olympus.harness.driver_provider import (
     DriverLLMProvider,
+    _is_stepdown_eligible_error,
+    _step_down_thinking_level,
     resolve_control_plane_provider,
 )
 from olympus.harness.pi import _prepare_gateway_config
 from olympus.providers.auth import ExternalGatewayBinding
-from olympus.providers.types import ChatMessage, MockLLMProvider, ToolSpec
+from olympus.providers.types import ChatMessage, MockLLMProvider, ProviderError, ToolSpec
 from olympus.session.executor import RunExecutionManager
 from olympus.session.runner import SessionConfig
 from olympus.web.supervisor import RunSupervisor
@@ -59,7 +61,7 @@ class _FakeRelayGatewayProvider:
 class _RecordingDriver:
     name = "pi"
 
-    def __init__(self, responses: list[TurnOutcome]) -> None:
+    def __init__(self, responses: list[TurnOutcome | BaseException]) -> None:
         self._responses = list(responses)
         self.requests: list[DriverTurnRequest] = []
 
@@ -72,7 +74,10 @@ class _RecordingDriver:
     ) -> TurnOutcome:
         del on_event, on_handle
         self.requests.append(request)
-        return self._responses.pop(0)
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
 
 
 def test_role_model_defaults_resolves_atomic_targets_without_cross_slot_leakage() -> None:
@@ -640,3 +645,284 @@ def test_driver_llm_provider_fails_closed_for_antigravity_control_plane(
             target=DriverTarget(driver="agy", model="gemini-4-neon-high"),
             workspace_root=tmp_path,
         )
+
+
+def test_thinking_step_down_helpers_contract() -> None:
+    assert _step_down_thinking_level("xhigh") == "high"
+    assert _step_down_thinking_level("HIGH") == "medium"
+    assert _step_down_thinking_level(" medium ") == "low"
+    assert _step_down_thinking_level("low") is None
+    assert _step_down_thinking_level("minimal") is None
+    assert _step_down_thinking_level("off") is None
+    assert _step_down_thinking_level(None) is None
+    assert _step_down_thinking_level("unknown") is None
+
+    # Transient upstream deadline / overload errors are eligible.
+    assert _is_stepdown_eligible_error("pi_error: Interaction ended with status failed") is True
+    assert _is_stepdown_eligible_error("request timed out after 258s") is True
+    assert _is_stepdown_eligible_error("TimeoutError: upstream timeout") is True
+    assert _is_stepdown_eligible_error("model is overloaded") is True
+    assert _is_stepdown_eligible_error("HTTP 502 Bad Gateway") is True
+    assert _is_stepdown_eligible_error("HTTP 503 Service Unavailable") is True
+    assert _is_stepdown_eligible_error("HTTP 504 Gateway Timeout") is True
+
+    # Port numbers must not falsely trigger HTTP code matches.
+    assert _is_stepdown_eligible_error("failed connecting to http://127.0.0.1:503/api") is False
+
+    # Permanent auth / client errors must be strictly rejected even alongside transient tokens.
+    assert _is_stepdown_eligible_error("pi_error: 401 unauthorized") is False
+    assert _is_stepdown_eligible_error("HTTP 403 Forbidden") is False
+    assert _is_stepdown_eligible_error("invalid api key provided") is False
+    assert _is_stepdown_eligible_error("invalid tool-call payload") is False
+    assert _is_stepdown_eligible_error("401 unauthorized: request timed out") is False
+    assert _is_stepdown_eligible_error("") is False
+
+
+def test_driver_llm_provider_steps_down_high_to_medium_on_interaction_failure_and_keeps_target(
+    tmp_path: Path,
+) -> None:
+    target = DriverTarget(
+        driver="pi",
+        model="google-ai-ultra/gemini-4-neon",
+        thinking_level="high",
+    )
+    fake_driver = _RecordingDriver(
+        responses=[
+            TurnOutcome(
+                completed=False,
+                stop_reason="pi_error: Interaction ended with status failed",
+                final_content="",
+                steps_taken=1,
+                total_input_tokens=400,
+                total_output_tokens=25,
+            ),
+            TurnOutcome(
+                completed=True,
+                stop_reason="stop",
+                final_content="Recovered answer at medium.",
+                steps_taken=1,
+                total_input_tokens=420,
+                total_output_tokens=80,
+            ),
+            TurnOutcome(
+                completed=True,
+                stop_reason="stop",
+                final_content="Next turn back at high.",
+                steps_taken=1,
+                total_input_tokens=50,
+                total_output_tokens=10,
+            ),
+        ]
+    )
+    provider = DriverLLMProvider(
+        target=target,
+        workspace_root=tmp_path,
+        driver=fake_driver,
+    )
+
+    resp = provider.complete(messages=[ChatMessage(role="user", content="Plan full build.")])
+    assert resp.content == "Recovered answer at medium."
+    assert resp.usage.input_tokens == 820
+    assert resp.usage.output_tokens == 105
+    assert [req.thinking_level for req in fake_driver.requests] == ["high", "medium"]
+
+    # Subsequent complete() calls must still use the unmutated target thinking_level.
+    assert provider.target.thinking_level == "high"
+    resp2 = provider.complete(messages=[ChatMessage(role="user", content="Short follow-up.")])
+    assert resp2.content == "Next turn back at high."
+    assert [req.thinking_level for req in fake_driver.requests] == ["high", "medium", "high"]
+
+
+def test_driver_llm_provider_steps_down_xhigh_through_high_to_medium_and_bounds_retries(
+    tmp_path: Path,
+) -> None:
+    target = DriverTarget(
+        driver="pi",
+        model="google-ai-ultra/gemini-4-neon",
+        thinking_level="xhigh",
+    )
+    fake_driver = _RecordingDriver(
+        responses=[
+            TurnOutcome(
+                completed=False,
+                stop_reason="pi_error: Interaction ended with status failed",
+                final_content="",
+                steps_taken=1,
+                total_input_tokens=100,
+                total_output_tokens=10,
+            ),
+            RuntimeError("upstream 503 overloaded"),
+            TurnOutcome(
+                completed=True,
+                stop_reason="stop",
+                final_content="Recovered at medium after two step-downs.",
+                steps_taken=1,
+                total_input_tokens=150,
+                total_output_tokens=40,
+            ),
+        ]
+    )
+    provider = DriverLLMProvider(
+        target=target,
+        workspace_root=tmp_path,
+        driver=fake_driver,
+    )
+
+    resp = provider.complete(messages=[ChatMessage(role="user", content="Heavy reasoning.")])
+    assert resp.content == "Recovered at medium after two step-downs."
+    assert resp.usage.input_tokens == 250
+    assert resp.usage.output_tokens == 50
+    assert [req.thinking_level for req in fake_driver.requests] == ["xhigh", "high", "medium"]
+    assert provider.target.thinking_level == "xhigh"
+
+    # Bounded to at most 2 step-downs even if "medium" could theoretically drop to "low".
+    exhausted_driver = _RecordingDriver(
+        responses=[
+            TurnOutcome(
+                completed=False,
+                stop_reason="pi_error: Interaction ended with status failed",
+                final_content="",
+                steps_taken=1,
+            ),
+            TurnOutcome(
+                completed=False,
+                stop_reason="pi_error: 504 gateway timeout",
+                final_content="",
+                steps_taken=1,
+            ),
+            TurnOutcome(
+                completed=False,
+                stop_reason="pi_error: overloaded",
+                final_content="",
+                steps_taken=1,
+            ),
+        ]
+    )
+    exhausted_provider = DriverLLMProvider(
+        target=target,
+        workspace_root=tmp_path,
+        driver=exhausted_driver,
+    )
+    with pytest.raises(ProviderError, match="overloaded"):
+        exhausted_provider.complete(messages=[ChatMessage(role="user", content="Still failing.")])
+    assert [req.thinking_level for req in exhausted_driver.requests] == [
+        "xhigh",
+        "high",
+        "medium",
+    ]
+
+
+def test_driver_llm_provider_does_not_step_down_on_permanent_errors(
+    tmp_path: Path,
+) -> None:
+    target = DriverTarget(
+        driver="pi",
+        model="google-ai-ultra/gemini-4-neon",
+        thinking_level="high",
+    )
+
+    outcome_driver = _RecordingDriver(
+        responses=[
+            TurnOutcome(
+                completed=False,
+                stop_reason="pi_error: 401 unauthorized",
+                final_content="",
+                steps_taken=1,
+                total_input_tokens=10,
+                total_output_tokens=0,
+            ),
+        ]
+    )
+    provider = DriverLLMProvider(
+        target=target,
+        workspace_root=tmp_path,
+        driver=outcome_driver,
+    )
+    with pytest.raises(ProviderError, match="401 unauthorized"):
+        provider.complete(messages=[ChatMessage(role="user", content="Auth error.")])
+    assert [req.thinking_level for req in outcome_driver.requests] == ["high"]
+
+    exc_driver = _RecordingDriver(
+        responses=[RuntimeError("pi_error: 403 forbidden api key")]
+    )
+    provider_exc = DriverLLMProvider(
+        target=target,
+        workspace_root=tmp_path,
+        driver=exc_driver,
+    )
+    with pytest.raises(ProviderError, match="403 forbidden"):
+        provider_exc.complete(messages=[ChatMessage(role="user", content="Forbidden.")])
+    assert [req.thinking_level for req in exc_driver.requests] == ["high"]
+
+
+def test_driver_llm_provider_format_repair_stays_on_stepped_down_thinking_level(
+    tmp_path: Path,
+) -> None:
+    target = DriverTarget(
+        driver="pi",
+        model="google-ai-ultra/gemini-4-neon",
+        thinking_level="high",
+    )
+    fake_driver = _RecordingDriver(
+        responses=[
+            TurnOutcome(
+                completed=False,
+                stop_reason="pi_error: Interaction ended with status failed",
+                final_content="",
+                steps_taken=1,
+                total_input_tokens=300,
+                total_output_tokens=20,
+            ),
+            TurnOutcome(
+                completed=True,
+                stop_reason="stop",
+                final_content='{"tool_calls": [{"name": "unknown_tool", "arguments": {}}]}',
+                steps_taken=1,
+                total_input_tokens=200,
+                total_output_tokens=30,
+            ),
+            TurnOutcome(
+                completed=True,
+                stop_reason="stop",
+                final_content=json.dumps(
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {"name": "list_projects", "arguments": {"include_archived": True}}
+                        ],
+                    }
+                ),
+                steps_taken=1,
+                total_input_tokens=210,
+                total_output_tokens=35,
+            ),
+        ]
+    )
+    provider = DriverLLMProvider(
+        target=target,
+        workspace_root=tmp_path,
+        driver=fake_driver,
+    )
+    tools = [
+        ToolSpec(
+            name="list_projects",
+            description="List registered projects.",
+            parameters={"type": "object", "properties": {"include_archived": {"type": "boolean"}}},
+        )
+    ]
+
+    resp = provider.complete(
+        messages=[ChatMessage(role="user", content="List archived projects.")],
+        tools=tools,
+    )
+    assert [req.thinking_level for req in fake_driver.requests] == [
+        "high",
+        "medium",
+        "medium",
+    ]
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].name == "list_projects"
+    assert resp.tool_calls[0].arguments == {"include_archived": True}
+    assert resp.usage.input_tokens == 710
+    assert resp.usage.output_tokens == 85
+    assert provider.target.thinking_level == "high"

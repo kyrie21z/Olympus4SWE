@@ -9,6 +9,7 @@ Zeus and Hermes execute their control-plane turns through the same external
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,7 @@ from olympus.harness.driver import (
     DriverTurnRequest,
     ExecutionDriversConfig,
     ExternalDriverUnavailableError,
+    TurnOutcome,
     default_driver_factories,
 )
 from olympus.harness.parsing import extract_json_payload
@@ -53,6 +55,55 @@ Rules:
 2. `arguments` MUST be a JSON object matching the tool's parameter schema.
 3. Never fabricate tool results; if you need data or actions, emit `tool_calls` and wait.
 """
+
+
+_THINKING_STEP_DOWN: dict[str, str] = {
+    "xhigh": "high",
+    "high": "medium",
+    "medium": "low",
+}
+
+_MAX_THINKING_STEP_DOWNS = 2
+
+_STEPDOWN_PERMANENT_ERROR_MARKERS: tuple[str, ...] = (
+    "api key",
+    "invalid_api_key",
+    "unauthorized",
+    "forbidden",
+    "invalid tool-call payload",
+    "invalid_request_error",
+    "invalid argument",
+)
+_STEPDOWN_PERMANENT_HTTP_CODE_RE = re.compile(r"(?<!:)\b(?:401|403)\b")
+
+_STEPDOWN_TRANSIENT_ERROR_MARKERS: tuple[str, ...] = (
+    "interaction ended with status failed",
+    "timed out",
+    "timeout",
+    "overloaded",
+)
+_STEPDOWN_TRANSIENT_HTTP_CODE_RE = re.compile(r"(?<!:)\b(?:502|503|504)\b")
+
+
+def _step_down_thinking_level(level: str | None) -> str | None:
+    """Return the next lower thinking level, or ``None`` when no further step-down applies."""
+    if not level:
+        return None
+    return _THINKING_STEP_DOWN.get(level.strip().lower())
+
+
+def _is_stepdown_eligible_error(reason: str) -> bool:
+    """Return True when ``reason`` indicates a transient upstream deadline/overload failure."""
+    lowered = (reason or "").strip().lower()
+    if not lowered:
+        return False
+    if any(marker in lowered for marker in _STEPDOWN_PERMANENT_ERROR_MARKERS) or bool(
+        _STEPDOWN_PERMANENT_HTTP_CODE_RE.search(lowered)
+    ):
+        return False
+    return any(marker in lowered for marker in _STEPDOWN_TRANSIENT_ERROR_MARKERS) or bool(
+        _STEPDOWN_TRANSIENT_HTTP_CODE_RE.search(lowered)
+    )
 
 
 def _format_tool_catalog(tools: Sequence[ToolSpec]) -> str:
@@ -272,6 +323,68 @@ class DriverLLMProvider:
         """Return the underlying external ``AgentDriver`` backing this provider."""
         return self._driver
 
+    def _run_turn_with_stepdown(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        thinking_level: str | None,
+        remaining_step_downs: int,
+    ) -> tuple[TurnOutcome, int, int, str | None, int]:
+        """Run one driver turn, stepping down ``thinking_level`` on transient failures."""
+        cur_thinking = thinking_level
+        step_downs_left = remaining_step_downs
+        in_tokens = 0
+        out_tokens = 0
+
+        while True:
+            request = DriverTurnRequest(
+                workspace_path=self.workspace_root,
+                env_root=self.workspace_root,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                actor=self.actor,
+                read_only=True,
+                disable_tools=True,
+                max_steps=1,
+                model=self.target.model,
+                pi_provider=self.target.effective_pi_provider(),
+                thinking_level=cur_thinking,
+                context_window=self.target.context_window,
+            )
+            try:
+                outcome = self._driver.run_turn(request)
+            except Exception as exc:  # noqa: BLE001 - wrap external driver errors uniformly
+                exc_reason = f"{type(exc).__name__}: {exc}"
+                next_thinking = (
+                    _step_down_thinking_level(cur_thinking)
+                    if step_downs_left > 0 and _is_stepdown_eligible_error(exc_reason)
+                    else None
+                )
+                if next_thinking is not None:
+                    cur_thinking = next_thinking
+                    step_downs_left -= 1
+                    continue
+                raise ProviderError(f"{self.provider_name} turn failed: {exc}") from exc
+
+            in_tokens += outcome.total_input_tokens
+            out_tokens += outcome.total_output_tokens
+            if not outcome.completed and not outcome.final_content.strip():
+                next_thinking = (
+                    _step_down_thinking_level(cur_thinking)
+                    if step_downs_left > 0 and _is_stepdown_eligible_error(outcome.stop_reason)
+                    else None
+                )
+                if next_thinking is not None:
+                    cur_thinking = next_thinking
+                    step_downs_left -= 1
+                    continue
+                raise ProviderError(
+                    f"{self.provider_name} did not complete ({outcome.stop_reason})"
+                )
+
+            return outcome, in_tokens, out_tokens, cur_thinking, step_downs_left
+
     def complete(
         self,
         *,
@@ -299,33 +412,24 @@ class DriverLLMProvider:
         total_in = 0
         total_out = 0
         prompt = user_prompt
+        cur_thinking = eff_thinking
+        remaining_step_downs = _MAX_THINKING_STEP_DOWNS
 
         for attempt in range(2 if tools else 1):
-            request = DriverTurnRequest(
-                workspace_path=self.workspace_root,
-                env_root=self.workspace_root,
+            (
+                outcome,
+                turn_in,
+                turn_out,
+                cur_thinking,
+                remaining_step_downs,
+            ) = self._run_turn_with_stepdown(
                 system_prompt=system_prompt,
                 user_prompt=prompt,
-                actor=self.actor,
-                read_only=True,
-                disable_tools=True,
-                max_steps=1,
-                model=self.target.model,
-                pi_provider=self.target.effective_pi_provider(),
-                thinking_level=eff_thinking,
-                context_window=self.target.context_window,
+                thinking_level=cur_thinking,
+                remaining_step_downs=remaining_step_downs,
             )
-            try:
-                outcome = self._driver.run_turn(request)
-            except Exception as exc:  # noqa: BLE001 - wrap external driver errors uniformly
-                raise ProviderError(f"{self.provider_name} turn failed: {exc}") from exc
-
-            total_in += outcome.total_input_tokens
-            total_out += outcome.total_output_tokens
-            if not outcome.completed and not outcome.final_content.strip():
-                raise ProviderError(
-                    f"{self.provider_name} did not complete ({outcome.stop_reason})"
-                )
+            total_in += turn_in
+            total_out += turn_out
 
             if not tools:
                 return LLMResponse(

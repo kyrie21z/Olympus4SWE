@@ -179,3 +179,29 @@ def test_safety_circuit_breaker_prompt_distinct_from_step_limit_wording() -> Non
     assert "SAFETY CIRCUIT-BREAKER" in msg
     assert str(DEFAULT_SAFETY_MAX_STEPS) in msg
     assert "Tool step limit" not in msg
+
+
+def test_stall_guard_multiline_json_failure_distinguishes_distinct_payloads() -> None:
+    guard = _LoopStallGuard()
+    err_a = '{\n  "status": "failed",\n  "summary": "lint failed on a.py"\n}'
+    err_b = '{\n  "status": "failed",\n  "summary": "mypy failed on b.py"\n}'
+    err_c = '{\n  "status": "failed",\n  "summary": "pytest failed on c.py"\n}'
+
+    # Distinct multiline JSON failures must not collapse onto "{" as repeated_error.
+    ev_a = StallToolEvent("run_local_fast_checks", {}, err_a, ok=False)
+    ev_b = StallToolEvent("run_local_fast_checks", {}, err_b, ok=False)
+    ev_c = StallToolEvent("run_local_fast_checks", {}, err_c, ok=False)
+    assert guard.record_step([ev_a]).action == "continue"
+    assert guard.record_step([ev_b]).action == "continue"
+    res3 = guard.record_step([ev_c])
+    assert res3.reason != "repeated_error"
+
+    # Repeating the exact same multiline JSON failure triggers repeated_error with readable detail.
+    guard2 = _LoopStallGuard()
+    assert guard2.record_step([ev_a]).action == "continue"
+    assert guard2.record_step([ev_a]).action == "continue"
+    pivot = guard2.record_step([ev_a])
+    assert pivot.action == "pivot"
+    assert pivot.reason == "repeated_error"
+    assert "lint failed on a.py" in pivot.detail
+    assert pivot.detail != "same tool error repeated 3 times ({)"

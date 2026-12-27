@@ -111,6 +111,14 @@ def _extract_error_signature(tool_name: str, output: str, ok: bool | None) -> st
                 return _normalize_error_text(err_raw) or f"{tool_name}:failed"
             if parsed.get("ok") is True and ok is None:
                 return None
+            if ok is False:
+                compact = str(
+                    parsed.get("error")
+                    or parsed.get("message")
+                    or parsed.get("summary")
+                    or json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+                )
+                return _normalize_error_text(compact) or f"{tool_name}:failed"
     if stripped.startswith("BLOCKED:") or stripped.lower().startswith("error:"):
         return _normalize_error_text(stripped) or f"{tool_name}:error"
     if ok is False:

@@ -800,7 +800,7 @@ def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_paused
                 usage=UsageStats(input_tokens=10, output_tokens=10),
             )
         if step["i"] == 3:
-            raise RuntimeError("upstream 503 unavailable")
+            raise RuntimeError("401 unauthorized: invalid api key")
         if step["i"] == 4:
             return LLMResponse(
                 content="",
@@ -834,13 +834,13 @@ def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_paused
     try:
         turn, _ = hermes.send_message("Inspect repo and summarize")
         hermes.close()
-        assert turn.stop_reason == "provider_error: upstream 503 unavailable"
+        assert turn.stop_reason == "provider_error: 401 unauthorized: invalid api key"
         assert len(turn.dispatched_runs) == 1
         card = turn.dispatched_runs[0]
         assert card.run_id.startswith("orch-")
         assert card.workflow_name == "hermes_orchestrator"
         assert card.status == "paused"
-        assert "provider_error: upstream 503 unavailable" in turn.assistant_message.content
+        assert "provider_error: 401 unauthorized: invalid api key" in turn.assistant_message.content
         assert card.run_id in turn.assistant_message.content
         assert not turn.assistant_message.content.startswith("Dispatched ")
 
@@ -852,7 +852,9 @@ def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_paused
         ]
         assert status_events
         assert status_events[-1].payload["to"] == RunStatus.PAUSED.value
-        assert "upstream 503 unavailable" in str(status_events[-1].payload.get("reason", ""))
+        assert "401 unauthorized: invalid api key" in str(
+            status_events[-1].payload.get("reason", "")
+        )
 
         # Subsequent retry on the same thread transitions PAUSED -> RUNNING cleanly.
         retry_turn, _ = hermes.send_message("Retry handoff", thread_id=turn.thread.thread_id)

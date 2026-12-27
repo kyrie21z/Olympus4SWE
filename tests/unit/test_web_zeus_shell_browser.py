@@ -93,30 +93,6 @@ def _stop_server(ctx: dict[str, Any]) -> None:
     ctx["thread"].join(timeout=10.0)
 
 
-@pytest.fixture
-def browser():
-    with playwright.sync_playwright() as runtime:
-        chrome_path = os.environ.get("CHROME_PATH")
-        if chrome_path:
-            launched = runtime.chromium.launch(executable_path=chrome_path)
-        else:
-            try:
-                launched = runtime.chromium.launch()
-            except playwright.Error:
-                if os.environ.get("OLYMPUS_REQUIRE_BROWSER_TESTS") == "1":
-                    raise
-                existing = sorted(
-                    Path.home().glob(".cache/ms-playwright/chromium-*/chrome-linux*/chrome")
-                )
-                if not existing:
-                    raise
-                launched = runtime.chromium.launch(executable_path=str(existing[-1]))
-        try:
-            yield launched
-        finally:
-            launched.close()
-
-
 def _seed_ariadne_run(store: RunStore, run_id: str, title: str) -> str:
     store.create_run(run_id=run_id, title=title, workflow_name="full_sdlc_tdd")
     goal = GoalSpec(
@@ -1073,13 +1049,22 @@ def test_right_project_qa_drawer_auto_pull_digest_divider_and_routing_settings(
         expect(rail).to_have_count(0)
 
         # 5. Settings page shows Smart Context & Project Routing section and persists idle=15.
-        page.goto(f"{url}/settings")
+        def _is_runtime_cfg_get(res) -> bool:
+            return (
+                res.url.endswith("/api/zeus/runtime-config")
+                and res.request.method == "GET"
+                and res.status == 200
+            )
+
+        with page.expect_response(_is_runtime_cfg_get, timeout=10_000):
+            page.goto(f"{url}/settings")
         expect(page.locator("#settings-context-routing-section")).to_be_visible(timeout=10_000)
         page.locator("[data-settings-idle-minutes='15']").click()
         expect(page.locator("[data-settings-idle-minutes='15']")).to_have_attribute(
             "aria-checked", "true", timeout=10_000
         )
-        page.reload()
+        with page.expect_response(_is_runtime_cfg_get, timeout=10_000):
+            page.reload()
         expect(page.locator("[data-settings-idle-minutes='15']")).to_have_attribute(
             "aria-checked", "true", timeout=10_000
         )

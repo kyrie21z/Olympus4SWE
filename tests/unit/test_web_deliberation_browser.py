@@ -135,37 +135,29 @@ def delib_server(tmp_path: Path):
         supervisor.shutdown()
 
 
-def test_stage2_panel_blocks_until_disposition_then_selects_direction(delib_server) -> None:
+def test_stage2_panel_blocks_until_disposition_then_selects_direction(
+    delib_server, browser
+) -> None:
     url, run_id = delib_server
     expect = playwright.expect
-    with playwright.sync_playwright() as runtime:
-        chrome = os.environ.get("CHROME_PATH")
-        browser = (
-            runtime.chromium.launch(executable_path=chrome)
-            if chrome
-            else runtime.chromium.launch()
-        )
-        try:
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            page.goto(f"{url}/?run={run_id}&lang=zh#topology")
-            panel = page.locator("#delib-stage2")
-            expect(panel).to_be_visible()
-            ch_card = panel.locator("[data-challenge-id='CH-1']")
-            expect(ch_card).to_contain_text("R2 独立审稿 Agent")
-            expect(ch_card).to_contain_text("opt-1")
-            panel.get_by_role("tab", name="候选路线对照 (2)").click()
-            expect(panel.locator("#btn-select-direction")).to_be_disabled()
-            panel.get_by_role("tab", name="对抗质疑与分歧 (1 / 1)").click()
-            ch_card.get_by_role("button", name="采纳并修复").click()
-            expect(ch_card).to_contain_text("已采纳并要求修复")
-            panel.get_by_role("tab", name="候选路线对照 (2)").click()
-            expect(panel.locator("#btn-select-direction")).to_be_enabled()
-            opt2 = panel.locator("[data-option-id='opt-2']")
-            opt2.get_by_role("button", name="选为主路线").click()
-            panel.locator("#btn-select-direction").click()
-            expect(panel).to_contain_text("已选定 opt-2")
-        finally:
-            browser.close()
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    panel = page.locator("#delib-stage2")
+    expect(panel).to_be_visible()
+    ch_card = panel.locator("[data-challenge-id='CH-1']")
+    expect(ch_card).to_contain_text("R2 独立审稿 Agent")
+    expect(ch_card).to_contain_text("opt-1")
+    panel.get_by_role("tab", name="候选路线对照 (2)").click()
+    expect(panel.locator("#btn-select-direction")).to_be_disabled()
+    panel.get_by_role("tab", name="对抗质疑与分歧 (1 / 1)").click()
+    ch_card.get_by_role("button", name="采纳并修复").click()
+    expect(ch_card).to_contain_text("已采纳并要求修复")
+    panel.get_by_role("tab", name="候选路线对照 (2)").click()
+    expect(panel.locator("#btn-select-direction")).to_be_enabled()
+    opt2 = panel.locator("[data-option-id='opt-2']")
+    opt2.get_by_role("button", name="选为主路线").click()
+    panel.locator("#btn-select-direction").click()
+    expect(panel).to_contain_text("已选定 opt-2")
 
 
 def _seed_stage1_run(store: RunStore, artifacts_root: Path) -> str:
@@ -230,7 +222,9 @@ def _seed_stage1_run(store: RunStore, artifacts_root: Path) -> str:
     return run_id
 
 
-def test_stage1_panel_confirms_choice_and_disposes_blocking_note(tmp_path: Path) -> None:
+def test_stage1_panel_confirms_choice_and_disposes_blocking_note(
+    tmp_path: Path, browser
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     store, artifacts_root = RunStore(tmp_path / "runs.db"), tmp_path / "artifacts"
@@ -256,33 +250,23 @@ def test_stage1_panel_confirms_choice_and_disposes_blocking_note(tmp_path: Path)
     url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
     expect = playwright.expect
     try:
-        with playwright.sync_playwright() as runtime:
-            chrome = os.environ.get("CHROME_PATH")
-            browser = (
-                runtime.chromium.launch(executable_path=chrome)
-                if chrome
-                else runtime.chromium.launch()
-            )
-            try:
-                page = browser.new_page(viewport={"width": 1440, "height": 900})
-                page.goto(f"{url}/?run={run_id}&lang=zh#topology")
-                panel = page.locator("#delib-stage1")
-                expect(panel).to_be_visible()
-                expect(page.locator("#clarify-panel")).to_be_hidden()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+        panel = page.locator("#delib-stage1")
+        expect(panel).to_be_visible()
+        expect(page.locator("#clarify-panel")).to_be_hidden()
 
-                choice = panel.locator("[data-choice-id='C-SCOPE-1']")
-                expect(choice).to_contain_text("产品评审 Agent")
-                choice.get_by_role("button", name="确认选择").click()
-                expect(choice).to_contain_text("已选定")
+        choice = panel.locator("[data-choice-id='C-SCOPE-1']")
+        expect(choice).to_contain_text("产品评审 Agent")
+        choice.get_by_role("button", name="确认选择").click()
+        expect(choice).to_contain_text("已选定")
 
-                panel.get_by_role("tab", name="三视角评审意见 (1)").click()
-                note_card = panel.locator("[data-note-id='N-SCOPE-1']")
-                expect(note_card).to_contain_text("产品评审 Agent")
-                expect(note_card).to_contain_text("R1")
-                note_card.get_by_role("button", name="采纳并修复").click()
-                expect(note_card).to_contain_text("已处置")
-            finally:
-                browser.close()
+        panel.get_by_role("tab", name="三视角评审意见 (1)").click()
+        note_card = panel.locator("[data-note-id='N-SCOPE-1']")
+        expect(note_card).to_contain_text("产品评审 Agent")
+        expect(note_card).to_contain_text("R1")
+        note_card.get_by_role("button", name="采纳并修复").click()
+        expect(note_card).to_contain_text("已处置")
     finally:
         server.should_exit = True
         thread.join(timeout=10.0)
@@ -291,7 +275,7 @@ def test_stage1_panel_confirms_choice_and_disposes_blocking_note(tmp_path: Path)
 
 @pytest.mark.parametrize("workflow", ["deliberative_blueprint", "full_sdlc_tdd_review"])
 def test_stage1_four_agent_panel_ruling_override_and_round_history(
-    tmp_path: Path, workflow: str
+    tmp_path: Path, workflow: str, browser
 ) -> None:
     from tests.unit.test_four_agent_deliberation import _four_agent_responder
 
@@ -332,62 +316,52 @@ def test_stage1_four_agent_panel_ruling_override_and_round_history(
     url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
     expect = playwright.expect
     try:
-        with playwright.sync_playwright() as runtime:
-            chrome = os.environ.get("CHROME_PATH")
-            browser = (
-                runtime.chromium.launch(executable_path=chrome)
-                if chrome
-                else runtime.chromium.launch()
-            )
-            try:
-                page = browser.new_page(viewport={"width": 1440, "height": 900})
-                page.goto(f"{url}/?run={run_id}&lang=zh#topology")
-                panel = page.locator("[aria-label='Stage 1 四角色多体协同']")
-                expect(panel).to_be_visible()
-                expect(page.locator("#clarify-panel")).to_be_hidden()
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+        panel = page.locator("[aria-label='Stage 1 四角色多体协同']")
+        expect(panel).to_be_visible()
+        expect(page.locator("#clarify-panel")).to_be_hidden()
 
-                # Before human ruling: approve CTA is hidden; top banner prompts ruling
-                expect(panel).to_contain_text("立即去拍板（1 项）")
-                approve_btn = panel.get_by_role("button", name="批准 GoalSpec 并进入 Stage 2")
-                expect(approve_btn).to_have_count(0)
+        # Before human ruling: approve CTA is hidden; top banner prompts ruling
+        expect(panel).to_contain_text("立即去拍板（1 项）")
+        approve_btn = panel.get_by_role("button", name="批准 GoalSpec 并进入 Stage 2")
+        expect(approve_btn).to_have_count(0)
 
-                # 5-step phase rail buttons jump directly to corresponding views
-                panel.get_by_role("button", name="队长拆解").click()
-                expect(panel).to_contain_text("第 1 步 · 总控队长问题拆解")
+        # 5-step phase rail buttons jump directly to corresponding views
+        panel.get_by_role("button", name="队长拆解").click()
+        expect(panel).to_contain_text("第 1 步 · 总控队长问题拆解")
 
-                # Tab 2: Peer-review debate shows directional who -> whom attribution
-                panel.get_by_role("tab", name="② 同伴互审辩论室 (3)").click()
-                expect(panel).to_contain_text("创意反共识 Agent")
-                expect(panel).to_contain_text("事实调研 Agent")
+        # Tab 2: Peer-review debate shows directional who -> whom attribution
+        panel.get_by_role("tab", name="② 同伴互审辩论室 (3)").click()
+        expect(panel).to_contain_text("创意反共识 Agent")
+        expect(panel).to_contain_text("事实调研 Agent")
 
-                # Tab 3: Select option B on HD-1 and submit fast ruling -> unlocks approval
-                panel.get_by_role("tab", name="③ 待你拍板与结论 (1)").click()
-                panel.get_by_role("button", name="按页分页加载（每页20条）").click()
-                panel.get_by_role("button", name="提交我的拍板（1/1），更新 GoalSpec").click()
-                expect(panel).to_contain_text(
-                    "你的拍板：按页分页加载（每页20条）", timeout=10_000
-                )
-                expect(approve_btn).to_be_visible(timeout=10_000)
+        # Tab 3: Select option B on HD-1 and submit fast ruling -> unlocks approval
+        panel.get_by_role("tab", name="③ 待你拍板与结论 (1)").click()
+        panel.get_by_role("button", name="按页分页加载（每页20条）").click()
+        panel.get_by_role("button", name="提交我的拍板（1/1），更新 GoalSpec").click()
+        expect(panel).to_contain_text(
+            "你的拍板：按页分页加载（每页20条）", timeout=10_000
+        )
+        expect(approve_btn).to_be_visible(timeout=10_000)
 
-                # One-click veto / override on AI auto-resolved conflict CF-1
-                panel.get_by_role("button", name="改判", exact=True).click()
-                override_input = panel.get_by_label("改判意见：首版是否保留收藏功能")
-                override_input.fill("首版保留收藏按钮与我的收藏列表页")
-                panel.get_by_role("button", name="确认改判", exact=True).click()
-                expect(panel).to_contain_text("✓ 人工改判", timeout=10_000)
+        # One-click veto / override on AI auto-resolved conflict CF-1
+        panel.get_by_role("button", name="改判", exact=True).click()
+        override_input = panel.get_by_label("改判意见：首版是否保留收藏功能")
+        override_input.fill("首版保留收藏按钮与我的收藏列表页")
+        panel.get_by_role("button", name="确认改判", exact=True).click()
+        expect(panel).to_contain_text("✓ 人工改判", timeout=10_000)
 
-                # Bottom follow-up starts Round 2 -> switching back to Round 1 is strictly read-only
-                followup_box = panel.get_by_label("发起新一轮四角色讨论追问")
-                followup_box.fill("请增加按点赞数排序的热榜视图")
-                panel.get_by_role("button", name="发起新一轮 4-Agent 重议").click()
-                expect(panel.get_by_role("button", name="第 2 轮 · 人工追问")).to_be_visible(
-                    timeout=15_000
-                )
-                panel.get_by_role("button", name="第 1 轮 · 初始讨论").click()
-                expect(panel).to_contain_text("历史轮次只读")
-                expect(panel.get_by_role("button", name="修改拍板")).to_have_count(0)
-            finally:
-                browser.close()
+        # Bottom follow-up starts Round 2 -> switching back to Round 1 is strictly read-only
+        followup_box = panel.get_by_label("发起新一轮四角色讨论追问")
+        followup_box.fill("请增加按点赞数排序的热榜视图")
+        panel.get_by_role("button", name="发起新一轮 4-Agent 重议").click()
+        expect(panel.get_by_role("button", name="第 2 轮 · 人工追问")).to_be_visible(
+            timeout=15_000
+        )
+        panel.get_by_role("button", name="第 1 轮 · 初始讨论").click()
+        expect(panel).to_contain_text("历史轮次只读")
+        expect(panel.get_by_role("button", name="修改拍板")).to_have_count(0)
     finally:
         server.should_exit = True
         thread.join(timeout=10.0)

@@ -9,7 +9,6 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
@@ -73,30 +72,6 @@ def workbench(tmp_path):
     finally:
         server.should_exit = True
         thread.join(timeout=10.0)
-
-
-@pytest.fixture
-def browser():
-    with playwright.sync_playwright() as runtime:
-        chrome_path = os.environ.get("CHROME_PATH")
-        if chrome_path:
-            launched = runtime.chromium.launch(executable_path=chrome_path)
-        else:
-            try:
-                launched = runtime.chromium.launch()
-            except playwright.Error:
-                if os.environ.get("OLYMPUS_REQUIRE_BROWSER_TESTS") == "1":
-                    raise
-                existing = sorted(
-                    Path.home().glob(".cache/ms-playwright/chromium-*/chrome-linux*/chrome")
-                )
-                if not existing:
-                    raise
-                launched = runtime.chromium.launch(executable_path=str(existing[-1]))
-        try:
-            yield launched
-        finally:
-            launched.close()
 
 
 def test_builtin_workflow_previews_follow_declared_routes(workbench, browser):

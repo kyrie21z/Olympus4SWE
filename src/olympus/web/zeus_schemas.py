@@ -23,6 +23,9 @@ from olympus.core.global_contracts import (
     EscalationRiskTier,
     EscalationScope,
     EscalationStatus,
+    FourAgentProgressSnapshot,
+    FourAgentSpecPreview,
+    PostApproveAction,
 )
 
 ZeusThreadState = Literal["idle", "running", "awaiting_user"]
@@ -70,6 +73,7 @@ class EscalationView(StrictModel):
     raw_error: str = ""
     recommended_option_id: str | None = None
     options: list[SymmetricOptionView] = Field(default_factory=list)
+    spec_preview: FourAgentSpecPreview | None = None
     hermes_evidence: list[str] = Field(default_factory=list)
     known_limitations: list[str] = Field(default_factory=list)
     residual_risk: str = ""
@@ -101,6 +105,8 @@ class ResolveEscalationRequest(StrictModel):
     selected_option_id: str | None = None
     ruling_message: str = ""
     approve_gate: bool | None = None
+    fork_rulings: dict[str, str] = Field(default_factory=dict)
+    post_approve_action: PostApproveAction | None = None
     save_profile_rule: bool = False
     profile_rule_text: str | None = None
 
@@ -201,6 +207,7 @@ class ZeusDelegationView(StrictModel):
     status: DelegationStatus
     hermes_thread_id: str | None = None
     dispatched_run_ids: list[str] = Field(default_factory=list)
+    four_agent_progress: FourAgentProgressSnapshot | None = None
     summary: str | None = None
     created_at: str
     updated_at: str
@@ -574,6 +581,9 @@ __all__ = [
     "EscalationResolveResponse",
     "EscalationResponse",
     "EscalationView",
+    "FourAgentProgressSnapshot",
+    "FourAgentSpecPreview",
+    "PostApproveAction",
     "NyxContextStatusResponse",
     "NyxDocKind",
     "NyxDocListResponse",

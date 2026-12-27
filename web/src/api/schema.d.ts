@@ -2347,6 +2347,7 @@ export interface components {
              * @enum {string}
              */
             scope: "zeus_internal" | "user_inbox";
+            spec_preview?: components["schemas"]["FourAgentSpecPreview"] | null;
             /** Stale After Seconds */
             stale_after_seconds: number;
             /**
@@ -2425,6 +2426,23 @@ export interface components {
             /** Quick Roots */
             quick_roots: components["schemas"]["QuickRoot"][];
         };
+        /**
+         * FourAgentAcceptanceItemPreview
+         * @description Read-only preview of one requirement and its acceptance criteria.
+         */
+        FourAgentAcceptanceItemPreview: {
+            /**
+             * Actor
+             * @default
+             */
+            actor: string;
+            /** Criteria */
+            criteria?: string[];
+            /** Id */
+            id: string;
+            /** Title */
+            title: string;
+        };
         /** FourAgentDeliberation */
         FourAgentDeliberation: {
             /**
@@ -2436,6 +2454,95 @@ export interface components {
             agent_runs?: components["schemas"]["AgentTurnMetric"][];
             /** Rounds */
             rounds?: components["schemas"]["FourAgentRound"][];
+        };
+        /**
+         * FourAgentForkOptionPreview
+         * @description Read-only preview of one human-decision option produced by four-agent deliberation.
+         */
+        FourAgentForkOptionPreview: {
+            /**
+             * Is Recommended
+             * @default false
+             */
+            is_recommended: boolean;
+            /** Label */
+            label: string;
+            /** Option Id */
+            option_id: string;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /**
+             * Tradeoff
+             * @default
+             */
+            tradeoff: string;
+        };
+        /**
+         * FourAgentForkPreview
+         * @description Read-only preview of a blocking/non-blocking human decision fork.
+         */
+        FourAgentForkPreview: {
+            /**
+             * Blocking
+             * @default true
+             */
+            blocking: boolean;
+            /** Chosen Answer */
+            chosen_answer?: string | null;
+            /** Chosen Option Id */
+            chosen_option_id?: string | null;
+            /** Decision Id */
+            decision_id: string;
+            /** Options */
+            options?: components["schemas"]["FourAgentForkOptionPreview"][];
+            /** Topic */
+            topic: string;
+            /**
+             * Why Human Must Decide
+             * @default
+             */
+            why_human_must_decide: string;
+        };
+        /**
+         * FourAgentProgressSnapshot
+         * @description Compact read-only progress snapshot projected from Stage 1 four-agent events/state.
+         */
+        FourAgentProgressSnapshot: {
+            /**
+             * Active Phase
+             * @default decompose
+             * @enum {string}
+             */
+            active_phase: "decompose" | "investigate" | "debate" | "synthesize" | "ready";
+            /**
+             * Ariadne Deep Link
+             * @default
+             */
+            ariadne_deep_link: string;
+            /**
+             * Pending Decision Count
+             * @default 0
+             */
+            pending_decision_count: number;
+            /**
+             * Resolved Conflict Count
+             * @default 0
+             */
+            resolved_conflict_count: number;
+            /** Roles Completed */
+            roles_completed?: string[];
+            /** Roles Running */
+            roles_running?: string[];
+            /**
+             * Round Index
+             * @default 0
+             */
+            round_index: number;
+            /** Run Id */
+            run_id: string;
         };
         /** FourAgentRound */
         FourAgentRound: {
@@ -2478,6 +2585,66 @@ export interface components {
              * @default
              */
             user_followup: string;
+        };
+        /**
+         * FourAgentSpecPreview
+         * @description Compact read-only summary of a Stage 1 four-agent GoalSpec for Zeus/User rulings.
+         */
+        FourAgentSpecPreview: {
+            /** Acceptance Items */
+            acceptance_items?: components["schemas"]["FourAgentAcceptanceItemPreview"][];
+            /**
+             * Ariadne Deep Link
+             * @default
+             */
+            ariadne_deep_link: string;
+            /**
+             * Can Handoff To Hermes
+             * @default true
+             */
+            can_handoff_to_hermes: boolean;
+            /** Decision Forks */
+            decision_forks?: components["schemas"]["FourAgentForkPreview"][];
+            /**
+             * Executive Summary
+             * @default
+             */
+            executive_summary: string;
+            /**
+             * Goal Spec Hash
+             * @default
+             */
+            goal_spec_hash: string;
+            /** Goal Summary */
+            goal_summary: string;
+            /**
+             * Handoff Blocked Reason
+             * @default
+             */
+            handoff_blocked_reason: string;
+            /** Observable Surfaces */
+            observable_surfaces?: string[];
+            /** Out Of Scope */
+            out_of_scope?: string[];
+            /**
+             * Resolved Conflict Count
+             * @default 0
+             */
+            resolved_conflict_count: number;
+            /** Resolved Conflict Summaries */
+            resolved_conflict_summaries?: string[];
+            /**
+             * Round Index
+             * @default 0
+             */
+            round_index: number;
+            /** Run Id */
+            run_id: string;
+            /**
+             * Spec Version
+             * @default 1
+             */
+            spec_version: number;
         };
         /**
          * GlobalInvariant
@@ -3631,6 +3798,12 @@ export interface components {
         ResolveEscalationRequest: {
             /** Approve Gate */
             approve_gate?: boolean | null;
+            /** Fork Rulings */
+            fork_rulings?: {
+                [key: string]: string;
+            };
+            /** Post Approve Action */
+            post_approve_action?: ("handoff_hermes" | "promote_design" | "revise_only") | null;
             /** Profile Rule Text */
             profile_rule_text?: string | null;
             /**
@@ -4886,6 +5059,7 @@ export interface components {
             delegation_id: string;
             /** Dispatched Run Ids */
             dispatched_run_ids?: string[];
+            four_agent_progress?: components["schemas"]["FourAgentProgressSnapshot"] | null;
             /** Hermes Thread Id */
             hermes_thread_id?: string | null;
             /**

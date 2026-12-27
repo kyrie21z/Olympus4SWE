@@ -43,12 +43,18 @@ export type ZeusHandoffRequest = Schemas["ZeusHandoffRequest"];
 export type SendZeusMessageRequest = Schemas["SendZeusMessageRequest"];
 
 export type SymmetricOptionView = Schemas["SymmetricOptionView"];
+export type FourAgentAcceptanceItemPreview = Schemas["FourAgentAcceptanceItemPreview"];
+export type FourAgentForkOptionPreview = Schemas["FourAgentForkOptionPreview"];
+export type FourAgentForkPreview = Schemas["FourAgentForkPreview"];
+export type FourAgentSpecPreview = Schemas["FourAgentSpecPreview"];
+export type FourAgentProgressSnapshot = Schemas["FourAgentProgressSnapshot"];
 export type EscalationView = Schemas["EscalationView"];
 export type EscalationListResponse = Schemas["EscalationListResponse"];
 export type EscalationResponse = Schemas["EscalationResponse"];
 export type EscalationResolveResponse = Schemas["EscalationResolveResponse"];
 export type EscalationOverrideResponse = Schemas["EscalationOverrideResponse"];
 export type ResolveEscalationRequest = Schemas["ResolveEscalationRequest"];
+export type PostApproveAction = NonNullable<ResolveEscalationRequest["post_approve_action"]>;
 export type OverrideEscalationRequest = Schemas["OverrideEscalationRequest"];
 
 export type NyxContextStatusResponse = Schemas["NyxContextStatusResponse"];

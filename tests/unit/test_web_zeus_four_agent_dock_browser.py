@@ -1,0 +1,878 @@
+"""API + Playwright E2E tests for PR 3 (#483): Progressive White-Box Four-Agent UI in Zeus."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+
+from olympus.core.contracts import (
+    DelegationRecord,
+    GoalSpec,
+    ProjectRecord,
+    RequirementItem,
+    RunStatus,
+)
+from olympus.core.global_contracts import (
+    FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+    EscalationPacket,
+    EscalationRuling,
+    FourAgentAcceptanceItemPreview,
+    FourAgentForkOptionPreview,
+    FourAgentForkPreview,
+    FourAgentSpecPreview,
+    SymmetricOption,
+)
+from olympus.core.global_store import GlobalStore
+from olympus.core.store import RunStore
+from olympus.providers.types import MockLLMProvider
+from olympus.session.zeus import ZeusConfig, ZeusEscalationResumeResult, ZeusService
+from olympus.web.server import AriadneApp, create_fastapi_app
+
+playwright = (
+    importlib.import_module("playwright.sync_api")
+    if os.environ.get("OLYMPUS_REQUIRE_BROWSER_TESTS") == "1"
+    else pytest.importorskip("playwright.sync_api")
+)
+
+
+def _start_server(
+    tmp_path: Path,
+    *,
+    zeus_service_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    repo = tmp_path / "workspace"
+    repo.mkdir(parents=True, exist_ok=True)
+    olympus_home = tmp_path / "olympus-home"
+    store = RunStore(repo / ".olympus" / "state.db")
+    app = AriadneApp(
+        store=store,
+        workspace_root=repo,
+        olympus_home=olympus_home,
+        zeus_service_factory=zeus_service_factory,
+    )
+    server = uvicorn.Server(
+        uvicorn.Config(
+            create_fastapi_app(app),
+            host="127.0.0.1",
+            port=0,
+            log_level="warning",
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("uvicorn server did not start within 10s")
+        time.sleep(0.01)
+    assert server.servers
+    port = server.servers[0].sockets[0].getsockname()[1]
+    return {
+        "app": app,
+        "store": store,
+        "repo": repo,
+        "olympus_home": olympus_home,
+        "url": f"http://127.0.0.1:{port}",
+        "server": server,
+        "thread": thread,
+    }
+
+
+def _stop_server(ctx: dict[str, Any]) -> None:
+    ctx["server"].should_exit = True
+    ctx["thread"].join(timeout=10.0)
+
+
+@pytest.fixture
+def browser():
+    with playwright.sync_playwright() as runtime:
+        chrome_path = os.environ.get("CHROME_PATH")
+        if chrome_path:
+            launched = runtime.chromium.launch(executable_path=chrome_path)
+        else:
+            try:
+                launched = runtime.chromium.launch()
+            except playwright.Error:
+                if os.environ.get("OLYMPUS_REQUIRE_BROWSER_TESTS") == "1":
+                    raise
+                existing = sorted(
+                    Path.home().glob(".cache/ms-playwright/chromium-*/chrome-linux*/chrome")
+                )
+                if not existing:
+                    raise
+                launched = runtime.chromium.launch(executable_path=str(existing[-1]))
+        try:
+            yield launched
+        finally:
+            launched.close()
+
+
+def _seed_project_four_agent_run(project_state_dir: Path, run_id: str) -> None:
+    project_state_dir.mkdir(parents=True, exist_ok=True)
+    proj_store = RunStore(project_state_dir / "olympus.db")
+    proj_store.create_run(
+        run_id=run_id,
+        title="Webhook Relay Alignment",
+        workflow_name="spec_deliberate",
+    )
+    proj_store.save_spec(
+        run_id,
+        GoalSpec(
+            goal="Build a multi-tenant webhook relay with replay support",
+            requirements=[
+                RequirementItem(
+                    id="R1",
+                    description="Ingest signed webhooks with idempotency",
+                    acceptance_criteria=["Rejects invalid HMAC signatures"],
+                )
+            ],
+        ),
+    )
+    proj_store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    proj_store.append_event(
+        run_id=run_id,
+        stage="align_deliberation",
+        event_type="deliberation.round_started",
+        actor="captain",
+        payload={"mode": "four_agent", "round_index": 0},
+    )
+    proj_store.append_event(
+        run_id=run_id,
+        stage="align_deliberation",
+        event_type="deliberation.agent_completed",
+        actor="captain",
+        payload={"turn_id": "t-cap", "phase": "decompose", "role": "captain"},
+    )
+    proj_store.append_event(
+        run_id=run_id,
+        stage="align_deliberation",
+        event_type="deliberation.agent_completed",
+        actor="researcher",
+        payload={"turn_id": "t-res", "phase": "investigate", "role": "researcher"},
+    )
+    proj_store.append_event(
+        run_id=run_id,
+        stage="align_deliberation",
+        event_type="deliberation.agent_started",
+        actor="logician",
+        payload={"turn_id": "t-log", "phase": "debate", "role": "logician"},
+    )
+
+
+def _build_spec_preview(
+    run_id: str,
+    *,
+    can_handoff_to_hermes: bool = True,
+    handoff_blocked_reason: str = "",
+) -> FourAgentSpecPreview:
+    return FourAgentSpecPreview(
+        run_id=run_id,
+        round_index=0,
+        spec_version=1,
+        goal_spec_hash="sha256:relay-spec-v1",
+        goal_summary="构建多租户 Webhook 中继服务并支持失败重放",
+        executive_summary="先交付签名校验、幂等去重与死信队列回放 CLI",
+        acceptance_items=[
+            FourAgentAcceptanceItemPreview(
+                id="R1",
+                title="签名验真与幂等去重",
+                actor="Webhook API",
+                criteria=["HMAC-SHA256 签名错误返回 401", "24h 内相同 Event-ID 不重复投递"],
+            ),
+            FourAgentAcceptanceItemPreview(
+                id="R2",
+                title="指数退避与死信重放",
+                actor="Worker",
+                criteria=["5xx 触发指数退避最多 5 次", "提供 CLI 按事件 ID 重放死信"],
+            ),
+            FourAgentAcceptanceItemPreview(
+                id="R3",
+                title="租户隔离与限流",
+                actor="Gateway",
+                criteria=["单租户突发流量不阻塞其他租户"],
+            ),
+            FourAgentAcceptanceItemPreview(
+                id="R4",
+                title="投递状态查询端点",
+                actor="Operator",
+                criteria=["支持按 delivery_id 查询最近 10 次尝试记录"],
+            ),
+            FourAgentAcceptanceItemPreview(
+                id="R5",
+                title="结构化审计日志",
+                actor="Observability",
+                criteria=["脱敏记录请求头与耗时指标"],
+            ),
+        ],
+        out_of_scope=["多区域主动双活", "可视化拖拽编排器"],
+        observable_surfaces=["POST /webhooks/ingest", "olympus-relay replay <id>"],
+        resolved_conflict_count=2,
+        resolved_conflict_summaries=[
+            "统一采用 SQLite WAL 队列作为首期存储，避免首期引入外部 Redis 依赖。",
+            "死信重放入口收口为 CLI 命令而非独立管理后台页面。",
+        ],
+        decision_forks=[
+            FourAgentForkPreview(
+                decision_id="fork-auth",
+                topic="多租户密钥轮换策略",
+                why_human_must_decide="双密钥平滑过渡会增加配置面，但单密钥轮换存在短暂中断窗口。",
+                blocking=True,
+                options=[
+                    FourAgentForkOptionPreview(
+                        option_id="dual_key",
+                        label="支持双密钥平滑轮换",
+                        summary="同时校验主/备密钥，零停机轮换",
+                        tradeoff="需多维护一个备用密钥字段",
+                        is_recommended=True,
+                    ),
+                    FourAgentForkOptionPreview(
+                        option_id="single_key",
+                        label="仅支持单密钥立即切换",
+                        summary="实现最简，直接覆盖旧密钥",
+                        tradeoff="轮换瞬间在途回调可能验签失败",
+                    ),
+                ],
+            )
+        ],
+        can_handoff_to_hermes=can_handoff_to_hermes,
+        handoff_blocked_reason=handoff_blocked_reason,
+        ariadne_deep_link=f"/runs/{run_id}?tab=spec&panel=four_agent",
+    )
+
+
+def _four_agent_options() -> list[SymmetricOption]:
+    return [
+        SymmetricOption(
+            option_id="handoff_hermes",
+            label="确认验货单并开始实现",
+            summary="冻结当前验货单并立即交由项目 Hermes 编排实现与独立验货",
+            failure_cost="若需求范围仍有偏差，实现后再返工成本较高",
+        ),
+        SymmetricOption(
+            option_id="promote_design",
+            label="确认并进入详细设计",
+            summary="先进入架构/接口详细设计阶段评审，再启动编码",
+            failure_cost="增加一轮设计等待时间",
+        ),
+        SymmetricOption(
+            option_id="revise_only",
+            label="按意见修订验货单",
+            summary="暂不启动实现，带入你的修改意见继续对齐一轮",
+            failure_cost="延迟进入实现阶段",
+            is_do_nothing_baseline=True,
+        ),
+    ]
+
+
+def test_four_agent_api_projects_spec_preview_progress_and_forwards_ruling(
+    tmp_path: Path,
+) -> None:
+    captured_rulings: list[EscalationRuling] = []
+
+    def _factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        def _bridge(_proj: Any, _pkt: Any, ruling: EscalationRuling) -> ZeusEscalationResumeResult:
+            captured_rulings.append(ruling)
+            return ZeusEscalationResumeResult(
+                outcome="applied",
+                status="running",
+                summary="Frozen spec handed off to Hermes.",
+            )
+
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=_bridge,
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        gstore = GlobalStore(olympus_home / "global.db")
+        project_state = ctx["repo"] / ".olympus-relay"
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="relay-app",
+                name="Relay App",
+                root_path=str(ctx["repo"]),
+                state_dir=str(project_state),
+                context_path=str(olympus_home / "context" / "projects" / "relay-app.md"),
+            )
+        )
+        empty_repo = tmp_path / "empty-repo"
+        empty_repo.mkdir(parents=True, exist_ok=True)
+        missing_db_project = gstore.create_project(
+            ProjectRecord(
+                slug="empty-app",
+                name="Empty App",
+                root_path=str(empty_repo),
+                state_dir=str(tmp_path / "does-not-exist-state"),
+                context_path=str(olympus_home / "context" / "projects" / "empty-app.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(
+            thread_id="zeus-thread-four-agent",
+            title="Relay Spec Alignment",
+            pinned=True,
+        )
+        run_id = "run_four_agent_api_1"
+        _seed_project_four_agent_run(project_state, run_id)
+
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Align webhook relay acceptance spec",
+                status="awaiting_human",
+                dispatched_run_ids=[run_id],
+            )
+        )
+        gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=missing_db_project.project_id,
+                kind="project_hermes",
+                objective="Delegation with missing project DB",
+                status="running",
+                dispatched_run_ids=["run_missing_db"],
+            )
+        )
+        esc = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                run_id=run_id,
+                gate="spec",
+                artifact_hash="sha256:relay-spec-v1",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="四角色已完成首轮需求对齐，请确认验货单与关键分歧。",
+                recommended_option_id="handoff_hermes",
+                options=_four_agent_options(),
+                spec_preview=_build_spec_preview(run_id),
+            )
+        )
+
+        with httpx.Client(base_url=ctx["url"], timeout=10.0) as client:
+            detail_res = client.get(f"/api/zeus/threads/{thread.thread_id}")
+            assert detail_res.status_code == 200
+            detail = detail_res.json()
+
+            dels_by_id = {d["delegation_id"]: d for d in detail["delegations"]}
+            progress = dels_by_id[delegation.delegation_id]["four_agent_progress"]
+            assert progress is not None
+            assert progress["run_id"] == run_id
+            assert progress["active_phase"] == "debate"
+            assert set(progress["roles_completed"]) == {"captain", "researcher"}
+            assert progress["roles_running"] == ["logician"]
+            assert progress["ariadne_deep_link"] == f"/runs/{run_id}?tab=spec&panel=four_agent"
+
+            # Missing project DB stays strictly read-only and never fails the thread snapshot
+            other_dels = [
+                d for d in detail["delegations"] if d["delegation_id"] != delegation.delegation_id
+            ]
+            assert len(other_dels) == 1
+            assert other_dels[0]["four_agent_progress"] is None
+
+            esc_views = {e["escalation_id"]: e for e in detail["escalations"]}
+            preview = esc_views[esc.escalation_id]["spec_preview"]
+            assert preview is not None
+            assert preview["run_id"] == run_id
+            assert preview["resolved_conflict_count"] == 2
+            assert len(preview["acceptance_items"]) == 5
+            assert len(preview["decision_forks"]) == 1
+
+            resolve_res = client.post(
+                f"/api/escalations/{esc.escalation_id}/resolve",
+                json={
+                    "ruling_request_id": "rreq-four-agent-api-1",
+                    "selected_option_id": "handoff_hermes",
+                    "ruling_message": "确认双密钥平滑轮换并移交实现",
+                    "approve_gate": True,
+                    "fork_rulings": {"fork-auth": "dual_key"},
+                    "post_approve_action": "handoff_hermes",
+                },
+            )
+            assert resolve_res.status_code == 200
+            resolved_body = resolve_res.json()
+            assert resolved_body["ok"] is True
+            assert resolved_body["downstream_applied"] is True
+            assert resolved_body["escalation"]["status"] == "applied"
+
+        assert len(captured_rulings) == 1
+        assert captured_rulings[0].fork_rulings == {"fork-auth": "dual_key"}
+        assert captured_rulings[0].post_approve_action == "handoff_hermes"
+        assert captured_rulings[0].approve_gate is True
+    finally:
+        _stop_server(ctx)
+
+
+def test_browser_four_agent_dock_ruling_and_progress_capsule(
+    tmp_path: Path, browser
+) -> None:
+    captured_rulings: list[EscalationRuling] = []
+
+    def _factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        def _bridge(_proj: Any, _pkt: Any, ruling: EscalationRuling) -> ZeusEscalationResumeResult:
+            captured_rulings.append(ruling)
+            return ZeusEscalationResumeResult(
+                outcome="applied",
+                status="running",
+                summary="Spec approved and handed off to Hermes.",
+            )
+
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=_bridge,
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        gstore = GlobalStore(olympus_home / "global.db")
+        project_state = ctx["repo"] / ".olympus-relay"
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="relay-app",
+                name="Relay App",
+                root_path=str(ctx["repo"]),
+                state_dir=str(project_state),
+                context_path=str(olympus_home / "context" / "projects" / "relay-app.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(
+            thread_id="zeus-thread-4a-ui",
+            title="Relay Four-Agent UI",
+            pinned=True,
+        )
+        run_id = "run_four_agent_ui_1"
+        _seed_project_four_agent_run(project_state, run_id)
+        # Seed Ariadne primary store too so navigating to the debate deep link renders cleanly
+        ctx["store"].create_run(
+            run_id=run_id,
+            title="Webhook Relay Alignment",
+            workflow_name="spec_deliberate",
+        )
+
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Align webhook relay acceptance spec",
+                status="awaiting_human",
+                dispatched_run_ids=[run_id],
+            )
+        )
+        esc = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                run_id=run_id,
+                gate="spec",
+                artifact_hash="sha256:relay-spec-v1",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="四角色已完成首轮需求对齐，请确认验货单与关键分歧。",
+                recommended_option_id="handoff_hermes",
+                options=_four_agent_options(),
+                spec_preview=_build_spec_preview(run_id),
+            )
+        )
+
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        recorded_payloads: list[dict[str, Any]] = []
+
+        def _capture_resolve(route: Any) -> None:
+            raw = route.request.post_data or "{}"
+            recorded_payloads.append(json.loads(raw))
+            route.continue_()
+
+        page.route(f"**/api/escalations/{esc.escalation_id}/resolve", _capture_resolve)
+
+        try:
+            page.goto(
+                f"{ctx['url']}/threads/{thread.thread_id}?nosse=1&lang=zh",
+                wait_until="networkidle",
+            )
+
+            # 1. Verify delegation capsule four_agent_progress strip + Ariadne debate deep link
+            progress_row = page.locator(
+                f'.zeus-delegation-capsule[data-delegation-id="{delegation.delegation_id}"] '
+                '[data-four-agent-progress="true"]'
+            )
+            progress_row.wait_for(state="visible", timeout=10000)
+            assert "四角色对齐" in (progress_row.text_content() or "")
+            assert "同伴互审辩论" in (progress_row.text_content() or "")
+            assert "2/4 完成" in (progress_row.text_content() or "")
+            assert progress_row.locator(".zeus-four-agent-debate-link").is_visible()
+
+            # 2. Verify ComposerEscalationDock renders FourAgentSpecPreviewCard
+            dock = page.locator("#zeus-escalation-dock")
+            dock.wait_for(state="visible", timeout=10000)
+            preview_card = dock.locator(".four-agent-spec-preview")
+            preview_card.wait_for(state="visible", timeout=10000)
+            assert "第 1 轮四角色验货单" in (preview_card.text_content() or "")
+            assert "已内部消解 2 项争议" in (preview_card.text_content() or "")
+            assert preview_card.locator(".four-agent-open-debate").is_visible()
+
+            # Expand resolved conflicts summary toggle
+            preview_card.locator(".four-agent-conflicts-toggle").click()
+            conflicts_list = preview_card.locator(".four-agent-conflicts-list")
+            conflicts_list.wait_for(state="visible", timeout=5000)
+            assert "SQLite WAL" in (conflicts_list.text_content() or "")
+
+            # Default shows first 4 acceptance items, toggle expands to all 5
+            assert preview_card.locator(".four-agent-acceptance-item").count() == 4
+            preview_card.locator(".four-agent-items-toggle").click()
+            assert preview_card.locator(".four-agent-acceptance-item").count() == 5
+
+            # 3. Click HumanDecisionFork option + 1-click "确认验货单并开始实现" (handoff_hermes)
+            fork_btn = preview_card.locator(
+                '.four-agent-fork-option[data-decision-id="fork-auth"][data-fork-option-id="dual_key"]'
+            )
+            fork_btn.click()
+            assert fork_btn.get_attribute("aria-checked") == "true"
+
+            handoff_btn = dock.locator('.esc-option-card[data-option-id="handoff_hermes"]')
+            assert handoff_btn.is_enabled()
+            handoff_btn.click()
+
+            # Dock settles cleanly after 1-click sign-off
+            dock.wait_for(state="detached", timeout=10000)
+
+            assert len(recorded_payloads) == 1
+            sent = recorded_payloads[0]
+            assert sent["selected_option_id"] == "handoff_hermes"
+            assert sent["post_approve_action"] == "handoff_hermes"
+            assert sent["approve_gate"] is True
+            assert sent["ruling_message"] == ""
+            assert sent["fork_rulings"] == {"fork-auth": "dual_key"}
+
+            assert len(captured_rulings) == 1
+            assert captured_rulings[0].ruling_message == ""
+            assert captured_rulings[0].fork_rulings == {"fork-auth": "dual_key"}
+            assert captured_rulings[0].post_approve_action == "handoff_hermes"
+
+            # 4. Clicking delegation capsule Ariadne link opens /runs/<run_id>/design
+            progress_row.locator(".zeus-four-agent-debate-link").click()
+            page.wait_for_url(f"**/runs/{run_id}/design*#design", timeout=10000)
+        finally:
+            page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_browser_four_agent_handoff_blocked_disables_mutating_actions(
+    tmp_path: Path, browser
+) -> None:
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        gstore = GlobalStore(olympus_home / "global.db")
+        thread = gstore.get_or_create_zeus_thread(
+            thread_id="zeus-thread-4a-blocked",
+            title="Blocked Handoff Check",
+            pinned=True,
+        )
+        run_id = "run_four_agent_blocked_1"
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                kind="general_scratch",
+                objective="Unbound spec alignment",
+                status="awaiting_human",
+                dispatched_run_ids=[run_id],
+            )
+        )
+        gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                run_id=run_id,
+                gate="spec",
+                artifact_hash="sha256:blocked-spec-v1",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="验货单已生成，但当前尚未绑定项目工作区目录。",
+                recommended_option_id="handoff_hermes",
+                options=_four_agent_options(),
+                spec_preview=_build_spec_preview(
+                    run_id,
+                    can_handoff_to_hermes=False,
+                    handoff_blocked_reason="未绑定项目工作区目录，需先绑定才可启动实现",
+                ),
+            )
+        )
+
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        try:
+            page.goto(
+                f"{ctx['url']}/threads/{thread.thread_id}?nosse=1&lang=zh",
+                wait_until="networkidle",
+            )
+
+            dock = page.locator("#zeus-escalation-dock")
+            dock.wait_for(state="visible", timeout=10000)
+
+            guard = dock.locator('[data-handoff-blocked="true"]')
+            guard.wait_for(state="visible", timeout=5000)
+            assert "未绑定项目工作区目录" in (guard.text_content() or "")
+
+            handoff_btn = dock.locator('.esc-option-card[data-option-id="handoff_hermes"]')
+            promote_btn = dock.locator('.esc-option-card[data-option-id="promote_design"]')
+            revise_btn = dock.locator('.esc-option-card[data-option-id="revise_only"]')
+
+            assert handoff_btn.is_disabled()
+            assert promote_btn.is_disabled()
+            assert revise_btn.is_enabled()
+
+            # Picking revise_only without note or fork selection keeps confirm button disabled
+            revise_btn.click()
+            confirm_btn = dock.locator(".esc-confirm-btn")
+            assert confirm_btn.is_disabled()
+
+            # Selecting a fork option enables confirm for revise_only
+            dock.locator(
+                '.four-agent-fork-option[data-decision-id="fork-auth"][data-fork-option-id="single_key"]'
+            ).click()
+            assert confirm_btn.is_enabled()
+        finally:
+            page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_api_four_agent_progress_skips_completed_runs_and_probes_general_scratch(
+    tmp_path: Path,
+) -> None:
+    olympus_home = tmp_path / "olympus-home"
+    olympus_home.mkdir(parents=True, exist_ok=True)
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    project_state = olympus_home / "projects" / "relay-app" / "state"
+
+    gstore = GlobalStore(olympus_home / "global.db")
+    project = gstore.create_project(
+        ProjectRecord(
+            slug="relay-app",
+            name="Relay App",
+            root_path=str(repo_root),
+            state_dir=str(project_state),
+            context_path=str(olympus_home / "context" / "projects" / "relay-app.md"),
+        )
+    )
+    thread = gstore.get_or_create_zeus_thread(
+        thread_id="zeus-thread-4a-filter",
+        title="Progress Filter Check",
+        pinned=True,
+    )
+
+    # 1. Completed Stage 1 spec_deliberate run followed by active non-four-agent impl run
+    completed_spec_run = "run_spec_completed"
+    impl_run = "run_impl_active"
+    _seed_project_four_agent_run(project_state, completed_spec_run)
+    pstore = RunStore(project_state / "olympus.db")
+    pstore.set_run_status(completed_spec_run, RunStatus.COMPLETED, actor="test", stage="graph")
+    pstore.create_run(
+        run_id=impl_run,
+        title="Hermes Implementation",
+        workflow_name="pstack_craft",
+    )
+    pstore.set_run_status(impl_run, RunStatus.RUNNING, actor="test", stage="graph")
+
+    handoff_del = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Implement after completed spec alignment",
+            status="running",
+            dispatched_run_ids=[completed_spec_run, impl_run],
+        )
+    )
+
+    # 2. Active general_scratch four-agent delegation (no project_id)
+    scratch_run_id = "run_scratch_4a"
+    scratch_del = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=None,
+            kind="general_scratch",
+            objective="Scratch four-agent alignment",
+            status="running",
+            dispatched_run_ids=[scratch_run_id],
+        )
+    )
+    scratch_state = olympus_home / "scratch" / scratch_del.delegation_id / "state"
+    _seed_project_four_agent_run(scratch_state, scratch_run_id)
+
+    ariadne = AriadneApp(
+        store=RunStore(tmp_path / "ariadne.db"),
+        workspace_root=repo_root,
+        olympus_home=olympus_home,
+    )
+    client = TestClient(create_fastapi_app(ariadne))
+    resp = client.get(f"/api/zeus/threads/{thread.thread_id}")
+    assert resp.status_code == 200
+    delegations = {d["delegation_id"]: d for d in resp.json()["delegations"]}
+
+    assert delegations[handoff_del.delegation_id]["four_agent_progress"] is None
+    scratch_prog = delegations[scratch_del.delegation_id]["four_agent_progress"]
+    assert scratch_prog is not None
+    assert scratch_prog["run_id"] == scratch_run_id
+    assert scratch_prog["active_phase"] == "debate"
+
+
+def test_browser_four_agent_round2_prechosen_fork_delta_and_approve_note_guard(
+    tmp_path: Path, browser
+) -> None:
+    captured_rulings: list[EscalationRuling] = []
+
+    def _factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        def _stub_bridge(
+            _project: ProjectRecord,
+            packet: EscalationPacket,
+            ruling: EscalationRuling,
+        ) -> ZeusEscalationResumeResult:
+            captured_rulings.append(ruling)
+            return ZeusEscalationResumeResult(
+                outcome="applied",
+                status="completed",
+                summary="Clean Round 2 sign-off without redundant Captain repair",
+                dispatched_run_ids=[packet.run_id] if packet.run_id else [],
+            )
+
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=_stub_bridge,
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        project_state = olympus_home / "projects" / "relay-app" / "state"
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="relay-app",
+                name="Relay App",
+                root_path=str(ctx["repo"]),
+                state_dir=str(project_state),
+                context_path=str(olympus_home / "context" / "projects" / "relay-app.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(
+            thread_id="zeus-thread-4a-round2",
+            title="Round 2 Delta Check",
+            pinned=True,
+        )
+        run_id = "run_four_agent_round2"
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Round 2 sign-off",
+                status="awaiting_human",
+                dispatched_run_ids=[run_id],
+            )
+        )
+        preview = _build_spec_preview(run_id)
+        preview.round_index = 1
+        preview.decision_forks[0].chosen_option_id = "dual_key"
+
+        esc = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                run_id=run_id,
+                gate="spec",
+                artifact_hash="sha256:relay-spec-v2",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="第 2 轮验货单已更新，请直接签收或继续修改。",
+                recommended_option_id="handoff_hermes",
+                options=_four_agent_options(),
+                spec_preview=preview,
+            )
+        )
+
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        recorded_payloads: list[dict[str, Any]] = []
+
+        def _capture_resolve(route: Any) -> None:
+            raw = route.request.post_data or "{}"
+            recorded_payloads.append(json.loads(raw))
+            route.continue_()
+
+        page.route(f"**/api/escalations/{esc.escalation_id}/resolve", _capture_resolve)
+
+        try:
+            page.goto(
+                f"{ctx['url']}/threads/{thread.thread_id}?nosse=1&lang=zh",
+                wait_until="networkidle",
+            )
+            dock = page.locator("#zeus-escalation-dock")
+            dock.wait_for(state="visible", timeout=10000)
+
+            # Pre-chosen fork is displayed as selected, but does not count as a new change
+            prechosen_btn = dock.locator(
+                '.four-agent-fork-option[data-decision-id="fork-auth"][data-fork-option-id="dual_key"]'
+            )
+            assert prechosen_btn.get_attribute("aria-checked") == "true"
+
+            revise_btn = dock.locator('.esc-option-card[data-option-id="revise_only"]')
+            revise_btn.click()
+            confirm_btn = dock.locator(".esc-confirm-btn")
+            assert confirm_btn.is_disabled()
+
+            # Typing bare "approve" is treated as non-substantive for revise_only
+            note_input = dock.locator('input[aria-label="补充说明（可选）"]')
+            note_input.fill("approve")
+            assert confirm_btn.is_disabled()
+            note_input.fill("")
+
+            # Clean 1-click sign-off sends empty ruling_message and empty fork_rulings delta
+            dock.locator('.esc-option-card[data-option-id="handoff_hermes"]').click()
+            dock.wait_for(state="detached", timeout=10000)
+
+            assert len(recorded_payloads) == 1
+            assert recorded_payloads[0]["ruling_message"] == ""
+            assert recorded_payloads[0]["fork_rulings"] == {}
+            assert recorded_payloads[0]["post_approve_action"] == "handoff_hermes"
+            assert len(captured_rulings) == 1
+            assert captured_rulings[0].ruling_message == ""
+            assert captured_rulings[0].fork_rulings == {}
+        finally:
+            page.close()
+    finally:
+        _stop_server(ctx)

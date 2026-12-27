@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import uvicorn
 from fastapi import Body, FastAPI, Request
@@ -35,6 +35,14 @@ from olympus.harness.catalog import (
     RoleModelDefaults,
     load_role_model_defaults,
     save_role_model_defaults,
+)
+from olympus.session.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    MULTIPART_OVERHEAD_BYTES,
+    AttachmentNotFoundError,
+    AttachmentTooLargeError,
+    AttachmentValidationError,
+    parse_multipart_first_file,
 )
 from olympus.stages.align import has_pending_resynthesis
 from olympus.web.demos import list_benchmark_presets, materialize_benchmark_demo, seed_demo_runs
@@ -102,6 +110,7 @@ from olympus.web.zeus_schemas import (
     UpdateZeusRuntimeConfigRequest,
     UpdateZeusThreadRequest,
     UpsertNyxLessonRequest,
+    ZeusAttachmentUploadResponse,
     ZeusDigestListResponse,
     ZeusDigestResponse,
     ZeusEngineStatusResponse,
@@ -1779,6 +1788,24 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     async def _handle_not_found(request: Request, exc: NotFoundError) -> _NoStoreJSONResponse:
         return _error_response(404, str(exc))
 
+    @api.exception_handler(AttachmentNotFoundError)
+    async def _handle_attachment_not_found(
+        request: Request, exc: AttachmentNotFoundError
+    ) -> _NoStoreJSONResponse:
+        return _error_response(404, str(exc))
+
+    @api.exception_handler(AttachmentTooLargeError)
+    async def _handle_attachment_too_large(
+        request: Request, exc: AttachmentTooLargeError
+    ) -> _NoStoreJSONResponse:
+        return _error_response(413, str(exc))
+
+    @api.exception_handler(AttachmentValidationError)
+    async def _handle_attachment_validation(
+        request: Request, exc: AttachmentValidationError
+    ) -> _NoStoreJSONResponse:
+        return _error_response(400, str(exc))
+
     @api.exception_handler(FileNotFoundError)
     async def _handle_file_not_found(
         request: Request, exc: FileNotFoundError
@@ -2317,6 +2344,67 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
     )
     def distill_zeus_thread(thread_id: str) -> ZeusDigestResponse:
         return service.zeus_bridge.distill_thread(thread_id)
+
+    @api.post(
+        "/api/zeus/attachments",
+        response_model=ZeusAttachmentUploadResponse,
+        responses=write_responses,
+    )
+    async def upload_zeus_attachment(request: Request) -> ZeusAttachmentUploadResponse:
+        content_type = request.headers.get("content-type", "")
+        is_multipart = "multipart/form-data" in content_type.lower()
+        max_wire_bytes = (
+            MAX_ATTACHMENT_BYTES + MULTIPART_OVERHEAD_BYTES
+            if is_multipart
+            else MAX_ATTACHMENT_BYTES
+        )
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw is not None:
+            with contextlib.suppress(ValueError):
+                if int(content_length_raw) > max_wire_bytes:
+                    raise AttachmentTooLargeError(
+                        f"Image exceeds maximum allowed size of "
+                        f"{MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB."
+                    )
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_wire_bytes:
+                raise AttachmentTooLargeError(
+                    f"Image exceeds maximum allowed size of "
+                    f"{MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB."
+                )
+        raw_body = bytes(buf)
+        if is_multipart:
+            file_bytes, mp_filename = parse_multipart_first_file(raw_body, content_type)
+        else:
+            file_bytes = raw_body
+            mp_filename = None
+        header_name = request.headers.get("x-attachment-name")
+        query_name = request.query_params.get("name")
+        filename = mp_filename or (unquote(header_name) if header_name else None) or query_name
+        return service.zeus_bridge.upload_attachment(file_bytes, filename=filename)
+
+    @api.get(
+        "/api/zeus/attachments/{attachment_id}",
+        responses=read_responses,
+    )
+    def get_zeus_attachment(attachment_id: str) -> Response:
+        data, mime_type, is_claimed = service.zeus_bridge.read_attachment(attachment_id)
+        cache_control = (
+            "private, max-age=31536000, immutable" if is_claimed else "private, max-age=300"
+        )
+        return Response(
+            content=data,
+            media_type=mime_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": cache_control,
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
+        )
 
     @api.post(
         "/api/zeus/threads/{thread_id}/messages",

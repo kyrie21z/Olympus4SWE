@@ -25,6 +25,7 @@ from olympus.core.contracts import (
     DelegationRecord,
     ProjectRecord,
     RunStatus,
+    ZeusAttachment,
     ZeusDigest,
     ZeusMessage,
     ZeusThread,
@@ -46,7 +47,7 @@ from olympus.core.global_store import (
     open_sqlite_readonly,
 )
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
-from olympus.harness.driver import ActiveTurnHandle
+from olympus.harness.driver import ActiveTurnHandle, DriverImage, format_prompt_with_images
 from olympus.memory.contracts import (
     DreamReport,
     LessonRecord,
@@ -61,6 +62,7 @@ from olympus.memory.vault import NyxVault
 from olympus.memory.verify import verify_vault
 from olympus.providers.factory import build_provider
 from olympus.providers.types import LLMProvider, MockLLMProvider
+from olympus.session.attachments import ZeusAttachmentStore
 from olympus.session.provisioning import ProjectProvisioner
 from olympus.session.zeus import ZeusConfig, ZeusService, ZeusTurnCancelledError
 from olympus.web.supervisor import RunSupervisor
@@ -96,6 +98,9 @@ from olympus.web.zeus_schemas import (
     UpdateZeusRuntimeConfigRequest,
     UpdateZeusThreadRequest,
     UpsertNyxLessonRequest,
+    ZeusAttachmentRef,
+    ZeusAttachmentUploadResponse,
+    ZeusAttachmentView,
     ZeusBudgetSummary,
     ZeusDelegationView,
     ZeusDigestListResponse,
@@ -131,6 +136,16 @@ _ACTIVE_DELEGATION_STATUSES: frozenset[str] = frozenset(
 _CANCELLED_STOP_REASONS: frozenset[str] = frozenset({"cancelled", "pi_aborted"})
 
 
+def _project_attachment(item: ZeusAttachment) -> ZeusAttachmentView:
+    return ZeusAttachmentView(
+        attachment_id=item.attachment_id,
+        name=item.name,
+        mime_type=item.mime_type,
+        size_bytes=item.size_bytes,
+        url=item.url,
+    )
+
+
 @dataclass(frozen=True)
 class _QueuedTurnEntry:
     queue_id: str
@@ -138,6 +153,7 @@ class _QueuedTurnEntry:
     message: str
     mode: ZeusSteerMode
     created_at: str
+    attachments: tuple[ZeusAttachment, ...] = ()
     provider: str | None = None
     model: str | None = None
     base_url: str | None = None
@@ -153,6 +169,7 @@ class _QueuedTurnEntry:
             thread_id=self.thread_id,
             message=self.message,
             mode=self.mode,
+            attachments=[_project_attachment(item) for item in self.attachments],
             created_at=self.created_at,
         )
 _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
@@ -731,6 +748,7 @@ class ZeusWebBridge:
             content=msg.content,
             project_id=msg.project_id,
             project_slug=msg.project_slug,
+            attachments=[_project_attachment(item) for item in msg.attachments],
             tool_calls=[dict(item) for item in msg.tool_trace],
             metadata=metadata,
             created_at=_iso(msg.created_at) or "",
@@ -1077,18 +1095,56 @@ class ZeusWebBridge:
             thread=self._project_thread_summary(promoted, pending_escalation_count=0)
         )
 
+    def _attachment_store(self) -> ZeusAttachmentStore:
+        return ZeusAttachmentStore(self.olympus_home)
+
+    def upload_attachment(
+        self,
+        data: bytes,
+        *,
+        filename: str | None = None,
+    ) -> ZeusAttachmentUploadResponse:
+        saved = self._attachment_store().save_pending(data, filename=filename)
+        return ZeusAttachmentUploadResponse(attachment=_project_attachment(saved))
+
+    def read_attachment(self, attachment_id: str) -> tuple[bytes, str, bool]:
+        return self._attachment_store().read_attachment(attachment_id)
+
+    def _claim_request_attachments(
+        self,
+        thread_id: str,
+        refs: Sequence[ZeusAttachmentRef],
+    ) -> tuple[tuple[ZeusAttachment, ...], list[DriverImage]]:
+        if not refs:
+            return (), []
+        claimed_pairs = self._attachment_store().claim_attachments(
+            thread_id,
+            [(item.attachment_id, item.name) for item in refs],
+        )
+        attachments = tuple(att for att, _ in claimed_pairs)
+        driver_images = [
+            DriverImage(path=path, mime_type=att.mime_type, name=att.name)
+            for att, path in claimed_pairs
+        ]
+        return attachments, driver_images
+
     def send_message(
         self,
         thread_id: str,
         req: SendZeusMessageRequest,
     ) -> ZeusTurnAcceptedResponse:
         clean_message = req.message.strip()
-        if not clean_message:
+        if not clean_message and not req.attachments:
             raise ValueError("Zeus message must be non-empty")
         store = self._readonly_store()
         existing_thread = store.find_zeus_thread(thread_id)
         if existing_thread is None:
             raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+
+        claimed_attachments, _ = self._claim_request_attachments(thread_id, req.attachments)
+        title_seed = clean_message or (
+            f"[Image] {claimed_attachments[0].name}" if claimed_attachments else ""
+        )
 
         entry = _QueuedTurnEntry(
             queue_id=new_id("zqueue"),
@@ -1096,6 +1152,7 @@ class ZeusWebBridge:
             message=clean_message,
             mode="queue",
             created_at=utc_now().isoformat(),
+            attachments=claimed_attachments,
             provider=req.provider,
             model=req.model,
             base_url=req.base_url,
@@ -1117,7 +1174,7 @@ class ZeusWebBridge:
             turn, cancel_event = self._reserve_turn_locked(thread_id)
             turn_snap = turn.model_copy(deep=True)
 
-        self._maybe_derive_thread_title(thread_id, existing_thread.title, clean_message)
+        self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
         self._spawn_turn_worker(
             turn_id=turn.turn_id,
             entry=entry,
@@ -1131,12 +1188,19 @@ class ZeusWebBridge:
         req: SteerZeusThreadRequest,
     ) -> ZeusSteerResponse:
         clean_message = req.message.strip()
-        if not clean_message:
+        if not clean_message and not req.attachments:
             raise ValueError("Zeus message must be non-empty")
         store = self._readonly_store()
         existing_thread = store.find_zeus_thread(thread_id)
         if existing_thread is None:
             raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+
+        claimed_attachments, driver_images = self._claim_request_attachments(
+            thread_id, req.attachments
+        )
+        title_seed = clean_message or (
+            f"[Image] {claimed_attachments[0].name}" if claimed_attachments else ""
+        )
 
         entry = _QueuedTurnEntry(
             queue_id=new_id("zqueue"),
@@ -1144,6 +1208,7 @@ class ZeusWebBridge:
             message=clean_message,
             mode=req.mode,
             created_at=utc_now().isoformat(),
+            attachments=claimed_attachments,
             provider=req.provider,
             model=req.model,
             base_url=req.base_url,
@@ -1184,7 +1249,7 @@ class ZeusWebBridge:
                     candidate_handle = handle_pair[1]
 
         if started_turn is not None:
-            self._maybe_derive_thread_title(thread_id, existing_thread.title, clean_message)
+            self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
             self._spawn_turn_worker(
                 turn_id=started_turn[0].turn_id,
                 entry=entry,
@@ -1199,7 +1264,23 @@ class ZeusWebBridge:
             if supports:
                 steered = False
                 with contextlib.suppress(Exception):
-                    steered = bool(candidate_handle.steer(clean_message, source="user_web"))
+                    steer_fn: Any = candidate_handle.steer
+                    steer_params = inspect.signature(steer_fn).parameters
+                    if "images" in steer_params:
+                        steered = bool(
+                            steer_fn(
+                                clean_message,
+                                source="user_web",
+                                images=driver_images,
+                            )
+                        )
+                    else:
+                        steer_text = format_prompt_with_images(
+                            clean_message, driver_images
+                        )
+                        steered = bool(
+                            candidate_handle.steer(steer_text, source="user_web")
+                        )
                 if steered:
                     wstore = self._writable_store()
                     latest_thread = wstore.get_zeus_thread(thread_id)
@@ -1211,6 +1292,7 @@ class ZeusWebBridge:
                         thread_id=thread_id,
                         role="user",
                         content=clean_message,
+                        attachments=claimed_attachments,
                         generation=latest_thread.generation,
                         project_id=proj_id,
                         project_slug=proj_slug,
@@ -1266,7 +1348,7 @@ class ZeusWebBridge:
                 self._version += 1
 
         if started_fallback is not None:
-            self._maybe_derive_thread_title(thread_id, existing_thread.title, clean_message)
+            self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
             self._spawn_turn_worker(
                 turn_id=started_fallback[0].turn_id,
                 entry=entry,
@@ -1466,6 +1548,11 @@ class ZeusWebBridge:
             )
             send_kwargs: dict[str, Any] = {"thread_id": thread_id}
             send_params = inspect.signature(zeus.send_message).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in send_params.values()
+            )
+            if ("attachments" in send_params or accepts_var_kw) and entry.attachments:
+                send_kwargs["attachments"] = list(entry.attachments)
             if "target_project_slug" in send_params:
                 send_kwargs["target_project_slug"] = entry.target_project_slug
             if "on_project_bound" in send_params:

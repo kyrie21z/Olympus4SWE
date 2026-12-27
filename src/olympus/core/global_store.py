@@ -17,6 +17,7 @@ from olympus.core.contracts import (
     ProjectRecord,
     ProjectStatus,
     WorkspaceModeName,
+    ZeusAttachment,
     ZeusDigest,
     ZeusDigestTrigger,
     ZeusMessage,
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS zeus_messages (
     content TEXT NOT NULL,
     project_id TEXT REFERENCES projects(project_id) ON DELETE SET NULL,
     project_slug TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
     delegations_json TEXT NOT NULL DEFAULT '[]',
     tool_trace_json TEXT NOT NULL DEFAULT '[]',
     token_usage_json TEXT NOT NULL DEFAULT '{}',
@@ -417,6 +419,11 @@ class GlobalStore:
             )
         if "project_slug" not in cols:
             conn.execute("ALTER TABLE zeus_messages ADD COLUMN project_slug TEXT")
+        if "attachments_json" not in cols:
+            conn.execute(
+                "ALTER TABLE zeus_messages "
+                "ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+            )
 
     @classmethod
     def _migrate_projects_columns(cls, conn: sqlite3.Connection) -> None:
@@ -525,9 +532,19 @@ class GlobalStore:
     @classmethod
     def _zeus_message_from_row(cls, row: sqlite3.Row) -> ZeusMessage:
         keys = set(row.keys())
+        raw_attachments = (
+            json.loads(str(row["attachments_json"] or "[]"))
+            if "attachments_json" in keys
+            else []
+        )
         raw_delegations = json.loads(str(row["delegations_json"] or "[]"))
         raw_trace = json.loads(str(row["tool_trace_json"] or "[]"))
         raw_usage = json.loads(str(row["token_usage_json"] or "{}"))
+        attachments: list[ZeusAttachment] = [
+            ZeusAttachment.model_validate(item)
+            for item in raw_attachments
+            if isinstance(item, dict)
+        ]
         delegations: list[DelegationRecord] = []
         for item in raw_delegations:
             if isinstance(item, dict):
@@ -548,6 +565,7 @@ class GlobalStore:
             project_slug=(
                 str(row["project_slug"]) if "project_slug" in keys and row["project_slug"] else None
             ),
+            attachments=attachments,
             delegations=delegations,
             tool_trace=list(raw_trace),
             token_usage={str(k): int(v) for k, v in dict(raw_usage).items()},
@@ -1098,6 +1116,7 @@ class GlobalStore:
         thread_id: str,
         role: Literal["user", "assistant"],
         content: str,
+        attachments: Sequence[ZeusAttachment] = (),
         delegations: Sequence[DelegationRecord] = (),
         tool_trace: Sequence[dict[str, Any]] = (),
         token_usage: Mapping[str, int] | None = None,
@@ -1109,6 +1128,10 @@ class GlobalStore:
         """Append a sequenced message to a Zeus thread with generation & optional project."""
         msg_id = message_id or new_id("zmsg")
         now = utc_now().isoformat()
+        attachments_json = json.dumps(
+            [item.model_dump(mode="json") for item in attachments],
+            ensure_ascii=False,
+        )
         delegations_json = json.dumps(
             [item.model_dump(mode="json") for item in delegations],
             ensure_ascii=False,
@@ -1137,9 +1160,9 @@ class GlobalStore:
                 """
                 INSERT INTO zeus_messages (
                     message_id, thread_id, seq, generation, role, content,
-                    project_id, project_slug,
+                    project_id, project_slug, attachments_json,
                     delegations_json, tool_trace_json, token_usage_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     msg_id,
@@ -1150,6 +1173,7 @@ class GlobalStore:
                     content,
                     project_id,
                     project_slug,
+                    attachments_json,
                     delegations_json,
                     trace_json,
                     usage_json,

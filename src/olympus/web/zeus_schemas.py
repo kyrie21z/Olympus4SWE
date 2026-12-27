@@ -139,6 +139,27 @@ class ZeusThreadSummary(StrictModel):
     pending_escalation_count: int = 0
 
 
+class ZeusAttachmentView(StrictModel):
+    attachment_id: str
+    name: str
+    mime_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+    size_bytes: int
+    url: str
+
+
+class ZeusAttachmentRef(StrictModel):
+    attachment_id: str = Field(min_length=1)
+    name: str | None = None
+    mime_type: str | None = None
+    size_bytes: int | None = None
+    url: str | None = None
+
+
+class ZeusAttachmentUploadResponse(StrictModel):
+    ok: Literal[True] = True
+    attachment: ZeusAttachmentView
+
+
 class ZeusMessageView(StrictModel):
     message_id: str
     thread_id: str
@@ -147,6 +168,7 @@ class ZeusMessageView(StrictModel):
     content: str
     project_id: str | None = None
     project_slug: str | None = None
+    attachments: list[ZeusAttachmentView] = Field(default_factory=list)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: str
@@ -206,6 +228,7 @@ class ZeusQueuedMessageView(StrictModel):
     thread_id: str
     message: str
     mode: ZeusSteerMode
+    attachments: list[ZeusAttachmentView] = Field(default_factory=list)
     created_at: str
 
 
@@ -283,7 +306,8 @@ class ZeusThreadDetailResponse(StrictModel):
 
 
 class SendZeusMessageRequest(StrictModel):
-    message: str
+    message: str = ""
+    attachments: list[ZeusAttachmentRef] = Field(default_factory=list)
     provider: str | None = None
     model: str | None = None
     base_url: str | None = None
@@ -295,7 +319,8 @@ class SendZeusMessageRequest(StrictModel):
 
 
 class SteerZeusThreadRequest(StrictModel):
-    message: str
+    message: str = ""
+    attachments: list[ZeusAttachmentRef] = Field(default_factory=list)
     mode: ZeusSteerMode = "steer"
     provider: str | None = None
     model: str | None = None

@@ -1997,6 +1997,16 @@ class ZeusThread(StrictModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
+class ZeusAttachment(StrictModel):
+    """Validated image attachment persisted under $OLYMPUS_HOME/attachments/."""
+
+    attachment_id: str = Field(min_length=1)
+    name: str = Field(default="image", min_length=1)
+    mime_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
+    size_bytes: int = Field(ge=1)
+    url: str = Field(min_length=1)
+
+
 class ZeusMessage(StrictModel):
     """One persisted turn in a global Zeus conversation thread."""
 
@@ -2008,6 +2018,7 @@ class ZeusMessage(StrictModel):
     content: str
     project_id: str | None = None
     project_slug: str | None = None
+    attachments: list[ZeusAttachment] = Field(default_factory=list)
     delegations: list[DelegationRecord] = Field(default_factory=list)
     tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     token_usage: dict[str, int] = Field(default_factory=dict)

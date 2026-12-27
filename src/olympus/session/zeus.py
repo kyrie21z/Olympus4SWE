@@ -34,6 +34,7 @@ from olympus.core.contracts import (
     ProjectRecord,
     RunMode,
     StrictModel,
+    ZeusAttachment,
     ZeusDigest,
     ZeusDigestTrigger,
     ZeusMessage,
@@ -79,11 +80,13 @@ from olympus.core.store import RunStore
 from olympus.harness.driver import (
     ActiveTurnHandle,
     AgentDriver,
+    DriverImage,
     DriverRegistry,
     DriverTurnRequest,
     ExecutionDriversConfig,
     McpServerSpec,
     default_driver_factories,
+    format_prompt_with_images,
 )
 from olympus.memory import (
     DEFAULT_LESSONS_MAP_MAX_CHARS,
@@ -101,6 +104,7 @@ from olympus.memory import (
 from olympus.memory.contracts import redact_secrets
 from olympus.providers.base import LLMProvider, ToolSpec, canonical_tool_specs
 from olympus.providers.types import ChatMessage
+from olympus.session.attachments import ZeusAttachmentStore
 from olympus.session.executor import RunExecutionManager
 from olympus.session.hermes import (
     HermesConfig,
@@ -3894,6 +3898,17 @@ class ZeusService:
 
         def _render(msg: ZeusMessage) -> ChatMessage:
             content = msg.content
+            if msg.attachments:
+                att_dir = (self.olympus_home / "attachments").resolve()
+                hist_images = [
+                    DriverImage(
+                        path=att_dir / att.attachment_id,
+                        mime_type=att.mime_type,
+                        name=att.name,
+                    )
+                    for att in msg.attachments
+                ]
+                content = format_prompt_with_images(content, hist_images)
             if msg.delegations:
                 tags = ", ".join(
                     f"{d.delegation_id}:{d.kind}({d.status})" for d in msg.delegations
@@ -3976,6 +3991,7 @@ class ZeusService:
         user_message_id: str,
         initial_messages: Sequence[ChatMessage],
         clean_message: str,
+        images: Sequence[DriverImage] = (),
         initial_project: ProjectRecord | None,
         on_handle: Callable[[ActiveTurnHandle], None] | None = None,
         cancel_event: threading.Event | None = None,
@@ -4020,7 +4036,9 @@ class ZeusService:
         ]
         system_prompt = "\n\n".join(system_parts)
         if has_native_session:
-            user_prompt = clean_message
+            user_prompt = clean_message or (
+                "Please inspect the attached image(s)." if images else ""
+            )
         else:
             history_parts: list[str] = []
             for msg in initial_messages:
@@ -4080,6 +4098,7 @@ class ZeusService:
                 pi_provider=driver_opts.get("pi_provider"),
                 thinking_level=driver_opts.get("thinking_level"),
                 context_window=driver_opts.get("context_window"),
+                images=list(images),
             )
             def _publish_handle(handle: ActiveTurnHandle) -> None:
                 if on_handle is not None:
@@ -4147,6 +4166,7 @@ class ZeusService:
         message: str,
         *,
         thread_id: str | None = None,
+        attachments: Sequence[ZeusAttachment] = (),
         target_project_slug: str | None = None,
         on_project_bound: ProjectBoundCallback | None = None,
         on_handle: Callable[[ActiveTurnHandle], None] | None = None,
@@ -4154,7 +4174,7 @@ class ZeusService:
     ) -> ZeusTurnResult:
         """Process one conversational turn through Global Zeus and persist receipts."""
         clean_message = message.strip()
-        if not clean_message:
+        if not clean_message and not attachments:
             raise ValueError("Zeus message must be non-empty")
 
         thread = (
@@ -4162,6 +4182,19 @@ class ZeusService:
             if thread_id is not None
             else self.store.get_or_create_zeus_thread()
         )
+        claimed_attachments: list[ZeusAttachment] = []
+        driver_images: list[DriverImage] = []
+        if attachments:
+            att_store = ZeusAttachmentStore(self.olympus_home)
+            claimed_pairs = att_store.claim_attachments(
+                thread.thread_id,
+                [(item.attachment_id, item.name) for item in attachments],
+            )
+            claimed_attachments = [att for att, _ in claimed_pairs]
+            driver_images = [
+                DriverImage(path=path, mime_type=att.mime_type, name=att.name)
+                for att, path in claimed_pairs
+            ]
         if self.config.auto_distill_on_gap and self.config.idle_distill_minutes > 0:
             distilled = self.distill_if_idle(
                 thread_id=thread.thread_id,
@@ -4175,8 +4208,11 @@ class ZeusService:
             generation=thread.generation,
         )
         latest_digests = self.store.list_zeus_digests(thread_id=thread.thread_id, limit=1)
+        routing_text = clean_message or (
+            " ".join(att.name for att in claimed_attachments) if claimed_attachments else ""
+        )
         pre_bound = self._resolve_project_pre_turn(
-            message=clean_message,
+            message=routing_text,
             target_project_slug=target_project_slug,
             recent_history=prior_history,
             latest_digest=latest_digests[0] if latest_digests else None,
@@ -4189,6 +4225,7 @@ class ZeusService:
             thread_id=thread.thread_id,
             role="user",
             content=clean_message,
+            attachments=claimed_attachments,
             generation=thread.generation,
             project_id=initial_project.project_id if initial_project is not None else None,
             project_slug=initial_project.slug if initial_project is not None else None,
@@ -4213,10 +4250,14 @@ class ZeusService:
             initial_routing_source=initial_source,
             initial_routing_reason=initial_reason,
         )
+        prompt_user_text = format_prompt_with_images(
+            clean_message or ("Please inspect the attached image(s)." if driver_images else ""),
+            driver_images,
+        )
         initial_messages = self._build_turn_messages(
             thread=thread,
             history=prior_history,
-            user_message=clean_message,
+            user_message=prompt_user_text,
             resolved_project=initial_project,
         )
         resolved_host = self._resolve_host_driver()
@@ -4230,6 +4271,7 @@ class ZeusService:
                 user_message_id=user_msg.message_id,
                 initial_messages=initial_messages,
                 clean_message=clean_message,
+                images=driver_images,
                 initial_project=initial_project,
                 on_handle=on_handle,
                 cancel_event=cancel_event,

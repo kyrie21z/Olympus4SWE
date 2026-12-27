@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -2021,13 +2022,19 @@ def test_browser_escalation_raw_error_folded_and_legacy_defensive_folding(
             "processTicksAndRejections"
         )
 
-        # 2. Legacy record (esc-f377b52dee2e): defensively folded into <details>
+        # 2. Legacy record (esc-f377b52dee2e): defensively folded into <details> + 3 default options
         card_legacy = _focus_in_dock(esc_legacy.escalation_id)
         expect(card_legacy.locator(".esc-question")).to_contain_text("slice-2-note-detail")
         expect(card_legacy.locator(".esc-question")).not_to_contain_text("AssertionError")
         expect(card_legacy.locator(".esc-question")).not_to_contain_text(
             "processTicksAndRejections"
         )
+        expect(card_legacy.locator(".esc-option-card")).to_have_count(3)
+        expect(card_legacy.locator("[data-option-id='investigate_and_fix']")).to_be_visible()
+        expect(
+            card_legacy.locator("[data-option-id='adjust_acceptance_and_retry']")
+        ).to_be_visible()
+        expect(card_legacy.locator("[data-option-id='pause_and_keep_state']")).to_be_visible()
         details_legacy = card_legacy.locator("details.esc-evidence")
         expect(details_legacy).to_have_attribute("data-legacy-folded", "true")
         expect(details_legacy).not_to_have_attribute("open", "")
@@ -2150,6 +2157,7 @@ def test_zeus_ux_polish_draft_persistence_scroll_to_end_and_message_copy(
         # 2. Scroll-to-end button: hidden at bottom, visible scrolled up, scrolls down on click.
         timeline = page.locator("#zeus-timeline")
         expect(timeline).to_be_visible(timeout=10_000)
+        expect(page.locator('article[data-role="assistant"]').last).to_be_visible(timeout=10_000)
         scroll_btn = page.locator('[data-scroll-to-end="true"]')
         page.evaluate(
             """() => {
@@ -3522,6 +3530,22 @@ def test_zeus_scroll_snaps_instantaneously_to_bottom_without_smooth_animation(
         assert len(smooth_after_click) == 1
         assert smooth_after_click[0]["kind"] == "scrollTo"
         assert smooth_after_click[0]["id"] == "zeus-timeline"
+
+        # Carbon P1-1: button stays hidden while smooth scrolling and persists nearBottom=true
+        # even if navigating to Settings immediately before the animation completes.
+        expect(page.locator("#zeus-scroll-to-end")).to_have_count(0, timeout=5_000)
+        page.locator("#zeus-nav-settings").click()
+        expect(page.locator("#settings-page")).to_be_visible(timeout=5_000)
+        page.locator("#zeus-nav-agent").click()
+        expect(page.locator("#zeus-timeline")).to_be_visible(timeout=5_000)
+        after_smooth_return = page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-timeline');
+              return el.scrollHeight - el.scrollTop - el.clientHeight;
+            }"""
+        )
+        assert after_smooth_return <= 20
+        expect(page.locator("#zeus-scroll-to-end")).to_have_count(0)
         page.close()
     finally:
         _stop_server(ctx)
@@ -3637,6 +3661,221 @@ def test_zeus_scroll_memory_isolates_chapters_independently(
             "() => document.getElementById('zeus-timeline').scrollTop"
         )
         assert abs(beta_restored - beta_target) <= 12
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_browser_escalation_four_option_2x2_grid_and_legacy_blocked_fallback(
+    tmp_path: Path, browser
+) -> None:
+    """4-option cards use a 2x2 grid (light/dark) and legacy blocked tickets get 3 options."""
+
+    def _factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=lambda _proj, _pkt, _ruling: ZeusEscalationResumeResult(
+                outcome="applied",
+                status="running",
+                summary="Resumed after selecting fallback blocked option.",
+            ),
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        repo: Path = ctx["repo"]
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="grid-demo",
+                name="Grid Demo",
+                root_path=str(repo),
+                state_dir=str(repo / ".olympus"),
+                context_path=str(olympus_home / "context" / "projects" / "grid-demo.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(title="Escalation Grid & Fallback")
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Verify 2x2 grid and legacy fallback",
+                status="awaiting_human",
+            )
+        )
+
+        esc_four = gstore.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-four-grid-01",
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind="clarify",
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="部署缓存层有四种候选方案，请选择目标策略。",
+                options=[
+                    SymmetricOption(
+                        option_id="opt_redis",
+                        label="独立 Redis 集群",
+                        summary="高吞吐低延迟，支持多实例共享缓存。",
+                        failure_cost="增加外部运维与连接池配置复杂度。",
+                    ),
+                    SymmetricOption(
+                        option_id="opt_sqlite",
+                        label="本地 SQLite WAL 缓存",
+                        summary="零外部依赖，单机部署即开即用。",
+                        failure_cost="多节点水平扩展时无法共享热缓存。",
+                    ),
+                    SymmetricOption(
+                        option_id="opt_lru",
+                        label="进程内 LRU 缓存",
+                        summary="实现最轻，延迟最低且无磁盘 IO。",
+                        failure_cost="重启后缓存清空，受单进程内存上限约束。",
+                    ),
+                    SymmetricOption(
+                        option_id="opt_defer",
+                        label="暂不引入缓存层",
+                        summary="维持当前直连查询路径，先观测真实负载。",
+                        failure_cost="高峰期查询延迟可能持续偏高。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+            )
+        )
+
+        esc_three = gstore.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-three-grid-01",
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind="clarify",
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="三选项卡片应保持三列横排。",
+                options=[
+                    SymmetricOption(
+                        option_id="tri_a",
+                        label="方案 A",
+                        summary="标准路径。",
+                        failure_cost="中等改动量。",
+                    ),
+                    SymmetricOption(
+                        option_id="tri_b",
+                        label="方案 B",
+                        summary="保守路径。",
+                        failure_cost="覆盖面较小。",
+                    ),
+                    SymmetricOption(
+                        option_id="tri_c",
+                        label="暂缓",
+                        summary="保持现状。",
+                        failure_cost="等待下一步指示。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+            )
+        )
+
+        esc_legacy = gstore.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-f377b52dee2e",
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind="blocked",
+                category="blocked",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary=(
+                    "Task execution blocked: slice-2-note-detail failed with code 1:\n"
+                    "AssertionError [ERR_ASSERTION]: 200 !== 404\n"
+                    "    at TestContext.<anonymous> (/repo/test/detail.test.mjs:42:10)"
+                ),
+                raw_error="",
+                options=[],
+            )
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"{ctx['url']}/threads/{thread.thread_id}?nosse=1")
+
+        dock = page.locator("#zeus-escalation-dock")
+        expect(dock).to_be_visible(timeout=10_000)
+
+        def _focus(esc_id: str):
+            anchor = page.locator(f".esc-timeline-anchor[data-escalation-id='{esc_id}']")
+            expect(anchor).to_be_visible(timeout=10_000)
+            open_btn = anchor.locator(".esc-anchor-open")
+            if open_btn.count() > 0:
+                open_btn.click()
+            card = dock.locator(f".esc-card[data-escalation-id='{esc_id}']")
+            expect(card).to_be_visible(timeout=10_000)
+            return card
+
+        def _assert_2x2(card) -> None:
+            grid = card.locator(".esc-options-grid")
+            col_count = grid.evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.trim().split(/\\s+/).length"
+            )
+            assert col_count == 2, f"Expected 2 columns for 4-option grid, got {col_count}"
+            boxes = [card.locator(".esc-option-card").nth(i).bounding_box() for i in range(4)]
+            assert all(b is not None for b in boxes)
+            b0, b1, b2, b3 = boxes[0], boxes[1], boxes[2], boxes[3]
+            assert b0 and b1 and b2 and b3
+            assert abs(b0["y"] - b1["y"]) <= 2.0 and b0["x"] < b1["x"]
+            assert abs(b2["y"] - b3["y"]) <= 2.0 and b2["x"] < b3["x"]
+            assert b2["y"] > b0["y"] + 20.0
+
+        # 1. Verify 4-option 2x2 grid in both light and dark themes.
+        card_four = _focus(esc_four.escalation_id)
+        expect(card_four.locator(".esc-option-card")).to_have_count(4)
+        page.evaluate("() => { document.documentElement.dataset.theme = 'light'; }")
+        _assert_2x2(card_four)
+
+        page.evaluate("() => { document.documentElement.dataset.theme = 'dark'; }")
+        _assert_2x2(card_four)
+
+        # 2. Verify 3-option card still renders 3 columns on desktop.
+        card_three = _focus(esc_three.escalation_id)
+        expect(card_three.locator(".esc-option-card")).to_have_count(3)
+        three_cols = card_three.locator(".esc-options-grid").evaluate(
+            "el => getComputedStyle(el).gridTemplateColumns.trim().split(/\\s+/).length"
+        )
+        assert three_cols == 3, f"Expected 3 columns for 3-option grid, got {three_cols}"
+
+        # 3. Legacy empty-option blocked card renders 3 clickable options and submits cleanly.
+        card_legacy = _focus(esc_legacy.escalation_id)
+        expect(card_legacy.locator(".esc-option-card")).to_have_count(3)
+        first_opt = card_legacy.locator("[data-option-id='investigate_and_fix']")
+        expect(first_opt).to_be_visible()
+        first_opt.click()
+        expect(first_opt).to_have_attribute("data-selected", "true")
+        submit_btn = card_legacy.get_by_role(
+            "button", name=re.compile(r"(Confirm Ruling|确认裁决).*investigate_and_fix")
+        )
+        expect(submit_btn).to_be_enabled()
+        submit_btn.click()
+
+        # Legacy card resolves to applied and DB options_json remains intact on disk.
+        expect(
+            dock.locator(f".esc-card[data-escalation-id='{esc_legacy.escalation_id}']")
+        ).to_have_count(0, timeout=10_000)
+        resolved_pkt = gstore.get_escalation(esc_legacy.escalation_id)
+        assert resolved_pkt.status == "applied"
+        assert resolved_pkt.ruling_payload.get("selected_option_id") == "investigate_and_fix"
+        assert resolved_pkt.options == []
+
         page.close()
     finally:
         _stop_server(ctx)

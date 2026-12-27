@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -12,7 +13,11 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from olympus.core.contracts import DelegationRecord, ProjectRecord, RunStatus
-from olympus.core.global_contracts import EscalationPacket, SymmetricOption
+from olympus.core.global_contracts import (
+    EscalationPacket,
+    SymmetricOption,
+    build_effective_ruling_message,
+)
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
 from olympus.memory.contracts import DreamReport, MemoryVerificationReport
@@ -1797,3 +1802,199 @@ def test_zeus_project_archive_guards_active_runs_and_delegations(tmp_path: Path)
     assert forced.status_code == 200, forced.text
     assert forced.json()["project"]["is_archived"] is True
     assert Path(proj.root_path).is_dir()
+
+
+def test_legacy_empty_blocked_escalation_read_fallback_and_resolve(tmp_path: Path) -> None:
+    """GET /api/escalations projects default options for legacy empty blocked tickets read-only."""
+    home = tmp_path / "olympus-home"
+    proj_root = tmp_path / "legacy-repo"
+    proj_root.mkdir()
+    proj_state = proj_root / ".olympus"
+    proj_state.mkdir()
+
+    db_path = home / "global.db"
+    gstore = GlobalStore(db_path)
+    vault = NyxVault(home)
+    vault.write_project("legacy-repo", "# Legacy Repo\n")
+
+    project = gstore.create_project(
+        ProjectRecord(
+            slug="legacy-repo",
+            name="Legacy Repo",
+            root_path=str(proj_root),
+            state_dir=str(proj_state),
+            context_path=str(vault.project_path("legacy-repo")),
+        )
+    )
+    thread = gstore.get_or_create_zeus_thread(title="Legacy Blocked Thread")
+    delegation = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Recover blocked slice",
+            status="awaiting_human",
+            dispatched_run_ids=["run-legacy-01"],
+            summary="Waiting on user ruling",
+        )
+    )
+
+    legacy_blocked = gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-f377b52dee2e",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            run_id="run-legacy-01",
+            pause_kind="blocked",
+            category="blocked",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Task execution blocked: failing unit test check.",
+            options=[],
+        )
+    )
+    legacy_pause_blocked = gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-legacy-pause-blocked",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            run_id="run-legacy-01",
+            pause_kind="blocked",
+            category="clarification",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Execution paused on blocked verifier check.",
+            options=[],
+        )
+    )
+    non_blocked_approval = gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-approval-empty",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            pause_kind="approval",
+            category="approval",
+            risk_tier="high",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Approve production schema change?",
+            options=[],
+        )
+    )
+    resolved_blocked = gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-blocked-applied",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            pause_kind="blocked",
+            category="blocked",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="applied",
+            question_summary="Already applied blocked ticket.",
+            options=[],
+        )
+    )
+
+    captured_directives: list[tuple[str, str | None, str]] = []
+
+    def _factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        def _bridge(_proj: Any, pkt: EscalationPacket, ruling: Any) -> ZeusEscalationResumeResult:
+            captured_directives.append(
+                (
+                    pkt.escalation_id,
+                    ruling.selected_option_id,
+                    build_effective_ruling_message(pkt, ruling),
+                )
+            )
+            return ZeusEscalationResumeResult(
+                outcome="applied",
+                status="running",
+                summary="Downstream resumed after legacy blocked ruling.",
+                dispatched_run_ids=["run-legacy-01"],
+            )
+
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=_bridge,
+        )
+
+    _app, client = _make_client(tmp_path, olympus_home=home, zeus_service_factory=_factory)
+
+    # Read-time projection fills 3 default options for awaiting_user blocked tickets only.
+    listed = client.get("/api/escalations")
+    assert listed.status_code == 200, listed.text
+    by_id = {e["escalation_id"]: e for e in listed.json()["escalations"]}
+
+    expected_ids = [
+        "investigate_and_fix",
+        "adjust_acceptance_and_retry",
+        "pause_and_keep_state",
+    ]
+    for esc_id in (legacy_blocked.escalation_id, legacy_pause_blocked.escalation_id):
+        opts = by_id[esc_id]["options"]
+        assert [o["option_id"] for o in opts] == expected_ids
+        assert all(o["label"] and o["summary"] and o["failure_cost"] for o in opts)
+        assert opts[-1]["is_do_nothing_baseline"] is True
+
+    # Non-blocked awaiting_user and already-applied blocked tickets remain untouched.
+    assert by_id[non_blocked_approval.escalation_id]["options"] == []
+    assert by_id[resolved_blocked.escalation_id]["options"] == []
+
+    # Thread detail endpoint uses the same read-only projection.
+    thread_resp = client.get(f"/api/zeus/threads/{thread.thread_id}")
+    assert thread_resp.status_code == 200, thread_resp.text
+    thread_escs = {e["escalation_id"]: e for e in thread_resp.json()["escalations"]}
+    assert [o["option_id"] for o in thread_escs[legacy_blocked.escalation_id]["options"]] == (
+        expected_ids
+    )
+
+    # Strict read-only guarantee: DB options_json must remain untouched "[]".
+    assert gstore.get_escalation(legacy_blocked.escalation_id).options == []
+    with sqlite3.connect(db_path) as conn:
+        raw_json = conn.execute(
+            "SELECT options_json FROM escalations WHERE escalation_id = ?",
+            (legacy_blocked.escalation_id,),
+        ).fetchone()[0]
+    assert raw_json == "[]"
+
+    # Submitting one of the default options succeeds without invalid-option errors.
+    resolved = client.post(
+        f"/api/escalations/{legacy_blocked.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-legacy-blocked-01",
+            "selected_option_id": "investigate_and_fix",
+            "ruling_message": "",
+        },
+    )
+    assert resolved.status_code == 200, resolved.text
+    body = resolved.json()
+    assert body["downstream_applied"] is True
+    assert body["escalation"]["status"] == "applied"
+    assert body["escalation"]["ruling_payload"]["selected_option_id"] == "investigate_and_fix"
+
+    # Submitting the pause_and_keep_state default option also succeeds cleanly.
+    resolved_pause = client.post(
+        f"/api/escalations/{legacy_pause_blocked.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-legacy-blocked-02",
+            "selected_option_id": "pause_and_keep_state",
+            "ruling_message": "",
+        },
+    )
+    assert resolved_pause.status_code == 200, resolved_pause.text
+    assert resolved_pause.json()["downstream_applied"] is True
+
+    # Downstream effective ruling directive expands default option label/summary.
+    assert len(captured_directives) == 2
+    assert captured_directives[0][1] == "investigate_and_fix"
+    assert "继续排查并修复" in captured_directives[0][2]
+    assert captured_directives[1][1] == "pause_and_keep_state"
+    assert "暂缓并保留现场" in captured_directives[1][2]

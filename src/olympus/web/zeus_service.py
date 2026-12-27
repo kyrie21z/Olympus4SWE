@@ -208,20 +208,11 @@ def _rel_path_from_home(path_str: str, olympus_home: Path) -> str:
 
 
 def _probe_drivers() -> list[ZeusDriverStatus]:
-    """Probe built-in external coding agent drivers without raising on missing binaries."""
-    from olympus.harness.codebuddy import codebuddy_available
-    from olympus.harness.codex import codex_available
-    from olympus.harness.opencode import opencode_available
-    from olympus.harness.pi import pi_available
+    """Probe built-in external coding agent drivers using the canonical catalog roster."""
+    from olympus.harness.catalog import builtin_driver_availability_probes
 
-    probes: tuple[tuple[str, Callable[[], bool]], ...] = (
-        ("pi", pi_available),
-        ("opencode", opencode_available),
-        ("codebuddy", codebuddy_available),
-        ("codex", codex_available),
-    )
     results: list[ZeusDriverStatus] = []
-    for name, fn in probes:
+    for name, fn in builtin_driver_availability_probes():
         try:
             avail = bool(fn())
             detail = "available" if avail else "not found on PATH"

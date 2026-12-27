@@ -2712,6 +2712,9 @@ def serve_ariadne(
     olympus_home: Path | str | None = None,
 ) -> None:
     """Run the Ariadne console uvicorn server in the foreground."""
+    from olympus.harness.cli_env import fix_path
+
+    fix_path()
     ws = Path(workspace_root).resolve()
     if seed_demo:
         seed_demo_runs(store, ws)

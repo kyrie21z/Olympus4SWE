@@ -6,7 +6,6 @@ import errno
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -20,6 +19,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from olympus.core.contracts import new_id
+from olympus.harness.cli_env import (
+    build_cli_subprocess_env,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.diff_gate import run_diff_gate
 from olympus.harness.driver import ActiveTurnHandle, DriverEvent, DriverTurnRequest, TurnOutcome
 from olympus.harness.receipt import build_turn_receipt
@@ -57,19 +61,19 @@ class _Usage(TypedDict):
 
 
 def _resolve_binary(binary: str | None) -> Path:
-    name = binary or os.getenv("OLYMPUS_CODEX_BIN") or "codex"
-    resolved = shutil.which(name)
+    resolved = resolve_cli_binary("codex", binary=binary, env_vars=("OLYMPUS_CODEX_BIN",))
     if resolved is None:
         raise CodexNotAvailableError(_INSTALL_HINT)
     return Path(resolved).absolute()
 
 
 def _runtime_env(state: Path, base: Mapping[str, str]) -> dict[str, str]:
-    env = {
+    filtered = {
         name: value
         for name, value in base.items()
         if not name.upper().startswith(("CODEX_", "OPENAI_")) and not _SECRET_ENV.search(name)
     }
+    env = build_cli_subprocess_env(filtered)
     env.update(
         CODEX_HOME=str(state),
         XDG_CONFIG_HOME=str(state / "config"),
@@ -83,25 +87,21 @@ def _runtime_env(state: Path, base: Mapping[str, str]) -> dict[str, str]:
 @lru_cache(maxsize=32)
 def _probe(binary: Path, mtime_ns: int, size: int) -> bool:
     # The mtime and size invalidate cached capabilities when a CLI is replaced in place.
-    try:
-        with tempfile.TemporaryDirectory(prefix="olympus-codex-probe-") as tmp:
-            env = _runtime_env(Path(tmp), os.environ)
-            version = subprocess.run(
-                [str(binary), "--version"], env=env, capture_output=True, timeout=10, check=False
-            )
-            help_result = subprocess.run(
-                [str(binary), "--ask-for-approval", "never", "exec", "--help"],
-                env=env,
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
-    except (OSError, subprocess.TimeoutExpired):
+    with tempfile.TemporaryDirectory(prefix="olympus-codex-probe-") as tmp:
+        env = _runtime_env(Path(tmp), os.environ)
+        version = run_probe_command([str(binary), "--version"], env=env, timeout_seconds=10.0)
+        if version.timed_out or version.error is not None or version.returncode != 0:
+            return False
+        help_result = run_probe_command(
+            [str(binary), "--ask-for-approval", "never", "exec", "--help"],
+            env=env,
+            timeout_seconds=10.0,
+        )
+    if help_result.timed_out or help_result.error is not None or help_result.returncode != 0:
         return False
     return (
-        version.returncode == help_result.returncode == 0
-        and b"codex" in version.stdout.lower()
-        and all(flag in help_result.stdout for flag in (b"--json", b"--ephemeral", b"--sandbox"))
+        "codex" in version.stdout.lower()
+        and all(flag in help_result.stdout for flag in ("--json", "--ephemeral", "--sandbox"))
     )
 
 

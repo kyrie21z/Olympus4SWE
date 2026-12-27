@@ -806,7 +806,11 @@ def test_zcode_availability_registry_and_auto_resolution(
 
 
 def test_zcode_node_bundle_command_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(zcode.shutil, "which", lambda name: "node" if name == "node" else None)
+    monkeypatch.setattr(
+        zcode,
+        "resolve_cli_binary",
+        lambda name, **_kwargs: "node" if name == "node" else None,
+    )
     command = zcode._binary_command("/opt/zcode/zcode.cjs")
     assert command == ["node", "/opt/zcode/zcode.cjs"]
     assert zcode._binary_command("/opt/zcode/zcode") == ["/opt/zcode/zcode"]

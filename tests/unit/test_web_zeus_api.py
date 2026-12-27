@@ -73,7 +73,13 @@ def test_olympus_home_isolation_and_empty_home_read_safety(tmp_path: Path) -> No
     engine_body = engine.json()
     assert engine_body["ok"] is True
     assert engine_body["olympus_home"] == str(expected_home)
-    assert {d["name"] for d in engine_body["drivers"]} >= {"pi", "opencode", "codebuddy", "codex"}
+    assert {d["name"] for d in engine_body["drivers"]} >= {
+        "pi",
+        "opencode",
+        "codebuddy",
+        "codex",
+        "zcode",
+    }
     assert engine_body["budget"] == {
         "total_runs": 0,
         "active_runs": 0,

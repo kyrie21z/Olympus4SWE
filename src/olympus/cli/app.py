@@ -17,6 +17,7 @@ from olympus.cli.zeus_cmd import zeus_app
 from olympus.core.contracts import RunMode, new_id
 from olympus.core.control import RunControl
 from olympus.core.store import NotFoundError, RunStore
+from olympus.harness.cli_env import fix_path
 from olympus.harness.driver import ExecutionDriversConfig
 from olympus.providers.factory import build_provider
 from olympus.stages.align import AlignStage
@@ -28,6 +29,12 @@ app = typer.Typer(
     help="Olympus4SWE Agent-Native SWE system CLI.",
     no_args_is_help=True,
 )
+
+
+@app.callback()
+def _cli_startup() -> None:
+    """Repair PATH once before dispatching CLI subcommands."""
+    fix_path()
 app.add_typer(hermes_app, name="hermes")
 app.add_typer(memory_app, name="memory")
 app.add_typer(project_app, name="project")

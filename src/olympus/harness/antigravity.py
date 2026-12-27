@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -18,6 +17,11 @@ from typing import Any
 
 from olympus.core.contracts import new_id
 from olympus.core.store import RunStore
+from olympus.harness.cli_env import (
+    build_cli_subprocess_env,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.diff_gate import run_diff_gate
 from olympus.harness.driver import ActiveTurnHandle, DriverEvent, DriverTurnRequest, TurnOutcome
 from olympus.harness.receipt import build_turn_receipt
@@ -31,16 +35,10 @@ class AntigravityNotAvailableError(RuntimeError):
 
 @lru_cache(maxsize=32)
 def _probe(path: str, mtime_ns: int, size: int) -> bool:
-    result = subprocess.run(
-        [path, "--help"],
-        capture_output=True,
-        timeout=10,
-        stdin=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    help_text = result.stdout + result.stderr
+    result = run_probe_command([path, "--help"], timeout_seconds=10.0)
+    if result.timed_out or result.error is not None:
+        return False
+    help_text = result.combined_output
     return result.returncode == 0 and all(
         flag in help_text
         for flag in (
@@ -53,14 +51,14 @@ def _probe(path: str, mtime_ns: int, size: int) -> bool:
 
 
 def _resolve(binary: str | None) -> str:
-    path = shutil.which(binary or os.getenv("OLYMPUS_AGY_BIN") or "agy")
+    path = resolve_cli_binary("agy", binary=binary, env_vars=("OLYMPUS_AGY_BIN",))
     if path:
         try:
             resolved = Path(path).resolve()
             stat = resolved.stat()
             if _probe(str(resolved), stat.st_mtime_ns, stat.st_size):
                 return str(resolved)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except OSError as exc:
             raise AntigravityNotAvailableError("agy probe failed") from exc
     raise AntigravityNotAvailableError("Install a compatible agy CLI or set OLYMPUS_AGY_BIN")
 
@@ -241,10 +239,12 @@ class _Turn:
         self.driver = driver
         self.request = request
         self.callback = callback
-        self.env = build_sandbox_env(
-            request.workspace_path,
-            host_root=request.env_root,
-            strip_olympus_home=request.strip_olympus_home,
+        self.env = build_cli_subprocess_env(
+            build_sandbox_env(
+                request.workspace_path,
+                host_root=request.env_root,
+                strip_olympus_home=request.strip_olympus_home,
+            )
         )
         self.secrets = sorted(
             {

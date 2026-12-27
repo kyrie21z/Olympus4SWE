@@ -22,6 +22,11 @@ from typing import Any
 from olympus.core.contracts import new_id
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
+from olympus.harness.cli_env import (
+    build_cli_subprocess_env,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.diff_gate import run_diff_gate
 from olympus.harness.driver import ActiveTurnHandle, DriverEvent, DriverTurnRequest, TurnOutcome
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
@@ -57,10 +62,11 @@ def _resolve_binary(binary: str | None) -> str:
         or os.getenv("OLYMPUS_CLAUDE_CODE_BIN", "").strip()
         or "claude"
     )
-    candidate = Path(requested).expanduser()
-    if candidate.is_file():
-        return str(candidate.resolve())
-    resolved = shutil.which(requested)
+    resolved = resolve_cli_binary(
+        "claude",
+        binary=binary,
+        env_vars=("OLYMPUS_CLAUDE_BIN", "OLYMPUS_CLAUDE_CODE_BIN"),
+    )
     if resolved is None:
         raise ClaudeCodeNotAvailableError(
             f"ClaudeCodeDriver requires the Claude Code CLI but {requested!r} was not found. "
@@ -71,14 +77,10 @@ def _resolve_binary(binary: str | None) -> str:
 
 @lru_cache(maxsize=32)
 def _probe(path: str, mtime_ns: int, size: int) -> bool:
-    try:
-        result = subprocess.run(
-            [path, "--help"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
-        )
-    except (OSError, subprocess.SubprocessError):
+    result = run_probe_command([path, "--help"], timeout_seconds=10.0)
+    if result.timed_out or result.error is not None:
         return False
-    text = (result.stdout or "") + (result.stderr or "")
+    text = result.combined_output
     return result.returncode == 0 and "--output-format" in text and "stream-json" in text
 
 
@@ -164,9 +166,13 @@ def _allowed_tools_for(request: DriverTurnRequest) -> tuple[str, ...]:
 def _prepare_runtime(
     request: DriverTurnRequest,
 ) -> tuple[dict[str, str], Path, bool, tuple[str, ...]]:
-    env = build_sandbox_env(
-        request.workspace_path, host_root=request.env_root, tmp_dir=tempfile.gettempdir(),
-        strip_olympus_home=request.strip_olympus_home,
+    env = build_cli_subprocess_env(
+        build_sandbox_env(
+            request.workspace_path,
+            host_root=request.env_root,
+            tmp_dir=tempfile.gettempdir(),
+            strip_olympus_home=request.strip_olympus_home,
+        )
     )
     env.update(request.extra_env)
     env["PWD"] = str(request.workspace_path.resolve())

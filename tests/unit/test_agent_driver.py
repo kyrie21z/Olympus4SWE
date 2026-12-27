@@ -162,6 +162,9 @@ def test_auto_fails_closed_without_external_drivers(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
 
     with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
         resolve_driver_spec("auto", provider=_StubExternalProvider())
@@ -193,6 +196,9 @@ def test_register_external_driver_supports_future_agents(
 
     monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
 
     register_external_driver(
         "custom_cli",

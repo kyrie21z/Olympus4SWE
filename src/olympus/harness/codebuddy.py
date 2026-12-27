@@ -33,6 +33,11 @@ from typing import Any
 from olympus.core.contracts import new_id, utc_now
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
+from olympus.harness.cli_env import (
+    build_cli_subprocess_env,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.driver import (
     ActiveTurnHandle,
     DriverEvent,
@@ -157,10 +162,11 @@ def _tool_result_preview(content: Any) -> str:
 
 def _resolve_binary(binary: str | None) -> str:
     requested = (binary or os.getenv("OLYMPUS_CODEBUDDY_BIN", "") or "codebuddy").strip()
-    candidate = Path(requested).expanduser()
-    if candidate.is_file():
-        return str(candidate)
-    resolved = shutil.which(requested)
+    resolved = resolve_cli_binary(
+        "codebuddy",
+        binary=binary,
+        env_vars=("OLYMPUS_CODEBUDDY_BIN",),
+    )
     if resolved is None:
         raise CodeBuddyNotAvailableError(
             f"CodeBuddyDriver requires the CodeBuddy CLI but {requested!r} was not found. "
@@ -175,29 +181,17 @@ def _probe_stream_json_support(binary: str, env: Mapping[str, str]) -> None:
     with _help_cache_lock:
         if _help_cache.get(cache_key) is True:
             return
-    proc: subprocess.Popen[str] | None = None
-    try:
-        proc = subprocess.Popen(
-            [binary, "--help"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=dict(env),
-            start_new_session=True,
-        )
-        stdout, stderr = proc.communicate(timeout=_HELP_PROBE_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    result = run_probe_command(
+        [binary, "--help"],
+        env=env,
+        timeout_seconds=_HELP_PROBE_TIMEOUT_SECONDS,
+    )
+    if result.timed_out or result.error is not None:
+        detail = result.error or "probe timed out"
         raise CodeBuddyNotAvailableError(
-            f"CodeBuddyDriver could not run {binary!r} --help: {exc}. {_INSTALL_HINT}"
-        ) from exc
-    finally:
-        if proc is not None:
-            with suppress(OSError):
-                proc.kill()
-            with suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=2)
-    combined = f"{stdout}\n{stderr}"
+            f"CodeBuddyDriver could not run {binary!r} --help: {detail}. {_INSTALL_HINT}"
+        )
+    combined = result.combined_output
     if "--output-format" not in combined or "stream-json" not in combined:
         raise CodeBuddyNotAvailableError(
             f"CodeBuddy CLI at {binary!r} does not advertise stream-json output "
@@ -273,10 +267,12 @@ def _prepare_codebuddy_runtime(
     request: DriverTurnRequest,
 ) -> tuple[dict[str, str], Path | None, bool, Path | None, tuple[str, ...]]:
     """Build isolated env, private config dir, ownership flag, ephemeral MCP file, and secrets."""
-    env = build_sandbox_env(
-        request.workspace_path,
-        host_root=request.env_root,
-        tmp_dir=_read_only_tmp_dir(request),
+    env = build_cli_subprocess_env(
+        build_sandbox_env(
+            request.workspace_path,
+            host_root=request.env_root,
+            tmp_dir=_read_only_tmp_dir(request),
+        )
     )
     env["PWD"] = str(request.workspace_path.resolve())
     env.pop("OLDPWD", None)

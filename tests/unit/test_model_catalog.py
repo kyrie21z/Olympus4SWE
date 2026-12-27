@@ -27,6 +27,7 @@ from olympus.harness.catalog import (
     sanitize_probe_error,
     save_role_model_defaults,
 )
+from olympus.harness.cli_env import ProbeCommandResult
 from olympus.harness.codebuddy import _CodeBuddyTurn
 from olympus.harness.driver import DriverTurnRequest
 from olympus.providers.base import MockLLMProvider
@@ -119,18 +120,23 @@ def test_probe_driver_catalog_timeout_redaction_and_caching(
         else None,
     )
 
-    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def _fake_probe(cmd: list[str], **_kwargs: object) -> ProbeCommandResult:
         calls.append(cmd)
         if cmd[0].endswith("pi"):
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=4.0)
-        return subprocess.CompletedProcess(
-            args=cmd,
+            return ProbeCommandResult(
+                returncode=None,
+                stdout="",
+                stderr="",
+                timed_out=True,
+                error="probe timed out",
+            )
+        return ProbeCommandResult(
             returncode=1,
             stdout="",
             stderr="fatal error Bearer secret_token_xyz987654",
         )
 
-    monkeypatch.setattr(catalog.subprocess, "run", _fake_run)
+    monkeypatch.setattr(catalog, "run_probe_command", _fake_probe)
 
     first = probe_driver_catalog(refresh=True, timeout_seconds=1.0, cache_ttl_seconds=60.0)
     by_id = {entry.id: entry for entry in first}

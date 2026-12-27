@@ -1528,6 +1528,9 @@ def test_resolve_driver_spec_auto_matrix(
     fake = _write_fake_pi(tmp_path, rpc=True)
     monkeypatch.setenv("OLYMPUS_PI_BIN", str(fake))
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
     _reset_pi_availability_cache()
     try:
         with pytest.raises(ExternalDriverUnavailableError):

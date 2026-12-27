@@ -27,6 +27,11 @@ from typing import Any
 from olympus.core.contracts import new_id, utc_now
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
+from olympus.harness.cli_env import (
+    build_cli_subprocess_env,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.driver import (
     VALID_THINKING_LEVELS,
     ActiveTurnHandle,
@@ -171,7 +176,7 @@ def _reset_pi_availability_cache() -> None:
 
 def _resolve_binary(binary: str | None) -> str:
     requested = (binary or os.getenv("OLYMPUS_PI_BIN", "") or "pi").strip()
-    resolved = shutil.which(requested)
+    resolved = resolve_cli_binary("pi", binary=binary, env_vars=("OLYMPUS_PI_BIN",))
     if resolved is None:
         raise PiNotAvailableError(
             f"PiDriver requires the Pi coding agent CLI but {requested!r} was not found. "
@@ -187,30 +192,18 @@ def _probe_rpc_support(binary: str, env: dict[str, str]) -> bool:
         cached = _help_cache.get(cache_key)
     if cached is not None:
         return cached
-    proc: subprocess.Popen[str] | None = None
-    try:
-        proc = subprocess.Popen(
-            [binary, "--help"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            start_new_session=True,
-        )
-        stdout, stderr = proc.communicate(timeout=_HELP_PROBE_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    result = run_probe_command(
+        [binary, "--help"],
+        env=env,
+        timeout_seconds=_HELP_PROBE_TIMEOUT_SECONDS,
+    )
+    if result.timed_out or result.error is not None:
+        detail = result.error or "probe timed out"
         raise PiNotAvailableError(
-            f"PiDriver could not run {binary!r} --help: {exc}. {_INSTALL_HINT}"
-        ) from exc
-    finally:
-        if proc is not None:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=2)
+            f"PiDriver could not run {binary!r} --help: {detail}. {_INSTALL_HINT}"
+        )
     mode_lines = [
-        line for line in f"{stdout}\n{stderr}".splitlines() if "--mode" in line
+        line for line in result.combined_output.splitlines() if "--mode" in line
     ]
     mode_help = " ".join(mode_lines)
     if "json" not in mode_help:
@@ -302,10 +295,12 @@ def _inject_pi_node_keepalive(env: dict[str, str]) -> None:
 
 
 def _build_pi_env(request: DriverTurnRequest) -> dict[str, str]:
-    env = build_sandbox_env(
-        request.workspace_path,
-        host_root=request.env_root,
-        tmp_dir=_read_only_tmp_dir(request),
+    env = build_cli_subprocess_env(
+        build_sandbox_env(
+            request.workspace_path,
+            host_root=request.env_root,
+            tmp_dir=_read_only_tmp_dir(request),
+        )
     )
     _inject_pi_node_keepalive(env)
     return env

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import subprocess
+import os
 import sys
 import threading
 import time
@@ -427,20 +427,31 @@ def test_codex_cancel_reclaims_child(tmp_path: Path, fake_cli: CodexDriver) -> N
 
 
 def test_codex_probe_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from olympus.harness.cli_env import ProbeCommandResult
+
     binary = tmp_path / "codex.exe"
     binary.write_bytes(b"fixture")
     monkeypatch.setenv("OLYMPUS_CODEX_BIN", str(binary))
-    monkeypatch.setattr(codex.shutil, "which", lambda name: name if Path(name).is_file() else None)
+    monkeypatch.setattr(
+        codex,
+        "resolve_cli_binary",
+        lambda _default, *, binary=None, env_vars=(): (
+            candidate
+            if (candidate := (binary or os.getenv("OLYMPUS_CODEX_BIN", "")))
+            and Path(candidate).is_file()
+            else None
+        ),
+    )
     commands: list[list[str]] = []
 
-    def run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
-        commands.append(command)
+    def fake_probe(command: list[str], **_kwargs: Any) -> ProbeCommandResult:
+        commands.append(list(command))
         output = (
-            b"codex-cli 1.0.0" if command[-1] == "--version" else (b"--sandbox --ephemeral --json")
+            "codex-cli 1.0.0" if command[-1] == "--version" else "--sandbox --ephemeral --json"
         )
-        return subprocess.CompletedProcess(command, 0, stdout=output)
+        return ProbeCommandResult(returncode=0, stdout=output, stderr="")
 
-    monkeypatch.setattr(codex.subprocess, "run", run)
+    monkeypatch.setattr(codex, "run_probe_command", fake_probe)
     assert codex_available()
     assert codex_available()
     assert len(commands) == 2

@@ -12,12 +12,10 @@ import contextlib
 import json
 import os
 import re
-import shutil
-import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
@@ -26,6 +24,7 @@ from pydantic import Field, field_validator, model_validator
 
 from olympus.core.contracts import StrictModel
 from olympus.core.global_store import resolve_olympus_home
+from olympus.harness.cli_env import resolve_cli_binary, run_probe_command
 from olympus.harness.driver import (
     VALID_THINKING_LEVELS,
     DriverTarget,
@@ -75,6 +74,8 @@ _DEFAULTS_FILENAME = "model_defaults.json"
 _DEFAULTS_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[tuple[str, ...], tuple[float, list[DriverCatalogEntry]]] = {}
+
+BUILTIN_DRIVER_IDS: tuple[str, ...] = ("pi", "opencode", "codebuddy", "codex", "zcode")
 
 _DRIVER_LABELS: dict[str, str] = {
     "pi": "Pi",
@@ -603,13 +604,7 @@ def parse_codebuddy_help_output(stdout: str) -> list[ModelCatalogItem]:
 
 
 def _resolve_cli_binary(env_var: str, default_name: str) -> str | None:
-    requested = (os.getenv(env_var, "") or default_name).strip()
-    if not requested:
-        return None
-    if os.path.sep in requested or (os.path.altsep and os.path.altsep in requested):
-        candidate = Path(requested).expanduser()
-        return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
-    return shutil.which(requested)
+    return resolve_cli_binary(default_name, env_vars=(env_var,))
 
 
 def _run_readonly_probe(
@@ -618,26 +613,36 @@ def _run_readonly_probe(
     timeout_seconds: float,
 ) -> tuple[str | None, str | None]:
     """Run one read-only CLI command safely; returns ``(stdout, sanitized_error)``."""
-    try:
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
+    result = run_probe_command(command, timeout_seconds=timeout_seconds)
+    if result.timed_out:
         return None, "model probe timed out"
-    except OSError as exc:
-        return None, sanitize_probe_error(str(exc)) or "probe execution failed"
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
+    if result.error is not None:
+        return None, sanitize_probe_error(result.error) or "probe execution failed"
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
         return (
             None,
-            sanitize_probe_error(detail) or f"probe exited with code {completed.returncode}",
+            sanitize_probe_error(detail) or f"probe exited with code {result.returncode}",
         )
-    return completed.stdout, None
+    return result.stdout, None
+
+
+def builtin_driver_availability_probes() -> tuple[tuple[str, Callable[[], bool]], ...]:
+    """Return canonical built-in driver ``(name, available_fn)`` pairs in display order."""
+    from olympus.harness.codebuddy import codebuddy_available
+    from olympus.harness.codex import codex_available
+    from olympus.harness.opencode import opencode_available
+    from olympus.harness.pi import pi_available
+    from olympus.harness.zcode import zcode_available
+
+    probe_map: dict[str, Callable[[], bool]] = {
+        "pi": pi_available,
+        "opencode": opencode_available,
+        "codebuddy": codebuddy_available,
+        "codex": codex_available,
+        "zcode": zcode_available,
+    }
+    return tuple((name, probe_map[name]) for name in BUILTIN_DRIVER_IDS)
 
 
 def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogEntry:
@@ -762,7 +767,7 @@ def probe_driver_catalog(
             if cached is not None and (now - cached[0]) < cache_ttl_seconds:
                 return [entry.model_copy(deep=True) for entry in cached[1]]
 
-    driver_names = ("pi", "opencode", "codebuddy", "codex", "zcode")
+    driver_names = BUILTIN_DRIVER_IDS
     results_by_name: dict[str, DriverCatalogEntry] = {}
     with ThreadPoolExecutor(max_workers=len(driver_names)) as pool:
         futures = {
@@ -788,11 +793,13 @@ def probe_driver_catalog(
 
 
 __all__ = [
+    "BUILTIN_DRIVER_IDS",
     "DriverCatalogEntry",
     "ModelCatalogItem",
     "ModelOptionSpec",
     "ModelSlotConfig",
     "RoleModelDefaults",
+    "builtin_driver_availability_probes",
     "load_role_model_defaults",
     "model_defaults_path",
     "parse_codebuddy_help_output",

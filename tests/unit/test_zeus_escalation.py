@@ -2199,4 +2199,3 @@ def test_escalation_prompts_enforce_engineering_autonomy_and_single_decision(
     assert len(legacy_dirty.options) == 2
     assert legacy_dirty.recommended_option_id == "opt-1"
     assert "{ active, count }" in legacy_dirty.question_summary
-

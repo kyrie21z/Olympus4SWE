@@ -47,77 +47,155 @@ export function resolveHeaderStagePipeline(
   }
 
   const workers = projection.hermes_workers ?? [];
-  const runStatus = (projection.status ?? "").toLowerCase();
-  const postDagStatus = (projection.post_dag?.status ?? "").toLowerCase();
+  const runStatus = (projection.status ?? "").trim().toLowerCase();
+  const postDagStatus = (projection.post_dag?.status ?? "").trim().toLowerCase();
 
   const verifierWorkers = workers.filter((w) => w.role === "verifier");
   const implWorkers = workers.filter((w) => w.role !== "verifier");
   const effectiveImplWorkers = implWorkers.length > 0 ? implWorkers : workers;
 
-  const isActiveWorker = (w: HermesWorkerView) =>
-    w.status === "running" || w.status === "queued";
-  const isBlockedWorker = (w: HermesWorkerView) =>
-    w.status === "failed" || w.status === "timed_out" || w.status === "cancelled";
+  const normStatus = (w: HermesWorkerView) => (w.status ?? "").trim().toLowerCase();
+  const isActiveWorker = (w: HermesWorkerView) => {
+    const s = normStatus(w);
+    return (
+      s === "created" ||
+      s === "queued" ||
+      s === "pending" ||
+      s === "spawning" ||
+      s === "running"
+    );
+  };
+  const isBlockedWorker = (w: HermesWorkerView) => {
+    const s = normStatus(w);
+    return s === "failed" || s === "timed_out" || s === "cancelled";
+  };
+
+  const pickLatestWorker = (
+    list: readonly HermesWorkerView[],
+  ): HermesWorkerView | null => {
+    if (list.length === 0) return null;
+    let best = list[0];
+    let bestTs = best.started_at ? Date.parse(best.started_at) : Number.NaN;
+    for (let i = 1; i < list.length; i += 1) {
+      const cand = list[i];
+      const candTs = cand.started_at ? Date.parse(cand.started_at) : Number.NaN;
+      if (Number.isFinite(candTs) && (!Number.isFinite(bestTs) || candTs > bestTs)) {
+        best = cand;
+        bestTs = candTs;
+      }
+    }
+    return best;
+  };
+
+  const isWorkerNewerThan = (
+    candidate: HermesWorkerView | null,
+    baseline: HermesWorkerView | null,
+  ): boolean => {
+    if (!candidate || !baseline) return false;
+    const candTs = candidate.started_at ? Date.parse(candidate.started_at) : Number.NaN;
+    const baseTs = baseline.started_at ? Date.parse(baseline.started_at) : Number.NaN;
+    if (Number.isFinite(candTs) && Number.isFinite(baseTs)) {
+      return candTs > baseTs;
+    }
+    const candIdx = workers.indexOf(candidate);
+    const baseIdx = workers.indexOf(baseline);
+    return candIdx !== -1 && baseIdx !== -1 && candIdx < baseIdx;
+  };
+
+  const latestImplWorker = pickLatestWorker(effectiveImplWorkers);
+  const latestVerifierWorker = pickLatestWorker(verifierWorkers);
+  const hasAnyActiveWorker = workers.some(isActiveWorker);
+
+  const deliveryFailed = (projection.delivery_acceptance?.counts.failed ?? 0) > 0;
+  const deliveryPassed =
+    projection.delivery_acceptance?.product_verification?.passed === true;
 
   // Stage 1: Hermes Dispatch
   let dispatchStatus: string;
   if (workers.length > 0 || runStatus === "completed") {
     dispatchStatus = "done";
-  } else if (runStatus === "failed" || runStatus === "cancelled") {
+  } else if (
+    runStatus === "failed" ||
+    runStatus === "cancelled" ||
+    runStatus === "paused"
+  ) {
     dispatchStatus = "blocked";
-  } else if (runStatus === "running" || runStatus === "executing" || runStatus === "paused") {
+  } else if (runStatus === "running" || runStatus === "executing") {
     dispatchStatus = "active";
   } else {
     dispatchStatus = "pending";
+  }
+
+  const reworkAfterVerifier =
+    latestImplWorker !== null &&
+    latestVerifierWorker !== null &&
+    isWorkerNewerThan(latestImplWorker, latestVerifierWorker);
+  const reworkImplBlocked =
+    latestImplWorker !== null &&
+    isBlockedWorker(latestImplWorker) &&
+    runStatus !== "completed" &&
+    !deliveryPassed;
+
+  // Stage 3: Independent Verification
+  let verifyStatus: string;
+  if (verifierWorkers.some(isActiveWorker) || postDagStatus === "verifying") {
+    verifyStatus = "active";
+  } else if (postDagStatus === "repairing" || deliveryFailed) {
+    verifyStatus = "blocked";
+  } else if (
+    runStatus === "completed" ||
+    deliveryPassed ||
+    (latestVerifierWorker !== null &&
+      normStatus(latestVerifierWorker) === "completed" &&
+      !reworkAfterVerifier &&
+      !reworkImplBlocked &&
+      runStatus !== "failed" &&
+      runStatus !== "cancelled")
+  ) {
+    verifyStatus = "done";
+  } else if (
+    latestVerifierWorker !== null &&
+    isBlockedWorker(latestVerifierWorker) &&
+    !reworkAfterVerifier
+  ) {
+    verifyStatus = "blocked";
+  } else if (
+    runStatus === "paused" &&
+    !hasAnyActiveWorker &&
+    effectiveImplWorkers.length > 0 &&
+    latestImplWorker !== null &&
+    normStatus(latestImplWorker) === "completed"
+  ) {
+    verifyStatus = "blocked";
+  } else {
+    verifyStatus = "pending";
   }
 
   // Stage 2: Worker Execution
   let implStatus: string;
   if (effectiveImplWorkers.some(isActiveWorker)) {
     implStatus = "active";
+  } else if (reworkImplBlocked && verifyStatus !== "done") {
+    implStatus = "blocked";
   } else if (
     runStatus === "completed" ||
+    verifyStatus === "done" ||
     (effectiveImplWorkers.length > 0 &&
-      effectiveImplWorkers.every((w) => w.status === "completed")) ||
-    (effectiveImplWorkers.length > 0 &&
-      effectiveImplWorkers.some((w) => w.status === "completed") &&
-      verifierWorkers.length > 0)
+      latestImplWorker !== null &&
+      normStatus(latestImplWorker) === "completed")
   ) {
     implStatus = "done";
   } else if (
     effectiveImplWorkers.some(isBlockedWorker) ||
     runStatus === "failed" ||
-    runStatus === "cancelled"
+    runStatus === "cancelled" ||
+    (runStatus === "paused" && !hasAnyActiveWorker && workers.length > 0)
   ) {
     implStatus = "blocked";
   } else if (runStatus === "running" && workers.length > 0) {
     implStatus = "active";
   } else {
     implStatus = "pending";
-  }
-
-  // Stage 3: Independent Verification
-  let verifyStatus: string;
-  const deliveryFailed = (projection.delivery_acceptance?.counts.failed ?? 0) > 0;
-  const deliveryPassed =
-    projection.delivery_acceptance?.product_verification?.passed === true;
-
-  if (verifierWorkers.some(isActiveWorker) || postDagStatus === "verifying") {
-    verifyStatus = "active";
-  } else if (
-    verifierWorkers.some(isBlockedWorker) ||
-    postDagStatus === "repairing" ||
-    deliveryFailed
-  ) {
-    verifyStatus = "blocked";
-  } else if (
-    verifierWorkers.some((w) => w.status === "completed") ||
-    runStatus === "completed" ||
-    deliveryPassed
-  ) {
-    verifyStatus = "done";
-  } else {
-    verifyStatus = "pending";
   }
 
   return {

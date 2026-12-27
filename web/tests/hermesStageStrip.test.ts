@@ -168,3 +168,141 @@ test("localizeHermesProgressSummary localizes worker summaries cleanly in EN and
     "builder 已取消（WorkerOrchestrator shutting down）",
   );
 });
+
+test("resolveHeaderStagePipeline tracks latest wave across multi-round recovery, rework failure, and paused interruptions", () => {
+  const baseProj = {
+    run_id: "orch-waves",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    stage_pipeline: [],
+  };
+
+  // 1. Round 1 verifier failed/cancelled, Round 2 verifier completed -> Verify stage must recover to done
+  const recovered = resolveHeaderStagePipeline({
+    ...baseProj,
+    hermes_workers: [
+      {
+        worker_id: "w-ver-2",
+        role: "verifier",
+        title: "Verify R2",
+        status: "completed",
+        started_at: "2026-12-27T10:15:00Z",
+      },
+      {
+        worker_id: "w-build-2",
+        role: "builder",
+        title: "Build R2",
+        status: "completed",
+        started_at: "2026-12-27T10:10:00Z",
+      },
+      {
+        worker_id: "w-ver-1",
+        role: "verifier",
+        title: "Verify R1",
+        status: "failed",
+        started_at: "2026-12-27T10:05:00Z",
+      },
+      {
+        worker_id: "w-build-1",
+        role: "builder",
+        title: "Build R1",
+        status: "completed",
+        started_at: "2026-12-27T10:00:00Z",
+      },
+    ],
+  } as unknown as RunProjection);
+  assert.deepEqual(
+    recovered.stages.map((s) => [s.id, s.status]),
+    [
+      ["hermes_dispatch", "done"],
+      ["hermes_execute", "done"],
+      ["hermes_verify", "done"],
+    ],
+  );
+
+  // 2. Round 2 rework builder fails after Round 1 builder + verifier -> Stage 2 must be blocked, Stage 3 not done
+  const reworkFailed = resolveHeaderStagePipeline({
+    ...baseProj,
+    status: "failed",
+    hermes_workers: [
+      {
+        worker_id: "w-build-2",
+        role: "builder",
+        title: "Rework R2",
+        status: "failed",
+        started_at: "2026-12-27T10:10:00Z",
+      },
+      {
+        worker_id: "w-ver-1",
+        role: "verifier",
+        title: "Verify R1",
+        status: "completed",
+        started_at: "2026-12-27T10:05:00Z",
+      },
+      {
+        worker_id: "w-build-1",
+        role: "builder",
+        title: "Build R1",
+        status: "completed",
+        started_at: "2026-12-27T10:00:00Z",
+      },
+    ],
+  } as unknown as RunProjection);
+  assert.deepEqual(
+    reworkFailed.stages.map((s) => [s.id, s.status]),
+    [
+      ["hermes_dispatch", "done"],
+      ["hermes_execute", "blocked"],
+      ["hermes_verify", "pending"],
+    ],
+  );
+
+  // 3. Paused before any worker spawns -> Dispatch stage is blocked (not active)
+  const pausedBeforeSpawn = resolveHeaderStagePipeline({
+    ...baseProj,
+    status: "paused",
+    hermes_workers: [],
+  } as unknown as RunProjection);
+  assert.deepEqual(
+    pausedBeforeSpawn.stages.map((s) => [s.id, s.status]),
+    [
+      ["hermes_dispatch", "blocked"],
+      ["hermes_execute", "pending"],
+      ["hermes_verify", "pending"],
+    ],
+  );
+
+  // 4. Paused after impl completes but before verifier spawns -> Verify stage shows blocked
+  const pausedBeforeVerify = resolveHeaderStagePipeline({
+    ...baseProj,
+    status: "paused",
+    hermes_workers: [
+      { worker_id: "w-build-1", role: "builder", title: "Build", status: "completed" },
+    ],
+  } as unknown as RunProjection);
+  assert.deepEqual(
+    pausedBeforeVerify.stages.map((s) => [s.id, s.status]),
+    [
+      ["hermes_dispatch", "done"],
+      ["hermes_execute", "done"],
+      ["hermes_verify", "blocked"],
+    ],
+  );
+
+  // 5. Non-standard active worker status ("spawning" / "pending") marks stage active
+  const spawning = resolveHeaderStagePipeline({
+    ...baseProj,
+    status: "running",
+    hermes_workers: [
+      { worker_id: "w-build-1", role: "builder", title: "Build", status: "spawning" },
+    ],
+  } as unknown as RunProjection);
+  assert.deepEqual(
+    spawning.stages.map((s) => [s.id, s.status]),
+    [
+      ["hermes_dispatch", "done"],
+      ["hermes_execute", "active"],
+      ["hermes_verify", "pending"],
+    ],
+  );
+});

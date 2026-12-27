@@ -897,3 +897,93 @@ test("resolveHandoffExecutionViewModel highlights verification step during verif
   assert.equal(initialVm.phase, "executing");
   assert.equal(initialVm.activeStepIndex, 0);
 });
+
+test("resolveHandoffExecutionViewModel reaches activeStepIndex=2 on completed orch-* and green PASS receipt even with summary keywords", () => {
+  // Case 1: orch-* keeps runs.status="running" while delegation is completed & summary mentions 独立验货 / 红牌
+  const completedDelegation: ZeusDelegationView = {
+    delegation_id: "del-done",
+    zeus_thread_id: "th-done",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Finish build",
+    status: "completed",
+    summary: "红牌已修复，已通过独立验货并交付。",
+    dispatched_run_ids: ["orch-done-1"],
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:15:00Z",
+  };
+  const passReceipt = makeReceipt({
+    receipt_id: "rcpt-pass",
+    run_id: "orch-done-1",
+    verdict: "pass",
+    blocking_count: 0,
+    advisory_count: 0,
+  });
+  const doneVm = resolveHandoffExecutionViewModel({
+    delegation: completedDelegation,
+    latestReceipt: passReceipt,
+    projection: {
+      run_id: "orch-done-1",
+      workflow_name: "hermes_orchestrator",
+      status: "running",
+      stage_pipeline: [],
+      hermes_workers: [
+        { worker_id: "w-ver", role: "verifier", title: "Verify", status: "completed", step_count: 5 },
+        { worker_id: "w-build", role: "builder", title: "Build", status: "completed", step_count: 8 },
+      ],
+    } as unknown as RunProjection,
+  });
+  assert.equal(doneVm.phase, "completed");
+  assert.equal(doneVm.activeStepIndex, 2);
+
+  // Case 2: Green PASS receipt + zero active workers advances to step 2 even if delegation is omitted
+  const greenVm = resolveHandoffExecutionViewModel({
+    latestReceipt: passReceipt,
+    projection: {
+      run_id: "orch-done-1",
+      workflow_name: "hermes_orchestrator",
+      status: "running",
+      stage_pipeline: [],
+      hermes_workers: [
+        { worker_id: "w-ver", role: "verifier", title: "Verify", status: "completed", step_count: 5 },
+      ],
+    } as unknown as RunProjection,
+  });
+  assert.equal(greenVm.phase, "completed");
+  assert.equal(greenVm.activeStepIndex, 2);
+});
+
+test("resolveHandoffExecutionViewModel partitions all non-terminal queued statuses so sub-counts always equal totalWorkers", () => {
+  const vm = resolveHandoffExecutionViewModel({
+    projection: {
+      run_id: "orch-counts",
+      workflow_name: "hermes_orchestrator",
+      status: "running",
+      stage_pipeline: [],
+      hermes_workers: [
+        { worker_id: "w-1", role: "builder", title: "Run", status: "RUNNING" },
+        { worker_id: "w-2", role: "builder", title: "Done", status: "completed" },
+        { worker_id: "w-3", role: "ops", title: "Fail", status: "timed_out" },
+        { worker_id: "w-4", role: "ops", title: "Cancel", status: "cancelled" },
+        { worker_id: "w-5", role: "builder", title: "Created", status: "created" },
+        { worker_id: "w-6", role: "builder", title: "Pending", status: "pending" },
+        { worker_id: "w-7", role: "builder", title: "Spawning", status: "spawning" },
+        { worker_id: "w-8", role: "builder", title: "Queued", status: "queued" },
+      ],
+    } as unknown as RunProjection,
+  });
+  assert.equal(vm.totalWorkers, 8);
+  assert.equal(vm.runningWorkers, 1);
+  assert.equal(vm.completedWorkers, 1);
+  assert.equal(vm.failedWorkers, 1);
+  assert.equal(vm.cancelledWorkers, 1);
+  assert.equal(vm.queuedWorkers, 4);
+  assert.equal(
+    vm.runningWorkers +
+      vm.completedWorkers +
+      vm.failedWorkers +
+      vm.cancelledWorkers +
+      vm.queuedWorkers,
+    vm.totalWorkers,
+  );
+});

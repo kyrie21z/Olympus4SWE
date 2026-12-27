@@ -434,7 +434,7 @@ function summarizeWorkerRow(
   nowMs: number,
   t: TrustTranslateFn,
 ): HandoffWorkerRow {
-  const status = worker.status || "queued";
+  const status = (worker.status ?? "").trim().toLowerCase() || "queued";
   const tone: HandoffWorkerRow["tone"] =
     status === "running"
       ? "live"
@@ -812,6 +812,7 @@ function detectProjectionPhase(
   const delegationActive = Boolean(
     delegation && ACTIVE_DELEGATION_STATUSES.has(delegation.status),
   );
+  const projectionActivelyExecuting = isProjectionActivelyExecuting(projection);
 
   if (postDagStatus === "repairing" || rawRunStatus === "repairing") {
     return "repairing";
@@ -825,21 +826,26 @@ function detectProjectionPhase(
   if (verifyStage && verifyStage.status === "active") {
     return "verifying";
   }
-  if (rawRunStatus === "executing" || rawRunStatus === "running") {
+  const orchIdleWithStatus =
+    isOrchProjection(projection) && !projectionActivelyExecuting && !delegationActive;
+  if ((rawRunStatus === "executing" || rawRunStatus === "running") && !orchIdleWithStatus) {
     return "executing";
   }
   if (rawRunStatus === "completed" || delegation?.status === "completed") {
     // Never let an older completed Stage-1 run mark an actively running handoff as completed.
-    if (delegationActive) {
+    if (delegationActive || projectionActivelyExecuting) {
       return null;
     }
     return "completed";
   }
   if (rawRunStatus === "failed" || delegation?.status === "failed") {
-    if (delegationActive) {
+    if (delegationActive || projectionActivelyExecuting) {
       return null;
     }
     return "failed";
+  }
+  if (rawRunStatus === "executing" || rawRunStatus === "running") {
+    return "executing";
   }
   return null;
 }
@@ -870,18 +876,35 @@ export function resolveHandoffExecutionViewModel(args: {
     (w) => w.status === "failed" || w.status === "timed_out",
   ).length;
   const cancelledWorkers = workers.filter((w) => w.status === "cancelled").length;
-  const queuedWorkers = workers.filter((w) => w.status === "queued").length;
+  const queuedWorkers = workers.filter(
+    (w) =>
+      w.status !== "running" &&
+      w.status !== "completed" &&
+      w.status !== "failed" &&
+      w.status !== "timed_out" &&
+      w.status !== "cancelled",
+  ).length;
 
   const hasRunningVerifierWorker = workers.some(
     (w) => w.role === "verifier" && w.status === "running",
   );
   const hasVerifierWorker = workers.some((w) => w.role === "verifier");
   const hasVerificationReceipt = Boolean(args.latestReceipt);
+  const hasActiveWorker = hasActiveHermesWorker(args.projection);
+  const receiptGreenPassed = Boolean(
+    args.latestReceipt && resolveVerdictPresentation(args.latestReceipt, t).isGreenAllowed,
+  );
 
   const detectedPhase = detectProjectionPhase(args.projection, args.delegation);
+  const isTerminalDetected = detectedPhase === "completed" || detectedPhase === "failed";
+  const isPostDagActive = detectedPhase === "repairing" || detectedPhase === "verifying";
+  const allowTextPhaseInference =
+    !isTerminalDetected && !(receiptGreenPassed && !hasActiveWorker && !isPostDagActive);
   const summaryText = (args.delegation?.summary ?? "").trim();
-  const mentionsVerifying = /独立验货|实机验货|verifying/i.test(summaryText);
-  const mentionsRepairing = /红牌|定向修复|repairing/i.test(summaryText);
+  const mentionsVerifying =
+    allowTextPhaseInference && /独立验货|实机验货|verifying/i.test(summaryText);
+  const mentionsRepairing =
+    allowTextPhaseInference && /红牌|定向修复|repairing/i.test(summaryText);
 
   const isHermesFlow =
     action === "handoff_hermes" ||
@@ -911,7 +934,10 @@ export function resolveHandoffExecutionViewModel(args: {
     phase = "repairing";
   } else if (detectedPhase === "verifying" || mentionsVerifying || hasRunningVerifierWorker) {
     phase = "verifying";
-  } else if (detectedPhase === "completed") {
+  } else if (
+    detectedPhase === "completed" ||
+    (receiptGreenPassed && !hasActiveWorker && detectedPhase !== "failed")
+  ) {
     phase = "completed";
   } else if (detectedPhase === "failed") {
     phase = "failed";

@@ -569,6 +569,16 @@ export const EN: Record<string, string> = {
   "打开 Nyx 记忆便签面板": "Open Nyx sticky-notes board",
   "查看全部运行记录": "View all runs",
   "打开模型与快捷键设置": "Open model & shortcut settings",
+  "导出 Markdown": "Export Markdown",
+  "导出当前章节为 Markdown 文件": "Export current chapter as Markdown",
+  "复制工具调用": "Copy tool call",
+  "复制工具调用 JSON": "Copy tool call JSON",
+  "参数": "Arguments",
+  "结果摘要": "Result summary",
+  "已截断显示（复制可获取完整内容）": "Truncated preview (copy for full payload)",
+  "无额外参数或输出": "No additional arguments or output",
+  "成功": "OK",
+  "失败": "Failed",
 };
 
 export const ZH: Record<string, string> = {};

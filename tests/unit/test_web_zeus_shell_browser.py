@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import threading
 import time
@@ -2865,3 +2866,212 @@ def test_composer_dock_nosse_cross_thread_ruling_syncs_topbar_and_removes_card(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_composer_keeps_dom_node_and_focus_across_detail_loading_and_empty_transition(
+    tmp_path: Path, browser
+) -> None:
+    """Issue #414: detailLoading and empty->timeline flips never remount #zeus-composer-input."""
+
+    def factory(*, olympus_home: Path, record_only: bool = False, **_kwargs: Any) -> ZeusService:
+        provider = MockLLMProvider(
+            responses=[
+                LLMResponse(
+                    content="Confirmed composer stayed mounted.",
+                    usage=UsageStats(input_tokens=10, output_tokens=6),
+                )
+            ]
+        )
+        return ZeusService(
+            provider=provider,
+            config=ZeusConfig(olympus_home=olympus_home, record_only=record_only),
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=factory)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        thread = gstore.get_or_create_zeus_thread(title="Zeus")
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 860})
+        page.add_init_script(
+            f"""(() => {{
+              const origFetch = window.fetch.bind(window);
+              window.__detailPending = false;
+              let released = false;
+              const waiters = [];
+              window.__releaseDetail = () => {{
+                released = true;
+                window.__detailPending = false;
+                while (waiters.length > 0) {{
+                  const fn = waiters.shift();
+                  if (fn) fn();
+                }}
+              }};
+              window.fetch = (...args) => {{
+                const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+                if (!released && url.includes('/api/zeus/threads/{thread.thread_id}')) {{
+                  window.__detailPending = true;
+                  return new Promise((resolve, reject) => {{
+                    waiters.push(() => origFetch(...args).then(resolve, reject));
+                  }});
+                }}
+                return origFetch(...args);
+              }};
+            }})();"""
+        )
+        page.goto(f"{ctx['url']}/threads/{thread.thread_id}?nosse=1")
+
+        # Wait until detailLoading=true is active (thread detail request is in flight).
+        page.wait_for_function("() => window.__detailPending === true", timeout=10_000)
+        composer = page.locator("#zeus-composer-input")
+        expect(composer).to_be_visible(timeout=10_000)
+        expect(page.locator("main[data-zeus-layout='timeline']")).to_be_visible(timeout=10_000)
+
+        # Capture the exact DOM node and focus/type while detailLoading is true.
+        page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-composer-input');
+              window.__composerRef = el;
+              el?.focus();
+            }"""
+        )
+        composer.type("Draft typed mid detailLoading")
+        expect(composer).to_have_value("Draft typed mid detailLoading")
+
+        # Release the thread detail fetch so detailLoading flips true -> false (empty state).
+        page.evaluate("() => window.__releaseDetail && window.__releaseDetail()")
+        expect(page.locator("main[data-zeus-layout='empty']")).to_be_visible(timeout=10_000)
+
+        # Same DOM node, focus retained, draft intact, send button enabled.
+        after_detail = page.evaluate(
+            """() => {
+              const el = document.getElementById('zeus-composer-input');
+              return {
+                sameNode: el !== null && el === window.__composerRef,
+                isFocused: document.activeElement === el,
+                value: el ? el.value : null,
+              };
+            }"""
+        )
+        assert after_detail["sameNode"] is True
+        assert after_detail["isFocused"] is True
+        assert after_detail["value"] == "Draft typed mid detailLoading"
+        expect(page.locator("#zeus-composer-send")).to_be_enabled()
+
+        # Sending transitions empty -> timeline without unmounting #zeus-composer-input.
+        page.locator("#zeus-composer-send").click()
+        expect(page.locator("main[data-zeus-layout='timeline']")).to_be_visible(timeout=10_000)
+        expect(page.locator(".zeus-assistant-text").last).to_contain_text(
+            "Confirmed composer stayed mounted.", timeout=10_000
+        )
+        still_same = page.evaluate(
+            "() => document.getElementById('zeus-composer-input') === window.__composerRef"
+        )
+        assert still_same is True
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_tool_call_disclosure_copy_and_chapter_markdown_export(
+    tmp_path: Path, browser
+) -> None:
+    """Tool calls expand cleanly with JSON details + copy, and chapter exports to .md."""
+    ctx = _start_server(tmp_path)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        thread = gstore.get_or_create_zeus_thread(title="Sprint Tool Audit & Export")
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="Please inspect the memory notes and verify build status.",
+        )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content="Checked memory notes and ran verification checks.",
+            tool_trace=[
+                {
+                    "tool": "recall_memory",
+                    "arguments": {"query": "composer focus #414", "limit": 3},
+                    "ok": True,
+                    "summary": "Found 2 matching lessons for composer stability.",
+                    "duration_ms": 38,
+                },
+                {
+                    "tool": "run_check",
+                    "arguments": {"command": "pnpm --dir web typecheck"},
+                    "ok": False,
+                    "summary": "Typecheck reported 1 warning",
+                    "error": "Exit code 1",
+                },
+            ],
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 860})
+        page.add_init_script(
+            """(() => {
+              window.__copiedTexts = [];
+              Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: {
+                  writeText: async (text) => {
+                    window.__copiedTexts.push(String(text));
+                  },
+                },
+              });
+            })();"""
+        )
+        page.goto(f"{ctx['url']}/threads/{thread.thread_id}?nosse=1")
+
+        expect(page.locator(".zeus-assistant-text").first).to_contain_text(
+            "Checked memory notes and ran verification checks.", timeout=10_000
+        )
+
+        # Open outer tool calls disclosure group.
+        page.locator(".zeus-tool-summary").first.click()
+        first_item = page.locator(".zeus-tool-call-item").nth(0)
+        expect(first_item).to_be_visible()
+        expect(first_item).to_have_attribute("data-tool-call-expanded", "false")
+
+        # Expand first tool call item and inspect formatted JSON args + result summary.
+        first_item.locator(".zeus-tool-call-toggle").click()
+        expect(first_item).to_have_attribute("data-tool-call-expanded", "true")
+        args_pre = first_item.locator("[data-tool-call-section='args']")
+        result_pre = first_item.locator("[data-tool-call-section='result']")
+        expect(args_pre).to_contain_text('"query": "composer focus #414"')
+        expect(result_pre).to_contain_text("Found 2 matching lessons for composer stability.")
+
+        # One-click copy writes structured JSON and flips button into copied feedback state.
+        copy_btn = first_item.locator("[data-tool-call-copy='0']")
+        copy_btn.click()
+        expect(copy_btn).to_have_attribute("data-copied", "true", timeout=5_000)
+        copied_texts = page.evaluate("() => window.__copiedTexts")
+        assert len(copied_texts) == 1
+        copied_payload = json.loads(copied_texts[0])
+        assert copied_payload["tool"] == "recall_memory"
+        assert copied_payload["ok"] is True
+        assert copied_payload["arguments"] == {"query": "composer focus #414", "limit": 3}
+
+        # Export current chapter to Markdown file via topbar button.
+        export_btn = page.locator("#zeus-export-markdown-btn")
+        expect(export_btn).to_be_visible()
+        with page.expect_download(timeout=10_000) as download_info:
+            export_btn.click()
+        download = download_info.value
+        assert download.suggested_filename.endswith(".md")
+        assert "Sprint-Tool-Audit" in download.suggested_filename
+        exported_path = tmp_path / download.suggested_filename
+        download.save_as(str(exported_path))
+        exported_md = exported_path.read_text(encoding="utf-8")
+        assert "# Sprint Tool Audit & Export" in exported_md
+        assert "Please inspect the memory notes and verify build status." in exported_md
+        assert "Checked memory notes and ran verification checks." in exported_md
+        assert "`recall_memory` [ok]" in exported_md
+        assert '"query": "composer focus #414"' in exported_md
+        page.close()
+    finally:
+        _stop_server(ctx)
+

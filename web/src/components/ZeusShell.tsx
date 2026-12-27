@@ -14,6 +14,7 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   FileText,
   FolderGit2,
@@ -92,7 +93,9 @@ import {
   type SlashCommandEntry,
 } from "../lib/composerUtils";
 import { cleanEscalationDumpFromMessage, resolveEscalationDisplay } from "../lib/escalationDisplay";
+import { downloadChapterMarkdown } from "../lib/exportTranscript";
 import type { View } from "../lib/labels";
+import { extractToolName } from "../lib/toolCallFormat";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
@@ -106,6 +109,7 @@ import { NyxContextBoard } from "./NyxContextBoard";
 import { OlympusMark } from "./OlympusMark";
 import { ProjectContextRail } from "./ProjectContextRail";
 import { SettingsView } from "./SettingsView";
+import { ToolCallDisclosure } from "./ToolCallDisclosure";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
@@ -216,28 +220,6 @@ function MessageCopyButton({
       )}
     </button>
   );
-}
-
-function extractToolName(call: Record<string, unknown>): string {
-  for (const key of ["name", "tool", "tool_name"]) {
-    const val = call[key];
-    if (typeof val === "string" && val.trim()) return val.trim();
-  }
-  return "tool";
-}
-
-function summarizeToolCall(call: Record<string, unknown>): string {
-  const name = extractToolName(call);
-  const args = call.arguments ?? call.args ?? call.input;
-  if (args && typeof args === "object") {
-    const record = args as Record<string, unknown>;
-    const highlight =
-      record.project_slug ?? record.project ?? record.query ?? record.slug ?? record.title;
-    if (typeof highlight === "string" && highlight.trim()) {
-      return `${name}(${highlight.trim()})`;
-    }
-  }
-  return name;
 }
 
 type ComposerAttachmentItem = {
@@ -568,8 +550,9 @@ export function ZeusShell({
     if (hydratedDraftKey === draftStorageKey) return;
 
     const restored = readComposerDraft(draftStorageKey);
+    const liveDraft = draftRef.current || composerRef.current?.value || "";
     const hasCurrentInput =
-      draftRef.current.length > 0 || pastedTextsRef.current.length > 0;
+      liveDraft.length > 0 || pastedTextsRef.current.length > 0;
     const resolvingInitialHead =
       hydratedDraftKey === NEW_THREAD_DRAFT_KEY &&
       draftStorageKey !== NEW_THREAD_DRAFT_KEY &&
@@ -582,12 +565,15 @@ export function ZeusShell({
       restored.pastedTexts.length === 0
     ) {
       clearComposerDraft(NEW_THREAD_DRAFT_KEY);
-      writeComposerDraft(draftStorageKey, draftRef.current, pastedTextsRef.current);
+      writeComposerDraft(draftStorageKey, liveDraft, pastedTextsRef.current);
+      draftRef.current = liveDraft;
+      setDraft((prev) => (prev.length > 0 ? prev : liveDraft));
       setHydratedDraftKey(draftStorageKey);
       return;
     }
 
     setHydratedDraftKey(draftStorageKey);
+    draftRef.current = restored.text;
     setDraft(restored.text);
     setPastedTexts(restored.pastedTexts);
     setSlashDismissedQuery(null);
@@ -2088,6 +2074,20 @@ export function ZeusShell({
     !isFocusedHistorical &&
     Boolean(targetThreadId) &&
     (activeDetail?.messages.length ?? 0) > 0;
+  const canExportMarkdown =
+    activeMode === "zeus" &&
+    Boolean(activeDetail) &&
+    (activeDetail?.messages.length ?? 0) > 0;
+  const handleExportMarkdown = useCallback(() => {
+    if (!activeDetail || activeDetail.messages.length === 0) return;
+    downloadChapterMarkdown({
+      thread_id: activeDetail.thread.thread_id,
+      title: chapterDisplayTitle(activeDetail, t("对话片段")),
+      created_at: activeDetail.thread.created_at,
+      updated_at: activeDetail.thread.updated_at,
+      messages: activeDetail.messages,
+    });
+  }, [activeDetail, t]);
   const isEmptyState =
     activeMode === "zeus" && !detailLoading && totalRenderedItems === 0 && !isTurnRunning;
 
@@ -2416,9 +2416,11 @@ export function ZeusShell({
         onCompositionStart={() => setIsComposing(true)}
         onCompositionEnd={() => setIsComposing(false)}
         onChange={(e) => {
+          const nextValue = e.currentTarget.value;
           historyCursorRef.current = null;
           setSlashDismissedQuery(null);
-          setDraft(e.currentTarget.value);
+          draftRef.current = nextValue;
+          setDraft(nextValue);
         }}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || isComposing || e.keyCode === 229) return;
@@ -3078,6 +3080,22 @@ export function ZeusShell({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {canExportMarkdown && (
+              <Button
+                type="button"
+                id="zeus-export-markdown-btn"
+                variant="ghost"
+                size="compact"
+                onClick={handleExportMarkdown}
+                className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+                aria-label={t("导出 Markdown")}
+                title={t("导出当前章节为 Markdown 文件")}
+              >
+                <Download className="size-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">{t("导出 Markdown")}</span>
+              </Button>
+            )}
+
             {canHandoff && (
               <Button
                 type="button"
@@ -3138,94 +3156,19 @@ export function ZeusShell({
             />
           </main>
         ) : (
-          /* ── Continuous Zeus Surface (Empty Hero or Timeline) + Optional Right Project Q&A Rail ── */
+          /* ── Continuous Zeus Surface (Single Mounted Main + Stable Composer Host) + Optional Right Project Q&A Rail ── */
           <div className="flex min-h-0 flex-1 overflow-hidden">
-          {isEmptyState ? (
-          /* ── Claude-Inspired Calm Centered Empty State (Hero tightly paired with Composer) ── */
-          <main className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-10 sm:px-6">
-            <div className="flex w-full max-w-[var(--chat-content-max-width)] flex-col items-center">
-              <div className="mb-7 flex flex-col items-center text-center">
-                <div className="mb-3 flex items-center gap-3">
-                  <OlympusMark size={34} className="shrink-0" />
-                  <h2 className="font-display text-3xl font-normal tracking-tight text-foreground sm:text-[2.125rem]">
-                    {t("今天要推进什么？")}
-                  </h2>
-                </div>
-                <p className="max-w-lg text-balance text-sm leading-relaxed text-muted-foreground">
-                  {t(
-                    "Zeus 作为你的常驻工程中枢持续在线：直接对话、@项目 委派给 Hermes，或 /recall 检索记忆便签。",
-                  )}
-                </p>
-              </div>
-
-              {dockPendingEscalations.length > 0 && (
-                <div ref={dockContainerRef} className="mb-2.5 w-full">
-                  <ComposerEscalationDock
-                    escalations={dockPendingEscalations}
-                    activeEscalationId={activeDockEscalation?.escalation_id ?? null}
-                    currentThreadId={targetThreadId}
-                    expanded={dockExpanded}
-                    highlighted={dockHighlighted}
-                    onToggleExpanded={setDockExpandedOverride}
-                    onSelectEscalationId={setActiveDockEscalationId}
-                    onResolved={handleEscalationResolved}
-                    onConflictRefresh={handleEscalationResolved}
-                    onNavigateRun={handleNavigateRun}
-                    onOpenNyxDoc={handleOpenNyxRef}
-                    onJumpToThread={(tid) => onNavigate({ kind: "zeus", threadId: tid })}
-                  />
-                </div>
-              )}
-
-              {composerBox}
-
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="text-muted-foreground hover:text-foreground"
-                  onClick={() => onNavigate({ kind: "context" })}
-                >
-                  <StickyNote className="size-3.5 text-primary" />
-                  <span>{t("打开记忆便签")}</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="text-muted-foreground hover:text-foreground"
-                  onClick={() => onNavigate({ kind: "runs" })}
-                >
-                  <Layers className="size-3.5 text-primary" />
-                  <span>{t("查看全部运行")}</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="text-muted-foreground hover:text-foreground"
-                  onClick={() => onNavigate({ kind: "settings" })}
-                >
-                  <Settings className="size-3.5 text-primary" />
-                  <span>{t("字体与模型设置")}</span>
-                </Button>
-              </div>
-
-              {(detailError || sendError) && (
-                <div
-                  className="mt-4 flex w-full items-start gap-2 rounded-xl border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
-                  role="alert"
-                >
-                  <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
-                  <span>{sendError || detailError}</span>
-                </div>
-              )}
-            </div>
-          </main>
-          ) : (
-          /* ── Continuous Zeus Conversation Timeline ── */
-          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <main
+            data-zeus-layout={isEmptyState ? "empty" : "timeline"}
+            className={cn(
+              "flex min-h-0 min-w-0 flex-1 flex-col",
+              isEmptyState
+                ? "items-center justify-center overflow-y-auto px-4 py-10 sm:px-6"
+                : "overflow-hidden",
+            )}
+          >
+            {!isEmptyState && (
+            /* ── Continuous Zeus Conversation Timeline ── */
             <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
             <div
               ref={timelineScrollRef}
@@ -3487,11 +3430,9 @@ export function ZeusShell({
                                       {t("工具调用（{count}）", { count: msg.tool_calls.length })}
                                     </span>
                                   </summary>
-                                  <ul className="m-0 flex list-none flex-col gap-1 border-t border-border/70 px-3 py-2 font-mono text-2xs text-muted-foreground">
+                                  <ul className="m-0 flex list-none flex-col gap-1.5 border-t border-border/70 px-2.5 py-2">
                                     {msg.tool_calls.map((call, idx) => (
-                                      <li key={idx} className="truncate">
-                                        {summarizeToolCall(call)}
-                                      </li>
+                                      <ToolCallDisclosure key={idx} call={call} index={idx} />
                                     ))}
                                   </ul>
                                 </details>
@@ -3947,10 +3888,41 @@ export function ZeusShell({
               </button>
             )}
             </div>
+            )}
 
-            {/* Bottom Docked Escalation Tray + Composer */}
-            <div className="shrink-0 bg-background/95 px-4 pt-2 pb-4 backdrop-blur-xs sm:px-6">
-              <div className="mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col gap-2">
+            {isEmptyState && (
+              /* ── Claude-Inspired Calm Centered Empty Hero ── */
+              <div className="mb-7 flex w-full max-w-[var(--chat-content-max-width)] flex-col items-center text-center">
+                <div className="mb-3 flex items-center gap-3">
+                  <OlympusMark size={34} className="shrink-0" />
+                  <h2 className="font-display text-3xl font-normal tracking-tight text-foreground sm:text-[2.125rem]">
+                    {t("今天要推进什么？")}
+                  </h2>
+                </div>
+                <p className="max-w-lg text-balance text-sm leading-relaxed text-muted-foreground">
+                  {t(
+                    "Zeus 作为你的常驻工程中枢持续在线：直接对话、@项目 委派给 Hermes，或 /recall 检索记忆便签。",
+                  )}
+                </p>
+              </div>
+            )}
+
+            {/* Stable Escalation Tray + Composer Host (never unmounts across detailLoading/isEmptyState) */}
+            <div
+              key="zeus-composer-host"
+              className={cn(
+                "w-full shrink-0",
+                isEmptyState
+                  ? "max-w-[var(--chat-content-max-width)]"
+                  : "bg-background/95 px-4 pt-2 pb-4 backdrop-blur-xs sm:px-6",
+              )}
+            >
+              <div
+                className={cn(
+                  "mx-auto flex w-full max-w-[var(--chat-content-max-width)] flex-col",
+                  isEmptyState ? "items-center gap-2.5" : "gap-2",
+                )}
+              >
                 {dockPendingEscalations.length > 0 && (
                   <div ref={dockContainerRef} className="w-full">
                     <ComposerEscalationDock
@@ -3969,7 +3941,7 @@ export function ZeusShell({
                     />
                   </div>
                 )}
-                {sendError && (
+                {!isEmptyState && sendError && (
                   <div
                     className="flex items-start gap-2 rounded-xl border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"
                     role="alert"
@@ -3981,8 +3953,54 @@ export function ZeusShell({
                 {composerBox}
               </div>
             </div>
+
+            {isEmptyState && (
+              <div className="flex w-full max-w-[var(--chat-content-max-width)] flex-col items-center">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => onNavigate({ kind: "context" })}
+                  >
+                    <StickyNote className="size-3.5 text-primary" />
+                    <span>{t("打开记忆便签")}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => onNavigate({ kind: "runs" })}
+                  >
+                    <Layers className="size-3.5 text-primary" />
+                    <span>{t("查看全部运行")}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="text-muted-foreground hover:text-foreground"
+                    onClick={() => onNavigate({ kind: "settings" })}
+                  >
+                    <Settings className="size-3.5 text-primary" />
+                    <span>{t("字体与模型设置")}</span>
+                  </Button>
+                </div>
+
+                {(detailError || sendError) && (
+                  <div
+                    className="mt-4 flex w-full items-start gap-2 rounded-xl border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
+                    role="alert"
+                  >
+                    <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{sendError || detailError}</span>
+                  </div>
+                )}
+              </div>
+            )}
           </main>
-          )}
 
           {projectRailSlug && (
             <ProjectContextRail

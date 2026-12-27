@@ -164,7 +164,8 @@ export function useZeusTrustFlow({
           const matchedByDelegation: Record<string, string[]> = {};
           const matchedPriorityRunIds: string[] = [];
 
-          for (const del of visibleDelegations) {
+          for (let i = visibleDelegations.length - 1; i >= 0; i -= 1) {
+            const del = visibleDelegations[i];
             const matched = findMatchingHermesOrchestratorRunIds(del, serverRuns);
             if (matched.length > 0) {
               matchedByDelegation[del.delegation_id] = matched;

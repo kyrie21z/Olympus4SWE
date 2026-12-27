@@ -1797,6 +1797,9 @@ def _read_runs_by_ids_readonly(
 _ACTIVE_ORCH_RUN_STATUSES: frozenset[str] = frozenset(
     {"created", "queued", "running", "executing", "verifying", "repairing"}
 )
+_ACTIVE_WORKER_STATUSES: frozenset[str] = frozenset(
+    {"created", "queued", "pending", "spawning", "running"}
+)
 
 
 def _iso_timestamp_ge(candidate_iso: str, threshold_iso: str) -> bool:
@@ -1815,6 +1818,55 @@ def _iso_timestamp_ge(candidate_iso: str, threshold_iso: str) -> bool:
         return cand >= thresh
 
 
+def _read_hermes_orchestrator_effective_statuses_readonly(
+    db_path: Path,
+    orch_run_ids: Sequence[str],
+) -> dict[str, str]:
+    """Derive effective statuses for ``hermes_orchestrator`` runs from ``hermes_workers``.
+
+    Backing ``orch-*`` rows stay ``running`` in SQLite across worker waves so the
+    thread can spawn future workers. Once workers exist and none remain active,
+    treat the orchestrator's effective status as ``completed`` for delegation
+    aggregation so completed or awaiting-human delegations never regress or stick.
+    """
+    unique_ids = [rid for rid in dict.fromkeys(orch_run_ids) if rid]
+    if not unique_ids or not db_path.is_file():
+        return {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_sqlite_readonly(db_path, timeout=2.0)
+        placeholders = ", ".join("?" for _ in unique_ids)
+        rows = conn.execute(
+            f"""
+            SELECT run_id, status
+            FROM hermes_workers
+            WHERE run_id IN ({placeholders})
+            """,
+            tuple(unique_ids),
+        ).fetchall()
+        counts: dict[str, list[int]] = {}
+        for row in rows:
+            rid = str(row["run_id"] or "").strip()
+            if not rid:
+                continue
+            bucket = counts.setdefault(rid, [0, 0])
+            bucket[0] += 1
+            if str(row["status"] or "").lower() in _ACTIVE_WORKER_STATUSES:
+                bucket[1] += 1
+        out: dict[str, str] = {}
+        for rid, (total, active) in counts.items():
+            if active > 0:
+                out[rid] = "running"
+            elif total > 0:
+                out[rid] = "completed"
+        return out
+    except (sqlite3.Error, OSError):
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def discover_hermes_orchestrator_run_ids_readonly(
     db_path: Path,
     hermes_thread_id: str | None,
@@ -1823,9 +1875,9 @@ def discover_hermes_orchestrator_run_ids_readonly(
 ) -> list[str]:
     """Discover backing ``hermes_orchestrator`` (``orch-*``) run IDs for a Hermes thread.
 
-    Opens ``db_path`` strictly read-only. Returns chronological (oldest -> newest)
-    run IDs that are currently active or updated at/after ``since_iso`` so stale
-    historical runs from earlier delegations are not retroactively attached.
+    Opens ``db_path`` strictly read-only. Uses ``hermes_workers`` activity when present
+    so idle historical ``orch-*`` backing runs (whose ``runs.status`` stays ``running``)
+    are not retroactively attached to newer delegations.
     """
     thread_id = (hermes_thread_id or "").strip()
     if not thread_id or not db_path.is_file():
@@ -1856,6 +1908,7 @@ def discover_hermes_orchestrator_run_ids_readonly(
             )
             ordered.append(rid)
 
+        worker_stats: dict[str, tuple[int, int, str]] = {}
         with contextlib.suppress(sqlite3.Error):
             worker_rows = conn.execute(
                 """
@@ -1877,14 +1930,42 @@ def discover_hermes_orchestrator_run_ids_readonly(
                 )
                 ordered.append(rid)
 
+            if ordered:
+                placeholders = ", ".join("?" for _ in ordered)
+                w_detail = conn.execute(
+                    f"""
+                    SELECT run_id, status, finished_at, updated_at, created_at
+                    FROM hermes_workers
+                    WHERE run_id IN ({placeholders})
+                    """,
+                    tuple(ordered),
+                ).fetchall()
+                for wrow in w_detail:
+                    rid = str(wrow["run_id"] or "").strip()
+                    if not rid:
+                        continue
+                    prev_total, prev_active, prev_ts = worker_stats.get(rid, (0, 0, ""))
+                    is_active = str(wrow["status"] or "").lower() in _ACTIVE_WORKER_STATUSES
+                    w_ts = str(
+                        wrow["finished_at"] or wrow["updated_at"] or wrow["created_at"] or ""
+                    )
+                    best_ts = w_ts if (not prev_ts or _iso_timestamp_ge(w_ts, prev_ts)) else prev_ts
+                    worker_stats[rid] = (
+                        prev_total + 1,
+                        prev_active + (1 if is_active else 0),
+                        best_ts,
+                    )
+
         matched: list[str] = []
         for rid in ordered:
-            status_val, ts_val = candidates[rid]
-            if (
-                status_val in _ACTIVE_ORCH_RUN_STATUSES
-                or since_iso is None
-                or (ts_val and _iso_timestamp_ge(ts_val, since_iso))
-            ):
+            _status_val, ts_val = candidates[rid]
+            w_total, w_active, w_latest_ts = worker_stats.get(rid, (0, 0, ""))
+            if w_active > 0 or since_iso is None:
+                matched.append(rid)
+            elif w_total > 0:
+                if w_latest_ts and _iso_timestamp_ge(w_latest_ts, since_iso):
+                    matched.append(rid)
+            elif ts_val and _iso_timestamp_ge(ts_val, since_iso):
                 matched.append(rid)
         return matched
     except (sqlite3.Error, OSError):
@@ -5601,7 +5682,7 @@ class ZeusService:
         if (
             state_dir is not None
             and delegation.target_hermes_thread_id
-            and (active_for_discovery or not delegation.dispatched_run_ids)
+            and active_for_discovery
         ):
             discovered_orch = discover_hermes_orchestrator_run_ids_readonly(
                 state_dir / "olympus.db",
@@ -5648,6 +5729,17 @@ class ZeusService:
                         for esc in open_escs_for_check
                         if esc.run_id and esc.run_id in unrecovered_handoff_failures
                     }
+                orch_run_ids = [
+                    str(run_entry.get("run_id") or "")
+                    for run_entry in runs
+                    if run_entry.get("workflow_name") == "hermes_orchestrator"
+                    and run_entry.get("run_id")
+                ]
+                orch_effective_map = (
+                    _read_hermes_orchestrator_effective_statuses_readonly(db_path, orch_run_ids)
+                    if orch_run_ids
+                    else {}
+                )
                 effective_statuses = []
                 for run_entry in runs:
                     run_id_str = str(run_entry.get("run_id") or "")
@@ -5661,6 +5753,15 @@ class ZeusService:
                         run_entry["handoff_status"] = "failed"
                         run_entry["effective_status"] = effective_status
                         effective_statuses.append(effective_status)
+                    elif run_id_str in orch_effective_map and run_status_str in (
+                        "running",
+                        "created",
+                        "queued",
+                    ):
+                        orch_eff = orch_effective_map[run_id_str]
+                        if orch_eff != run_status_str:
+                            run_entry["effective_status"] = orch_eff
+                        effective_statuses.append(orch_eff)
                     elif run_status_str and run_status_str != "missing":
                         effective_statuses.append(run_status_str)
                     if not run_id_str or run_status_str in (
@@ -5678,6 +5779,31 @@ class ZeusService:
                     effective_statuses,
                     fallback=delegation.status,
                 )
+                if delegation.status in {"completed", "failed", "cancelled"} and (
+                    new_status == "running"
+                ):
+                    new_status = delegation.status
+                elif delegation.status == "awaiting_human" and new_status != "awaiting_human":
+                    non_orch_completed_rids = {
+                        str(r.get("run_id") or "")
+                        for r in runs
+                        if str(r.get("status") or "").lower() == "completed"
+                        and r.get("workflow_name") != "hermes_orchestrator"
+                    }
+                    still_open_escs = [
+                        esc
+                        for esc in self.store.list_escalations(
+                            delegation_id=delegation.delegation_id,
+                            status=("open", "awaiting_user"),
+                        )
+                        if not (
+                            esc.run_id
+                            and esc.run_id in non_orch_completed_rids
+                            and esc.category != "failed"
+                        )
+                    ]
+                    if still_open_escs:
+                        new_status = "awaiting_human"
                 live_summary = (
                     _build_active_run_progress_summary(runs)
                     if new_status == "running"

@@ -12,6 +12,14 @@ from typing import Any
 import pytest
 import uvicorn
 
+from olympus.core.contracts import (
+    AcceptanceCheck,
+    CheckKind,
+    GoalSpec,
+    RequirementItem,
+    TaskNode,
+    TaskPlan,
+)
 from olympus.core.store import RunStore
 from olympus.web.server import AriadneApp, create_fastapi_app
 
@@ -32,6 +40,40 @@ def _start_server(tmp_path: Path) -> dict[str, Any]:
             title=f"Workflow {wf}",
             workflow_name=wf,
         )
+    dag_spec = GoalSpec(
+        goal="Wide task chain for DAG fit-all resize regression",
+        requirements=[
+            RequirementItem(
+                id="R1",
+                description="Chain tasks cleanly",
+                acceptance_criteria=["All 6 sequential steps complete"],
+            )
+        ],
+    )
+    dag_plan = TaskPlan(
+        spec_id=dag_spec.spec_id,
+        spec_hash=dag_spec.content_hash,
+        tasks=[
+            TaskNode(
+                task_id=f"T0{idx}",
+                title=f"Step {idx}",
+                objective=f"Execute step {idx}",
+                depends_on=[] if idx == 1 else [f"T0{idx - 1}"],
+                write_scope=[f"mod_{idx}.py"],
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id=f"chk-{idx}",
+                        kind=CheckKind.COMMAND,
+                        description=f"Check {idx}",
+                        command="python -c 'pass'",
+                    )
+                ],
+            )
+            for idx in range(1, 7)
+        ],
+    )
+    store.save_spec("run-full_sdlc_tdd", dag_spec)
+    store.save_plan("run-full_sdlc_tdd", dag_plan)
     app = AriadneApp(store=store, workspace_root=repo, olympus_home=tmp_path / "olympus-home")
     server = uvicorn.Server(
         uvicorn.Config(
@@ -235,5 +277,72 @@ def test_spec_deliberate_survives_font_presets_and_dock_resize(
         dock_toggle.first.click()
         page.wait_for_timeout(300)
         _assert_graph_unclipped_and_fitted(page, label="spec_deliberate:dock-open-after-fit")
+    finally:
+        page.close()
+
+
+def test_dag_graph_preserves_fit_all_across_resize_and_dock_open(
+    graph_server: str,
+    browser: Any,
+) -> None:
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    try:
+        page.goto(
+            f"{graph_server}/?run=run-full_sdlc_tdd&lang=zh",
+            wait_until="networkidle",
+        )
+        page.wait_for_selector('[data-graph="dag"][data-layout="elk"]', timeout=15_000)
+        page.wait_for_timeout(200)
+
+        def measure_dag() -> dict[str, Any]:
+            return page.evaluate(
+                """() => {
+                const island = document.querySelector('[data-graph="dag"]');
+                const vp = document.querySelector('[data-graph="dag"] .react-flow__viewport');
+                const card = document.querySelector('[data-graph="dag"] [data-task-id="T06"]');
+                const ir = island.getBoundingClientRect();
+                const cr = card.getBoundingClientRect();
+                const m = new DOMMatrixReadOnly(getComputedStyle(vp).transform);
+                return {
+                  zoom: m.a,
+                  islandLeft: ir.left,
+                  islandRight: ir.right,
+                  cardLeft: cr.left,
+                  cardRight: cr.right,
+                };
+            }"""
+            )
+
+        # Initial DagGraph keeps its 1:1 scale contract.
+        initial = measure_dag()
+        assert abs(initial["zoom"] - 1.0) < 0.02
+
+        # Clicking "适应画布" fits all 6 waves into view.
+        page.locator('[data-graph="dag"] [data-graph-control="fit"]').click()
+        page.wait_for_timeout(150)
+        fitted = measure_dag()
+        assert fitted["zoom"] < 0.98
+        assert fitted["cardRight"] <= fitted["islandRight"] + 1
+
+        # Clicking the trailing card opens the Inspector dock and narrows the canvas;
+        # fit-all mode must stay active instead of snapping back to scale(1).
+        page.locator('[data-graph="dag"] [data-task-id="T06"]').click()
+        page.wait_for_timeout(300)
+        after_dock = measure_dag()
+        assert after_dock["zoom"] < fitted["zoom"]
+        assert after_dock["cardRight"] <= after_dock["islandRight"] + 1
+
+        # Viewport resize keeps fit-all active without clipping T06.
+        page.set_viewport_size({"width": 1240, "height": 800})
+        page.wait_for_timeout(200)
+        after_resize = measure_dag()
+        assert after_resize["zoom"] < 0.95
+        assert after_resize["cardRight"] <= after_resize["islandRight"] + 1
+
+        # Explicit 100% reset restores 1:1 scale and exits fit-all mode.
+        page.locator('[data-graph="dag"] [data-graph-control="reset"]').click()
+        page.wait_for_timeout(150)
+        reset = measure_dag()
+        assert abs(reset["zoom"] - 1.0) < 0.02
     finally:
         page.close()

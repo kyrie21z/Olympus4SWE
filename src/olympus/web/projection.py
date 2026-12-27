@@ -481,6 +481,78 @@ def _synthesize_manifest_md(
     return "\n".join(lines)
 
 
+_PIPELINE_STAGES: tuple[tuple[str, str], ...] = (
+    ("align", "要求"),
+    ("design", "设计"),
+    ("plan", "分解"),
+    ("execute", "执行"),
+    ("verify", "验收"),
+)
+
+_GRAPH_PHASE_TO_PIPELINE_STAGE: dict[str, str] = {
+    "align": "align",
+    "explore": "align",
+    "reproduce": "align",
+    "design": "design",
+    "architect": "design",
+    "plan": "plan",
+    "execute": "execute",
+    "build": "execute",
+    "hygiene": "execute",
+    "review": "execute",
+    "interrogate": "execute",
+    "verify": "verify",
+}
+
+
+def _stage_pipeline_from_workflow_view(
+    workflow_view: dict[str, Any],
+) -> list[dict[str, str]] | None:
+    """Derive 5-pill stage pipeline from declared graph node phases and statuses."""
+    graph_desc = workflow_view.get("graph")
+    raw_nodes = graph_desc.get("nodes") if isinstance(graph_desc, dict) else None
+    node_statuses = workflow_view.get("node_statuses")
+    if not isinstance(raw_nodes, list) or not isinstance(node_statuses, dict):
+        return None
+
+    stage_nodes: dict[str, list[str]] = {}
+    for node in raw_nodes:
+        if not isinstance(node, dict):
+            continue
+        raw_phase = node.get("phase")
+        node_name = node.get("name")
+        if not isinstance(raw_phase, str) or not isinstance(node_name, str):
+            continue
+        mapped_stage = _GRAPH_PHASE_TO_PIPELINE_STAGE.get(raw_phase.strip().lower())
+        if mapped_stage is not None:
+            stage_nodes.setdefault(mapped_stage, []).append(node_name)
+
+    if not stage_nodes:
+        return None
+
+    pipeline: list[dict[str, str]] = []
+    for stage_id, label in _PIPELINE_STAGES:
+        nodes_in_stage = stage_nodes.get(stage_id)
+        if not nodes_in_stage:
+            stage_status = "skipped"
+        else:
+            phase_statuses = [str(node_statuses.get(name, "pending")) for name in nodes_in_stage]
+            if any(st == "running" for st in phase_statuses):
+                stage_status = "active"
+            elif any(st in ("paused", "failed", "error") for st in phase_statuses):
+                stage_status = "blocked"
+            elif all(st == "skipped" for st in phase_statuses):
+                stage_status = "skipped"
+            elif all(st in ("completed", "skipped") for st in phase_statuses):
+                stage_status = "done"
+            elif any(st == "completed" for st in phase_statuses):
+                stage_status = "active"
+            else:
+                stage_status = "pending"
+        pipeline.append({"id": stage_id, "label": label, "status": stage_status})
+    return pipeline
+
+
 def _build_stage_pipeline(
     snap: dict[str, Any],
     spec_approved: bool,
@@ -488,11 +560,16 @@ def _build_stage_pipeline(
     design_approved: bool = False,
     *,
     stop_after: str | None = None,
+    workflow_view: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     spec: GoalSpec | None = snap["spec"]
     design: DesignSpec | None = snap.get("design")
     plan: TaskPlan | None = snap["plan"]
     status: RunStatus = snap["status"]
+    if spec is None and design is None and plan is None and isinstance(workflow_view, dict):
+        graph_pipeline = _stage_pipeline_from_workflow_view(workflow_view)
+        if graph_pipeline is not None:
+            return graph_pipeline
     tasks = plan.tasks if plan else []
     workflow_stop = stop_after
     if workflow_stop is None:
@@ -2838,6 +2915,7 @@ def build_run_projection(
             plan_approved,
             design_approved,
             stop_after=workflow_view.get("stop_after"),
+            workflow_view=workflow_view,
         ),
         "budget": {
             "calls_used": ledger.llm_calls_used,

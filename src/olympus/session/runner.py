@@ -90,6 +90,17 @@ from olympus.stages.align import (
 
 ProviderBuilder = Callable[..., LLMProvider]
 
+_ENGINE_EVENT_TO_STORE: dict[str, str] = {
+    "graph_started": "graph.started",
+    "node_started": "graph.node_started",
+    "node_finished": "graph.node_finished",
+    "node_error": "graph.node_error",
+    "node_paused": "graph.node_paused",
+    "routed": "graph.routed",
+    "graph_paused": "graph.paused",
+    "graph_finished": "graph.finished",
+}
+
 _GATE_BY_NODE: dict[str, str] = {spec["node"]: gate for gate, spec in GATE_SPECS.items()}
 _EXECUTE_TYPES = frozenset(
     {
@@ -1408,14 +1419,31 @@ class SessionRunner:
             artifact = snap.get(key)
             if artifact is not None:
                 state[key] = artifact.model_dump(mode="json")
+        last_started_node: list[str | None] = [None]
         try:
             result = run_graph(
                 graph,
                 state,
+                observer=self._graph_observer(
+                    run_id,
+                    last_started_node=last_started_node,
+                ),
                 max_steps=max(12, runtime.max_steps * 3),
                 start_from=start_from,
             )
         except Exception as exc:  # noqa: BLE001 - unrecoverable infrastructure error
+            error = str(exc) or exc.__class__.__name__
+            fail_payload: dict[str, Any] = {"error": error}
+            if last_started_node[0] is not None:
+                fail_payload["node"] = last_started_node[0]
+            with suppress(Exception):
+                self.store.append_event(
+                    run_id=run_id,
+                    stage="graph",
+                    event_type="graph.failed",
+                    actor="session",
+                    payload=fail_payload,
+                )
             return self._fail(run_id, exc)
 
         paused_node = result.get("_paused_node")
@@ -2318,6 +2346,37 @@ class SessionRunner:
         )
 
     # ------------------------------------------------------------------ helpers
+
+    def _graph_observer(
+        self,
+        run_id: str,
+        *,
+        last_started_node: list[str | None] | None = None,
+    ) -> Callable[[str, dict[str, Any]], None]:
+        """Bridge GraphEngine lifecycle callbacks into RunStore ``graph.*`` events."""
+
+        def _observe(event: str, payload: dict[str, Any]) -> None:
+            event_type = _ENGINE_EVENT_TO_STORE.get(event)
+            if event_type is None:
+                return
+            if last_started_node is not None:
+                node = payload.get("node")
+                if event == "node_started" and isinstance(node, str):
+                    last_started_node[0] = node
+                elif event in ("graph_paused", "graph_finished"):
+                    last_started_node[0] = None
+            try:
+                self.store.append_event(
+                    run_id=run_id,
+                    stage="graph",
+                    event_type=event_type,
+                    actor="session",
+                    payload=dict(payload),
+                )
+            except Exception:  # noqa: BLE001 - best-effort lifecycle telemetry
+                return
+
+        return _observe
 
     def _mark_awaiting_human(
         self,

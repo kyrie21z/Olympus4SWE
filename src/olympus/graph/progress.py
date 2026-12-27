@@ -530,6 +530,20 @@ _EXECUTE_DOMAIN_EVENTS = frozenset(
         "session.completed",
     }
 )
+_DOMAIN_LIFECYCLE_PREFIXES: tuple[str, ...] = ("craft.", "arena.", "hillclimb.")
+_DOMAIN_WORKFLOW_NODES = frozenset(
+    {
+        "explore",
+        "architect",
+        "build",
+        "hygiene",
+        "interrogate",
+        "verify_surface",
+        "arena_race",
+        "hillclimb",
+        "direct_turn",
+    }
+)
 
 
 def _reconcile_domain_workflow_state(
@@ -544,8 +558,9 @@ def _reconcile_domain_workflow_state(
     """Derive per-node workflow statuses from domain events when no graph.* events exist.
 
     Headless ``SessionRunner`` runs persist stage artifacts, approvals, and ``session.*``
-    events without emitting ``graph.node_*`` events. Reconciling those deterministic
-    milestones keeps the workflow view aligned with ``stage_pipeline``.
+    (or ``craft.*`` / ``arena.*`` / ``hillclimb.*``) events without emitting ``graph.node_*``
+    events. Reconciling those deterministic milestones keeps the workflow view aligned
+    with ``stage_pipeline``.
     """
     has_intake = False
     has_spec = spec_approved
@@ -556,6 +571,58 @@ def _reconcile_domain_workflow_state(
     has_session_completed = False
     last_pause: RunEvent | None = None
     last_fail: RunEvent | None = None
+    has_domain_events = False
+    active_domain_node: str | None = None
+    dispatched_domain_nodes: set[str] = set()
+    failed_domain_node: str | None = None
+
+    def mark(node: str, status: str) -> None:
+        if node in statuses:
+            statuses[node] = status
+
+    def resolve_domain_node(payload: Mapping[str, Any], *fallbacks: str) -> str | None:
+        raw = payload.get("node")
+        if isinstance(raw, str) and raw in statuses:
+            return raw
+        for fallback in fallbacks:
+            if fallback in statuses:
+                return fallback
+        return None
+
+    def mark_domain_running(node: str) -> None:
+        nonlocal active_domain_node, failed_domain_node, has_domain_events
+        if node not in statuses:
+            return
+        has_domain_events = True
+        if (
+            active_domain_node is not None
+            and active_domain_node != node
+            and statuses.get(active_domain_node) == "running"
+        ):
+            statuses[active_domain_node] = "completed"
+        statuses[node] = "running"
+        active_domain_node = node
+        dispatched_domain_nodes.add(node)
+        if failed_domain_node == node:
+            failed_domain_node = None
+
+    def mark_domain_completed(node: str) -> None:
+        nonlocal active_domain_node, failed_domain_node, has_domain_events
+        if node not in statuses:
+            return
+        has_domain_events = True
+        if (
+            active_domain_node is not None
+            and active_domain_node != node
+            and statuses.get(active_domain_node) == "running"
+        ):
+            statuses[active_domain_node] = "completed"
+        statuses[node] = "completed"
+        dispatched_domain_nodes.add(node)
+        if active_domain_node == node:
+            active_domain_node = None
+        if failed_domain_node == node:
+            failed_domain_node = None
 
     for event in events:
         kind = event.event_type
@@ -573,6 +640,84 @@ def _reconcile_domain_workflow_state(
             has_execute = True
             if kind == "session.completed":
                 has_session_completed = True
+        elif kind in (
+            "craft.role_dispatched",
+            "arena.role_dispatched",
+            "hillclimb.role_dispatched",
+        ):
+            target = resolve_domain_node(event.payload)
+            if target is not None:
+                mark_domain_running(target)
+        elif kind == "arena.started":
+            target = resolve_domain_node(event.payload, "arena_race")
+            if target is not None:
+                mark_domain_running(target)
+        elif kind in ("craft.evidence_recorded", "craft.investigation_report_recorded"):
+            target = resolve_domain_node(event.payload, "explore")
+            if target is not None:
+                mark_domain_completed(target)
+        elif kind == "craft.architect_recorded":
+            target = resolve_domain_node(event.payload, "architect")
+            if target is not None:
+                mark_domain_completed(target)
+        elif kind in (
+            "craft.red_test_recorded",
+            "craft.failing_test_still_red",
+            "craft.failing_test_verified",
+            "craft.diff_gate_rejected",
+        ):
+            target = resolve_domain_node(event.payload, "build")
+            if target is not None and statuses.get(target) == "pending":
+                mark_domain_running(target)
+        elif kind == "craft.build_completed":
+            target = resolve_domain_node(event.payload, "build", "direct_turn")
+            if target is not None:
+                mark_domain_completed(target)
+        elif kind == "craft.hygiene_completed":
+            target = resolve_domain_node(event.payload, "hygiene")
+            if target is not None:
+                mark_domain_completed(target)
+        elif kind == "craft.interrogate_recorded":
+            target = resolve_domain_node(event.payload, "interrogate")
+            if target is not None:
+                mark_domain_completed(target)
+        elif kind in ("arena.candidate_completed", "arena.judged"):
+            target = resolve_domain_node(event.payload, "arena_race")
+            if target is not None and statuses.get(target) == "pending":
+                mark_domain_running(target)
+        elif kind == "arena.grafted":
+            target = resolve_domain_node(event.payload, "arena_race")
+            if target is not None:
+                mark_domain_completed(target)
+        elif kind in ("hillclimb.baseline_recorded", "hillclimb.iteration_recorded"):
+            target = resolve_domain_node(event.payload, "hillclimb")
+            if target is not None and statuses.get(target) == "pending":
+                mark_domain_running(target)
+        elif kind == "hillclimb.completed":
+            target = resolve_domain_node(event.payload, "hillclimb")
+            if target is not None:
+                mark_domain_completed(target)
+        elif kind == "craft.verify_recorded":
+            target = resolve_domain_node(event.payload, "verify_surface")
+            if target is not None:
+                has_domain_events = True
+                dispatched_domain_nodes.add(target)
+                if (
+                    active_domain_node is not None
+                    and active_domain_node != target
+                    and statuses.get(active_domain_node) == "running"
+                ):
+                    statuses[active_domain_node] = "completed"
+                if bool(event.payload.get("passed")) or bool(event.payload.get("degraded")):
+                    mark_domain_completed(target)
+                else:
+                    statuses[target] = (
+                        "failed" if run_status == RunStatus.FAILED else "paused"
+                    )
+                    if run_status == RunStatus.FAILED:
+                        failed_domain_node = target
+                    if active_domain_node == target:
+                        active_domain_node = None
         elif kind == "run.revision_requested":
             # A revision returns the pipeline to Stage 1; downstream flags are re-established
             # only by subsequent events (or still-valid approvals passed in by the caller).
@@ -591,10 +736,6 @@ def _reconcile_domain_workflow_state(
             last_fail = None
         elif kind == "session.failed":
             last_fail = event
-
-    def mark(node: str, status: str) -> None:
-        if node in statuses:
-            statuses[node] = status
 
     if has_intake or has_spec or has_design or has_plan or has_execute:
         mark("intake", "completed")
@@ -658,6 +799,32 @@ def _reconcile_domain_workflow_state(
             else:
                 mark("execute", "paused")
 
+    is_domain_workflow = has_domain_events or (
+        bool(statuses) and set(statuses).issubset(_DOMAIN_WORKFLOW_NODES)
+    )
+    if is_domain_workflow:
+        if run_status == RunStatus.COMPLETED or has_session_completed:
+            for name, status in list(statuses.items()):
+                if status == "running" or (
+                    status == "pending" and name in dispatched_domain_nodes
+                ):
+                    statuses[name] = "completed"
+            if (
+                run_status == RunStatus.COMPLETED
+                or has_session_completed
+                or statuses.get("verify_surface") == "completed"
+            ):
+                for name, status in list(statuses.items()):
+                    if status == "pending":
+                        statuses[name] = "completed"
+            active_domain_node = None
+        elif (
+            run_status == RunStatus.RUNNING
+            and active_domain_node is not None
+            and statuses.get(active_domain_node) == "running"
+        ):
+            current_node = active_domain_node
+
     if run_status in (RunStatus.AWAITING_HUMAN, RunStatus.PAUSED):
         pause_node: str | None = None
         pause_reason: Any = None
@@ -676,7 +843,24 @@ def _reconcile_domain_workflow_state(
                 if statuses.get(candidate) == "paused":
                     pause_node = candidate
                     break
+        if pause_node is None:
+            for candidate, st in statuses.items():
+                if st == "paused":
+                    pause_node = candidate
+                    break
+        if (
+            pause_node is None
+            and active_domain_node is not None
+            and statuses.get(active_domain_node) == "running"
+        ):
+            pause_node = active_domain_node
         if pause_node is not None:
+            if (
+                active_domain_node is not None
+                and active_domain_node != pause_node
+                and statuses.get(active_domain_node) == "running"
+            ):
+                statuses[active_domain_node] = "completed"
             statuses[pause_node] = "paused"
             paused = {"node": pause_node, "reason": pause_reason}
 
@@ -685,6 +869,17 @@ def _reconcile_domain_workflow_state(
             err = last_fail.payload.get("error") or last_fail.payload.get("reason")
             if err:
                 last_error = str(err)
+        if failed_node is None and is_domain_workflow:
+            if failed_domain_node is not None and failed_domain_node in statuses:
+                failed_node = failed_domain_node
+            elif active_domain_node is not None and active_domain_node in statuses:
+                failed_node = active_domain_node
+            elif last_fail is not None:
+                raw_fail_node = last_fail.payload.get("node")
+                if isinstance(raw_fail_node, str) and raw_fail_node in statuses:
+                    failed_node = raw_fail_node
+            if failed_node is not None:
+                statuses[failed_node] = "failed"
         if failed_node is None:
             if plan_approved and "execute" in statuses:
                 failed_node = "execute"
@@ -772,6 +967,9 @@ def build_workflow_view(
     finished = False
     has_graph_events = any(ev.event_type in _GRAPH_LIFECYCLE_EVENTS for ev in events)
     has_session_events = any(ev.event_type in _SESSION_LIFECYCLE_EVENTS for ev in events)
+    has_domain_events = any(
+        ev.event_type.startswith(_DOMAIN_LIFECYCLE_PREFIXES) for ev in events
+    )
     if has_graph_events:
         for event in events:
             payload = event.payload
@@ -816,7 +1014,7 @@ def build_workflow_view(
                 if failed_node and failed_node in statuses:
                     statuses[failed_node] = "failed"
                 current_node = None
-    elif has_session_events and statuses:
+    elif (has_session_events or has_domain_events) and statuses:
         current_node, paused, failed_node, last_error, finished = (
             _reconcile_domain_workflow_state(
                 events,
@@ -857,7 +1055,7 @@ def build_workflow_view(
         name for name in ((description or {}).get("start") or ()) if isinstance(name, str)
     ]
     traversed_edges = _derive_traversed_edges(events, declared_edges)
-    if not has_graph_events and has_session_events and not traversed_edges:
+    if not has_graph_events and (has_session_events or has_domain_events) and not traversed_edges:
         traversed_edges = [
             {"source": source, "target": target}
             for source, target in declared_edges

@@ -13,13 +13,11 @@ import type {
 } from "../api/types";
 import { useT } from "../i18n";
 import { localizedTable } from "../i18n/localized";
+import { isEmptyComparisonGap } from "../lib/goalSpecGuide";
 import { APPROVAL_BUTTONS, APPROVAL_LABELS, localizeError, taskBlocker, type Variant } from "../lib/labels";
-import { waitingForFullReview } from "../lib/workflowCatalog";
 import type { ApprovalOrigin, Workbench, WorkbenchState } from "../state/workbench";
+import { GoalSpecEditorialReview } from "./GoalSpecEditorial";
 import { PlanDeliveryReview } from "./PlanDeliveryReview";
-import { RequirementComparison } from "./RequirementComparison";
-import { RequirementQuality } from "./RequirementQuality";
-import { DiscussionReview } from "./DiscussionReview";
 import { DesignStructure, DesignTradeoff } from "./spec";
 import { Badge } from "./ui";
 
@@ -185,11 +183,6 @@ export function ApprovalReviewCard({
   const [revisionOpen, setRevisionOpen] = useState(false);
   const [revisionFeedback, setRevisionFeedback] = useState("");
   const revisionInput = useRef<HTMLTextAreaElement>(null);
-  const addFeedback = (text: string) => {
-    setRevisionFeedback(previous => previous ? `${previous}\n${text}` : text);
-    setRevisionOpen(true);
-    requestAnimationFrame(() => revisionInput.current?.focus());
-  };
   const title = APPROVAL_LABELS[action];
   const visible = (sections: ReviewSection[]) =>
     sections.filter((section) => section.entries.length || section.empty_text);
@@ -209,9 +202,6 @@ export function ApprovalReviewCard({
     if (onApproveOverride) onApproveOverride(action);
     else void workbench?.approve(action);
   };
-  const awaitingResynthesis = action === "approve_spec" && Boolean(projection?.pending_resynthesis);
-  const awaitingReview = action === "approve_spec" && waitingForFullReview(projection);
-  const approveDisabled = disabled || awaitingResynthesis || awaitingReview;
   const submitRevision = () => {
     const feedback = revisionFeedback.trim();
     if (!feedback) return;
@@ -220,23 +210,30 @@ export function ApprovalReviewCard({
     if (onRequestRevisionOverride) void onRequestRevisionOverride(action, feedback);
     else void workbench?.requestRevision(feedback);
   };
+  if (action === "approve_spec") {
+    return (
+      <GoalSpecEditorialReview
+        workbench={workbench}
+        review={review}
+        spec={artifact as GoalSpec}
+        origin={origin}
+        projection={projection}
+        onLocate={onLocate}
+        onApprove={onApprove}
+        onRequestRevision={(feedback) => {
+          if (onRequestRevisionOverride) void onRequestRevisionOverride(action, feedback);
+          else void workbench?.requestRevision(feedback);
+        }}
+        disabled={disabled}
+      />
+    );
+  }
   return (
     <article className="approval-review" data-review-action={action} aria-labelledby={`review-${action}`}>
       <h3 id={`review-${action}`} tabIndex={-1}>
         {`${title}${artifact.version ? ` · v${artifact.version}` : ""}`}
       </h3>
-      {review.comparison_gap ? <p>{review.comparison_gap}</p> : null}
-      {action === "approve_spec" && workbench && projection?.spec && (
-        <RequirementComparison workbench={workbench} run={projection} spec={projection.spec} />
-      )}
-      {action === "approve_spec" && (
-        <DiscussionReview key={review.target_hash} input={projection?.raw_input ?? ""}
-          spec={artifact as GoalSpec} draft={revisionFeedback} disabled={approveDisabled} onAdd={addFeedback} />
-      )}
-      {action === "approve_spec" && (
-        <RequirementQuality spec={artifact as GoalSpec} draft={revisionFeedback}
-          disabled={approveDisabled} onAdd={addFeedback} />
-      )}
+      {!isEmptyComparisonGap(review.comparison_gap) ? <p>{review.comparison_gap}</p> : null}
       {sections.length ? (
         <div className="approval-sections">
           <ApprovalSections sections={sections} onLocate={onLocate} />
@@ -298,11 +295,10 @@ export function ApprovalReviewCard({
           className="btn btn-primary"
           id={button.id}
           data-approve={action}
-          disabled={approveDisabled}
+          disabled={disabled}
           onClick={onApprove}
         >
-          {awaitingResynthesis ? t("等待需求融合完成…")
-            : awaitingReview ? t("多维评审完成后可批准") : button.label}
+          {button.label}
         </button>
         {revisionOpen ? (
           <div className="approval-revise" data-revise-panel={action}>

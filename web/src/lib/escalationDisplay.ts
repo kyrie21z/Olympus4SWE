@@ -242,4 +242,3 @@ export function cleanEscalationDumpFromMessage(
   const notices = matches.map((block) => parseDumpBlockToConciseNotice(block));
   return stripped ? `${stripped}\n\n${notices.join("\n\n")}` : notices.join("\n\n");
 }
-

@@ -2064,5 +2064,3 @@ def test_review_r1_p1_fixes_no_llm_raw_error_forgery_and_clean_python_traceback(
         ],
     )
     assert updated_pkt.recommended_option_id is None
-
-

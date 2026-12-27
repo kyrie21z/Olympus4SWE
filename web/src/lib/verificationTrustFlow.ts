@@ -539,6 +539,8 @@ export function findMatchingHermesOrchestratorRunIds(
   delegation: DelegationRunMatchInput,
   serverRuns: readonly RunSummary[],
 ): string[] {
+  if (!ACTIVE_DELEGATION_STATUSES.has(delegation.status)) return [];
+
   const orchRuns = serverRuns.filter(
     (r) => r.workflow_name === "hermes_orchestrator" && Boolean(r.run_id?.trim()),
   );
@@ -550,7 +552,6 @@ export function findMatchingHermesOrchestratorRunIds(
   const alreadyDispatched = new Set(
     (delegation.dispatched_run_ids ?? []).map((id) => id.trim()).filter(Boolean),
   );
-  const delActive = ACTIVE_DELEGATION_STATUSES.has(delegation.status);
 
   const sortMatches = (runs: RunSummary[]): string[] => {
     const sorted = [...runs].sort((a, b) => {
@@ -579,9 +580,7 @@ export function findMatchingHermesOrchestratorRunIds(
       const matchesThread =
         titleThreadId === threadId || (run.title ?? "").includes(threadId);
       if (!matchesThread) return false;
-      const runActive = ACTIVE_PROJECTION_STATUSES.has((run.status ?? "").toLowerCase());
       return (
-        runActive ||
         alreadyDispatched.has(run.run_id) ||
         !createdAt ||
         isTimestampAtOrAfter(run.updated_at || run.created_at, createdAt)
@@ -592,7 +591,7 @@ export function findMatchingHermesOrchestratorRunIds(
     }
   }
 
-  if (delActive && projectSlug) {
+  if (projectSlug) {
     const projectMatches = orchRuns.filter((run) => {
       if (!ACTIVE_PROJECTION_STATUSES.has((run.status ?? "").toLowerCase())) {
         return false;
@@ -603,7 +602,11 @@ export function findMatchingHermesOrchestratorRunIds(
       if (threadId && titleThreadId && titleThreadId !== threadId) {
         return false;
       }
-      return true;
+      return (
+        alreadyDispatched.has(run.run_id) ||
+        !createdAt ||
+        isTimestampAtOrAfter(run.updated_at || run.created_at, createdAt)
+      );
     });
     if (projectMatches.length > 0) {
       return sortMatches(projectMatches);
@@ -649,10 +652,54 @@ export type HandoffDetailTarget =
   | { kind: "run"; runId: string }
   | { kind: "runs"; projectSlug?: string };
 
+const ACTIVE_WORKER_STATUSES = new Set([
+  "created",
+  "queued",
+  "pending",
+  "spawning",
+  "running",
+]);
+
+function hasActiveHermesWorker(proj: RunProjection | null | undefined): boolean {
+  return (proj?.hermes_workers ?? []).some((w) =>
+    ACTIVE_WORKER_STATUSES.has((w.status ?? "").toLowerCase()),
+  );
+}
+
+function isOrchProjection(
+  proj: RunProjection | null | undefined,
+  runId?: string,
+): boolean {
+  const id = runId ?? proj?.run_id ?? "";
+  return proj?.workflow_name === "hermes_orchestrator" || id.startsWith("orch-");
+}
+
+function isProjectionActivelyExecuting(
+  proj: RunProjection | null | undefined,
+  runId?: string,
+): boolean {
+  if (!proj) return false;
+  const postDagStatus = (proj.post_dag?.status ?? "").toLowerCase();
+  if (postDagStatus === "verifying" || postDagStatus === "repairing") {
+    return true;
+  }
+  const rawStatus = (proj.status ?? "").toLowerCase();
+  const hasActiveWorker = hasActiveHermesWorker(proj);
+  if (isOrchProjection(proj, runId)) {
+    const totalWorkers = proj.hermes_workers?.length ?? 0;
+    if (totalWorkers > 0) {
+      return hasActiveWorker;
+    }
+    return ACTIVE_PROJECTION_STATUSES.has(rawStatus);
+  }
+  return ACTIVE_PROJECTION_STATUSES.has(rawStatus) || hasActiveWorker;
+}
+
 /**
  * Resolve the primary drill-down navigation target for `ZeusHandoffExecutionCard`.
- * Prefers an active/matched `hermes_orchestrator` (`orch-*`) run, falling back
- * to the latest dispatched run, escalation run, or project Runs index.
+ * Prefers the currently active projection (whether `orch-*` or an active workflow
+ * run), then falls back to an `orch-*` run ID, latest dispatched run, escalation
+ * run, or project Runs index.
  */
 export function resolveHandoffDetailTarget(args: {
   delegation?: ZeusDelegationView | null;
@@ -662,12 +709,7 @@ export function resolveHandoffDetailTarget(args: {
 }): HandoffDetailTarget | null {
   const { delegation, escalation, projection, resolvedRunIds } = args;
   const projRunId = projection?.run_id?.trim() || "";
-  const projIsOrch =
-    Boolean(projRunId) &&
-    (projection?.workflow_name === "hermes_orchestrator" ||
-      projRunId.startsWith("orch-") ||
-      (projection?.hermes_workers?.length ?? 0) > 0);
-  if (projIsOrch) {
+  if (projRunId && isProjectionActivelyExecuting(projection, projRunId)) {
     return { kind: "run", runId: projRunId };
   }
 
@@ -713,8 +755,8 @@ export function resolveHandoffDetailTarget(args: {
  * multi-run handoffs (e.g. `[run_align (completed), run_impl (running)]`).
  * Scans `dispatched_run_ids` newest-first (tail to head), falling back to
  * `fallbackRunId` last, and prefers an actively running `hermes_orchestrator`
- * run or one carrying live `hermes_workers` / active `post_dag` over an older
- * stage run.
+ * run or one carrying live active `hermes_workers` / active `post_dag` over an
+ * older stage run or finished explorer `orch-*`.
  */
 export function selectActiveProjectionForDelegation(
   dispatchedRunIds: readonly string[],
@@ -745,15 +787,8 @@ export function selectActiveProjectionForDelegation(
     const proj = projectionsByRunId[id];
     if (!proj) continue;
     if (!bestFallback) bestFallback = proj;
-    const rawStatus = (proj.status ?? "").toLowerCase();
-    const postDagStatus = (proj.post_dag?.status ?? "").toLowerCase();
-    const hasWorkers = (proj.hermes_workers?.length ?? 0) > 0;
-    const hasActivePostDag =
-      postDagStatus === "verifying" || postDagStatus === "repairing";
-    const isOrch =
-      proj.workflow_name === "hermes_orchestrator" || id.startsWith("orch-");
-    const isActive =
-      ACTIVE_PROJECTION_STATUSES.has(rawStatus) || hasActivePostDag || hasWorkers;
+    const isOrch = isOrchProjection(proj, id);
+    const isActive = isProjectionActivelyExecuting(proj, id);
 
     if (isOrch && isActive && !activeOrch) {
       activeOrch = proj;

@@ -741,10 +741,10 @@ def test_hermes_spawn_worker_records_orch_backing_run_in_dispatched_runs(
         orch.shutdown()
 
 
-def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_failed(
+def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_paused(
     tmp_path: Path,
 ) -> None:
-    """Provider error after dispatching a worker preserves stop_reason and marks orch-* failed."""
+    """Provider error after dispatching a worker preserves stop_reason and pauses orch-* cleanly."""
     repo = tmp_path / "repo"
     _init_repo_with_skill(repo)
     state_dir = tmp_path / "state"
@@ -799,7 +799,31 @@ def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_failed
                 ],
                 usage=UsageStats(input_tokens=10, output_tokens=10),
             )
-        raise RuntimeError("upstream 503 unavailable")
+        if step["i"] == 3:
+            raise RuntimeError("upstream 503 unavailable")
+        if step["i"] == 4:
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-spawn-retry",
+                        name="spawn_worker",
+                        arguments={
+                            "title": "Worker B",
+                            "prompt": "Retry inspect repo",
+                            "worker_role": "explorer",
+                            "workspace_isolation": "shared",
+                            "read_only": True,
+                        },
+                    ),
+                ],
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            )
+        return LLMResponse(
+            content="Retry succeeded.",
+            tool_calls=[],
+            usage=UsageStats(input_tokens=10, output_tokens=10),
+        )
 
     hermes = HermesService(
         store=store,
@@ -815,19 +839,24 @@ def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_failed
         card = turn.dispatched_runs[0]
         assert card.run_id.startswith("orch-")
         assert card.workflow_name == "hermes_orchestrator"
-        assert card.status == "failed"
+        assert card.status == "paused"
         assert "provider_error: upstream 503 unavailable" in turn.assistant_message.content
         assert card.run_id in turn.assistant_message.content
         assert not turn.assistant_message.content.startswith("Dispatched ")
 
-        # RunStore must persist terminal FAILED (not zombie RUNNING or COMPLETED) after close().
+        # RunStore must persist PAUSED (not zombie RUNNING or terminal FAILED) so retry resumes.
         snap = store.get_run(card.run_id)
-        assert snap["status"] == RunStatus.FAILED
+        assert snap["status"] == RunStatus.PAUSED
         status_events = [
             e for e in store.list_events(card.run_id) if e.event_type == "run.status_changed"
         ]
         assert status_events
-        assert status_events[-1].payload["to"] == RunStatus.FAILED.value
+        assert status_events[-1].payload["to"] == RunStatus.PAUSED.value
         assert "upstream 503 unavailable" in str(status_events[-1].payload.get("reason", ""))
+
+        # Subsequent retry on the same thread transitions PAUSED -> RUNNING cleanly.
+        retry_turn, _ = hermes.send_message("Retry handoff", thread_id=turn.thread.thread_id)
+        assert retry_turn.stop_reason == "completed"
+        assert store.get_run(card.run_id)["status"] == RunStatus.RUNNING
     finally:
         orch.shutdown()

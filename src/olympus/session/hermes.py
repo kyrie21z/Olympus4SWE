@@ -2843,8 +2843,13 @@ class HermesService:
             self._worker_orchestrator = None
             self._owns_worker_orchestrator = False
 
-    def _mark_orchestrator_run_failed(self, run_id: str, *, reason: str) -> None:
-        """Persist FAILED status on a backing ``hermes_orchestrator`` run after a provider error."""
+    def _mark_orchestrator_run_paused(self, run_id: str, *, reason: str) -> None:
+        """Persist PAUSED status on a backing ``hermes_orchestrator`` run after a provider error.
+
+        Uses ``PAUSED`` (matching ``WorkerOrchestrator.shutdown``) rather than terminal
+        ``FAILED`` so the run leaves ``RUNNING`` cleanly while remaining resumable on
+        a subsequent ``handoff_hermes`` retry or follow-up turn on the same thread.
+        """
         summary = re.sub(r"\s+", " ", reason).strip()[:300] or "provider_error"
         for _ in range(2):
             try:
@@ -2854,13 +2859,12 @@ class HermesService:
             if snap["status"] not in (
                 RunStatus.CREATED,
                 RunStatus.RUNNING,
-                RunStatus.PAUSED,
             ):
                 return
             try:
                 self.store.set_run_status(
                     run_id,
-                    RunStatus.FAILED,
+                    RunStatus.PAUSED,
                     expected_revision=int(snap["state_revision"]),
                     actor="hermes",
                     stage="hermes_orchestrator",
@@ -3502,13 +3506,13 @@ class HermesService:
             if active_worker_ids:
                 orch_status = "running"
             elif stop_reason.startswith("provider_error"):
-                orch_status = "failed"
+                orch_status = "paused"
             else:
                 orch_status = "completed"
-            if orch_status == "failed":
+            if orch_status == "paused":
                 for card in toolkit.dispatched_runs:
                     if card.workflow_name == "hermes_orchestrator" and card.run_id:
-                        self._mark_orchestrator_run_failed(
+                        self._mark_orchestrator_run_paused(
                             card.run_id,
                             reason=stop_reason,
                         )

@@ -177,6 +177,7 @@ export function EscalationRulingCard({
     escalation.profile_rule_suggestion || "",
   );
   const requestIdRef = useRef<{ draftKey: string; requestId: string } | null>(null);
+  const submittingRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fencedNotice, setFencedNotice] = useState(escalation.status === "fenced");
@@ -218,15 +219,24 @@ export function EscalationRulingCard({
     limitations.length > 0 ||
     Boolean(escalation.residual_risk?.trim());
 
-  const cleanedForkRulings: Record<string, string> = {};
+  const initialForkRulings = buildInitialForkRulings(specPreview);
+  const changedForkRulings: Record<string, string> = {};
   for (const [decisionId, optionId] of Object.entries(forkRulings)) {
     const cleanDecisionId = decisionId.trim();
     const cleanOptionId = optionId.trim();
-    if (cleanDecisionId && cleanOptionId) {
-      cleanedForkRulings[cleanDecisionId] = cleanOptionId;
+    if (
+      cleanDecisionId &&
+      cleanOptionId &&
+      initialForkRulings[cleanDecisionId] !== cleanOptionId
+    ) {
+      changedForkRulings[cleanDecisionId] = cleanOptionId;
     }
   }
-  const hasForkSelection = Object.keys(cleanedForkRulings).length > 0;
+  const hasForkSelection = Object.keys(changedForkRulings).length > 0;
+  const trimmedNote = rulingMessage.trim();
+  const hasSubstantiveNote = isFourAgentSpecRuling
+    ? Boolean(trimmedNote) && trimmedNote.toLowerCase() !== "approve"
+    : Boolean(trimmedNote);
 
   const canSubmit = (() => {
     if (submitting) return false;
@@ -235,16 +245,16 @@ export function EscalationRulingCard({
         return canHandoffToHermes;
       }
       if (selectedOptionId === "revise_only") {
-        return Boolean(rulingMessage.trim()) || hasForkSelection;
+        return hasSubstantiveNote || hasForkSelection;
       }
       if (selectedOptionId) {
         return true;
       }
-      return Boolean(rulingMessage.trim());
+      return hasSubstantiveNote;
     }
     return options.length > 0
-      ? Boolean(selectedOptionId || rulingMessage.trim())
-      : Boolean(rulingMessage.trim());
+      ? Boolean(selectedOptionId || trimmedNote)
+      : Boolean(trimmedNote);
   })();
 
   async function submitRuling(overrideOptionId?: string | null) {
@@ -252,7 +262,7 @@ export function EscalationRulingCard({
       overrideOptionId !== undefined ? overrideOptionId : selectedOptionId;
     const effectiveOption =
       options.find((opt) => opt.option_id === effectiveOptionId) || null;
-    if (submitting) return;
+    if (submitting || submittingRef.current) return;
     if (isFourAgentSpecRuling) {
       if (
         (effectiveOptionId === "handoff_hermes" || effectiveOptionId === "promote_design") &&
@@ -262,25 +272,27 @@ export function EscalationRulingCard({
       }
       if (
         effectiveOptionId === "revise_only" &&
-        !rulingMessage.trim() &&
+        !hasSubstantiveNote &&
         !hasForkSelection
       ) {
         return;
       }
-      if (!effectiveOptionId && !rulingMessage.trim()) return;
+      if (!effectiveOptionId && !hasSubstantiveNote) return;
     } else {
       const allowed =
         options.length > 0
-          ? Boolean(effectiveOptionId || rulingMessage.trim())
-          : Boolean(rulingMessage.trim());
+          ? Boolean(effectiveOptionId || trimmedNote)
+          : Boolean(trimmedNote);
       if (!allowed) return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
-    const effectiveMessage =
-      rulingMessage.trim() ||
-      (effectiveOption ? `${effectiveOption.option_id}: ${effectiveOption.label}` : "");
+    const effectiveMessage = isFourAgentSpecRuling
+      ? trimmedNote
+      : trimmedNote ||
+        (effectiveOption ? `${effectiveOption.option_id}: ${effectiveOption.label}` : "");
     const effectiveRuleText = saveProfileRule ? profileRuleText.trim() || null : null;
     const postApproveAction = isFourAgentSpecRuling
       ? toPostApproveAction(effectiveOptionId)
@@ -295,7 +307,7 @@ export function EscalationRulingCard({
       effectiveMessage,
       saveProfileRule,
       effectiveRuleText ?? "",
-      isFourAgentSpecRuling ? cleanedForkRulings : null,
+      isFourAgentSpecRuling ? changedForkRulings : null,
       postApproveAction ?? "",
     ]);
     if (!requestIdRef.current || requestIdRef.current.draftKey !== draftKey) {
@@ -309,7 +321,7 @@ export function EscalationRulingCard({
         ruling_message: effectiveMessage,
         ...(isFourAgentSpecRuling
           ? {
-              fork_rulings: cleanedForkRulings,
+              fork_rulings: changedForkRulings,
               post_approve_action: postApproveAction,
               approve_gate: approveGate ?? null,
             }
@@ -329,6 +341,7 @@ export function EscalationRulingCard({
         setError(err instanceof Error ? err.message : t("提交裁决失败"));
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }

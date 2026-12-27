@@ -686,19 +686,37 @@ class ZeusWebBridge:
     ) -> FourAgentProgressSnapshot | None:
         if (
             record.status not in _FOUR_AGENT_PROBE_DELEGATION_STATUSES
-            or not record.project_id
             or not record.dispatched_run_ids
-            or not state_dir_map
         ):
             return None
-        state_dir = state_dir_map.get(record.project_id)
+        state_dir: Path | None = None
+        if record.project_id and state_dir_map:
+            state_dir = state_dir_map.get(record.project_id)
+        elif record.kind == "general_scratch":
+            state_dir = self.olympus_home / "scratch" / record.delegation_id / "state"
         if state_dir is None:
             return None
         db_path = state_dir / "olympus.db"
         if not db_path.is_file():
             return None
+        run_statuses: dict[str, str] = {}
+        try:
+            with contextlib.closing(open_sqlite_readonly(db_path, timeout=2.0)) as conn:
+                placeholders = ",".join("?" for _ in record.dispatched_run_ids)
+                rows = conn.execute(
+                    f"SELECT run_id, status FROM runs WHERE run_id IN ({placeholders})",
+                    tuple(record.dispatched_run_ids),
+                ).fetchall()
+                for row in rows:
+                    run_statuses[str(row["run_id"])] = str(row["status"] or "").lower()
+        except (sqlite3.Error, OSError):
+            return None
+        terminal_statuses = {"completed", "cancelled", "failed"}
         for run_id in reversed(record.dispatched_run_ids):
             if not run_id:
+                continue
+            status = run_statuses.get(run_id)
+            if not status or status in terminal_statuses:
                 continue
             try:
                 raw = extract_run_four_agent_progress_readonly(db_path, run_id)

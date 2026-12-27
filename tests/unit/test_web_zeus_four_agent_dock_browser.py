@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
+from fastapi.testclient import TestClient
 
 from olympus.core.contracts import (
     DelegationRecord,
@@ -565,9 +566,11 @@ def test_browser_four_agent_dock_ruling_and_progress_capsule(
             assert sent["selected_option_id"] == "handoff_hermes"
             assert sent["post_approve_action"] == "handoff_hermes"
             assert sent["approve_gate"] is True
+            assert sent["ruling_message"] == ""
             assert sent["fork_rulings"] == {"fork-auth": "dual_key"}
 
             assert len(captured_rulings) == 1
+            assert captured_rulings[0].ruling_message == ""
             assert captured_rulings[0].fork_rulings == {"fork-auth": "dual_key"}
             assert captured_rulings[0].post_approve_action == "handoff_hermes"
 
@@ -657,6 +660,218 @@ def test_browser_four_agent_handoff_blocked_disables_mutating_actions(
                 '.four-agent-fork-option[data-decision-id="fork-auth"][data-fork-option-id="single_key"]'
             ).click()
             assert confirm_btn.is_enabled()
+        finally:
+            page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_api_four_agent_progress_skips_completed_runs_and_probes_general_scratch(
+    tmp_path: Path,
+) -> None:
+    olympus_home = tmp_path / "olympus-home"
+    olympus_home.mkdir(parents=True, exist_ok=True)
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    project_state = olympus_home / "projects" / "relay-app" / "state"
+
+    gstore = GlobalStore(olympus_home / "global.db")
+    project = gstore.create_project(
+        ProjectRecord(
+            slug="relay-app",
+            name="Relay App",
+            root_path=str(repo_root),
+            state_dir=str(project_state),
+            context_path=str(olympus_home / "context" / "projects" / "relay-app.md"),
+        )
+    )
+    thread = gstore.get_or_create_zeus_thread(
+        thread_id="zeus-thread-4a-filter",
+        title="Progress Filter Check",
+        pinned=True,
+    )
+
+    # 1. Completed Stage 1 spec_deliberate run followed by active non-four-agent impl run
+    completed_spec_run = "run_spec_completed"
+    impl_run = "run_impl_active"
+    _seed_project_four_agent_run(project_state, completed_spec_run)
+    pstore = RunStore(project_state / "olympus.db")
+    pstore.set_run_status(completed_spec_run, RunStatus.COMPLETED, actor="test", stage="graph")
+    pstore.create_run(
+        run_id=impl_run,
+        title="Hermes Implementation",
+        workflow_name="pstack_craft",
+    )
+    pstore.set_run_status(impl_run, RunStatus.RUNNING, actor="test", stage="graph")
+
+    handoff_del = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Implement after completed spec alignment",
+            status="running",
+            dispatched_run_ids=[completed_spec_run, impl_run],
+        )
+    )
+
+    # 2. Active general_scratch four-agent delegation (no project_id)
+    scratch_run_id = "run_scratch_4a"
+    scratch_del = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=None,
+            kind="general_scratch",
+            objective="Scratch four-agent alignment",
+            status="running",
+            dispatched_run_ids=[scratch_run_id],
+        )
+    )
+    scratch_state = olympus_home / "scratch" / scratch_del.delegation_id / "state"
+    _seed_project_four_agent_run(scratch_state, scratch_run_id)
+
+    ariadne = AriadneApp(
+        store=RunStore(tmp_path / "ariadne.db"),
+        workspace_root=repo_root,
+        olympus_home=olympus_home,
+    )
+    client = TestClient(create_fastapi_app(ariadne))
+    resp = client.get(f"/api/zeus/threads/{thread.thread_id}")
+    assert resp.status_code == 200
+    delegations = {d["delegation_id"]: d for d in resp.json()["delegations"]}
+
+    assert delegations[handoff_del.delegation_id]["four_agent_progress"] is None
+    scratch_prog = delegations[scratch_del.delegation_id]["four_agent_progress"]
+    assert scratch_prog is not None
+    assert scratch_prog["run_id"] == scratch_run_id
+    assert scratch_prog["active_phase"] == "debate"
+
+
+def test_browser_four_agent_round2_prechosen_fork_delta_and_approve_note_guard(
+    tmp_path: Path, browser
+) -> None:
+    captured_rulings: list[EscalationRuling] = []
+
+    def _factory(*, olympus_home: Path, **_kw: Any) -> ZeusService:
+        def _stub_bridge(
+            _project: ProjectRecord,
+            packet: EscalationPacket,
+            ruling: EscalationRuling,
+        ) -> ZeusEscalationResumeResult:
+            captured_rulings.append(ruling)
+            return ZeusEscalationResumeResult(
+                outcome="applied",
+                status="completed",
+                summary="Clean Round 2 sign-off without redundant Captain repair",
+                dispatched_run_ids=[packet.run_id] if packet.run_id else [],
+            )
+
+        return ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=_stub_bridge,
+        )
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        project_state = olympus_home / "projects" / "relay-app" / "state"
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="relay-app",
+                name="Relay App",
+                root_path=str(ctx["repo"]),
+                state_dir=str(project_state),
+                context_path=str(olympus_home / "context" / "projects" / "relay-app.md"),
+            )
+        )
+        thread = gstore.get_or_create_zeus_thread(
+            thread_id="zeus-thread-4a-round2",
+            title="Round 2 Delta Check",
+            pinned=True,
+        )
+        run_id = "run_four_agent_round2"
+        delegation = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=thread.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Round 2 sign-off",
+                status="awaiting_human",
+                dispatched_run_ids=[run_id],
+            )
+        )
+        preview = _build_spec_preview(run_id)
+        preview.round_index = 1
+        preview.decision_forks[0].chosen_option_id = "dual_key"
+
+        esc = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                run_id=run_id,
+                gate="spec",
+                artifact_hash="sha256:relay-spec-v2",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                category="decision",
+                risk_tier="medium",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="第 2 轮验货单已更新，请直接签收或继续修改。",
+                recommended_option_id="handoff_hermes",
+                options=_four_agent_options(),
+                spec_preview=preview,
+            )
+        )
+
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        recorded_payloads: list[dict[str, Any]] = []
+
+        def _capture_resolve(route: Any) -> None:
+            raw = route.request.post_data or "{}"
+            recorded_payloads.append(json.loads(raw))
+            route.continue_()
+
+        page.route(f"**/api/escalations/{esc.escalation_id}/resolve", _capture_resolve)
+
+        try:
+            page.goto(
+                f"{ctx['url']}/threads/{thread.thread_id}?nosse=1&lang=zh",
+                wait_until="networkidle",
+            )
+            dock = page.locator("#zeus-escalation-dock")
+            dock.wait_for(state="visible", timeout=10000)
+
+            # Pre-chosen fork is displayed as selected, but does not count as a new change
+            prechosen_btn = dock.locator(
+                '.four-agent-fork-option[data-decision-id="fork-auth"][data-fork-option-id="dual_key"]'
+            )
+            assert prechosen_btn.get_attribute("aria-checked") == "true"
+
+            revise_btn = dock.locator('.esc-option-card[data-option-id="revise_only"]')
+            revise_btn.click()
+            confirm_btn = dock.locator(".esc-confirm-btn")
+            assert confirm_btn.is_disabled()
+
+            # Typing bare "approve" is treated as non-substantive for revise_only
+            note_input = dock.locator('input[aria-label="补充说明（可选）"]')
+            note_input.fill("approve")
+            assert confirm_btn.is_disabled()
+            note_input.fill("")
+
+            # Clean 1-click sign-off sends empty ruling_message and empty fork_rulings delta
+            dock.locator('.esc-option-card[data-option-id="handoff_hermes"]').click()
+            dock.wait_for(state="detached", timeout=10000)
+
+            assert len(recorded_payloads) == 1
+            assert recorded_payloads[0]["ruling_message"] == ""
+            assert recorded_payloads[0]["fork_rulings"] == {}
+            assert recorded_payloads[0]["post_approve_action"] == "handoff_hermes"
+            assert len(captured_rulings) == 1
+            assert captured_rulings[0].ruling_message == ""
+            assert captured_rulings[0].fork_rulings == {}
         finally:
             page.close()
     finally:

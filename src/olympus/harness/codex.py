@@ -25,7 +25,13 @@ from olympus.harness.cli_env import (
     run_probe_command,
 )
 from olympus.harness.diff_gate import run_diff_gate
-from olympus.harness.driver import ActiveTurnHandle, DriverEvent, DriverTurnRequest, TurnOutcome
+from olympus.harness.driver import (
+    ActiveTurnHandle,
+    DriverEvent,
+    DriverTurnRequest,
+    TurnOutcome,
+    format_prompt_with_images,
+)
 from olympus.harness.receipt import build_turn_receipt
 from olympus.harness.worktree import SandboxHandle, snapshot_sandbox_state
 from olympus.tools.aci import build_sandbox_env
@@ -522,7 +528,10 @@ class _CodexTurn:
                 output_path.open("wb") as output,
                 output_path.open("rb") as reader,
             ):
-                prompt.write(self.request.user_prompt.encode("utf-8"))
+                prompt_text = format_prompt_with_images(
+                    self.request.user_prompt, self.request.images
+                )
+                prompt.write(prompt_text.encode("utf-8"))
                 prompt.seek(0)
                 with self.lock:
                     if self.cancelled:

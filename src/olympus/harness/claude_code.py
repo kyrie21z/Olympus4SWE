@@ -28,7 +28,13 @@ from olympus.harness.cli_env import (
     run_probe_command,
 )
 from olympus.harness.diff_gate import run_diff_gate
-from olympus.harness.driver import ActiveTurnHandle, DriverEvent, DriverTurnRequest, TurnOutcome
+from olympus.harness.driver import (
+    ActiveTurnHandle,
+    DriverEvent,
+    DriverTurnRequest,
+    TurnOutcome,
+    format_prompt_with_images,
+)
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
 from olympus.harness.worktree import SandboxHandle, snapshot_sandbox_state
@@ -363,7 +369,7 @@ class _Turn:
         if step_cap is not None:
             command += ["--max-turns", str(step_cap)]
         command += self._session_args()
-        return command + ["--", request.user_prompt]
+        return command + ["--", format_prompt_with_images(request.user_prompt, request.images)]
 
     def _spawn(self, step_cap: int | None) -> None:
         request = self.request

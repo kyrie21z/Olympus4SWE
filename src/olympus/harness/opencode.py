@@ -44,6 +44,7 @@ from olympus.harness.driver import (
     DriverEvent,
     DriverTurnRequest,
     TurnOutcome,
+    format_prompt_with_images,
 )
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
@@ -990,7 +991,14 @@ class _OpenCodeTurn:
                 command.append("--continue")
         if self._effective_model:
             command += ["--model", self._effective_model]
-        command += ["--", self._request.user_prompt]
+        for img in self._request.images:
+            candidate = img.path.expanduser()
+            if not candidate.is_symlink() and candidate.is_file():
+                command += ["--file", str(candidate.resolve())]
+        command += [
+            "--",
+            format_prompt_with_images(self._request.user_prompt, self._request.images),
+        ]
         return command
 
     def _await_stdout_close(self) -> None:

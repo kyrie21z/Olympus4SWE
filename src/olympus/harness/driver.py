@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
@@ -117,6 +119,73 @@ class McpServerSpec(StrictModel):
     timeout_seconds: int = Field(default=930, ge=5)
 
 
+_IMAGE_NAME_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f\"\\\r\n]+")
+_DEFAULT_MAX_RPC_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+class DriverImage(StrictModel):
+    """Validated local image attachment forwarded to an external AgentDriver."""
+
+    path: Path
+    mime_type: str = Field(..., min_length=1)
+    name: str = ""
+
+
+def format_prompt_with_images(prompt: str, images: Sequence[DriverImage]) -> str:
+    """Append universal path-text fallback lines for attached images to a driver prompt.
+
+    Ensures CLI drivers without native multimodal protocols (e.g. codebuddy, zcode)
+    always receive the exact absolute path to each attached image.
+    """
+    if not images:
+        return prompt
+    lines: list[str] = []
+    for image in images:
+        abs_path = str(image.path.expanduser().resolve())
+        raw_name = image.name.strip() or image.path.name or "image"
+        safe_name = _IMAGE_NAME_UNSAFE_RE.sub("", raw_name).strip() or "image"
+        note = f'[Attached image "{safe_name}" is saved at: {abs_path}]'
+        if note not in prompt and note not in lines:
+            lines.append(note)
+    if not lines:
+        return prompt
+    block = "\n".join(lines)
+    if not prompt.strip():
+        return block
+    return f"{prompt.rstrip()}\n\n{block}"
+
+
+def encode_driver_images_for_rpc(
+    images: Sequence[DriverImage],
+    *,
+    max_bytes: int = _DEFAULT_MAX_RPC_IMAGE_BYTES,
+) -> list[dict[str, str]]:
+    """Encode existing local DriverImage files into Pi RPC ``images`` payload blocks."""
+    encoded: list[dict[str, str]] = []
+    for image in images:
+        candidate = image.path.expanduser()
+        if candidate.is_symlink():
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_file():
+                continue
+            size = resolved.stat().st_size
+            if size <= 0 or size > max_bytes:
+                continue
+            raw = resolved.read_bytes()
+        except OSError:
+            continue
+        encoded.append(
+            {
+                "type": "image",
+                "data": base64.b64encode(raw).decode("ascii"),
+                "mimeType": image.mime_type,
+            }
+        )
+    return encoded
+
+
 class DriverTurnRequest(StrictModel):
     workspace_path: Path
     env_root: Path
@@ -145,6 +214,7 @@ class DriverTurnRequest(StrictModel):
     extra_extensions: list[Path] = Field(default_factory=list)
     extra_env: dict[str, str] = Field(default_factory=dict)
     host_exec_mode: bool = False
+    images: list[DriverImage] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)

@@ -36,10 +36,13 @@ from olympus.harness.driver import (
     VALID_THINKING_LEVELS,
     ActiveTurnHandle,
     DriverEvent,
+    DriverImage,
     DriverTurnRequest,
     IsolationProfile,
     McpServerSpec,
     TurnOutcome,
+    encode_driver_images_for_rpc,
+    format_prompt_with_images,
 )
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
@@ -930,9 +933,15 @@ class _PiTurn:
                 and not self._cancel_requested
             )
 
-    def steer(self, guidance: str, *, source: str) -> bool:
-        text = guidance.strip()
-        if not text:
+    def steer(
+        self,
+        guidance: str,
+        *,
+        source: str,
+        images: Sequence[DriverImage] = (),
+    ) -> bool:
+        text = format_prompt_with_images(guidance.strip(), images)
+        if not text and not images:
             return False
         with self._lock:
             if (
@@ -941,13 +950,54 @@ class _PiTurn:
                 or self._cancel_requested
             ):
                 return False
-        if not self._write_command({"type": "steer", "message": text}):
+        payload: dict[str, Any] = {"type": "steer", "message": text}
+        rpc_images = encode_driver_images_for_rpc(images)
+        if rpc_images:
+            payload["images"] = rpc_images
+        if not self._write_command(payload):
             return False
         with self._lock:
             step = self._steps + 1
             self._trace.append({"event": "agent.steered", "step": step, "source": source})
         self._emit(
             "agent.steered",
+            {
+                "actor": self._request.actor,
+                "task_id": self._request.task_id,
+                "step": step,
+                "source": source,
+            },
+        )
+        return True
+
+    def follow_up(
+        self,
+        guidance: str,
+        *,
+        source: str,
+        images: Sequence[DriverImage] = (),
+    ) -> bool:
+        text = format_prompt_with_images(guidance.strip(), images)
+        if not text and not images:
+            return False
+        with self._lock:
+            if (
+                not self._supports_rpc
+                or self._stdin_closed
+                or self._cancel_requested
+            ):
+                return False
+        payload: dict[str, Any] = {"type": "follow_up", "message": text}
+        rpc_images = encode_driver_images_for_rpc(images)
+        if rpc_images:
+            payload["images"] = rpc_images
+        if not self._write_command(payload):
+            return False
+        with self._lock:
+            step = self._steps + 1
+            self._trace.append({"event": "agent.followed_up", "step": step, "source": source})
+        self._emit(
+            "agent.followed_up",
             {
                 "actor": self._request.actor,
                 "task_id": self._request.task_id,
@@ -1167,19 +1217,30 @@ class _PiTurn:
             if ext_str not in command:
                 command += ["--extension", ext_str]
         if not self._supports_rpc:
-            command += ["--", request.user_prompt]
+            file_args = [
+                f"@{img.path.expanduser().resolve()}"
+                for img in request.images
+                if not img.path.expanduser().is_symlink() and img.path.expanduser().is_file()
+            ]
+            prompt_text = format_prompt_with_images(request.user_prompt, request.images)
+            command += ["--", *file_args, prompt_text]
         return command
 
     def _send_prompt(self) -> None:
         if not self._supports_rpc:
             return
-        delivered = self._write_command(
-            {
-                "id": "olympus-prompt",
-                "type": "prompt",
-                "message": self._request.user_prompt,
-            }
+        prompt_text = format_prompt_with_images(
+            self._request.user_prompt, self._request.images
         )
+        payload: dict[str, Any] = {
+            "id": "olympus-prompt",
+            "type": "prompt",
+            "message": prompt_text,
+        }
+        rpc_images = encode_driver_images_for_rpc(self._request.images)
+        if rpc_images:
+            payload["images"] = rpc_images
+        delivered = self._write_command(payload)
         if not delivered:
             with self._lock:
                 if not self._cancel_requested:

@@ -23,7 +23,13 @@ from olympus.harness.cli_env import (
     run_probe_command,
 )
 from olympus.harness.diff_gate import run_diff_gate
-from olympus.harness.driver import ActiveTurnHandle, DriverEvent, DriverTurnRequest, TurnOutcome
+from olympus.harness.driver import (
+    ActiveTurnHandle,
+    DriverEvent,
+    DriverTurnRequest,
+    TurnOutcome,
+    format_prompt_with_images,
+)
 from olympus.harness.receipt import build_turn_receipt
 from olympus.harness.worktree import SandboxHandle, snapshot_sandbox_state
 from olympus.tools.aci import build_sandbox_env
@@ -162,7 +168,8 @@ class AntigravityDriver:
             command.extend(["--model", request.model])
         if request.session_id:
             command.extend(["--conversation", request.session_id])
-        prompt = "\n\n".join(filter(None, (request.system_prompt, request.user_prompt)))
+        user_prompt = format_prompt_with_images(request.user_prompt, request.images)
+        prompt = "\n\n".join(filter(None, (request.system_prompt, user_prompt)))
         sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
         baseline = snapshot_sandbox_state(sandbox)
         with subprocess.Popen(

@@ -43,6 +43,7 @@ from olympus.harness.driver import (
     DriverEvent,
     DriverTurnRequest,
     TurnOutcome,
+    format_prompt_with_images,
 )
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
@@ -611,7 +612,7 @@ class _CodeBuddyTurn:
             command += ["--tools", ""]
         elif request.read_only:
             command += ["--tools", _READ_ONLY_TOOLS]
-        command += ["--", request.user_prompt]
+        command += ["--", format_prompt_with_images(request.user_prompt, request.images)]
         return command
 
     def _saved_session_id(self) -> str:

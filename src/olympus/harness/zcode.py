@@ -43,6 +43,7 @@ from olympus.harness.driver import (
     DriverEvent,
     DriverTurnRequest,
     TurnOutcome,
+    format_prompt_with_images,
 )
 from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
@@ -643,11 +644,14 @@ class _ZCodeTurn:
             ) from exc
 
     def _prompt_text(self) -> str:
+        user_prompt = format_prompt_with_images(
+            self._request.user_prompt, self._request.images
+        )
         system_prompt = self._request.system_prompt.strip()
         if system_prompt:
             # Keep argv single-line so Windows command wrappers do not truncate it.
-            return f"{system_prompt} {self._request.user_prompt}"
-        return self._request.user_prompt
+            return f"{system_prompt} {user_prompt}"
+        return user_prompt
 
     def _build_command(self, *, env: Mapping[str, str] | None = None) -> list[str]:
         request = self._request

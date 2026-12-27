@@ -5505,6 +5505,302 @@ def test_spec_forbidden_paths_requirement_targets_precede_out_of_scope_but_keep_
     assert "tests/test_frozen.py" in forbidden
 
 
+def test_spec_forbidden_paths_explicit_out_of_scope_freezes_not_overridden_by_requirements(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.contracts import GoalSpec, RequirementItem
+    from olympus.stages.orchestrate import (
+        _spec_forbidden_paths,
+        _spec_requirement_target_paths,
+    )
+
+    for rel in (
+        "src/app.js",
+        "legacy/foo.py",
+        "tests/test_frozen.py",
+        "docs/api.md",
+        "docs/guide.md",
+        "vendor/lib.py",
+    ):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+
+    # Concrete Carbon R1 repro: keep/passing in goal/AC + explicit freeze in out_of_scope.
+    repro_spec = GoalSpec(
+        goal="Update src/app.js while keeping legacy/foo.py untouched",
+        requirements=[
+            RequirementItem(
+                id="R1",
+                description="Apply patch to src/app.js",
+                acceptance_criteria=["Keep tests/test_frozen.py passing"],
+            )
+        ],
+        out_of_scope=["Do not touch legacy/ or tests/test_frozen.py"],
+    )
+    assert _spec_requirement_target_paths(repro_spec, tmp_path) == {"src/app.js"}
+    assert _spec_forbidden_paths(repro_spec, tmp_path) == ("legacy", "tests/test_frozen.py")
+
+    # Verify EN/ZH preservation/read-only/negative requirement phrases are excluded from targets.
+    preservation_spec = GoalSpec(
+        goal=(
+            "Without modifying legacy/foo.py, update src/app.js while "
+            "preserving docs/api.md as-is and leaving vendor/lib.py intact"
+        ),
+        requirements=[
+            RequirementItem(
+                id="R1",
+                description=(
+                    "Ensure tests/test_frozen.py remains unchanged and docs/guide.md stays frozen"
+                ),
+                acceptance_criteria=[
+                    (
+                        "更新 src/app.js，不修改 legacy/foo.py，"
+                        "保持 docs/api.md 不变，无需改动 docs/guide.md"
+                    ),
+                    "确保 vendor/lib.py 保持不变，tests/test_frozen.py 无需修改",
+                    "不得动 legacy/foo.py",
+                ],
+            )
+        ],
+        out_of_scope=[
+            "Unrelated route handlers inside src/app.js",
+            "legacy/foo.py",
+            "禁止修改 docs/api.md",
+        ],
+    )
+    assert _spec_requirement_target_paths(preservation_spec, tmp_path) == {"src/app.js"}
+    assert _spec_forbidden_paths(preservation_spec, tmp_path) == ("legacy/foo.py", "docs/api.md")
+
+    # Explicit out_of_scope freezes (verb or bare single-token path) must NOT be overridden
+    # even when requirements mention the path positively; prose non-goals still defer.
+    explicit_vs_prose_spec = GoalSpec(
+        goal="Inspect legacy/foo.py and update src/app.js and docs/api.md",
+        requirements=[
+            RequirementItem(
+                id="R1",
+                description="Reference vendor/lib.py while updating src/app.js",
+                acceptance_criteria=["Works"],
+            )
+        ],
+        out_of_scope=[
+            "Unrelated route handlers inside src/app.js",
+            "legacy/",
+            "Do not touch docs/api.md",
+            "禁止改动 vendor/lib.py",
+        ],
+    )
+    assert _spec_forbidden_paths(explicit_vs_prose_spec, tmp_path) == (
+        "legacy",
+        "docs/api.md",
+        "vendor/lib.py",
+    )
+
+
+def test_spec_forbidden_paths_stops_exception_clauses_before_trailing_freezes_and_scope_prefixes(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.contracts import GoalSpec, RequirementItem
+    from olympus.stages.orchestrate import _spec_forbidden_paths
+
+    for rel in (
+        "src/app.js",
+        "tests/api.test.js",
+        "tests/test_frozen.py",
+        "legacy/foo.py",
+        "legacy/div.py",
+        "legacy/expr.py",
+    ):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+
+    def _make_spec(
+        *,
+        out_of_scope: list[str] | None = None,
+        constraints: list[str] | None = None,
+    ) -> GoalSpec:
+        return GoalSpec(
+            goal="Apply focused fix",
+            requirements=[
+                RequirementItem(
+                    id="R1",
+                    description="Patch defect",
+                    acceptance_criteria=["Tests pass"],
+                )
+            ],
+            out_of_scope=out_of_scope or [],
+            constraints=constraints or [],
+        )
+
+    # All 8 concrete Carbon R1 repros:
+    assert _spec_forbidden_paths(
+        _make_spec(constraints=["Only modify src/app.js, but do not touch legacy/"]),
+        tmp_path,
+    ) == ("legacy",)
+    assert _spec_forbidden_paths(
+        _make_spec(constraints=["Only modify src/app.js but never touch tests/test_frozen.py"]),
+        tmp_path,
+    ) == ("tests/test_frozen.py",)
+    assert _spec_forbidden_paths(
+        _make_spec(constraints=["Only modify src/app.js, leaving tests/test_frozen.py untouched"]),
+        tmp_path,
+    ) == ("tests/test_frozen.py",)
+    assert _spec_forbidden_paths(
+        _make_spec(constraints=["Changes limited to src/app.js, while legacy/ remains frozen"]),
+        tmp_path,
+    ) == ("legacy",)
+    assert _spec_forbidden_paths(
+        _make_spec(
+            constraints=["Only modify src/app.js, and tests/test_frozen.py must not be modified"]
+        ),
+        tmp_path,
+    ) == ("tests/test_frozen.py",)
+    assert _spec_forbidden_paths(
+        _make_spec(out_of_scope=["只改 src/app.js 但禁止修改 legacy/"]),
+        tmp_path,
+    ) == ("legacy",)
+    assert _spec_forbidden_paths(
+        _make_spec(
+            out_of_scope=[
+                "Outside of scope: legacy/ and tests/test_frozen.py",
+                "Beyond the scope of this task: legacy/foo.py",
+            ]
+        ),
+        tmp_path,
+    ) == ("legacy", "tests/test_frozen.py", "legacy/foo.py")
+    assert _spec_forbidden_paths(
+        _make_spec(out_of_scope=["除法模块 legacy/div.py 在本期范围之外"]),
+        tmp_path,
+    ) == ("legacy/div.py",)
+
+    # Additional boundary variants: multi-file allowlist + passive freeze, ZH constraints,
+    # scope prefixes, and arithmetic 除 compounds.
+    assert _spec_forbidden_paths(
+        _make_spec(
+            constraints=[
+                "Only modify src/app.js and tests/api.test.js, "
+                "and tests/test_frozen.py must not be modified",
+                "只改 src/app.js 但禁止修改 legacy/",
+            ]
+        ),
+        tmp_path,
+    ) == ("tests/test_frozen.py", "legacy")
+    assert _spec_forbidden_paths(
+        _make_spec(
+            out_of_scope=[
+                "Outside scope: legacy/",
+                "Beyond scope: tests/test_frozen.py",
+                "除数校验 legacy/div.py 在范围之外",
+                "除式解析 legacy/expr.py 在范围之外",
+            ]
+        ),
+        tmp_path,
+    ) == ("legacy", "tests/test_frozen.py", "legacy/div.py", "legacy/expr.py")
+
+
+def test_spec_forbidden_paths_handles_balanced_parens_and_zh_comma_enumerations(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.contracts import GoalSpec, RequirementItem
+    from olympus.stages.orchestrate import _spec_forbidden_paths
+
+    for rel in (
+        "src/app.js",
+        "tests/api.test.js",
+        "tests/test_frozen.py",
+        "docs/guide.md",
+        "legacy/old.js",
+        "vendor/lib.js",
+    ):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+
+    def _make_spec(
+        *,
+        out_of_scope: list[str] | None = None,
+        constraints: list[str] | None = None,
+    ) -> GoalSpec:
+        return GoalSpec(
+            goal="Apply focused fix",
+            requirements=[
+                RequirementItem(
+                    id="R1",
+                    description="Patch defect",
+                    acceptance_criteria=["Tests pass"],
+                )
+            ],
+            out_of_scope=out_of_scope or [],
+            constraints=constraints or [],
+        )
+
+    # Balanced ASCII/fullwidth parens inside exception clauses must not truncate trailing targets.
+    assert (
+        _spec_forbidden_paths(
+            _make_spec(
+                out_of_scope=[
+                    "Do not modify files other than src/app.js (entry) and tests/api.test.js"
+                ]
+            ),
+            tmp_path,
+        )
+        == ()
+    )
+    assert (
+        _spec_forbidden_paths(
+            _make_spec(
+                out_of_scope=[
+                    (
+                        "Do not modify files other than src/app.js (entry (main)) "
+                        "and tests/api.test.js"
+                    ),
+                    "仅限修改 src/app.js（入口）和 tests/api.test.js",
+                ]
+            ),
+            tmp_path,
+        )
+        == ()
+    )
+
+    # Unmatched outer closing parens and parenthetical freeze clauses must still stop cleanly.
+    assert _spec_forbidden_paths(
+        _make_spec(
+            out_of_scope=[
+                "Do not touch legacy/ (except for src/app.js) or vendor/",
+                "不要修改 legacy/（仅限修改 src/app.js）和 vendor/",
+            ],
+            constraints=["Only modify src/app.js (do not touch tests/test_frozen.py)"],
+        ),
+        tmp_path,
+    ) == ("legacy", "vendor", "tests/test_frozen.py")
+
+    # Chinese comma pure path enumerations stay inside allowlist; trailing freeze/action stops.
+    assert (
+        _spec_forbidden_paths(
+            _make_spec(
+                out_of_scope=[
+                    "仅限修改 src/app.js，tests/api.test.js",
+                    "仅限修改 src/app.js，tests/api.test.js，docs/guide.md",
+                ]
+            ),
+            tmp_path,
+        )
+        == ()
+    )
+    assert _spec_forbidden_paths(
+        _make_spec(
+            out_of_scope=[
+                "仅限修改 src/app.js，tests/api.test.js，禁止修改 legacy/",
+                "仅限修改 src/app.js，不要动 tests/test_frozen.py",
+                "仅限修改 src/app.js，legacy/ 保持不变",
+                "仅限修改 src/app.js，重构 vendor/",
+            ]
+        ),
+        tmp_path,
+    ) == ("legacy", "tests/test_frozen.py", "vendor")
+
+
 class _RepairAwareWorker:
     """Write scripted task files, then apply scripted repairs on task-less turns."""
 

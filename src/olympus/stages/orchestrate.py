@@ -410,9 +410,18 @@ def _restore_tree_paths(
 
 
 _FREEZE_CONSTRAINT_RE = re.compile(
-    r"\b(?:(?:do not|don't|must not|never|cannot)\s+"
-    r"(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)"
-    r"|test\s+freeze|frozen|immutable|read[- ]only|forbidden|prohibited|untouched|unchanged)\b",
+    r"\b(?:(?:do not|don't|must not|never|cannot|can't|should not)\s+"
+    r"(?:(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)"
+    r"|be\s+(?:modified|edited|touched|changed|altered|overwritten|deleted|removed|rewritten|created))"
+    r"|test\s+freeze|frozen|immutable|read[- ]only|forbidden|prohibited|"
+    r"untouched|unchanged|intact)\b"
+    r"|(?:(?:不得|不要|不可|禁止|严禁|切勿|不能|勿)(?:被)?"
+    r"(?:修改|改动|编辑|触碰|删除|重写|变更|变动|动)"
+    r"|冻结|不修改|不改动|保持[^。；;，,\n]*?不变)",
+    re.IGNORECASE,
+)
+_OUT_OF_SCOPE_FREEZE_RE = re.compile(
+    rf"(?:{_FREEZE_CONSTRAINT_RE.pattern})|(?:不得|不要|不可|禁止|严禁|切勿|不能|勿|冻结|不修改|不改动)",
     re.IGNORECASE,
 )
 _PATH_TOKEN_RE = re.compile(
@@ -430,38 +439,90 @@ _LINE_PINNED_SUFFIX_RE = re.compile(
 )
 _CJK_OR_FULLWIDTH_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
 _ZH_EXCEPT_CLAUSE_RE = re.compile(
-    r"(?<![删排解清移去扣免废根消开驱拔革剪抹擦刨])除了?"
+    r"(?<![删排解清移去扣免废根消开驱拔革剪抹擦刨])"
+    r"(?:除了|除(?![法数商式余零以去错名]))"
     r"(?:(?![。；;\n]).)*?(?:以外|之外)"
 )
-_CLAUSE_STOP_LOOKAHEAD = (
-    r"[。；;，\n)）]"
+_CLAUSE_STOP_RE = re.compile(
+    r"[。；;\n]"
     r"|\.(?:\s|$)"
-    r"|,\s*(?:(?:and|or)\s+)?(?:do\s+not|don't|must\s+not|never|cannot|forbid(?:den)?|prohibit(?:ed)?|"
-    r"no\s+|keep\b|leave\b|freeze\b|avoid\b|skip\b|preserve\b|remain\b|stay\b|"
-    r"not\s+(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)\b|"
-    r"不得|不要|不可|禁止|严禁|切勿|不能|勿|冻结)"
-    r"|,\s*or\s+(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create|refactor)\b"
+    r"|(?:[，,]\s*|\s+)(?:but|while|whereas|leaving|keeping|preserving)(?=\s)"
+    r"|[，,]\s*(?:(?:and|or)\s+)?(?:do\s+not|don't|must\s+not|never|cannot|can't|should\s+not|"
+    r"forbid(?:den)?|prohibit(?:ed)?|no\s+|(?:keep|leave|freeze|avoid|skip|preserve|remain|stay)(?=\s)|"
+    r"without\s+(?:modifying|editing|touching|changing|altering|rewriting|deleting|removing)\b|"
+    r"not\s+(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)\b)"
+    r"|(?:[，,]\s*(?:and\s+)?|\s+and\s+)(?:[^。；;，,\n.]|\.(?!\s|$))*?\b"
+    r"(?:(?:must\s+not|cannot|can't|should\s+not|never)\s+be(?=\s)"
+    r"|(?:(?:must|should|shall|will)\s+)?(?:remain|stay)s?\s+"
+    r"(?:frozen|untouched|unchanged|intact|read[- ]only|as[- ]is)\b)"
+    r"|[，,]\s*or\s+(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create|refactor)\b"
     r"|\s+or\s+(?:perform|execute|do|run|refactor|modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)\b"
-    r"|\s+and\s+(?:do\s+not|don't|must\s+not|never|cannot|forbid(?:den)?|prohibit(?:ed)?|keep\b|leave\b|freeze\b|avoid\b|skip\b|preserve\b)"
-)
-_ALLOWLIST_OR_EN_EXCEPT_CLAUSE_RE = re.compile(
-    r"(?:"
-    r"(?:仅限于?|仅(?:允许)?(?:修改|改动|改)|只(?:允许)?(?:修改|改动|改))"
-    r"|(?<![A-Za-z0-9_./\\`-])(?:other\s+than|except(?:\s+for)?|outside(?:\s+of)?|beyond|"
-    r"apart\s+from|besides|only\s+(?:modify|edit|touch|change|update)|(?:limited|restricted)\s+to)"
-    r"(?=\s|[:：])"
-    r")"
-    rf"(?:(?!{_CLAUSE_STOP_LOOKAHEAD}).)*",
+    r"|\s+and\s+(?:do\s+not|don't|must\s+not|never|cannot|can't|should\s+not|"
+    r"forbid(?:den)?|prohibit(?:ed)?|(?:keep|leave|freeze|avoid|skip|preserve)(?=\s)|"
+    r"without\s+(?:modifying|editing|touching|changing|altering|rewriting|deleting|removing)\b)"
+    r"|(?:[，,]\s*[但且并而也]?|\s+[但且并而也]?|[但且并而])"
+    r"(?:不得|不要|不可|禁止|严禁|切勿|不能|勿|冻结|不修改|不改动|不触碰|不编辑|不删除|不重写|不动|无需|保持)"
+    r"|(?:[，,]\s*[但且并而也]?|\s*[但且并而])(?:[^。；;，,\n.]|\.(?!\s|$))*?"
+    r"(?:不得|不要|不可|禁止|严禁|切勿|不能|勿|冻结|不修改|不改动|保持[^。；;，,\n]*?不变|无需(?:修改|改动))"
+    r"|[，,]\s*(?:(?:或(?:者)?|及|以及|并且|并|且|同时|另外)\s*)?"
+    r"(?:避免|跳过|忽略|重构|删除|移除|重写|修改|改动|编辑|触碰|变更|执行|进行)",
     re.IGNORECASE,
 )
-_REQ_NEGATIVE_CLAUSE_RE = re.compile(
+_PAREN_STOP_RE = re.compile(
+    rf"(?:{_FREEZE_CONSTRAINT_RE.pattern})|^\s*(?:not|no|excluding|without)\b",
+    re.IGNORECASE,
+)
+_ALLOWLIST_OR_EN_EXCEPT_START_RE = re.compile(
+    r"(?:"
+    r"(?:仅限于?|仅(?:允许)?(?:修改|改动|改)|只(?:允许)?(?:修改|改动|改))"
+    r"|(?<![A-Za-z0-9_./\\`-])(?:"
+    r"other\s+than"
+    r"|except(?:\s+for)?"
+    r"|outside(?!\s+(?:of\s+)?(?:(?:the|this|our|current)\s+)?(?:(?:task|pr|change|project)(?:'s)?\s+)?scope\b)(?:\s+of)?"
+    r"|beyond(?!\s+(?:(?:the|this|our|current)\s+)?(?:(?:task|pr|change|project)(?:'s)?\s+)?scope\b)"
+    r"|apart\s+from"
+    r"|besides"
+    r"|only\s+(?:modify|edit|touch|change|update)"
+    r"|(?:limited|restricted)\s+to"
+    r")(?=\s|[:：])"
+    r")",
+    re.IGNORECASE,
+)
+_REQ_BOUNDED_PRESERVE_RE = re.compile(
+    r"\b(?:keep(?:s|ing)?|leav(?:e|es|ing)|preserv(?:e|es|ing))(?=\s)"
+    r"(?:(?![。；;\n]|\.(?:\s|$)|\b(?:but|while|whereas|keep(?:s|ing)?|leav(?:e|es|ing)|preserv(?:e|es|ing))\b).)*?"
+    r"\b(?:untouched|unchanged|passing|as[- ]is|intact|frozen|read[- ]only)\b"
+    r"|保持(?!\s*不变)(?:(?![。；;，,\n]).)+?不变",
+    re.IGNORECASE,
+)
+_REQ_SUBJECT_NEGATIVE_RE = re.compile(
+    r"(?:^|(?<=[。；;，,\n])|(?<=\.)\s+|\b(?:while|whereas|but|that|ensure(?:\s+that)?|verify(?:\s+that)?|and)(?=\s))\s*"
+    r"(?:(?![。；;，,\n]|\.(?:\s|$)|\b(?:update|modify|edit|patch|fix|change|add|create|refactor|rewrite|implement|sanitize|while|whereas|but|ensure|verify)\b)\S"
+    r"(?:(?![。；;，,\n]|\.(?:\s|$)|\b(?:update|modify|edit|patch|fix|change|add|create|refactor|rewrite|implement|sanitize|while|whereas|but|ensure|verify)\b).)*?)?"
+    r"\b(?:(?:(?:must|should|shall|will)\s+)?(?:remain|stay)s?\s+"
+    r"(?:untouched|unchanged|frozen|intact|read[- ]only|as[- ]is)"
+    r"|(?:must\s+not|cannot|can't|should\s+not|never)\s+be\s+(?:modified|edited|touched|changed|altered|overwritten|deleted|removed|rewritten|created))\b"
+    r"|(?:^|(?<=[。；;，,\n])|(?:并|且|但|而|同时|确保))\s*"
+    r"(?:(?![。；;，,\n]|更新|修改|改动|编辑|修复|改造|重构|新增|添加|补充|不得|不要|不可|不能|不允许|禁止|严禁|无需)\S"
+    r"(?:(?![。；;，,\n]|更新|修改|改动|编辑|修复|改造|重构|新增|添加|补充).)*?)"
+    r"(?:保持不变|(?:无需(?:修改|改动|编辑|触碰|动)|(?:不得|不要|不可|不能|不允许|禁止|严禁)(?:被)?(?:修改|改动|编辑|触碰|删除|重写|动))(?=\s*(?:$|[。；;，,\n]|\.(?:\s|$))))",
+    re.IGNORECASE,
+)
+_REQ_NEGATIVE_START_RE = re.compile(
     r"(?:"
     r"\bwithout\s+(?:modifying|editing|touching|changing|altering|rewriting|deleting|removing)\b"
-    r"|(?<![A-Za-z0-9_./\\`-])(?:do\s+not|don't|must\s+not|never|cannot)\s+"
+    r"|(?<![A-Za-z0-9_./\\`-])(?:do\s+not|don't|must\s+not|never|cannot|can't|should\s+not)\s+"
     r"(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)\b"
-    r"|(?:不得|不要|不可|禁止|严禁|切勿|不能|勿)(?:修改|改动|编辑|触碰|删除|重写)"
-    r")"
-    rf"(?:(?!{_CLAUSE_STOP_LOOKAHEAD}).)*",
+    r"|(?:不(?:得|要|可|能|允许)?|禁止|严禁|切勿|勿)(?:修改|改动|编辑|触碰|删除|重写|动)"
+    r"|无需(?:修改|改动|编辑|触碰|动)"
+    r")",
+    re.IGNORECASE,
+)
+_REQ_NEGATIVE_STOP_RE = re.compile(
+    rf"{_CLAUSE_STOP_RE.pattern}"
+    r"|[，,]\s*(?:(?:and|then)\s+)?"
+    r"(?:update|modify|edit|patch|fix|add|implement|create|refactor|sanitize|ensure|verify)\b"
+    r"|[，,]\s*(?:(?:并|且|同时|然后)\s*)?(?:更新|修复|改造|新增|添加|补充|实现|确保|验证)",
     re.IGNORECASE,
 )
 
@@ -477,6 +538,72 @@ def _strip_line_pinned_suffix(raw: str) -> tuple[str, bool]:
     return cleaned[: match.start()], True
 
 
+def _find_matching_paren(text: str, open_idx: int) -> int | None:
+    """Return the index of the matching closing paren before a hard sentence break."""
+    open_ch = text[open_idx]
+    close_ch = ")" if open_ch == "(" else "）"
+    depth = 1
+    i = open_idx + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "。；;\n":
+            return None
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _find_clause_end(text: str, start: int, stop_re: re.Pattern[str]) -> int:
+    """Scan from ``start`` to the first clause stop or unmatched outer closing paren."""
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ")）":
+            return i
+        if ch in "(（":
+            close_idx = _find_matching_paren(text, i)
+            if close_idx is not None:
+                paren_body = text[i + 1 : close_idx]
+                if _PAREN_STOP_RE.search(paren_body):
+                    return i
+                i = close_idx + 1
+                continue
+        if stop_re.match(text, i):
+            return i
+        i += 1
+    return n
+
+
+def _strip_clauses_with_scanner(
+    text: str,
+    start_re: re.Pattern[str],
+    stop_re: re.Pattern[str],
+) -> tuple[str, list[str]]:
+    """Strip clauses matched by ``start_re`` up to ``stop_re`` or unmatched closing parens."""
+    spans: list[str] = []
+    out_parts: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = start_re.search(text, pos)
+        if match is None:
+            out_parts.append(text[pos:])
+            break
+        out_parts.append(text[pos : match.start()])
+        end = _find_clause_end(text, match.end(), stop_re)
+        spans.append(text[match.start() : end])
+        out_parts.append(" ")
+        pos = end
+    return "".join(out_parts), spans
+
+
 def _split_exception_clauses(text: str) -> tuple[str, list[str]]:
     """Split exception/allowlist clauses, returning (remaining_text, exception_spans)."""
     spans: list[str] = []
@@ -486,8 +613,23 @@ def _split_exception_clauses(text: str) -> tuple[str, list[str]]:
         return " "
 
     without_zh_except = _ZH_EXCEPT_CLAUSE_RE.sub(_collect, text)
-    remaining = _ALLOWLIST_OR_EN_EXCEPT_CLAUSE_RE.sub(_collect, without_zh_except)
+    remaining, en_or_allowlist_spans = _strip_clauses_with_scanner(
+        without_zh_except,
+        _ALLOWLIST_OR_EN_EXCEPT_START_RE,
+        _CLAUSE_STOP_RE,
+    )
+    spans.extend(en_or_allowlist_spans)
     return remaining, spans
+
+
+def _is_single_token_spec_entry(text: str) -> bool:
+    """Return True when ``text`` is a bare single-token path entry without prose."""
+    stripped = text.strip()
+    return (
+        bool(stripped)
+        and not any(ch.isspace() for ch in stripped)
+        and not _CJK_OR_FULLWIDTH_RE.search(stripped)
+    )
 
 
 def _candidate_forbids_target(candidate: str, target: str) -> bool:
@@ -597,6 +739,18 @@ def _extract_spec_path_candidates(
     return candidates
 
 
+def _strip_requirement_negative_clauses(text: str) -> str:
+    """Remove preservation, read-only, and negative edit clauses from requirement prose."""
+    cleaned = _REQ_BOUNDED_PRESERVE_RE.sub(" ", text)
+    cleaned = _REQ_SUBJECT_NEGATIVE_RE.sub(" ", cleaned)
+    cleaned, _ = _strip_clauses_with_scanner(
+        cleaned,
+        _REQ_NEGATIVE_START_RE,
+        _REQ_NEGATIVE_STOP_RE,
+    )
+    return cleaned
+
+
 def _spec_requirement_target_paths(spec: GoalSpec, workspace_root: Path) -> set[str]:
     """Extract explicit repo paths targeted by GoalSpec goal and requirements."""
     texts: list[str] = [spec.goal]
@@ -611,7 +765,7 @@ def _spec_requirement_target_paths(spec: GoalSpec, workspace_root: Path) -> set[
             targets.update(
                 _extract_spec_path_candidates(span, workspace_root, exclude_line_pinned=False)
             )
-        positive_text = _REQ_NEGATIVE_CLAUSE_RE.sub(" ", non_exception)
+        positive_text = _strip_requirement_negative_clauses(non_exception)
         targets.update(
             _extract_spec_path_candidates(
                 positive_text, workspace_root, exclude_line_pinned=False
@@ -633,11 +787,14 @@ def _spec_forbidden_paths(spec: GoalSpec, workspace_root: Path) -> tuple[str, ..
                 span, workspace_root, exclude_line_pinned=False
             )
         ]
+        is_explicit_freeze = _is_single_token_spec_entry(entry) or bool(
+            _OUT_OF_SCOPE_FREEZE_RE.search(non_exception)
+        )
+        exempt_targets = (
+            exception_paths if is_explicit_freeze else (*exception_paths, *requirement_targets)
+        )
         for candidate in _extract_spec_path_candidates(non_exception, workspace_root):
-            if any(
-                _candidate_forbids_target(candidate, target)
-                for target in (*exception_paths, *requirement_targets)
-            ):
+            if any(_candidate_forbids_target(candidate, target) for target in exempt_targets):
                 continue
             if candidate not in found:
                 found.append(candidate)

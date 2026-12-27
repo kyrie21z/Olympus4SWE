@@ -80,6 +80,16 @@ dialog::backdrop {
   inline-size: min(640px, calc(100vw - 2 * var(--space-4)));
 }
 
+dialog.verification-evidence-dialog {
+  max-inline-size: min(1040px, calc(100vw - 2 * var(--space-4)));
+  inline-size: min(1040px, calc(100vw - 2 * var(--space-4)));
+}
+
+dialog.verification-evidence-dialog[open] {
+  padding: 0;
+  overflow: hidden;
+}
+
 .oracle-modal-form, .oracle-request {
   display: flex;
   flex-direction: column;

@@ -72,6 +72,12 @@ export type UpdateProfileRequest = Schemas["UpdateProfileRequest"];
 export type UpdateNyxProjectRequest = Schemas["UpdateNyxProjectRequest"];
 export type UpsertNyxLessonRequest = Schemas["UpsertNyxLessonRequest"];
 
+export type VerificationArtifactItem = Schemas["VerificationArtifactItem"];
+export type VerificationFindingSummary = Schemas["VerificationFindingSummary"];
+export type VerificationReceiptItemSummary = Schemas["VerificationReceiptItemSummary"];
+export type VerificationReceiptView = Schemas["VerificationReceiptView"];
+export type VerificationReceiptsResponse = Schemas["VerificationReceiptsResponse"];
+
 export const zeusStreamUrl = (): string => "/api/zeus/stream";
 
 async function parseResponse<T>(response: Response, fallbackError: string): Promise<T> {
@@ -477,4 +483,44 @@ export async function searchNyxContext(
 export async function listNyxOverrides(): Promise<NyxOverridesResponse> {
   const res = await fetch("/api/context/overrides", { cache: "no-store" });
   return parseResponse<NyxOverridesResponse>(res, tr("加载裁决覆盖历史失败"));
+}
+
+// ── Verification Receipts & Artifacts (Trust-1 Read-Only API) ───────────
+
+export async function listProjectVerificationReceipts(
+  projectSlug: string,
+  options?: { runId?: string | null; limit?: number },
+): Promise<VerificationReceiptsResponse> {
+  const params = new URLSearchParams();
+  if (options?.limit != null) params.set("limit", String(options.limit));
+  if (options?.runId && options.runId.trim()) params.set("run_id", options.runId.trim());
+  const qs = params.toString();
+  const base = `/api/projects/${encodeURIComponent(projectSlug)}/verification-receipts`;
+  const res = await fetch(qs ? `${base}?${qs}` : base, { cache: "no-store" });
+  return parseResponse<VerificationReceiptsResponse>(res, tr("加载验货证据包失败"));
+}
+
+export async function fetchVerificationArtifactText(artifactUrl: string): Promise<string> {
+  if (!artifactUrl.startsWith("/api/projects/")) {
+    throw new ApiError(tr("非法的验货产物地址"), 400);
+  }
+  const res = await fetch(artifactUrl, { cache: "no-store" });
+  if (!res.ok) {
+    let message = tr("读取验货日志产物失败");
+    try {
+      const body: unknown = await res.json();
+      if (
+        body &&
+        typeof body === "object" &&
+        "error" in body &&
+        typeof (body as { error?: unknown }).error === "string"
+      ) {
+        message = (body as { error: string }).error;
+      }
+    } catch {
+      // keep fallback
+    }
+    throw new ApiError(message, res.status);
+  }
+  return res.text();
 }

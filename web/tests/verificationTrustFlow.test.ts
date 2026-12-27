@@ -1,0 +1,337 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type {
+  EscalationView,
+  VerificationReceiptView,
+  ZeusDelegationView,
+} from "../src/api/zeusClient.ts";
+import type { RunProjection } from "../src/api/types.ts";
+import {
+  computeReceiptMetrics,
+  extractFirstScreenHighlights,
+  formatEvidenceBundleButtonLabel,
+  groupVerificationItemsBySource,
+  matchLatestReceiptForRunIds,
+  partitionVerificationArtifacts,
+  pickUnattachedProjectReceipts,
+  resolveHandoffExecutionViewModel,
+  resolveVerdictPresentation,
+} from "../src/lib/verificationTrustFlow.ts";
+
+function makeReceipt(
+  overrides: Partial<VerificationReceiptView> = {},
+): VerificationReceiptView {
+  return {
+    receipt_id: "rcpt-001",
+    run_id: "run-001",
+    project_slug: "demo-app",
+    round_index: 1,
+    max_rounds: 2,
+    risk_tier: "standard",
+    verdict: "pass",
+    isolation_mode: "policy_plus_integrity",
+    acceptance_total: 3,
+    acceptance_passed: 3,
+    acceptance_failed: 0,
+    acceptance_unverified: 0,
+    holdout_total: 2,
+    holdout_passed: 2,
+    holdout_failed: 0,
+    blocking_count: 0,
+    advisory_count: 0,
+    unverified_count: 0,
+    spec_sha256: "spec-sha-1234",
+    holdout_manifest_sha256: "manifest-sha-5678",
+    receipt_sha256: "receipt-sha-9999",
+    summary: "All acceptance and holdout checks passed.",
+    created_at: "2026-12-27T10:00:00Z",
+    duration_ms: 4200,
+    budget_ratio: 0.25,
+    unverified_dependencies: [],
+    items: [
+      {
+        item_id: "acc-1",
+        source: "acceptance_spec",
+        title: "Login form submits cleanly",
+        status: "passed",
+        evidence_summary: "POST /login returned 200",
+        evidence_url: "/api/projects/demo-app/verification-artifacts/receipts/run-001/artifacts/round_1/login.png",
+      },
+      {
+        item_id: "hold-1",
+        source: "holdout",
+        title: "Concurrent duplicate click guard",
+        status: "passed",
+        evidence_summary: "Second click rejected with 409",
+      },
+      {
+        item_id: "exp-1",
+        source: "exploratory",
+        title: "Dark mode contrast sweep",
+        status: "passed",
+        evidence_summary: "No contrast violations",
+      },
+    ],
+    blocking_findings: [],
+    advisory_findings: [],
+    screenshots: [
+      {
+        relpath: "receipts/run-001/artifacts/round_1/login.png",
+        filename: "login.png",
+        url: "/api/projects/demo-app/verification-artifacts/receipts/run-001/artifacts/round_1/login.png",
+        media_type: "image/png",
+        size_bytes: 2048,
+        is_image: true,
+      },
+    ],
+    artifacts: [
+      {
+        relpath: "receipts/run-001/artifacts/round_1/login.png",
+        filename: "login.png",
+        url: "/api/projects/demo-app/verification-artifacts/receipts/run-001/artifacts/round_1/login.png",
+        media_type: "image/png",
+        size_bytes: 2048,
+        is_image: true,
+      },
+      {
+        relpath: "receipts/run-001/artifacts/round_1/verifier.log",
+        filename: "verifier.log",
+        url: "/api/projects/demo-app/verification-artifacts/receipts/run-001/artifacts/round_1/verifier.log",
+        media_type: "text/plain; charset=utf-8",
+        size_bytes: 512,
+        is_image: false,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test("resolveVerdictPresentation enforces zero false-green across all verdicts", () => {
+  const cleanPass = resolveVerdictPresentation(makeReceipt({ verdict: "pass" }));
+  assert.equal(cleanPass.kind, "pass");
+  assert.equal(cleanPass.tone, "success");
+  assert.equal(cleanPass.isGreenAllowed, true);
+
+  const passWithAdvisories = resolveVerdictPresentation(
+    makeReceipt({ verdict: "pass", advisory_count: 2 }),
+  );
+  assert.equal(passWithAdvisories.kind, "pass_with_advisories");
+  assert.equal(passWithAdvisories.tone, "warning");
+  assert.equal(passWithAdvisories.isGreenAllowed, false);
+
+  const failVerdict = resolveVerdictPresentation(
+    makeReceipt({ verdict: "fail", blocking_count: 1 }),
+  );
+  assert.equal(failVerdict.kind, "fail");
+  assert.equal(failVerdict.tone, "error");
+  assert.equal(failVerdict.isGreenAllowed, false);
+
+  // Even if verdict says "pass", any blocking finding forces red fail
+  const contradictoryPass = resolveVerdictPresentation(
+    makeReceipt({ verdict: "pass", blocking_count: 1 }),
+  );
+  assert.equal(contradictoryPass.kind, "fail");
+  assert.equal(contradictoryPass.tone, "error");
+  assert.equal(contradictoryPass.isGreenAllowed, false);
+
+  const unverifiedOnly = resolveVerdictPresentation(
+    makeReceipt({
+      verdict: "unverified_only",
+      unverified_count: 2,
+      unverified_dependencies: ["stripe-sandbox"],
+    }),
+  );
+  assert.equal(unverifiedOnly.kind, "unverified_only");
+  assert.equal(unverifiedOnly.tone, "error");
+  assert.equal(unverifiedOnly.isGreenAllowed, false);
+
+  const partial = resolveVerdictPresentation(
+    makeReceipt({ verdict: "partial", unverified_count: 1 }),
+  );
+  assert.equal(partial.kind, "partial");
+  assert.equal(partial.tone, "warning");
+  assert.equal(partial.isGreenAllowed, false);
+});
+
+test("extractFirstScreenHighlights exposes blocking findings and unverified dependencies", () => {
+  const receipt = makeReceipt({
+    verdict: "fail",
+    blocking_count: 1,
+    unverified_count: 1,
+    unverified_dependencies: ["postgres-live"],
+    blocking_findings: [
+      {
+        finding_id: "f-1",
+        severity: "blocking",
+        title: "Checkout returns HTTP 500 on empty cart",
+        description: "Submitting checkout with 0 items throws uncaught TypeError.",
+        repro_steps: ["Open /checkout", "Click Pay"],
+        remediation_hint: "Guard empty cart before tax calc.",
+      },
+    ],
+    items: [
+      {
+        item_id: "acc-u1",
+        source: "acceptance_spec",
+        title: "External payment webhook verified",
+        status: "unverified",
+        external_dep_name: "stripe-sandbox",
+        unverified_reason: "STRIPE_WEBHOOK_SECRET not configured in sandbox",
+      },
+    ],
+  });
+
+  const highlights = extractFirstScreenHighlights(receipt);
+  assert.equal(highlights.length, 3);
+  assert.equal(highlights[0]?.kind, "blocking");
+  assert.match(highlights[0]?.title ?? "", /Checkout returns HTTP 500/);
+  assert.equal(highlights[1]?.kind, "unverified");
+  assert.equal(highlights[1]?.externalDepName, "stripe-sandbox");
+  assert.match(highlights[1]?.reason ?? "", /STRIPE_WEBHOOK_SECRET/);
+  assert.equal(highlights[2]?.externalDepName, "postgres-live");
+});
+
+test("computeReceiptMetrics, partitionVerificationArtifacts, and button label deduplicate artifacts", () => {
+  const receipt = makeReceipt();
+  const { screenshots, textArtifacts } = partitionVerificationArtifacts(receipt);
+  assert.equal(screenshots.length, 1);
+  assert.equal(textArtifacts.length, 1);
+
+  const metrics = computeReceiptMetrics(receipt);
+  assert.equal(metrics.acceptancePassed, 3);
+  assert.equal(metrics.acceptanceTotal, 3);
+  assert.equal(metrics.holdoutPassed, 2);
+  assert.equal(metrics.holdoutTotal, 2);
+  assert.equal(metrics.screenshotCount, 1);
+  assert.equal(metrics.logArtifactCount, 1);
+
+  const label = formatEvidenceBundleButtonLabel(receipt);
+  assert.match(label, /3 条验货项/);
+  assert.match(label, /1 张截图/);
+});
+
+test("groupVerificationItemsBySource preserves acceptance_spec -> holdout -> exploratory order", () => {
+  const receipt = makeReceipt();
+  const groups = groupVerificationItemsBySource(receipt.items ?? []);
+  assert.deepEqual(
+    groups.map((g) => g.source),
+    ["acceptance_spec", "holdout", "exploratory"],
+  );
+  assert.equal(groups[0]?.passedCount, 1);
+});
+
+test("resolveHandoffExecutionViewModel tracks executing workers, verifying, and repairing phases", () => {
+  const delegation: ZeusDelegationView = {
+    delegation_id: "del-1",
+    zeus_thread_id: "th-1",
+    project_slug: "demo-app",
+    kind: "project_hermes",
+    objective: "Ship checkout",
+    status: "running",
+    dispatched_run_ids: ["run-001"],
+    summary: "已冻结验货单，Hermes 正在编排实现",
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:01:00Z",
+  };
+  const escalation: EscalationView = {
+    escalation_id: "esc-1",
+    delegation_id: "del-1",
+    zeus_thread_id: "th-1",
+    run_id: "run-001",
+    project_slug: "demo-app",
+    scope: "user_inbox",
+    category: "spec_ruling",
+    status: "user_resolved",
+    question_summary: "Confirm spec",
+    ruling_payload: { post_approve_action: "handoff_hermes" },
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:00:30Z",
+  };
+
+  const baseProjection = {
+    run_id: "run-001",
+    status: "running",
+    stage_pipeline: [],
+    hermes_workers: [
+      {
+        worker_id: "w-1",
+        role: "frontend",
+        title: "Checkout UI",
+        status: "running",
+        step_count: 4,
+        last_action: "Editing CartView.tsx",
+        started_at: "2026-12-27T10:00:10Z",
+        updated_at: "2026-12-27T10:00:40Z",
+      },
+      {
+        worker_id: "w-2",
+        role: "backend",
+        title: "Payment API",
+        status: "completed",
+        step_count: 6,
+        summary: "Added idempotency key check",
+        started_at: "2026-12-27T10:00:05Z",
+        finished_at: "2026-12-27T10:00:35Z",
+      },
+    ],
+  } as unknown as RunProjection;
+
+  const execVm = resolveHandoffExecutionViewModel({
+    delegation,
+    escalation,
+    projection: baseProjection,
+    nowMs: Date.parse("2026-12-27T10:01:10Z"),
+  });
+  assert.equal(execVm.isHermesFlow, true);
+  assert.equal(execVm.phase, "executing");
+  assert.equal(execVm.totalWorkers, 2);
+  assert.equal(execVm.runningWorkers, 1);
+  assert.equal(execVm.completedWorkers, 1);
+  assert.match(execVm.subcopy, /独立验货员真跑验收并出具证据包/);
+
+  const verifyVm = resolveHandoffExecutionViewModel({
+    delegation,
+    escalation,
+    projection: {
+      ...baseProjection,
+      post_dag: { status: "verifying", total_rounds: 1, rounds: [] },
+    } as unknown as RunProjection,
+  });
+  assert.equal(verifyVm.phase, "verifying");
+  assert.match(verifyVm.headline, /独立验货员实机验货中/);
+
+  const repairVm = resolveHandoffExecutionViewModel({
+    delegation,
+    escalation,
+    projection: {
+      ...baseProjection,
+      post_dag: {
+        status: "repairing",
+        total_rounds: 2,
+        rounds: [
+          { sequence: 1, reported_round: 0, event_seq: 1, created_at: "2026-12-27T10:01:00Z", phase: "recheck", outcome: "failed", summary: "" },
+          { sequence: 2, reported_round: 1, event_seq: 2, created_at: "2026-12-27T10:01:10Z", phase: "repair", outcome: "completed", summary: "" },
+        ],
+      },
+    } as unknown as RunProjection,
+  });
+  assert.equal(repairVm.phase, "repairing");
+  assert.match(repairVm.headline, /第 1\/2 轮定向修复/);
+});
+
+test("matchLatestReceiptForRunIds and pickUnattachedProjectReceipts deduplicate receipts cleanly", () => {
+  const r1 = makeReceipt({ receipt_id: "rcpt-2", run_id: "run-001", round_index: 2 });
+  const r2 = makeReceipt({ receipt_id: "rcpt-1", run_id: "run-001", round_index: 1 });
+  const r3 = makeReceipt({ receipt_id: "rcpt-3", run_id: "run-002", round_index: 1 });
+  const list = [r1, r2, r3];
+
+  const matched = matchLatestReceiptForRunIds(list, ["run-001"]);
+  assert.equal(matched?.receipt_id, "rcpt-2");
+
+  const unattached = pickUnattachedProjectReceipts(list, new Set(["rcpt-2"]));
+  assert.deepEqual(
+    unattached.map((r) => r.receipt_id),
+    ["rcpt-3"],
+  );
+});

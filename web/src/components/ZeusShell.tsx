@@ -70,6 +70,7 @@ import {
   steerZeusThread,
   uploadZeusAttachment,
   type EscalationView,
+  type VerificationReceiptView,
   type ZeusAttachmentRef,
   type ZeusAttachmentView,
   type ZeusDelegationView,
@@ -132,6 +133,12 @@ import {
 import { downloadChapterMarkdown } from "../lib/exportTranscript";
 import type { View } from "../lib/labels";
 import { extractToolName } from "../lib/toolCallFormat";
+import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
+import {
+  matchLatestReceiptForRunIds,
+  pickUnattachedProjectReceipts,
+  resolveHandoffExecutionViewModel,
+} from "../lib/verificationTrustFlow";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
@@ -143,6 +150,9 @@ import {
   isDelegationActivelyRunning,
 } from "./EscalationLiveProgressStrip";
 import { EscalationRulingCard } from "./EscalationRulingCard";
+import { VerificationEvidenceModal } from "./VerificationEvidenceModal";
+import { VerificationReceiptCard } from "./VerificationReceiptCard";
+import { ZeusHandoffExecutionCard } from "./ZeusHandoffExecutionCard";
 import { InlineCodeText } from "./InlineCodeText";
 import { ProjectSidebarSection } from "./ProjectSidebarSection";
 import { MarkdownContent } from "./MarkdownContent";
@@ -421,6 +431,8 @@ export function ZeusShell({
   const prefs = usePreferences();
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [activeEvidenceReceipt, setActiveEvidenceReceipt] =
+    useState<VerificationReceiptView | null>(null);
 
   const [snapshot, setSnapshot] = useState<ZeusStreamSnapshot | null>(null);
   const [chaptersById, setChaptersById] = useState<Record<string, ZeusThreadDetailResponse>>({});
@@ -909,6 +921,14 @@ export function ZeusShell({
     }
     return false;
   }, [chaptersById, visibleChapterIds]);
+
+  const trustFlow = useZeusTrustFlow({
+    enabled: activeMode === "zeus",
+    chaptersById,
+    visibleChapterIds,
+    activeProjectSlug: projectRailSlug,
+    hasActivelyRunningDelegation,
+  });
 
   useEffect(() => {
     if (activeMode !== "zeus" || !hasActivelyRunningDelegation || visibleChapterIds.length === 0) {
@@ -2177,6 +2197,7 @@ export function ZeusShell({
     }
     void loadChapters(visibleChapterIds, targetThreadId);
     void refreshPendingEscalations();
+    trustFlow.refresh();
   }
 
   function handleDiscussEscalationInChat(escalation: EscalationView) {
@@ -3843,11 +3864,42 @@ export function ZeusShell({
                   </div>
                 )}
 
-                {renderedChapters.map(({ chapter, items }, chapterIdx) => {
+                {(() => {
+                  const renderedReceiptIds = new Set<string>();
+                  return renderedChapters.map(({ chapter, items }, chapterIdx) => {
                   const displayTitle = chapterDisplayTitle(chapter, t("对话片段"));
                   const showDivider =
                     renderedChapters.length > 1 ||
                     chapter.thread.title.trim().toLowerCase() !== "zeus";
+                  const escalationOwnsHandoffCard = new Set<string>();
+                  const chapterProjectSlugSet = new Set<string>();
+                  for (const del of chapter.delegations ?? []) {
+                    if (del.project_slug) chapterProjectSlugSet.add(del.project_slug);
+                  }
+                  for (const esc of chapter.escalations ?? []) {
+                    if (esc.project_slug) chapterProjectSlugSet.add(esc.project_slug);
+                    if (
+                      esc.delegation_id &&
+                      (esc.status === "user_resolved" || esc.status === "applied")
+                    ) {
+                      const linked = (chapter.delegations ?? []).find(
+                        (d) => d.delegation_id === esc.delegation_id,
+                      );
+                      const hasNewerPending = (chapter.escalations ?? []).some(
+                        (other) =>
+                          other.delegation_id === esc.delegation_id &&
+                          other.escalation_id !== esc.escalation_id &&
+                          other.status === "awaiting_user",
+                      );
+                      if (isDelegationActivelyRunning(linked) && !hasNewerPending) {
+                        escalationOwnsHandoffCard.add(esc.delegation_id);
+                      }
+                    }
+                  }
+                  for (const msg of chapter.messages ?? []) {
+                    if (msg.project_slug) chapterProjectSlugSet.add(msg.project_slug);
+                  }
+                  const chapterProjectSlugs = [...chapterProjectSlugSet];
                   return (
                     <section
                       key={chapter.thread.thread_id}
@@ -4213,10 +4265,36 @@ export function ZeusShell({
                             (pendingDecisionCount > 0 || progress.active_phase === "ready")
                               ? t("查看验货单")
                               : t("查看辩论");
+                          const primaryProjection = primaryRunId
+                            ? trustFlow.projectionsByRunId[primaryRunId] ?? null
+                            : null;
+                          const delProjectReceipts = del.project_slug
+                            ? trustFlow.receiptsByProject[del.project_slug] ?? []
+                            : [];
+                          const matchedReceipt = matchLatestReceiptForRunIds(
+                            delProjectReceipts,
+                            del.dispatched_run_ids ?? [],
+                          );
+                          if (matchedReceipt) {
+                            renderedReceiptIds.add(matchedReceipt.receipt_id);
+                          }
+                          const delHandoffVm = resolveHandoffExecutionViewModel({
+                            delegation: del,
+                            projection: primaryProjection,
+                            latestReceipt: matchedReceipt,
+                            t,
+                          });
+                          const showDelegationHandoffCard =
+                            !escalationOwnsHandoffCard.has(del.delegation_id) &&
+                            isDelegationActivelyRunning(del) &&
+                            delHandoffVm.isHermesFlow;
                           return (
                             <div
                               key={del.delegation_id}
-                              className="zeus-delegation-capsule ml-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 shadow-2xs"
+                              className="ml-6 flex flex-col gap-2"
+                            >
+                            <div
+                              className="zeus-delegation-capsule flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 shadow-2xs"
                               data-delegation-id={del.delegation_id}
                               data-status={del.status}
                             >
@@ -4381,6 +4459,20 @@ export function ZeusShell({
                                 </div>
                               )}
                             </div>
+                            {showDelegationHandoffCard && (
+                              <ZeusHandoffExecutionCard
+                                delegation={del}
+                                projection={primaryProjection}
+                                latestReceipt={matchedReceipt}
+                              />
+                            )}
+                            {matchedReceipt && (
+                              <VerificationReceiptCard
+                                receipt={matchedReceipt}
+                                onOpenEvidenceBundle={setActiveEvidenceReceipt}
+                              />
+                            )}
+                            </div>
                           );
                         }
 
@@ -4489,6 +4581,39 @@ export function ZeusShell({
                           isDelegationActivelyRunning(linkedDelegation) &&
                           !delegationHasNewerPending;
 
+                        const escRunId =
+                          item.data.run_id ||
+                          linkedDelegation?.dispatched_run_ids?.[0] ||
+                          null;
+                        const escProjection = escRunId
+                          ? trustFlow.projectionsByRunId[escRunId] ?? null
+                          : null;
+                        const escProjectSlug =
+                          item.data.project_slug ||
+                          linkedDelegation?.project_slug ||
+                          null;
+                        const escProjectReceipts = escProjectSlug
+                          ? trustFlow.receiptsByProject[escProjectSlug] ?? []
+                          : [];
+                        const escMatchedReceipt = escRunId
+                          ? matchLatestReceiptForRunIds(escProjectReceipts, [escRunId])
+                          : null;
+                        const escHandoffVm = resolveHandoffExecutionViewModel({
+                          delegation: linkedDelegation,
+                          escalation: item.data,
+                          projection: escProjection,
+                          latestReceipt: escMatchedReceipt,
+                          t,
+                        });
+                        const showEscReceiptInline =
+                          (item.data.status === "user_resolved" ||
+                            item.data.status === "applied") &&
+                          escMatchedReceipt !== null &&
+                          !renderedReceiptIds.has(escMatchedReceipt.receipt_id);
+                        if (showEscReceiptInline && escMatchedReceipt) {
+                          renderedReceiptIds.add(escMatchedReceipt.receipt_id);
+                        }
+
                         return (
                           <div
                             key={item.data.escalation_id}
@@ -4502,18 +4627,60 @@ export function ZeusShell({
                               onOpenNyxDoc={handleOpenNyxRef}
                               onDiscussInChat={handleDiscussEscalationInChat}
                             />
-                            {showLiveProgressStrip && (
-                              <EscalationLiveProgressStrip
-                                delegation={linkedDelegation}
-                                escalation={item.data}
+                            {showLiveProgressStrip &&
+                              (escHandoffVm.isHermesFlow ? (
+                                <ZeusHandoffExecutionCard
+                                  delegation={linkedDelegation}
+                                  escalation={item.data}
+                                  projection={escProjection}
+                                  latestReceipt={escMatchedReceipt}
+                                />
+                              ) : (
+                                <EscalationLiveProgressStrip
+                                  delegation={linkedDelegation}
+                                  escalation={item.data}
+                                />
+                              ))}
+                            {showEscReceiptInline && escMatchedReceipt && (
+                              <VerificationReceiptCard
+                                receipt={escMatchedReceipt}
+                                onOpenEvidenceBundle={setActiveEvidenceReceipt}
                               />
                             )}
                           </div>
                         );
                       })}
+
+                      {(() => {
+                        const chapterUnattached: VerificationReceiptView[] = [];
+                        for (const slug of chapterProjectSlugs) {
+                          const list = trustFlow.receiptsByProject[slug] ?? [];
+                          for (const r of pickUnattachedProjectReceipts(
+                            list,
+                            renderedReceiptIds,
+                            2,
+                          )) {
+                            renderedReceiptIds.add(r.receipt_id);
+                            chapterUnattached.push(r);
+                          }
+                        }
+                        if (chapterUnattached.length === 0) return null;
+                        return (
+                          <div className="ml-0 flex flex-col gap-2.5 sm:ml-6">
+                            {chapterUnattached.map((receipt) => (
+                              <VerificationReceiptCard
+                                key={receipt.receipt_id}
+                                receipt={receipt}
+                                onOpenEvidenceBundle={setActiveEvidenceReceipt}
+                              />
+                            ))}
+                          </div>
+                        );
+                      })()}
                     </section>
                   );
-                })}
+                });
+                })()}
 
                 {isTurnRunning && (
                   <div
@@ -4968,6 +5135,11 @@ export function ZeusShell({
         open={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}
         onOpenSettings={() => onNavigate({ kind: "settings" })}
+      />
+
+      <VerificationEvidenceModal
+        receipt={activeEvidenceReceipt}
+        onClose={() => setActiveEvidenceReceipt(null)}
       />
     </div>
   );

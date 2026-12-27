@@ -9,6 +9,7 @@
     "dev": "vite",
     "generate:api": "openapi-typescript ../src/olympus/web/openapi.json -o src/api/schema.d.ts",
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {

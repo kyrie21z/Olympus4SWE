@@ -50,3 +50,94 @@ export function looksLikeCopyableFilePath(raw: string): boolean {
   if (trimmed.startsWith("/") && !trimmed.slice(1).includes("/")) return false;
   return KNOWN_PATH_EXT_RE.test(trimmed) || KNOWN_ROOT_DIR_RE.test(trimmed);
 }
+
+export const ALLOWED_ATTACHMENT_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+
+const ALLOWED_ATTACHMENT_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
+
+export interface ClipboardItemLike {
+  readonly kind: string;
+  readonly type: string;
+  getAsFile(): File | null;
+}
+
+export interface ClipboardDataLike {
+  readonly items?: ArrayLike<ClipboardItemLike> | null;
+  readonly files?: ArrayLike<File> | null;
+}
+
+export interface ExtractedClipboardImages {
+  files: File[];
+  hadUnsupportedImage: boolean;
+  readFailed: boolean;
+}
+
+export function isSupportedImageFile(file: File): boolean {
+  const mime = (file.type || "").toLowerCase();
+  if (mime === "image/svg+xml" || /\.svg$/i.test(file.name || "")) {
+    return false;
+  }
+  if (ALLOWED_ATTACHMENT_MIMES.has(mime)) {
+    return true;
+  }
+  if (!mime && ALLOWED_ATTACHMENT_EXT_RE.test(file.name || "")) {
+    return true;
+  }
+  return false;
+}
+
+export function extractClipboardImageFiles(
+  data: ClipboardDataLike | null | undefined,
+): ExtractedClipboardImages {
+  if (!data) {
+    return { files: [], hadUnsupportedImage: false, readFailed: false };
+  }
+  const seen = new Set<string>();
+  const files: File[] = [];
+  let hadUnsupportedImage = false;
+  let readFailed = false;
+  let hasFileItemInItems = false;
+
+  const considerFile = (file: File | null, fallbackMime = "") => {
+    if (!file) {
+      if (fallbackMime.startsWith("image/")) {
+        readFailed = true;
+      }
+      return;
+    }
+    const key = `${file.name}:${file.size}:${file.type}:${file.lastModified}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const mime = (file.type || fallbackMime || "").toLowerCase();
+    if (isSupportedImageFile(file)) {
+      files.push(file);
+    } else if (mime.startsWith("image/") || /\.svg$/i.test(file.name || "")) {
+      hadUnsupportedImage = true;
+    }
+  };
+
+  if (data.items && data.items.length > 0) {
+    for (let i = 0; i < data.items.length; i += 1) {
+      const item = data.items[i];
+      if (item.kind !== "file") continue;
+      hasFileItemInItems = true;
+      considerFile(item.getAsFile(), item.type);
+    }
+  }
+
+  // Chromium/Electron populates both clipboardData.items and clipboardData.files for the
+  // same screenshot, often with different lastModified timestamps or generated names.
+  // Only fall back to data.files when data.items is absent or has no file entries.
+  if (!hasFileItemInItems && data.files && data.files.length > 0) {
+    for (let i = 0; i < data.files.length; i += 1) {
+      considerFile(data.files[i]);
+    }
+  }
+
+  return { files, hadUnsupportedImage, readFailed };
+}

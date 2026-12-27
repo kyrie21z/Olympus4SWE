@@ -66,7 +66,11 @@ import {
   type ZeusTurnStatus,
 } from "../api/zeusClient";
 import { LocaleToggle, useT } from "../i18n";
-import { copyTextToClipboard } from "../lib/clipboard";
+import {
+  copyTextToClipboard,
+  extractClipboardImageFiles,
+  isSupportedImageFile,
+} from "../lib/clipboard";
 import { cn } from "../lib/cn";
 import {
   clearComposerDraft,
@@ -252,27 +256,6 @@ type LightboxAttachment = {
 
 const MAX_COMPOSER_ATTACHMENTS = 6;
 const MAX_COMPOSER_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-const ALLOWED_ATTACHMENT_MIMES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-]);
-const ALLOWED_ATTACHMENT_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
-
-function isSupportedImageFile(file: File): boolean {
-  const mime = (file.type || "").toLowerCase();
-  if (mime === "image/svg+xml" || /\.svg$/i.test(file.name || "")) {
-    return false;
-  }
-  if (ALLOWED_ATTACHMENT_MIMES.has(mime)) {
-    return true;
-  }
-  if (!mime && ALLOWED_ATTACHMENT_EXT_RE.test(file.name || "")) {
-    return true;
-  }
-  return false;
-}
 
 function formatAttachmentBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
@@ -283,52 +266,6 @@ function formatAttachmentBytes(bytes?: number): string {
 
 function makeLocalAttachmentId(): string {
   return `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function extractClipboardImageFiles(data: DataTransfer | null): {
-  files: File[];
-  hadUnsupportedImage: boolean;
-  readFailed: boolean;
-} {
-  if (!data) {
-    return { files: [], hadUnsupportedImage: false, readFailed: false };
-  }
-  const seen = new Set<string>();
-  const files: File[] = [];
-  let hadUnsupportedImage = false;
-  let readFailed = false;
-
-  const considerFile = (file: File | null, fallbackMime = "") => {
-    if (!file) {
-      if (fallbackMime.startsWith("image/")) {
-        readFailed = true;
-      }
-      return;
-    }
-    const key = `${file.name}:${file.size}:${file.type}:${file.lastModified}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    const mime = (file.type || fallbackMime || "").toLowerCase();
-    if (isSupportedImageFile(file)) {
-      files.push(file);
-    } else if (mime.startsWith("image/") || /\.svg$/i.test(file.name || "")) {
-      hadUnsupportedImage = true;
-    }
-  };
-
-  if (data.items && data.items.length > 0) {
-    for (let i = 0; i < data.items.length; i += 1) {
-      const item = data.items[i];
-      if (item.kind !== "file") continue;
-      considerFile(item.getAsFile(), item.type);
-    }
-  }
-  if (data.files && data.files.length > 0) {
-    for (let i = 0; i < data.files.length; i += 1) {
-      considerFile(data.files[i]);
-    }
-  }
-  return { files, hadUnsupportedImage, readFailed };
 }
 
 function nyxProvenanceForMessage(msg: ZeusMessageView): "recall" | "update" | null {

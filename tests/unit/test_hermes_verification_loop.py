@@ -1328,3 +1328,346 @@ def test_verifier_workspace_integrity_guard_restores_clean_and_flags_dirty_mutat
         assert "app.py" in dirty_findings[0]["description"]
     finally:
         orch.shutdown()
+
+
+def test_verifier_workspace_guard_cleans_untracked_and_staged_new_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 regression: untracked files and newly git-added files created by verifier are unlinked."""
+    home = tmp_path / "olympus-home"
+    monkeypatch.setenv("OLYMPUS_HOME", str(home))
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init src"], cwd=repo, check=True, capture_output=True)
+
+    store = RunStore(tmp_path / "state.db")
+    action = {"kind": "untracked"}
+    criteria_ids: list[str] = []
+
+    def _pass_payload(artifacts_dir: Path) -> str:
+        shot = artifacts_dir / "shot.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return json.dumps(
+            {
+                "summary": "All checks passed.",
+                "items": [
+                    {
+                        "source": "acceptance_spec",
+                        "item_id": cid,
+                        "title": f"Check {cid}",
+                        "status": "passed",
+                        "evidence_ref": str(shot.resolve()),
+                        "observed": "ok",
+                    }
+                    for cid in criteria_ids
+                ],
+                "findings": [],
+                "artifact_paths": [str(shot)],
+                "unverified_dependencies": [],
+            }
+        )
+
+    def _builder_handler(req: DriverTurnRequest) -> TurnOutcome:
+        (req.workspace_path / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content="builder done",
+            steps_taken=1,
+            driver_name="builder_ext",
+        )
+
+    def _verifier_handler(req: DriverTurnRequest) -> TurnOutcome:
+        artifacts_dir = Path(req.write_scope[0])
+        if action["kind"] == "untracked":
+            # Create untracked files both outside and inside builder write_scope
+            (req.workspace_path / "docs").mkdir(exist_ok=True)
+            (req.workspace_path / "docs" / "rogue_untracked.txt").write_text(
+                "rogue", encoding="utf-8"
+            )
+            (req.workspace_path / "src" / "verifier_probe.py").write_text(
+                "probe", encoding="utf-8"
+            )
+        elif action["kind"] == "staged_new":
+            staged_file = req.workspace_path / "src" / "staged_new.py"
+            staged_file.write_text("staged", encoding="utf-8")
+            subprocess.run(
+                ["git", "add", "src/staged_new.py"],
+                cwd=req.workspace_path,
+                check=True,
+                capture_output=True,
+            )
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content=_pass_payload(artifacts_dir),
+            steps_taken=1,
+            driver_name="verifier_ext",
+        )
+
+    verifier_driver = _RecordingDriver("verifier_ext", _verifier_handler)
+    builder_driver = _RecordingDriver("builder_ext", _builder_handler)
+    registry = DriverRegistry(
+        factories={
+            "builder_ext": lambda: builder_driver,
+            "verifier_ext": lambda: verifier_driver,
+        }
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        driver_registry=registry,
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="builder_ext",
+            worker_driver="builder_ext",
+            reviewer_driver="verifier_ext",
+        ),
+        config=WorkerOrchestratorConfig(enable_holdout_isolation=True),
+        project_slug="verifier-untracked-guard",
+    )
+    try:
+        tid = "thr-untracked-guard"
+        frozen = orch.prepare_acceptance_spec(
+            tid,
+            task_summary="Verify untracked & staged cleanup",
+            risk_tier="light",
+            custom_criteria=[
+                {
+                    "criterion_id": "crit-1",
+                    "title": "App updated",
+                    "description": "VALUE == 2",
+                }
+            ],
+            freeze=True,
+            frozen_by="user",
+        )
+        criteria_ids.extend(c["criterion_id"] for c in frozen["acceptance_spec"]["criteria"])
+        worker = orch.spawn_worker(
+            WorkerSpec(
+                title="Update src/app.py",
+                prompt="update",
+                worker_role="builder",
+                write_scope=["src/**"],
+            ),
+            thread_id=tid,
+        )
+        orch.check_workers(thread_id=tid, wait=True, wait_for="all", wait_timeout_s=5.0)
+        ws = Path(worker.worktree_path or "")
+
+        # 1. Untracked files inside and outside write_scope -> both deleted + blocking finding.
+        action["kind"] = "untracked"
+        r1 = orch.run_independent_verification(tid, worker_id=worker.worker_id)
+        assert r1["verdict"] == "fail"
+        assert not (ws / "docs" / "rogue_untracked.txt").exists()
+        assert not (ws / "docs").exists()
+        assert not (ws / "src" / "verifier_probe.py").exists()
+        assert any(
+            f["severity"] == "blocking" and "verifier_workspace_mutation" in f["title"]
+            for f in r1["receipt"]["findings"]
+        )
+
+        # 2. Newly created + git add'd file (A ) -> unstaged AND deleted from disk.
+        action["kind"] = "staged_new"
+        r2 = orch.run_independent_verification(tid, worker_id=worker.worker_id)
+        assert r2["verdict"] == "fail"
+        assert not (ws / "src" / "staged_new.py").exists()
+        git_st = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "staged_new.py" not in git_st
+        assert "rogue_untracked.txt" not in git_st
+        assert "verifier_probe.py" not in git_st
+
+        # 3. Clean verification passes and promotion succeeds without any verifier leftovers.
+        orch.unlock_extra_verification_round(tid, extra_rounds=1)
+        action["kind"] = "clean"
+        r3 = orch.run_independent_verification(tid, worker_id=worker.worker_id)
+        assert r3["verdict"] == "pass"
+        promo = orch.promote_worker_changes(worker.worker_id)
+        assert promo.promoted is True
+        assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+        assert not (repo / "src" / "verifier_probe.py").exists()
+        assert not (repo / "src" / "staged_new.py").exists()
+        assert not (repo / "docs" / "rogue_untracked.txt").exists()
+    finally:
+        orch.shutdown()
+
+
+def test_verifier_workspace_guard_supports_unborn_head_and_non_git_repos(
+    tmp_path: Path,
+) -> None:
+    """P0 regression: unborn-HEAD git repos and non-git dirs still detect & clean mutations."""
+    from olympus.session.worker_orchestrator import (
+        _check_and_restore_verifier_workspace_mutations,
+        _snapshot_verifier_workspace,
+    )
+
+    # Case A: Non-git directory
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    (non_git / "main.py").write_text("x = 1\n", encoding="utf-8")
+    pre_plain = _snapshot_verifier_workspace(non_git)
+    assert pre_plain is not None and pre_plain.mode == "fs"
+    (non_git / "nested").mkdir()
+    (non_git / "nested" / "probe.txt").write_text("junk", encoding="utf-8")
+    (non_git / "main.py").write_text("x = 2\n", encoding="utf-8")
+    post_plain = _snapshot_verifier_workspace(non_git)
+    assert post_plain is not None
+    finding_plain = _check_and_restore_verifier_workspace_mutations(
+        non_git, pre_snapshot=pre_plain, post_snapshot=post_plain
+    )
+    assert finding_plain is not None
+    assert finding_plain.severity == "blocking"
+    assert "nested/probe.txt" in finding_plain.description
+    assert "main.py" in finding_plain.description
+    assert not (non_git / "nested" / "probe.txt").exists()
+    assert not (non_git / "nested").exists()
+
+    # Case B: Unborn-HEAD git repo (git init without any commit)
+    unborn = tmp_path / "unborn_repo"
+    unborn.mkdir()
+    subprocess.run(["git", "init"], cwd=unborn, check=True, capture_output=True)
+    (unborn / "app.js").write_text("console.log(1);\n", encoding="utf-8")
+    pre_unborn = _snapshot_verifier_workspace(unborn)
+    assert pre_unborn is not None and pre_unborn.mode == "fs"
+    (unborn / "extra.js").write_text("probe();\n", encoding="utf-8")
+    subprocess.run(["git", "add", "extra.js"], cwd=unborn, check=True, capture_output=True)
+    (unborn / "app.js").write_text("console.log(2);\n", encoding="utf-8")
+    post_unborn = _snapshot_verifier_workspace(unborn)
+    assert post_unborn is not None
+    finding_unborn = _check_and_restore_verifier_workspace_mutations(
+        unborn, pre_snapshot=pre_unborn, post_snapshot=post_unborn
+    )
+    assert finding_unborn is not None
+    assert finding_unborn.severity == "blocking"
+    assert "extra.js" in finding_unborn.description
+    assert "app.js" in finding_unborn.description
+    assert not (unborn / "extra.js").exists()
+
+
+def test_workspace_scoped_verifier_drivers_stage_and_harvest_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: workspace-scoped drivers stage artifacts inside workspace and harvest."""
+    from olympus.harness.claude_code import ClaudeCodeDriver, _Turn
+    from olympus.harness.opencode import _build_agent_permissions
+
+    home = tmp_path / "olympus-home"
+    monkeypatch.setenv("OLYMPUS_HOME", str(home))
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    store = RunStore(tmp_path / "state.db")
+    captured_requests: list[DriverTurnRequest] = []
+    criteria_ids: list[str] = []
+
+    def _claude_like_verifier(req: DriverTurnRequest) -> TurnOutcome:
+        captured_requests.append(req)
+        assert req.read_only is False
+        assert req.strict_scope is True
+        assert len(req.write_scope) == 1
+        staging_rel = req.write_scope[0]
+        assert not Path(staging_rel).is_absolute()
+        assert staging_rel.startswith(".olympus/verifier_artifacts/")
+
+        # Verify real ClaudeCodeDriver._authorize_write permits staging_rel and blocks repo source.
+        claude_stub = object.__new__(ClaudeCodeDriver)
+        claude_stub.store = None
+        claude_stub.run_id = None
+        turn_guard = _Turn(claude_stub, req, None)
+        shot_path = req.workspace_path / staging_rel / "evidence.png"
+        ok_stage, reason_stage = turn_guard._authorize_write("Write", {"file_path": str(shot_path)})
+        assert ok_stage is True, reason_stage
+        ok_repo, _ = turn_guard._authorize_write(
+            "Write", {"file_path": str(req.workspace_path / "app.py")}
+        )
+        assert ok_repo is False
+
+        # Verify OpenCodeDriver._build_agent_permissions permits staging_rel cleanly.
+        oc_perms = _build_agent_permissions(req)
+        assert oc_perms["external_directory"] == "deny"
+        assert oc_perms["write"]["*"] == "deny"
+        assert any(
+            k.startswith(staging_rel) and v == "allow" for k, v in oc_perms["write"].items()
+        )
+
+        # Write real evidence file inside staging_dir and reference staging path in JSON receipt.
+        shot_path.parent.mkdir(parents=True, exist_ok=True)
+        shot_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        payload = {
+            "summary": "Verified via workspace-scoped driver.",
+            "items": [
+                {
+                    "source": "acceptance_spec",
+                    "item_id": cid,
+                    "title": f"Check {cid}",
+                    "status": "passed",
+                    "evidence_ref": str(shot_path.resolve()),
+                    "observed": "ok",
+                }
+                for cid in criteria_ids
+            ],
+            "findings": [],
+            "artifact_paths": [str(shot_path.resolve())],
+            "unverified_dependencies": [],
+        }
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content=json.dumps(payload),
+            steps_taken=1,
+            driver_name="claude_code",
+        )
+
+    verifier_driver = _RecordingDriver("claude_code", _claude_like_verifier)
+    registry = DriverRegistry(factories={"claude_code": lambda: verifier_driver})
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        driver_registry=registry,
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="claude_code",
+            worker_driver="claude_code",
+            reviewer_driver="claude_code",
+        ),
+        config=WorkerOrchestratorConfig(enable_holdout_isolation=True),
+        project_slug="verifier-staged-demo",
+    )
+    try:
+        tid = "thr-staged-demo"
+        frozen = orch.prepare_acceptance_spec(
+            tid,
+            task_summary="Verify claude_code staged artifacts",
+            risk_tier="light",
+            custom_criteria=[
+                {
+                    "criterion_id": "crit-1",
+                    "title": "App boots",
+                    "description": "Server responds 200",
+                }
+            ],
+            freeze=True,
+            frozen_by="user",
+        )
+        criteria_ids.extend(c["criterion_id"] for c in frozen["acceptance_spec"]["criteria"])
+        res = orch.run_independent_verification(tid)
+        assert res["verdict"] == "pass", res["receipt"]
+        assert len(captured_requests) == 1
+        # Staging dir must be cleaned up while canonical artifacts_dir holds the harvested file.
+        assert not (repo / ".olympus" / "verifier_artifacts").exists()
+        artifact_paths = res["receipt"]["artifact_paths"]
+        assert any(
+            Path(p).name == "evidence.png" and Path(p).is_file() and str(home) in p
+            for p in artifact_paths
+        )
+    finally:
+        orch.shutdown()

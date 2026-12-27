@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -18,7 +19,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from olympus.core.contracts import (
@@ -95,6 +96,7 @@ from olympus.harness.verification_runner import (
 from olympus.harness.worktree import (
     SandboxBaseline,
     SandboxHandle,
+    _workspace_fingerprints,
     capture_sandbox_diff,
     collect_sandbox_changes,
     create_sandbox,
@@ -108,9 +110,12 @@ from olympus.harness.worktree import (
 )
 from olympus.providers.base import LLMProvider
 from olympus.session.skills import load_skill_ref_contents
-from olympus.tools.aci import WorkspacePolicy
+from olympus.tools.aci import IGNORED_DIR_NAMES, WorkspacePolicy
 
 ORCHESTRATION_DEPTH_ENV = "OLYMPUS_ORCHESTRATION_DEPTH"
+_WORKSPACE_SCOPED_VERIFIER_DRIVERS: frozenset[str] = frozenset(
+    {"claude_code", "opencode", "codex"}
+)
 _TERMINAL_STATUSES: frozenset[WorkerStatus] = frozenset(
     {"completed", "failed", "cancelled", "timed_out"}
 )
@@ -2182,6 +2187,16 @@ class WorkerOrchestrator:
             },
         )
 
+        use_staged_artifacts = verifier_driver.name in _WORKSPACE_SCOPED_VERIFIER_DRIVERS
+        staging_rel = f".olympus/verifier_artifacts/{run_id}_round_{next_round}"
+        staging_dir: Path | None = (
+            (target_ws / staging_rel).resolve() if use_staged_artifacts else None
+        )
+        turn_artifacts_dir = staging_dir if staging_dir is not None else artifacts_dir
+        turn_write_scope = (
+            [staging_rel] if use_staged_artifacts else [str(artifacts_dir.resolve())]
+        )
+
         started = time.monotonic()
         det_items, det_findings, det_artifacts = run_deterministic_holdout_commands(
             target_ws,
@@ -2197,7 +2212,7 @@ class WorkerOrchestrator:
             acceptance_spec=spec,
             launch_card=card,
             holdout_cases=selected_holdout,
-            artifacts_dir=artifacts_dir,
+            artifacts_dir=turn_artifacts_dir,
             changed_files=changed_files,
             deterministic_holdout_items=det_items,
         )
@@ -2210,7 +2225,10 @@ class WorkerOrchestrator:
         )
         raw_output = ""
         outcome: TurnOutcome | None = None
-        pre_tracked_status = _snapshot_git_tracked_status(target_ws)
+        pre_workspace_snapshot = _snapshot_verifier_workspace(target_ws)
+        olympus_dir_existed = (target_ws / ".olympus").exists()
+        if staging_dir is not None:
+            staging_dir.mkdir(parents=True, exist_ok=True)
         try:
             turn_request = DriverTurnRequest(
                 workspace_path=target_ws,
@@ -2221,7 +2239,7 @@ class WorkerOrchestrator:
                 task_id=f"verify-{run_id}-r{next_round}",
                 read_only=False,
                 strict_scope=True,
-                write_scope=[str(artifacts_dir.resolve())],
+                write_scope=turn_write_scope,
                 forbidden_globs=[],
                 trace_path=artifacts_dir / "verifier_trace.jsonl",
                 model=resolved_model,
@@ -2270,13 +2288,28 @@ class WorkerOrchestrator:
                 )
             )
         finally:
-            if pre_tracked_status is not None:
-                post_tracked_status = _snapshot_git_tracked_status(target_ws)
-                if post_tracked_status is not None:
+            if staging_dir is not None:
+                _harvest_staged_verifier_artifacts(staging_dir, artifacts_dir)
+                if raw_output:
+                    raw_output = _rewrite_staged_artifact_paths(
+                        raw_output,
+                        target_ws=target_ws,
+                        staging_rel=staging_rel,
+                        staging_dir=staging_dir,
+                        canonical_dir=artifacts_dir,
+                    )
+                _cleanup_verifier_staging_dir(
+                    target_ws,
+                    staging_dir,
+                    olympus_existed=olympus_dir_existed,
+                )
+            if pre_workspace_snapshot is not None:
+                post_workspace_snapshot = _snapshot_verifier_workspace(target_ws)
+                if post_workspace_snapshot is not None:
                     mutation_finding = _check_and_restore_verifier_workspace_mutations(
                         target_ws,
-                        pre_status=pre_tracked_status,
-                        post_status=post_tracked_status,
+                        pre_snapshot=pre_workspace_snapshot,
+                        post_snapshot=post_workspace_snapshot,
                     )
                     if mutation_finding is not None:
                         det_findings.append(mutation_finding)
@@ -2582,59 +2615,237 @@ def _file_sha256_or_none(path: Path) -> str | None:
         return None
 
 
-def _snapshot_git_tracked_status(
-    workspace: Path,
-) -> dict[str, tuple[str, str | None]] | None:
-    """Snapshot dirty tracked files via ``git status --porcelain=v1 -z``."""
+@dataclass(frozen=True)
+class _VerifierWorkspaceSnapshot:
+    mode: Literal["git", "fs"]
+    entries: dict[str, tuple[str, str | None]]
+
+
+def _is_ignored_verifier_rel(rel_path: str) -> bool:
+    return any(part in IGNORED_DIR_NAMES for part in PurePosixPath(rel_path).parts)
+
+
+def _has_git_head(workspace: Path) -> bool:
     if not is_git_repo(workspace):
-        return None
+        return False
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z"],
+            ["git", "rev-parse", "--verify", "HEAD"],
             cwd=workspace,
             capture_output=True,
             check=False,
-            timeout=15,
+            timeout=10,
         )
+        return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    raw_entries = proc.stdout.split(b"\x00")
-    snapshot: dict[str, tuple[str, str | None]] = {}
-    idx = 0
-    while idx < len(raw_entries):
-        entry = raw_entries[idx]
-        idx += 1
-        if not entry or len(entry) < 4:
+        return False
+
+
+def _git_path_in_head(workspace: Path, rel_path: str) -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{rel_path}"],
+            cwd=workspace,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _unlink_and_prune_empty_parents(workspace: Path, rel_path: str) -> bool:
+    """Remove a newly created file/symlink inside ``workspace`` and prune empty parent dirs."""
+    ws_resolved = workspace.resolve()
+    pure = PurePosixPath(rel_path.replace("\\", "/"))
+    if pure.is_absolute() or ".." in pure.parts:
+        return False
+    target = workspace / rel_path
+    try:
+        parent_resolved = target.parent.resolve()
+        if parent_resolved != ws_resolved and not parent_resolved.is_relative_to(ws_resolved):
+            return False
+    except OSError:
+        return False
+    removed = False
+    try:
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+            removed = True
+        elif target.is_dir():
+            shutil.rmtree(target)
+            removed = True
+    except OSError:
+        return False
+    if removed:
+        parent = target.parent
+        while parent != workspace:
+            try:
+                if (
+                    not parent.resolve().is_relative_to(ws_resolved)
+                    or parent.resolve() == ws_resolved
+                ):
+                    break
+                parent.rmdir()
+                parent = parent.parent
+            except OSError:
+                break
+    return removed
+
+
+def _harvest_staged_verifier_artifacts(staging_dir: Path, canonical_dir: Path) -> None:
+    """Move non-escaping regular files from workspace staging dir into canonical artifacts_dir."""
+    if not staging_dir.exists():
+        return
+    staging_root = staging_dir.resolve()
+    canonical_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted(staging_root.rglob("*")):
+        if item.is_symlink() or not item.is_file():
             continue
-        xy = entry[:2].decode("utf-8", errors="replace")
-        rel_path = entry[3:].decode("utf-8", errors="replace")
-        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
-            orig_path = (
-                raw_entries[idx].decode("utf-8", errors="replace")
-                if idx < len(raw_entries)
-                else ""
+        try:
+            resolved = item.resolve()
+            if not resolved.is_relative_to(staging_root):
+                continue
+            rel = resolved.relative_to(staging_root)
+        except OSError:
+            continue
+        dest = canonical_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            shutil.copy2(resolved, dest)
+
+
+def _rewrite_staged_artifact_paths(
+    raw_output: str,
+    *,
+    target_ws: Path,
+    staging_rel: str,
+    staging_dir: Path,
+    canonical_dir: Path,
+) -> str:
+    """Rewrite staged artifact paths in verifier JSON/text output to canonical artifacts_dir."""
+    canonical_str = str(canonical_dir.resolve())
+    candidates = sorted(
+        {str(staging_dir), str(target_ws / staging_rel), staging_rel},
+        key=len,
+        reverse=True,
+    )
+    updated = raw_output
+    for candidate in candidates:
+        if candidate:
+            updated = updated.replace(candidate, canonical_str)
+    return updated
+
+
+def _cleanup_verifier_staging_dir(
+    target_ws: Path,
+    staging_dir: Path,
+    *,
+    olympus_existed: bool,
+) -> None:
+    """Remove temporary workspace-local verifier staging dir and empty parent scaffolding."""
+    shutil.rmtree(staging_dir, ignore_errors=True)
+    verifier_artifacts_root = target_ws / ".olympus" / "verifier_artifacts"
+    with suppress(OSError):
+        verifier_artifacts_root.rmdir()
+    if not olympus_existed:
+        with suppress(OSError):
+            (target_ws / ".olympus").rmdir()
+
+
+def _snapshot_verifier_workspace(workspace: Path) -> _VerifierWorkspaceSnapshot | None:
+    """Snapshot tracked + untracked workspace state for git-HEAD, unborn-HEAD, and non-git repos."""
+    if _has_git_head(workspace):
+        try:
+            proc = subprocess.run(
+                ["git", "status", "--porcelain=v1", "-uall", "-z"],
+                cwd=workspace,
+                capture_output=True,
+                check=False,
+                timeout=15,
             )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        raw_entries = proc.stdout.split(b"\x00")
+        snapshot: dict[str, tuple[str, str | None]] = {}
+        idx = 0
+        while idx < len(raw_entries):
+            entry = raw_entries[idx]
             idx += 1
-            if orig_path:
-                snapshot[orig_path] = (xy, _file_sha256_or_none(workspace / orig_path))
-        if xy in ("??", "!!"):
-            continue
-        snapshot[rel_path] = (xy, _file_sha256_or_none(workspace / rel_path))
-    return snapshot
+            if not entry or len(entry) < 4:
+                continue
+            xy = entry[:2].decode("utf-8", errors="replace")
+            rel_path = entry[3:].decode("utf-8", errors="replace")
+            if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+                orig_path = (
+                    raw_entries[idx].decode("utf-8", errors="replace")
+                    if idx < len(raw_entries)
+                    else ""
+                )
+                idx += 1
+                if orig_path:
+                    snapshot[orig_path] = (xy, _file_sha256_or_none(workspace / orig_path))
+            if xy == "!!":
+                continue
+            if xy == "??" and _is_ignored_verifier_rel(rel_path):
+                continue
+            snapshot[rel_path] = (xy, _file_sha256_or_none(workspace / rel_path))
+        return _VerifierWorkspaceSnapshot(mode="git", entries=snapshot)
+
+    try:
+        fps = _workspace_fingerprints(workspace)
+    except OSError:
+        return None
+    return _VerifierWorkspaceSnapshot(
+        mode="fs",
+        entries={rel: ("FS", fp) for rel, fp in fps.items()},
+    )
 
 
-def _restore_git_tracked_paths(
+def _restore_verifier_workspace_paths(
     workspace: Path,
     newly_dirty_paths: Sequence[str],
-    post_status: Mapping[str, tuple[str, str | None]],
+    post_snapshot: _VerifierWorkspaceSnapshot,
 ) -> list[str]:
-    """Restore tracked files that were clean before verification without touching pre-dirty ones."""
+    """Restore files newly dirtied or created during verification without touching pre-dirty."""
     if not newly_dirty_paths:
         return []
+    restored: list[str] = []
+    if post_snapshot.mode == "fs":
+        if is_git_repo(workspace):
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [
+                        "git",
+                        "rm",
+                        "--cached",
+                        "-f",
+                        "--ignore-unmatch",
+                        "--",
+                        *newly_dirty_paths,
+                    ],
+                    cwd=workspace,
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+        for rel_path in newly_dirty_paths:
+            if _unlink_and_prune_empty_parents(workspace, rel_path):
+                restored.append(rel_path)
+        return restored
+
+    post_entries = post_snapshot.entries
+    newly_untracked = [
+        p for p in newly_dirty_paths if p in post_entries and post_entries[p][0] == "??"
+    ]
+    newly_tracked = [
+        p for p in newly_dirty_paths if p in post_entries and post_entries[p][0] != "??"
+    ]
     staged_paths = [
-        p for p in newly_dirty_paths if p in post_status and post_status[p][0][0] != " "
+        p for p in newly_tracked if post_entries[p][0][0] != " "
     ]
     if staged_paths:
         with suppress(OSError, subprocess.SubprocessError):
@@ -2645,65 +2856,73 @@ def _restore_git_tracked_paths(
                 check=False,
                 timeout=15,
             )
-    restored: list[str] = []
-    for rel_path in newly_dirty_paths:
-        try:
-            proc = subprocess.run(
-                ["git", "checkout", "--", rel_path],
-                cwd=workspace,
-                capture_output=True,
-                check=False,
-                timeout=15,
-            )
-            if proc.returncode == 0:
-                restored.append(rel_path)
-        except (OSError, subprocess.SubprocessError):
-            continue
+    for rel_path in newly_tracked:
+        if _git_path_in_head(workspace, rel_path):
+            try:
+                proc = subprocess.run(
+                    ["git", "checkout", "--", rel_path],
+                    cwd=workspace,
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+                if proc.returncode == 0:
+                    restored.append(rel_path)
+            except (OSError, subprocess.SubprocessError):
+                continue
+        elif _unlink_and_prune_empty_parents(workspace, rel_path):
+            restored.append(rel_path)
+
+    for rel_path in newly_untracked:
+        if _unlink_and_prune_empty_parents(workspace, rel_path):
+            restored.append(rel_path)
     return restored
 
 
 def _check_and_restore_verifier_workspace_mutations(
     workspace: Path,
     *,
-    pre_status: Mapping[str, tuple[str, str | None]],
-    post_status: Mapping[str, tuple[str, str | None]],
+    pre_snapshot: _VerifierWorkspaceSnapshot,
+    post_snapshot: _VerifierWorkspaceSnapshot,
 ) -> VerificationFinding | None:
-    """Detect and restore tracked-file mutations introduced during independent verification."""
-    newly_dirty = sorted(p for p in post_status if p not in pre_status)
+    """Detect and restore tracked or untracked mutations introduced during verification."""
+    pre_entries = pre_snapshot.entries
+    post_entries = post_snapshot.entries
+    newly_dirty = sorted(p for p in post_entries if p not in pre_entries)
     modified_dirty = sorted(
-        p for p in post_status if p in pre_status and post_status[p] != pre_status[p]
+        p for p in post_entries if p in pre_entries and post_entries[p] != pre_entries[p]
     )
-    reverted_dirty = sorted(p for p in pre_status if p not in post_status)
+    reverted_dirty = sorted(p for p in pre_entries if p not in post_entries)
     mutated = sorted(set(newly_dirty) | set(modified_dirty) | set(reverted_dirty))
     if not mutated:
         return None
 
-    restored = _restore_git_tracked_paths(workspace, newly_dirty, post_status)
+    restored = _restore_verifier_workspace_paths(workspace, newly_dirty, post_snapshot)
     parts = [
-        "Independent verifier mutated tracked repository files during verification: "
+        "Independent verifier mutated repository workspace files during verification: "
         + ", ".join(mutated)
         + "."
     ]
     if restored:
         parts.append(
-            "Automatically restored previously clean tracked files: "
+            "Automatically restored/removed newly mutated files: "
             + ", ".join(restored)
             + "."
         )
     if modified_dirty or reverted_dirty:
         pre_dirty_changed = sorted(set(modified_dirty) | set(reverted_dirty))
         parts.append(
-            "Pre-existing dirty tracked files were altered and not overwritten by rollback: "
+            "Pre-existing files were altered and not overwritten by rollback: "
             + ", ".join(pre_dirty_changed)
             + "."
         )
     return VerificationFinding(
         severity="blocking",
-        title="verifier_workspace_mutation: Independent verifier mutated tracked workspace files",
+        title="verifier_workspace_mutation: Independent verifier mutated workspace files",
         description=" ".join(parts),
         repro_steps=[
             f"Run independent verification against workspace '{workspace}'.",
-            "Compare git tracked-file status before and after the verifier turn.",
+            "Compare tracked and untracked workspace state before and after the verifier turn.",
         ],
         remediation_hint=(
             "The Independent Verifier must treat repository source files as strictly read-only "

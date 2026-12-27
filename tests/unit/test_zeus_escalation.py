@@ -890,6 +890,26 @@ def test_hermes_approve_gate_and_selected_option_forwarding(tmp_path: Path) -> N
     )
     assert "Parquet" in eff and "amb-1-opt2" in eff
 
+    legacy_blocked_pkt = EscalationPacket(
+        delegation_id="del-blocked-legacy",
+        zeus_thread_id="zt-opt",
+        pause_kind="blocked",
+        category="blocked",
+        question_summary="Blocked check failed.",
+        options=[],
+    )
+    eff_blocked = build_effective_ruling_message(
+        legacy_blocked_pkt,
+        EscalationRuling(
+            escalation_id=legacy_blocked_pkt.escalation_id,
+            action="auto_resolve",
+            selected_option_id="adjust_acceptance_and_retry",
+            grounding_refs=["user_direct_ruling"],
+        ),
+    )
+    assert "adjust_acceptance_and_retry" in eff_blocked
+    assert "放宽或调整验收后重跑" in eff_blocked
+
 
 def test_refresh_delegation_skips_scratch_dedups_and_stays_readonly(tmp_path: Path) -> None:
     """P1 #5 + P2 #2: no scratch loop, no duplicate tickets, readonly DB polling, readonly _tx."""

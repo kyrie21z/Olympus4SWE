@@ -432,9 +432,11 @@ export function EscalationRulingCard({
   const gridColsClass =
     options.length === 2
       ? "@[500px]:grid-cols-2"
-      : options.length >= 3
-        ? "@[520px]:grid-cols-2 @[720px]:grid-cols-3"
-        : "";
+      : options.length === 4
+        ? "@[520px]:grid-cols-2"
+        : options.length >= 3
+          ? "@[520px]:grid-cols-2 @[720px]:grid-cols-3"
+          : "";
   const detailCount =
     (display.rawError ? 1 : 0) +
     evidence.length +

@@ -326,8 +326,13 @@ def build_effective_ruling_message(
     """Compose the concrete ruling directive preserving selected_option_id and approve_gate."""
     parts: list[str] = []
     if ruling.selected_option_id:
+        candidate_options = packet.options or (
+            build_default_blocked_options()
+            if packet.category == "blocked" or packet.pause_kind == "blocked"
+            else []
+        )
         matched = next(
-            (opt for opt in packet.options if opt.option_id == ruling.selected_option_id),
+            (opt for opt in candidate_options if opt.option_id == ruling.selected_option_id),
             None,
         )
         if matched is not None:

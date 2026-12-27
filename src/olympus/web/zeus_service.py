@@ -37,6 +37,7 @@ from olympus.core.global_contracts import (
     EscalationPacket,
     EscalationScope,
     EscalationStatus,
+    build_default_blocked_options,
 )
 from olympus.core.global_store import (
     EscalationConflictError,
@@ -671,6 +672,13 @@ class ZeusWebBridge:
         packet: EscalationPacket,
         slug_map: dict[str, str],
     ) -> EscalationView:
+        projected_options = list(packet.options)
+        if (
+            packet.status == "awaiting_user"
+            and not projected_options
+            and (packet.category == "blocked" or packet.pause_kind == "blocked")
+        ):
+            projected_options = build_default_blocked_options()
         return EscalationView(
             escalation_id=packet.escalation_id,
             delegation_id=packet.delegation_id,
@@ -698,7 +706,7 @@ class ZeusWebBridge:
                     failure_cost=opt.failure_cost,
                     is_do_nothing_baseline=opt.is_do_nothing_baseline,
                 )
-                for opt in packet.options
+                for opt in projected_options
             ],
             hermes_evidence=list(packet.hermes_evidence),
             known_limitations=list(packet.known_limitations),

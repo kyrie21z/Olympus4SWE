@@ -2535,3 +2535,139 @@ def test_hermes_dispatch_run_rejects_deprecated_direct_agent_and_hides_in_errors
 
     assert "unknown workflow 'nonexistent_workflow'" in unknown_err
     assert "direct_agent" not in unknown_err
+
+
+def test_hermes_default_safety_cap_allows_30_plus_diverse_steps(tmp_path: Path) -> None:
+    from olympus.providers.base import MockLLMProvider
+
+    ws = _sample_workspace(tmp_path)
+    for idx in range(32):
+        (ws / f"mod_{idx:02d}.txt").write_text(f"unique payload {idx}\n", encoding="utf-8")
+
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
+
+    step_idx = 0
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        nonlocal step_idx
+        del messages
+        assert len(tools) > 0
+        if step_idx < 32:
+            target = str(ws / f"mod_{step_idx:02d}.txt")
+            step_idx += 1
+            return LLMResponse(
+                content=f"Reading {target}",
+                tool_calls=(
+                    ToolCall(id=f"tc-{step_idx}", name="read_file", arguments={"path": target}),
+                ),
+                usage=UsageStats(10, 5),
+            )
+        return LLMResponse(
+            content="Read all 32 modules successfully.",
+            usage=UsageStats(20, 10),
+        )
+
+    cfg = HermesConfig(workspace_root=ws)
+    assert cfg.max_steps >= 120
+    svc = HermesService(
+        store=store,
+        provider=MockLLMProvider(responder=responder),
+        config=cfg,
+    )
+    result, _ = svc.send_message("Inspect all 32 modules", thread_id=thread.thread_id)
+    assert result.steps_taken == 33
+    assert result.stop_reason == "completed"
+    assert result.assistant_message.content == "Read all 32 modules successfully."
+
+
+def test_hermes_stall_guard_repeated_call_pivots_then_halts_cleanly(tmp_path: Path) -> None:
+    from olympus.providers.base import MockLLMProvider
+
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
+
+    seen_tools: list[int] = []
+    seen_user_prompts: list[list[str]] = []
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        seen_tools.append(len(tools))
+        seen_user_prompts.append([m.content for m in messages if m.role == "user"])
+        if len(tools) == 0:
+            return LLMResponse(
+                content="Stalled after repeating list_workflows; summarized findings.",
+                usage=UsageStats(30, 10),
+            )
+        return LLMResponse(
+            content="Checking workflows again",
+            tool_calls=(
+                ToolCall(id=f"tc-{len(seen_tools)}", name="list_workflows", arguments={}),
+            ),
+            usage=UsageStats(20, 5),
+        )
+
+    svc = HermesService(
+        store=store,
+        provider=MockLLMProvider(responder=responder),
+        config=HermesConfig(workspace_root=ws),
+    )
+    result, _ = svc.send_message("List workflows", thread_id=thread.thread_id)
+
+    # Calls 1..3 repeat -> pivot injected before call 4 -> call 4 still repeats ->
+    # call 5 synthesizes cleanly with tools=().
+    assert result.steps_taken == 5
+    assert result.stop_reason == "stalled:repeated_call"
+    assert result.assistant_message.content == (
+        "Stalled after repeating list_workflows; summarized findings."
+    )
+    assert all(count > 0 for count in seen_tools[:4])
+    assert seen_tools[4] == 0
+    assert any("PIVOT REQUIRED" in text for text in seen_user_prompts[3])
+    assert any("STALL STOP" in text for text in seen_user_prompts[4])
+    assert not any("Tool step limit" in text for text in seen_user_prompts[4])
+
+
+def test_hermes_stall_guard_repeated_error_pivots_then_halts_cleanly(tmp_path: Path) -> None:
+    from olympus.providers.base import MockLLMProvider
+
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=None)
+
+    seen_tools: list[int] = []
+    seen_user_prompts: list[list[str]] = []
+    failing_calls = [
+        ToolCall(id="tc-1", name="read_file", arguments={"path": "a.py"}),
+        ToolCall(id="tc-2", name="read_file", arguments={"path": "b.py"}),
+        ToolCall(id="tc-3", name="glob_files", arguments={"pattern": "*.py"}),
+        ToolCall(id="tc-4", name="grep_files", arguments={"pattern": "main"}),
+    ]
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        idx = len(seen_tools)
+        seen_tools.append(len(tools))
+        seen_user_prompts.append([m.content for m in messages if m.role == "user"])
+        if len(tools) == 0:
+            return LLMResponse(
+                content="Cannot inspect files because no workspace directory is bound.",
+                usage=UsageStats(25, 10),
+            )
+        return LLMResponse(
+            content="Trying workspace read",
+            tool_calls=(failing_calls[idx],),
+            usage=UsageStats(15, 5),
+        )
+
+    svc = HermesService(
+        store=store,
+        provider=MockLLMProvider(responder=responder),
+        config=HermesConfig(workspace_root=None),
+    )
+    result, _ = svc.send_message("Inspect files", thread_id=thread.thread_id)
+
+    assert result.steps_taken == 5
+    assert result.stop_reason == "stalled:repeated_error"
+    assert "no workspace directory is bound" in result.assistant_message.content
+    assert seen_tools[4] == 0
+    assert any("PIVOT REQUIRED" in text for text in seen_user_prompts[3])
+    assert any("STALL STOP" in text for text in seen_user_prompts[4])

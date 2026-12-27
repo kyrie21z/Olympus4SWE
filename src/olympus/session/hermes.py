@@ -58,6 +58,13 @@ from olympus.memory import (
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
 from olympus.session.skills import discover_project_skills, format_project_skills_index
+from olympus.session.stall_guard import (
+    DEFAULT_SAFETY_MAX_STEPS,
+    StallDecision,
+    StallToolEvent,
+    _LoopStallGuard,
+    format_safety_circuit_breaker_prompt,
+)
 from olympus.session.worker_orchestrator import (
     WorkerGuardrailError,
     WorkerOrchestrator,
@@ -340,7 +347,8 @@ class HermesConfig:
 
     workspace_root: Path | None = None
     workspace_id: str | None = None
-    max_steps: int = 8
+    # High safety circuit-breaker ceiling; normal loops are bounded by _LoopStallGuard.
+    max_steps: int = DEFAULT_SAFETY_MAX_STEPS
     history_limit: int = 20
     history_recent_messages: int = 6
     history_char_budget: int = 24_000
@@ -3397,6 +3405,12 @@ class HermesService:
                 reply_text = (
                     f"Dispatched {latest.workflow_name} ({latest.run_id}): {latest.title}"
                 )
+            elif stop_reason.startswith("stalled:"):
+                reply_text = (
+                    f"Hermes paused due to progress stall ({stop_reason}) without a summary."
+                )
+            elif stop_reason == "safety_circuit_breaker":
+                reply_text = "Hermes reached the safety circuit-breaker ceiling without a summary."
             else:
                 reply_text = f"Hermes stopped ({stop_reason}) without a response."
 
@@ -3674,22 +3688,25 @@ def _run_hermes_router_turn(
     provider_calls = 0
     retried_timeout = False
     synthesis_prompt_appended = False
+    stall_guard = _LoopStallGuard()
+    pending_stall_halt: StallDecision | None = None
 
     while provider_calls < limit:
-        synthesizing = provider_calls == limit - 1 and any(
-            msg.role == "tool" for msg in messages
+        stall_synthesizing = pending_stall_halt is not None
+        breaker_synthesizing = (
+            not stall_synthesizing
+            and provider_calls == limit - 1
+            and any(msg.role == "tool" for msg in messages)
         )
+        synthesizing = stall_synthesizing or breaker_synthesizing
         if synthesizing and not synthesis_prompt_appended:
             synthesis_prompt_appended = True
-            messages.append(
-                ChatMessage(
-                    role="user",
-                    content=(
-                        "Tool step limit reached. Synthesize your final response concisely "
-                        "using the evidence gathered so far, with no further tool calls."
-                    ),
-                )
+            synthesis_msg = (
+                pending_stall_halt.prompt_message
+                if pending_stall_halt is not None
+                else format_safety_circuit_breaker_prompt(limit)
             )
+            messages.append(ChatMessage(role="user", content=synthesis_msg))
         step_tools: Sequence[ToolSpec] = () if synthesizing else tools
         provider_calls += 1
         try:
@@ -3721,10 +3738,19 @@ def _run_hermes_router_turn(
             )
         )
         if synthesizing:
+            if pending_stall_halt is not None:
+                stall_stop = f"stalled:{pending_stall_halt.reason or 'unknown'}"
+                return _HermesRouterOutcome(
+                    final_content=resp.content,
+                    steps_taken=provider_calls,
+                    stop_reason=stall_stop,
+                    total_input_tokens=total_in,
+                    total_output_tokens=total_out,
+                )
             return _HermesRouterOutcome(
                 final_content=resp.content,
                 steps_taken=provider_calls,
-                stop_reason="completed" if resp.content.strip() else "max_steps",
+                stop_reason="completed" if resp.content.strip() else "safety_circuit_breaker",
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
@@ -3736,10 +3762,27 @@ def _run_hermes_router_turn(
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
+        step_events: list[StallToolEvent] = []
         for tc in resp.tool_calls:
             allowed, reason = pre_tool_hook(tc.name, tc.arguments)
-            output = (
-                f"BLOCKED: {reason}" if not allowed else toolkit.execute(tc.name, tc.arguments)
+            if not allowed:
+                output = f"BLOCKED: {reason}"
+                tool_ok: bool | None = False
+            else:
+                trace_len_before = len(toolkit.tool_trace)
+                output = toolkit.execute(tc.name, tc.arguments)
+                tool_ok = (
+                    bool(toolkit.tool_trace[-1].get("ok"))
+                    if len(toolkit.tool_trace) > trace_len_before
+                    else None
+                )
+            step_events.append(
+                StallToolEvent(
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                    output=output,
+                    ok=tool_ok,
+                )
             )
             messages.append(
                 ChatMessage(
@@ -3749,11 +3792,21 @@ def _run_hermes_router_turn(
                     name=tc.name,
                 )
             )
+        decision = stall_guard.record_step(step_events)
+        if decision.action == "pivot" and provider_calls < limit - 1:
+            messages.append(ChatMessage(role="user", content=decision.prompt_message))
+        elif decision.action == "halt":
+            pending_stall_halt = decision
 
+    fallback_reason = (
+        f"stalled:{pending_stall_halt.reason or 'unknown'}"
+        if pending_stall_halt is not None
+        else "safety_circuit_breaker"
+    )
     return _HermesRouterOutcome(
         final_content="",
         steps_taken=provider_calls,
-        stop_reason="max_steps",
+        stop_reason=fallback_reason,
         total_input_tokens=total_in,
         total_output_tokens=total_out,
     )

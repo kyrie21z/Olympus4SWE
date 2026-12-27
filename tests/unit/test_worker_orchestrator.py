@@ -803,3 +803,81 @@ def test_read_only_worker_routes_to_reviewer_slot_and_skips_antigravity(
         assert ro_driver3.name == "fake_ext"
     finally:
         orch3.shutdown()
+
+
+def test_ops_worker_does_not_default_to_low_step_cap_and_honors_explicit_cap(
+    tmp_path: Path,
+) -> None:
+    from olympus.harness.driver import DriverRegistry
+    from olympus.session.worker_orchestrator import WorkerOrchestrator, WorkerOrchestratorConfig
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    store = RunStore(tmp_path / "state.db")
+
+    seen_requests: list[DriverTurnRequest] = []
+
+    class _CapturingDriver:
+        name = "pi"
+
+        def run_turn(self, request: DriverTurnRequest, **_kw: object) -> TurnOutcome:
+            seen_requests.append(request)
+            return TurnOutcome(
+                completed=True,
+                stop_reason="completed",
+                final_content="ok",
+                steps_taken=1,
+                driver_name="pi",
+            )
+
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        driver_registry=DriverRegistry({"pi": _CapturingDriver()}),
+        config=WorkerOrchestratorConfig(),
+    )
+    try:
+        w_default = orch.spawn_worker(
+            WorkerSpec(
+                title="Default ops worker",
+                prompt="Run diagnostics",
+                worker_role="ops",
+                workspace_isolation="shared",
+                read_only=False,
+                driver="pi",
+            ),
+            thread_id="thr-ops-cap",
+        )
+        orch.check_workers(
+            thread_id="thr-ops-cap",
+            worker_ids=[w_default.worker_id],
+            wait=True,
+            wait_for="all",
+            wait_timeout_s=5.0,
+        )
+        w_explicit = orch.spawn_worker(
+            WorkerSpec(
+                title="Explicit cap ops worker",
+                prompt="Run bounded ops",
+                worker_role="ops",
+                workspace_isolation="shared",
+                read_only=False,
+                driver="pi",
+                max_steps=45,
+            ),
+            thread_id="thr-ops-cap",
+        )
+        orch.check_workers(
+            thread_id="thr-ops-cap",
+            worker_ids=[w_explicit.worker_id],
+            wait=True,
+            wait_for="all",
+            wait_timeout_s=5.0,
+        )
+    finally:
+        orch.shutdown()
+
+    by_task = {req.task_id: req for req in seen_requests}
+    assert by_task[w_default.worker_id].max_steps is None
+    assert by_task[w_explicit.worker_id].max_steps == 45

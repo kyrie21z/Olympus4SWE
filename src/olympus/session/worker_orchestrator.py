@@ -960,11 +960,7 @@ class WorkerOrchestrator:
                 strict_scope=eff_strict_spawn,
                 write_scope=normalized_scope,
                 forbidden_globs=merged_forbidden,
-                max_steps=(
-                    spec.max_steps
-                    if spec.max_steps is not None
-                    else (12 if spec.worker_role == "ops" else None)
-                ),
+                max_steps=spec.max_steps,
                 trace_path=trace_dir / "trace.jsonl",
                 model=resolved_model,
                 pi_provider=resolved_target.effective_pi_provider(),

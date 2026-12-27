@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from olympus.core.contracts import ProjectRecord, RunMode, RunStatus
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
-from olympus.providers.types import LLMResponse, MockLLMProvider, ToolCall, UsageStats
+from olympus.providers.types import (
+    ChatMessage,
+    LLMResponse,
+    MockLLMProvider,
+    ToolCall,
+    ToolSpec,
+    UsageStats,
+)
 from olympus.session.hermes import resolve_hermes_context_snippets
 from olympus.session.zeus import (
     ZEUS_TOOL_NAMES,
@@ -1092,3 +1100,145 @@ def test_zeus_manage_project_rename_tool_execution(tmp_path: Path) -> None:
     ]
     assert tool_msgs_bad[0]["ok"] is False
     assert "control" in tool_msgs_bad[0]["error"].lower()
+
+
+def test_zeus_default_safety_cap_and_stall_guard_pivot_then_halt(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+
+    cfg = ZeusConfig(olympus_home=home, allowed_roots=(projects_root,), record_only=True)
+    assert cfg.max_steps >= 120
+
+    # 1. Repeated identical call -> pivot prompt after step 3 -> clean stall synthesis on step 5.
+    seen_tools_call: list[int] = []
+    seen_prompts_call: list[list[str]] = []
+
+    def repeat_call_responder(
+        messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]
+    ) -> LLMResponse:
+        seen_tools_call.append(len(tools))
+        seen_prompts_call.append([m.content for m in messages if m.role == "user"])
+        if len(tools) == 0:
+            return _resp("Stalled repeating list_projects; summarized current projects.")
+        return _resp(
+            tool_calls=(
+                ToolCall(id=f"tc-{len(seen_tools_call)}", name="list_projects", arguments={}),
+            )
+        )
+
+    svc = ZeusService(
+        provider=MockLLMProvider(responder=repeat_call_responder),
+        config=cfg,
+    )
+    turn = svc.send_message("List projects")
+    assert turn.steps_taken == 5
+    assert turn.stop_reason == "stalled:repeated_call"
+    assert "Stalled repeating list_projects" in turn.assistant_message.content
+    assert seen_tools_call[4] == 0
+    assert any("PIVOT REQUIRED" in p for p in seen_prompts_call[3])
+    assert any("STALL STOP" in p for p in seen_prompts_call[4])
+    assert not any("Tool step limit" in p for p in seen_prompts_call[4])
+
+    # 2. Repeated identical JSON error signature -> pivot -> clean stall synthesis.
+    seen_tools_err: list[int] = []
+    seen_prompts_err: list[list[str]] = []
+
+    def repeat_err_responder(
+        messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]
+    ) -> LLMResponse:
+        idx = len(seen_tools_err)
+        seen_tools_err.append(len(tools))
+        seen_prompts_err.append([m.content for m in messages if m.role == "user"])
+        if len(tools) == 0:
+            return _resp("Unable to locate project ghost after retries.")
+        return _resp(
+            tool_calls=(
+                ToolCall(
+                    id=f"err-{idx}",
+                    name="get_project_status",
+                    arguments={"project_ref": "ghost", "include_runs": idx % 2 == 0},
+                ),
+            )
+        )
+
+    svc_err = ZeusService(
+        provider=MockLLMProvider(responder=repeat_err_responder),
+        config=cfg,
+    )
+    err_turn = svc_err.send_message("Check ghost project")
+    assert err_turn.steps_taken == 5
+    assert err_turn.stop_reason == "stalled:repeated_error"
+    assert "ghost" in err_turn.assistant_message.content
+    assert seen_tools_err[4] == 0
+    assert any("PIVOT REQUIRED" in p for p in seen_prompts_err[3])
+    assert any("STALL STOP" in p for p in seen_prompts_err[4])
+
+
+def test_zeus_managed_hermes_delegation_exceeds_old_20_step_cap(tmp_path: Path) -> None:
+    """Managed Hermes invoked by Zeus must not be truncated at the old hardcoded max_steps=20."""
+    home = tmp_path / "olympus-home"
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    proj_dir = projects_root / "blacknote"
+    proj_dir.mkdir()
+    for idx in range(24):
+        (proj_dir / f"note_{idx:02d}.md").write_text(f"note payload {idx}\n", encoding="utf-8")
+
+    hermes_step = 0
+    zeus_step = 0
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        nonlocal hermes_step, zeus_step
+        del messages
+        tool_names = {t.name for t in tools}
+        if "delegate_to_project" in tool_names:
+            zeus_step += 1
+            if zeus_step == 1:
+                return _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="z-del-1",
+                            name="delegate_to_project",
+                            arguments={
+                                "project_ref": "blacknote",
+                                "objective": "Read all 24 notes",
+                            },
+                        ),
+                    )
+                )
+            return _resp("Delegation finished cleanly.")
+
+        # Inside Zeus-managed Hermes: read 24 distinct files (exceeding old 20-step cap).
+        assert len(tools) > 0
+        if hermes_step < 24:
+            target = str(proj_dir / f"note_{hermes_step:02d}.md")
+            hermes_step += 1
+            return _resp(
+                tool_calls=(
+                    ToolCall(
+                        id=f"h-rd-{hermes_step}",
+                        name="read_file",
+                        arguments={"path": target},
+                    ),
+                )
+            )
+        return _resp("Completed reading all 24 notes.")
+
+    svc = ZeusService(
+        provider=MockLLMProvider(responder=responder),
+        config=ZeusConfig(
+            olympus_home=home,
+            allowed_roots=(projects_root,),
+            record_only=False,
+            wait=True,
+        ),
+    )
+    svc.provisioner.register_project(root_path=proj_dir, name="BlackNote", slug="blacknote")
+
+    turn = svc.send_message("Inspect all 24 notes in blacknote")
+    assert hermes_step == 24
+    assert turn.stop_reason == "completed"
+    assert len(turn.delegations) == 1
+    assert turn.delegations[0].status == "completed"
+    assert "24 notes" in turn.delegations[0].summary

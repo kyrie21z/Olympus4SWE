@@ -130,6 +130,13 @@ from olympus.session.runner import (
     extract_run_pause_snapshot,
     extract_run_pause_snapshot_readonly,
 )
+from olympus.session.stall_guard import (
+    DEFAULT_SAFETY_MAX_STEPS,
+    StallDecision,
+    StallToolEvent,
+    _LoopStallGuard,
+    format_safety_circuit_breaker_prompt,
+)
 from olympus.session.zeus_mcp import (
     HostApprovalBroker,
     ZeusMcpBridge,
@@ -229,7 +236,8 @@ class ZeusConfig:
 
     olympus_home: Path | None = None
     allowed_roots: tuple[Path, ...] | None = None
-    max_steps: int = 8
+    # High safety circuit-breaker ceiling; normal loops are bounded by _LoopStallGuard.
+    max_steps: int = DEFAULT_SAFETY_MAX_STEPS
     history_limit: int = 20
     history_char_budget: int = 20_000
     profile_max_chars: int = DEFAULT_PROFILE_MAX_CHARS
@@ -572,7 +580,7 @@ def build_default_project_hermes_bridge(
             provider=provider,
             config=HermesConfig(
                 workspace_root=project_root,
-                max_steps=20 if not config.record_only else HermesConfig().max_steps,
+                max_steps=DEFAULT_SAFETY_MAX_STEPS,
                 default_workspace_mode=project.default_workspace_mode,
                 stage_driver=config.stage_driver,
                 worker_driver=config.worker_driver,
@@ -803,7 +811,7 @@ def build_default_escalation_resume_bridge(
                 provider=provider,
                 config=HermesConfig(
                     workspace_root=project_root,
-                    max_steps=20 if not config.record_only else HermesConfig().max_steps,
+                    max_steps=DEFAULT_SAFETY_MAX_STEPS,
                     default_workspace_mode=project.default_workspace_mode,
                     stage_driver=config.stage_driver,
                     worker_driver=config.worker_driver,
@@ -2652,6 +2660,8 @@ def _run_zeus_turn_loop(
     provider_calls = 0
     retried_timeout = False
     synthesis_appended = False
+    stall_guard = _LoopStallGuard()
+    pending_stall_halt: StallDecision | None = None
 
     while provider_calls < limit:
         if effective_cancel.is_set():
@@ -2662,20 +2672,21 @@ def _run_zeus_turn_loop(
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
-        synthesizing = provider_calls == limit - 1 and any(
-            msg.role == "tool" for msg in messages
+        stall_synthesizing = pending_stall_halt is not None
+        breaker_synthesizing = (
+            not stall_synthesizing
+            and provider_calls == limit - 1
+            and any(msg.role == "tool" for msg in messages)
         )
+        synthesizing = stall_synthesizing or breaker_synthesizing
         if synthesizing and not synthesis_appended:
             synthesis_appended = True
-            messages.append(
-                ChatMessage(
-                    role="user",
-                    content=(
-                        "Tool step limit reached. Summarize the actions and receipts concisely "
-                        "with no further tool calls."
-                    ),
-                )
+            synthesis_msg = (
+                pending_stall_halt.prompt_message
+                if pending_stall_halt is not None
+                else format_safety_circuit_breaker_prompt(limit)
             )
+            messages.append(ChatMessage(role="user", content=synthesis_msg))
         step_tools: Sequence[ToolSpec] = () if synthesizing else tools
         provider_calls += 1
         try:
@@ -2728,10 +2739,19 @@ def _run_zeus_turn_loop(
                     resp.tool_calls,
                     reason="final synthesis turn does not permit tool calls",
                 )
+            if pending_stall_halt is not None:
+                stall_stop = f"stalled:{pending_stall_halt.reason or 'unknown'}"
+                return _ZeusLoopOutcome(
+                    final_content=resp.content,
+                    steps_taken=provider_calls,
+                    stop_reason=stall_stop,
+                    total_input_tokens=total_in,
+                    total_output_tokens=total_out,
+                )
             return _ZeusLoopOutcome(
                 final_content=resp.content,
                 steps_taken=provider_calls,
-                stop_reason="completed" if resp.content.strip() else "max_steps",
+                stop_reason="completed" if resp.content.strip() else "safety_circuit_breaker",
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
@@ -2743,6 +2763,7 @@ def _run_zeus_turn_loop(
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
+        step_events: list[StallToolEvent] = []
         for tc in resp.tool_calls:
             if effective_cancel.is_set():
                 return _ZeusLoopOutcome(
@@ -2752,7 +2773,21 @@ def _run_zeus_turn_loop(
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
                 )
+            trace_len_before = len(toolkit.tool_trace)
             output = toolkit.execute(tc.name, tc.arguments)
+            tool_ok = (
+                bool(toolkit.tool_trace[-1].get("ok"))
+                if len(toolkit.tool_trace) > trace_len_before
+                else None
+            )
+            step_events.append(
+                StallToolEvent(
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                    output=output,
+                    ok=tool_ok,
+                )
+            )
             messages.append(
                 ChatMessage(
                     role="tool",
@@ -2761,11 +2796,21 @@ def _run_zeus_turn_loop(
                     name=tc.name,
                 )
             )
+        decision = stall_guard.record_step(step_events)
+        if decision.action == "pivot" and provider_calls < limit - 1:
+            messages.append(ChatMessage(role="user", content=decision.prompt_message))
+        elif decision.action == "halt":
+            pending_stall_halt = decision
 
+    fallback_reason = (
+        f"stalled:{pending_stall_halt.reason or 'unknown'}"
+        if pending_stall_halt is not None
+        else "safety_circuit_breaker"
+    )
     return _ZeusLoopOutcome(
         final_content="",
         steps_taken=provider_calls,
-        stop_reason="max_steps",
+        stop_reason=fallback_reason,
         total_input_tokens=total_in,
         total_output_tokens=total_out,
     )
@@ -4318,6 +4363,12 @@ class ZeusService:
                 reply_text = (
                     f"Recorded delegation {latest.delegation_id} ({latest.kind}, {latest.status})."
                 )
+            elif outcome.stop_reason.startswith("stalled:"):
+                reply_text = (
+                    f"Zeus paused due to progress stall ({outcome.stop_reason}) without a summary."
+                )
+            elif outcome.stop_reason == "safety_circuit_breaker":
+                reply_text = "Zeus reached the safety circuit-breaker ceiling without a summary."
             else:
                 reply_text = f"Zeus stopped ({outcome.stop_reason}) without a response."
         elif not reply_text and is_cancelled and toolkit.delegations:

@@ -177,7 +177,7 @@ def test_ops_worker_fast_lane_allows_shared_workspace_while_builder_stays_isolat
         req = driver.requests[0]
         assert req.workspace_path == repo.resolve()
         assert req.strict_scope is False
-        assert req.max_steps == 12
+        assert req.max_steps is None
     finally:
         orch.shutdown()
 

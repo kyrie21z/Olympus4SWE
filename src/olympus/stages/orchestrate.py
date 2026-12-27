@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -416,9 +417,86 @@ _FREEZE_CONSTRAINT_RE = re.compile(
 )
 _PATH_TOKEN_RE = re.compile(
     r"`([^`\s]+)`|"
-    r"(?<![\w./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*?\[\]-]*)+|[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?![\w./-])"
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*?\[\]-]*)+|[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_./-])"
 )
 _IGNORED_PATH_LITERALS = frozenset({"e.g", "i.e", "etc"})
+_LINE_PINNED_TRAILING_RE = re.compile(
+    r"^(?::\d+(?:[-–:]\d+)*|#L\d+(?:[-–]L?\d+)?)(?![A-Za-z0-9_/])",
+    re.IGNORECASE,
+)
+_LINE_PINNED_SUFFIX_RE = re.compile(
+    r"(?::\d+(?:[-–:]\d+)*|#L\d+(?:[-–]L?\d+)?)$",
+    re.IGNORECASE,
+)
+_CJK_OR_FULLWIDTH_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+_ZH_EXCEPT_CLAUSE_RE = re.compile(
+    r"(?<![删排解清移去扣免废根消开驱拔革剪抹擦刨])除了?"
+    r"(?:(?![。；;\n]).)*?(?:以外|之外)"
+)
+_CLAUSE_STOP_LOOKAHEAD = (
+    r"[。；;，\n)）]"
+    r"|\.(?:\s|$)"
+    r"|,\s*(?:(?:and|or)\s+)?(?:do\s+not|don't|must\s+not|never|cannot|forbid(?:den)?|prohibit(?:ed)?|"
+    r"no\s+|keep\b|leave\b|freeze\b|avoid\b|skip\b|preserve\b|remain\b|stay\b|"
+    r"not\s+(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)\b|"
+    r"不得|不要|不可|禁止|严禁|切勿|不能|勿|冻结)"
+    r"|,\s*or\s+(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create|refactor)\b"
+    r"|\s+or\s+(?:perform|execute|do|run|refactor|modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)\b"
+    r"|\s+and\s+(?:do\s+not|don't|must\s+not|never|cannot|forbid(?:den)?|prohibit(?:ed)?|keep\b|leave\b|freeze\b|avoid\b|skip\b|preserve\b)"
+)
+_ALLOWLIST_OR_EN_EXCEPT_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"(?:仅限于?|仅(?:允许)?(?:修改|改动|改)|只(?:允许)?(?:修改|改动|改))"
+    r"|(?<![A-Za-z0-9_./\\`-])(?:other\s+than|except(?:\s+for)?|outside(?:\s+of)?|beyond|"
+    r"apart\s+from|besides|only\s+(?:modify|edit|touch|change|update)|(?:limited|restricted)\s+to)"
+    r"(?=\s|[:：])"
+    r")"
+    rf"(?:(?!{_CLAUSE_STOP_LOOKAHEAD}).)*",
+    re.IGNORECASE,
+)
+_REQ_NEGATIVE_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\bwithout\s+(?:modifying|editing|touching|changing|altering|rewriting|deleting|removing)\b"
+    r"|(?<![A-Za-z0-9_./\\`-])(?:do\s+not|don't|must\s+not|never|cannot)\s+"
+    r"(?:modify|edit|touch|change|alter|overwrite|delete|remove|rewrite|create)\b"
+    r"|(?:不得|不要|不可|禁止|严禁|切勿|不能|勿)(?:修改|改动|编辑|触碰|删除|重写)"
+    r")"
+    rf"(?:(?!{_CLAUSE_STOP_LOOKAHEAD}).)*",
+    re.IGNORECASE,
+)
+
+
+def _strip_line_pinned_suffix(raw: str) -> tuple[str, bool]:
+    """Strip a trailing :line[-line] or #Lline[-Lline] pin from a raw path token."""
+    cleaned = raw.strip().lstrip("`'\",;()[]{}（）【】「」。，；").rstrip(
+        "`'\",;()[]{}（）【】「」。，；."
+    )
+    match = _LINE_PINNED_SUFFIX_RE.search(cleaned)
+    if match is None:
+        return raw, False
+    return cleaned[: match.start()], True
+
+
+def _split_exception_clauses(text: str) -> tuple[str, list[str]]:
+    """Split exception/allowlist clauses, returning (remaining_text, exception_spans)."""
+    spans: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        spans.append(match.group(0))
+        return " "
+
+    without_zh_except = _ZH_EXCEPT_CLAUSE_RE.sub(_collect, text)
+    remaining = _ALLOWLIST_OR_EN_EXCEPT_CLAUSE_RE.sub(_collect, without_zh_except)
+    return remaining, spans
+
+
+def _candidate_forbids_target(candidate: str, target: str) -> bool:
+    """Return True when forbidding ``candidate`` would also block ``target``."""
+    if candidate == target:
+        return True
+    if target.startswith(f"{candidate}/"):
+        return True
+    return any(ch in candidate for ch in "*?[") and fnmatch.fnmatchcase(target, candidate)
 
 
 def _normalize_repo_rel_pattern(token: str) -> str | None:
@@ -467,16 +545,28 @@ def _is_explicit_spec_path(
     return (backticked or single_token) and (has_file_ext or is_dotfile)
 
 
-def _extract_spec_path_candidates(text: str, workspace_root: Path) -> list[str]:
+def _extract_spec_path_candidates(
+    text: str,
+    workspace_root: Path,
+    *,
+    exclude_line_pinned: bool = True,
+) -> list[str]:
     stripped = text.strip()
     if not stripped:
         return []
     candidates: list[str] = []
-    if not any(ch.isspace() for ch in stripped):
+    if not any(ch.isspace() for ch in stripped) and not _CJK_OR_FULLWIDTH_RE.search(stripped):
         is_backticked = stripped.startswith("`") and stripped.endswith("`")
-        norm = _normalize_repo_rel_pattern(stripped)
+        unpinned, was_pinned = _strip_line_pinned_suffix(stripped)
+        if was_pinned:
+            if exclude_line_pinned:
+                return []
+            candidate_raw = unpinned
+        else:
+            candidate_raw = stripped
+        norm = _normalize_repo_rel_pattern(candidate_raw)
         if norm is not None and _is_explicit_spec_path(
-            stripped, norm, workspace_root, backticked=is_backticked, single_token=True
+            candidate_raw, norm, workspace_root, backticked=is_backticked, single_token=True
         ):
             return [norm]
         return []
@@ -485,12 +575,21 @@ def _extract_spec_path_candidates(text: str, workspace_root: Path) -> list[str]:
         raw = backticked or match.group(2)
         if not raw:
             continue
-        norm = _normalize_repo_rel_pattern(raw)
+        trailing = stripped[match.end() :]
+        trailing_pinned = bool(_LINE_PINNED_TRAILING_RE.match(trailing))
+        unpinned, internal_pinned = _strip_line_pinned_suffix(raw)
+        if trailing_pinned or internal_pinned:
+            if exclude_line_pinned:
+                continue
+            raw_for_norm = unpinned if internal_pinned else raw
+        else:
+            raw_for_norm = raw
+        norm = _normalize_repo_rel_pattern(raw_for_norm)
         if norm is None:
             continue
         if (
             _is_explicit_spec_path(
-                raw, norm, workspace_root, backticked=backticked is not None
+                raw_for_norm, norm, workspace_root, backticked=backticked is not None
             )
             and norm not in candidates
         ):
@@ -498,17 +597,66 @@ def _extract_spec_path_candidates(text: str, workspace_root: Path) -> list[str]:
     return candidates
 
 
+def _spec_requirement_target_paths(spec: GoalSpec, workspace_root: Path) -> set[str]:
+    """Extract explicit repo paths targeted by GoalSpec goal and requirements."""
+    texts: list[str] = [spec.goal]
+    for req in spec.requirements:
+        texts.append(req.description)
+        texts.extend(req.acceptance_criteria)
+        texts.extend(criterion.to_ears_text() for criterion in req.ears_criteria)
+    targets: set[str] = set()
+    for text in texts:
+        non_exception, exception_spans = _split_exception_clauses(text)
+        for span in exception_spans:
+            targets.update(
+                _extract_spec_path_candidates(span, workspace_root, exclude_line_pinned=False)
+            )
+        positive_text = _REQ_NEGATIVE_CLAUSE_RE.sub(" ", non_exception)
+        targets.update(
+            _extract_spec_path_candidates(
+                positive_text, workspace_root, exclude_line_pinned=False
+            )
+        )
+    return targets
+
+
 def _spec_forbidden_paths(spec: GoalSpec, workspace_root: Path) -> tuple[str, ...]:
     """Extract explicit repo-relative paths/globs frozen or excluded by the confirmed GoalSpec."""
+    requirement_targets = _spec_requirement_target_paths(spec, workspace_root)
     found: list[str] = []
     for entry in spec.out_of_scope:
-        for candidate in _extract_spec_path_candidates(entry, workspace_root):
+        non_exception, exception_spans = _split_exception_clauses(entry)
+        exception_paths = [
+            path
+            for span in exception_spans
+            for path in _extract_spec_path_candidates(
+                span, workspace_root, exclude_line_pinned=False
+            )
+        ]
+        for candidate in _extract_spec_path_candidates(non_exception, workspace_root):
+            if any(
+                _candidate_forbids_target(candidate, target)
+                for target in (*exception_paths, *requirement_targets)
+            ):
+                continue
             if candidate not in found:
                 found.append(candidate)
     for entry in spec.constraints:
         if not _FREEZE_CONSTRAINT_RE.search(entry):
             continue
-        for candidate in _extract_spec_path_candidates(entry, workspace_root):
+        non_exception, exception_spans = _split_exception_clauses(entry)
+        exception_paths = [
+            path
+            for span in exception_spans
+            for path in _extract_spec_path_candidates(
+                span, workspace_root, exclude_line_pinned=False
+            )
+        ]
+        for candidate in _extract_spec_path_candidates(non_exception, workspace_root):
+            if any(
+                _candidate_forbids_target(candidate, exc_path) for exc_path in exception_paths
+            ):
+                continue
             if candidate not in found:
                 found.append(candidate)
     return tuple(found)

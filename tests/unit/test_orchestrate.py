@@ -5295,6 +5295,216 @@ def test_spec_forbidden_paths_ignores_bare_pkg_names_symbols_and_prose_slashes(
     assert ".env" in forbidden
 
 
+def test_spec_forbidden_paths_handles_run_53a2e42f968a_repro(tmp_path: Path) -> None:
+    """Repro for Issue #581 (Vision QA J5_5_investigate_fast_patch run-53a2e42f968a)."""
+    from olympus.core.contracts import GoalSpec, RequirementItem
+    from olympus.stages.orchestrate import _spec_forbidden_paths
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.js").write_text("// app\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "api.test.js").write_text("// test\n", encoding="utf-8")
+
+    # Even without requirement mentions, line-pinned refs and exception/allowlist clauses
+    # must not inject approved files into forbidden globs.
+    spec = GoalSpec(
+        goal="修复 markdown 渲染缺陷",
+        requirements=[
+            RequirementItem(
+                id="REQ-1",
+                description="修复渲染逻辑并补充回归测试",
+                acceptance_criteria=["测试全部通过"],
+            )
+        ],
+        out_of_scope=[
+            "改造 /shared/markdown.js 路由（src/app.js:173）。",
+            "修改除 src/app.js 与 tests/api.test.js 以外的任何文件或执行代码重构。",
+        ],
+        constraints=[
+            "最小改动仅限 src/app.js 与 tests/api.test.js，不得修改其他文件。",
+            "Frozen: 最小改动仅限 src/app.js 与 tests/api.test.js",
+        ],
+    )
+
+    forbidden = _spec_forbidden_paths(spec, tmp_path)
+    assert "src/app.js" not in forbidden
+    assert "tests/api.test.js" not in forbidden
+    assert forbidden == ()
+
+
+def test_spec_forbidden_paths_handles_exception_and_allowlist_clauses(tmp_path: Path) -> None:
+    from olympus.core.contracts import GoalSpec, RequirementItem
+    from olympus.stages.orchestrate import _spec_forbidden_paths
+
+    for rel in (
+        "src/app.js",
+        "src/beyond/foo.py",
+        "tests/api.test.js",
+        "tests/test_frozen.py",
+        "legacy/old.js",
+        "vendor/lib.js",
+        "extra/keep.js",
+    ):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+
+    spec = GoalSpec(
+        goal="Apply focused patch",
+        requirements=[
+            RequirementItem(
+                id="R1",
+                description="Fix defect",
+                acceptance_criteria=["Works"],
+            )
+        ],
+        out_of_scope=[
+            "Do not modify any files other than src/app.js and tests/api.test.js",
+            "Do not touch files outside src/app.js",
+            "Do not touch files outside of `src/app.js` and `tests/api.test.js`.",
+            "Do not edit files beyond src/app.js",
+            "Do not modify files apart from src/app.js and tests/api.test.js",
+            "Do not touch anything besides src/app.js",
+            "Do not touch legacy/ except src/app.js",
+            "Do not touch legacy/ (except for src/app.js) or vendor/",
+            "Do not touch src/ except src/app.js",
+            "Do not touch src/beyond/foo.py",
+            "不得修改除了 src/app.js 之外的文件",
+            "不要删除 extra/keep.js，也不要修改除 src/app.js 以外的任何文件",
+            "只改动 src/app.js；禁止修改 vendor/",
+        ],
+        constraints=[
+            "Do not modify any files other than src/app.js and tests/api.test.js",
+            "Do not touch files outside src/app.js",
+            "Only modify src/app.js and tests/api.test.js; never touch tests/test_frozen.py",
+            "Do not edit anything; changes limited to src/app.js, do not touch legacy/",
+            "Read-only repo: changes restricted to: src/app.js and tests/api.test.js",
+        ],
+    )
+
+    forbidden = _spec_forbidden_paths(spec, tmp_path)
+    assert "src/app.js" not in forbidden
+    assert "tests/api.test.js" not in forbidden
+    assert "src" not in forbidden
+    assert "legacy" in forbidden
+    assert "vendor" in forbidden
+    assert "extra/keep.js" in forbidden
+    assert "src/beyond/foo.py" in forbidden
+    assert "tests/test_frozen.py" in forbidden
+
+
+def test_spec_forbidden_paths_ignores_line_pinned_references(tmp_path: Path) -> None:
+    from olympus.core.contracts import GoalSpec, RequirementItem
+    from olympus.stages.orchestrate import _extract_spec_path_candidates, _spec_forbidden_paths
+
+    for rel in ("src/app.js", "src/other.js", "legacy/keep.py"):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+
+    # Single-token line-pinned forms must return no whole-file candidates.
+    assert _extract_spec_path_candidates("src/app.js:173", tmp_path) == []
+    assert _extract_spec_path_candidates("`src/app.js:45-53`", tmp_path) == []
+    assert _extract_spec_path_candidates("src/app.js#L173", tmp_path) == []
+    assert _extract_spec_path_candidates("`src/app.js#L173-L180`", tmp_path) == []
+
+    spec = GoalSpec(
+        goal="Fix bug",
+        requirements=[
+            RequirementItem(
+                id="R1",
+                description="Apply fix",
+                acceptance_criteria=["Passes"],
+            )
+        ],
+        out_of_scope=[
+            "改造 /shared/markdown.js 路由（src/app.js:173）。",
+            "Do not change unrelated route in src/app.js:173-180.",
+            "Do not touch helper at `src/app.js:45-53` or src/other.js#L173",
+            "Avoid changing `src/other.js#L10-L20`",
+            "Do not modify legacy/keep.py: keep behavior unchanged",
+        ],
+        constraints=[
+            "Do not alter `src/app.js:173` route handler",
+        ],
+    )
+
+    forbidden = _spec_forbidden_paths(spec, tmp_path)
+    assert "src/app.js" not in forbidden
+    assert "src/other.js" not in forbidden
+    assert all(
+        ":173" not in item and ":45-53" not in item and "#L" not in item
+        for item in forbidden
+    )
+    assert "legacy/keep.py" in forbidden
+
+
+def test_spec_forbidden_paths_requirement_targets_precede_out_of_scope_but_keep_constraint_freezes(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.contracts import (
+        AcceptanceCriterion,
+        EarsPattern,
+        GoalSpec,
+        RequirementItem,
+    )
+    from olympus.stages.orchestrate import _spec_forbidden_paths
+
+    for rel in (
+        "src/app.js",
+        "src/goal_target.js",
+        "src/ears_target.js",
+        "tests/api.test.js",
+        "tests/test_frozen.py",
+        "legacy/old.py",
+        "docs/frozen.md",
+    ):
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+
+    spec = GoalSpec(
+        goal="Patch `src/goal_target.js:12` without modifying legacy/",
+        requirements=[
+            RequirementItem(
+                id="REQ-1",
+                description="Modify src/app.js to sanitize markdown output",
+                acceptance_criteria=[
+                    "Add regression tests in tests/api.test.js",
+                    "Keep tests/test_frozen.py passing",
+                ],
+                ears_criteria=[
+                    AcceptanceCriterion(
+                        id="AC-1",
+                        pattern=EarsPattern.EVENT_DRIVEN,
+                        condition="a request hits src/ears_target.js",
+                        outcome="src/app.js returns sanitized HTML",
+                    )
+                ],
+            )
+        ],
+        out_of_scope=[
+            "Unrelated route handlers inside src/app.js",
+            "Large refactors of tests/api.test.js or src/goal_target.js",
+            "Performance tuning of src/ears_target.js",
+            "legacy/",
+            "Do not edit docs/frozen.md",
+        ],
+        constraints=[
+            "Test freeze: do not modify tests/test_frozen.py",
+        ],
+    )
+
+    forbidden = _spec_forbidden_paths(spec, tmp_path)
+    assert "src/app.js" not in forbidden
+    assert "src/goal_target.js" not in forbidden
+    assert "src/ears_target.js" not in forbidden
+    assert "tests/api.test.js" not in forbidden
+    assert "legacy" in forbidden
+    assert "docs/frozen.md" in forbidden
+    assert "tests/test_frozen.py" in forbidden
+
+
 class _RepairAwareWorker:
     """Write scripted task files, then apply scripted repairs on task-less turns."""
 

@@ -4100,6 +4100,28 @@
         "title": "ExecutionStrategy",
         "type": "string"
       },
+      "FailureSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "active_pause_blocked": {
+            "default": false,
+            "title": "Active Pause Blocked",
+            "type": "boolean"
+          },
+          "failure_count": {
+            "default": 0,
+            "title": "Failure Count",
+            "type": "integer"
+          },
+          "human_intervention_count": {
+            "default": 0,
+            "title": "Human Intervention Count",
+            "type": "integer"
+          }
+        },
+        "title": "FailureSummary",
+        "type": "object"
+      },
       "FilesystemBrowseEntry": {
         "additionalProperties": false,
         "properties": {
@@ -8466,6 +8488,16 @@
       "RunProjection": {
         "additionalProperties": false,
         "properties": {
+          "active_pause": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowPause"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "approval_reviews": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ApprovalReview"
@@ -8534,6 +8566,9 @@
             },
             "title": "Events",
             "type": "array"
+          },
+          "failure_summary": {
+            "$ref": "#/components/schemas/FailureSummary"
           },
           "hermes_workers": {
             "items": {
@@ -11104,6 +11139,28 @@
       "WorkflowPause": {
         "additionalProperties": false,
         "properties": {
+          "event_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Seq"
+          },
+          "event_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Type"
+          },
           "node": {
             "anyOf": [
               {
@@ -11115,6 +11172,17 @@
             ],
             "title": "Node"
           },
+          "pause_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Kind"
+          },
           "reason": {
             "anyOf": [
               {
@@ -11125,6 +11193,17 @@
               }
             ],
             "title": "Reason"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
           }
         },
         "title": "WorkflowPause",

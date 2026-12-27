@@ -14,7 +14,15 @@ import type {
 import { useT } from "../i18n";
 import { localizedTable } from "../i18n/localized";
 import { isEmptyComparisonGap } from "../lib/goalSpecGuide";
-import { APPROVAL_BUTTONS, APPROVAL_LABELS, localizeError, taskBlocker, type Variant } from "../lib/labels";
+import {
+  APPROVAL_BUTTONS,
+  APPROVAL_LABELS,
+  localizeError,
+  NODE_LABELS,
+  taskBlocker,
+  type Variant,
+} from "../lib/labels";
+import { activeNonClarificationPause, pauseKindDisplayKey } from "../lib/pauseDetails";
 import type { ApprovalOrigin, Workbench, WorkbenchState } from "../state/workbench";
 import { GoalSpecEditorialReview } from "./GoalSpecEditorial";
 import { PlanDeliveryReview } from "./PlanDeliveryReview";
@@ -376,6 +384,108 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
     .replace(/\s*\n+\s*/g, t("，"))
     .trim();
   const localized = blocker ? cleanDetail : localizeError(cleanDetail);
+  const nonClarificationPause =
+    !blocker && reviews.size === 0 ? activeNonClarificationPause(projection) : null;
+
+  if (nonClarificationPause) {
+    const rawNode = nonClarificationPause.node || nonClarificationPause.stage || "workflow";
+    const nodeLabel =
+      (nonClarificationPause.node && NODE_LABELS[nonClarificationPause.node]) || rawNode;
+    const kindLabel = t(pauseKindDisplayKey(nonClarificationPause.pauseKind));
+    const showRawKind =
+      kindLabel.toLowerCase() !== nonClarificationPause.pauseKind.toLowerCase();
+    const canResume = Boolean(
+      projection.status === "paused" &&
+        gateBanner &&
+        Array.isArray(gateBanner.actions) &&
+        gateBanner.actions.includes("resume"),
+    );
+    const eventSeq = nonClarificationPause.eventSeq;
+    const reasonText =
+      nonClarificationPause.reason || localized || t("工作流节点已暂停，未附带详细原因");
+    return (
+      <section
+        className="hitl-banner pause-reason-card"
+        id="hitl-banner"
+        data-tone="warn"
+        data-kind={gateBanner?.kind || "stage_paused"}
+        data-pause-kind={nonClarificationPause.pauseKind}
+        aria-live="polite"
+      >
+        <div className="pause-reason-body" id="pause-reason-card">
+          <div className="pause-reason-head">
+            <p className="hitl-headline" id="hitl-headline">
+              <span aria-hidden="true">⚠</span>
+              <span>{t("运行已暂停 · 阶段受阻")}</span>
+            </p>
+            <div className="pause-reason-meta">
+              <Badge variant="warn" id="pause-reason-stage">
+                {t("阶段 / 节点：{node}", {
+                  node: nodeLabel !== rawNode ? `${nodeLabel} (${rawNode})` : rawNode,
+                })}
+              </Badge>
+              <Badge variant="muted" id="pause-reason-kind">
+                {showRawKind ? `${kindLabel} (${nonClarificationPause.pauseKind})` : kindLabel}
+              </Badge>
+              {eventSeq !== undefined && (
+                <button
+                  type="button"
+                  className="pause-reason-event-link"
+                  id="pause-reason-event-ref"
+                  onClick={() =>
+                    workbench.openOracleTab(projection.run_id, { view: "events", eventSeq })
+                  }
+                >
+                  #{eventSeq} ↗
+                </button>
+              )}
+            </div>
+          </div>
+          <p className="pause-reason-message" id="pause-reason-message">
+            {reasonText}
+          </p>
+          <p className="hitl-detail" id="hitl-detail">
+            {t("请先排查上述阻塞原因，修复后可从当前断点重试，或在事件浏览器中查看完整上下文。")}
+          </p>
+        </div>
+        <div className="hitl-actions" id="hitl-gate-actions">
+          {canRetry && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              id="btn-retry-workflow"
+              disabled={recovering}
+              onClick={() => void workbench.retryWorkflow()}
+            >
+              {t("从断点重试")}
+            </button>
+          )}
+          {canResume && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              id="btn-resume-paused"
+              onClick={() => void workbench.togglePause()}
+            >
+              {t("恢复运行")}
+            </button>
+          )}
+          {eventSeq !== undefined && (
+            <button
+              type="button"
+              className="btn"
+              id="btn-pause-inspect-event"
+              onClick={() =>
+                workbench.openOracleTab(projection.run_id, { view: "events", eventSeq })
+              }
+            >
+              {t("查看事件 #{seq}", { seq: eventSeq })}
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section

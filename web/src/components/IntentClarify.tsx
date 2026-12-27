@@ -149,6 +149,8 @@ export function ClarifyPanel({
       void workbench.submitClarify(answers, clarificationNote);
     }
   };
+  const activePause = projection?.active_pause ?? projection?.workflow?.paused ?? null;
+  const isCraftClarify = Boolean(showForm && !projection?.spec);
   return (
     <section className="clarify-panel" id="clarify-panel" hidden={!effectiveShowPanel} aria-labelledby="clarify-title">
       <div className="card-head">
@@ -157,12 +159,19 @@ export function ClarifyPanel({
         </h2>
         <span className="card-note">
           {showForm
-            ? t("回答后生成新的 GoalSpec 版本，旧批准指纹随之失效")
+            ? isCraftClarify
+              ? t("补充澄清信息后将恢复当前工作流继续执行")
+              : t("回答后生成新的 GoalSpec 版本，旧批准指纹随之失效")
             : t("补充约束已随澄清记录保存，融合状态会同步更新")}
         </span>
       </div>
       {showForm ? (
         <>
+          {isCraftClarify && activePause?.reason ? (
+            <p className="clarify-craft-reason" id="clarify-craft-reason">
+              {activePause.reason}
+            </p>
+          ) : null}
           <div className="clarify-items" id="clarify-items" ref={items} key={signature}>
             {pending.map((amb) => (
               <ClarifyItem amb={amb} key={amb.id} />

@@ -69,7 +69,8 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
   const visible = useMemo(() => rows.filter(({ record, keyEvent, label, category }) => {
     if ((!all && !keyEvent) || filters.some(([field]) => selected[field] && selected[field] !== record[field])) return false;
     if (exactSeq !== undefined) return record.event_seq === exactSeq;
-    return !query || [record.event_type, record.stage, record.actor, record.task_id, record.tool, record.summary,
+    return !query || [record.event_type, record.stage, record.actor, record.task_id, record.node,
+      record.pause_kind, record.tool, record.reason, record.summary,
       label ? t(label) : "", category ? t(category) : ""].some(value => value?.toLocaleLowerCase(locale).includes(query));
   }), [all, exactSeq, locale, query, rows, selected, t]);
   const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
@@ -245,7 +246,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
         const evidence = JSON.stringify(record, null, 2);
         const link = eventLink(projection.run_id, record.event_seq);
         const taskId = record.task_id;
-        const metadata = [record.actor, taskId, record.stage, record.tool].filter(Boolean).join(" · ");
+        const metadata = [record.actor, taskId, record.node, record.stage, record.tool].filter(Boolean).join(" · ");
         const isSelected = activeSeq === record.event_seq;
         const summaryJsonKey = `${record.event_seq}:summary-json`;
         const detailJsonKey = `${record.event_seq}:detail-json`;

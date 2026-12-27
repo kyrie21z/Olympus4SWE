@@ -409,12 +409,15 @@ export function clarifyPanelVisibility(projection: RunProjection | null | undefi
   const pending = projection ? pendingAmbiguities(projection) : [];
   const submittedNotes = projection?.clarification_notes || [];
   const hasUnconsumedNotes = !isTerminal && submittedNotes.some((note) => !note.consumed);
+  const activePause = projection?.active_pause ?? projection?.workflow?.paused ?? null;
+  const pauseKind = (activePause?.pause_kind || "").trim().toLowerCase();
   const pausedCraftClarify = Boolean(
     inAlign &&
       !projection?.spec &&
       (projection?.status === "awaiting_human" || projection?.status === "paused") &&
-      projection?.workflow?.paused?.node &&
-      projection?.workflow?.family !== "sdlc",
+      activePause?.node &&
+      projection?.workflow?.family !== "sdlc" &&
+      pauseKind === "clarify",
   );
   const showForm =
     pending.length > 0 ||

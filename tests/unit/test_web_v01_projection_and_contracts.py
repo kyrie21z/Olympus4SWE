@@ -995,3 +995,177 @@ def test_delivery_output_wsl_windows_translation_and_quote_guard(tmp_path: Path)
     assert linux_out is not None
     assert linux_out["windows_output_dir"] is None
     assert linux_out["windows_launch_command"] is None
+
+
+def test_pstack_hillclimb_blocked_pause_projects_reason_and_failure_summary(
+    tmp_path: Path,
+) -> None:
+    """Issue #578: non-clarification hillclimb pause projects active_pause, banner, and counts."""
+    store = RunStore(tmp_path / "runs.db")
+    run_id = store.create_run(
+        run_id="run-hillclimb-freeze",
+        title="Optimize matrix kernel",
+        workflow_name="pstack_hillclimb",
+    )
+    reason = (
+        "Failed to freeze harness before iteration 1: "
+        "Frozen harness path 'scripts/eval_metric.py' does not exist"
+    )
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.node_started",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "kind": "hillclimb_loop"},
+    )
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.node_paused",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "reason": reason},
+    )
+    paused_ev = store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.paused",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "reason": reason},
+    )
+    store.set_run_status(
+        run_id,
+        RunStatus.AWAITING_HUMAN,
+        actor="supervisor",
+        stage="graph",
+        detail={"paused_node": "hillclimb", "pause_reason": reason},
+    )
+
+    projection = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(projection)
+
+    active_pause = projection["active_pause"]
+    assert active_pause is not None
+    assert active_pause["node"] == "hillclimb"
+    assert active_pause["pause_kind"] == "blocked"
+    assert active_pause["reason"] == reason
+    assert active_pause["event_seq"] == paused_ev.event_seq
+    assert active_pause["event_type"] == "graph.paused"
+    assert active_pause["stage"]
+
+    assert projection["workflow"]["paused"]["node"] == "hillclimb"
+    assert projection["workflow"]["paused"]["pause_kind"] == "blocked"
+    assert projection["workflow"]["paused"]["reason"] == reason
+    assert projection["workflow"]["paused"]["event_seq"] == paused_ev.event_seq
+    assert projection["unresolved_blockers"] == []
+
+    banner = projection["hitl_banner"]
+    assert banner is not None
+    assert banner["kind"] == "stage_paused"
+    assert banner["tone"] == "warn"
+    assert banner["detail"] == reason
+    assert banner["actions"] == ["retry_workflow"]
+
+    summary = projection["failure_summary"]
+    assert summary["failure_count"] == 1
+    assert summary["human_intervention_count"] == 1
+    assert summary["active_pause_blocked"] is True
+
+
+def test_pstack_craft_node_paused_only_and_clarify_pause_classification(
+    tmp_path: Path,
+) -> None:
+    """Issue #578: graph.node_paused-only blocked pause vs explicit clarify pause stay distinct."""
+    store = RunStore(tmp_path / "runs.db")
+
+    # 1. Blocked pause emitted via graph.node_paused only (no graph.paused) + secret redaction.
+    blocked_id = store.create_run(
+        run_id="run-craft-node-paused",
+        title="Fix parser edge case",
+        workflow_name="pstack_craft",
+    )
+    node_ev = store.append_event(
+        run_id=blocked_id,
+        stage="craft",
+        event_type="graph.node_paused",
+        actor="workflow_engine",
+        payload={
+            "node": "build",
+            "pause_kind": "blocked",
+            "reason": "Build harness rejected diff with token sk-secret-1234567890abcdef",
+        },
+    )
+    store.set_run_status(blocked_id, RunStatus.AWAITING_HUMAN, actor="supervisor", stage="graph")
+
+    blocked_proj = build_run_projection(store, tmp_path, blocked_id)
+    RunProjection.model_validate(blocked_proj)
+    assert blocked_proj["active_pause"] is not None
+    assert blocked_proj["active_pause"]["node"] == "build"
+    assert blocked_proj["active_pause"]["stage"] == "craft"
+    assert blocked_proj["active_pause"]["pause_kind"] == "blocked"
+    assert blocked_proj["active_pause"]["event_seq"] == node_ev.event_seq
+    assert "sk-secret-1234567890abcdef" not in (blocked_proj["active_pause"]["reason"] or "")
+    assert blocked_proj["workflow"]["paused"]["node"] == "build"
+    assert blocked_proj["workflow"]["node_statuses"]["build"] == "paused"
+    assert blocked_proj["hitl_banner"]["kind"] == "stage_paused"
+    assert blocked_proj["failure_summary"] == {
+        "failure_count": 1,
+        "human_intervention_count": 1,
+        "active_pause_blocked": True,
+    }
+
+    # 2. Genuine pstack_craft clarification pause keeps pause_kind='clarify' and 0 failures.
+    clarify_id = store.create_run(
+        run_id="run-craft-clarify",
+        title="Support number formats",
+        workflow_name="pstack_craft",
+    )
+    store.append_event(
+        run_id=clarify_id,
+        stage="craft",
+        event_type="craft.evidence_recorded",
+        actor="prometheus",
+        payload={"unresolved_questions": ["Should decimals be supported?"]},
+    )
+    store.append_event(
+        run_id=clarify_id,
+        stage="graph",
+        event_type="graph.paused",
+        actor="workflow_engine",
+        payload={"node": "explore", "reason": "Should decimals be supported?"},
+    )
+    store.set_run_status(clarify_id, RunStatus.AWAITING_HUMAN, actor="supervisor", stage="graph")
+
+    clarify_proj = build_run_projection(store, tmp_path, clarify_id)
+    RunProjection.model_validate(clarify_proj)
+    assert clarify_proj["active_pause"] is not None
+    assert clarify_proj["active_pause"]["pause_kind"] == "clarify"
+    assert clarify_proj["hitl_banner"] is None
+    assert clarify_proj["failure_summary"] == {
+        "failure_count": 0,
+        "human_intervention_count": 1,
+        "active_pause_blocked": False,
+    }
+
+    # 3. run.paused with an error payload surfaces detail in run_paused banner & active_pause.
+    err_paused_id = store.create_run(
+        run_id="run-error-paused",
+        title="Arena candidate timeout",
+        workflow_name="pstack_arena",
+    )
+    store.append_event(
+        run_id=err_paused_id,
+        stage="arena",
+        event_type="run.paused",
+        actor="arena",
+        payload={"node": "arena_race", "error": "Sandbox worktree creation failed"},
+    )
+    store.set_run_status(err_paused_id, RunStatus.PAUSED, actor="supervisor", stage="arena")
+
+    err_paused_proj = build_run_projection(store, tmp_path, err_paused_id)
+    RunProjection.model_validate(err_paused_proj)
+    assert err_paused_proj["active_pause"]["pause_kind"] == "blocked"
+    assert err_paused_proj["active_pause"]["reason"] == "Sandbox worktree creation failed"
+    assert err_paused_proj["hitl_banner"]["kind"] == "run_paused"
+    assert err_paused_proj["hitl_banner"]["tone"] == "warn"
+    assert err_paused_proj["hitl_banner"]["detail"] == "Sandbox worktree creation failed"
+    assert err_paused_proj["failure_summary"]["active_pause_blocked"] is True

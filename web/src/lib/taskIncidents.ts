@@ -1,5 +1,6 @@
 import type { RunEvent } from "../api/types";
-import { publicEvidenceSummary } from "./evidenceId";
+import { publicEvidenceSummary, publicId } from "./evidenceId";
+import { extractPauseEventDetail, isBlockedPauseEvent } from "./pauseDetails";
 
 type Note = { seq: number; actor: string; label: string };
 export type AttemptRef = { number: number; seq: number };
@@ -30,7 +31,19 @@ export function taskFailureLabel(event: RunEvent) {
   }
 }
 
-/** Store a version only when a task's incident changes; scrubbing looks up that prefix. */
+function stageIncidentLabel(event: RunEvent): string | undefined {
+  if (isBlockedPauseEvent(event)) {
+    if (event.event_type === "graph.node_paused") return "节点执行受阻暂停";
+    if (event.event_type === "run.paused") return "运行异常暂停";
+    return "工作流受阻暂停";
+  }
+  if (event.event_type === "graph.failed") return "工作流执行中断";
+  if (event.event_type === "graph.node_error") return "节点执行出错";
+  if (event.event_type === "spec.resynthesis_failed") return "需求融合失败";
+  return undefined;
+}
+
+/** Store a version only when a task or stage incident changes; scrubbing looks up that prefix. */
 export function indexIncidents(events: RunEvent[]) {
   const byTask = new Map<string, { seq: number; card: TaskIncident }[]>();
   function record(seq: number, card: TaskIncident) {
@@ -39,13 +52,70 @@ export function indexIncidents(events: RunEvent[]) {
     else byTask.set(card.id, [{ seq, card }]);
   }
   const attempts = new Map<string, number>();
+  const activeStageIds = new Set<string>();
   for (const event of events) {
     const p = event.payload ?? {};
-    const id = p.task_id;
-    if (typeof id !== "string" || !id) continue;
     const kind = event.event_type;
     const seq = event.event_seq;
     const actor = event.actor;
+    const id = p.task_id;
+    if (typeof id !== "string" || !id) {
+      const stageFailure = stageIncidentLabel(event);
+      if (stageFailure) {
+        const detail = extractPauseEventDetail(event);
+        const stageId = detail.node ?? detail.stage ?? "workflow";
+        const existing = byTask.get(stageId)?.at(-1)?.card;
+        // Pair graph.paused immediately after graph.node_paused as one incident with human-intervention follow-up.
+        if (
+          kind === "graph.paused" &&
+          existing &&
+          !existing.result &&
+          !existing.restart &&
+          existing.reason === detail.reason
+        ) {
+          record(seq, { ...existing, intervention: { seq, actor, label: "等待人工介入" } });
+          continue;
+        }
+        activeStageIds.add(stageId);
+        record(seq, {
+          id: stageId,
+          failure: { seq, actor, label: stageFailure },
+          reason: detail.reason,
+        });
+        continue;
+      }
+      if (activeStageIds.size > 0) {
+        const nodeId = publicId(p.node) ? p.node : undefined;
+        if (kind === "graph.node_started" && nodeId && activeStageIds.has(nodeId)) {
+          const existing = byTask.get(nodeId)?.at(-1)?.card;
+          if (existing && !existing.result) {
+            record(seq, { ...existing, restart: { seq, actor, label: "节点已重新开始" } });
+          }
+        } else if (kind === "graph.node_finished" && nodeId && activeStageIds.has(nodeId)) {
+          const existing = byTask.get(nodeId)?.at(-1)?.card;
+          if (existing && !existing.result) {
+            record(seq, { ...existing, result: { seq, actor, label: "节点已恢复完成" } });
+            activeStageIds.delete(nodeId);
+          }
+        } else if (kind === "run.resumed") {
+          for (const stageId of activeStageIds) {
+            const existing = byTask.get(stageId)?.at(-1)?.card;
+            if (existing && !existing.result) {
+              record(seq, { ...existing, intervention: { seq, actor, label: "运行已恢复" } });
+            }
+          }
+        } else if (kind === "graph.finished") {
+          for (const stageId of [...activeStageIds]) {
+            const existing = byTask.get(stageId)?.at(-1)?.card;
+            if (existing && !existing.result) {
+              record(seq, { ...existing, result: { seq, actor, label: "工作流已完成" } });
+            }
+            activeStageIds.delete(stageId);
+          }
+        }
+      }
+      continue;
+    }
     const raw = kind === "agent.swimlane" ? p.attempts : p.attempt;
     const count = positiveAttempt(raw);
     if (kind === "task.leased") {

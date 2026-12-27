@@ -15,3 +15,5 @@ export function publicEvidenceSummary(value: unknown): string | undefined {
   const summary = value.trim();
   if (/^[\p{L}\p{N} .,!?()[\]_'*，。！？、（）“”‘’\-]{1,180}$/u.test(summary)) return summary;
 }
+
+export { publicPauseDetail } from "./pauseDetails";

@@ -46,6 +46,7 @@ from olympus.core.host_exec_policy import redact_secrets
 from olympus.core.store import NotFoundError, RunStore
 from olympus.graph import load_workflow
 from olympus.graph.progress import (
+    GATE_SPECS,
     PANTHEON_SEATS,
     build_workflow_view,
     classify_run_board,
@@ -74,6 +75,401 @@ _LOGGER = logging.getLogger(__name__)
 _NOISE_LINE = re.compile(r"[=\-_*·~]{4,}(?:.*[=\-_*·~]{4,})?")
 
 _TOOL_STATUSES = ("ok", "error", "denied")
+
+_NON_ERROR_PAUSE_KINDS = frozenset(
+    {
+        "clarify",
+        "approval",
+        "direction",
+        "manual_pause",
+        "awaiting_human",
+        "requirement_selection",
+        "plan_handoff",
+        "four_agent_spec_ruling",
+    }
+)
+_ROUTINE_PAUSE_REASONS = frozenset(
+    {
+        "human_gate",
+        "awaiting",
+        "awaiting_human",
+        "human_paused",
+        "manual_pause",
+        "paused_by_human",
+        "clarify",
+        "direction",
+        "approval",
+    }
+)
+_GATE_PAUSE_NODES = frozenset(
+    {
+        "gate_spec",
+        "gate_design",
+        "gate_plan",
+        "gate_direction",
+        "align",
+        "deliberate_design",
+    }
+)
+_PAUSE_BOUNDARY_EVENTS = frozenset(
+    {
+        "graph.node_started",
+        "graph.finished",
+        "run.resumed",
+        "session.continued",
+        "craft.recovery_reset",
+        "deliberation.round_started",
+    }
+)
+_EXPLICIT_PAUSE_EVENTS = frozenset(
+    {
+        "graph.paused",
+        "graph.node_paused",
+        "run.paused",
+        "session.paused",
+        "session.awaiting_human",
+        "run.awaiting_human",
+    }
+)
+
+
+def _is_explicit_pause_event(event: RunEvent) -> bool:
+    return event.event_type in _EXPLICIT_PAUSE_EVENTS or event.event_type.endswith(".paused")
+
+
+def _extract_pause_reason(payload: Mapping[str, Any]) -> str | None:
+    for key in ("reason", "pause_reason", "error", "failure", "message", "detail"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return redact_secrets(raw.strip())
+    return None
+
+
+def _extract_pause_node(payload: Mapping[str, Any]) -> str | None:
+    for key in ("node", "paused_node"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    raw_gate = payload.get("gate")
+    if isinstance(raw_gate, str) and raw_gate in GATE_SPECS:
+        return GATE_SPECS[raw_gate]["node"]
+    return None
+
+
+def _node_phase_from_workflow(workflow_view: Mapping[str, Any], node: str | None) -> str | None:
+    if not node:
+        return None
+    graph_desc = workflow_view.get("graph")
+    raw_nodes = graph_desc.get("nodes") if isinstance(graph_desc, Mapping) else None
+    if not isinstance(raw_nodes, list):
+        return None
+    for entry in raw_nodes:
+        if isinstance(entry, Mapping) and entry.get("name") == node:
+            phase = entry.get("phase")
+            if isinstance(phase, str) and phase.strip():
+                return phase.strip()
+    return None
+
+
+def _has_craft_unresolved_questions_before(events: Sequence[RunEvent], pause_index: int) -> bool:
+    for idx in range(pause_index - 1, -1, -1):
+        ev = events[idx]
+        if ev.event_type in (
+            "graph.node_started",
+            "craft.recovery_reset",
+            "craft.clarification_recorded",
+        ):
+            break
+        if ev.event_type == "craft.evidence_recorded":
+            raw_questions = ev.payload.get("unresolved_questions")
+            if isinstance(raw_questions, list) and any(
+                isinstance(item, str) and item.strip() for item in raw_questions
+            ):
+                return True
+    return False
+
+
+def _classify_pause_kind(
+    *,
+    explicit_kind: str | None,
+    event_type: str | None,
+    node: str | None,
+    reason: str | None,
+    run_status: RunStatus,
+    spec: GoalSpec | None,
+    spec_approved: bool,
+    has_craft_questions: bool,
+    status_to: str | None = None,
+) -> str:
+    if explicit_kind:
+        return explicit_kind
+    if node == "explore" and has_craft_questions:
+        return "clarify"
+    if (
+        spec is not None
+        and not spec_approved
+        and spec.unresolved_blockers()
+        and node in (None, "align", "gate_spec")
+    ):
+        return "clarify"
+    if node in ("gate_spec", "gate_design", "gate_plan"):
+        return "approval"
+    if node in ("gate_direction", "deliberate_design"):
+        return "direction"
+    lowered_reason = (reason or "").strip().lower()
+    if (
+        event_type == "run.paused"
+        or (event_type == "run.status_changed" and status_to == RunStatus.PAUSED.value)
+    ) and (not lowered_reason or lowered_reason in _ROUTINE_PAUSE_REASONS):
+        return "manual_pause"
+    if lowered_reason and lowered_reason not in _ROUTINE_PAUSE_REASONS:
+        return "blocked"
+    if node and node not in _GATE_PAUSE_NODES:
+        return "blocked"
+    if run_status == RunStatus.PAUSED:
+        return "manual_pause"
+    return "awaiting_human"
+
+
+def _is_error_pause(active_pause: Mapping[str, Any] | None) -> bool:
+    if not active_pause:
+        return False
+    kind = str(active_pause.get("pause_kind") or "").strip().lower()
+    if kind in _NON_ERROR_PAUSE_KINDS:
+        return False
+    if kind:
+        return True
+    reason = str(active_pause.get("reason") or "").strip().lower()
+    return bool(reason and reason not in _ROUTINE_PAUSE_REASONS)
+
+
+def _extract_active_pause(
+    snap: Mapping[str, Any],
+    events: Sequence[RunEvent],
+    workflow_view: Mapping[str, Any],
+    *,
+    spec: GoalSpec | None,
+    spec_approved: bool,
+) -> dict[str, Any] | None:
+    run_status: RunStatus = snap["status"]
+    if run_status not in (RunStatus.AWAITING_HUMAN, RunStatus.PAUSED):
+        return None
+
+    explicit_matches: list[tuple[int, RunEvent]] = []
+    status_matches: list[tuple[int, RunEvent]] = []
+    for idx in range(len(events) - 1, -1, -1):
+        ev = events[idx]
+        if ev.event_type in _PAUSE_BOUNDARY_EVENTS:
+            break
+        if ev.event_type == "graph.started" and (explicit_matches or status_matches):
+            break
+        if _is_explicit_pause_event(ev):
+            explicit_matches.append((idx, ev))
+        elif (
+            ev.event_type == "run.status_changed"
+            and ev.payload.get("to")
+            in (
+                RunStatus.AWAITING_HUMAN.value,
+                RunStatus.PAUSED.value,
+            )
+            and (
+                ev.payload.get("to") == RunStatus.PAUSED.value
+                or _extract_pause_node(ev.payload) is not None
+                or _extract_pause_reason(ev.payload) is not None
+                or bool(str(ev.payload.get("pause_kind") or "").strip())
+            )
+        ):
+            status_matches.append((idx, ev))
+
+    ordered_matches = explicit_matches + status_matches
+    wf_paused = workflow_view.get("paused")
+    wf_paused_map = wf_paused if isinstance(wf_paused, Mapping) else None
+
+    if not ordered_matches and wf_paused_map is None:
+        return None
+
+    primary_idx, primary_event = ordered_matches[0] if ordered_matches else (-1, None)
+
+    node: str | None = None
+    stage: str | None = None
+    explicit_kind: str | None = None
+    reason: str | None = None
+    status_to: str | None = None
+
+    for _, ev in ordered_matches:
+        payload = ev.payload
+        if node is None:
+            node = _extract_pause_node(payload)
+        if reason is None:
+            reason = _extract_pause_reason(payload)
+        if explicit_kind is None:
+            raw_kind = payload.get("pause_kind")
+            if isinstance(raw_kind, str) and raw_kind.strip():
+                explicit_kind = raw_kind.strip()
+        if stage is None:
+            for key in ("paused_stage", "stage"):
+                raw_stage = payload.get(key)
+                if isinstance(raw_stage, str) and raw_stage.strip():
+                    stage = raw_stage.strip()
+                    break
+        if status_to is None and ev.event_type == "run.status_changed":
+            raw_to = payload.get("to")
+            if isinstance(raw_to, str) and raw_to.strip():
+                status_to = raw_to.strip()
+
+    if wf_paused_map is not None:
+        if node is None and isinstance(wf_paused_map.get("node"), str):
+            node = wf_paused_map["node"].strip() or None
+        if reason is None and isinstance(wf_paused_map.get("reason"), str):
+            raw_wf_reason = wf_paused_map["reason"].strip()
+            reason = redact_secrets(raw_wf_reason) if raw_wf_reason else None
+
+    if stage is None:
+        if primary_event is not None and primary_event.stage and primary_event.stage != "graph":
+            stage = primary_event.stage
+        else:
+            stage = _node_phase_from_workflow(workflow_view, node) or node
+            if stage is None and primary_event is not None and primary_event.stage:
+                stage = primary_event.stage
+
+    has_craft_questions = (
+        _has_craft_unresolved_questions_before(events, primary_idx)
+        if primary_idx >= 0
+        else False
+    )
+    pause_kind = _classify_pause_kind(
+        explicit_kind=explicit_kind,
+        event_type=primary_event.event_type if primary_event is not None else None,
+        node=node,
+        reason=reason,
+        run_status=run_status,
+        spec=spec,
+        spec_approved=spec_approved,
+        has_craft_questions=has_craft_questions,
+        status_to=status_to,
+    )
+
+    pause_entry: dict[str, Any] = {
+        "node": node,
+        "reason": reason,
+        "pause_kind": pause_kind,
+    }
+    if stage:
+        pause_entry["stage"] = stage
+    if primary_event is not None:
+        pause_entry["event_seq"] = primary_event.event_seq
+        pause_entry["event_type"] = primary_event.event_type
+    return pause_entry
+
+
+def _build_failure_summary(
+    events: Sequence[RunEvent],
+    active_pause: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    failure_count = 0
+    human_intervention_count = 0
+    last_blocked_node_pause: tuple[str | None, str | None] | None = None
+
+    for idx, ev in enumerate(events):
+        et = ev.event_type
+        p = ev.payload
+        if et in (
+            "task.diff_gate_rejected",
+            "task.escape_hatch_rejected",
+            "task.failed",
+            "task.blocked",
+            "post_dag.repair_rejected",
+            "hermes.worker_failed",
+            "hermes.worker_timed_out",
+            "hermes.worker_promotion_rejected",
+            "graph.failed",
+            "graph.node_error",
+            "spec.resynthesis_failed",
+            "craft.diff_gate_rejected",
+            "craft.failing_test_still_red",
+        ):
+            failure_count += 1
+            last_blocked_node_pause = None
+            continue
+        if et == "agent.swimlane" and p.get("status") in ("blocked", "failed"):
+            failure_count += 1
+            continue
+        if et in ("review.verdict_recorded", "check.command_completed", "product.verified"):
+            if p.get("passed") is False:
+                failure_count += 1
+            continue
+        if et == "post_dag.repro_rechecked":
+            checked = p.get("checked_count")
+            still_failing = p.get("still_failing_count")
+            if (
+                isinstance(checked, int)
+                and checked > 0
+                and isinstance(still_failing, int)
+                and 0 < still_failing <= checked
+            ):
+                failure_count += 1
+            continue
+        if et in (
+            "task.retried_by_human",
+            "task.reassigned_human",
+            "task.accepted_with_risk",
+            "run.revision_requested",
+            "run.reopened",
+            "hermes.worker_cancelled",
+            "craft.clarification_recorded",
+            "deliberation.human_interjected",
+        ):
+            human_intervention_count += 1
+            last_blocked_node_pause = None
+            continue
+        if _is_explicit_pause_event(ev):
+            node = _extract_pause_node(p)
+            reason = _extract_pause_reason(p)
+            raw_kind = p.get("pause_kind")
+            explicit_kind = (
+                raw_kind.strip()
+                if isinstance(raw_kind, str) and raw_kind.strip()
+                else None
+            )
+            has_q = node == "explore" and _has_craft_unresolved_questions_before(events, idx)
+            kind = _classify_pause_kind(
+                explicit_kind=explicit_kind,
+                event_type=et,
+                node=node,
+                reason=reason,
+                run_status=RunStatus.PAUSED if et == "run.paused" else RunStatus.AWAITING_HUMAN,
+                spec=None,
+                spec_approved=False,
+                has_craft_questions=has_q,
+            )
+            if kind in _NON_ERROR_PAUSE_KINDS:
+                if kind in ("clarify", "manual_pause"):
+                    human_intervention_count += 1
+                last_blocked_node_pause = None
+            else:
+                pair = (node, reason)
+                if et == "graph.paused" and last_blocked_node_pause == pair:
+                    human_intervention_count += 1
+                    last_blocked_node_pause = None
+                else:
+                    failure_count += 1
+                    last_blocked_node_pause = pair if et == "graph.node_paused" else None
+            continue
+        if et in _PAUSE_BOUNDARY_EVENTS:
+            last_blocked_node_pause = None
+
+    active_blocked = _is_error_pause(active_pause)
+    if active_blocked:
+        if failure_count == 0:
+            failure_count = 1
+        if human_intervention_count == 0:
+            human_intervention_count = 1
+
+    return {
+        "failure_count": failure_count,
+        "human_intervention_count": human_intervention_count,
+        "active_pause_blocked": active_blocked,
+    }
 
 
 class TaskBlocker(TypedDict):
@@ -2449,6 +2845,30 @@ def build_run_projection(
         design_approved=design_approved,
         plan_approved=plan_approved,
     )
+    active_pause = _extract_active_pause(
+        snap,
+        events,
+        workflow_view,
+        spec=spec,
+        spec_approved=spec_approved,
+    )
+    if active_pause is not None and (
+        workflow_view.get("paused") is not None
+        or active_pause.get("node") is not None
+        or active_pause.get("reason") is not None
+    ):
+        workflow_view["paused"] = dict(active_pause)
+        paused_node_name = active_pause.get("node")
+        if (
+            isinstance(paused_node_name, str)
+            and paused_node_name in workflow_view.get("node_statuses", {})
+            and workflow_view["node_statuses"][paused_node_name] != "paused"
+        ):
+            workflow_view["node_statuses"][paused_node_name] = "paused"
+            for entry in workflow_view.get("nodes", []):
+                if isinstance(entry, dict) and entry.get("name") == paused_node_name:
+                    entry["status"] = "paused"
+    failure_summary = _build_failure_summary(events, active_pause)
     blueprint_completed = is_blueprint_completed(
         plan=plan,
         plan_approved=plan_approved,
@@ -2672,14 +3092,26 @@ def build_run_projection(
             "actions": ["retry_workflow"],
         }
     elif snap["status"] == RunStatus.PAUSED:
-        hitl_banner = {
-            "kind": "run_paused",
-            "tone": "info",
-            "task_id": None,
-            "headline": "运行已暂停：当前停止派发新任务，等待人工恢复",
-            "detail": "点击右上角「恢复运行」继续调度就绪任务",
-            "actions": ["resume"],
-        }
+        if _is_error_pause(active_pause) and active_pause and active_pause.get("reason"):
+            p_node = active_pause.get("node") or active_pause.get("stage") or "workflow"
+            hitl_banner = {
+                "kind": "run_paused",
+                "tone": "warn",
+                "task_id": None,
+                "failed_node": active_pause.get("node"),
+                "headline": f"节点 {p_node} 执行受阻已暂停，等待人工处理",
+                "detail": str(active_pause["reason"]),
+                "actions": ["resume"],
+            }
+        else:
+            hitl_banner = {
+                "kind": "run_paused",
+                "tone": "info",
+                "task_id": None,
+                "headline": "运行已暂停：当前停止派发新任务，等待人工恢复",
+                "detail": "点击右上角「恢复运行」继续调度就绪任务",
+                "actions": ["resume"],
+            }
     elif pending_resynthesis and resynthesis_error:
         hitl_banner = {
             "kind": "resynthesis_failed",
@@ -2873,6 +3305,23 @@ def build_run_projection(
                 "detail": "点击「从断点重试」即可继续调度剩余就绪任务。",
                 "actions": ["retry_workflow"],
             }
+    elif (
+        snap["status"] == RunStatus.AWAITING_HUMAN
+        and not stage2_running
+        and _is_error_pause(active_pause)
+        and active_pause is not None
+        and (active_pause.get("reason") or active_pause.get("node"))
+    ):
+        p_node = active_pause.get("node") or active_pause.get("stage") or "workflow"
+        hitl_banner = {
+            "kind": "stage_paused",
+            "tone": "warn",
+            "task_id": None,
+            "failed_node": active_pause.get("node"),
+            "headline": f"节点 {p_node} 执行受阻已暂停，等待人工处理",
+            "detail": str(active_pause.get("reason") or "工作流节点暂停，等待人工确认或重试"),
+            "actions": ["retry_workflow"],
+        }
 
     accepted_count = sum(1 for t in tasks if t.status == TaskStatus.ACCEPTED)
     verified_count = sum(
@@ -2939,6 +3388,8 @@ def build_run_projection(
             "ratio_text": f"{accepted_count} / {len(tasks)}",
         },
         "hitl_banner": hitl_banner,
+        "active_pause": active_pause,
+        "failure_summary": failure_summary,
         "approval_reviews": approval_reviews,
         "pending_resynthesis": pending_resynthesis,
         "resynthesis_error": resynthesis_error,

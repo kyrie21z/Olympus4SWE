@@ -29,6 +29,7 @@ const guidance = new Map([
   ["task_blocked", "先核对失败证据，再决定重试、改派或接受风险。"],
   ["run_failed", "检查中断节点的日志，再决定是否从断点重试。"],
   ["run_paused", "运行已暂停，可在顶部恢复调度。"],
+  ["stage_paused", "工作流阶段受阻暂停，请查看阻塞原因后重试或排障。"],
   ["budget_exhausted", "查看预算用量，确认剩余额度。"],
   ["review_delivery", "交付结果待复核，请检查验收证据。"],
   ["blueprint_completed", "蓝图已完成，可在绑定工作区后继续执行。"],

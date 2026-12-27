@@ -198,6 +198,23 @@ export const EN: Record<string, string> = {
   "已提交补充说明": "Submitted clarifications",
   "回答后生成新的 GoalSpec 版本，旧批准指纹随之失效":
     "Answering generates a new GoalSpec version, invalidating the previous approval fingerprint",
+  "补充澄清信息后将恢复当前工作流继续执行":
+    "Submitting your clarification resumes the workflow",
+  "运行已暂停 · 阶段受阻": "Run paused — stage blocked",
+  "阶段 / 节点：{node}": "Stage / Node: {node}",
+  "受阻拦截": "Blocked",
+  "基础设施异常": "Infra error",
+  "验证止损": "Verification stop-loss",
+  "保留集变更审批": "Holdout mutation approval",
+  "人工暂停": "Manual pause",
+  "待审批": "Approval pending",
+  "路线拍板": "Direction ruling",
+  "工作流节点已暂停，未附带详细原因": "Workflow stage paused without a detailed reason",
+  "请先排查上述阻塞原因，修复后可从当前断点重试，或在事件浏览器中查看完整上下文。":
+    "Resolve the blocker above, then retry from checkpoint or inspect the full context in Event browser.",
+  "查看事件 #{seq}": "Inspect event #{seq}",
+  "工作流阶段受阻暂停，请查看阻塞原因后重试或排障。":
+    "Workflow stage paused due to a blocker; inspect the reason before retrying.",
   "补充约束已随澄清记录保存，融合状态会同步更新":
     "The extra constraints are stored with the clarification record; the merge status updates with it",
   "可选：补充产品边界、固定分类、排除项或额外约束…":

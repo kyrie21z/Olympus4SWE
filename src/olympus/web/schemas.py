@@ -729,7 +729,17 @@ class TraversedEdge(StrictModel):
 
 class WorkflowPause(StrictModel):
     node: str | None = None
+    stage: str | None = Field(default=None, exclude_if=_omit_none)
+    pause_kind: str | None = Field(default=None, exclude_if=_omit_none)
     reason: str | None = None
+    event_seq: int | None = Field(default=None, exclude_if=_omit_none)
+    event_type: str | None = Field(default=None, exclude_if=_omit_none)
+
+
+class FailureSummary(StrictModel):
+    failure_count: int = 0
+    human_intervention_count: int = 0
+    active_pause_blocked: bool = False
 
 
 class WorkflowView(StrictModel):
@@ -1186,6 +1196,8 @@ class RunProjection(StrictModel):
     budget: BudgetSummary
     progress: ProgressSummary
     hitl_banner: HitlBanner | None = None
+    active_pause: WorkflowPause | None = None
+    failure_summary: FailureSummary = Field(default_factory=FailureSummary)
     approval_reviews: dict[str, ApprovalReview]
     pending_resynthesis: bool = False
     resynthesis_error: str | None = None

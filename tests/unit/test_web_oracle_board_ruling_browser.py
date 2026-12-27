@@ -710,3 +710,76 @@ def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(
     page.reload()
     expect(page.locator(".clarify-note-pill[data-consumed='true']")).to_have_count(1)
     page.close()
+
+
+def test_pstack_hillclimb_blocked_pause_renders_reason_card_and_surfaces_in_review_and_events(
+    board_server, browser
+):
+    """Issue #578: non-clarification hillclimb pause hides clarify form and shows reason."""
+    store, _, url = board_server
+    run_id = "run-pstack-hillclimb-blocked"
+    reason = "Failed to freeze harness before iteration 1: missing scripts/eval_metric.py"
+    store.create_run(
+        run_id=run_id,
+        title="Hillclimb freeze blocker",
+        workflow_name="pstack_hillclimb",
+    )
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.node_started",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "kind": "hillclimb_loop"},
+    )
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.node_paused",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "reason": reason},
+    )
+    paused_ev = store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.paused",
+        actor="workflow_engine",
+        payload={"node": "hillclimb", "reason": reason},
+    )
+    store.set_run_status(
+        run_id,
+        RunStatus.AWAITING_HUMAN,
+        actor="supervisor",
+        stage="graph",
+        detail={"paused_node": "hillclimb", "pause_reason": reason},
+    )
+
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    expect = playwright.expect
+
+    page.goto(f"{url}/?run={run_id}&lang=en#topology")
+    expect(page.locator("#clarify-panel")).to_be_hidden()
+    expect(page.locator("#pause-reason-card")).to_be_visible()
+    expect(page.locator("#pause-reason-stage")).to_contain_text("hillclimb")
+    expect(page.locator("#pause-reason-kind")).to_contain_text("Blocked")
+    expect(page.locator("#pause-reason-message")).to_contain_text(reason)
+    expect(page.locator("#pause-reason-event-ref")).to_contain_text(f"#{paused_ev.event_seq}")
+
+    # Failure review counts the blocked pause instead of 0 failures / 0 human intervention.
+    page.get_by_role("button", name="Failure review").click()
+    replay = page.get_by_role("dialog", name="Failure review")
+    expect(replay).to_be_visible()
+    expect(replay.get_by_role("button", name="Failures 1")).to_be_visible()
+    expect(replay.get_by_role("button", name="Human intervention 1")).to_be_visible()
+    expect(replay.locator(".incident-card")).to_have_count(1)
+    expect(replay.locator(".incident-card")).to_contain_text("hillclimb")
+    expect(replay.locator(".incident-card")).to_contain_text(reason)
+    replay.get_by_role("button", name="Back to live").click()
+
+    # Clicking the event reference opens Event browser with the pause payload reason preserved.
+    page.locator("#pause-reason-event-ref").click()
+    panel = page.get_by_role("region", name="Run events")
+    expect(panel).to_be_visible()
+    row = panel.locator(f'.event-browser-list > li[data-event-seq="{paused_ev.event_seq}"]')
+    expect(row).to_have_count(1)
+    expect(row).to_contain_text(reason)
+    page.close()

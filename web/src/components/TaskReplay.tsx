@@ -147,9 +147,10 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
           <section className="replay-event" aria-label={t("当前事件")}>
             {event ? <><h3 ref={eventHeading} tabIndex={-1} aria-live="polite">{t(currentStop?.label ?? "当前事件")} <code>#{event.event_seq}</code></h3>
               <code>{event.event_type ?? t("事件类型未显示")}</code>
-              <p>{[event.stage, event.actor].filter(Boolean).join(" · ")}
+              <p>{[event.stage, event.actor, event.node, event.pause_kind].filter(Boolean).join(" · ")}
                 {event.created_at && <> · <time dateTime={event.created_at}>{event.created_at}</time></>}</p>
-              {(currentStop?.target || event.task_id) && <code>{currentStop?.target ?? event.task_id}</code>}
+              {(currentStop?.target || event.task_id || event.node) && <code>{currentStop?.target ?? event.task_id ?? event.node}</code>}
+              {(event.reason || event.summary) && <p className="replay-event-reason">{event.reason ?? event.summary}</p>}
             </> : <p>{t("尚无事件记录")}</p>}
           </section>
           <section className="replay-controls" aria-label={t("回放位置")}>

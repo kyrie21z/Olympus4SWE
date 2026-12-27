@@ -2428,6 +2428,24 @@ export interface components {
          * @enum {string}
          */
         ExecutionStrategy: "serial_handoff" | "contract_first_parallel";
+        /** FailureSummary */
+        FailureSummary: {
+            /**
+             * Active Pause Blocked
+             * @default false
+             */
+            active_pause_blocked: boolean;
+            /**
+             * Failure Count
+             * @default 0
+             */
+            failure_count: number;
+            /**
+             * Human Intervention Count
+             * @default 0
+             */
+            human_intervention_count: number;
+        };
         /** FilesystemBrowseEntry */
         FilesystemBrowseEntry: {
             /**
@@ -4146,6 +4164,7 @@ export interface components {
         };
         /** RunProjection */
         RunProjection: {
+            active_pause?: components["schemas"]["WorkflowPause"] | null;
             /** Approval Reviews */
             approval_reviews: {
                 [key: string]: components["schemas"]["ApprovalReview"];
@@ -4165,6 +4184,7 @@ export interface components {
             design_approved: boolean;
             /** Events */
             events: components["schemas"]["RunEvent"][];
+            failure_summary?: components["schemas"]["FailureSummary"];
             /** Hermes Workers */
             hermes_workers?: components["schemas"]["HermesWorkerView"][];
             hitl_banner?: components["schemas"]["HitlBanner"] | null;
@@ -5131,10 +5151,18 @@ export interface components {
         };
         /** WorkflowPause */
         WorkflowPause: {
+            /** Event Seq */
+            event_seq?: number | null;
+            /** Event Type */
+            event_type?: string | null;
             /** Node */
             node?: string | null;
+            /** Pause Kind */
+            pause_kind?: string | null;
             /** Reason */
             reason?: string | null;
+            /** Stage */
+            stage?: string | null;
         };
         /** WorkflowRunResult */
         WorkflowRunResult: {

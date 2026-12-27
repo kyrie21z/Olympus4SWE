@@ -538,6 +538,19 @@ export const EN: Record<string, string> = {
   // ── App.tsx shell ──────────────────────────────────────────────────────
   "调整检查器宽度": "Resize inspector",
   "{run} · 最近事件 #{seq}": "{run} · latest event #{seq}",
+  "节点执行受阻暂停": "Stage paused (blocked)",
+  "工作流受阻暂停": "Workflow paused (blocked)",
+  "运行异常暂停": "Run paused due to error",
+  "等待人工澄清": "Awaiting clarification",
+  "等待人工介入": "Awaiting human intervention",
+  "已提交澄清说明": "Clarification recorded",
+  "工作流已暂停": "Workflow paused",
+  "节点执行出错": "Node execution error",
+  "需求融合失败": "Spec resynthesis failed",
+  "验收测试仍未通过": "Verification test still failing",
+  "节点已重新开始": "Stage restarted",
+  "节点已恢复完成": "Stage recovered and completed",
+  "工作流已完成": "Workflow completed",
 };
 
 export const ZH: Record<string, string> = {

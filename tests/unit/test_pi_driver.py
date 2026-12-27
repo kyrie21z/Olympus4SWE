@@ -968,21 +968,25 @@ def _run_scope_guard(
     write_scope: Sequence[str],
     forbidden_globs: Sequence[str],
     calls: Sequence[tuple[str, str]],
+    forbidden_abs_paths: Sequence[str] = (),
+    workspace: Path | None = None,
 ) -> list[dict[str, Any]]:
     if shutil.which("node") is None:
         pytest.skip("node is required to execute pi_scope_guard.ts")
-    workspace = tmp_path / "guard-ws"
-    workspace.mkdir(parents=True)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    ws = workspace or (tmp_path / "guard-ws")
+    ws.mkdir(parents=True, exist_ok=True)
     runner = tmp_path / "guard_runner.mjs"
     runner.write_text(_GUARD_RUNNER_SOURCE, encoding="utf-8")
     env = {
         **os.environ,
         "OLYMPUS_GUARD_PATH": str(_SCOPE_GUARD_PATH),
-        "OLYMPUS_GUARD_WORKSPACE": str(workspace),
+        "OLYMPUS_GUARD_WORKSPACE": str(ws),
         "OLYMPUS_GUARD_CALLS": json.dumps([list(call) for call in calls]),
         "OLYMPUS_PI_STRICT_SCOPE": "1" if strict else "0",
         "OLYMPUS_PI_WRITE_SCOPE": json.dumps(list(write_scope)),
         "OLYMPUS_PI_FORBIDDEN_GLOBS": json.dumps(list(forbidden_globs)),
+        "OLYMPUS_PI_FORBIDDEN_ABS_PATHS": json.dumps(list(forbidden_abs_paths)),
     }
     proc = subprocess.run(
         ["node", str(runner)],
@@ -1029,6 +1033,84 @@ def test_pi_scope_guard_hard_blocks_escape_and_forbidden_and_relaxes_expected_sc
     assert strict[0] == {"block": False}
     assert strict[1]["block"] is True
     assert "outside write_scope" in strict[1]["reason"]
+
+
+def test_pi_scope_guard_allows_whitelisted_abs_dir_and_blocks_repo_and_symlink_escapes(
+    tmp_path: Path,
+) -> None:
+    case_dir = tmp_path / "abs-guard"
+    workspace = case_dir / "repo"
+    (workspace / "src").mkdir(parents=True)
+    artifacts_dir = case_dir / "artifacts" / "round_1"
+    artifacts_dir.mkdir(parents=True)
+    masked_subdir = artifacts_dir / "masked_secret"
+    masked_subdir.mkdir()
+
+    # Symlinks inside artifacts_dir attempting to escape into repo source or outside /etc.
+    repo_link = artifacts_dir / "escape_to_repo"
+    repo_link.symlink_to(workspace / "src")
+    etc_link = artifacts_dir / "escape_to_etc"
+    etc_link.symlink_to(Path("/etc"))
+
+    sibling_evil = case_dir / "artifacts" / "round_1_evil" / "leak.txt"
+    traversal_to_repo = f"{artifacts_dir}/../../repo/src/app.js"
+
+    results = _run_scope_guard(
+        case_dir,
+        workspace=workspace,
+        strict=True,
+        write_scope=[str(artifacts_dir.resolve())],
+        forbidden_globs=[],
+        forbidden_abs_paths=[str(masked_subdir.resolve())],
+        calls=[
+            ("write", str(artifacts_dir / "shot.png")),
+            ("edit", str(artifacts_dir / "nested" / "deep" / "log.txt")),
+            ("write", "src/app.js"),
+            ("edit", str(workspace / "src" / "app.js")),
+            ("write", "/etc/passwd"),
+            ("write", str(sibling_evil)),
+            ("write", traversal_to_repo),
+            ("write", str(repo_link / "app.js")),
+            ("write", str(etc_link / "passwd")),
+            ("write", str(masked_subdir / "holdout.yaml")),
+        ],
+    )
+    assert [r["block"] for r in results] == [
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+    ]
+    assert "outside write_scope" in results[2]["reason"]
+    assert "outside write_scope" in results[3]["reason"]
+    assert "escapes the sandbox workspace" in results[4]["reason"]
+    assert "escapes the sandbox workspace" in results[5]["reason"]
+    assert "outside write_scope" in results[6]["reason"]
+    assert "outside write_scope" in results[7]["reason"]
+    assert "escapes the sandbox workspace" in results[8]["reason"]
+    assert "holdout guard" in results[9]["reason"]
+
+    # Mixed relative + absolute write_scope allows both while blocking other repo files.
+    mixed = _run_scope_guard(
+        tmp_path / "mixed-guard",
+        workspace=workspace,
+        strict=True,
+        write_scope=["src/", str(artifacts_dir.resolve())],
+        forbidden_globs=[],
+        calls=[
+            ("write", str(artifacts_dir / "trace.log")),
+            ("write", "src/app.js"),
+            ("write", "docs/readme.md"),
+        ],
+    )
+    assert [r["block"] for r in mixed] == [False, False, True]
+    assert "outside write_scope" in mixed[2]["reason"]
 
 
 def test_missing_pi_binary_fails_before_task_lease_or_review(

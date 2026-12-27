@@ -8,6 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from olympus.core.contracts import WorkerSpec
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
@@ -293,8 +295,15 @@ def test_hermes_phase_b_full_loop_stop_loss_unlock_and_projection(tmp_path: Path
     assert r1["receipt"]["holdout_passed"] == 1
     assert r1["receipt"]["holdout_total"] == 1
     assert len(verifier_driver.requests) == 1
-    assert verifier_driver.requests[0].masked_host_paths == []
-    assert verifier_driver.requests[0].read_only is True
+    v_req = verifier_driver.requests[0]
+    assert v_req.masked_host_paths == []
+    assert v_req.read_only is False
+    assert v_req.strict_scope is True
+    assert v_req.forbidden_globs == []
+    assert len(v_req.write_scope) == 1
+    assert Path(v_req.write_scope[0]).is_absolute()
+    assert Path(v_req.write_scope[0]).name == "round_1"
+    assert Path(v_req.write_scope[0]).is_dir()
 
     # 5. Round 2 independent verification -> still fails -> 2-ROUND STOP-LOSS TRIPS!
     r2 = orch.run_independent_verification(
@@ -1159,3 +1168,163 @@ def test_legacy_4field_manifest_v0_migration_and_real_tamper_guard(tmp_path: Pat
     case_path.write_text(original_case_text, encoding="utf-8")
     orch_tampered.shutdown()
     orch.shutdown()
+
+
+def test_verifier_workspace_integrity_guard_restores_clean_and_flags_dirty_mutations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic pre/post workspace guard catches tracked-file mutations during verification."""
+    home = tmp_path / "olympus-home"
+    monkeypatch.setenv("OLYMPUS_HOME", str(home))
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Clean baseline\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add readme"], cwd=repo, check=True, capture_output=True
+    )
+
+    store = RunStore(tmp_path / "state.db")
+    mode = {"action": "mutate_clean"}
+    criteria_ids: list[str] = []
+
+    def _pass_payload(artifacts_dir: Path) -> str:
+        shot = artifacts_dir / "check.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return json.dumps(
+            {
+                "summary": "All runtime checks passed.",
+                "items": [
+                    {
+                        "source": "acceptance_spec",
+                        "item_id": cid,
+                        "title": f"Check {cid}",
+                        "status": "passed",
+                        "evidence_ref": str(shot.resolve()),
+                        "observed": "ok",
+                    }
+                    for cid in criteria_ids
+                ],
+                "findings": [],
+                "artifact_paths": [str(shot)],
+                "unverified_dependencies": [],
+            }
+        )
+
+    def _verifier_handler(req: DriverTurnRequest) -> TurnOutcome:
+        artifacts_dir = Path(req.write_scope[0])
+        if mode["action"] == "mutate_clean":
+            (req.workspace_path / "README.md").write_text(
+                "CORRUPTED BY VERIFIER\n", encoding="utf-8"
+            )
+        elif mode["action"] == "mutate_dirty":
+            (req.workspace_path / "app.py").write_text(
+                "VERIFIER OVERWROTE BUILDER\n", encoding="utf-8"
+            )
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content=_pass_payload(artifacts_dir),
+            steps_taken=1,
+            driver_name="verifier_ext",
+        )
+
+    def _builder_handler(req: DriverTurnRequest) -> TurnOutcome:
+        (req.workspace_path / "app.py").write_text("BUILDER_EDIT = True\n", encoding="utf-8")
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content="builder done",
+            steps_taken=1,
+            driver_name="builder_ext",
+        )
+
+    verifier_driver = _RecordingDriver("verifier_ext", _verifier_handler)
+    builder_driver = _RecordingDriver("builder_ext", _builder_handler)
+    registry = DriverRegistry(
+        factories={
+            "builder_ext": lambda: builder_driver,
+            "verifier_ext": lambda: verifier_driver,
+        }
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        driver_registry=registry,
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="builder_ext",
+            worker_driver="builder_ext",
+            reviewer_driver="verifier_ext",
+        ),
+        config=WorkerOrchestratorConfig(enable_holdout_isolation=True),
+        project_slug="verifier-guard-demo",
+    )
+    try:
+        tid = "thr-verifier-guard"
+        frozen = orch.prepare_acceptance_spec(
+            tid,
+            task_summary="Verify runtime guard",
+            risk_tier="light",
+            custom_criteria=[
+                {
+                    "criterion_id": "crit-1",
+                    "title": "App works",
+                    "description": "App starts cleanly",
+                }
+            ],
+            freeze=True,
+            frozen_by="user",
+        )
+        assert frozen["frozen"] is True
+        criteria_ids.extend(c["criterion_id"] for c in frozen["acceptance_spec"]["criteria"])
+        worker = orch.spawn_worker(
+            WorkerSpec(
+                title="Edit app.py",
+                prompt="update app.py",
+                worker_role="builder",
+                write_scope=["app.py"],
+            ),
+            thread_id=tid,
+        )
+        orch.check_workers(thread_id=tid, wait=True, wait_for="all", wait_timeout_s=5.0)
+        worktree_path = Path(worker.worktree_path or "")
+        assert (worktree_path / "app.py").read_text(encoding="utf-8") == "BUILDER_EDIT = True\n"
+
+        # 1. Verifier mutates a clean tracked file -> restored + blocking finding forces fail.
+        mode["action"] = "mutate_clean"
+        r1 = orch.run_independent_verification(tid, worker_id=worker.worker_id)
+        assert r1["verdict"] == "fail"
+        assert (worktree_path / "README.md").read_text(encoding="utf-8") == "# Clean baseline\n"
+        assert (worktree_path / "app.py").read_text(encoding="utf-8") == "BUILDER_EDIT = True\n"
+        mutation_findings = [
+            f
+            for f in r1["receipt"]["findings"]
+            if f["severity"] == "blocking" and "verifier_workspace_mutation" in f["title"]
+        ]
+        assert len(mutation_findings) == 1
+        assert "README.md" in mutation_findings[0]["description"]
+
+        # 2. Verifier leaves repo untouched (pre-existing dirty app.py stays intact) -> passes!
+        mode["action"] = "clean"
+        r2 = orch.run_independent_verification(tid, worker_id=worker.worker_id)
+        assert r2["verdict"] == "pass"
+        assert (worktree_path / "app.py").read_text(encoding="utf-8") == "BUILDER_EDIT = True\n"
+
+        # 3. Verifier mutates already-dirty builder file -> flagged blocking without checkout.
+        orch.unlock_extra_verification_round(tid, extra_rounds=1)
+        mode["action"] = "mutate_dirty"
+        r3 = orch.run_independent_verification(tid, worker_id=worker.worker_id)
+        assert r3["verdict"] == "fail"
+        assert (
+            worktree_path / "app.py"
+        ).read_text(encoding="utf-8") == "VERIFIER OVERWROTE BUILDER\n"
+        dirty_findings = [
+            f
+            for f in r3["receipt"]["findings"]
+            if f["severity"] == "blocking" and "verifier_workspace_mutation" in f["title"]
+        ]
+        assert len(dirty_findings) == 1
+        assert "app.py" in dirty_findings[0]["description"]
+    finally:
+        orch.shutdown()

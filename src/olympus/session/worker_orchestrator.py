@@ -8,8 +8,10 @@ All actual coding/shell turns run strictly via external ``AgentDriver`` harnesse
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -53,6 +55,7 @@ from olympus.core.verification_contracts import (
     HoldoutKind,
     HoldoutMutationAction,
     LocalFastCheckReport,
+    VerificationFinding,
     VerificationRiskTier,
     infer_verification_risk_tier,
     select_pilot_checklist,
@@ -565,7 +568,7 @@ class WorkerOrchestrator:
         from olympus.harness.driver import DriverTarget
 
         registry = self._driver_registry_for(run_id)
-        needs_read_only = bool(spec.read_only or spec.worker_role == "verifier")
+        needs_read_only = bool(spec.read_only)
         if spec.worker_role == "verifier":
             role_slot = "reviewer"
         elif spec.read_only:
@@ -2149,8 +2152,8 @@ class WorkerOrchestrator:
             title=f"Independent Verifier (round {next_round}/{max_allowed})",
             prompt="independent verification",
             worker_role="verifier",
-            workspace_isolation="shared",
-            read_only=True,
+            workspace_isolation="worktree",
+            read_only=False,
             driver=driver,
             model=model,
             timeout_s=timeout_s,
@@ -2207,6 +2210,7 @@ class WorkerOrchestrator:
         )
         raw_output = ""
         outcome: TurnOutcome | None = None
+        pre_tracked_status = _snapshot_git_tracked_status(target_ws)
         try:
             turn_request = DriverTurnRequest(
                 workspace_path=target_ws,
@@ -2215,9 +2219,9 @@ class WorkerOrchestrator:
                 user_prompt=usr_prompt,
                 actor=verifier_actor,
                 task_id=f"verify-{run_id}-r{next_round}",
-                read_only=True,
+                read_only=False,
                 strict_scope=True,
-                write_scope=[],
+                write_scope=[str(artifacts_dir.resolve())],
                 forbidden_globs=[],
                 trace_path=artifacts_dir / "verifier_trace.jsonl",
                 model=resolved_model,
@@ -2265,6 +2269,17 @@ class WorkerOrchestrator:
                     }
                 )
             )
+        finally:
+            if pre_tracked_status is not None:
+                post_tracked_status = _snapshot_git_tracked_status(target_ws)
+                if post_tracked_status is not None:
+                    mutation_finding = _check_and_restore_verifier_workspace_mutations(
+                        target_ws,
+                        pre_status=pre_tracked_status,
+                        post_status=post_tracked_status,
+                    )
+                    if mutation_finding is not None:
+                        det_findings.append(mutation_finding)
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
         unavail_names = (
@@ -2550,3 +2565,149 @@ class WorkerOrchestrator:
         self._pool.shutdown(wait=wait, cancel_futures=not wait)
         for run_id, reason in affected_runs.items():
             self._mark_backing_run_paused(run_id, reason=reason)
+
+
+def _file_sha256_or_none(path: Path) -> str | None:
+    try:
+        if path.is_symlink():
+            return f"symlink:{os.readlink(path)}"
+        if not path.is_file():
+            return None
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _snapshot_git_tracked_status(
+    workspace: Path,
+) -> dict[str, tuple[str, str | None]] | None:
+    """Snapshot dirty tracked files via ``git status --porcelain=v1 -z``."""
+    if not is_git_repo(workspace):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z"],
+            cwd=workspace,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw_entries = proc.stdout.split(b"\x00")
+    snapshot: dict[str, tuple[str, str | None]] = {}
+    idx = 0
+    while idx < len(raw_entries):
+        entry = raw_entries[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
+            continue
+        xy = entry[:2].decode("utf-8", errors="replace")
+        rel_path = entry[3:].decode("utf-8", errors="replace")
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            orig_path = (
+                raw_entries[idx].decode("utf-8", errors="replace")
+                if idx < len(raw_entries)
+                else ""
+            )
+            idx += 1
+            if orig_path:
+                snapshot[orig_path] = (xy, _file_sha256_or_none(workspace / orig_path))
+        if xy in ("??", "!!"):
+            continue
+        snapshot[rel_path] = (xy, _file_sha256_or_none(workspace / rel_path))
+    return snapshot
+
+
+def _restore_git_tracked_paths(
+    workspace: Path,
+    newly_dirty_paths: Sequence[str],
+    post_status: Mapping[str, tuple[str, str | None]],
+) -> list[str]:
+    """Restore tracked files that were clean before verification without touching pre-dirty ones."""
+    if not newly_dirty_paths:
+        return []
+    staged_paths = [
+        p for p in newly_dirty_paths if p in post_status and post_status[p][0][0] != " "
+    ]
+    if staged_paths:
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["git", "reset", "HEAD", "--", *staged_paths],
+                cwd=workspace,
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+    restored: list[str] = []
+    for rel_path in newly_dirty_paths:
+        try:
+            proc = subprocess.run(
+                ["git", "checkout", "--", rel_path],
+                cwd=workspace,
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+            if proc.returncode == 0:
+                restored.append(rel_path)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return restored
+
+
+def _check_and_restore_verifier_workspace_mutations(
+    workspace: Path,
+    *,
+    pre_status: Mapping[str, tuple[str, str | None]],
+    post_status: Mapping[str, tuple[str, str | None]],
+) -> VerificationFinding | None:
+    """Detect and restore tracked-file mutations introduced during independent verification."""
+    newly_dirty = sorted(p for p in post_status if p not in pre_status)
+    modified_dirty = sorted(
+        p for p in post_status if p in pre_status and post_status[p] != pre_status[p]
+    )
+    reverted_dirty = sorted(p for p in pre_status if p not in post_status)
+    mutated = sorted(set(newly_dirty) | set(modified_dirty) | set(reverted_dirty))
+    if not mutated:
+        return None
+
+    restored = _restore_git_tracked_paths(workspace, newly_dirty, post_status)
+    parts = [
+        "Independent verifier mutated tracked repository files during verification: "
+        + ", ".join(mutated)
+        + "."
+    ]
+    if restored:
+        parts.append(
+            "Automatically restored previously clean tracked files: "
+            + ", ".join(restored)
+            + "."
+        )
+    if modified_dirty or reverted_dirty:
+        pre_dirty_changed = sorted(set(modified_dirty) | set(reverted_dirty))
+        parts.append(
+            "Pre-existing dirty tracked files were altered and not overwritten by rollback: "
+            + ", ".join(pre_dirty_changed)
+            + "."
+        )
+    return VerificationFinding(
+        severity="blocking",
+        title="verifier_workspace_mutation: Independent verifier mutated tracked workspace files",
+        description=" ".join(parts),
+        repro_steps=[
+            f"Run independent verification against workspace '{workspace}'.",
+            "Compare git tracked-file status before and after the verifier turn.",
+        ],
+        remediation_hint=(
+            "The Independent Verifier must treat repository source files as strictly read-only "
+            "and write runtime logs/screenshots only inside artifacts_dir."
+        ),
+        related_item_id="verifier_workspace_mutation",
+    )

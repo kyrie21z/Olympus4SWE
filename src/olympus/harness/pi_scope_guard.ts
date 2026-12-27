@@ -24,16 +24,34 @@ function readList(name: string): string[] {
   }
 }
 
-const writeScope = readList("OLYMPUS_PI_WRITE_SCOPE");
-const forbiddenGlobs = readList("OLYMPUS_PI_FORBIDDEN_GLOBS");
-const forbiddenAbsPaths = readList("OLYMPUS_PI_FORBIDDEN_ABS_PATHS").map((raw) => {
-  const abs = path.resolve(raw);
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    return abs;
+function resolveRealPath(absPath: string): string {
+  const lexical = path.resolve(absPath);
+  let cursor = lexical;
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const realBase = fs.realpathSync(cursor);
+      return tail.length > 0 ? path.join(realBase, ...tail.reverse()) : realBase;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return lexical;
+      }
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
   }
-});
+}
+
+const writeScope = readList("OLYMPUS_PI_WRITE_SCOPE");
+const allowedAbsDirs = writeScope
+  .filter((raw) => path.isAbsolute(raw.trim()))
+  .map((raw) => resolveRealPath(raw.trim()));
+const relWriteScope = writeScope.filter((raw) => !path.isAbsolute(raw.trim()));
+const forbiddenGlobs = readList("OLYMPUS_PI_FORBIDDEN_GLOBS");
+const forbiddenAbsPaths = readList("OLYMPUS_PI_FORBIDDEN_ABS_PATHS").map((raw) =>
+  resolveRealPath(raw.trim()),
+);
 // Strict scope stays on for concurrent waves; single-task/serial turns still hard-block
 // workspace escapes and forbiddenGlobs but may touch adjacent non-forbidden repo files.
 const strictScope = process.env.OLYMPUS_PI_STRICT_SCOPE !== "0";
@@ -97,21 +115,7 @@ function normalizePiToolPath(raw: string): string {
 function resolveRealTarget(raw: string): string {
   const expanded = normalizePiToolPath(raw);
   const lexical = path.resolve(workspaceRoot, expanded);
-  let cursor = lexical;
-  const tail: string[] = [];
-  while (true) {
-    try {
-      const realBase = fs.realpathSync(cursor);
-      return tail.length > 0 ? path.join(realBase, ...tail.reverse()) : realBase;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) {
-        return lexical;
-      }
-      tail.push(path.basename(cursor));
-      cursor = parent;
-    }
-  }
+  return resolveRealPath(lexical);
 }
 
 function isInsideDir(candidate: string, directory: string): boolean {
@@ -211,7 +215,18 @@ export default function (pi: ExtensionAPI) {
     if (event.toolName !== "write" && event.toolName !== "edit") {
       return;
     }
-    const relative = relativeTarget(input?.path ?? input?.file_path);
+    const targetRaw = input?.path ?? input?.file_path;
+    if (
+      allowedAbsDirs.length > 0 &&
+      typeof targetRaw === "string" &&
+      normalizePiToolPath(targetRaw) !== ""
+    ) {
+      const realTarget = resolveRealTarget(targetRaw);
+      if (allowedAbsDirs.some((absDir) => isInsideDir(realTarget, absDir))) {
+        return;
+      }
+    }
+    const relative = relativeTarget(targetRaw);
     if (relative === null) {
       return {
         block: true,
@@ -228,7 +243,7 @@ export default function (pi: ExtensionAPI) {
     if (!strictScope) {
       return;
     }
-    if (!writeScope.some((pattern) => contains(relative, pattern))) {
+    if (!relWriteScope.some((pattern) => contains(relative, pattern))) {
       return {
         block: true,
         reason: `Olympus scope guard: '${relative}' is outside write_scope ${JSON.stringify(writeScope)}.`,

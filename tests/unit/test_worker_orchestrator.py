@@ -881,3 +881,85 @@ def test_ops_worker_does_not_default_to_low_step_cap_and_honors_explicit_cap(
     by_task = {req.task_id: req for req in seen_requests}
     assert by_task[w_default.worker_id].max_steps is None
     assert by_task[w_explicit.worker_id].max_steps == 45
+
+
+def test_verifier_routes_to_reviewer_slot_without_forcing_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.harness.driver import DriverRegistry, ExecutionDriversConfig
+    from olympus.session.worker_orchestrator import WorkerOrchestrator
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    store = RunStore(tmp_path / "state.db")
+
+    class _RemoteProvider:
+        provider_name = "remote"
+        model_name = "gpt-5.4"
+        supports_external_driver = True
+
+    class _NamedDriver:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def run_turn(self, _request: DriverTurnRequest, **_kw: object) -> TurnOutcome:
+            return TurnOutcome(
+                completed=True,
+                stop_reason="final_response",
+                final_content="ok",
+                steps_taken=1,
+                driver_name=self.name,
+            )
+
+    registry = DriverRegistry(
+        drivers={
+            "pi": _NamedDriver("pi"),
+            "antigravity": _NamedDriver("antigravity"),
+        }
+    )
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: True)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+
+    orch = WorkerOrchestrator(
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        store=store,
+        provider=_RemoteProvider(),  # type: ignore[arg-type]
+        driver_registry=registry,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            worker_driver="pi@worker-model",
+            reviewer_driver="antigravity@reviewer-model",
+        ),
+    )
+    try:
+        # Runtime-enabled verifier (read_only=False) stays on reviewer slot without fallback.
+        v_driver, v_model, _ = orch._resolve_driver_target(
+            WorkerSpec(
+                title="Runtime verifier",
+                prompt="verify",
+                worker_role="verifier",
+                workspace_isolation="worktree",
+                read_only=False,
+            ),
+            run_id="run-v1",
+        )
+        assert v_driver.name == "antigravity"
+        assert v_model == "reviewer-model"
+
+        # Explicit read_only=True verifier still enforces read-only driver fallback.
+        ro_driver, _, _ = orch._resolve_driver_target(
+            WorkerSpec(
+                title="Read-only verifier",
+                prompt="verify",
+                worker_role="verifier",
+                workspace_isolation="shared",
+                read_only=True,
+            ),
+            run_id="run-v2",
+        )
+        assert ro_driver.name == "pi"
+    finally:
+        orch.shutdown()

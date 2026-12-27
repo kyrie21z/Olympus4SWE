@@ -168,6 +168,8 @@ CREATE TABLE IF NOT EXISTS escalations (
     status TEXT NOT NULL DEFAULT 'open',
     round_index INTEGER NOT NULL DEFAULT 0,
     question_summary TEXT NOT NULL,
+    raw_error TEXT NOT NULL DEFAULT '',
+    recommended_option_id TEXT,
     options_json TEXT NOT NULL DEFAULT '[]',
     hermes_evidence_json TEXT NOT NULL DEFAULT '[]',
     known_limitations_json TEXT NOT NULL DEFAULT '[]',
@@ -254,6 +256,7 @@ class GlobalStore:
             conn.executescript(_GLOBAL_SCHEMA_SQL)
             self._migrate_zeus_messages_columns(conn)
             self._migrate_projects_columns(conn)
+            self._migrate_escalations_columns(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_zeus_messages_generation "
                 "ON zeus_messages (thread_id, generation, seq)"
@@ -433,6 +436,19 @@ class GlobalStore:
             conn.execute(
                 "ALTER TABLE projects ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'"
             )
+
+    @classmethod
+    def _migrate_escalations_columns(cls, conn: sqlite3.Connection) -> None:
+        """Idempotently add raw_error and recommended_option_id columns to escalations."""
+        if not cls._table_exists(conn, "escalations"):
+            return
+        cols = cls._table_columns(conn, "escalations")
+        if "raw_error" not in cols:
+            conn.execute(
+                "ALTER TABLE escalations ADD COLUMN raw_error TEXT NOT NULL DEFAULT ''"
+            )
+        if "recommended_option_id" not in cols:
+            conn.execute("ALTER TABLE escalations ADD COLUMN recommended_option_id TEXT")
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -1609,6 +1625,13 @@ class GlobalStore:
     def _escalation_from_row(row: sqlite3.Row) -> EscalationPacket:
         raw_options = json.loads(str(row["options_json"] or "[]"))
         options = [SymmetricOption.model_validate(item) for item in raw_options]
+        row_keys = set(row.keys())
+        raw_error = str(row["raw_error"] or "") if "raw_error" in row_keys else ""
+        recommended_option_id = (
+            str(row["recommended_option_id"])
+            if "recommended_option_id" in row_keys and row["recommended_option_id"]
+            else None
+        )
         return EscalationPacket(
             escalation_id=str(row["escalation_id"]),
             delegation_id=str(row["delegation_id"]),
@@ -1625,6 +1648,8 @@ class GlobalStore:
             status=row["status"],
             round_index=int(row["round_index"] or 0),
             question_summary=str(row["question_summary"]),
+            raw_error=raw_error,
+            recommended_option_id=recommended_option_id,
             options=options,
             hermes_evidence=list(json.loads(str(row["hermes_evidence_json"] or "[]"))),
             known_limitations=list(json.loads(str(row["known_limitations_json"] or "[]"))),
@@ -1662,6 +1687,7 @@ class GlobalStore:
                         escalation_id, delegation_id, zeus_thread_id, project_id,
                         hermes_thread_id, run_id, gate, artifact_hash, pause_kind,
                         category, risk_tier, scope, status, round_index, question_summary,
+                        raw_error, recommended_option_id,
                         options_json, hermes_evidence_json, known_limitations_json,
                         residual_risk, ruling_request_id, resolution_source,
                         grounding_refs_json, ruling_payload_json, profile_rule_suggestion,
@@ -1669,7 +1695,7 @@ class GlobalStore:
                     )
                     VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -1688,6 +1714,8 @@ class GlobalStore:
                         packet.status,
                         packet.round_index,
                         packet.question_summary,
+                        packet.raw_error,
+                        packet.recommended_option_id,
                         json.dumps(
                             [opt.model_dump(mode="json") for opt in packet.options],
                             ensure_ascii=False,
@@ -1995,10 +2023,15 @@ class GlobalStore:
         escalation_id: str,
         *,
         ruling_payload: Mapping[str, Any] | None = None,
+        question_summary: str | None = None,
+        raw_error: str | None = None,
+        options: Sequence[SymmetricOption] | None = None,
+        recommended_option_id: str | None = None,
     ) -> EscalationPacket | None:
         """Atomically promote an open/zeus_internal escalation to awaiting_user/user_inbox.
 
         Returns the promoted packet, or None if another writer already transitioned it.
+        Existing non-empty ``raw_error`` is never overwritten (Invariant #1).
         """
         now_iso = utc_now().isoformat()
         with self._tx() as conn:
@@ -2009,6 +2042,32 @@ class GlobalStore:
             ).fetchone()
             if existing is None:
                 return None
+            existing_keys = set(existing.keys())
+            existing_raw_error = (
+                str(existing["raw_error"] or "") if "raw_error" in existing_keys else ""
+            )
+            effective_raw_error = existing_raw_error or (raw_error or "")
+            effective_summary = (
+                question_summary
+                if question_summary is not None
+                else str(existing["question_summary"])
+            )
+            effective_options_json = (
+                json.dumps(
+                    [opt.model_dump(mode="json") for opt in options],
+                    ensure_ascii=False,
+                )
+                if options is not None
+                else str(existing["options_json"] or "[]")
+            )
+            existing_rec = (
+                str(existing["recommended_option_id"])
+                if "recommended_option_id" in existing_keys and existing["recommended_option_id"]
+                else None
+            )
+            effective_rec = (
+                recommended_option_id if recommended_option_id is not None else existing_rec
+            )
             merged_payload = dict(json.loads(str(existing["ruling_payload_json"] or "{}")))
             if ruling_payload:
                 merged_payload.update(dict(ruling_payload))
@@ -2016,10 +2075,15 @@ class GlobalStore:
                 """
                 UPDATE escalations
                 SET status = 'awaiting_user', scope = 'user_inbox',
-                    ruling_payload_json = ?, updated_at = ?
+                    question_summary = ?, raw_error = ?, options_json = ?,
+                    recommended_option_id = ?, ruling_payload_json = ?, updated_at = ?
                 WHERE escalation_id = ? AND status = 'open' AND scope = 'zeus_internal'
                 """,
                 (
+                    effective_summary,
+                    effective_raw_error,
+                    effective_options_json,
+                    effective_rec,
                     json.dumps(merged_payload, ensure_ascii=False),
                     now_iso,
                     escalation_id,

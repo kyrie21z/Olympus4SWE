@@ -37,6 +37,7 @@ from olympus.core.control import (
 )
 from olympus.core.global_contracts import (
     SymmetricOption,
+    build_deterministic_escalation_fallback,
     classify_escalation_risk_and_category,
 )
 from olympus.core.global_store import GlobalStore, open_sqlite_readonly, resolve_olympus_home
@@ -2785,10 +2786,28 @@ def _build_pause_snapshot_dict(
             if amb.impact:
                 known_limitations.append(amb.impact)
 
+    raw_payload_error = str(payload.get("raw_error") or "").strip()
+    fallback_source = raw_payload_error or message
+    sanitized = build_deterministic_escalation_fallback(
+        raw_text=fallback_source,
+        pause_kind=pause_kind,
+        gate=gate,
+        run_id=run_id,
+        existing_options=options,
+    )
+    final_raw_error = raw_payload_error or sanitized.raw_error
+    final_summary = (
+        sanitized.question_summary
+        if (sanitized.used_fallback or bool(final_raw_error))
+        else message[:800]
+    )
+    final_options = [opt.model_dump(mode="json") for opt in sanitized.options]
+
     category, risk_tier = classify_escalation_risk_and_category(
         pause_kind=pause_kind,
         gate=gate,
-        question_summary=message,
+        question_summary=final_summary,
+        raw_error=final_raw_error,
     )
     return {
         "run_id": run_id,
@@ -2800,9 +2819,12 @@ def _build_pause_snapshot_dict(
         "artifact_hash": artifact_hash,
         "category": category,
         "risk_tier": risk_tier,
-        "question_summary": message[:800],
+        "question_summary": final_summary,
+        "raw_error": final_raw_error,
+        "recommended_option_id": sanitized.recommended_option_id,
         "unresolved_blockers": unresolved_blockers,
-        "options": options,
+        "options": final_options,
+        "hermes_evidence": list(sanitized.evidence_highlights),
         "known_limitations": known_limitations[:4],
         "residual_risk": (
             f"Unresolved blockers ({len(unresolved_blockers)}) may invalidate downstream work."

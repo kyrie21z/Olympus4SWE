@@ -67,6 +67,8 @@ class EscalationView(StrictModel):
     status: EscalationStatus
     round_index: int
     question_summary: str
+    raw_error: str = ""
+    recommended_option_id: str | None = None
     options: list[SymmetricOptionView] = Field(default_factory=list)
     hermes_evidence: list[str] = Field(default_factory=list)
     known_limitations: list[str] = Field(default_factory=list)

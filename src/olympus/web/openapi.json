@@ -3878,6 +3878,22 @@
             "title": "Question Summary",
             "type": "string"
           },
+          "raw_error": {
+            "default": "",
+            "title": "Raw Error",
+            "type": "string"
+          },
+          "recommended_option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recommended Option Id"
+          },
           "residual_risk": {
             "default": "",
             "title": "Residual Risk",

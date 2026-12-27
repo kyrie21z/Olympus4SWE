@@ -66,6 +66,8 @@ from olympus.core.global_contracts import (
     fence_untrusted_data,
     format_symmetric_user_card,
     is_valid_grounding_ref,
+    looks_like_raw_error_dump,
+    sanitize_escalation_summary_and_options,
 )
 from olympus.core.global_store import (
     EscalationConflictError,
@@ -114,6 +116,7 @@ from olympus.session.hermes import (
     resolve_hermes_context_snippets,
     resolve_hermes_memory_lessons,
     resolve_hermes_nyx_skills_dir,
+    summarize_escalation_with_hermes,
 )
 from olympus.session.provisioning import (
     ProjectProvisioner,
@@ -605,6 +608,7 @@ def build_default_project_hermes_bridge(
             run_store,
             turn,
             caller_mode="zeus_supervised",
+            provider=provider,
         )
         needs_human = escalation_draft is not None
         status: DelegationStatus
@@ -854,6 +858,7 @@ def build_default_escalation_resume_bridge(
                 run_store,
                 turn,
                 caller_mode="zeus_supervised",
+                provider=provider,
             )
             if ruling.action == "bounce_hermes" and packet.run_id and not turn.dispatched_runs:
                 refreshed_run_snap = extract_run_pause_snapshot(run_store, packet.run_id)
@@ -864,7 +869,11 @@ def build_default_escalation_resume_bridge(
                         merged_ev.append(f"hermes_bounce_reply: {reply_snippet}")
                     refreshed_run_snap["hermes_thread_id"] = target_hermes_thread_id
                     refreshed_run_snap["hermes_evidence"] = merged_ev[:5]
-                    next_esc = refreshed_run_snap
+                    next_esc = summarize_escalation_with_hermes(
+                        provider=provider,
+                        snapshot=refreshed_run_snap,
+                        hermes_reply=turn.assistant_message.content.strip(),
+                    )
             run_ids = [run.run_id for run in turn.dispatched_runs]
             resumed_status: DelegationStatus
             if next_esc is not None:
@@ -3127,13 +3136,16 @@ class ZeusService:
     @staticmethod
     def _format_fenced_escalation_for_zeus(packet: EscalationPacket) -> dict[str, Any]:
         """Serialize an escalation packet with upstream prose wrapped in untrusted_data fences."""
-        fenced_payload = {
+        fenced_payload: dict[str, Any] = {
             "question_summary": packet.question_summary,
+            "recommended_option_id": packet.recommended_option_id,
             "hermes_evidence": packet.hermes_evidence,
             "known_limitations": packet.known_limitations,
             "residual_risk": packet.residual_risk,
             "options": [opt.model_dump(mode="json") for opt in packet.options],
         }
+        if packet.raw_error:
+            fenced_payload["raw_error"] = packet.raw_error[:2000]
         return {
             "escalation_id": packet.escalation_id,
             "delegation_id": packet.delegation_id,
@@ -3168,6 +3180,7 @@ class ZeusService:
         )
         pause_kind = str(draft.get("pause_kind") or "clarify")
         gate = str(draft["gate"]) if draft.get("gate") else None
+        run_id = str(draft["run_id"]) if draft.get("run_id") else None
         raw_cat = draft.get("category")
         raw_risk = draft.get("risk_tier")
         valid_cats: set[str] = {
@@ -3183,49 +3196,39 @@ class ZeusService:
         valid_risks: set[str] = {"low", "medium", "high"}
         explicit_cat = cast(EscalationCategory, raw_cat) if raw_cat in valid_cats else None
         explicit_risk = cast(EscalationRiskTier, raw_risk) if raw_risk in valid_risks else None
+
+        raw_opts = draft.get("options")
+        candidate_options = list(raw_opts) if isinstance(raw_opts, list) else []
+        candidate_rec = (
+            str(draft["recommended_option_id"]).strip()
+            if draft.get("recommended_option_id")
+            else None
+        )
+        sanitized = sanitize_escalation_summary_and_options(
+            candidate_summary=question,
+            candidate_options=candidate_options,
+            candidate_recommended_option_id=candidate_rec,
+            deterministic_raw_error=str(draft.get("raw_error") or ""),
+            pause_kind=pause_kind,
+            gate=gate,
+            run_id=run_id,
+        )
+        options = list(sanitized.options)
         category, risk_tier = classify_escalation_risk_and_category(
             pause_kind=pause_kind,
             gate=gate,
-            question_summary=question,
+            question_summary=sanitized.question_summary,
+            raw_error=sanitized.raw_error,
             explicit_category=explicit_cat,
             explicit_risk_tier=explicit_risk,
         )
 
-        options: list[SymmetricOption] = []
-        raw_opts = draft.get("options")
-        if isinstance(raw_opts, list):
-            for idx, item in enumerate(raw_opts, start=1):
-                if isinstance(item, SymmetricOption):
-                    options.append(item)
-                elif isinstance(item, Mapping):
-                    options.append(
-                        SymmetricOption(
-                            option_id=str(item.get("option_id") or f"opt-{idx}"),
-                            label=str(
-                                item.get("label") or item.get("option_id") or f"Option {idx}"
-                            ),
-                            summary=str(item.get("summary") or item.get("label") or ""),
-                            failure_cost=str(
-                                item.get("failure_cost")
-                                or "Downside not yet analyzed; confirm risk before selecting."
-                            ),
-                            is_do_nothing_baseline=bool(item.get("is_do_nothing_baseline", False)),
-                        )
-                    )
-                elif isinstance(item, str) and item.strip():
-                    options.append(
-                        SymmetricOption(
-                            option_id=f"opt-{idx}",
-                            label=item.strip(),
-                            summary=item.strip(),
-                        )
-                    )
-
         artifact_hash = str(draft.get("artifact_hash") or "").strip()
         if not artifact_hash:
-            run_part = str(draft.get("run_id") or "")
+            run_part = run_id or ""
             hash_src = (
-                f"{delegation.delegation_id}:{run_part}:{gate or ''}:{question}"
+                f"{delegation.delegation_id}:{run_part}:{gate or ''}:"
+                f"{sanitized.raw_error or sanitized.question_summary}"
             ).encode()
             artifact_hash = hashlib.sha256(hash_src).hexdigest()[:16]
 
@@ -3234,6 +3237,18 @@ class ZeusService:
             or risk_tier == "high"
             or round_index >= MAX_ESCALATION_ROUNDS
         )
+        merged_evidence = list(
+            dict.fromkeys(
+                [
+                    *[
+                        str(x).strip()
+                        for x in (draft.get("hermes_evidence") or [])
+                        if str(x).strip()
+                    ],
+                    *sanitized.evidence_highlights,
+                ]
+            )
+        )[:5]
         packet = EscalationPacket(
             delegation_id=delegation.delegation_id,
             zeus_thread_id=zeus_thread_id,
@@ -3243,7 +3258,7 @@ class ZeusService:
                 if draft.get("hermes_thread_id")
                 else delegation.target_hermes_thread_id
             ),
-            run_id=str(draft["run_id"]) if draft.get("run_id") else None,
+            run_id=run_id,
             gate=gate,
             artifact_hash=artifact_hash,
             pause_kind=pause_kind,
@@ -3252,13 +3267,11 @@ class ZeusService:
             scope="user_inbox" if force_user else "zeus_internal",
             status="awaiting_user" if force_user else "open",
             round_index=round_index,
-            question_summary=question[:800],
+            question_summary=sanitized.question_summary,
+            raw_error=sanitized.raw_error,
+            recommended_option_id=sanitized.recommended_option_id,
             options=options,
-            hermes_evidence=[
-                str(x).strip()
-                for x in (draft.get("hermes_evidence") or [])
-                if str(x).strip()
-            ][:5],
+            hermes_evidence=merged_evidence,
             known_limitations=[
                 str(x).strip()
                 for x in (draft.get("known_limitations") or [])
@@ -4356,12 +4369,33 @@ class ZeusService:
             if pkt.category == "infra_error":
                 continue
             if pkt.status == "open" and pkt.scope == "zeus_internal":
+                promote_kwargs: dict[str, Any] = {}
+                if (
+                    looks_like_raw_error_dump(pkt.question_summary)
+                    or ((pkt.pause_kind == "blocked" or bool(pkt.raw_error)) and not pkt.options)
+                ):
+                    fallback_sanitized = sanitize_escalation_summary_and_options(
+                        candidate_summary=pkt.question_summary,
+                        candidate_options=pkt.options,
+                        candidate_recommended_option_id=pkt.recommended_option_id,
+                        deterministic_raw_error=pkt.raw_error,
+                        pause_kind=pkt.pause_kind,
+                        gate=pkt.gate,
+                        run_id=pkt.run_id,
+                    )
+                    promote_kwargs = {
+                        "question_summary": fallback_sanitized.question_summary,
+                        "raw_error": fallback_sanitized.raw_error,
+                        "options": fallback_sanitized.options,
+                        "recommended_option_id": fallback_sanitized.recommended_option_id,
+                    }
                 promoted = self.store.promote_open_escalation_to_user_inbox(
                     pkt.escalation_id,
                     ruling_payload={
                         "enforced_action": "escalate_user",
                         "reason": "turn_ended_without_ruling",
                     },
+                    **promote_kwargs,
                 )
                 if (
                     promoted is not None
@@ -4483,10 +4517,14 @@ class ZeusService:
                     key = (run_id, str(snap.get("artifact_hash") or ""))
                     if key not in tracked_keys:
                         snap["hermes_thread_id"] = delegation.target_hermes_thread_id
+                        enriched_snap = summarize_escalation_with_hermes(
+                            provider=self.provider,
+                            snapshot=snap,
+                        )
                         self._materialize_escalation_packet(
                             delegation=delegation,
                             zeus_thread_id=delegation.zeus_thread_id,
-                            draft=snap,
+                            draft=enriched_snap,
                             round_index=0,
                         )
                         tracked_keys.add(key)

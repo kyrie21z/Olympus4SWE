@@ -1364,3 +1364,521 @@ def test_live_eval_fixes_orphan_guard_retired_lesson_and_duplicate_delegation(
         entry.get("tool") == "delegate_to_project" and entry.get("ok") is False
         for entry in t_p2.assistant_message.tool_trace
     )
+
+
+_REAL_ESC_F377B52DEE2E_RAW_ERROR = (
+    "Task execution blocked: slice-2-note-detail: Command check slice-2-build-and-test "
+    "(npm test -- --test-name-pattern=slice-2) failed with code 1: "
+    "13 ✖ failing tests:\n"
+    "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n"
+    "200 !== 404\n"
+    "    at TestContext.<anonymous> "
+    "(/home/kyrie/cxprojects/notes-app/test/detail.test.mjs:42:10)\n"
+    "    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)"
+)
+
+
+def test_deterministic_fallback_summarizer_real_blocked_sample() -> None:
+    """Real esc-f377b52dee2e error produces clean headline, raw_error, and 3 symmetric options."""
+    from olympus.core.global_contracts import (
+        MAX_ESCALATION_SUMMARY_CHARS,
+        build_deterministic_escalation_fallback,
+        looks_like_raw_error_dump,
+    )
+
+    assert looks_like_raw_error_dump(_REAL_ESC_F377B52DEE2E_RAW_ERROR)
+    res = build_deterministic_escalation_fallback(
+        raw_text=_REAL_ESC_F377B52DEE2E_RAW_ERROR,
+        pause_kind="blocked",
+        run_id="run-slice2",
+    )
+    assert res.used_fallback is True
+    assert "slice-2-note-detail" in res.question_summary
+    assert "slice-2-build-and-test" in res.question_summary
+    assert "13" in res.question_summary
+    assert len(res.question_summary) <= MAX_ESCALATION_SUMMARY_CHARS
+    assert "AssertionError" not in res.question_summary
+    assert "processTicksAndRejections" not in res.question_summary
+    assert "node:internal" not in res.question_summary
+    assert "/home/kyrie" not in res.question_summary
+    assert res.raw_error == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert len(res.options) == 3
+    assert any(opt.is_do_nothing_baseline for opt in res.options)
+    assert res.recommended_option_id == "investigate_and_fix"
+
+
+def test_hermes_summarizer_preserves_immutable_raw_error_and_degrades_on_bad_output() -> None:
+    """Hermes summarizes blocked runs cleanly; LLM cannot tamper raw_error or leak stack traces."""
+    from olympus.session.hermes import summarize_escalation_with_hermes
+
+    base_snap = {
+        "run_id": "run-slice2",
+        "workflow_name": "full_sdlc_tdd",
+        "pause_kind": "blocked",
+        "gate": None,
+        "artifact_hash": "hash-slice2",
+        "question_summary": "任务 slice-2-note-detail 的检查 slice-2-build-and-test 未通过。",
+        "raw_error": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+        "options": [],
+        "hermes_evidence": [],
+    }
+
+    # 1. Valid Hermes JSON + attempted LLM tampering of raw_error -> raw_error stays immutable!
+    good_provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "question_summary": (
+                            "笔记详情切片的自动化测试有 13 项失败（接口返回 200 而非预期 404），"
+                            "需要决定是继续定位修复还是调整测试预期。"
+                        ),
+                        "raw_error": "FORGED_BY_LLM_SHOULD_BE_IGNORED",
+                        "recommended_option_id": "fix_detail_route",
+                        "options": [
+                            {
+                                "option_id": "fix_detail_route",
+                                "label": "修复笔记详情 404 处理",
+                                "summary": "排查详情路由并在笔记不存在时返回 404，然后重跑测试。",
+                                "failure_cost": "需额外一轮修改与测试耗时。",
+                                "is_do_nothing_baseline": False,
+                            },
+                            {
+                                "option_id": "pause_here",
+                                "label": "暂缓并保留现场",
+                                "summary": "保持当前状态不变，等待人工排查。",
+                                "failure_cost": "交付暂停直至人工介入。",
+                                "is_do_nothing_baseline": True,
+                            },
+                        ],
+                        "evidence": ["slice-2-build-and-test 返回退出码 1，13 项失败"],
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_calls=(),
+            )
+        ]
+    )
+    enriched = summarize_escalation_with_hermes(provider=good_provider, snapshot=base_snap)
+    assert "13 项失败" in enriched["question_summary"]
+    assert enriched["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert "FORGED_BY_LLM" not in enriched["raw_error"]
+    assert enriched["recommended_option_id"] == "fix_detail_route"
+    assert len(enriched["options"]) == 2
+
+    # 2. Out-of-bounds Hermes output (leaks stack trace + only 1 option) -> deterministic fallback
+    bad_provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "question_summary": (
+                            "AssertionError at process.processTicksAndRejections "
+                            "(node:internal/process/task_queues:95:5)"
+                        ),
+                        "recommended_option_id": "nonexistent_opt",
+                        "options": [
+                            {
+                                "option_id": "only_one",
+                                "label": "Retry",
+                                "summary": "Retry",
+                                "failure_cost": "Time",
+                                "is_do_nothing_baseline": False,
+                            }
+                        ],
+                    }
+                ),
+                tool_calls=(),
+            )
+        ]
+    )
+    degraded = summarize_escalation_with_hermes(provider=bad_provider, snapshot=base_snap)
+    assert "AssertionError" not in degraded["question_summary"]
+    assert "node:internal" not in degraded["question_summary"]
+    assert degraded["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert len(degraded["options"]) == 3
+    assert degraded["recommended_option_id"] == "investigate_and_fix"
+
+    # 3. Provider failure/timeout -> deterministic fallback without raising
+    class _FailingProvider(LLMProvider):
+        model_name: str = "failing"
+
+        def complete(
+            self,
+            messages: Sequence[ChatMessage],
+            *,
+            tools: Sequence[ToolSpec] | None = None,
+            temperature: float = 0.0,
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            del messages, tools, temperature, max_tokens
+            raise TimeoutError("Hermes summarizer timed out")
+
+    timed_out = summarize_escalation_with_hermes(provider=_FailingProvider(), snapshot=base_snap)
+    assert "slice-2-note-detail" in timed_out["question_summary"]
+    assert timed_out["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert len(timed_out["options"]) == 3
+
+
+def test_refresh_delegation_and_orphan_guard_summarize_blocked_runs(tmp_path: Path) -> None:
+    """refresh_delegation invokes Hermes summary + fallback; orphan guard sanitizes raw packets."""
+    from olympus.core.contracts import DelegationRecord
+
+    olympus_home, repo_root, provisioner = _init_project(tmp_path)
+    project = provisioner.store.get_project("demo-app")
+    db_path = Path(project.state_dir) / "olympus.db"
+    run_store = RunStore(db_path)
+    run_id = run_store.create_run(
+        title="Build note detail",
+        workflow_name="full_sdlc_tdd",
+        workspace_root=str(repo_root),
+    )
+    run_store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    run_store.append_event(
+        run_id=run_id,
+        stage="session",
+        event_type="session.paused",
+        actor="session",
+        payload={
+            "pause_kind": PauseKind.BLOCKED.value,
+            "node": None,
+            "gate": None,
+            "reason": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            "message": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            "unresolved_blockers": [],
+        },
+    )
+
+    hermes_summary_provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "question_summary": (
+                            "slice-2-note-detail 测试检查失败（13 项断言不匹配），"
+                            "请确认是否继续修复或调整验收标准。"
+                        ),
+                        "recommended_option_id": "fix_and_retest",
+                        "options": [
+                            {
+                                "option_id": "fix_and_retest",
+                                "label": "修复代码并重跑",
+                                "summary": "修复详情页 404 状态码后重跑 slice-2-build-and-test。",
+                                "failure_cost": "增加执行时间与 token 消耗。",
+                                "is_do_nothing_baseline": False,
+                            },
+                            {
+                                "option_id": "hold_state",
+                                "label": "保持暂停",
+                                "summary": "冻结当前变更，等待人工检查。",
+                                "failure_cost": "交付保持等待状态。",
+                                "is_do_nothing_baseline": True,
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_calls=(),
+            )
+        ]
+    )
+    zeus = ZeusService(
+        provider=hermes_summary_provider,
+        config=ZeusConfig(olympus_home=olympus_home),
+        provisioner=provisioner,
+    )
+    thread = zeus.get_or_create_thread()
+    delegation = zeus.store.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Implement note detail",
+            dispatched_run_ids=[run_id],
+            status="running",
+        )
+    )
+    zeus.refresh_delegation(delegation.delegation_id)
+    escalations = zeus.store.list_escalations(delegation_id=delegation.delegation_id)
+    assert len(escalations) == 1
+    pkt = escalations[0]
+    assert "13 项断言不匹配" in pkt.question_summary
+    assert "AssertionError" not in pkt.question_summary
+    assert pkt.raw_error == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert pkt.recommended_option_id == "fix_and_retest"
+    assert len(pkt.options) == 2
+
+    # Simulate an existing bare/raw open escalation promoted by orphan guard
+    raw_open = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            run_id=run_id,
+            pause_kind="blocked",
+            category="blocked",
+            risk_tier="medium",
+            scope="zeus_internal",
+            status="open",
+            question_summary=_REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            raw_error="",
+            options=[],
+        )
+    )
+    # Force promotion path with deterministic fallback
+    from olympus.core.global_contracts import sanitize_escalation_summary_and_options
+
+    sanitized = sanitize_escalation_summary_and_options(
+        candidate_summary=raw_open.question_summary,
+        candidate_options=raw_open.options,
+        deterministic_raw_error=raw_open.raw_error,
+        pause_kind=raw_open.pause_kind,
+        run_id=raw_open.run_id,
+    )
+    promoted = zeus.store.promote_open_escalation_to_user_inbox(
+        raw_open.escalation_id,
+        ruling_payload={"enforced_action": "escalate_user", "reason": "turn_ended_without_ruling"},
+        question_summary=sanitized.question_summary,
+        raw_error=sanitized.raw_error,
+        options=sanitized.options,
+        recommended_option_id=sanitized.recommended_option_id,
+    )
+    assert promoted is not None
+    assert promoted.status == "awaiting_user"
+    assert "AssertionError" not in promoted.question_summary
+    assert promoted.raw_error == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert len(promoted.options) == 3
+
+
+def test_sqlite_legacy_escalation_migration_compat(tmp_path: Path) -> None:
+    """Pre-existing escalations tables lacking raw_error/recommended_option_id read & migrate."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy-global.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE projects (
+                project_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                state_dir TEXT NOT NULL,
+                default_workspace_mode TEXT NOT NULL DEFAULT 'git_worktree',
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE zeus_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 0,
+                active_project_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE delegations (
+                delegation_id TEXT PRIMARY KEY,
+                zeus_thread_id TEXT NOT NULL,
+                zeus_message_id TEXT,
+                project_id TEXT,
+                kind TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                target_hermes_thread_id TEXT,
+                dispatched_run_ids_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'dispatched',
+                summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE escalations (
+                escalation_id TEXT PRIMARY KEY,
+                delegation_id TEXT NOT NULL,
+                zeus_thread_id TEXT NOT NULL,
+                project_id TEXT,
+                hermes_thread_id TEXT,
+                run_id TEXT,
+                gate TEXT,
+                artifact_hash TEXT NOT NULL DEFAULT '',
+                pause_kind TEXT NOT NULL DEFAULT 'clarify',
+                category TEXT NOT NULL DEFAULT 'clarification',
+                risk_tier TEXT NOT NULL DEFAULT 'medium',
+                scope TEXT NOT NULL DEFAULT 'zeus_internal',
+                status TEXT NOT NULL DEFAULT 'open',
+                round_index INTEGER NOT NULL DEFAULT 0,
+                question_summary TEXT NOT NULL,
+                options_json TEXT NOT NULL DEFAULT '[]',
+                hermes_evidence_json TEXT NOT NULL DEFAULT '[]',
+                known_limitations_json TEXT NOT NULL DEFAULT '[]',
+                residual_risk TEXT NOT NULL DEFAULT '',
+                ruling_request_id TEXT,
+                resolution_source TEXT,
+                grounding_refs_json TEXT NOT NULL DEFAULT '[]',
+                ruling_payload_json TEXT NOT NULL DEFAULT '{}',
+                profile_rule_suggestion TEXT,
+                ack_at TEXT,
+                stale_after_seconds INTEGER NOT NULL DEFAULT 14400,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                applied_at TEXT
+            );
+            INSERT INTO zeus_threads (thread_id, title, created_at, updated_at)
+            VALUES (
+                'zth-legacy', 'Legacy', '2026-01-01T00:00:00+00:00',
+                '2026-01-01T00:00:00+00:00'
+            );
+            INSERT INTO delegations (
+                delegation_id, zeus_thread_id, kind, objective, created_at, updated_at
+            )
+            VALUES (
+                'del-legacy', 'zth-legacy', 'project_hermes', 'Old',
+                '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'
+            );
+            INSERT INTO escalations (
+                escalation_id, delegation_id, zeus_thread_id, pause_kind, category, risk_tier,
+                scope, status, round_index, question_summary, created_at, updated_at
+            ) VALUES (
+                'esc-f377b52dee2e', 'del-legacy', 'zth-legacy', 'blocked', 'blocked', 'medium',
+                'user_inbox', 'awaiting_user', 0, 'placeholder',
+                '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'
+            );
+            """,
+        )
+        conn.execute(
+            "UPDATE escalations SET question_summary = ? WHERE escalation_id = 'esc-f377b52dee2e'",
+            (_REAL_ESC_F377B52DEE2E_RAW_ERROR,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 1. Read-only open on unmigrated DB must succeed with default empty raw_error
+    ro_store = GlobalStore(db_path, read_only=True)
+    legacy_ro = ro_store.find_escalation("esc-f377b52dee2e")
+    assert legacy_ro is not None
+    assert legacy_ro.raw_error == ""
+    assert legacy_ro.recommended_option_id is None
+
+    # 2. Read-write open migrates schema idempotently and preserves legacy row
+    rw_store = GlobalStore(db_path)
+    legacy_rw = rw_store.get_escalation("esc-f377b52dee2e")
+    assert legacy_rw.raw_error == ""
+    assert legacy_rw.recommended_option_id is None
+
+    # 3. Creating new escalation with raw_error and recommended_option_id persists cleanly
+    created = rw_store.create_escalation(
+        EscalationPacket(
+            delegation_id="del-legacy",
+            zeus_thread_id="zth-legacy",
+            pause_kind="blocked",
+            category="blocked",
+            risk_tier="medium",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="任务 slice-2-note-detail 的检查未通过。",
+            raw_error=_REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            recommended_option_id="investigate_and_fix",
+        )
+    )
+    reloaded = rw_store.get_escalation(created.escalation_id)
+    assert reloaded.raw_error == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert reloaded.recommended_option_id == "investigate_and_fix"
+
+
+def test_extract_hermes_escalation_draft_summarizes_dispatched_blocked_run(tmp_path: Path) -> None:
+    """extract_hermes_escalation_draft summarizes dispatched blocked runs & locks raw_error."""
+    from olympus.core.contracts import HermesDispatchedRun, HermesMessage, HermesThread
+    from olympus.session.hermes import HermesTurnResult, extract_hermes_escalation_draft
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    run_store = RunStore(tmp_path / "olympus.db")
+    run_id = run_store.create_run(
+        title="Note detail slice",
+        workflow_name="full_sdlc_tdd",
+        workspace_root=str(repo_root),
+    )
+    run_store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    run_store.append_event(
+        run_id=run_id,
+        stage="session",
+        event_type="session.paused",
+        actor="session",
+        payload={
+            "pause_kind": PauseKind.BLOCKED.value,
+            "reason": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            "message": _REAL_ESC_F377B52DEE2E_RAW_ERROR,
+            "unresolved_blockers": [],
+        },
+    )
+    thread = HermesThread(workspace_root=str(repo_root))
+    user_msg = HermesMessage(thread_id=thread.thread_id, seq=1, role="user", content="Run slice 2")
+    assistant_msg = HermesMessage(
+        thread_id=thread.thread_id,
+        seq=2,
+        role="assistant",
+        content="Dispatched slice 2 and hit test failures.",
+        dispatched_runs=[
+            HermesDispatchedRun(
+                run_id=run_id,
+                workflow_name="full_sdlc_tdd",
+                title="Note detail slice",
+                status="awaiting_human",
+            )
+        ],
+    )
+    turn = HermesTurnResult(
+        thread=thread,
+        user_message=user_msg,
+        assistant_message=assistant_msg,
+        dispatched_runs=list(assistant_msg.dispatched_runs),
+    )
+
+    provider = _ScriptedProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "question_summary": (
+                            "slice-2-note-detail 的集成测试出现 13 项 200 vs 404 断言失败，"
+                            "请决定是否继续修复或调整测试预期。"
+                        ),
+                        "raw_error": "LLM_TRIED_TO_OVERWRITE_RAW_ERROR",
+                        "recommended_option_id": "fix_route",
+                        "options": [
+                            {
+                                "option_id": "fix_route",
+                                "label": "修复 404 路由并重跑",
+                                "summary": "修正详情接口状态码后重新运行 slice-2-build-and-test。",
+                                "failure_cost": "增加一轮修复和验证耗时。",
+                                "is_do_nothing_baseline": False,
+                            },
+                            {
+                                "option_id": "keep_paused",
+                                "label": "保持暂停",
+                                "summary": "维持现场不动，待人工检查。",
+                                "failure_cost": "交付保持等待。",
+                                "is_do_nothing_baseline": True,
+                            },
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_calls=(),
+            )
+        ]
+    )
+    draft = extract_hermes_escalation_draft(
+        run_store,
+        turn,
+        caller_mode="zeus_supervised",
+        provider=provider,
+    )
+    assert draft is not None
+    assert "200 vs 404" in draft["question_summary"]
+    assert "AssertionError" not in draft["question_summary"]
+    assert draft["raw_error"] == _REAL_ESC_F377B52DEE2E_RAW_ERROR
+    assert draft["recommended_option_id"] == "fix_route"
+    assert len(draft["options"]) == 2
+

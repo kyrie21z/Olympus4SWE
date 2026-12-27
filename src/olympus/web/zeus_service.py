@@ -688,6 +688,8 @@ class ZeusWebBridge:
             status=packet.status,
             round_index=packet.round_index,
             question_summary=packet.question_summary,
+            raw_error=packet.raw_error,
+            recommended_option_id=packet.recommended_option_id,
             options=[
                 SymmetricOptionView(
                     option_id=opt.option_id,

@@ -976,9 +976,10 @@ class SessionRunner:
         if explicit_revision is not None:
             return self._revise(run_id, definition, snap, explicit_revision)
         resolved_gate = gate or self._gate_from_node(node, definition=definition)
-        if (accept_risk or text.casefold() == "approve") and (
-            resolved_gate is not None or pause_kind == PauseKind.PLAN_HANDOFF
-        ):
+        if (
+            accept_risk
+            or (text.casefold() == "approve" and pause_kind != PauseKind.CLARIFY)
+        ) and (resolved_gate is not None or pause_kind == PauseKind.PLAN_HANDOFF):
             intent = ReplyIntent(
                 action="approve", message="Deterministic explicit gate approval"
             )
@@ -2736,6 +2737,20 @@ class SessionRunner:
         initial_snap = self.store.get_run(run_id)
         initial_spec: GoalSpec | None = initial_snap.get("spec")
         initial_spec_hash = initial_spec.content_hash if initial_spec is not None else ""
+        if (
+            snapshot.get("gate") == "spec"
+            and not accept_risk
+            and approve_gate is True
+            and effective_message.casefold() == "approve"
+            and initial_spec is not None
+            and initial_spec.unresolved_blockers()
+        ):
+            raise SpecBlockersUnresolvedError(
+                f"Cannot confirm spec with unresolved blockers: "
+                f"{', '.join(initial_spec.unresolved_blockers())}. "
+                "Resolve them via clarify or explicitly pass accept_risk=True with a reason.",
+                blockers=initial_spec.unresolved_blocker_items(),
+            )
         effective_risk_reason = risk_reason.strip() or (
             ruling_message.strip()
             if accept_risk and ruling_message.strip().lower() != "approve"

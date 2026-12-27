@@ -847,7 +847,7 @@ export function GoalSpecEditorialReview({
                 id={button.id}
                 data-approve="approve_spec"
                 disabled={approveDisabled}
-                onClick={handleAcceptRiskAndRun}
+                onClick={onApprove}
               >
                 {t("按当前规格与默认假设直接开跑")}
               </button>

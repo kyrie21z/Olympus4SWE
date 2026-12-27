@@ -1384,7 +1384,14 @@ export class Workbench {
         (note) => note.severity === "blocking" && !note.resolved,
       );
       if (blockers.length || blockingCritique) {
-        await this.approveSpecAcceptRisk();
+        this.openDialog({
+          title: tr("GoalSpec v{version} 仍有未决阻断项", { version: spec.version }),
+          description: tr("请先处理阻断项。若要批准此版本，请填写接受风险的理由。"),
+          label: tr("接受风险理由（必填）"),
+          defaultValue: tr("用户一键确认按当前规格与默认假设直接推进"),
+          requireNonEmpty: true,
+          onConfirm: (reason) => this.approveSpecAcceptRisk(reason),
+        });
         return;
       }
       await this.sendCommand(command, tr("已批准 GoalSpec，进入架构设计"), runId);

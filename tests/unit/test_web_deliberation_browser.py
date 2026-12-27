@@ -323,7 +323,8 @@ def test_stage1_four_agent_panel_ruling_override_and_round_history(
         expect(page.locator("#clarify-panel")).to_be_hidden()
 
         # Before human ruling: approve CTA is hidden; top banner prompts ruling
-        expect(panel).to_contain_text("立即去拍板（1 项）")
+        expect(panel).to_contain_text("按当前规格与默认假设直接开跑")
+        expect(panel).to_contain_text("先补答这 1 项")
         approve_btn = panel.get_by_role("button", name="批准 GoalSpec 并进入 Stage 2")
         expect(approve_btn).to_have_count(0)
 

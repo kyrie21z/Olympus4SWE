@@ -1683,8 +1683,11 @@ def test_browser_four_agent_custom_fork_blocking_guard_live_strip_and_round2_zer
         dock.locator('.esc-option-card[data-option-id="handoff_hermes"]').click()
         hd3_card = dock.locator('.four-agent-fork-card[data-decision-id="HD-3"]')
         assert hd3_card.get_attribute("data-missing-highlight") == "true"
-        err_text = dock.locator(".esc-error").inner_text()
+        guardrail = dock.locator('[data-testid="zeus-blocker-guardrail"][data-intercepted="true"]')
+        guardrail.wait_for(state="visible", timeout=5000)
+        err_text = guardrail.inner_text()
         assert "无登录社区发布笔记时" in err_text
+        assert guardrail.locator('[data-testid="zeus-accept-risk-run-btn"]').is_visible()
         assert len(captured_rulings) == 0
 
         # 2. Choose "自定义答案（Other）" for HD-3 and enter custom ruling

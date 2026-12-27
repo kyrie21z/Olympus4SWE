@@ -2856,6 +2856,11 @@ def build_run_projection(
         "approval_reviews": approval_reviews,
         "pending_resynthesis": pending_resynthesis,
         "resynthesis_error": resynthesis_error,
+        "unresolved_blockers": (
+            [item.model_dump(mode="json") for item in spec.unresolved_blocker_items()]
+            if spec is not None and not spec_approved
+            else []
+        ),
         "clarification_notes": clarification_notes,
         "deliberation": deliberation,
         "spec": spec.model_dump(mode="json") if spec else None,

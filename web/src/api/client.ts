@@ -22,6 +22,7 @@ import type {
   RunProjection,
   RunProjectionResponse,
   TaskType,
+  UnresolvedBlockerInfo,
   UpdateModelDefaultsRequest,
   WorkflowsResponse,
   WorkspaceListResponse,
@@ -33,11 +34,22 @@ import { tr } from "../i18n/translate";
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly errorCode: string | null;
+  readonly unresolvedBlockers: UnresolvedBlockerInfo[];
 
-  constructor(message: string, status: number) {
+  constructor(
+    message: string,
+    status: number,
+    options?: {
+      errorCode?: string | null;
+      unresolvedBlockers?: UnresolvedBlockerInfo[] | null;
+    },
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.errorCode = options?.errorCode ?? null;
+    this.unresolvedBlockers = options?.unresolvedBlockers ? [...options.unresolvedBlockers] : [];
   }
 }
 
@@ -211,7 +223,12 @@ export async function createRun(body: CreateRunBody): Promise<CreateRunResponse>
 export type CommandOutcome =
   | { kind: "applied"; projection: RunProjection }
   | { kind: "conflict"; projection: RunProjection | null }
-  | { kind: "rejected"; error: string };
+  | {
+      kind: "rejected";
+      error: string;
+      errorCode?: string | null;
+      unresolvedBlockers?: UnresolvedBlockerInfo[];
+    };
 
 export async function postCommand(runId: string, body: CommandBody): Promise<CommandOutcome> {
   const response = await fetch(`${runPath(runId)}/command`, {
@@ -233,7 +250,14 @@ export async function postCommand(runId: string, body: CommandBody): Promise<Com
     }
     return { kind: "conflict", projection: fresh };
   }
-  return { kind: "rejected", error: data.error || tr("未知错误") };
+  return {
+    kind: "rejected",
+    error: data.error || tr("未知错误"),
+    errorCode: data.error_code ?? null,
+    unresolvedBlockers: Array.isArray(data.unresolved_blockers)
+      ? data.unresolved_blockers
+      : undefined,
+  };
 }
 
 export interface WorkbenchOptions {

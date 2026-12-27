@@ -731,10 +731,10 @@ export function FourAgentDeliberationPanel({
                     "等待 4 个 Agent 完成推演与互审，稍后将提炼核心产品取舍交由你拍板",
                     "Waiting for the 4 agents to finish analysis and peer debate; key product trade-offs will appear for your ruling",
                   )
-                : hasUnresolvedDecisions
+                : hasUnresolvedDecisions && !specApproved
                   ? L(
-                      `还有 ${latestUnresolvedForks.length} 项产品取舍等你拍板（拍板完成后即可批准进入架构设计）`,
-                      `${latestUnresolvedForks.length} product trade-off(s) await your ruling before Stage 2 approval`,
+                      `还有 ${latestUnresolvedForks.length} 项产品取舍等你拍板，可先补答或直接按默认假设开跑`,
+                      `${latestUnresolvedForks.length} product trade-off(s) open — answer them or proceed with defaults`,
                     )
                   : canApprove
                     ? L(
@@ -755,17 +755,33 @@ export function FourAgentDeliberationPanel({
         </div>
 
         <div className="delib-row">
-          {hasUnresolvedDecisions && !isRunning ? (
-            <Button variant="default" disabled={busy} onClick={scrollToRulings}>
-              <Gavel size={15} aria-hidden="true" />
-              <span>
-                {L(
-                  `立即去拍板（${latestUnresolvedForks.length} 项）`,
-                  `Rule Now (${latestUnresolvedForks.length})`,
-                )}
-              </span>
-              <ArrowRight size={14} aria-hidden="true" />
-            </Button>
+          {hasUnresolvedDecisions && !isRunning && !specApproved ? (
+            <>
+              <Button
+                variant="default"
+                data-testid="delib-accept-risk-run-btn"
+                disabled={busy}
+                onClick={() => void runAction(() => workbench.approveSpecAcceptRisk())}
+              >
+                <CheckCircle2 size={15} aria-hidden="true" />
+                <span>
+                  {L(
+                    "按当前规格与默认假设直接开跑",
+                    "Run with Current Spec & Defaults",
+                  )}
+                </span>
+              </Button>
+              <Button variant="outline" disabled={busy} onClick={scrollToRulings}>
+                <Gavel size={15} aria-hidden="true" />
+                <span>
+                  {L(
+                    `先补答这 ${latestUnresolvedForks.length} 项`,
+                    `Answer ${latestUnresolvedForks.length} Item(s) First`,
+                  )}
+                </span>
+                <ArrowRight size={14} aria-hidden="true" />
+              </Button>
+            </>
           ) : null}
           {canApprove ? (
             <Button

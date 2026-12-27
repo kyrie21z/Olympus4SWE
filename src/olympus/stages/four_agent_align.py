@@ -64,9 +64,16 @@ class _PeerReviewOutput(StrictModel):
     messages: list[PeerDebateMessage] = Field(default_factory=list)
 
 
+class _ResolvedDecisionUpdate(StrictModel):
+    decision_id: str = Field(min_length=1)
+    resolution: str = Field(min_length=1)
+    rationale: str = Field(default="")
+
+
 class _CaptainSynthesisOutput(StrictModel):
     executive_summary: str = Field(min_length=1)
     resolved_conflicts: list[ResolvedConflict] = Field(default_factory=list)
+    resolved_decisions: list[_ResolvedDecisionUpdate] = Field(default_factory=list)
     pending_decisions: list[HumanDecisionFork] = Field(default_factory=list)
     adopted_insights: list[str] = Field(default_factory=list)
     spec: GoalSpec
@@ -74,12 +81,6 @@ class _CaptainSynthesisOutput(StrictModel):
 
 class _MergedConflictUpdate(StrictModel):
     conflict_id: str = Field(min_length=1)
-    resolution: str = Field(min_length=1)
-    rationale: str = Field(default="")
-
-
-class _ResolvedDecisionUpdate(StrictModel):
-    decision_id: str = Field(min_length=1)
     resolution: str = Field(min_length=1)
     rationale: str = Field(default="")
 
@@ -583,10 +584,15 @@ Rules:
    while preserving unaffected clauses) and rewrite `rationale` so it aligns with the merged human
    decision. Emit one item in `merged_conflicts` for each overridden `conflict_id` (and ONLY for
    conflicts explicitly overridden by the human).
-6. For EVERY unselected prior `HD-*` decision listed below that the human's follow-up note resolves
-   or makes obsolete (for example, cancelling an anonymous mode makes a guest-pen-name fork moot),
-   emit a matching item in `resolved_decisions` with its `decision_id`, concise `resolution`, and
-   `rationale` so it is cleared from pending decisions.
+6. For EVERY unselected prior `HD-*` decision or open ambiguity listed in the reconciliation
+   checklist below, audit it against the updated `spec` and human input:
+   - If the human's note/rulings directly answer or override it, OR its premise is invalidated
+     by the updated GoalSpec (e.g. changing from no-login/anonymous to login-required makes a
+     guest pen-name fork obsolete, or moving a capability into `out_of_scope` moots its fork),
+     you MUST emit a matching item in `resolved_decisions` with its `decision_id`, concise
+     `resolution`, and `rationale` so it is cleared from pending decisions.
+   - Leave a prior fork unresolved ONLY when it genuinely remains open and materially affects
+     product/architecture direction under the updated GoalSpec.
 7. Only emit `new_pending_decisions` if the human's new requirements genuinely introduce a fresh
    unresolved product fork that cannot be deduced safely; otherwise leave
    `new_pending_decisions: []`.
@@ -915,12 +921,34 @@ def run_four_agent_round(
         debate_bundle = json.dumps(
             [m.model_dump(mode="json") for m in debate_messages], ensure_ascii=False, indent=2
         )
+        prior_unresolved_forks = (
+            [
+                fork
+                for fork in previous_round.pending_decisions
+                if not (fork.chosen_answer or "").strip()
+                and not (fork.chosen_option_id or "").strip()
+            ]
+            if previous_round is not None
+            else []
+        )
+        prior_unresolved_block = (
+            "=== PRIOR ROUND PENDING DECISIONS TO RECONCILE ===\n"
+            + "\n".join(_format_fork_reconciliation_line(fork) for fork in prior_unresolved_forks)
+            + "\nAudit EVERY item above against the user's follow-up and your updated `spec`. "
+            "For any item answered, overridden, or whose premise is invalidated by the updated "
+            "`spec` (e.g. switching from no-login to login-required), emit a matching entry in "
+            "`resolved_decisions` with concise `resolution` and `rationale`. Only keep genuinely "
+            "unresolved product/architecture trade-offs in `pending_decisions`.\n\n"
+            if prior_unresolved_forks and follow_up.strip()
+            else ""
+        )
         synth_schema = json.dumps(_CaptainSynthesisOutput.model_json_schema(), ensure_ascii=False)
         synth_prompt = (
             f"{shared_prefix}\n\n"
             f"=== STEP 1 CAPTAIN PLAN ===\n{plan.model_dump_json(indent=2)}\n\n"
             f"=== STEP 2 SPECIALIST REPORTS ===\n{reports_bundle}\n\n"
             f"=== STEP 3 PEER-REVIEW DEBATE MESSAGES ===\n{debate_bundle}\n\n"
+            f"{prior_unresolved_block}"
             "Synthesize ONE cohesive provisional GoalSpec (`spec`) plus crisp `executive_summary` "
             "(2-4 sentences), `resolved_conflicts` (2-4 objective engineering invariants), "
             "`pending_decisions` (1-3 subjective product/UX/scope trade-offs for the human to "
@@ -1005,11 +1033,63 @@ def run_four_agent_round(
             for rnd in prev_rounds
             for cf in rnd.resolved_conflicts
         }
+        reconciled_prev_rounds = list(prev_rounds)
+        reconciled_conflicts: list[ResolvedConflict] = []
+        if previous_round is not None and prior_unresolved_forks and follow_up.strip():
+            captain_resolved_map = {
+                item.decision_id.strip(): item
+                for item in synth.resolved_decisions
+                if item.decision_id.strip()
+            }
+            archived_prev_decisions: list[HumanDecisionFork] = []
+            for fork in previous_round.pending_decisions:
+                if (fork.chosen_answer or "").strip() or (fork.chosen_option_id or "").strip():
+                    archived_prev_decisions.append(fork)
+                    continue
+                cap_item = captain_resolved_map.get(fork.decision_id)
+                premise_rat = _premise_invalidated_rationale(
+                    follow_up.strip(), fork, synth.spec
+                )
+                if cap_item is not None:
+                    res_text = cap_item.resolution.strip() or follow_up.strip()
+                    rat_text = (
+                        cap_item.rationale.strip()
+                        or f"人工追问已消解原分歧 {fork.decision_id}"
+                    )
+                elif premise_rat is not None:
+                    res_text = follow_up.strip() or premise_rat
+                    rat_text = f"{premise_rat}（原分歧 {fork.decision_id}）"
+                elif _note_addresses_fork(follow_up.strip(), fork):
+                    res_text = follow_up.strip()
+                    rat_text = f"人工追问已覆盖原分歧 {fork.decision_id}"
+                else:
+                    archived_prev_decisions.append(fork)
+                    continue
+                archived_prev_decisions.append(
+                    fork.model_copy(
+                        update={"chosen_option_id": "custom", "chosen_answer": res_text}
+                    )
+                )
+                reconciled_conflicts.append(
+                    ResolvedConflict(
+                        conflict_id="RC-NEW",
+                        topic=fork.topic,
+                        parties=list(fork.parties),
+                        resolution=res_text,
+                        rationale=rat_text,
+                        overridden_by_human=True,
+                    )
+                )
+            reconciled_prev_rounds[-1] = previous_round.model_copy(
+                update={"pending_decisions": archived_prev_decisions}
+            )
+
         norm_decisions = _normalize_decision_forks(
             synth.pending_decisions, locked_ids=locked_align_ids | prior_decision_ids
         )
         norm_conflicts = _normalize_resolved_conflicts(
-            synth.resolved_conflicts, existing_ids=prior_conflict_ids
+            [*synth.resolved_conflicts, *reconciled_conflicts],
+            existing_ids=prior_conflict_ids,
         )
         merged_ambiguities = _merge_ambiguities(spec.open_ambiguities, norm_decisions)
         final_spec = synth.spec.model_copy(
@@ -1038,7 +1118,7 @@ def run_four_agent_round(
         )
         session = FourAgentDeliberation(
             active_phase="ready",
-            rounds=[*prev_rounds, completed_round],
+            rounds=[*reconciled_prev_rounds, completed_round],
             agent_runs=[*prev_metrics, *round_metrics],
         )
         summary = DeliberationSummary(
@@ -1159,6 +1239,107 @@ def _extract_custom_ruling(raw_val: str) -> tuple[str | None, str]:
     return None, cleaned
 
 
+_NO_LOGIN_PREMISE_RE = re.compile(
+    r"(无登录|免登录|不登录|无需登录|未登录|匿名|游客|访客|no[\s_-]?login|without[\s_-]?login|anonymous|guest)",
+    re.IGNORECASE,
+)
+_LOGIN_REQUIRED_RE = re.compile(
+    r"(先登录|登录后|必须登录|需要登录|仅登录|账号登录|用户登录|注册登录|注册并登录|登录用户名|登录账号|"
+    r"login[\s_-]?required|must[\s_-]?log[\s_-]?in|sign[\s_-]?in[\s_-]?before|authenticated[\s_-]?users?|"
+    r"require[\s_-]?auth)",
+    re.IGNORECASE,
+)
+
+
+def _format_fork_reconciliation_line(fork: HumanDecisionFork) -> str:
+    opts = " / ".join(opt.label.strip() for opt in fork.options if opt.label.strip())
+    why = fork.why_human_must_decide.strip()
+    parts = [f"- [{fork.decision_id}] {fork.topic.strip()}"]
+    if why:
+        parts.append(f"影响：{why}")
+    if opts:
+        parts.append(f"原选项：{opts}")
+    return " | ".join(parts)
+
+
+def _informative_cjk_bigrams(text: str) -> set[str]:
+    cleaned = "".join(
+        ch for ch in text if "\u3400" <= ch <= "\u9fff" and ch not in _NOTE_STOP_CHARS
+    )
+    if len(cleaned) < 2:
+        return set()
+    return {cleaned[i : i + 2] for i in range(len(cleaned) - 1)}
+
+
+def _informative_ascii_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]{3,}", text.lower())
+        if tok not in {"the", "and", "for", "with", "from", "this", "that"}
+    }
+
+
+def _premise_invalidated_rationale(
+    extra_note: str,
+    fork: HumanDecisionFork,
+    new_spec: GoalSpec | None,
+) -> str | None:
+    """Deterministically detect when a note or resynthesized GoalSpec invalidates a fork premise."""
+    fork_text = " ".join(
+        part
+        for part in (
+            fork.topic,
+            fork.why_human_must_decide,
+            *(opt.label for opt in fork.options),
+            *(opt.summary for opt in fork.options),
+        )
+        if part
+    )
+    note_clean = extra_note.strip()
+    spec_clauses: list[str] = []
+    out_of_scope_clauses: list[str] = []
+    if new_spec is not None:
+        spec_clauses.extend(
+            [
+                new_spec.goal,
+                *new_spec.constraints,
+                *new_spec.assumptions,
+                *(req.description for req in new_spec.requirements),
+                *(ac for req in new_spec.requirements for ac in req.acceptance_criteria),
+                *(
+                    f"{ec.condition} {ec.outcome}"
+                    for req in new_spec.requirements
+                    for ec in req.ears_criteria
+                ),
+            ]
+        )
+        out_of_scope_clauses.extend(new_spec.out_of_scope)
+    combined_new = "\n".join(part for part in (note_clean, *spec_clauses) if part)
+
+    if _NO_LOGIN_PREMISE_RE.search(fork_text) and _LOGIN_REQUIRED_RE.search(combined_new):
+        note_requests_login = bool(_LOGIN_REQUIRED_RE.search(note_clean))
+        oos_forbids_anon = any(
+            _NO_LOGIN_PREMISE_RE.search(clause) for clause in out_of_scope_clauses
+        )
+        if note_requests_login or oos_forbids_anon or not _NO_LOGIN_PREMISE_RE.search(
+            "\n".join(spec_clauses)
+        ):
+            return "新规格已改为先登录后使用，原分歧依赖的无登录/匿名前提已失效"
+
+    if out_of_scope_clauses and fork.topic.strip():
+        topic_bigrams = _informative_cjk_bigrams(fork.topic)
+        topic_ascii = _informative_ascii_tokens(fork.topic)
+        for oos in out_of_scope_clauses:
+            oos_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", oos).lower()
+            cjk_hits = sum(1 for bg in topic_bigrams if bg in oos_norm)
+            ascii_hits = sum(1 for tok in topic_ascii if tok in oos.lower())
+            if (len(topic_bigrams) >= 2 and cjk_hits >= 2) or (
+                len(topic_ascii) >= 2 and ascii_hits >= 2
+            ):
+                return f"新规格已将该能力移出范围（{oos.strip()}），原分歧前提已失效"
+    return None
+
+
 def _note_addresses_fork(extra_note: str, fork: HumanDecisionFork) -> bool:
     """Deterministically detect when a user's follow-up note explicitly addresses a prior fork."""
     note_clean = extra_note.strip()
@@ -1174,24 +1355,31 @@ def _note_addresses_fork(extra_note: str, fork: HumanDecisionFork) -> bool:
     note_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", note_clean).lower()
     if len(topic_norm) >= 6 and topic_norm in note_norm:
         return True
+    fork_surface = " ".join(
+        part
+        for part in (
+            topic,
+            fork.why_human_must_decide,
+            *(opt.label for opt in fork.options),
+        )
+        if part
+    )
     # Check meaningful ASCII word overlap (len >= 3)
-    ascii_tokens = [
-        tok
-        for tok in re.findall(r"[a-z0-9]{3,}", topic.lower())
-        if tok not in {"the", "and", "for"}
-    ]
+    ascii_tokens = _informative_ascii_tokens(fork_surface)
     if ascii_tokens:
-        ascii_hits = sum(1 for tok in set(ascii_tokens) if tok in note_lower)
-        if ascii_hits >= min(2, len(set(ascii_tokens))):
+        ascii_hits = sum(1 for tok in ascii_tokens if tok in note_lower)
+        if ascii_hits >= min(2, len(ascii_tokens)):
             return True
     # Check CJK bigram overlap on informative characters from topic (and option labels)
-    topic_cjk = "".join(
-        ch for ch in topic if "\u3400" <= ch <= "\u9fff" and ch not in _NOTE_STOP_CHARS
-    )
-    if len(topic_cjk) >= 4:
-        bigrams = {topic_cjk[i : i + 2] for i in range(len(topic_cjk) - 1)}
-        hits = sum(1 for bg in bigrams if bg in note_norm)
-        if hits >= 2 or (len(bigrams) > 0 and hits / len(bigrams) >= 0.35):
+    topic_bigrams = _informative_cjk_bigrams(topic)
+    if len(topic_bigrams) >= 3:
+        hits = sum(1 for bg in topic_bigrams if bg in note_norm)
+        if hits >= 2 or (hits / len(topic_bigrams) >= 0.35):
+            return True
+    surface_bigrams = _informative_cjk_bigrams(fork_surface)
+    if len(surface_bigrams) >= 4:
+        surface_hits = sum(1 for bg in surface_bigrams if bg in note_norm)
+        if surface_hits >= 3:
             return True
     return False
 
@@ -1581,12 +1769,30 @@ def apply_four_agent_human_ruling(
             if fork.decision_id not in plan_ruling.ruled_decision_ids
             and not (fork.chosen_answer or "").strip()
         ]
+        unselected_non_hd_ambiguities = [
+            amb
+            for amb in spec.open_ambiguities
+            if amb.blocking
+            and not (amb.answer or "").strip()
+            and not amb.id.upper().startswith("HD-")
+        ]
+        reconciliation_lines = [
+            *(_format_fork_reconciliation_line(fork) for fork in unselected_forks),
+            *(
+                f"- [{amb.id}] {amb.question}"
+                + (f" | 默认：{amb.default_assumption}" if amb.default_assumption else "")
+                for amb in unselected_non_hd_ambiguities
+            ),
+        ]
         unselected_block = (
-            "=== PRIOR PENDING DECISIONS NOT EXPLICITLY CLICKED ===\n"
-            + "\n".join(f"- [{fork.decision_id}] {fork.topic}" for fork in unselected_forks)
-            + "\nFor each item above that the human's note already resolves or makes obsolete, "
-            "emit a matching entry in `resolved_decisions` so it is cleared from pending forks.\n\n"
-            if unselected_forks and plan_ruling.extra_note
+            "=== RECONCILIATION CHECKLIST: PRIOR PENDING DECISIONS NOT EXPLICITLY CLICKED ===\n"
+            + "\n".join(reconciliation_lines)
+            + "\nAudit EVERY item above against the updated GoalSpec and human rulings/note. "
+            "For EVERY item that is already answered, overridden, or whose premise is invalidated "
+            "by the updated GoalSpec (e.g. changing from no-login to login-required makes a guest "
+            "pen-name fork obsolete), you MUST emit a matching entry in `resolved_decisions` with "
+            "concise `resolution` and `rationale` so it is cleared from pending forks.\n\n"
+            if reconciliation_lines and plan_ruling.extra_note
             else ""
         )
         override_merge_note = (
@@ -1804,12 +2010,34 @@ def apply_four_agent_human_ruling(
                 res_text = (
                     captain_res.resolution.strip()
                     or plan_ruling.extra_note
-                    or "已由人工修订消解"
+                    or "已由最新规格与人工修订消解"
                 )
                 rat_text = (
                     captain_res.rationale.strip()
-                    or f"人工补充指示已消解原分歧 {fork.decision_id}"
+                    or f"人工修订已消解原分歧 {fork.decision_id}"
                 )
+                newly_resolved_from_forks.append(
+                    ResolvedConflict(
+                        conflict_id="RC-NEW",
+                        topic=fork.topic,
+                        parties=list(fork.parties),
+                        resolution=res_text,
+                        rationale=rat_text,
+                        overridden_by_human=True,
+                    )
+                )
+                archived_decisions.append(
+                    fork.model_copy(
+                        update={"chosen_option_id": "custom", "chosen_answer": res_text}
+                    )
+                )
+            elif plan_ruling.extra_note and (
+                premise_reason := _premise_invalidated_rationale(
+                    plan_ruling.extra_note, fork, ruling_out.spec
+                )
+            ) is not None:
+                res_text = plan_ruling.extra_note or premise_reason
+                rat_text = f"{premise_reason}（原分歧 {fork.decision_id}）"
                 newly_resolved_from_forks.append(
                     ResolvedConflict(
                         conflict_id="RC-NEW",
@@ -1862,7 +2090,31 @@ def apply_four_agent_human_ruling(
         )
         next_pending_decisions = [*remaining_pending, *normalized_new_forks]
 
-        merged_ambiguities = _merge_ambiguities(spec.open_ambiguities, next_pending_decisions)
+        reconciled_existing_ambiguities: list[AmbiguityItem] = []
+        for amb in spec.open_ambiguities:
+            if (
+                plan_ruling.extra_note
+                and amb.blocking
+                and not (amb.answer or "").strip()
+                and not amb.id.upper().startswith("HD-")
+            ):
+                amb_res = captain_resolved_decisions.get(amb.id)
+                if amb_res is not None:
+                    reconciled_existing_ambiguities.append(
+                        amb.model_copy(
+                            update={
+                                "answer": amb_res.resolution.strip()
+                                or plan_ruling.extra_note
+                                or "已由人工修订消解"
+                            }
+                        )
+                    )
+                    continue
+            reconciled_existing_ambiguities.append(amb)
+
+        merged_ambiguities = _merge_ambiguities(
+            reconciled_existing_ambiguities, next_pending_decisions
+        )
         next_version = spec.version + 1
         final_spec = ruling_out.spec.model_copy(
             update={

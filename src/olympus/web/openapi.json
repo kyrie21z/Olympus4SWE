@@ -727,6 +727,11 @@
             "title": "Reason",
             "type": "string"
           },
+          "risk_reason": {
+            "default": "",
+            "title": "Risk Reason",
+            "type": "string"
+          },
           "sync": {
             "default": false,
             "title": "Sync",
@@ -3611,11 +3616,36 @@
             "title": "Error",
             "type": "string"
           },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
           "ok": {
             "const": false,
             "default": false,
             "title": "Ok",
             "type": "boolean"
+          },
+          "unresolved_blockers": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UnresolvedBlockerInfo"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unresolved Blockers"
           }
         },
         "required": [
@@ -3989,6 +4019,13 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "unresolved_blockers": {
+            "items": {
+              "$ref": "#/components/schemas/UnresolvedBlockerInfo"
+            },
+            "title": "Unresolved Blockers",
+            "type": "array"
           },
           "updated_at": {
             "title": "Updated At",
@@ -4565,6 +4602,13 @@
             "minimum": 1.0,
             "title": "Spec Version",
             "type": "integer"
+          },
+          "unresolved_blockers": {
+            "items": {
+              "$ref": "#/components/schemas/UnresolvedBlockerInfo"
+            },
+            "title": "Unresolved Blockers",
+            "type": "array"
           }
         },
         "required": [
@@ -7549,6 +7593,11 @@
       "ResolveEscalationRequest": {
         "additionalProperties": false,
         "properties": {
+          "accept_risk": {
+            "default": false,
+            "title": "Accept Risk",
+            "type": "boolean"
+          },
           "approve_gate": {
             "anyOf": [
               {
@@ -7593,6 +7642,11 @@
               }
             ],
             "title": "Profile Rule Text"
+          },
+          "risk_reason": {
+            "default": "",
+            "title": "Risk Reason",
+            "type": "string"
           },
           "ruling_message": {
             "default": "",
@@ -8630,6 +8684,13 @@
                 "type": "null"
               }
             ]
+          },
+          "unresolved_blockers": {
+            "items": {
+              "$ref": "#/components/schemas/UnresolvedBlockerInfo"
+            },
+            "title": "Unresolved Blockers",
+            "type": "array"
           },
           "updated_at": {
             "title": "Updated At",
@@ -10098,6 +10159,44 @@
           "one_line"
         ],
         "title": "TurnReceipt",
+        "type": "object"
+      },
+      "UnresolvedBlockerInfo": {
+        "additionalProperties": false,
+        "description": "Structured description of an unresolved GoalSpec blocker for UI and API contracts.",
+        "properties": {
+          "decision_id": {
+            "minLength": 1,
+            "title": "Decision Id",
+            "type": "string"
+          },
+          "default_assumption": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Assumption"
+          },
+          "impact": {
+            "default": "",
+            "title": "Impact",
+            "type": "string"
+          },
+          "topic": {
+            "minLength": 1,
+            "title": "Topic",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision_id",
+          "topic"
+        ],
+        "title": "UnresolvedBlockerInfo",
         "type": "object"
       },
       "UpdateModelDefaultsRequest": {

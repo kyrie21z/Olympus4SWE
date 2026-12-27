@@ -150,6 +150,28 @@ class AmbiguityItem(StrictModel):
     answer: str | None = None
 
 
+class UnresolvedBlockerInfo(StrictModel):
+    """Structured description of an unresolved GoalSpec blocker for UI and API contracts."""
+
+    decision_id: str = Field(min_length=1)
+    topic: str = Field(min_length=1)
+    default_assumption: str | None = None
+    impact: str = ""
+
+
+class SpecBlockersUnresolvedError(ValueError):
+    """Raised when confirming a GoalSpec with unresolved blockers without accept_risk=True."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        blockers: Sequence[UnresolvedBlockerInfo] = (),
+    ) -> None:
+        super().__init__(message)
+        self.blockers: tuple[UnresolvedBlockerInfo, ...] = tuple(blockers)
+
+
 class CritiqueNote(StrictModel):
     id: str
     perspective: CritiquePerspective
@@ -726,12 +748,40 @@ class GoalSpec(FingerprintedModel):
     def unresolved_blockers(self) -> list[str]:
         blockers: list[str] = []
         for amb in self.open_ambiguities:
-            if amb.blocking and not amb.answer:
+            if amb.blocking and not (amb.answer or "").strip():
                 blockers.append(f"ambiguity:{amb.id}")
         for note in self.minority_notes:
             if note.severity == CritiqueSeverity.BLOCKING and not note.resolved:
                 blockers.append(f"critique:{note.id}")
         return blockers
+
+    def unresolved_blocker_items(self) -> list[UnresolvedBlockerInfo]:
+        items: list[UnresolvedBlockerInfo] = []
+        for amb in self.open_ambiguities:
+            if amb.blocking and not (amb.answer or "").strip():
+                fallback_default = (
+                    (amb.default_assumption or "").strip()
+                    or (amb.options[0].strip() if amb.options and amb.options[0].strip() else None)
+                )
+                items.append(
+                    UnresolvedBlockerInfo(
+                        decision_id=amb.id,
+                        topic=amb.question,
+                        default_assumption=fallback_default,
+                        impact=amb.impact,
+                    )
+                )
+        for note in self.minority_notes:
+            if note.severity == CritiqueSeverity.BLOCKING and not note.resolved:
+                items.append(
+                    UnresolvedBlockerInfo(
+                        decision_id=f"critique:{note.id}",
+                        topic=note.summary,
+                        default_assumption=None,
+                        impact=(note.resolution_note or "").strip(),
+                    )
+                )
+        return items
 
 
 class GlobalInvariant(StrictModel):

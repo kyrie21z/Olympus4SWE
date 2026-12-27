@@ -53,7 +53,13 @@ export type EscalationListResponse = Schemas["EscalationListResponse"];
 export type EscalationResponse = Schemas["EscalationResponse"];
 export type EscalationResolveResponse = Schemas["EscalationResolveResponse"];
 export type EscalationOverrideResponse = Schemas["EscalationOverrideResponse"];
-export type ResolveEscalationRequest = Schemas["ResolveEscalationRequest"];
+export type ResolveEscalationRequest = Omit<
+  Schemas["ResolveEscalationRequest"],
+  "accept_risk" | "risk_reason"
+> & {
+  accept_risk?: boolean;
+  risk_reason?: string;
+};
 export type PostApproveAction = NonNullable<ResolveEscalationRequest["post_approve_action"]>;
 export type OverrideEscalationRequest = Schemas["OverrideEscalationRequest"];
 
@@ -77,6 +83,7 @@ export type VerificationFindingSummary = Schemas["VerificationFindingSummary"];
 export type VerificationReceiptItemSummary = Schemas["VerificationReceiptItemSummary"];
 export type VerificationReceiptView = Schemas["VerificationReceiptView"];
 export type VerificationReceiptsResponse = Schemas["VerificationReceiptsResponse"];
+export type UnresolvedBlockerInfo = Schemas["UnresolvedBlockerInfo"];
 
 export const zeusStreamUrl = (): string => "/api/zeus/stream";
 
@@ -88,13 +95,19 @@ async function parseResponse<T>(response: Response, fallbackError: string): Prom
     body = null;
   }
   if (!response.ok) {
+    const obj = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
     const message =
-      body && typeof body === "object" && "error" in body && typeof (body as { error?: unknown }).error === "string"
-        ? (body as { error: string }).error
-        : body && typeof body === "object" && "detail" in body && typeof (body as { detail?: unknown }).detail === "string"
-          ? (body as { detail: string }).detail
+      obj && typeof obj.error === "string"
+        ? obj.error
+        : obj && typeof obj.detail === "string"
+          ? obj.detail
           : fallbackError;
-    throw new ApiError(message, response.status);
+    const errorCode = obj && typeof obj.error_code === "string" ? obj.error_code : null;
+    const unresolvedBlockers =
+      obj && Array.isArray(obj.unresolved_blockers)
+        ? (obj.unresolved_blockers as UnresolvedBlockerInfo[])
+        : [];
+    throw new ApiError(message, response.status, { errorCode, unresolvedBlockers });
   }
   return body as T;
 }

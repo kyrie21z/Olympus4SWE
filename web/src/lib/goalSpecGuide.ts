@@ -197,13 +197,16 @@ export function scrollToFirstBlocker(ambId?: string): boolean {
   if (typeof document === "undefined") return false;
   const candidates: (Element | null)[] = [];
   if (ambId) {
+    const escaped = CSS.escape(ambId);
     candidates.push(
-      document.querySelector(`#clarify-panel:not([hidden]) [data-amb-id="${CSS.escape(ambId)}"]`),
-      document.querySelector(`#deliberation-panel [data-amb-id="${CSS.escape(ambId)}"]`),
+      document.querySelector(`[data-decision-id="${escaped}"]`),
+      document.querySelector(`#clarify-panel:not([hidden]) [data-amb-id="${escaped}"]`),
+      document.querySelector(`#deliberation-panel [data-amb-id="${escaped}"]`),
     );
   }
   candidates.push(
     document.querySelector('#deliberation-panel [data-decided="false"]'),
+    document.querySelector(".four-agent-fork-card[data-decision-id]"),
     document.querySelector("#delib-stage1-choices [data-choice-id]"),
     document.querySelector("#clarify-panel:not([hidden]) .clarify-item"),
     document.getElementById("deliberation-panel"),
@@ -211,8 +214,18 @@ export function scrollToFirstBlocker(ambId?: string): boolean {
   );
   const target = candidates.find((el): el is HTMLElement => el instanceof HTMLElement);
   if (!target) return false;
+  // Auto-open any collapsed ancestor <details> so the target input/options are immediately visible.
+  let parent: HTMLElement | null = target.parentElement;
+  while (parent) {
+    if (parent.tagName === "DETAILS") {
+      (parent as HTMLDetailsElement).open = true;
+    }
+    parent = parent.parentElement;
+  }
   target.scrollIntoView({ behavior: "smooth", block: "center" });
-  const focusable = target.querySelector<HTMLElement>("button, input, textarea, [tabindex]");
+  const focusable = target.querySelector<HTMLElement>(
+    'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  );
   if (focusable) {
     window.setTimeout(() => focusable.focus({ preventScroll: true }), 180);
   }

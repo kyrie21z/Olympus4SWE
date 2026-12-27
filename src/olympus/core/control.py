@@ -23,6 +23,7 @@ from olympus.core.contracts import (
     GoalSpec,
     RunEvent,
     RunStatus,
+    SpecBlockersUnresolvedError,
     SpecStatus,
     TaskNode,
     TaskPlan,
@@ -679,7 +680,7 @@ class RunControl:
 
         def _prepare(
             snap: Mapping[str, Any], conn: sqlite3.Connection | None = None
-        ) -> tuple[GoalSpec, ApprovalRecord]:
+        ) -> tuple[GoalSpec, ApprovalRecord, list[tuple[str, str, dict[str, Any]]]]:
             spec: GoalSpec | None = snap["spec"]
             if expected_target_hash is not None and (
                 spec is None or spec.content_hash != expected_target_hash
@@ -690,10 +691,12 @@ class RunControl:
             if pre_confirm_check is not None:
                 pre_confirm_check(snap, conn)
             blockers = spec.unresolved_blockers()
+            blocker_items = spec.unresolved_blocker_items()
             if blockers and not accept_risk:
-                raise ValueError(
+                raise SpecBlockersUnresolvedError(
                     f"Cannot confirm spec with unresolved blockers: {', '.join(blockers)}. "
-                    "Resolve them via clarify or explicitly pass accept_risk=True with a reason."
+                    "Resolve them via clarify or explicitly pass accept_risk=True with a reason.",
+                    blockers=blocker_items,
                 )
             if not accept_risk and _strict_validation_failed(spec, conn):
                 strict_violations = validate_goal_spec(spec)
@@ -715,20 +718,39 @@ class RunControl:
                 decision=decision,
                 reason=reason,
             )
-            return confirmed, record
+            extra_events: list[tuple[str, str, dict[str, Any]]] = []
+            if accept_risk and blocker_items:
+                extra_events.append(
+                    (
+                        "align",
+                        "spec.risk_accepted",
+                        {
+                            "spec_id": confirmed.spec_id,
+                            "spec_version": confirmed.version,
+                            "spec_hash": confirmed.content_hash,
+                            "approver": approver,
+                            "reason": reason,
+                            "skipped_blockers": [
+                                item.model_dump(mode="json") for item in blocker_items
+                            ],
+                        },
+                    )
+                )
+            return confirmed, record, extra_events
 
         if operation_id is None:
             snap = self.store.get_run(run_id, expected_revision=expected_revision)
             cas_revision = (
                 expected_revision if expected_revision is not None else int(snap["state_revision"])
             )
-            confirmed, record = _prepare(snap)
+            confirmed, record, extra_events = _prepare(snap)
             self.store.save_spec(
                 run_id,
                 confirmed,
                 actor=approver,
                 expected_revision=cas_revision,
                 approval=record,
+                extra_events=extra_events,
             )
             return confirmed
 
@@ -742,7 +764,7 @@ class RunControl:
 
         def handler(conn: sqlite3.Connection, cur_rev: int) -> dict[str, Any]:
             snap = self.store.get_run_in_tx(conn, run_id)
-            confirmed, record = _prepare(snap, conn)
+            confirmed, record, extra_events = _prepare(snap, conn)
             self.store.save_spec_in_tx(
                 conn,
                 run_id=run_id,
@@ -750,6 +772,7 @@ class RunControl:
                 actor=approver,
                 cur_rev=cur_rev,
                 approval=record,
+                extra_events=extra_events,
             )
             return {
                 "run_id": run_id,

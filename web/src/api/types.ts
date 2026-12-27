@@ -90,6 +90,7 @@ export type CreateRunResponse = Schemas["CreateRunResponse"];
 export type CommandResponse = Schemas["CommandResponse"];
 export type ConflictResponse = Schemas["ConflictResponse"];
 export type ErrorResponse = Schemas["ErrorResponse"];
+export type UnresolvedBlockerInfo = Schemas["UnresolvedBlockerInfo"];
 
 export type ReviewArtifact = GoalSpec | DesignSpec | TaskPlan;
 
@@ -101,7 +102,7 @@ export type CreateRunBody = Loose<Schemas["CreateRunRequest"], Defaults | "auto_
 export type CreateWorkspaceBody = Loose<Schemas["CreateWorkspaceRequest"], "create_if_missing" | "init_git">;
 
 export type CommandBody =
-  | Loose<Schemas["ApproveSpecCommand"], Defaults | "accept_risk" | "reason">
+  | Loose<Schemas["ApproveSpecCommand"], Defaults | "accept_risk" | "reason" | "risk_reason">
   | Loose<Schemas["ApproveDesignCommand"], Defaults | "reason">
   | Loose<Schemas["ApprovePlanCommand"], Defaults | "reason">
   | Loose<Schemas["ClarifyCommand"], Defaults>

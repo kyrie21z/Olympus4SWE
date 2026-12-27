@@ -1788,3 +1788,226 @@ def test_four_agent_ruling_without_note_blocks_llm_from_auto_resolving_unclicked
     latest = summary.four_agent.rounds[-1]
     assert [f.decision_id for f in latest.pending_decisions] == ["HD-2"]
     assert all("模型擅自决定" not in cf.resolution for cf in latest.resolved_conflicts)
+
+
+def test_blacknote_revise_only_premise_invalidation_clears_hd3_even_when_captain_omits_resolved(
+    tmp_path: Path,
+) -> None:
+    """When a free-text note flips no-login to login-required, HD-3 clears deterministically
+    even if the LLM Captain forgets to populate resolved_decisions, while unrelated HD-4 stays.
+    """
+    store = RunStore(tmp_path / "runs.db")
+    rid = store.create_run(
+        title="做一个黑白极简学习笔记社区 blacknote-v2", workflow_name="spec_deliberate"
+    )
+    base = _four_agent_responder(with_pending_decision=True)
+
+    def premise_flip_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "Step 4 (Final Synthesis)" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["pending_decisions"] = [
+                {
+                    "decision_id": "HD-1",
+                    "topic": "标签策略",
+                    "why_human_must_decide": "影响检索方式",
+                    "parties": ["researcher", "contrarian"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_hybrid_tags",
+                            "label": "预设频道 + 自由标签",
+                            "summary": "兼顾导航与灵活",
+                            "supported_by": ["researcher"],
+                            "recommended": True,
+                        }
+                    ],
+                },
+                {
+                    "decision_id": "HD-2",
+                    "topic": "首页排序方式",
+                    "why_human_must_decide": "影响消费效率",
+                    "parties": ["logician", "contrarian"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_latest_and_hot",
+                            "label": "支持最新与热榜切换",
+                            "summary": "兼顾实时与精选",
+                            "supported_by": ["logician"],
+                            "recommended": True,
+                        }
+                    ],
+                },
+                {
+                    "decision_id": "HD-3",
+                    "topic": "无登录社区发布笔记时，是否允许选填简短作者笔名？",
+                    "why_human_must_decide": "决定匿名发布场景下的署名方式",
+                    "parties": ["researcher", "contrarian"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_penname",
+                            "label": "允许选填简短笔名",
+                            "summary": "无登录场景下降低归属门槛",
+                            "supported_by": ["researcher"],
+                            "recommended": True,
+                        }
+                    ],
+                },
+                {
+                    "decision_id": "HD-4",
+                    "topic": "首页卡片是否展示字数统计？",
+                    "why_human_must_decide": "影响首屏视觉密度",
+                    "parties": ["contrarian"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_hide_count",
+                            "label": "首屏不显示字数",
+                            "summary": "保持极简",
+                            "supported_by": ["contrarian"],
+                            "recommended": True,
+                        }
+                    ],
+                },
+            ]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        if "applying authoritative HUMAN rulings" in sys_txt:
+            payload = json.loads(resp.content)
+            # Simulate real blacknote-v2 bug: Captain updates spec to login-required,
+            # but omits resolved_decisions for HD-3.
+            payload["spec"]["goal"] = (
+                "打造黑白极简学习笔记社区，用户先登录后发布并以登录用户名作为作者"
+            )
+            payload["spec"]["constraints"] = [
+                "必须先注册登录才可发布笔记，默认以登录用户名作为作者"
+            ]
+            payload["spec"]["out_of_scope"] = ["不支持匿名或无登录发布笔记"]
+            payload["resolved_decisions"] = []
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=premise_flip_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个黑白极简学习笔记社区 blacknote-v2")
+    stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个黑白极简学习笔记社区 blacknote-v2", workspace_mode="greenfield"
+    )
+
+    r1_spec = stage.handle_four_agent_ask_and_repair(
+        run_id=rid,
+        raw_goal="做一个黑白极简学习笔记社区 blacknote-v2",
+        target_id="human_rulings",
+        message=json.dumps(
+            {
+                "rulings": {
+                    "HD-1": {"option_id": "opt_hybrid_tags", "answer": "预设频道 + 自由标签"},
+                    "HD-2": {"option_id": "opt_latest_and_hot", "answer": "支持最新与热榜切换"},
+                },
+                "note": "改成先登录后发布，以登录用户名作为作者",
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    # HD-3 is deterministically cleared by premise invalidation; unrelated HD-4 remains pending.
+    assert r1_spec.unresolved_blockers() == ["ambiguity:HD-4"]
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    archived_r0 = {f.decision_id: f for f in summary.four_agent.rounds[0].pending_decisions}
+    assert archived_r0["HD-3"].chosen_option_id == "custom"
+    assert archived_r0["HD-3"].chosen_answer
+    assert archived_r0["HD-4"].chosen_answer is None
+    latest = summary.four_agent.rounds[-1]
+    assert [f.decision_id for f in latest.pending_decisions] == ["HD-4"]
+    assert any(
+        "前提已失效" in cf.rationale and "HD-3" in cf.rationale
+        for cf in latest.resolved_conflicts
+    )
+
+
+def test_run_four_agent_round_followup_reconciles_prior_pending_decisions(
+    tmp_path: Path,
+) -> None:
+    """Natural-language follow-up round reconciles prior pending_decisions and archives audit."""
+    store = RunStore(tmp_path / "runs.db")
+    rid = store.create_run(title="做一个学习笔记社区", workflow_name="spec_deliberate")
+    base = _four_agent_responder(with_pending_decision=True)
+    synth_calls = {"count": 0}
+
+    def followup_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "Step 4 (Final Synthesis)" in sys_txt:
+            synth_calls["count"] += 1
+            payload = json.loads(resp.content)
+            if synth_calls["count"] == 1:
+                payload["pending_decisions"] = [
+                    {
+                        "decision_id": "HD-1",
+                        "topic": "无登录社区发布笔记时，是否允许选填简短作者笔名？",
+                        "why_human_must_decide": "匿名署名策略",
+                        "parties": ["researcher", "contrarian"],
+                        "blocking": True,
+                        "options": [
+                            {
+                                "option_id": "opt_pen",
+                                "label": "允许选填笔名",
+                                "summary": "免登录发帖",
+                                "supported_by": ["researcher"],
+                                "recommended": True,
+                            }
+                        ],
+                    }
+                ]
+            else:
+                payload["spec"]["goal"] = "先登录后发布学习笔记，以登录用户名作为作者"
+                payload["spec"]["out_of_scope"] = ["不支持匿名/无登录发帖"]
+                payload["resolved_decisions"] = [
+                    {
+                        "decision_id": "HD-1",
+                        "resolution": "改为先登录后发布，直接展示登录用户名",
+                        "rationale": "用户追问已推翻无登录前提",
+                    }
+                ]
+                payload["pending_decisions"] = []
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=followup_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个学习笔记社区")
+    stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个学习笔记社区", workspace_mode="greenfield"
+    )
+    r1_spec = stage.run_four_agent_deliberation(
+        run_id=rid,
+        raw_goal="做一个学习笔记社区",
+        workspace_mode="greenfield",
+        follow_up="改成先登录后发布，以登录用户名作为作者",
+    )
+    assert r1_spec.unresolved_blockers() == []
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    assert len(summary.four_agent.rounds) == 2
+    assert summary.four_agent.rounds[0].pending_decisions[0].chosen_answer == (
+        "改为先登录后发布，直接展示登录用户名"
+    )
+    assert summary.four_agent.rounds[1].pending_decisions == []
+    assert any(
+        "先登录后发布" in cf.resolution for cf in summary.four_agent.rounds[1].resolved_conflicts
+    )

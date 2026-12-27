@@ -80,6 +80,24 @@ export const EN: Record<string, string> = {
   "失败代价": "Failure cost",
   "补充说明（可选）": "Additional note (optional)",
   "补充裁决说明或约束条件…": "Add ruling note or constraints…",
+  "未决规格阻断项": "Unresolved Spec Blockers",
+  "规格门禁未决阻断项": "Spec Gate Unresolved Blockers",
+  "确认已由规格门禁拦截 · 尚有 {count} 项未决分歧":
+    "Blocked by spec gate · {count} unresolved decision(s) remaining",
+  "当前卡在 {count} 项未决分歧，可先补答或直接按默认假设开跑":
+    "{count} unresolved decision(s) blocking confirmation — answer them or proceed with defaults",
+  "默认假设：": "Default assumption: ",
+  "默认假设：{assumption}": "Default assumption: {assumption}",
+  "按当前规格与默认假设直接开跑": "Proceed with Current Spec & Defaults",
+  "先补答这 {count} 项": "Answer {count} Item(s) First",
+  "用户一键确认按当前规格与默认假设直接推进（跳过未决分歧：{ids}）":
+    "User confirmed proceeding with current spec & default assumptions (skipped: {ids})",
+  "用户一键确认按当前规格与默认假设直接推进":
+    "User confirmed proceeding with current spec & default assumptions",
+  "已按当前规格与默认假设放行 GoalSpec，进入下一步":
+    "Approved GoalSpec with default assumptions; advancing to next stage",
+  "尚有 {count} 项未决分歧（{ids}），可在上方选择直接开跑或先补答":
+    "{count} unresolved decision(s) ({ids}) — proceed with defaults or answer above",
   "写入 profile.md": "Save to profile.md",
   "待写入 profile.md 的长期偏好规则…": "Durable preference rule to append to profile.md…",
   "确认裁决": "Confirm Ruling",

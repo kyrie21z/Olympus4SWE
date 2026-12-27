@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -26,7 +26,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import olympus.web.acceptance as delivery_review
 from olympus import __version__
-from olympus.core.contracts import ApprovalTarget, DissentDispositionRecord, new_id, utc_now
+from olympus.core.contracts import (
+    ApprovalTarget,
+    DissentDispositionRecord,
+    SpecBlockersUnresolvedError,
+    UnresolvedBlockerInfo,
+    new_id,
+    utc_now,
+)
 from olympus.core.control import RunControl, has_unfulfilled_revision
 from olympus.core.global_contracts import EscalationScope, EscalationStatus
 from olympus.core.global_store import open_sqlite_readonly, resolve_olympus_home
@@ -1315,7 +1322,7 @@ class AriadneApp:
                 run_id=run_id,
                 approver=actor,
                 accept_risk=bool(body.get("accept_risk", False)),
-                reason=str(body.get("reason", "")),
+                reason=str(body.get("reason") or body.get("risk_reason") or ""),
                 expected_revision=expected_rev,
                 expected_target_hash=target_hash,
                 operation_id=operation_id,
@@ -1712,10 +1719,22 @@ class _NoStoreJSONResponse(JSONResponse):
         )
 
 
-def _error_response(status_code: int, message: str) -> _NoStoreJSONResponse:
+def _error_response(
+    status_code: int,
+    message: str,
+    *,
+    error_code: str | None = None,
+    unresolved_blockers: Sequence[UnresolvedBlockerInfo] | None = None,
+) -> _NoStoreJSONResponse:
     return _NoStoreJSONResponse(
         status_code=status_code,
-        content=ErrorResponse(error=message).model_dump(mode="json"),
+        content=ErrorResponse(
+            error=message,
+            error_code=error_code,
+            unresolved_blockers=(
+                list(unresolved_blockers) if unresolved_blockers is not None else None
+            ),
+        ).model_dump(mode="json"),
     )
 
 
@@ -1886,6 +1905,17 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
         return _NoStoreJSONResponse(
             status_code=409,
             content=payload.model_dump(mode="json", by_alias=True),
+        )
+
+    @api.exception_handler(SpecBlockersUnresolvedError)
+    async def _handle_spec_blockers_unresolved(
+        request: Request, exc: SpecBlockersUnresolvedError
+    ) -> _NoStoreJSONResponse:
+        return _error_response(
+            400,
+            str(exc),
+            error_code="spec_unresolved_blockers",
+            unresolved_blockers=exc.blockers,
         )
 
     @api.exception_handler(ValueError)

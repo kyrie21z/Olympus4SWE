@@ -1218,6 +1218,11 @@ export interface components {
              */
             reason: string;
             /**
+             * Risk Reason
+             * @default
+             */
+            risk_reason: string;
+            /**
              * Sync
              * @default false
              */
@@ -2239,12 +2244,16 @@ export interface components {
         ErrorResponse: {
             /** Error */
             error: string;
+            /** Error Code */
+            error_code?: string | null;
             /**
              * Ok
              * @default false
              * @constant
              */
             ok: false;
+            /** Unresolved Blockers */
+            unresolved_blockers?: components["schemas"]["UnresolvedBlockerInfo"][] | null;
         };
         /** EscalationListResponse */
         EscalationListResponse: {
@@ -2389,6 +2398,8 @@ export interface components {
              * @enum {string}
              */
             status: "open" | "zeus_resolved" | "awaiting_user" | "user_resolved" | "bounced_hermes" | "applied" | "fenced" | "superseded";
+            /** Unresolved Blockers */
+            unresolved_blockers?: components["schemas"]["UnresolvedBlockerInfo"][];
             /** Updated At */
             updated_at: string;
             /** Zeus Thread Id */
@@ -2679,6 +2690,8 @@ export interface components {
              * @default 1
              */
             spec_version: number;
+            /** Unresolved Blockers */
+            unresolved_blockers?: components["schemas"]["UnresolvedBlockerInfo"][];
         };
         /**
          * GlobalInvariant
@@ -3830,6 +3843,11 @@ export interface components {
         };
         /** ResolveEscalationRequest */
         ResolveEscalationRequest: {
+            /**
+             * Accept Risk
+             * @default false
+             */
+            accept_risk: boolean;
             /** Approve Gate */
             approve_gate?: boolean | null;
             /** Fork Rulings */
@@ -3840,6 +3858,11 @@ export interface components {
             post_approve_action?: ("handoff_hermes" | "promote_design" | "revise_only") | null;
             /** Profile Rule Text */
             profile_rule_text?: string | null;
+            /**
+             * Risk Reason
+             * @default
+             */
+            risk_reason: string;
             /**
              * Ruling Message
              * @default
@@ -4184,6 +4207,8 @@ export interface components {
             /** Traceability Matrix */
             traceability_matrix: components["schemas"]["TraceabilityMatrix"][];
             triage?: components["schemas"]["TriageView"] | null;
+            /** Unresolved Blockers */
+            unresolved_blockers?: components["schemas"]["UnresolvedBlockerInfo"][];
             /** Updated At */
             updated_at: string;
             /** Waterfall Turns */
@@ -4704,6 +4729,23 @@ export interface components {
             tools: components["schemas"]["ReceiptTool"][];
             /** Turn Id */
             turn_id: string;
+        };
+        /**
+         * UnresolvedBlockerInfo
+         * @description Structured description of an unresolved GoalSpec blocker for UI and API contracts.
+         */
+        UnresolvedBlockerInfo: {
+            /** Decision Id */
+            decision_id: string;
+            /** Default Assumption */
+            default_assumption?: string | null;
+            /**
+             * Impact
+             * @default
+             */
+            impact: string;
+            /** Topic */
+            topic: string;
         };
         /** UpdateModelDefaultsRequest */
         UpdateModelDefaultsRequest: {

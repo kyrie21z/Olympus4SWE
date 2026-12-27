@@ -37,6 +37,7 @@ from olympus.core.contracts import (
     ReviewVerdict,
     RunEvent,
     TaskPlan,
+    UnresolvedBlockerInfo,
 )
 from olympus.harness.catalog import (
     ModelCatalogItem,
@@ -105,6 +106,10 @@ class StrictModel(BaseModel):
 class ErrorResponse(StrictModel):
     ok: Literal[False] = False
     error: str
+    error_code: str | None = Field(default=None, exclude_if=_omit_none)
+    unresolved_blockers: list[UnresolvedBlockerInfo] | None = Field(
+        default=None, exclude_if=_omit_none
+    )
 
 
 class ConflictResponse(StrictModel):
@@ -374,6 +379,7 @@ class ApproveSpecCommand(_CommandBase):
     action: Literal["approve_spec"]
     accept_risk: bool = False
     reason: str = ""
+    risk_reason: str = ""
 
 
 class ApproveDesignCommand(_CommandBase):
@@ -1183,6 +1189,7 @@ class RunProjection(StrictModel):
     approval_reviews: dict[str, ApprovalReview]
     pending_resynthesis: bool = False
     resynthesis_error: str | None = None
+    unresolved_blockers: list[UnresolvedBlockerInfo] = Field(default_factory=list)
     clarification_notes: list[ClarificationNoteView] = Field(default_factory=list)
     deliberation: DeliberationView | None = None
     spec: GoalSpec | None = None

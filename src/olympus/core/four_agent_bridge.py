@@ -297,6 +297,7 @@ def build_four_agent_spec_preview(
         resolved_conflict_count=len(resolved_conflict_summaries),
         resolved_conflict_summaries=resolved_conflict_summaries,
         decision_forks=decision_forks,
+        unresolved_blockers=goal_spec.unresolved_blocker_items(),
         can_handoff_to_hermes=can_handoff_to_hermes,
         handoff_blocked_reason=handoff_blocked_reason,
         ariadne_deep_link=_ariadne_four_agent_deep_link(run_id),

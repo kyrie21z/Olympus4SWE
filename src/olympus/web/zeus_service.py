@@ -26,6 +26,7 @@ from olympus.core.contracts import (
     DelegationRecord,
     ProjectRecord,
     RunStatus,
+    UnresolvedBlockerInfo,
     ZeusAttachment,
     ZeusDigest,
     ZeusMessage,
@@ -925,6 +926,28 @@ class ZeusWebBridge:
             and (packet.category == "blocked" or packet.pause_kind == "blocked")
         ):
             projected_options = build_default_blocked_options()
+        projected_blockers: list[UnresolvedBlockerInfo] = []
+        if packet.spec_preview is not None:
+            if packet.spec_preview.unresolved_blockers:
+                projected_blockers = list(packet.spec_preview.unresolved_blockers)
+            else:
+                for fork in packet.spec_preview.decision_forks:
+                    if not fork.blocking:
+                        continue
+                    if (fork.chosen_answer or "").strip() or (fork.chosen_option_id or "").strip():
+                        continue
+                    rec = next(
+                        (opt.label for opt in fork.options if opt.is_recommended),
+                        fork.options[0].label if fork.options else None,
+                    )
+                    projected_blockers.append(
+                        UnresolvedBlockerInfo(
+                            decision_id=fork.decision_id,
+                            topic=fork.topic,
+                            default_assumption=rec,
+                            impact=fork.why_human_must_decide,
+                        )
+                    )
         return EscalationView(
             escalation_id=packet.escalation_id,
             delegation_id=packet.delegation_id,
@@ -955,6 +978,7 @@ class ZeusWebBridge:
                 for opt in projected_options
             ],
             spec_preview=packet.spec_preview,
+            unresolved_blockers=projected_blockers,
             hermes_evidence=list(packet.hermes_evidence),
             known_limitations=list(packet.known_limitations),
             residual_risk=packet.residual_risk,
@@ -2387,6 +2411,8 @@ class ZeusWebBridge:
                     approve_gate=req.approve_gate,
                     fork_rulings=dict(req.fork_rulings) if req.fork_rulings else None,
                     post_approve_action=req.post_approve_action,
+                    accept_risk=req.accept_risk,
+                    risk_reason=req.risk_reason,
                     persist_profile_rule=persist_profile_rule,
                     apply_suggested_rule=apply_suggested_rule,
                     on_state_changed=self._bump_version,

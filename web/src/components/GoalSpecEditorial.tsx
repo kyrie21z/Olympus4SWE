@@ -8,6 +8,7 @@ import type {
   ReviewEntry,
   ReviewSection,
   RunProjection,
+  UnresolvedBlockerInfo,
 } from "../api/types";
 import { useT } from "../i18n";
 import { localizedTable } from "../i18n/localized";
@@ -306,9 +307,36 @@ export function GoalSpecEditorialReview({
 
   const model = useMemo(() => groupGoalSpecReview(review, spec), [review, spec]);
   const blockers: AmbiguityItem[] = useMemo(
-    () => (spec.open_ambiguities || []).filter((amb) => amb && amb.blocking && !amb.answer),
+    () => (spec.open_ambiguities || []).filter((amb) => amb && amb.blocking && !(amb.answer || "").trim()),
     [spec],
   );
+  const structuredBlockers: UnresolvedBlockerInfo[] = useMemo(() => {
+    const byId = new Map<string, UnresolvedBlockerInfo>();
+    for (const item of workbench?.state.specGateBlockers ?? []) {
+      byId.set(item.decision_id, item);
+    }
+    for (const item of projection?.unresolved_blockers ?? []) {
+      if (!byId.has(item.decision_id)) byId.set(item.decision_id, item);
+    }
+    for (const amb of blockers) {
+      if (!byId.has(amb.id)) {
+        byId.set(amb.id, {
+          decision_id: amb.id,
+          topic: amb.question,
+          default_assumption: amb.default_assumption ?? amb.options?.[0] ?? null,
+          impact: amb.impact || "",
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }, [blockers, projection?.unresolved_blockers, workbench?.state.specGateBlockers]);
+  const handleAcceptRiskAndRun = () => {
+    if (workbench) {
+      void workbench.approveSpecAcceptRisk();
+      return;
+    }
+    onApprove();
+  };
   const nextStepCopy = useMemo(() => describeSpecNextStep(projection, t), [projection, t]);
   const showComparisonGap = !isEmptyComparisonGap(review.comparison_gap);
   const unchanged = (review.unchanged_sections || []).filter(
@@ -424,6 +452,69 @@ export function GoalSpecEditorialReview({
       </header>
 
       {showComparisonGap ? <p className="goalspec-gap-warning">{review.comparison_gap}</p> : null}
+
+      {structuredBlockers.length > 0 && !awaitingResynthesis && !awaitingReview ? (
+        <section
+          className="goalspec-guardrail"
+          data-testid="ariadne-blocker-guardrail"
+          aria-label={t("规格门禁未决阻断项")}
+        >
+          <div className="goalspec-guardrail-head">
+            <span className="goalspec-blockers-title">
+              <TriangleAlert size={15} aria-hidden="true" />
+              {t("当前卡在 {count} 项未决分歧，可先补答或直接按默认假设开跑", {
+                count: structuredBlockers.length,
+              })}
+            </span>
+            <span className="goalspec-guardrail-ids">
+              {structuredBlockers.map((b) => b.decision_id).join(" · ")}
+            </span>
+          </div>
+          <ul className="goalspec-blockers-list">
+            {structuredBlockers.map((item) => (
+              <li
+                key={item.decision_id}
+                className="goalspec-blocker-item"
+                data-blocker-id={item.decision_id}
+              >
+                <div className="goalspec-blocker-copy">
+                  <span className="goalspec-blocker-question">
+                    <span className="goalspec-blocker-id-pill">{item.decision_id}</span>{" "}
+                    {item.topic}
+                  </span>
+                  {item.default_assumption ? (
+                    <span className="goalspec-blocker-impact">
+                      {t("默认假设：{assumption}", { assumption: item.default_assumption })}
+                    </span>
+                  ) : item.impact ? (
+                    <span className="goalspec-blocker-impact">{item.impact}</span>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ul>
+          <div className="goalspec-guardrail-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="ariadne-accept-risk-run-btn"
+              disabled={approveDisabled}
+              onClick={handleAcceptRiskAndRun}
+            >
+              {t("按当前规格与默认假设直接开跑")}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-testid="ariadne-focus-blockers-btn"
+              onClick={() => scrollToFirstBlocker(structuredBlockers[0]?.decision_id)}
+            >
+              <span>{t("先补答这 {count} 项", { count: structuredBlockers.length })}</span>
+              <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       {/* Compact auxiliary tools strip (no empty version diff bar) */}
       <div className="goalspec-tools-strip">
@@ -748,25 +839,25 @@ export function GoalSpecEditorialReview({
             {t("提修改意见")}
           </button>
 
-          {blockers.length > 0 && !awaitingResynthesis && !awaitingReview ? (
+          {structuredBlockers.length > 0 && !awaitingResynthesis && !awaitingReview ? (
             <>
               <button
                 type="button"
-                className="btn"
+                className="btn btn-primary"
                 id={button.id}
                 data-approve="approve_spec"
                 disabled={approveDisabled}
-                onClick={onApprove}
+                onClick={handleAcceptRiskAndRun}
               >
-                {t("仍要批准")}
+                {t("按当前规格与默认假设直接开跑")}
               </button>
               <button
                 type="button"
-                className="btn btn-primary"
+                className="btn"
                 data-goalspec-jump-blockers="true"
-                onClick={() => scrollToFirstBlocker(blockers[0]?.id)}
+                onClick={() => scrollToFirstBlocker(structuredBlockers[0]?.decision_id)}
               >
-                <span>{t("去处理 {count} 项待拍板", { count: blockers.length })}</span>
+                <span>{t("先补答这 {count} 项", { count: structuredBlockers.length })}</span>
                 <ArrowRight size={14} aria-hidden="true" />
               </button>
             </>

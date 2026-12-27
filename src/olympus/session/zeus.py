@@ -1349,6 +1349,8 @@ def build_default_escalation_resume_bridge(
                 selected_option_id=ruling.selected_option_id,
                 fork_rulings=ruling.fork_rulings,
                 post_approve_action=effective_post_action,
+                accept_risk=ruling.accept_risk,
+                risk_reason=ruling.risk_reason,
             )
             if outcome == "fenced" or envelope is None:
                 return ZeusEscalationResumeResult(
@@ -4587,6 +4589,8 @@ class ZeusService:
         approve_gate: bool | None = None,
         fork_rulings: dict[str, str] | None = None,
         post_approve_action: PostApproveAction | None = None,
+        accept_risk: bool = False,
+        risk_reason: str = "",
         persist_profile_rule: str | None = None,
         apply_suggested_rule: bool = False,
         on_state_changed: Callable[[], None] | None = None,
@@ -4624,16 +4628,18 @@ class ZeusService:
             for k, v in (fork_rulings or {}).items()
             if str(k).strip() and str(v).strip()
         }
+        clean_risk_reason = risk_reason.strip()
         if (
             not clean_msg
             and not selected_option_id
             and approve_gate is not True
             and not clean_forks
             and post_approve_action is None
+            and not accept_risk
         ):
             raise ValueError(
                 "User escalation ruling requires ruling_message, selected_option_id, "
-                "approve_gate=True, fork_rulings, or post_approve_action"
+                "approve_gate=True, fork_rulings, post_approve_action, or accept_risk=True"
             )
 
         ruling = EscalationRuling(
@@ -4646,6 +4652,8 @@ class ZeusService:
             grounding_refs=["user_direct_ruling"],
             fork_rulings=clean_forks,
             post_approve_action=post_approve_action,
+            accept_risk=accept_risk,
+            risk_reason=clean_risk_reason,
         )
         ruling_payload: dict[str, Any] = {
             "ruling_message": clean_msg,
@@ -4656,6 +4664,10 @@ class ZeusService:
             ruling_payload["fork_rulings"] = clean_forks
         if post_approve_action is not None:
             ruling_payload["post_approve_action"] = post_approve_action
+        if accept_risk:
+            ruling_payload["accept_risk"] = True
+            if clean_risk_reason:
+                ruling_payload["risk_reason"] = clean_risk_reason
         recorded, replayed = self.store.record_escalation_ruling(
             packet.escalation_id,
             status="user_resolved",

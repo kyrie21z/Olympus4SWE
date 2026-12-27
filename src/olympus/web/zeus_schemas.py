@@ -15,6 +15,7 @@ from olympus.core.contracts import (
     DelegationKind,
     DelegationStatus,
     StrictModel,
+    UnresolvedBlockerInfo,
     WorkspaceModeName,
 )
 from olympus.core.global_contracts import (
@@ -74,6 +75,7 @@ class EscalationView(StrictModel):
     recommended_option_id: str | None = None
     options: list[SymmetricOptionView] = Field(default_factory=list)
     spec_preview: FourAgentSpecPreview | None = None
+    unresolved_blockers: list[UnresolvedBlockerInfo] = Field(default_factory=list)
     hermes_evidence: list[str] = Field(default_factory=list)
     known_limitations: list[str] = Field(default_factory=list)
     residual_risk: str = ""
@@ -107,6 +109,8 @@ class ResolveEscalationRequest(StrictModel):
     approve_gate: bool | None = None
     fork_rulings: dict[str, str] = Field(default_factory=dict)
     post_approve_action: PostApproveAction | None = None
+    accept_risk: bool = False
+    risk_reason: str = ""
     save_profile_rule: bool = False
     profile_rule_text: str | None = None
 

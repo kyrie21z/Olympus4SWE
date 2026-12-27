@@ -37,6 +37,7 @@ import type {
   RunProjection,
   RunSummary,
   TaskType,
+  UnresolvedBlockerInfo,
   WorkspaceMode,
   WorkspaceSummary,
 } from "../api/types";
@@ -201,6 +202,7 @@ export interface WorkbenchState {
   activeTab: Tab;
   approvalSnapshot: ApprovalSnapshot | null;
   approvalOrigins: Partial<Record<ApprovalAction, ApprovalOrigin>>;
+  specGateBlockers: UnresolvedBlockerInfo[];
   openedPlanGraphHash: string | null;
   options: WorkbenchOptions | null;
   clarifyGeneration: number;
@@ -293,7 +295,12 @@ export function buildApprovalSnapshot(
 export type RunCommandResult =
   | { kind: "ok"; projection: RunProjection }
   | { kind: "conflict"; projection: RunProjection | null; message: string }
-  | { kind: "rejected"; message: string }
+  | {
+      kind: "rejected";
+      message: string;
+      errorCode?: string | null;
+      unresolvedBlockers?: UnresolvedBlockerInfo[];
+    }
   | { kind: "network_error"; message: string };
 
 /** Submit one revision-bound HITL command with unified operation_id and 409 conflict messaging. */
@@ -331,7 +338,12 @@ export async function executeRunCommand(
     };
   }
   if (outcome.kind === "rejected") {
-    return { kind: "rejected", message: tr("操作被拒绝：{error}", { error: outcome.error }) };
+    return {
+      kind: "rejected",
+      message: tr("操作被拒绝：{error}", { error: outcome.error }),
+      errorCode: outcome.errorCode ?? null,
+      unresolvedBlockers: outcome.unresolvedBlockers,
+    };
   }
   return { kind: "ok", projection: outcome.projection };
 }
@@ -405,6 +417,7 @@ export class Workbench {
       activeTab: isTab(queryTab) ? queryTab : "overview",
       approvalSnapshot: null,
       approvalOrigins: {},
+      specGateBlockers: [],
       openedPlanGraphHash: null,
       options: null,
       clarifyGeneration: 0,
@@ -1315,6 +1328,41 @@ export class Workbench {
     return snapshot?.reviews.get(action);
   }
 
+  async approveSpecAcceptRisk(customReason?: string): Promise<boolean> {
+    const snapshot = this.state.approvalSnapshot;
+    const binding = this.reviewBinding("approve_spec");
+    if (!snapshot || !binding || binding.command.action !== "approve_spec") return false;
+    const { artifact, command } = binding;
+    const { runId } = snapshot;
+    const spec = artifact as GoalSpec;
+    const projectedBlockers = this.state.projection?.unresolved_blockers ?? [];
+    const fallbackIds = (spec.open_ambiguities || [])
+      .filter((amb) => amb.blocking && !(amb.answer || "").trim())
+      .map((amb) => amb.id);
+    const blockerIds = projectedBlockers.length
+      ? projectedBlockers.map((b) => b.decision_id)
+      : this.state.specGateBlockers.length
+        ? this.state.specGateBlockers.map((b) => b.decision_id)
+        : fallbackIds;
+    const reason =
+      customReason?.trim() ||
+      (blockerIds.length
+        ? tr("用户一键确认按当前规格与默认假设直接推进（跳过未决分歧：{ids}）", {
+            ids: blockerIds.join(", "),
+          })
+        : tr("用户一键确认按当前规格与默认假设直接推进"));
+    const ok = await this.sendCommand(
+      { ...command, action: "approve_spec", accept_risk: true, reason },
+      tr("已按当前规格与默认假设放行 GoalSpec，进入下一步"),
+      runId,
+    );
+    if (ok && this.state.specGateBlockers.length) {
+      this.state.specGateBlockers = [];
+      this.commit(false);
+    }
+    return ok;
+  }
+
   async approve(action: ApprovalAction): Promise<void> {
     const snapshot = this.state.approvalSnapshot;
     const binding = this.reviewBinding(action);
@@ -1328,19 +1376,7 @@ export class Workbench {
         (note) => note.severity === "blocking" && !note.resolved,
       );
       if (blockers.length || blockingCritique) {
-        this.openDialog({
-          title: tr("GoalSpec v{version} 仍有未决阻断项", { version: spec.version }),
-          description: tr("请先处理阻断项。若要批准此版本，请填写接受风险的理由。"),
-          label: tr("接受风险理由（必填）"),
-          defaultValue: tr("首期范围已与业务确认，接受未决歧义风险先行冻结规格。"),
-          requireNonEmpty: true,
-          onConfirm: (reason) =>
-            this.sendCommand(
-              { ...command, action: "approve_spec", accept_risk: true, reason },
-              tr("已带风险批准 GoalSpec，进入架构设计"),
-              runId,
-            ),
-        });
+        await this.approveSpecAcceptRisk();
         return;
       }
       await this.sendCommand(command, tr("已批准 GoalSpec，进入架构设计"), runId);
@@ -1362,6 +1398,18 @@ export class Workbench {
     const result = await executeRunCommand(runId, s.projection.state_revision, body);
     if (this.state.runId !== runId) return false;
     if (result.kind === "network_error" || result.kind === "rejected") {
+      if (result.kind === "rejected" && result.unresolvedBlockers?.length) {
+        s.specGateBlockers = result.unresolvedBlockers;
+        this.commit(false);
+        const ids = result.unresolvedBlockers.map((b) => b.decision_id).join("、");
+        this.toast(
+          tr("尚有 {count} 项未决分歧（{ids}），可在上方选择直接开跑或先补答", {
+            count: result.unresolvedBlockers.length,
+            ids,
+          }),
+        );
+        return false;
+      }
       this.toast(result.message);
       return false;
     }
@@ -1372,6 +1420,9 @@ export class Workbench {
       }
       this.toast(result.message);
       return false;
+    }
+    if (s.specGateBlockers.length) {
+      s.specGateBlockers = [];
     }
     this.applyProjection(result.projection);
     this.refreshRuns().catch(() => undefined);

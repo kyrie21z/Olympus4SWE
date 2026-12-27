@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pydantic import Field
 
-from olympus.core.contracts import StrictModel
+from olympus.core.contracts import StrictModel, UnresolvedBlockerInfo
 
 EscalationCategory = Literal[
     "decision",
@@ -180,6 +180,7 @@ class FourAgentSpecPreview(StrictModel):
     resolved_conflict_count: int = Field(default=0, ge=0)
     resolved_conflict_summaries: list[str] = Field(default_factory=list)
     decision_forks: list[FourAgentForkPreview] = Field(default_factory=list)
+    unresolved_blockers: list[UnresolvedBlockerInfo] = Field(default_factory=list)
     can_handoff_to_hermes: bool = True
     handoff_blocked_reason: str = ""
     ariadne_deep_link: str = ""
@@ -253,6 +254,8 @@ class EscalationRuling(StrictModel):
     symmetric_options: list[SymmetricOption] = Field(default_factory=list)
     fork_rulings: dict[str, str] = Field(default_factory=dict)
     post_approve_action: PostApproveAction | None = None
+    accept_risk: bool = False
+    risk_reason: str = ""
 
 
 def classify_escalation_risk_and_category(

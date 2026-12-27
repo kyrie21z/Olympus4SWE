@@ -27,6 +27,7 @@ import {
   type FourAgentSpecPreview,
   type PostApproveAction,
   type SymmetricOptionView,
+  type UnresolvedBlockerInfo,
 } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
@@ -249,11 +250,15 @@ export function EscalationRulingCard({
     updateDraft((prev) => ({ ...prev, profileRuleText: next }));
 
   const cardRef = useRef<HTMLElement | null>(null);
+  const guardrailRef = useRef<HTMLDivElement | null>(null);
+  const noteInputRef = useRef<HTMLInputElement | null>(null);
   const requestIdRef = useRef<{ draftKey: string; requestId: string } | null>(null);
   const submittingRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [submittingAction, setSubmittingAction] = useState<string | null>(null);
   const [highlightedForkIds, setHighlightedForkIds] = useState<string[]>([]);
+  const [serverBlockedItems, setServerBlockedItems] = useState<UnresolvedBlockerInfo[]>([]);
+  const [gateIntercepted, setGateIntercepted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fencedNotice, setFencedNotice] = useState(escalation.status === "fenced");
 
@@ -272,9 +277,11 @@ export function EscalationRulingCard({
       setInternalDraft(createInitialEscalationDraft(escalation));
     }
     setHighlightedForkIds([]);
+    setServerBlockedItems([]);
+    setGateIntercepted(false);
     setError(null);
     requestIdRef.current = null;
-  }, [escalation.escalation_id, isControlled]);
+  }, [escalation.escalation_id, escalation.artifact_hash, isControlled]);
 
   useEffect(() => {
     if (!isControlled) {
@@ -373,6 +380,68 @@ export function EscalationRulingCard({
     });
   })();
 
+  const activeUnresolvedBlockers: UnresolvedBlockerInfo[] = (() => {
+    if (serverBlockedItems.length > 0) return serverBlockedItems;
+    if (hasSubstantiveNote) return [];
+    const byId = new Map<string, UnresolvedBlockerInfo>();
+    for (const fork of missingBlockingForks) {
+      const rec =
+        fork.options?.find((opt) => opt.is_recommended)?.label ??
+        fork.options?.[0]?.label ??
+        null;
+      byId.set(fork.decision_id, {
+        decision_id: fork.decision_id,
+        topic: fork.topic,
+        default_assumption: rec,
+        impact: fork.why_human_must_decide || "",
+      });
+    }
+    const projected =
+      escalation.unresolved_blockers?.length
+        ? escalation.unresolved_blockers
+        : specPreview?.unresolved_blockers ?? [];
+    for (const item of projected) {
+      const chosen = (forkRulings[item.decision_id] ?? "").trim();
+      if (chosen && (!isCustomForkValue(chosen) || extractCustomForkText(chosen).trim())) {
+        continue;
+      }
+      if (!byId.has(item.decision_id)) {
+        byId.set(item.decision_id, item);
+      }
+    }
+    return Array.from(byId.values());
+  })();
+
+  function focusUnresolvedBlockers() {
+    const ids = activeUnresolvedBlockers.map((b) => b.decision_id);
+    setHighlightedForkIds(ids);
+    const firstId = ids[0];
+    if (firstId) {
+      const targetEl = cardRef.current?.querySelector<HTMLElement>(
+        `.four-agent-fork-card[data-decision-id="${CSS.escape(firstId)}"]`,
+      );
+      if (targetEl) {
+        let parent: HTMLElement | null = targetEl.parentElement;
+        while (parent) {
+          if (parent.tagName === "DETAILS") {
+            (parent as HTMLDetailsElement).open = true;
+          }
+          parent = parent.parentElement;
+        }
+        targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        const focusable = targetEl.querySelector<HTMLElement>(
+          'input:not([disabled]), textarea:not([disabled]), button:not([disabled])',
+        );
+        if (focusable) {
+          window.setTimeout(() => focusable.focus({ preventScroll: true }), 160);
+        }
+        return;
+      }
+    }
+    noteInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    window.setTimeout(() => noteInputRef.current?.focus({ preventScroll: true }), 160);
+  }
+
   const canSubmit = (() => {
     if (submitting || hasIncompleteCustomFork) return false;
     if (isFourAgentSpecRuling) {
@@ -392,13 +461,17 @@ export function EscalationRulingCard({
       : Boolean(trimmedNote);
   })();
 
-  async function submitRuling(overrideOptionId?: string | null) {
+  async function submitRuling(
+    overrideOptionId?: string | null,
+    submitOptions?: { acceptRisk?: boolean; riskReason?: string },
+  ) {
+    const acceptRisk = Boolean(submitOptions?.acceptRisk);
     const effectiveOptionId =
       overrideOptionId !== undefined ? overrideOptionId : selectedOptionId;
     const effectiveOption =
       options.find((opt) => opt.option_id === effectiveOptionId) || null;
     if (submitting || submittingRef.current) return;
-    if (hasIncompleteCustomFork) {
+    if (hasIncompleteCustomFork && !acceptRisk) {
       setError(t("请先填写已选自定义分歧的具体裁决内容，或改选预设选项。"));
       return;
     }
@@ -410,37 +483,27 @@ export function EscalationRulingCard({
         return;
       }
       if (
+        !acceptRisk &&
         (effectiveOptionId === "handoff_hermes" || effectiveOptionId === "promote_design") &&
-        missingBlockingForks.length > 0
+        activeUnresolvedBlockers.length > 0
       ) {
-        const missingIds = missingBlockingForks.map((f) => f.decision_id);
+        const missingIds = activeUnresolvedBlockers.map((b) => b.decision_id);
         setHighlightedForkIds(missingIds);
-        const firstMissing = missingBlockingForks[0]!;
-        const suffix =
-          missingBlockingForks.length > 1
-            ? t("（共 {count} 项阻断分歧未裁决）", { count: missingBlockingForks.length })
-            : "";
-        setError(
-          t("请先为「{topic}」选择方案、填写自定义决定，或在底部补充明确裁决后再确认{suffix}", {
-            topic: firstMissing.topic,
-            suffix,
-          }),
-        );
-        const targetEl = cardRef.current?.querySelector<HTMLElement>(
-          `.four-agent-fork-card[data-decision-id="${CSS.escape(firstMissing.decision_id)}"]`,
-        );
-        targetEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+        setGateIntercepted(true);
+        setError(null);
+        guardrailRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
         return;
       }
       if (
+        !acceptRisk &&
         effectiveOptionId === "revise_only" &&
         !hasSubstantiveNote &&
         !hasForkSelection
       ) {
         return;
       }
-      if (!effectiveOptionId && !hasSubstantiveNote) return;
-    } else {
+      if (!acceptRisk && !effectiveOptionId && !hasSubstantiveNote) return;
+    } else if (!acceptRisk) {
       const allowed =
         options.length > 0
           ? Boolean(effectiveOptionId || trimmedNote)
@@ -449,6 +512,7 @@ export function EscalationRulingCard({
     }
 
     setHighlightedForkIds([]);
+    setGateIntercepted(false);
 
     submittingRef.current = true;
     setSubmitting(true);
@@ -469,7 +533,19 @@ export function EscalationRulingCard({
     const approveGate =
       isFourAgentSpecRuling && postApproveAction !== null
         ? postApproveAction !== "revise_only"
-        : undefined;
+        : acceptRisk
+          ? true
+          : undefined;
+    const blockerIdsText = activeUnresolvedBlockers.map((b) => b.decision_id).join(", ");
+    const effectiveRiskReason = acceptRisk
+      ? submitOptions?.riskReason?.trim() ||
+        trimmedNote ||
+        (blockerIdsText
+          ? t("用户一键确认按当前规格与默认假设直接推进（跳过未决分歧：{ids}）", {
+              ids: blockerIdsText,
+            })
+          : t("用户一键确认按当前规格与默认假设直接推进"))
+      : "";
     const draftKey = JSON.stringify([
       escalation.escalation_id,
       effectiveOptionId ?? "",
@@ -478,6 +554,8 @@ export function EscalationRulingCard({
       effectiveRuleText ?? "",
       isFourAgentSpecRuling ? changedForkRulings : null,
       postApproveAction ?? "",
+      acceptRisk,
+      effectiveRiskReason,
     ]);
     if (!requestIdRef.current || requestIdRef.current.draftKey !== draftKey) {
       requestIdRef.current = { draftKey, requestId: generateRequestId() };
@@ -494,10 +572,15 @@ export function EscalationRulingCard({
               post_approve_action: postApproveAction,
               approve_gate: approveGate ?? null,
             }
-          : {}),
+          : approveGate !== undefined
+            ? { approve_gate: approveGate }
+            : {}),
+        accept_risk: acceptRisk,
+        risk_reason: effectiveRiskReason,
         save_profile_rule: saveProfileRule,
         profile_rule_text: effectiveRuleText,
       });
+      setServerBlockedItems([]);
       if (result.escalation.status === "fenced" || !result.downstream_applied) {
         setFencedNotice(true);
       }
@@ -506,6 +589,12 @@ export function EscalationRulingCard({
       if (err instanceof ApiError && err.status === 409) {
         setError(t("该裁决状态已变化，已自动刷新最新状态。"));
         onConflictRefresh();
+      } else if (err instanceof ApiError && err.unresolvedBlockers.length > 0) {
+        setServerBlockedItems(err.unresolvedBlockers);
+        setHighlightedForkIds(err.unresolvedBlockers.map((b) => b.decision_id));
+        setGateIntercepted(true);
+        setError(null);
+        guardrailRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
       } else {
         setError(err instanceof Error ? err.message : t("提交裁决失败"));
       }
@@ -798,6 +887,106 @@ export function EscalationRulingCard({
         <InlineCodeText text={cardHeadline} />
       </h3>
 
+      {(isFourAgentSpecRuling || escalation.gate === "spec") &&
+        activeUnresolvedBlockers.length > 0 && (
+          <div
+            ref={guardrailRef}
+            data-testid="zeus-blocker-guardrail"
+            data-intercepted={gateIntercepted ? "true" : "false"}
+            role={gateIntercepted ? "alert" : "region"}
+            aria-label={t("未决规格阻断项")}
+            className={cn(
+              "esc-blocker-guardrail flex min-w-0 flex-col gap-2 rounded-lg border p-2.5 transition-colors",
+              gateIntercepted
+                ? "border-error/45 bg-error-surface/80"
+                : "border-warning/45 bg-warning/10",
+            )}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground">
+                <AlertTriangle
+                  className={cn(
+                    "size-3.5 shrink-0",
+                    gateIntercepted ? "text-error-foreground" : "text-warning-foreground",
+                  )}
+                  aria-hidden="true"
+                />
+                <span>
+                  {gateIntercepted
+                    ? t("确认已由规格门禁拦截 · 尚有 {count} 项未决分歧", {
+                        count: activeUnresolvedBlockers.length,
+                      })
+                    : t("当前卡在 {count} 项未决分歧，可先补答或直接按默认假设开跑", {
+                        count: activeUnresolvedBlockers.length,
+                      })}
+                </span>
+              </div>
+              <UiBadge variant={gateIntercepted ? "error" : "warning"} size="sm">
+                {activeUnresolvedBlockers.map((b) => b.decision_id).join(" · ")}
+              </UiBadge>
+            </div>
+
+            <ul className="m-0 flex flex-col gap-1 p-0 list-none">
+              {activeUnresolvedBlockers.map((blocker) => (
+                <li
+                  key={blocker.decision_id}
+                  data-blocker-id={blocker.decision_id}
+                  className="flex min-w-0 flex-col gap-0.5 rounded-md border border-border/80 bg-card/85 px-2.5 py-1.5 text-xs"
+                >
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
+                    <span className="shrink-0 rounded border border-border bg-secondary px-1 py-0.5 font-mono text-3xs font-semibold text-foreground">
+                      {blocker.decision_id}
+                    </span>
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-foreground">
+                      <InlineCodeText text={blocker.topic} />
+                    </span>
+                  </div>
+                  {blocker.default_assumption && (
+                    <span className="text-2xs text-muted-foreground">
+                      {t("默认假设：")}
+                      <InlineCodeText text={blocker.default_assumption} />
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                data-testid="zeus-accept-risk-run-btn"
+                disabled={submitting || (isFourAgentSpecRuling && !canHandoffToHermes)}
+                onClick={() => {
+                  const targetAction =
+                    selectedOptionId === "promote_design"
+                      ? "promote_design"
+                      : isFourAgentSpecRuling
+                        ? "handoff_hermes"
+                        : selectedOptionId || "approve";
+                  void submitRuling(targetAction, { acceptRisk: true });
+                }}
+              >
+                <Sparkles className="size-3.5" aria-hidden="true" />
+                <span>{t("按当前规格与默认假设直接开跑")}</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="zeus-focus-blockers-btn"
+                disabled={submitting}
+                onClick={focusUnresolvedBlockers}
+              >
+                <span>
+                  {t("先补答这 {count} 项", { count: activeUnresolvedBlockers.length })}
+                </span>
+              </Button>
+            </div>
+          </div>
+        )}
+
       {isFourAgentSpecRuling && specPreview && (
         <FourAgentSpecPreviewCard
           preview={specPreview}
@@ -806,6 +995,8 @@ export function EscalationRulingCard({
           onSelectForkOption={(decisionId, optionId) => {
             setForkRulings((prev) => ({ ...prev, [decisionId]: optionId }));
             setHighlightedForkIds((prev) => prev.filter((id) => id !== decisionId));
+            setServerBlockedItems((prev) => prev.filter((b) => b.decision_id !== decisionId));
+            setGateIntercepted(false);
             setError(null);
           }}
           onOpenAriadneDebate={() => onNavigateRun(specPreview.run_id, "design")}
@@ -1008,6 +1199,8 @@ export function EscalationRulingCard({
 
       <div className="flex flex-col gap-2">
         <input
+          ref={noteInputRef}
+          data-testid="zeus-ruling-note-input"
           type="text"
           className="h-8 w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
           value={rulingMessage}
@@ -1021,6 +1214,7 @@ export function EscalationRulingCard({
             setRulingMessage(e.currentTarget.value);
             if (e.currentTarget.value.trim()) {
               setHighlightedForkIds([]);
+              setGateIntercepted(false);
               setError(null);
             }
           }}

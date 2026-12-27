@@ -2192,3 +2192,307 @@ def test_resolve_user_escalation_fenced_rolls_back_preflipped_delegation(
     assert after_del.status == "awaiting_human"
     assert after_del.summary == "等待人工拍板"
     assert len(pings) >= 2
+
+
+def test_blacknote_revise_only_then_first_click_handoff_succeeds_without_zombie_hd3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repro blacknote-v2: revise_only with login-required note clears HD-3 even when Captain
+    omits resolved_decisions, so the very next confirm/handoff_hermes click succeeds immediately.
+    """
+    from olympus.stages import four_agent_align as fa
+
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, spec_v1 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+
+    def _fake_ruling_turn(**kwargs: Any) -> Any:
+        updated_spec = spec_v1.model_copy(
+            update={
+                "version": spec_v1.version + 1,
+                "goal": "黑白极简学习笔记社区：先登录后发布，以登录用户名作为作者",
+                "constraints": ["必须先登录后方可发布笔记，直接展示登录用户名"],
+                "out_of_scope": ["不支持无登录/匿名发布笔记"],
+                "open_ambiguities": [],
+            }
+        )
+        # Deliberately omit resolved_decisions to prove deterministic reconciliation closes HD-3.
+        return fa._CaptainRulingOutput(
+            executive_summary="已采纳先登录后发布并以登录用户名作为作者的要求。",
+            spec=updated_spec,
+            resolved_decisions=[],
+        )
+
+    monkeypatch.setattr(fa, "run_structured_turn", _fake_ruling_turn)
+
+    hermes_calls: list[dict[str, Any]] = []
+
+    def _fake_hermes_handoff(**kwargs: Any) -> ZeusEscalationResumeResult:
+        hermes_calls.append(kwargs)
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="running",
+            summary="已冻结验货单并移交 Hermes 编排实现",
+            dispatched_run_ids=[run_id],
+            handoff_status="dispatched",
+        )
+
+    monkeypatch.setattr(
+        "olympus.session.zeus._handoff_approved_spec_to_hermes",
+        _fake_hermes_handoff,
+    )
+
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=build_default_escalation_resume_bridge(
+            provider=provider,
+            config=config,
+        ),
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    packet1 = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+
+    # Step 1: revise_only with HD-1, HD-2 + free-text note flipping no-login to login-required
+    res1 = zeus.resolve_user_escalation(
+        packet1.escalation_id,
+        ruling_message="先登录后发布，以登录用户名作为作者",
+        fork_rulings={
+            "HD-1": "opt_hybrid_tags",
+            "HD-2": "opt_latest_and_hot",
+        },
+        selected_option_id="revise_only",
+        post_approve_action="revise_only",
+        approve_gate=False,
+    )
+    assert res1["ok"] is True
+    assert hermes_calls == []
+
+    snap_after_revise = run_store.get_run(run_id)
+    spec_after_revise = snap_after_revise["spec"]
+    assert spec_after_revise is not None
+    assert spec_after_revise.unresolved_blockers() == []
+
+    inbox = zeus.list_user_inbox(thread_id=thread_id)
+    assert len(inbox) == 1
+    packet2 = inbox[0]
+    assert packet2.spec_preview is not None
+    assert packet2.spec_preview.decision_forks == []
+    assert packet2.spec_preview.unresolved_blockers == []
+
+    # Step 2: first click on handoff_hermes succeeds immediately without any zombie HD-3 blocker
+    res2 = zeus.resolve_user_escalation(
+        packet2.escalation_id,
+        selected_option_id="handoff_hermes",
+        post_approve_action="handoff_hermes",
+        approve_gate=True,
+    )
+    assert res2["ok"] is True
+    assert len(hermes_calls) == 1
+    assert zeus.list_user_inbox(thread_id=thread_id) == []
+
+
+def test_unresolved_blockers_reject_then_first_class_accept_risk_unlocks_both_http_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP contract: unresolved blockers return structured error_code + unresolved_blockers on
+    both Zeus /api/escalations/{id}/resolve and Ariadne /api/runs/{id}/command; explicit
+    accept_risk=True + reason unlocks handoff/approval and persists auditable spec.risk_accepted.
+    """
+    from fastapi.testclient import TestClient
+
+    from olympus.core.contracts import ApprovalDecision, ApprovalTarget
+    from olympus.web.server import AriadneApp, create_fastapi_app
+
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, _spec_v1 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+
+    hermes_calls: list[dict[str, Any]] = []
+
+    def _fake_hermes_handoff(**kwargs: Any) -> ZeusEscalationResumeResult:
+        hermes_calls.append(kwargs)
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="running",
+            summary="已按默认假设放行并移交 Hermes 编排实现",
+            dispatched_run_ids=[run_id],
+            handoff_status="dispatched",
+        )
+
+    monkeypatch.setattr(
+        "olympus.session.zeus._handoff_approved_spec_to_hermes",
+        _fake_hermes_handoff,
+    )
+
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=build_default_escalation_resume_bridge(
+            provider=provider,
+            config=config,
+        ),
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    packet = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+
+    app_service = AriadneApp(
+        store=run_store,
+        workspace_root=repo_root,
+        olympus_home=olympus_home,
+    )
+    client = TestClient(create_fastapi_app(app_service))
+
+    # 1. GET /api/escalations projects structured unresolved_blockers on L0 view
+    esc_list = client.get("/api/escalations", params={"scope": "user_inbox"})
+    assert esc_list.status_code == 200
+    esc_items = esc_list.json()["escalations"]
+    assert len(esc_items) == 1
+    assert [b["decision_id"] for b in esc_items[0]["unresolved_blockers"]] == [
+        "HD-1",
+        "HD-2",
+        "HD-3",
+    ]
+    assert esc_items[0]["unresolved_blockers"][2]["default_assumption"]
+
+    # 2. Zeus resolve without accept_risk is deterministically rejected with structured blockers
+    blocked_resp = client.post(
+        f"/api/escalations/{packet.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-blocked-1",
+            "selected_option_id": "handoff_hermes",
+            "post_approve_action": "handoff_hermes",
+            "approve_gate": True,
+        },
+    )
+    assert blocked_resp.status_code == 400
+    blocked_body = blocked_resp.json()
+    assert blocked_body["ok"] is False
+    assert blocked_body["error_code"] == "spec_unresolved_blockers"
+    assert [b["decision_id"] for b in blocked_body["unresolved_blockers"]] == [
+        "HD-1",
+        "HD-2",
+        "HD-3",
+    ]
+    assert hermes_calls == []
+
+    # 3. Zeus resolve WITH first-class accept_risk=True + risk_reason unlocks handoff & audits
+    ok_resp = client.post(
+        f"/api/escalations/{packet.escalation_id}/resolve",
+        json={
+            "ruling_request_id": "req-accept-risk-1",
+            "selected_option_id": "handoff_hermes",
+            "post_approve_action": "handoff_hermes",
+            "approve_gate": True,
+            "accept_risk": True,
+            "risk_reason": "用户一键确认按当前规格与默认假设直接开跑（跳过 HD-1/HD-2/HD-3）",
+        },
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["downstream_applied"] is True
+    assert len(hermes_calls) == 1
+
+    # Verify deterministic audit trail persisted on RunStore
+    risk_events = [
+        ev for ev in run_store.list_events(run_id) if ev.event_type == "spec.risk_accepted"
+    ]
+    assert len(risk_events) == 1
+    assert len(risk_events[0].payload["skipped_blockers"]) == 3
+    assert "默认假设" in risk_events[0].payload["reason"]
+    confirmed_spec = run_store.get_run(run_id)["spec"]
+    assert confirmed_spec is not None
+    assert run_store.is_approved(
+        run_id=run_id,
+        target=ApprovalTarget.GOAL_SPEC,
+        target_id=confirmed_spec.spec_id,
+        target_hash=confirmed_spec.content_hash,
+    )
+    approval_events = [
+        ev
+        for ev in run_store.list_events(run_id)
+        if ev.event_type == "approval.recorded"
+        and ev.payload.get("decision") == ApprovalDecision.ACCEPT_RISK.value
+    ]
+    assert len(approval_events) == 1
+
+    # 4. Ariadne /api/runs/{run_id}/command path: structured reject then accept_risk unlock
+    _run_store2, run_id2, spec2 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+    proj_before = client.get(f"/api/runs/{run_id2}").json()["projection"]
+    assert [b["decision_id"] for b in proj_before["unresolved_blockers"]] == [
+        "HD-1",
+        "HD-2",
+        "HD-3",
+    ]
+    rev = proj_before["state_revision"]
+
+    cmd_blocked = client.post(
+        f"/api/runs/{run_id2}/command",
+        json={
+            "action": "approve_spec",
+            "operation_id": "op-blocked-1",
+            "expected_state_revision": rev,
+            "target_hash": spec2.content_hash,
+            "accept_risk": False,
+        },
+    )
+    assert cmd_blocked.status_code == 400
+    cmd_blocked_body = cmd_blocked.json()
+    assert cmd_blocked_body["error_code"] == "spec_unresolved_blockers"
+    assert len(cmd_blocked_body["unresolved_blockers"]) == 3
+
+    cmd_ok = client.post(
+        f"/api/runs/{run_id2}/command",
+        json={
+            "action": "approve_spec",
+            "operation_id": "op-accept-risk-1",
+            "expected_state_revision": rev,
+            "target_hash": spec2.content_hash,
+            "accept_risk": True,
+            "reason": "Ariadne L0 一键按默认假设放行",
+        },
+    )
+    assert cmd_ok.status_code == 200, cmd_ok.text
+    proj_after = cmd_ok.json()["projection"]
+    assert proj_after["spec_approved"] is True
+    assert proj_after["unresolved_blockers"] == []
+    risk_events2 = [
+        ev for ev in run_store.list_events(run_id2) if ev.event_type == "spec.risk_accepted"
+    ]
+    assert len(risk_events2) == 1

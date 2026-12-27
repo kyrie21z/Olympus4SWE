@@ -8,22 +8,25 @@ as the Web supervisor does, but exposes one blocking call per CLI invocation.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from olympus.core.contracts import (
     ApprovalTarget,
     BudgetLedger,
+    DeliberationSummary,
     DesignSpec,
     GoalSpec,
     HermesDispatchedRun,
+    RunEvent,
     RunMode,
     RunStatus,
     TaskNode,
@@ -35,7 +38,13 @@ from olympus.core.control import (
     is_design_bound_to_spec,
     is_plan_bound_to_upstream,
 )
+from olympus.core.four_agent_bridge import (
+    build_four_agent_spec_preview,
+    project_four_agent_progress,
+)
 from olympus.core.global_contracts import (
+    FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+    PostApproveAction,
     SymmetricOption,
     build_deterministic_escalation_fallback,
     classify_escalation_risk_and_category,
@@ -1937,27 +1946,36 @@ class SessionRunner:
             events = self.store.list_events(run_id)
         except NotFoundError:
             return None
+        path_val: Path | None = None
         for event in events:
-            if event.event_type != "session.started":
-                continue
-            raw = event.payload.get("workflow_path")
-            if not raw:
-                return None
-            path = Path(str(raw))
-            return path if path.is_file() else None
-        return None
+            if event.event_type == "session.started":
+                raw = event.payload.get("workflow_path")
+                if raw:
+                    p = Path(str(raw))
+                    path_val = p if p.is_file() else None
+            elif (
+                event.event_type == "run.workflow_promoted"
+                and event.payload.get("to_workflow") != event.payload.get("from_workflow")
+            ):
+                path_val = None
+        return path_val
 
     def _recorded_workflow_hash(self, run_id: str) -> str | None:
         try:
             events = self.store.list_events(run_id)
         except NotFoundError:
             return None
+        hash_val: str | None = None
         for event in events:
-            if event.event_type != "session.started":
-                continue
-            raw = event.payload.get("workflow_hash")
-            return str(raw) if raw else None
-        return None
+            if event.event_type == "session.started":
+                raw = event.payload.get("workflow_hash")
+                hash_val = str(raw) if raw else None
+            elif (
+                event.event_type == "run.workflow_promoted"
+                and event.payload.get("to_workflow") != event.payload.get("from_workflow")
+            ):
+                hash_val = None
+        return hash_val
 
     def _incremental_reopen(
         self,
@@ -2597,6 +2615,8 @@ class SessionRunner:
         ruling_message: str = "",
         approve_gate: bool | None = None,
         selected_option_id: str | None = None,
+        fork_rulings: Mapping[str, str] | None = None,
+        post_approve_action: PostApproveAction | None = None,
     ) -> tuple[Literal["applied", "fenced"], SessionEnvelope | None]:
         """Deterministically push a Zeus/User ruling into a paused run with hash fencing."""
         snapshot = extract_run_pause_snapshot(self.store, run_id)
@@ -2605,6 +2625,17 @@ class SessionRunner:
         current_hash = str(snapshot.get("artifact_hash") or "")
         if expected_artifact_hash and current_hash and expected_artifact_hash != current_hash:
             return "fenced", None
+
+        if snapshot.get("pause_kind") == FOUR_AGENT_SPEC_RULING_PAUSE_KIND:
+            return self._apply_four_agent_spec_ruling(
+                run_id=run_id,
+                snapshot=snapshot,
+                ruling_message=ruling_message,
+                approve_gate=approve_gate,
+                selected_option_id=selected_option_id,
+                fork_rulings=fork_rulings,
+                post_approve_action=post_approve_action,
+            )
 
         is_clean_approval_gate = bool(
             approve_gate is True
@@ -2640,14 +2671,179 @@ class SessionRunner:
         envelope = self.reply(run_id=run_id, message=effective_message)
         return "applied", envelope
 
+    def _apply_four_agent_spec_ruling(
+        self,
+        *,
+        run_id: str,
+        snapshot: Mapping[str, Any],
+        ruling_message: str,
+        approve_gate: bool | None,
+        selected_option_id: str | None,
+        fork_rulings: Mapping[str, str] | None,
+        post_approve_action: PostApproveAction | None,
+    ) -> tuple[Literal["applied", "fenced"], SessionEnvelope | None]:
+        """Handle one-card Stage 1 four-agent GoalSpec ruling, revision, or promotion."""
+        effective_action: PostApproveAction
+        if post_approve_action in ("handoff_hermes", "promote_design", "revise_only"):
+            effective_action = post_approve_action
+        elif selected_option_id in ("handoff_hermes", "promote_design", "revise_only"):
+            effective_action = cast(PostApproveAction, selected_option_id)
+        elif approve_gate is True:
+            effective_action = "handoff_hermes"
+        else:
+            effective_action = "revise_only"
 
-def extract_run_pause_snapshot_readonly(
+        snap = self.store.get_run(run_id)
+        ws_mode = str(snap.get("workspace_mode") or "")
+        ws_root = str(snap.get("workspace_root") or "").strip()
+        if (
+            effective_action in ("handoff_hermes", "promote_design")
+            and ws_mode == "spec_only"
+            and not ws_root
+        ):
+            return "fenced", None
+
+        clean_forks = {
+            str(k).strip(): str(v).strip()
+            for k, v in (fork_rulings or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        raw_msg = ruling_message.strip()
+        clean_msg = "" if raw_msg.lower() == "approve" else raw_msg
+
+        if effective_action == "revise_only" and not clean_forks and not clean_msg:
+            return "fenced", None
+
+        if clean_forks or clean_msg:
+            definition = self._workflow_for_run(run_id, snap)
+            effective_def = self._effective_definition(definition)
+            runtime = self._runtime(run_id, effective_def)
+            stage = AlignStage(
+                store=runtime.store,
+                provider=runtime.provider,
+                workspace_root=runtime.workspace_root,
+                trace_dir=runtime.artifacts_root,
+                execution_drivers=runtime.execution_drivers,
+                driver_registry=runtime.driver_registry,
+            )
+            ruling_obj: dict[str, Any] = {}
+            if clean_forks:
+                # Map option_ids to structured {option_id, answer} when they match known forks.
+                preview_raw = snapshot.get("spec_preview")
+                fork_option_labels: dict[str, dict[str, str]] = {}
+                if isinstance(preview_raw, Mapping):
+                    for fork_item in preview_raw.get("decision_forks") or ():
+                        if not isinstance(fork_item, Mapping):
+                            continue
+                        did = str(fork_item.get("decision_id") or "").strip()
+                        if not did:
+                            continue
+                        opts_map: dict[str, str] = {}
+                        for opt_item in fork_item.get("options") or ():
+                            if isinstance(opt_item, Mapping):
+                                oid = str(opt_item.get("option_id") or "").strip()
+                                olabel = str(opt_item.get("label") or "").strip()
+                                if oid and olabel:
+                                    opts_map[oid] = olabel
+                        if opts_map:
+                            fork_option_labels[did] = opts_map
+                formatted_rulings: dict[str, Any] = {}
+                for did, val in clean_forks.items():
+                    known_opts = fork_option_labels.get(did, {})
+                    if val in known_opts:
+                        formatted_rulings[did] = {
+                            "option_id": val,
+                            "answer": known_opts[val],
+                        }
+                    else:
+                        formatted_rulings[did] = val
+                ruling_obj["rulings"] = formatted_rulings
+            if clean_msg:
+                ruling_obj["note"] = clean_msg
+                ruling_obj["user_followup"] = clean_msg
+            stage.handle_four_agent_ask_and_repair(
+                run_id=run_id,
+                raw_goal=self._current_input(run_id, snap),
+                constraints=self._constraints(run_id),
+                workspace_mode=ws_mode or None,
+                target_id="human_rulings",
+                message=json.dumps(ruling_obj, ensure_ascii=False),
+                strict_canonical=_workflow_strict_canonical(effective_def),
+            )
+
+        if effective_action == "revise_only":
+            envelope = self._emit_pause(
+                run_id,
+                PauseKind.APPROVAL,
+                node=str(snapshot.get("node") or "gate_spec"),
+                gate="spec",
+                reason="GoalSpec updated from four-agent ruling; awaiting user confirmation.",
+            )
+            return "applied", envelope
+
+        if effective_action == "handoff_hermes":
+            envelope = self.reply(run_id=run_id, message="approve")
+            return "applied", envelope
+
+        # effective_action == "promote_design"
+        latest_snap = self.store.get_run(run_id)
+        latest_spec: GoalSpec | None = latest_snap.get("spec")
+        if latest_spec is None:
+            return "fenced", None
+        try:
+            self._approve_gate(
+                run_id,
+                "spec",
+                expected_revision=int(latest_snap["state_revision"]),
+            )
+        except (ValueError, ConcurrencyConflictError):
+            return "fenced", None
+
+        approved_snap = self.store.get_run(run_id)
+        approved_spec: GoalSpec | None = approved_snap.get("spec")
+        latest_hash = (
+            approved_spec.content_hash if approved_spec is not None else latest_spec.content_hash
+        )
+        try:
+            self.control.promote_to_design(
+                run_id,
+                target_workflow="full_sdlc_tdd",
+                operation_id=f"promote-design:{run_id}:{latest_hash}",
+                expected_state_revision=int(approved_snap["state_revision"]),
+                auto_advance=True,
+                actor="zeus",
+            )
+        except (ValueError, ConcurrencyConflictError):
+            return "fenced", None
+
+        promoted_def = load_workflow("full_sdlc_tdd")
+        envelope = self._continue(run_id, promoted_def)
+        return "applied", envelope
+
+
+def _load_deliberation_align_summary_readonly(
+    base_dir: Path,
+    run_id: str,
+) -> DeliberationSummary | None:
+    """Load persisted Stage 1 deliberation-align.json in strict read-only mode."""
+    for subdir in ("runs", "artifacts"):
+        candidate = base_dir / subdir / run_id / "deliberation-align.json"
+        if not candidate.is_file():
+            continue
+        try:
+            return DeliberationSummary.model_validate_json(
+                candidate.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def extract_run_four_agent_progress_readonly(
     db_path: Path,
     run_id: str,
 ) -> dict[str, Any] | None:
-    """Strictly read-only pause snapshot extraction using SQLite mode=ro without WAL writes."""
-    import json
-
+    """Strictly read-only projection of Stage 1 four-agent progress for active runs."""
     resolved = db_path.expanduser().resolve()
     if not resolved.is_file():
         return None
@@ -2656,8 +2852,73 @@ def extract_run_pause_snapshot_readonly(
     except sqlite3.OperationalError:
         return None
     try:
+        rows = conn.execute(
+            """
+            SELECT event_seq, event_id, run_id, stage, event_type, actor,
+                   payload_json, state_revision, created_at
+            FROM events
+            WHERE run_id = ?
+            ORDER BY event_seq ASC
+            """,
+            (run_id,),
+        ).fetchall()
+        events: list[RunEvent] = []
+        for row in rows:
+            raw_payload = json.loads(str(row["payload_json"] or "{}"))
+            events.append(
+                RunEvent(
+                    event_seq=int(row["event_seq"]),
+                    event_id=str(row["event_id"]),
+                    run_id=str(row["run_id"]),
+                    stage=str(row["stage"]),
+                    event_type=str(row["event_type"]),
+                    actor=str(row["actor"]),
+                    payload=raw_payload if isinstance(raw_payload, dict) else {},
+                    state_revision=int(row["state_revision"]),
+                    created_at=row["created_at"],
+                )
+            )
+    except (sqlite3.Error, ValueError):
+        return None
+    finally:
+        conn.close()
+
+    delib_summary = _load_deliberation_align_summary_readonly(resolved.parent, run_id)
+    persisted = delib_summary.four_agent if delib_summary is not None else None
+    progress = project_four_agent_progress(
+        run_id=run_id,
+        events=events,
+        persisted=persisted,
+    )
+    return progress.model_dump(mode="json") if progress is not None else None
+
+
+def extract_run_pause_snapshot_readonly(
+    db_path: Path,
+    run_id: str,
+) -> dict[str, Any] | None:
+    """Strictly read-only pause snapshot extraction using SQLite mode=ro without WAL writes."""
+    resolved = db_path.expanduser().resolve()
+    if not resolved.is_file():
+        return None
+    try:
+        conn = open_sqlite_readonly(resolved)
+    except sqlite3.OperationalError:
+        return None
+    try:
+        col_names = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        ws_mode_col = (
+            "workspace_mode" if "workspace_mode" in col_names else "'brownfield' AS workspace_mode"
+        )
+        ws_root_col = (
+            "workspace_root" if "workspace_root" in col_names else "NULL AS workspace_root"
+        )
         run_row = conn.execute(
-            "SELECT run_id, workflow_name, status, spec_json, design_json, plan_json "
+            f"SELECT run_id, workflow_name, status, {ws_mode_col}, {ws_root_col}, "
+            "spec_json, design_json, plan_json "
             "FROM runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
@@ -2707,6 +2968,7 @@ def extract_run_pause_snapshot_readonly(
             if run_row["plan_json"]
             else None
         )
+        delib_summary = _load_deliberation_align_summary_readonly(resolved.parent, run_id)
         return _build_pause_snapshot_dict(
             run_id=run_id,
             workflow_name=str(run_row["workflow_name"] or ""),
@@ -2715,6 +2977,11 @@ def extract_run_pause_snapshot_readonly(
             spec=spec,
             design=design,
             plan=plan,
+            workspace_mode=str(run_row["workspace_mode"] or "brownfield"),
+            workspace_root=(
+                str(run_row["workspace_root"]) if run_row["workspace_root"] is not None else None
+            ),
+            deliberation_summary=delib_summary,
         )
     except (sqlite3.Error, ValueError):
         return None
@@ -2731,10 +2998,19 @@ def _build_pause_snapshot_dict(
     spec: GoalSpec | None,
     design: DesignSpec | None,
     plan: TaskPlan | None,
+    workspace_mode: str = "brownfield",
+    workspace_root: str | None = None,
+    deliberation_summary: DeliberationSummary | None = None,
 ) -> dict[str, Any]:
     pause_kind = str(payload.get("pause_kind") or "")
     gate = str(payload.get("gate")) if payload.get("gate") else None
     node = str(payload.get("node") or payload.get("paused_node") or "") or None
+    if gate is None and node == "gate_spec":
+        gate = "spec"
+    elif gate is None and node == "gate_design":
+        gate = "design"
+    elif gate is None and node == "gate_plan":
+        gate = "plan"
     if not pause_kind:
         pause_kind = "approval" if gate else ("blocked" if raw_status == "blocked" else "clarify")
 
@@ -2766,6 +3042,103 @@ def _build_pause_snapshot_dict(
         digest_src = f"{run_id}:{gate or ''}:{pause_kind}:{message}".encode()
         artifact_hash = hashlib.sha256(digest_src).hexdigest()[:16]
 
+    raw_payload_error = str(payload.get("raw_error") or "").strip()
+    is_four_agent_spec_gate = (
+        gate == "spec"
+        and spec is not None
+        and not raw_payload_error
+        and (
+            (deliberation_summary is not None and deliberation_summary.four_agent is not None)
+            or workflow_name == "spec_deliberate"
+        )
+    )
+    if is_four_agent_spec_gate and spec is not None:
+        spec_only_no_workspace = (
+            workspace_mode == "spec_only" and not (workspace_root or "").strip()
+        )
+        can_handoff = not spec_only_no_workspace
+        blocked_reason = (
+            "当前运行处于 spec_only 且未绑定本地工作区，无法交接给 Hermes 编码或升级架构设计。"
+            if spec_only_no_workspace
+            else ""
+        )
+        preview = build_four_agent_spec_preview(
+            run_id=run_id,
+            goal_spec=spec,
+            deliberation_summary=deliberation_summary,
+            can_handoff_to_hermes=can_handoff,
+            handoff_blocked_reason=blocked_reason,
+        )
+        pause_kind = FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+        four_agent_options = [
+            SymmetricOption(
+                option_id="handoff_hermes",
+                label="确认验货单并开始实现",
+                summary="冻结当前验货单并自动交由 Hermes 编排实现与独立验货",
+                failure_cost="若仍有未澄清的关键需求边界，编码阶段可能返工",
+            ).model_dump(mode="json"),
+            SymmetricOption(
+                option_id="promote_design",
+                label="先出架构设计与任务拆解再编码",
+                summary="批准当前验货单后先产出 DesignSpec 与 TaskPlan，再进入编码",
+                failure_cost="多经 Design/Plan 审批门禁，交付周期与 Token 消耗更高",
+            ).model_dump(mode="json"),
+            SymmetricOption(
+                option_id="revise_only",
+                label="补充修改意见，再讨论一轮",
+                summary="保留在需求对齐阶段，按你的意见更新验货单后再确认",
+                failure_cost="推迟进入编码，多消耗一轮对齐调用",
+            ).model_dump(mode="json"),
+        ]
+        recommended_id = "handoff_hermes" if can_handoff else "revise_only"
+        goal_excerpt = preview.goal_summary.strip()[:180]
+        if preview.decision_forks:
+            four_agent_summary = (
+                f"四体需求对齐已完成（待裁决分歧 {len(preview.decision_forks)} 项），"
+                f"请审阅验货单并选择下一步：{goal_excerpt}"
+            )
+        else:
+            four_agent_summary = (
+                f"四体需求对齐已完成，请审阅验货单并确认下一步：{goal_excerpt}"
+            )
+        category, risk_tier = classify_escalation_risk_and_category(
+            pause_kind=pause_kind,
+            gate=gate,
+            question_summary=four_agent_summary,
+            raw_error="",
+        )
+        evidence_lines: list[str] = []
+        if preview.executive_summary:
+            evidence_lines.append(preview.executive_summary[:220])
+        if preview.resolved_conflict_count:
+            evidence_lines.append(f"已自动收敛分歧 {preview.resolved_conflict_count} 项")
+        return {
+            "run_id": run_id,
+            "workflow_name": workflow_name,
+            "status": raw_status,
+            "pause_kind": pause_kind,
+            "gate": gate,
+            "node": node or "gate_spec",
+            "artifact_hash": artifact_hash,
+            "category": category,
+            "risk_tier": risk_tier,
+            "question_summary": four_agent_summary[:800],
+            "raw_error": "",
+            "recommended_option_id": recommended_id,
+            "unresolved_blockers": unresolved_blockers,
+            "options": four_agent_options,
+            "spec_preview": preview.model_dump(mode="json"),
+            "hermes_evidence": evidence_lines[:5],
+            "known_limitations": (
+                [blocked_reason] if blocked_reason else []
+            ),
+            "residual_risk": (
+                f"存在 {len(preview.decision_forks)} 项待拍板需求分歧，确认前请一并裁决。"
+                if preview.decision_forks
+                else "验货单确认冻结后将进入下一阶段交付。"
+            ),
+        }
+
     options: list[dict[str, Any]] = []
     known_limitations: list[str] = []
     if spec is not None and spec.open_ambiguities:
@@ -2786,7 +3159,6 @@ def _build_pause_snapshot_dict(
             if amb.impact:
                 known_limitations.append(amb.impact)
 
-    raw_payload_error = str(payload.get("raw_error") or "").strip()
     fallback_source = raw_payload_error or message
     sanitized = build_deterministic_escalation_fallback(
         raw_text=fallback_source,
@@ -2863,6 +3235,7 @@ def extract_run_pause_snapshot(store: RunStore, run_id: str) -> dict[str, Any] |
     if raw_status in ("completed", "cancelled", "failed"):
         return None
 
+    delib_summary = _load_deliberation_align_summary_readonly(store.db_path.parent, run_id)
     return _build_pause_snapshot_dict(
         run_id=run_id,
         workflow_name=str(snap.get("workflow_name") or ""),
@@ -2871,12 +3244,18 @@ def extract_run_pause_snapshot(store: RunStore, run_id: str) -> dict[str, Any] |
         spec=snap.get("spec"),
         design=snap.get("design"),
         plan=snap.get("plan"),
+        workspace_mode=str(snap.get("workspace_mode") or "brownfield"),
+        workspace_root=(
+            str(snap["workspace_root"]) if snap.get("workspace_root") is not None else None
+        ),
+        deliberation_summary=delib_summary,
     )
 
 
 __all__ = [
     "SessionConfig",
     "SessionRunner",
+    "extract_run_four_agent_progress_readonly",
     "extract_run_pause_snapshot",
     "extract_run_pause_snapshot_readonly",
     "plan_only_definition",

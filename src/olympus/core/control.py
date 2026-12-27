@@ -1437,6 +1437,103 @@ class RunControl:
             handler=handler,
         )
 
+    def promote_to_design(
+        self,
+        run_id: str,
+        *,
+        target_workflow: str = "full_sdlc_tdd",
+        operation_id: str,
+        expected_state_revision: int,
+        max_llm_calls: int | None = None,
+        auto_advance: bool = True,
+        sync: bool = False,
+        actor: str = "zeus",
+    ) -> dict[str, Any]:
+        """Promote an approved GoalSpec run into a Stage 2 design workflow."""
+        payload: dict[str, Any] = {"workflow_name": target_workflow}
+        if max_llm_calls is not None:
+            payload["max_llm_calls"] = max_llm_calls
+        if not auto_advance:
+            payload["auto_advance"] = False
+        if sync:
+            payload["sync"] = True
+
+        def handler(conn: sqlite3.Connection, cur_rev: int) -> dict[str, Any]:
+            snap = self.store.get_run_in_tx(conn, run_id)
+            if snap["status"] in _ACTIVE_STATUSES:
+                raise ValueError(
+                    f"Run {run_id} is currently active ({snap['status'].value})"
+                )
+            if snap.get("workspace_mode") == "spec_only" and not snap.get("workspace_root"):
+                raise ValueError(
+                    f"Run {run_id} is in spec_only mode without a bound workspace_root; "
+                    "cannot promote to design."
+                )
+
+            spec: GoalSpec | None = snap["spec"]
+            if spec is None:
+                raise ValueError(f"Run {run_id} has no GoalSpec to promote to design")
+            if not self.store.is_approved(
+                run_id=run_id,
+                target=ApprovalTarget.GOAL_SPEC,
+                target_id=spec.spec_id,
+                target_hash=spec.content_hash,
+            ):
+                raise ValueError(
+                    f"GoalSpec {spec.spec_id} must be approved before promoting to design"
+                )
+
+            policy: BudgetPolicy = snap["budget_policy"]
+            ledger: BudgetLedger = snap["budget_ledger"]
+            if policy.max_llm_calls is None and max_llm_calls is None:
+                new_max_calls: int | None = None
+            else:
+                req_count = len(spec.requirements or ())
+                min_calls = ledger.llm_calls_used + max(60, req_count * 25)
+                new_max_calls = max(policy.max_llm_calls or 0, min_calls, max_llm_calls or 0)
+            updated_policy = policy.model_copy(
+                update={
+                    "max_llm_calls": new_max_calls,
+                }
+            )
+            target_status = RunStatus.RUNNING if auto_advance else RunStatus.AWAITING_HUMAN
+            from_workflow = snap["workflow_name"]
+
+            new_rev = self.store.promote_workflow_in_tx(
+                conn,
+                run_id=run_id,
+                cur_rev=cur_rev,
+                workflow_name=target_workflow,
+                status=target_status,
+                budget_policy=updated_policy,
+                actor=actor,
+                payload={
+                    "from_workflow": from_workflow,
+                    "to_workflow": target_workflow,
+                    "promotion_kind": "spec_to_design",
+                    "budget_max_calls": updated_policy.max_llm_calls,
+                },
+            )
+            return {
+                "run_id": run_id,
+                "from_workflow": from_workflow,
+                "workflow": target_workflow,
+                "promotion_kind": "spec_to_design",
+                "status": target_status.value,
+                "budget_max_calls": updated_policy.max_llm_calls,
+                "state_revision": new_rev,
+            }
+
+        return self.store.apply_idempotent_command(
+            operation_id=operation_id,
+            run_id=run_id,
+            actor=actor,
+            action="promote_to_design",
+            expected_state_revision=expected_state_revision,
+            payload=payload,
+            handler=handler,
+        )
+
 
 __all__ = [
     "RunControl",

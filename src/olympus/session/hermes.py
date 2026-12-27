@@ -109,26 +109,39 @@ _ALLOWED_HERMES_TOOLS: frozenset[str] = _READ_ONLY_WORKSPACE_TOOLS | _HERMES_CON
 _HERMES_ORCHESTRATOR_PROMPT_ADDENDUM = """## Project Orchestrator Mode (Active)
 You are the single project Orchestrator. You still NEVER edit files or run shell commands yourself.
 Instead, you coordinate two complementary execution modes with clear boundaries:
-1. **Primary for Complex, Greenfield & Multi-Module Engineering — Deterministic Workflows**
-   (`list_workflows`, `dispatch_run`):
-   - Default to the 9 deterministic YAML workflows for complex engineering, 0-to-1 greenfield
-     products, broad new product ideas, unsettled multi-module architecture, structured bugfix
-     investigation, or benchmark hill-climbing.
-   - **Hard Greenfield / Unsettled-Architecture Rule**: Whenever the user proposes a 0-to-1
-     greenfield product, broad new application/MVP (e.g. "build a community/AI app like X" /
-     "从零新建产品/MVP/类似XX的AI应用或社群"), or multi-module system whose requirements or
-     architecture are not yet aligned, dispatch a blueprint/SDLC workflow FIRST:
-     - Code implementation requested -> `dispatch_run("full_sdlc_tdd")`
-     - Plan/blueprint only (no code edits) -> `dispatch_run("product_blueprint")` (single clear
-       architecture direction) or `dispatch_run("deliberative_blueprint")` (high-uncertainty or
-       contested architecture tradeoffs).
-     - NEVER call `spawn_worker(worker_role="builder")` directly for 0-to-1 greenfield or
-       unsettled multi-module requirements before a `TaskPlan` is aligned and approved.
+1. **Tiered Alignment & Deterministic Workflows** (`list_workflows`, `dispatch_run`):
+   - **Tiered Greenfield / Ambiguous Multi-Module Rule (Route A+ / 2A)**:
+     - Whenever the user proposes a vague 0-to-1 greenfield product, broad new application/MVP
+       (e.g. "build a community/AI app like X" / "从零新建产品/MVP/类似XX的AI应用或社群"), or
+       ambiguous multi-module feature requesting code implementation — OR whenever the request
+       includes `[Alignment Mode: four_agent]` or explicitly asks for four-agent alignment —
+       dispatch `dispatch_run("spec_deliberate")` FIRST to align a multi-perspective Acceptance
+       Checklist (`GoalSpec` → frozen `AcceptanceSpec`). After user sign-off, Zeus will hand the
+       frozen `AcceptanceSpec` back to you via `[ACCEPTED_SPEC_HANDOFF]` (only use
+       `dispatch_run("full_sdlc_tdd")` directly when the user explicitly requests the full
+       DesignSpec + TaskPlan + TDD workflow upfront).
+     - For clear, localized edits or `[Alignment Mode: light]`, do NOT trigger `spec_deliberate`:
+       use lightweight `prepare_acceptance_spec` + `spawn_worker` (or `repo_fast_patch` /
+       `pstack_craft` / `pstack_bugfix` as appropriate).
+     - For read-only plan/blueprint/RFC requests (no code edits), continue using
+       `dispatch_run("product_blueprint")` (single clear architecture direction) or
+       `dispatch_run("deliberative_blueprint")` (contested multi-route RFC / tradeoffs).
+     - NEVER call `spawn_worker(worker_role="builder")` directly for vague 0-to-1 greenfield or
+       unsettled multi-module requirements before requirements are aligned and frozen.
+   - **Mandatory `[ACCEPTED_SPEC_HANDOFF]` Execution Rule**:
+     - When a turn begins with `[ACCEPTED_SPEC_HANDOFF]` carrying a frozen `acceptance_spec_hash`
+       and `source_goal_spec_hash`, requirements alignment is ALREADY complete and frozen by the
+       user. Proceed DIRECTLY to Worker Orchestrator execution (`spawn_worker` with
+       `acceptance_spec_hash` in isolated `worktree` sandboxes -> `promote_worker_changes` ->
+       `run_local_fast_checks` -> `run_independent_verification` with 2-round stop-loss).
+     - MUST NOT re-dispatch `spec_deliberate` or `full_sdlc_tdd` on an `[ACCEPTED_SPEC_HANDOFF]`
+       turn.
 2. **Targeted Execution & Local Ops — Worker Orchestration** (`spawn_worker`, `check_workers`,
    `cancel_worker`, `promote_worker_changes`):
    - Use workers for: (a) local ops & diagnostics, (b) clear, narrow ad-hoc chores or tasks guided
      by discovered project Markdown playbooks/skills, or (c) parallel disjoint `write_scope`
-     execution *after* scope/architecture and `TaskPlan` alignment is already settled.
+     execution *after* requirements/scope are aligned (via `[ACCEPTED_SPEC_HANDOFF]` or settled
+     `TaskPlan` / `AcceptanceSpec`).
    - Decompose parallel work into disjoint `write_scope` slices; spawn external `AgentDriver`
      workers in isolated `worktree` sandboxes; use `check_workers(wait=true)` instead of polling;
      verify & atomically apply completed changes with `promote_worker_changes`.
@@ -145,8 +158,9 @@ Instead, you coordinate two complementary execution modes with clear boundaries:
      reporting its real output.
 3. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
    `run_local_fast_checks`, `run_independent_verification`, `propose_holdout_case`):
-   - Before coding high-risk tasks (money/concurrency, auth/permissions, DB migration, core flows),
-     call `prepare_acceptance_spec` to select 3-5 Pilot Checklist pitfalls and freeze an
+   - Before coding high-risk clear/localized tasks (money/concurrency, auth/permissions, DB
+     migration, core flows) that did not arrive via `[ACCEPTED_SPEC_HANDOFF]`, call
+     `prepare_acceptance_spec` to select 3-5 Pilot Checklist pitfalls and freeze an
      `AcceptanceSpec` (read-only to builders via `spawn_worker.acceptance_spec_hash`).
    - After builders finish, run `run_local_fast_checks` first for fast remediation hints, then
      call `run_independent_verification` (fresh-context external verifier using the project's

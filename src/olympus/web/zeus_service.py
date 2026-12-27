@@ -19,7 +19,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from olympus.core.contracts import (
     DelegationRecord,
@@ -873,10 +873,15 @@ class ZeusWebBridge:
         thread: ZeusThread,
         *,
         pending_escalation_count: int,
+        active_turn: ZeusTurnStatus | None | Literal["__unset__"] = "__unset__",
     ) -> ZeusThreadSummary:
-        active_turn = self._active_turn_for_thread(thread.thread_id)
+        resolved_turn = (
+            self._active_turn_for_thread(thread.thread_id)
+            if active_turn == "__unset__"
+            else active_turn
+        )
         status: ZeusThreadState
-        if active_turn is not None:
+        if resolved_turn is not None:
             status = "running"
         elif pending_escalation_count > 0:
             status = "awaiting_user"
@@ -891,7 +896,7 @@ class ZeusWebBridge:
             message_count=thread.message_count,
             created_at=_iso(thread.created_at) or "",
             updated_at=_iso(thread.updated_at) or "",
-            active_turn_id=active_turn.turn_id if active_turn is not None else None,
+            active_turn_id=resolved_turn.turn_id if resolved_turn is not None else None,
             pending_escalation_count=pending_escalation_count,
         )
 
@@ -1030,7 +1035,11 @@ class ZeusWebBridge:
             1 for e in escalations if e.scope == "user_inbox" and e.status == "awaiting_user"
         )
         return ZeusThreadDetailResponse(
-            thread=self._project_thread_summary(thread, pending_escalation_count=pending_count),
+            thread=self._project_thread_summary(
+                thread,
+                pending_escalation_count=pending_count,
+                active_turn=active_turn,
+            ),
             messages=[self._project_message(m) for m in messages],
             delegations=[self._project_delegation(d, slug_map) for d in delegations],
             escalations=[self._project_escalation(e, slug_map) for e in escalations],

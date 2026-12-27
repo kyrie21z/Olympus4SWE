@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from tests.conftest import select_shard_items
+from tests.conftest import pytest_collection_modifyitems, select_shard_items
 from tests.support.ci_junit import main as junit_main
 from tests.support.ci_junit import verify_junit_report
 
@@ -69,3 +70,34 @@ def test_verify_junit_report_passes_and_rejects_skips_or_empty(tmp_path: Path) -
     )
     assert junit_main([str(empty_xml), "--suite", "check"]) == 1
     assert junit_main([str(tmp_path / "missing.xml"), "--suite", "check"]) == 1
+
+
+def test_collection_hook_sorts_deterministically_and_validates_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deselected_calls: list[list[object]] = []
+    fake_config = SimpleNamespace(
+        hook=SimpleNamespace(
+            pytest_deselected=lambda *, items: deselected_calls.append(list(items))
+        )
+    )
+
+    monkeypatch.setenv("OLYMPUS_TEST_SHARD_INDEX", "1")
+    monkeypatch.delenv("OLYMPUS_TEST_SHARD_TOTAL", raising=False)
+    with pytest.raises(pytest.UsageError, match="must be set together"):
+        pytest_collection_modifyitems(fake_config, [])
+
+    monkeypatch.setenv("OLYMPUS_TEST_SHARD_INDEX", "abc")
+    monkeypatch.setenv("OLYMPUS_TEST_SHARD_TOTAL", "2")
+    with pytest.raises(pytest.UsageError, match="Invalid shard env vars"):
+        pytest_collection_modifyitems(fake_config, [])
+
+    items_a = [SimpleNamespace(nodeid=n) for n in ("b::2", "a::1", "c::3", "a::2")]
+    items_b = [SimpleNamespace(nodeid=n) for n in ("c::3", "a::2", "b::2", "a::1")]
+    monkeypatch.setenv("OLYMPUS_TEST_SHARD_INDEX", "1")
+    monkeypatch.setenv("OLYMPUS_TEST_SHARD_TOTAL", "2")
+    pytest_collection_modifyitems(fake_config, items_a)
+    pytest_collection_modifyitems(fake_config, items_b)
+    assert [i.nodeid for i in items_a] == ["a::1", "b::2"]
+    assert [i.nodeid for i in items_b] == ["a::1", "b::2"]
+    assert len(deselected_calls) == 2

@@ -88,7 +88,7 @@ export function ComposerEscalationDock({
         role="region"
         aria-label={t("待裁决停靠栏")}
         data-dock-state="collapsed"
-        data-dock-scope={otherOnly ? "other" : "current"}
+        data-dock-scope={isCurrentThread ? "current" : "other"}
         data-pending-count={total}
         data-active-escalation-id={active.escalation_id}
         className={cn(
@@ -109,9 +109,13 @@ export function ComposerEscalationDock({
             <UiBadge variant="warning" size="sm" className="shrink-0 tabular-nums">
               <Scale className="size-3" aria-hidden="true" />
               <span>
-                {total > 1
-                  ? t("待裁决 {index}/{total}", { index: activeIndex + 1, total })
-                  : t("待裁决 {count}", { count: total })}
+                {!isCurrentThread
+                  ? total > 1
+                    ? `${t("其他对话待裁决")} ${activeIndex + 1}/${total}`
+                    : t("其他对话待裁决")
+                  : total > 1
+                    ? t("待裁决 {index}/{total}", { index: activeIndex + 1, total })
+                    : t("待裁决 {count}", { count: total })}
               </span>
             </UiBadge>
           )}
@@ -155,7 +159,7 @@ export function ComposerEscalationDock({
               </Button>
             </div>
           )}
-          {otherOnly && active.zeus_thread_id && (
+          {!isCurrentThread && active.zeus_thread_id && (
             <Button
               type="button"
               variant="ghost"

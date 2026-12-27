@@ -48,6 +48,7 @@ import {
   getZeusThread,
   getZeusTurn,
   handoffZeusThread,
+  listEscalations,
   renameZeusThread,
   sendZeusMessage,
   steerZeusThread,
@@ -1883,47 +1884,119 @@ export function ZeusShell({
     onNavigate({ kind: "run", runId, view });
   }
 
-  function handleEscalationResolved() {
+  const refreshPendingEscalations = useCallback(async () => {
+    try {
+      const res = await listEscalations({ scope: "user_inbox", status: "awaiting_user" });
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              pending_escalations: res.escalations,
+              pending_escalation_count: res.pending_user_count,
+            }
+          : prev,
+      );
+    } catch {
+      // Best-effort refresh; live SSE stream reconciles when connected.
+    }
+  }, []);
+
+  function handleEscalationResolved(resolved?: EscalationView) {
+    if (resolved && resolved.status !== "awaiting_user") {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const prevList = prev.pending_escalations ?? [];
+        const nextPending = prevList.filter(
+          (item) => item.escalation_id !== resolved.escalation_id,
+        );
+        const removed = nextPending.length < prevList.length;
+        return {
+          ...prev,
+          pending_escalations: nextPending,
+          pending_escalation_count: removed
+            ? Math.max(0, (prev.pending_escalation_count ?? prevList.length) - 1)
+            : nextPending.length,
+        };
+      });
+    }
     void loadChapters(visibleChapterIds, targetThreadId);
+    void refreshPendingEscalations();
   }
 
   function handleOpenNyxRef(ref: string) {
     onOpenNyx({ docRef: ref });
   }
 
-  const dockPendingEscalations = useMemo(() => {
-    const resolvedInActive = new Set(
-      (activeDetail?.escalations ?? [])
-        .filter((e) => e.status !== "awaiting_user")
-        .map((e) => e.escalation_id),
-    );
+  const visibleThreadIds = useMemo(() => {
+    const ids = new Set<string>(visibleChapterIds);
+    if (targetThreadId) ids.add(targetThreadId);
+    return ids;
+  }, [targetThreadId, visibleChapterIds]);
+
+  const { dockPendingEscalations, effectivePendingCount } = useMemo(() => {
+    const loadedChapters: ZeusThreadDetailResponse[] = [];
+    const seenChapterIds = new Set<string>();
+    for (const cid of visibleChapterIds) {
+      const ch = chaptersById[cid];
+      if (ch && !seenChapterIds.has(cid)) {
+        seenChapterIds.add(cid);
+        loadedChapters.push(ch);
+      }
+    }
+    if (activeDetail && !seenChapterIds.has(activeDetail.thread.thread_id)) {
+      loadedChapters.push(activeDetail);
+    }
+
+    const resolvedInVisible = new Set<string>();
     const byId = new Map<string, EscalationView>();
-    for (const esc of activeDetail?.escalations ?? []) {
-      if (esc.scope === "user_inbox" && esc.status === "awaiting_user") {
-        byId.set(esc.escalation_id, esc);
+    for (const ch of loadedChapters) {
+      for (const esc of ch.escalations ?? []) {
+        if (esc.status !== "awaiting_user") {
+          resolvedInVisible.add(esc.escalation_id);
+        } else if (esc.scope === "user_inbox") {
+          byId.set(esc.escalation_id, esc);
+        }
       }
     }
+    let filteredFromSnapshot = 0;
     for (const esc of pendingEscalations) {
-      if (
-        esc.scope === "user_inbox" &&
-        esc.status === "awaiting_user" &&
-        !resolvedInActive.has(esc.escalation_id) &&
-        !byId.has(esc.escalation_id)
-      ) {
+      if (resolvedInVisible.has(esc.escalation_id)) {
+        filteredFromSnapshot += 1;
+        continue;
+      }
+      if (esc.scope === "user_inbox" && esc.status === "awaiting_user" && !byId.has(esc.escalation_id)) {
         byId.set(esc.escalation_id, esc);
       }
     }
+
     const currentList: EscalationView[] = [];
+    const visibleOtherList: EscalationView[] = [];
     const otherList: EscalationView[] = [];
     for (const esc of byId.values()) {
       if (targetThreadId && esc.zeus_thread_id === targetThreadId) {
         currentList.push(esc);
+      } else if (esc.zeus_thread_id && visibleThreadIds.has(esc.zeus_thread_id)) {
+        visibleOtherList.push(esc);
       } else {
         otherList.push(esc);
       }
     }
-    return [...currentList, ...otherList];
-  }, [activeDetail?.escalations, pendingEscalations, targetThreadId]);
+    const ordered = [...currentList, ...visibleOtherList, ...otherList];
+    const adjustedSnapshotCount = Math.max(0, pendingCount - filteredFromSnapshot);
+    const syncedCount =
+      ordered.length === 0 && filteredFromSnapshot > 0
+        ? 0
+        : Math.max(ordered.length, adjustedSnapshotCount);
+    return { dockPendingEscalations: ordered, effectivePendingCount: syncedCount };
+  }, [
+    activeDetail,
+    chaptersById,
+    pendingCount,
+    pendingEscalations,
+    targetThreadId,
+    visibleChapterIds,
+    visibleThreadIds,
+  ]);
 
   const currentThreadPendingCount = useMemo(
     () =>
@@ -2664,16 +2737,16 @@ export function ZeusShell({
               <button
                 type="button"
                 id="zeus-nav-inbox"
-                data-pending={pendingCount > 0 ? "true" : "false"}
+                data-pending={effectivePendingCount > 0 ? "true" : "false"}
                 className={cn(
                   "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
-                  pendingCount > 0
+                  effectivePendingCount > 0
                     ? "bg-warning-surface font-medium text-warning-foreground hover:opacity-90"
                     : "text-sidebar-foreground hover:bg-sidebar-row-hover",
                 )}
                 onClick={() => {
                   dismissPeekOnSelect();
-                  if (pendingCount > 0 || dockPendingEscalations.length > 0) {
+                  if (dockPendingEscalations.length > 0) {
                     focusEscalationDock();
                   } else if (activeMode !== "zeus") {
                     onNavigate({ kind: "zeus" });
@@ -2684,9 +2757,9 @@ export function ZeusShell({
                   <Inbox className="size-3.5 shrink-0 text-primary/85" />
                   <span>{t("待我拍板")}</span>
                 </span>
-                {pendingCount > 0 && (
+                {effectivePendingCount > 0 && (
                   <UiBadge size="sm" variant="warning">
-                    {pendingCount}
+                    {effectivePendingCount}
                   </UiBadge>
                 )}
               </button>
@@ -2941,34 +3014,44 @@ export function ZeusShell({
                 <Button
                   type="button"
                   id="zeus-live-capsule"
-                  variant={pendingCount > 0 ? "outline" : "ghost"}
+                  variant={effectivePendingCount > 0 ? "outline" : "ghost"}
                   size="compact"
-                  data-pending={pendingCount > 0 ? "true" : "false"}
-                  aria-expanded={pendingCount > 0 ? dockExpanded : undefined}
-                  aria-controls={pendingCount > 0 ? "zeus-escalation-dock" : undefined}
+                  data-pending={effectivePendingCount > 0 ? "true" : "false"}
+                  aria-expanded={dockPendingEscalations.length > 0 ? dockExpanded : undefined}
+                  aria-controls={
+                    dockPendingEscalations.length > 0 ? "zeus-escalation-dock" : undefined
+                  }
                   title={
-                    pendingCount > 0 ? t("点击展开输入框上方的裁决台") : undefined
+                    dockPendingEscalations.length > 0
+                      ? t("点击展开输入框上方的裁决台")
+                      : undefined
                   }
                   onClick={() => {
-                    if (pendingCount > 0 || dockPendingEscalations.length > 0) {
+                    if (dockPendingEscalations.length > 0) {
                       focusEscalationDock();
                     }
                   }}
                   className={cn(
                     "gap-1.5 text-xs font-medium tabular-nums",
-                    pendingCount > 0
+                    effectivePendingCount > 0
                       ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
                   <StatusDot
-                    tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "muted"}
+                    tone={
+                      effectivePendingCount > 0
+                        ? "warn"
+                        : runningCount > 0
+                          ? "live"
+                          : "muted"
+                    }
                     pulse={runningCount > 0}
                   />
                   <span className="truncate">
                     {t("{running} 项推进中 · {pending} 项待裁决", {
                       running: runningCount,
-                      pending: pendingCount,
+                      pending: effectivePendingCount,
                     })}
                   </span>
                 </Button>

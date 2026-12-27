@@ -2766,3 +2766,102 @@ def test_zeus_composer_paste_dedupes_items_and_files_with_different_metadata(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_composer_dock_nosse_cross_thread_ruling_syncs_topbar_and_removes_card(
+    tmp_path: Path, browser
+) -> None:
+    """In ?nosse=1 mode, resolving a cross-thread ruling clears Dock and topbar count."""
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        repo: Path = ctx["repo"]
+        gstore = GlobalStore(olympus_home / "global.db")
+        project = gstore.create_project(
+            ProjectRecord(
+                slug="blacknote",
+                name="BlackNote",
+                root_path=str(repo),
+                state_dir=str(repo / ".olympus"),
+                context_path=str(olympus_home / "context" / "projects" / "blacknote.md"),
+            )
+        )
+        th_other = gstore.get_or_create_zeus_thread(
+            thread_id="zth-nosse-other",
+            title="Other Thread",
+        )
+        th_current = gstore.get_or_create_zeus_thread(
+            thread_id="zth-nosse-current",
+            title="Current Clean Thread",
+        )
+        gstore.append_zeus_message(
+            thread_id=th_current.thread_id,
+            role="user",
+            content="Status check",
+        )
+        del_other = gstore.create_delegation(
+            DelegationRecord(
+                zeus_thread_id=th_other.thread_id,
+                project_id=project.project_id,
+                kind="project_hermes",
+                objective="Cross-thread ruling",
+                status="awaiting_human",
+            )
+        )
+        esc_other = gstore.create_escalation(
+            EscalationPacket(
+                zeus_thread_id=th_other.thread_id,
+                delegation_id=del_other.delegation_id,
+                project_id=project.project_id,
+                pause_kind="clarify",
+                category="decision",
+                risk_tier="low",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="是否保留旧版导出接口？",
+                options=[
+                    SymmetricOption(
+                        option_id="keep",
+                        label="保留旧版导出",
+                        summary="维持兼容行为。",
+                        failure_cost="需额外维护。",
+                        is_do_nothing_baseline=True,
+                    ),
+                    SymmetricOption(
+                        option_id="drop",
+                        label="移除旧版导出",
+                        summary="统一使用新版接口。",
+                        failure_cost="旧调用方需更新。",
+                        is_do_nothing_baseline=False,
+                    ),
+                ],
+            )
+        )
+
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1280, "height": 860})
+        page.goto(f"{ctx['url']}/threads/{th_current.thread_id}?nosse=1")
+
+        capsule = page.locator("#zeus-live-capsule")
+        dock = page.locator("#zeus-escalation-dock")
+        expect(capsule).to_have_attribute("data-pending", "true", timeout=10_000)
+        expect(capsule).to_contain_text("1 awaiting ruling")
+        expect(dock).to_be_visible()
+        expect(dock).to_have_attribute("data-dock-state", "collapsed")
+        expect(dock).to_have_attribute("data-dock-scope", "other")
+
+        # Expand and resolve in place without SSE.
+        dock.locator(".esc-dock-expand").click()
+        card = dock.locator(f".esc-card[data-escalation-id='{esc_other.escalation_id}']")
+        expect(card).to_be_visible()
+        card.locator("[data-option-id='keep']").click()
+        card.locator(".esc-confirm-btn").click()
+
+        # Dock must unmount and topbar badge must drop to 0 without waiting for SSE.
+        expect(dock).to_have_count(0, timeout=10_000)
+        expect(capsule).to_have_attribute("data-pending", "false", timeout=10_000)
+        expect(capsule).to_contain_text("0 awaiting ruling")
+        assert capsule.get_attribute("aria-controls") is None
+        page.close()
+    finally:
+        _stop_server(ctx)

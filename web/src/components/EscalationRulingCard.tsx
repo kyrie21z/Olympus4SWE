@@ -371,7 +371,7 @@ export function EscalationRulingCard({
                       size="xs"
                       variant={active ? "secondary" : "outline"}
                       className={cn(
-                        "esc-override-opt",
+                        "esc-override-opt h-auto min-h-6 max-w-full whitespace-normal py-1 text-left break-words [overflow-wrap:anywhere]",
                         active && "border-primary text-foreground",
                       )}
                       data-selected={active ? "true" : "false"}
@@ -382,7 +382,7 @@ export function EscalationRulingCard({
                         }
                       }}
                     >
-                      {opt.option_id} · {opt.label}
+                      <InlineCodeText text={`${opt.option_id} · ${opt.label}`} />
                     </Button>
                   );
                 })}

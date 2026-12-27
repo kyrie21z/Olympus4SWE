@@ -1251,8 +1251,9 @@ gates: {}
 
 
 def test_hermes_provider_error_after_dispatch_persists_receipt_and_retries_timeout(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("olympus.session.hermes.time.sleep", lambda _s: None)
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
     thread = store.get_or_create_hermes_thread(workspace_root=ws)
@@ -1302,7 +1303,9 @@ def test_hermes_provider_error_after_dispatch_persists_receipt_and_retries_timeo
         ),
     )
     result, _ = svc.send_message("Inspect login", thread_id=thread.thread_id)
-    assert provider.calls == 3
+    # Call 1 times out (retried), call 2 dispatches, call 3 gets transient 503 (retried on call 4
+    # up to max_steps=4 cap), still persisting the dispatched receipt and token accounting.
+    assert provider.calls == 4
     assert result.stop_reason.startswith("provider_error:")
     assert len(result.dispatched_runs) == 1
     assert result.dispatched_runs[0].run_id == "run-after-err"
@@ -1346,9 +1349,12 @@ def test_hermes_max_steps_two_synthesizes_on_second_call(tmp_path: Path) -> None
     assert seen_tools[0] > 0 and seen_tools[1] == 0
 
 
-def test_hermes_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Path) -> None:
+def test_hermes_retries_http_read_timeout_and_respects_max_steps_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import httpx
 
+    monkeypatch.setattr("olympus.session.hermes.time.sleep", lambda _s: None)
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
     thread = store.get_or_create_hermes_thread(workspace_root=ws)
@@ -2678,3 +2684,345 @@ def test_hermes_stall_guard_repeated_error_pivots_then_halts_cleanly(tmp_path: P
     assert seen_tools[4] == 0
     assert any("PIVOT REQUIRED" in text for text in seen_user_prompts[3])
     assert any("STALL STOP" in text for text in seen_user_prompts[4])
+
+
+def test_hermes_retries_transient_upstream_provider_error_and_exhausts_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.providers.types import ProviderError
+    from olympus.session.hermes import (
+        _is_transient_provider_error,
+        _is_transient_timeout,
+        _run_hermes_router_turn,
+    )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("olympus.session.hermes.time.sleep", sleeps.append)
+
+    pi_err = ProviderError(
+        "driver:pi did not complete (pi_error: Interaction ended with status failed)"
+    )
+    assert not _is_transient_timeout(pi_err)
+    assert _is_transient_provider_error(pi_err)
+    assert _is_transient_provider_error(TimeoutError("timed out"))
+    assert _is_transient_provider_error(RuntimeError("HTTP 502 Bad Gateway"))
+    assert _is_transient_provider_error(RuntimeError("rate limit exceeded (429)"))
+    assert _is_transient_provider_error(RuntimeError("Connection reset by peer"))
+    assert _is_transient_provider_error(RuntimeError("unexpected EOF"))
+
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    toolkit = HermesToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=lambda req: HermesDispatchedRun(
+            run_id="r-1", title=req.title, workflow_name=req.workflow_name
+        ),
+        workspace_root=ws,
+    )
+
+    # Case 1: fails once or twice with pi_error, succeeds on attempt 2/3.
+    class _FlakyPiProvider(LLMProvider):
+        model_name = "pi-flaky"
+
+        def __init__(self, fail_count: int) -> None:
+            self.fail_count = fail_count
+            self.calls = 0
+
+        def complete(
+            self,
+            *,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolSpec] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del messages, tools, temperature
+            self.calls += 1
+            if self.calls <= self.fail_count:
+                raise ProviderError(
+                    "driver:pi did not complete (pi_error: Interaction ended with status failed)"
+                )
+            return LLMResponse(content="Recovered after upstream drop", usage=UsageStats(40, 12))
+
+    p_recover_2 = _FlakyPiProvider(fail_count=1)
+    sleeps.clear()
+    out2 = _run_hermes_router_turn(
+        provider=p_recover_2,
+        toolkit=toolkit,
+        initial_messages=[ChatMessage(role="user", content="Ping")],
+        max_steps=8,
+        temperature=0.0,
+    )
+    assert p_recover_2.calls == 2
+    assert sleeps == [2.0]
+    assert out2.stop_reason == "completed"
+    assert out2.final_content == "Recovered after upstream drop"
+
+    p_recover_3 = _FlakyPiProvider(fail_count=2)
+    sleeps.clear()
+    out3 = _run_hermes_router_turn(
+        provider=p_recover_3,
+        toolkit=toolkit,
+        initial_messages=[ChatMessage(role="user", content="Ping")],
+        max_steps=8,
+        temperature=0.0,
+    )
+    assert p_recover_3.calls == 3
+    assert sleeps == [2.0, 4.0]
+    assert out3.stop_reason == "completed"
+    assert out3.final_content == "Recovered after upstream drop"
+
+    # Case 2: fails 3 times -> exhausts max_transient_retries=2 cleanly.
+    p_exhaust = _FlakyPiProvider(fail_count=5)
+    sleeps.clear()
+    out_fail = _run_hermes_router_turn(
+        provider=p_exhaust,
+        toolkit=toolkit,
+        initial_messages=[ChatMessage(role="user", content="Ping")],
+        max_steps=10,
+        temperature=0.0,
+    )
+    assert p_exhaust.calls == 3
+    assert sleeps == [2.0, 4.0]
+    assert out_fail.stop_reason.startswith("provider_error:")
+    assert "Interaction ended with status failed" in out_fail.stop_reason
+
+    # Case 3: retry budget resets after each successful provider.complete(...) call.
+    class _ResetBetweenStepsProvider(LLMProvider):
+        model_name = "pi-flaky-steps"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            *,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolSpec] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del messages, tools, temperature
+            self.calls += 1
+            if self.calls in {1, 2}:
+                raise ProviderError(
+                    "driver:pi did not complete (pi_error: Interaction ended with status failed)"
+                )
+            if self.calls == 3:
+                return LLMResponse(
+                    content="Listing",
+                    tool_calls=(ToolCall(id="tc-1", name="list_workflows", arguments={}),),
+                    usage=UsageStats(20, 5),
+                )
+            if self.calls in {4, 5}:
+                raise RuntimeError("503 Service Unavailable")
+            return LLMResponse(content="Done after step reset", usage=UsageStats(30, 10))
+
+    p_reset = _ResetBetweenStepsProvider()
+    sleeps.clear()
+    out_reset = _run_hermes_router_turn(
+        provider=p_reset,
+        toolkit=toolkit,
+        initial_messages=[ChatMessage(role="user", content="List workflows")],
+        max_steps=12,
+        temperature=0.0,
+    )
+    assert p_reset.calls == 6
+    assert sleeps == [2.0, 4.0, 2.0, 4.0]
+    assert out_reset.stop_reason == "completed"
+    assert out_reset.final_content == "Done after step reset"
+
+
+@pytest.mark.parametrize(
+    "error_msg",
+    [
+        "401 Unauthorized",
+        "403 Forbidden: access denied",
+        "Invalid API key provided",
+        "invalid tool-call payload: missing name",
+    ],
+)
+def test_hermes_does_not_retry_permanent_auth_or_format_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_msg: str
+) -> None:
+    from olympus.providers.types import ProviderError
+    from olympus.session.hermes import _is_transient_provider_error, _run_hermes_router_turn
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("olympus.session.hermes.time.sleep", sleeps.append)
+
+    err = ProviderError(error_msg)
+    assert not _is_transient_provider_error(err)
+
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    toolkit = HermesToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=lambda req: HermesDispatchedRun(
+            run_id="r-1", title=req.title, workflow_name=req.workflow_name
+        ),
+        workspace_root=ws,
+    )
+
+    class _PermanentFailProvider(LLMProvider):
+        model_name = "perm-fail"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            *,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolSpec] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del messages, tools, temperature
+            self.calls += 1
+            raise ProviderError(error_msg)
+
+    provider = _PermanentFailProvider()
+    outcome = _run_hermes_router_turn(
+        provider=provider,
+        toolkit=toolkit,
+        initial_messages=[ChatMessage(role="user", content="Ping")],
+        max_steps=6,
+        temperature=0.0,
+    )
+    assert provider.calls == 1
+    assert sleeps == []
+    assert outcome.stop_reason == f"provider_error: {error_msg}"
+
+
+def test_hermes_spawn_worker_schema_and_prompt_warn_read_only_has_no_bash(tmp_path: Path) -> None:
+    from olympus.session.worker_orchestrator import WorkerOrchestrator
+
+    ws = _sample_workspace(tmp_path)
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
+    cfg = HermesConfig(workspace_root=ws, enable_worker_orchestration=True)
+    orch = WorkerOrchestrator(store=store, workspace_root=ws, state_dir=state_dir)
+
+    toolkit = HermesToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=lambda req: HermesDispatchedRun(
+            run_id="r-1", title=req.title, workflow_name=req.workflow_name
+        ),
+        workspace_root=ws,
+        worker_orchestrator=orch,
+    )
+    specs_by_name = {spec.name: spec for spec in toolkit.tool_specs()}
+    spawn_spec = specs_by_name["spawn_worker"]
+    props = spawn_spec.parameters["properties"]
+
+    role_desc = props["worker_role"]["description"]
+    ro_desc = props["read_only"]["description"]
+    for text in (role_desc, ro_desc):
+        lowered = text.lower()
+        assert "no bash/shell" in lowered
+        assert "ops" in lowered
+        assert "workspace_isolation='shared'" in lowered
+        assert "read_only=false" in lowered
+
+    svc = HermesService(store=store, provider=ScriptedProvider([]), config=cfg)
+    msgs = svc._build_turn_messages(
+        thread=thread,
+        history=[],
+        user_message="Check node version",
+        catalog_summary=svc.build_workflow_catalog(),
+        constraints=(),
+        orchestrator_active=True,
+    )
+    sys_prompt = msgs[0].content
+    assert "NO bash/shell" in sys_prompt
+    assert 'worker_role="ops"' in sys_prompt
+    assert 'workspace_isolation="shared"' in sys_prompt
+    assert "read_only=False" in sys_prompt
+
+
+def test_hermes_build_turn_messages_deduplicates_accepted_spec_handoff_retries(
+    tmp_path: Path,
+) -> None:
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
+
+    def _handoff_msg(key: str, tag: str) -> str:
+        return (
+            "[ACCEPTED_SPEC_HANDOFF]\n"
+            f"handoff_key: {key}\n"
+            "source_run_id: run-spec-1\n"
+            f"## Approved Goal\n{tag}\n" + ("spec-body " * 60)
+        )
+
+    # Prior distinct handoff (must be kept).
+    store.append_hermes_message(
+        thread.thread_id, role="user", content=_handoff_msg("hk-other", "Other goal")
+    )
+    store.append_hermes_message(
+        thread.thread_id, role="assistant", content="Completed other handoff."
+    )
+
+    # Two earlier failed/partial retries of hk-same (must be deduplicated when hk-same repeats).
+    store.append_hermes_message(
+        thread.thread_id, role="user", content=_handoff_msg("hk-same", "Attempt 1")
+    )
+    store.append_hermes_message(
+        thread.thread_id,
+        role="assistant",
+        content="Partial failure after spawning worker.",
+        dispatched_runs=[
+            HermesDispatchedRun(
+                run_id="run-partial-1",
+                title="Probe env",
+                workflow_name="worker_orchestrator",
+                status="failed",
+            )
+        ],
+    )
+    store.append_hermes_message(
+        thread.thread_id, role="user", content=_handoff_msg("hk-same", "Attempt 2")
+    )
+    store.append_hermes_message(
+        thread.thread_id, role="assistant", content="Aborted mid-turn due to upstream error."
+    )
+
+    svc = HermesService(
+        store=store,
+        provider=ScriptedProvider([]),
+        config=HermesConfig(workspace_root=ws, history_char_budget=50_000),
+    )
+    history = store.list_hermes_messages(thread.thread_id)
+
+    # Retrying hk-same: earlier hk-same handoff user messages are skipped; only latest stays.
+    current_retry = _handoff_msg("hk-same", "Attempt 3 (current)")
+    msgs_retry = svc._build_turn_messages(
+        thread=thread,
+        history=history,
+        user_message=current_retry,
+        catalog_summary=svc.build_workflow_catalog(),
+        constraints=(),
+    )
+    user_contents = [m.content for m in msgs_retry if m.role == "user"]
+    same_key_msgs = [c for c in user_contents if "handoff_key: hk-same" in c]
+    other_key_msgs = [c for c in user_contents if "handoff_key: hk-other" in c]
+    assert len(same_key_msgs) == 1
+    assert "Attempt 3 (current)" in same_key_msgs[0]
+    assert len(other_key_msgs) == 1
+    assert "run-partial-1" in msgs_retry[0].content
+
+    # Normal follow-up after duplicate hk-same history: keeps only the latest hk-same pair.
+    msgs_followup = svc._build_turn_messages(
+        thread=thread,
+        history=history,
+        user_message="What happened?",
+        catalog_summary=svc.build_workflow_catalog(),
+        constraints=(),
+    )
+    followup_same = [
+        m.content for m in msgs_followup if m.role == "user" and "handoff_key: hk-same" in m.content
+    ]
+    assert len(followup_same) == 1
+    assert "Attempt 2" in followup_same[0]

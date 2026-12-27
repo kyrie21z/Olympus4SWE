@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import sqlite3
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -156,6 +157,11 @@ Instead, you coordinate two complementary execution modes with clear boundaries:
      to `dispatch_run("repo_fast_patch")` or `pstack_craft`, and NEVER claim an action succeeded
      (commit SHA, PID, running server, dispatched workflow) without calling an execution tool and
      reporting its real output.
+   - **Read-Only Workers Have NO Bash/Shell Tool**: `read_only=True` (and `worker_role="explorer"`)
+     has filesystem read/grep tools ONLY and NO bash/shell execution tool. Therefore, ANY
+     command-based probe (checking `node`/`python`/`uv`/`pnpm` versions, `git status`, running
+     tests, checking ports) MUST use `worker_role="ops"`, `workspace_isolation="shared"`,
+     `read_only=False` (NEVER `worker_role="explorer"` or `read_only=True`).
 3. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
    `run_local_fast_checks`, `run_independent_verification`, `propose_holdout_case`):
    - Before coding high-risk clear/localized tasks (money/concurrency, auth/permissions, DB
@@ -1219,9 +1225,13 @@ class HermesToolkit:
                             "type": "string",
                             "enum": ["builder", "explorer", "verifier", "ops"],
                             "description": (
-                                "Worker role (default 'builder'; use 'ops' with "
-                                "workspace_isolation='shared' for git commits, dev server "
-                                "start/probe, or local diagnostics)."
+                                "Worker role (default 'builder'). 'explorer' (and any worker "
+                                "with read_only=true) has filesystem read/grep tools ONLY and "
+                                "NO bash/shell execution tool. For ANY command-based probe "
+                                "(checking node/python/uv/pnpm versions, git status, running "
+                                "tests, checking ports), git commits, dev server start/probe, "
+                                "or local diagnostics, MUST use worker_role='ops' with "
+                                "workspace_isolation='shared' and read_only=false."
                             ),
                         },
                         "workspace_isolation": {
@@ -1231,7 +1241,13 @@ class HermesToolkit:
                         },
                         "read_only": {
                             "type": "boolean",
-                            "description": "When true, worker inspects without modifying files.",
+                            "description": (
+                                "When true, worker has filesystem read/grep tools ONLY and NO "
+                                "bash/shell execution tool (cannot execute commands). Any "
+                                "command-based probe (node/python/uv/pnpm versions, git status, "
+                                "running tests, checking ports) MUST use worker_role='ops', "
+                                "workspace_isolation='shared', read_only=false."
+                            ),
                         },
                         "write_scope": {
                             "type": "array",
@@ -3186,6 +3202,23 @@ class HermesService:
                         f"{run.title}{scope_note}"
                     )
 
+        # Deduplicate repeated [ACCEPTED_SPEC_HANDOFF] turns with the same handoff_key,
+        # keeping only the latest occurrence (so retried handoffs do not balloon the prompt).
+        deduped_units: list[list[HermesMessage]] = []
+        seen_handoff_keys: set[str] = set()
+        current_handoff_key = _extract_accepted_spec_handoff_key(user_message)
+        if current_handoff_key is not None:
+            seen_handoff_keys.add(current_handoff_key)
+        for unit in reversed(turn_units):
+            unit_handoff_key = _extract_accepted_spec_handoff_key(unit[0].content)
+            if unit_handoff_key is not None:
+                if unit_handoff_key in seen_handoff_keys:
+                    continue
+                seen_handoff_keys.add(unit_handoff_key)
+            deduped_units.append(unit)
+        deduped_units.reverse()
+        turn_units = deduped_units
+
         ledger_header = "## Thread Dispatched Runs Ledger\n"
         summary_header = "## Folded Earlier Conversation Summary\n"
         used_chars = 0
@@ -3606,6 +3639,52 @@ class _HermesRouterOutcome:
     total_output_tokens: int
 
 
+_ACCEPTED_SPEC_HANDOFF_PREFIX = "[ACCEPTED_SPEC_HANDOFF]"
+_HANDOFF_KEY_LINE_RE = re.compile(r"(?m)^\s*handoff_key\s*:\s*(\S+)\s*$")
+
+_PERMANENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
+    "api key",
+    "invalid_api_key",
+    "unauthorized",
+    "401",
+    "403",
+    "forbidden",
+    "authentication",
+    "invalid tool-call payload",
+    "invalid_request_error",
+    "invalid argument",
+)
+
+_TRANSIENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
+    "interaction ended with status failed",
+    "502",
+    "503",
+    "504",
+    "overloaded",
+    "rate limit",
+    "429",
+    "temporarily unavailable",
+    "connection reset",
+    "connection closed",
+    "unexpected eof",
+    "bad gateway",
+    "service unavailable",
+)
+_TRANSIENT_EOF_RE = re.compile(r"\beof\b")
+
+
+def _extract_accepted_spec_handoff_key(content: str) -> str | None:
+    """Return handoff_key when content is an [ACCEPTED_SPEC_HANDOFF] message."""
+    stripped = content.lstrip()
+    if not stripped.startswith(_ACCEPTED_SPEC_HANDOFF_PREFIX):
+        return None
+    match = _HANDOFF_KEY_LINE_RE.search(stripped)
+    if match is None:
+        return None
+    key = match.group(1).strip()
+    return key or None
+
+
 def _is_transient_timeout(exc: BaseException) -> bool:
     """Detect built-in and HTTP/SDK timeout errors across __cause__ and __context__."""
     seen: set[int] = set()
@@ -3626,6 +3705,47 @@ def _is_transient_timeout(exc: BaseException) -> bool:
         if cur.__context__ is not None:
             pending.append(cur.__context__)
     return False
+
+
+def _is_transient_provider_error(exc: BaseException) -> bool:
+    """Detect transient upstream transport/provider failures across __cause__ and __context__."""
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    messages: list[str] = []
+    has_eof_error = False
+    while pending:
+        cur = pending.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, EOFError):
+            has_eof_error = True
+        messages.append(str(cur).lower())
+        if cur.__cause__ is not None:
+            pending.append(cur.__cause__)
+        if cur.__context__ is not None:
+            pending.append(cur.__context__)
+
+    if any(
+        marker in msg
+        for msg in messages
+        for marker in _PERMANENT_PROVIDER_ERROR_MARKERS
+    ):
+        return False
+
+    if _is_transient_timeout(exc) or has_eof_error:
+        return True
+
+    return any(
+        any(marker in msg for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
+        or bool(_TRANSIENT_EOF_RE.search(msg))
+        for msg in messages
+    )
+
+
+def _sleep_transient_retry(attempt: int) -> None:
+    """Sleep briefly with bounded linear backoff before a transient provider retry."""
+    time.sleep(min(2.0 * attempt, 4.0))
 
 
 _ACTION_HERMES_TOOLS: frozenset[str] = frozenset(
@@ -3743,7 +3863,8 @@ def _run_hermes_router_turn(
     total_in = 0
     total_out = 0
     provider_calls = 0
-    retried_timeout = False
+    transient_retries = 0
+    max_transient_retries = 2
     synthesis_prompt_appended = False
     stall_guard = _LoopStallGuard()
     pending_stall_halt: StallDecision | None = None
@@ -3773,8 +3894,13 @@ def _run_hermes_router_turn(
                 temperature=temperature,
             )
         except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and token accounting
-            if not retried_timeout and _is_transient_timeout(exc) and provider_calls < limit:
-                retried_timeout = True
+            if (
+                transient_retries < max_transient_retries
+                and _is_transient_provider_error(exc)
+                and provider_calls < limit
+            ):
+                transient_retries += 1
+                _sleep_transient_retry(transient_retries)
                 continue
             return _HermesRouterOutcome(
                 final_content="",
@@ -3783,7 +3909,7 @@ def _run_hermes_router_turn(
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
-        retried_timeout = False
+        transient_retries = 0
 
         total_in += resp.usage.input_tokens
         total_out += resp.usage.output_tokens

@@ -24,7 +24,11 @@ from pydantic import Field, field_validator, model_validator
 
 from olympus.core.contracts import StrictModel
 from olympus.core.global_store import resolve_olympus_home
-from olympus.harness.cli_env import resolve_cli_binary, run_probe_command
+from olympus.harness.cli_env import (
+    clear_cli_binary_cache,
+    resolve_cli_binary,
+    run_probe_command,
+)
 from olympus.harness.driver import (
     VALID_THINKING_LEVELS,
     DriverTarget,
@@ -748,6 +752,7 @@ def _cache_key() -> tuple[str, ...]:
 
 def reset_driver_catalog_cache() -> None:
     """Clear the in-memory driver model catalog cache (for tests and explicit refreshes)."""
+    clear_cli_binary_cache()
     with _CACHE_LOCK:
         _CATALOG_CACHE.clear()
 
@@ -759,6 +764,8 @@ def probe_driver_catalog(
     cache_ttl_seconds: float = 60.0,
 ) -> list[DriverCatalogEntry]:
     """Probe built-in external coding drivers in parallel with TTL caching and timeouts."""
+    if refresh:
+        clear_cli_binary_cache()
     key = _cache_key()
     now = time.monotonic()
     if not refresh and cache_ttl_seconds > 0:

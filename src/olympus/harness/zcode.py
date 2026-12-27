@@ -187,10 +187,10 @@ def _error_preview(error: Any) -> str:
     return ""
 
 
-def _binary_command(binary: str) -> list[str]:
+def _binary_command(binary: str, *, env: Mapping[str, str] | None = None) -> list[str]:
     """Run a Node bundle (``zcode.cjs`` / ``.js``) through Node; run binaries directly."""
     if Path(binary).suffix.lower() in {".cjs", ".js", ".mjs"}:
-        node = resolve_cli_binary("node") or "node"
+        node = resolve_cli_binary("node", env=env) or "node"
         return [node, binary]
     return [binary]
 
@@ -229,7 +229,7 @@ def _probe_structured_output(binary: str, env: Mapping[str, str]) -> bool:
         if cache_key in _help_cache:
             return _help_cache[cache_key]
     result = run_probe_command(
-        [*_binary_command(binary), "--help"],
+        [*_binary_command(binary, env=env), "--help"],
         env=env,
         timeout_seconds=_HELP_PROBE_TIMEOUT_SECONDS,
     )
@@ -620,7 +620,7 @@ class _ZCodeTurn:
         self._owns_home = owns_home
         self._redaction_secrets = secrets
         self._trace.set_secrets(secrets)
-        command = self._build_command()
+        command = self._build_command(env=env)
         if self._request.masked_host_paths:
             command = wrap_command_with_holdout_isolation(
                 command,
@@ -649,7 +649,7 @@ class _ZCodeTurn:
             return f"{system_prompt} {self._request.user_prompt}"
         return self._request.user_prompt
 
-    def _build_command(self) -> list[str]:
+    def _build_command(self, *, env: Mapping[str, str] | None = None) -> list[str]:
         request = self._request
         mode = "plan" if (request.read_only or request.disable_tools) else "yolo"
         if request.disable_tools:
@@ -659,7 +659,7 @@ class _ZCodeTurn:
         else:
             disallowed = _HEADLESS_DISALLOWED_TOOLS
         command = [
-            *_binary_command(self._binary),
+            *_binary_command(self._binary, env=env),
             "--prompt",
             self._prompt_text(),
             "--cwd",

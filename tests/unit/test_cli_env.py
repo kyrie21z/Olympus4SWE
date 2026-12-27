@@ -243,8 +243,15 @@ def test_windows_pathext_and_path_key_case_normalization(
     clear_cli_binary_cache()
     win_bin = tmp_path / "npm"
     win_bin.mkdir()
+    # npm on Windows installs both an extensionless #!/bin/sh shim and a .CMD wrapper.
+    posix_shim = win_bin / "codebuddy"
+    posix_shim.write_text("#!/bin/sh\n", encoding="utf-8")
     cmd_file = win_bin / "codebuddy.CMD"
     cmd_file.write_text("@echo off\r\n", encoding="utf-8")
+    dotted_non_exec = win_bin / "tool.v1"
+    dotted_non_exec.write_text("not executable\r\n", encoding="utf-8")
+    dotted_cmd = win_bin / "tool.v1.CMD"
+    dotted_cmd.write_text("@echo off\r\n", encoding="utf-8")
 
     # Simulate Windows env with mixed-case "Path" key and no PowerShell available.
     monkeypatch.setattr(cli_env, "_find_windows_powershell", lambda _env: None)
@@ -260,6 +267,63 @@ def test_windows_pathext_and_path_key_case_normalization(
     assert "Path" not in win_env
     assert str(win_bin) in repaired.split(";")
     assert resolve_cli_binary("codebuddy", env=win_env, platform="win32") == str(cmd_file)
+    # Explicit extensionless override must resolve to .CMD rather than POSIX shim.
+    assert (
+        resolve_cli_binary("codebuddy", binary=str(posix_shim), env=win_env, platform="win32")
+        == str(cmd_file)
+    )
+    # Dotted command name must prefer PATHEXT wrapper over non-PATHEXT plain file.
+    assert resolve_cli_binary("tool.v1", env=win_env, platform="win32") == str(dotted_cmd)
+
+
+def test_windows_powershell_fallback_checks_system_root(tmp_path: Path) -> None:
+    ps_exe = tmp_path / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    ps_exe.parent.mkdir(parents=True)
+    ps_exe.write_bytes(b"")
+    env = {"PATH": str(tmp_path / "System32"), "SystemRoot": str(tmp_path)}
+    assert cli_env._find_windows_powershell(env) == str(ps_exe)
+
+
+def test_catalog_refresh_clears_negative_cli_binary_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from olympus.harness import catalog
+
+    clear_cli_binary_cache()
+    catalog.reset_driver_catalog_cache()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("OLYMPUS_PI_BIN", raising=False)
+
+    # First lookup caches None under current PATH.
+    assert resolve_cli_binary("pi") is None
+
+    # Install pi into the same PATH directory; without refresh, cache still holds None.
+    pi_bin = _make_executable(bin_dir / "pi")
+    assert resolve_cli_binary("pi") is None
+
+    # probe_driver_catalog(refresh=True) clears _CLI_BINARY_CACHE so newly installed pi is visible.
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: True)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr(
+        catalog,
+        "run_probe_command",
+        lambda *_a, **_kw: ProbeCommandResult(returncode=0, stdout="", stderr=""),
+    )
+    entries = catalog.probe_driver_catalog(
+        refresh=True,
+        timeout_seconds=1.0,
+        cache_ttl_seconds=60.0,
+    )
+    by_id = {entry.id: entry for entry in entries}
+    assert by_id["pi"].available is True
+    assert resolve_cli_binary("pi") == str(pi_bin)
+    catalog.reset_driver_catalog_cache()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX #!/usr/bin/env node shebang test")

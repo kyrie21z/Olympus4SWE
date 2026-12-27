@@ -603,6 +603,13 @@ def _find_windows_powershell(env: Mapping[str, str]) -> str | None:
         )
         if resolved:
             return resolved
+    system_root = _get_env_value(env, "SystemRoot", case_insensitive=True).strip() or r"C:\Windows"
+    fallback = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    try:
+        if fallback.is_file():
+            return str(fallback)
+    except OSError:
+        pass
     return None
 
 
@@ -653,7 +660,7 @@ def _capture_windows_path(
     )
     second = run_probe_command(
         [ps, "-NonInteractive", "-Command", profile_script],
-        env=env,
+        env=probe_env,
         timeout_seconds=timeout_seconds,
         offline_mise=True,
         include_static_fallback=False,
@@ -775,16 +782,21 @@ def _is_executable_file(
     candidate: Path,
     *,
     platform: str,
-    allow_non_executable_extensions: tuple[str, ...],
+    pathext: str = "",
+    allow_non_executable_extensions: tuple[str, ...] = (),
 ) -> bool:
     try:
         if not candidate.is_file():
             return False
     except OSError:
         return False
+    suffix = candidate.suffix.lower()
     if _is_windows(platform):
-        return True
-    if candidate.suffix.lower() in allow_non_executable_extensions:
+        allowed_exts = {ext.lower() for ext in _windows_pathext_list(pathext)} | set(
+            allow_non_executable_extensions
+        )
+        return bool(suffix and suffix in allowed_exts)
+    if suffix in allow_non_executable_extensions:
         return True
     return os.access(candidate, os.X_OK)
 
@@ -797,21 +809,32 @@ def _resolve_explicit_path(
     allow_non_executable_extensions: tuple[str, ...],
 ) -> str | None:
     candidate = Path(expanded)
+    if _is_windows(platform):
+        exts = _windows_pathext_list(pathext)
+        allowed_exts = {ext.lower() for ext in exts} | set(allow_non_executable_extensions)
+        if candidate.suffix.lower() in allowed_exts and _is_executable_file(
+            candidate,
+            platform=platform,
+            pathext=pathext,
+            allow_non_executable_extensions=allow_non_executable_extensions,
+        ):
+            return str(candidate)
+        for ext in exts:
+            with_ext = Path(f"{expanded}{ext}")
+            if _is_executable_file(
+                with_ext,
+                platform=platform,
+                pathext=pathext,
+                allow_non_executable_extensions=allow_non_executable_extensions,
+            ):
+                return str(with_ext)
+        return None
     if _is_executable_file(
         candidate,
         platform=platform,
         allow_non_executable_extensions=allow_non_executable_extensions,
     ):
         return str(candidate)
-    if _is_windows(platform):
-        for ext in _windows_pathext_list(pathext):
-            with_ext = Path(f"{expanded}{ext}")
-            if _is_executable_file(
-                with_ext,
-                platform=platform,
-                allow_non_executable_extensions=allow_non_executable_extensions,
-            ):
-                return str(with_ext)
     return None
 
 
@@ -829,8 +852,9 @@ def _search_path_for_executable(
 
     win = _is_windows(platform)
     exts = _windows_pathext_list(pathext) if win else ()
+    allowed_exts = {ext.lower() for ext in exts} | set(allow_non_executable_extensions)
     lower_name = name.lower()
-    has_pathext = win and any(lower_name.endswith(ext.lower()) for ext in exts)
+    has_allowed_ext = win and any(lower_name.endswith(ext) for ext in allowed_exts)
 
     for raw_dir in path_value.split(sep):
         directory = raw_dir.strip()
@@ -840,17 +864,16 @@ def _search_path_for_executable(
         if win:
             candidates = (
                 [base_dir / name]
-                if has_pathext
+                if has_allowed_ext
                 else [base_dir / f"{name}{ext}" for ext in exts]
             )
-            if not has_pathext and "." in name:
-                candidates.insert(0, base_dir / name)
         else:
             candidates = [base_dir / name]
         for candidate in candidates:
             if _is_executable_file(
                 candidate,
                 platform=platform,
+                pathext=pathext,
                 allow_non_executable_extensions=allow_non_executable_extensions,
             ):
                 return str(candidate)

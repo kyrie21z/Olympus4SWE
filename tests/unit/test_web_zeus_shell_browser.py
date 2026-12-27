@@ -4020,6 +4020,50 @@ def test_escalation_discuss_in_chat_button_and_in_place_reframe(
         expect(refreshed_card.locator("[data-option-id='opt_tenant_canary']")).to_be_visible()
         expect(refreshed_card.locator("[data-option-id='opt_shadow_replay']")).to_be_visible()
 
+        # 5. Hash-locked host_exec_approval card does NOT render the discuss button
+        from olympus.core.global_contracts import HOST_EXEC_APPROVAL_PAUSE_KIND
+
+        host_esc = gstore.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-host-locked-01",
+                zeus_thread_id=thread.thread_id,
+                delegation_id=delegation.delegation_id,
+                project_id=project.project_id,
+                pause_kind=HOST_EXEC_APPROVAL_PAUSE_KIND,
+                gate="host_exec",
+                artifact_hash="sha256:locked-host",
+                scope="user_inbox",
+                status="awaiting_user",
+                question_summary="Confirm high-risk host action: rm -rf dist/",
+                options=[
+                    SymmetricOption(
+                        option_id="approve",
+                        label="Approve",
+                        summary="Run once",
+                        failure_cost="Mutates host",
+                    ),
+                    SymmetricOption(
+                        option_id="reject",
+                        label="Reject",
+                        summary="Skip action",
+                        failure_cost="Action cancelled",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+            )
+        )
+        page.reload()
+        host_anchor = page.locator(
+            f".esc-timeline-anchor[data-escalation-id='{host_esc.escalation_id}']"
+        )
+        expect(host_anchor).to_be_visible(timeout=10_000)
+        open_btn = host_anchor.locator(".esc-anchor-open")
+        if open_btn.count() > 0:
+            open_btn.click()
+        host_card = dock.locator(f".esc-card[data-escalation-id='{host_esc.escalation_id}']")
+        expect(host_card).to_be_visible(timeout=10_000)
+        expect(host_card.locator(".esc-discuss-btn")).to_have_count(0)
+
         page.close()
     finally:
         _stop_server(ctx)

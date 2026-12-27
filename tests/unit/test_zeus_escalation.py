@@ -2226,7 +2226,10 @@ def test_awaiting_user_escalate_user_reframes_headline_and_options_preserving_lo
 ) -> None:
     """action='escalate_user' refreshes awaiting_user headline/options with audit & locks intact."""
     from olympus.core.contracts import DelegationRecord
-    from olympus.core.global_contracts import FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+    from olympus.core.global_contracts import (
+        FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+        HOST_EXEC_APPROVAL_PAUSE_KIND,
+    )
     from olympus.session.zeus import _ZEUS_SYSTEM_PROMPT, ZeusToolkit
 
     olympus_home, _, provisioner = _init_project(tmp_path)
@@ -2393,7 +2396,7 @@ def test_awaiting_user_escalate_user_reframes_headline_and_options_preserving_lo
     assert still_v3.question_summary == "最终确认：先灰度还是先做影子流量？"
     assert still_v3.ruling_payload["revision_count"] == 2
 
-    # 4. Sanitization rejects stack traces and absolute paths for question_summary
+    # 4. Sanitization rejects stack traces and absolute paths without polluting audit trail
     dirty_trace_res = zeus.apply_zeus_escalation_ruling(
         EscalationRuling(
             escalation_id=pkt.escalation_id,
@@ -2406,10 +2409,15 @@ def test_awaiting_user_escalate_user_reframes_headline_and_options_preserving_lo
             ),
         )
     )
-    assert dirty_trace_res["ok"] is True
+    assert dirty_trace_res["ok"] is False
+    assert dirty_trace_res["reason"] == "invalid_reframed_summary"
     after_trace = zeus.store.get_escalation(pkt.escalation_id)
     assert after_trace.question_summary == "最终确认：先灰度还是先做影子流量？"
-    assert after_trace.ruling_payload.get("summary_sanitization_rejected") is True
+    assert after_trace.ruling_payload["revision_count"] == 2
+    assert (
+        after_trace.ruling_payload["previous_framing"]["question_summary"]
+        == "讨论收敛后，请选择新的分阶段发布方案"
+    )
 
     dirty_path_res = zeus.apply_zeus_escalation_ruling(
         EscalationRuling(
@@ -2419,9 +2427,71 @@ def test_awaiting_user_escalate_user_reframes_headline_and_options_preserving_lo
             question_summary="请确认是否修改 /home/kyrie/repo/config.yaml 文件",
         )
     )
-    assert dirty_path_res["ok"] is True
+    assert dirty_path_res["ok"] is False
+    assert dirty_path_res["reason"] == "invalid_reframed_summary"
     after_path = zeus.store.get_escalation(pkt.escalation_id)
     assert after_path.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert after_path.ruling_payload["revision_count"] == 2
+
+    # Dirty headline WITH valid new options updates options, warns, and clears flag on next clean
+    mixed_res = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-mixed-v4",
+            question_summary="检查 /etc/nginx/nginx.conf 是否有冲突",
+            symmetric_options=[
+                SymmetricOption(
+                    option_id="opt_blue_green",
+                    label="蓝绿双活切换",
+                    summary="并行部署新旧环境再切流量",
+                    failure_cost="临时增加一套计算资源",
+                ),
+                SymmetricOption(
+                    option_id="opt_hold",
+                    label="维持现状",
+                    summary="暂不改动",
+                    failure_cost="延后验证",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    assert mixed_res["ok"] is True
+    assert "rejected by sanitization" in mixed_res["summary"]
+    after_mixed = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_mixed.question_summary == "最终确认：先灰度还是先做影子流量？"
+    assert [o.option_id for o in after_mixed.options] == ["opt_blue_green", "opt_hold"]
+    assert after_mixed.ruling_payload["revision_count"] == 3
+    assert after_mixed.ruling_payload.get("summary_sanitization_rejected") is True
+
+    # Clean headline refresh clears summary_sanitization_rejected; identical no-op keeps revision
+    clean_v5 = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-clean-v5",
+            question_summary="确认采用蓝绿双活还是暂缓发布？",
+        )
+    )
+    assert clean_v5["ok"] is True
+    after_v5 = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_v5.question_summary == "确认采用蓝绿双活还是暂缓发布？"
+    assert after_v5.ruling_payload["revision_count"] == 4
+    assert "summary_sanitization_rejected" not in after_v5.ruling_payload
+
+    noop_v6 = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-noop-v6",
+            question_summary="确认采用蓝绿双活还是暂缓发布？",
+        )
+    )
+    assert noop_v6["ok"] is True
+    assert "unchanged" in noop_v6["summary"]
+    after_noop = zeus.store.get_escalation(pkt.escalation_id)
+    assert after_noop.ruling_payload["revision_count"] == 4
 
     # 5. awaiting_user_locked still hard-blocks auto_resolve and bounce_hermes
     auto_blocked = zeus.apply_zeus_escalation_ruling(
@@ -2526,5 +2596,65 @@ def test_awaiting_user_escalate_user_reframes_headline_and_options_preserving_lo
             status="awaiting_user",
             scope="user_inbox",
             ruling_request_id="rreq-4a-store-overwrite",
+            question_summary="不应覆盖",
+        )
+
+    # 8. host_exec_approval hash-bound approval card is also locked against in-place overwrite
+    host_pkt = zeus.store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=_project.project_id,
+            pause_kind=HOST_EXEC_APPROVAL_PAUSE_KIND,
+            gate="host_exec",
+            artifact_hash="sha256:high-risk-rm-action",
+            scope="user_inbox",
+            status="awaiting_user",
+            question_summary="Confirm high-risk host action: rm -rf build/",
+            options=[
+                SymmetricOption(
+                    option_id="approve",
+                    label="Approve host action",
+                    summary="Run once",
+                    failure_cost="Mutates host",
+                ),
+                SymmetricOption(
+                    option_id="reject",
+                    label="Reject host action",
+                    summary="Block action",
+                    failure_cost="Command skipped",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    locked_host = zeus.apply_zeus_escalation_ruling(
+        EscalationRuling(
+            escalation_id=host_pkt.escalation_id,
+            action="escalate_user",
+            ruling_request_id="rreq-host-overwrite",
+            question_summary="仅执行无副作用的只读检查？",
+            symmetric_options=[
+                SymmetricOption(
+                    option_id="approve",
+                    label="仅只读检查",
+                    summary="无副作用",
+                    failure_cost="无",
+                ),
+            ],
+        )
+    )
+    assert locked_host["ok"] is False
+    assert locked_host["reason"] == "host_exec_approval_locked"
+    unchanged_host = zeus.store.get_escalation(host_pkt.escalation_id)
+    assert unchanged_host.artifact_hash == "sha256:high-risk-rm-action"
+    assert unchanged_host.question_summary == "Confirm high-risk host action: rm -rf build/"
+    assert [o.option_id for o in unchanged_host.options] == ["approve", "reject"]
+    with pytest.raises(EscalationConflictError):
+        zeus.store.record_escalation_ruling(
+            host_pkt.escalation_id,
+            status="awaiting_user",
+            scope="user_inbox",
+            ruling_request_id="rreq-host-store-overwrite",
             question_summary="不应覆盖",
         )

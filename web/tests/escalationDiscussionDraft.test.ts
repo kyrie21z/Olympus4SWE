@@ -27,4 +27,10 @@ describe("mergeEscalationDiscussionDraft", () => {
       existing,
     );
   });
+
+  it("preserves trailing space in English prefill so caret lands after space", () => {
+    const enPrefill =
+      "Regarding demo-app escalation esc-123456 (none of the current options fit), I'd like to discuss further: ";
+    assert.equal(mergeEscalationDiscussionDraft("", "esc-123456", enPrefill), enPrefill);
+  });
 });

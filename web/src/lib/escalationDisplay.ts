@@ -249,9 +249,9 @@ export function mergeEscalationDiscussionDraft(
   prefill: string,
 ): string {
   const cleanId = escalationId.trim();
-  const cleanPrefill = prefill.trim();
-  if (!cleanPrefill) return prevDraft;
+  if (!prefill.trim()) return prevDraft;
+  const normalizedPrefill = prefill.trimStart();
   if (cleanId && prevDraft.includes(cleanId)) return prevDraft;
-  if (!prevDraft.trim()) return cleanPrefill;
-  return `${prevDraft.replace(/\s+$/, "")}\n${cleanPrefill}`;
+  if (!prevDraft.trim()) return normalizedPrefill;
+  return `${prevDraft.replace(/\s+$/, "")}\n${normalizedPrefill}`;
 }

@@ -63,6 +63,7 @@ from olympus.core.global_contracts import (
     DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS,
     FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
     HOST_EXEC_APPROVAL_PAUSE_KIND,
+    LOCKED_ESCALATION_REFRAME_PAUSE_KINDS,
     MAX_ESCALATION_ROUNDS,
     EscalationCategory,
     EscalationPacket,
@@ -251,7 +252,8 @@ _ZEUS_SYSTEM_PROMPT = (
     "`escalation_id` with `action='escalate_user'`, a NEW unique `ruling_request_id`, updated "
     "`ruling_message`/`question_summary`, and revised `symmetric_options` (plus optional "
     "`recommended_option_id`) so the existing card refreshes in place—never just list new "
-    "options in prose without updating the card.\n"
+    "options in prose without updating the card (except hash-locked approval cards: "
+    "`four_agent_spec_ruling` and `host_exec_approval`, which cannot be overwritten).\n"
     "11. When the user's message clearly pertains to one registered project (including spoken "
     "aliases or indirect references to a previous topic) and `Active Project Context` is not "
     "already bound in the preamble, call `bind_project_context(project_ref, reason)` FIRST so "
@@ -2144,7 +2146,9 @@ class ZeusToolkit:
                     "existing `awaiting_user` escalation and discusses alternatives in chat, "
                     "once converged you MUST re-call `resolve_escalation(escalation_id=<same_id>, "
                     "action='escalate_user', ruling_request_id=<new_id>, ...)` to refresh that "
-                    "card's headline and options in place instead of only listing options in text."
+                    "card's headline and options in place instead of only listing options in text "
+                    "(hash-locked `four_agent_spec_ruling` and `host_exec_approval` cards cannot "
+                    "be overwritten)."
                 ),
                 parameters={
                     "type": "object",
@@ -4417,22 +4421,27 @@ class ZeusService:
 
         # action == "escalate_user"
         if (
-            packet.pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+            packet.pause_kind in LOCKED_ESCALATION_REFRAME_PAUSE_KINDS
             and packet.status == "awaiting_user"
         ):
+            lock_reason = (
+                "four_agent_spec_ruling_locked"
+                if packet.pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+                else "host_exec_approval_locked"
+            )
             return {
                 "ok": False,
-                "reason": "four_agent_spec_ruling_locked",
+                "reason": lock_reason,
                 "escalation": packet.model_dump(mode="json"),
                 "user_card": format_symmetric_user_card(packet),
                 "error": (
-                    f"Escalation {packet.escalation_id} is a locked four_agent_spec_ruling "
-                    "with an immutable acceptance fingerprint; its headline and options "
-                    "cannot be overwritten in place."
+                    f"Escalation {packet.escalation_id} is a hash-locked {packet.pause_kind} "
+                    "approval card; its headline and options cannot be overwritten in place."
                 ),
             }
 
         was_awaiting_user = packet.status == "awaiting_user"
+        prev_revision_count = int(packet.ruling_payload.get("revision_count") or 0)
         candidate_headline = (
             (ruling.question_summary or "").strip() or ruling.ruling_message.strip()
         )
@@ -4441,10 +4450,25 @@ class ZeusService:
             if candidate_headline
             else None
         )
+        headline_rejected = bool(candidate_headline) and sanitized_headline is None
+        if was_awaiting_user and headline_rejected and not ruling.symmetric_options:
+            return {
+                "ok": False,
+                "reason": "invalid_reframed_summary",
+                "escalation": packet.model_dump(mode="json"),
+                "user_card": format_symmetric_user_card(packet),
+                "error": (
+                    "Reframed headline rejected: contains stack trace, raw error dump, or "
+                    "absolute file path. Re-call resolve_escalation(action='escalate_user') "
+                    "with a new ruling_request_id and a concise plain-language headline "
+                    "(<= 260 chars, no file paths or stack traces)."
+                ),
+            }
+
         ruling_payload: dict[str, Any] = {"action": "escalate_user"}
         if sanitized_headline is not None:
             ruling_payload["framing_summary"] = sanitized_headline
-        elif candidate_headline:
+        elif headline_rejected:
             ruling_payload["summary_sanitization_rejected"] = True
 
         escalated, replayed = self.store.record_escalation_ruling(
@@ -4460,12 +4484,24 @@ class ZeusService:
             recommended_option_id=ruling.recommended_option_id,
             profile_rule_suggestion=ruling.profile_rule_suggestion,
         )
-        revision_count = escalated.ruling_payload.get("revision_count")
-        summary_msg = (
-            f"Refreshed {escalated.escalation_id} in user_inbox (revision {revision_count})."
-            if was_awaiting_user and not replayed and revision_count
-            else f"Escalated {escalated.escalation_id} to user_inbox."
-        )
+        revision_count = int(escalated.ruling_payload.get("revision_count") or 0)
+        did_refresh = was_awaiting_user and not replayed and revision_count > prev_revision_count
+        if did_refresh and headline_rejected:
+            summary_msg = (
+                f"Refreshed options on {escalated.escalation_id} in user_inbox "
+                f"(revision {revision_count}); headline update was rejected by sanitization "
+                "and kept unchanged."
+            )
+        elif did_refresh:
+            summary_msg = (
+                f"Refreshed {escalated.escalation_id} in user_inbox (revision {revision_count})."
+            )
+        elif was_awaiting_user and not replayed:
+            summary_msg = (
+                f"Escalation {escalated.escalation_id} remained unchanged in user_inbox."
+            )
+        else:
+            summary_msg = f"Escalated {escalated.escalation_id} to user_inbox."
         return {
             "ok": True,
             "idempotent_replay": replayed,

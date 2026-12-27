@@ -26,7 +26,7 @@ from olympus.core.contracts import (
     utc_now,
 )
 from olympus.core.global_contracts import (
-    FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+    LOCKED_ESCALATION_REFRAME_PAUSE_KINDS,
     MAX_ESCALATION_SUMMARY_CHARS,
     EscalationPacket,
     EscalationResolutionSource,
@@ -1953,12 +1953,12 @@ class GlobalStore:
                 else ""
             )
             if (
-                existing_pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
+                existing_pause_kind in LOCKED_ESCALATION_REFRAME_PAUSE_KINDS
                 and existing_status == "awaiting_user"
                 and status == "awaiting_user"
             ):
                 raise EscalationConflictError(
-                    f"Escalation {escalation_id!r} is a locked four_agent_spec_ruling "
+                    f"Escalation {escalation_id!r} is a locked {existing_pause_kind} "
                     "and cannot be reframed in place"
                 )
 
@@ -2032,10 +2032,18 @@ class GlobalStore:
             prev_rev = int(merged_payload.get("revision_count") or 0)
             if ruling_payload:
                 merged_payload.update(dict(ruling_payload))
+            if safe_summary is not None:
+                merged_payload.pop("summary_sanitization_rejected", None)
+            framing_changed = (
+                new_question_summary != existing_summary
+                or new_options_json != existing_options_json
+                or new_recommended_option_id != existing_rec
+            )
             if (
                 existing_status == "awaiting_user"
                 and status == "awaiting_user"
                 and scope == "user_inbox"
+                and framing_changed
             ):
                 prev_opt_labels = [
                     str(item.get("label") or item.get("option_id") or "")[:40]

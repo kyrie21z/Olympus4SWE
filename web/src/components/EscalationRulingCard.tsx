@@ -711,18 +711,20 @@ export function EscalationRulingCard({
 
       <footer className="esc-card-foot flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
         <div className="flex flex-wrap items-center gap-1.5">
-          {onDiscussInChat && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="esc-discuss-btn gap-1.5 text-muted-foreground hover:text-foreground"
-              onClick={() => onDiscussInChat(escalation)}
-            >
-              <MessageSquare className="size-3.5" aria-hidden="true" />
-              <span>{t("都不满意，继续聊")}</span>
-            </Button>
-          )}
+          {onDiscussInChat &&
+            escalation.pause_kind !== "four_agent_spec_ruling" &&
+            escalation.pause_kind !== "host_exec_approval" && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="esc-discuss-btn gap-1.5 text-muted-foreground hover:text-foreground"
+                onClick={() => onDiscussInChat(escalation)}
+              >
+                <MessageSquare className="size-3.5" aria-hidden="true" />
+                <span>{t("都不满意，继续聊")}</span>
+              </Button>
+            )}
           {escalation.run_id && (
             <button
               type="button"

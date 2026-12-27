@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Olympus4SWE v0.1.0 → v0.2.0 架构演进对比 — Release Archive</title>
+<style>
+  :root {
+    --bg: #f8f7f4;
+    --surface: #ffffff;
+    --surface-2: #f2f0ea;
+    --surface-3: #e8e4da;
+    --fg: #14181f;
+    --fg-muted: #4b5563;
+    --fg-subtle: #6b7280;
+    --line: #e2ddd3;
+    --line-strong: #cfc8ba;
+    --gold: #a16207;
+    --gold-bg: rgba(161, 98, 7, 0.10);
+    --gold-border: rgba(161, 98, 7, 0.30);
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.09);
+    --teal-border: rgba(15, 118, 110, 0.28);
+    --indigo: #4338ca;
+    --indigo-bg: rgba(67, 56, 202, 0.09);
+    --indigo-border: rgba(67, 56, 202, 0.28);
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.28);
+    --warn: #b45309;
+    --warn-bg: rgba(180, 83, 9, 0.10);
+    --warn-border: rgba(180, 83, 9, 0.30);
+    --danger: #b91c1c;
+    --danger-bg: rgba(185, 28, 28, 0.09);
+    --danger-border: rgba(185, 28, 28, 0.28);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 1px 2px rgba(20, 24, 31, 0.05), 0 10px 26px rgba(20, 24, 31, 0.05);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --surface-3: #20293c;
+      --fg: #edf0f5;
+      --fg-muted: #9aa5b8;
+      --fg-subtle: #78849a;
+      --line: #253045;
+      --line-strong: #364561;
+      --gold: #eab308;
+      --gold-bg: rgba(234, 179, 8, 0.12);
+      --gold-border: rgba(234, 179, 8, 0.34);
+      --teal: #2dd4bf;
+      --teal-bg: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.34);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --indigo-border: rgba(129, 140, 248, 0.34);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.34);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-border: rgba(245, 158, 11, 0.34);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.13);
+      --danger-border: rgba(248, 113, 113, 0.34);
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --surface-3: #20293c;
+    --fg: #edf0f5;
+    --fg-muted: #9aa5b8;
+    --fg-subtle: #78849a;
+    --line: #253045;
+    --line-strong: #364561;
+    --gold: #eab308;
+    --gold-bg: rgba(234, 179, 8, 0.12);
+    --gold-border: rgba(234, 179, 8, 0.34);
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: rgba(45, 212, 191, 0.34);
+    --indigo: #818cf8;
+    --indigo-bg: rgba(129, 140, 248, 0.12);
+    --indigo-border: rgba(129, 140, 248, 0.34);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --ok-border: rgba(52, 211, 153, 0.34);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-border: rgba(245, 158, 11, 0.34);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.13);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: 32px 24px 72px;
+  }
+
+  .topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+
+  .kicker {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--teal);
+  }
+
+  .nav-pills {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .pill-link, .theme-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--fg-muted);
+    font-size: 12.5px;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .pill-link:hover, .theme-btn:hover {
+    border-color: var(--teal-border);
+    color: var(--fg);
+  }
+
+  .pill-link.active {
+    background: var(--teal-bg);
+    border-color: var(--teal-border);
+    color: var(--teal);
+  }
+
+  .hero {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 28px 30px;
+    box-shadow: var(--shadow);
+    margin-bottom: 24px;
+  }
+
+  .hero-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+
+  .hero h1 {
+    margin: 0 0 8px;
+    font-size: 27px;
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+  }
+
+  .hero-sub {
+    margin: 0;
+    max-width: 800px;
+    color: var(--fg-muted);
+    font-size: 14.5px;
+  }
+
+  .shift-banner {
+    margin-top: 20px;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 16px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 16px 18px;
+  }
+
+  .shift-box h3 {
+    margin: 0 0 4px;
+    font-size: 14.5px;
+  }
+
+  .shift-box p {
+    margin: 0;
+    font-size: 12.8px;
+    color: var(--fg-muted);
+  }
+
+  .shift-arrow {
+    font-family: var(--mono);
+    font-size: 22px;
+    font-weight: 800;
+    color: var(--gold);
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--gold-bg);
+    border: 1px solid var(--gold-border);
+  }
+
+  .sec { margin-bottom: 28px; }
+
+  .sec-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .sec-title {
+    margin: 0;
+    font-size: 19px;
+    letter-spacing: -0.015em;
+  }
+
+  .sec-desc {
+    margin: 4px 0 0;
+    color: var(--fg-muted);
+    font-size: 13.5px;
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+    box-shadow: var(--shadow);
+  }
+
+  .chart-grid {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 16px;
+  }
+
+  .svg-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    padding: 14px;
+  }
+
+  .svg-wrap svg {
+    display: block;
+    width: 100%;
+    min-width: 500px;
+    height: auto;
+  }
+
+  .delta-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .delta-card {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .delta-name {
+    font-weight: 700;
+    font-size: 13.2px;
+    color: var(--fg);
+  }
+
+  .delta-sub {
+    font-size: 12px;
+    color: var(--fg-muted);
+  }
+
+  .delta-num {
+    font-family: var(--mono);
+    font-weight: 800;
+    font-size: 14px;
+    white-space: nowrap;
+    color: var(--teal);
+  }
+
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+
+  .filter-btn {
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--fg-muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .filter-btn.active {
+    background: var(--teal-bg);
+    border-color: var(--teal-border);
+    color: var(--teal);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+
+  th {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--fg-subtle);
+    background: var(--surface-2);
+  }
+
+  tr:last-child td { border-bottom: none; }
+  tr.hidden-row { display: none; }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+
+  .badge.gold { background: var(--gold-bg); color: var(--gold); border-color: var(--gold-border); }
+  .badge.teal { background: var(--teal-bg); color: var(--teal); border-color: var(--teal-border); }
+  .badge.indigo { background: var(--indigo-bg); color: var(--indigo); border-color: var(--indigo-border); }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
+
+  code {
+    font-family: var(--mono);
+    font-size: 11.8px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    color: var(--fg);
+  }
+
+  .timeline {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .phase-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .phase-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .phase-card h3 {
+    margin: 0;
+    font-size: 14.8px;
+  }
+
+  .phase-card p {
+    margin: 0;
+    font-size: 12.8px;
+    color: var(--fg-muted);
+  }
+
+  .pr-strip {
+    margin-top: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--fg-subtle);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 5px 8px;
+  }
+
+  .ladder {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .step-box {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 14px 15px;
+  }
+
+  .step-box.current {
+    background: var(--gold-bg);
+    border: 1.5px solid var(--gold-border);
+  }
+
+  .step-ver {
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 800;
+    margin-bottom: 4px;
+  }
+
+  .step-box.current .step-ver { color: var(--gold); }
+
+  .step-title {
+    font-weight: 700;
+    font-size: 13.2px;
+    margin-bottom: 5px;
+  }
+
+  .step-desc {
+    font-size: 12.2px;
+    color: var(--fg-muted);
+    margin: 0;
+  }
+
+  .footer {
+    margin-top: 32px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--fg-subtle);
+  }
+
+  .footer a {
+    color: var(--teal);
+    text-decoration: none;
+    font-weight: 600;
+  }
+
+  .footer a:hover { text-decoration: underline; }
+
+  @media (max-width: 960px) {
+    .shift-banner { grid-template-columns: 1fr; }
+    .shift-arrow { justify-self: start; }
+    .chart-grid, .timeline { grid-template-columns: 1fr; }
+    .ladder { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @media (max-width: 640px) {
+    .ladder { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="topbar">
+    <div class="kicker">Olympus4SWE · Architectural Evolution · v0.1.0 → v0.2.0</div>
+    <div class="nav-pills">
+      <a class="pill-link" href="architecture-v02.html">v0.2.0 架构全景</a>
+      <a class="pill-link active" href="v01-to-v02-evolution.html">v0.1.0 → v0.2.0 演进对比</a>
+      <a class="pill-link" href="../v0.1.0/architecture.html">v0.1.0 历史归档</a>
+      <button id="theme-toggle" class="theme-btn" type="button">主题：自动</button>
+    </div>
+  </div>
+
+  <!-- Hero -->
+  <header class="hero">
+    <div class="hero-header">
+      <div>
+        <h1>从确定性 Workflow 底座到完整多层架构</h1>
+        <p class="hero-sub">
+          基于 <code>git log v0.1.0..5aba8ae</code>（167 个主线合并提交，487 个文件变更，+246,176 / -13,641 行）的实证演进复盘。
+        </p>
+      </div>
+      <span class="badge gold">8d99eed → 5aba8ae</span>
+    </div>
+
+    <div class="shift-banner">
+      <div class="shift-box">
+        <h3>v0.1.0（2026-11-25 · <code>8d99eed</code>）</h3>
+        <p>单项目确定性 SDLC Workflow 底座：内置 <code>NativeDriver</code> + <code>Pi</code>、3 条固定工作流、单层 Oracle Board + Ariadne 控制台、无跨项目编排与本地上下文层。</p>
+      </div>
+      <div class="shift-arrow">→</div>
+      <div class="shift-box">
+        <h3>v0.2.0（2026-12-27 · <code>5aba8ae</code>）</h3>
+        <p>完整多层架构成型：<strong>External-Driver-Only（7 外部驱动）</strong>、<strong>12 条原生工作流</strong>、<strong>Zeus + Hermes 联邦双层编排</strong>、<strong>Nyx 本地上下文与复盘</strong>、<strong>独立验证四实体与连续信任流（Trust-1/2）</strong> 与 <strong>Zeus-First L1 + Ariadne L2 工作台</strong>。</p>
+      </div>
+    </div>
+  </header>
+
+  <!-- Section 1: Quantitative Evolution Charts -->
+  <section class="sec">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">1. 代码与工程规模实证对比（Git 实测）</h2>
+        <p class="sec-desc">所有数字直接采自 <code>git ls-tree v0.1.0</code> 与当前主干 <code>5aba8ae</code> 的实时统计。</p>
+      </div>
+    </div>
+
+    <div class="chart-grid">
+      <div class="panel">
+        <div class="svg-wrap">
+          <svg viewBox="0 0 620 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="v0.1.0 与 v0.2.0 工程规模柱状对比图">
+            <!-- Legend -->
+            <rect x="20" y="10" width="12" height="12" rx="3" fill="var(--line-strong)" />
+            <text x="38" y="21" fill="var(--fg-muted)" font-size="11.5" font-weight="600">v0.1.0 (8d99eed)</text>
+            <rect x="160" y="10" width="12" height="12" rx="3" fill="var(--teal)" />
+            <text x="178" y="21" fill="var(--fg)" font-size="11.5" font-weight="700">v0.2.0 (5aba8ae)</text>
+
+            <!-- Row 1: Backend Python Modules (61 -> 110, max 170) -->
+            <text x="20" y="56" fill="var(--fg)" font-size="12" font-weight="700">后端 Python 模块 (src/olympus)</text>
+            <rect x="220" y="42" width="129" height="12" rx="4" fill="var(--line-strong)" />
+            <text x="357" y="52" fill="var(--fg-muted)" font-size="11" font-family="var(--mono)">61</text>
+            <rect x="220" y="58" width="233" height="14" rx="4" fill="var(--teal)" />
+            <text x="461" y="69" fill="var(--teal)" font-size="11.5" font-weight="700" font-family="var(--mono)">110 (+80%)</text>
+
+            <!-- Row 2: Unit & Contract Test Files (33 -> 94) -->
+            <text x="20" y="110" fill="var(--fg)" font-size="12" font-weight="700">单元测试文件 (tests/unit)</text>
+            <rect x="220" y="96" width="70" height="12" rx="4" fill="var(--line-strong)" />
+            <text x="298" y="106" fill="var(--fg-muted)" font-size="11" font-family="var(--mono)">33</text>
+            <rect x="220" y="112" width="199" height="14" rx="4" fill="var(--ok)" />
+            <text x="427" y="123" fill="var(--ok)" font-size="11.5" font-weight="700" font-family="var(--mono)">94 (+185%)</text>
+
+            <!-- Row 3: Frontend TS/TSX Modules (47 -> 168) -->
+            <text x="20" y="164" fill="var(--fg)" font-size="12" font-weight="700">前端 TS/TSX 文件 (web/src)</text>
+            <rect x="220" y="150" width="99" height="12" rx="4" fill="var(--line-strong)" />
+            <text x="327" y="160" fill="var(--fg-muted)" font-size="11" font-family="var(--mono)">47</text>
+            <rect x="220" y="166" width="352" height="14" rx="4" fill="var(--gold)" />
+            <text x="578" y="177" fill="var(--gold)" font-size="11.5" font-weight="700" font-family="var(--mono)">168</text>
+
+            <!-- Row 4: Built-in Workflows (3 -> 12, scaled visually x20) -->
+            <text x="20" y="218" fill="var(--fg)" font-size="12" font-weight="700">内置声明式工作流 (YAML)</text>
+            <rect x="220" y="204" width="60" height="12" rx="4" fill="var(--line-strong)" />
+            <text x="288" y="214" fill="var(--fg-muted)" font-size="11" font-family="var(--mono)">3</text>
+            <rect x="220" y="220" width="240" height="14" rx="4" fill="var(--indigo)" />
+            <text x="468" y="231" fill="var(--indigo)" font-size="11.5" font-weight="700" font-family="var(--mono)">12 (4.0x)</text>
+
+            <!-- Row 5: External AgentDrivers (1 -> 7, scaled visually x34) -->
+            <text x="20" y="272" fill="var(--fg)" font-size="12" font-weight="700">外部 AgentDriver 适配器</text>
+            <rect x="220" y="258" width="34" height="12" rx="4" fill="var(--line-strong)" />
+            <text x="262" y="268" fill="var(--fg-muted)" font-size="11" font-family="var(--mono)">1 (+Native)</text>
+            <rect x="220" y="274" width="238" height="14" rx="4" fill="var(--warn)" />
+            <text x="466" y="285" fill="var(--warn)" font-size="11.5" font-weight="700" font-family="var(--mono)">7 (零自研)</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="delta-list">
+          <div class="delta-card">
+            <div>
+              <div class="delta-name">主线合并密度</div>
+              <div class="delta-sub">覆盖 PR #182 至 PR #528</div>
+            </div>
+            <div class="delta-num">+167 merges</div>
+          </div>
+          <div class="delta-card">
+            <div>
+              <div class="delta-name">独立评测套件规模</div>
+              <div class="delta-sub">Docker A/B · Harbor · Nyx · Zeus 路由</div>
+            </div>
+            <div class="delta-num">55 eval files</div>
+          </div>
+          <div class="delta-card">
+            <div>
+              <div class="delta-name">总变更体量</div>
+              <div class="delta-sub">487 files changed (含架构重构与测试)</div>
+            </div>
+            <div class="delta-num">+246k / -13.6k</div>
+          </div>
+          <div class="delta-card">
+            <div>
+              <div class="delta-name">CI 质量门禁</div>
+              <div class="delta-sub">3 路单测分片 + 4 路 Playwright 浏览器分片</div>
+            </div>
+            <div class="delta-num">xdist + sharded</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: Six-Dimension Before vs After Comparison -->
+  <section class="sec">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">2. 六维代际架构对比表（v0.1.0 vs. v0.2.0）</h2>
+        <p class="sec-desc">可按关注领域筛选对照条目，每行均附已合入 PR 编号实证。</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="filter-bar" role="group" aria-label="对比维度筛选">
+        <button class="filter-btn active" type="button" data-cat="all">全部维度 (6)</button>
+        <button class="filter-btn" type="button" data-cat="exec">执行与编排</button>
+        <button class="filter-btn" type="button" data-cat="wf">工作流与对齐</button>
+        <button class="filter-btn" type="button" data-cat="trust">上下文与信任</button>
+        <button class="filter-btn" type="button" data-cat="ui">前端与工程</button>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 15%;">演进维度</th>
+            <th style="width: 29%;">v0.1.0 基线形态</th>
+            <th style="width: 39%;">v0.2.0 目标形态（已落地）</th>
+            <th style="width: 17%;">关键 PR 实证</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr data-cat="exec">
+            <td><strong>执行引擎</strong><br /><span class="badge warn">External-Only</span></td>
+            <td>内置自研 <code>NativeDriver</code> 编码循环并作为回退路径，外部仅支持 <code>pi</code>。</td>
+            <td>彻底删除 <code>NativeDriver</code>，实行 <strong>External-Driver-Only</strong> 失败即熔断策略；原生适配 <code>pi / opencode / codex / codebuddy / zcode / claude_code / antigravity</code> 7 大驱动及统一目录。</td>
+            <td><code>#193</code> <code>#252</code> <code>#334</code> <code>#336</code> <code>#408</code> <code>#410</code> <code>#417</code> <code>#461</code></td>
+          </tr>
+          <tr data-cat="exec">
+            <td><strong>编排拓扑</strong><br /><span class="badge teal">Zeus + Hermes</span></td>
+            <td>单项目、单 <code>olympus.db</code> 会话运行器；缺少跨项目全局总管与结构化上报协议。</td>
+            <td>建立 <strong>Zeus（跨项目只读总管，MCP + 宿主机守卫）</strong> + <strong>Hermes（单项目编排总管）</strong> 双层架构、联邦多库路由及强制 <code>Hermes → Zeus → User</code> 上报与就地重框闭环。</td>
+            <td><code>#329</code> <code>#333</code> <code>#339</code> <code>#353</code> <code>#394</code> <code>#435</code> <code>#504</code> <code>#519</code></td>
+          </tr>
+          <tr data-cat="wf">
+            <td><strong>工作流与对齐</strong><br /><span class="badge indigo">12 Workflows</span></td>
+            <td>仅 3 条工作流（<code>full_sdlc_tdd</code>、<code>product_blueprint</code>、<code>repo_fast_patch</code>）；Stage 1 为单视角澄清。</td>
+            <td>按 ADR-0004 解耦清单并扩展至 <strong>12 条工作流</strong>：引入 <code>pstack_*</code> 四家族、<code>investigate</code>、<code>direct_agent</code>、<code>deliberative_blueprint</code> (R0–R3) 与 <code>spec_deliberate</code> 四角色实时对齐。</td>
+            <td><code>#192</code> <code>#195</code> <code>#205</code> <code>#207</code> <code>#209</code> <code>#257</code> <code>#327</code> <code>#486</code></td>
+          </tr>
+          <tr data-cat="trust">
+            <td><strong>上下文系统</strong><br /><span class="badge warn">Nyx Substrate</span></td>
+            <td>无持久跨会话上下文底座，历史经验散落于各 run 事件流中无法系统召回。</td>
+            <td>建成 <strong>Nyx 本地上下文资产底座（Phase 1–3 + Dream）</strong>：<code>$OLYMPUS_HOME/context/</code> 纯 Markdown 真值、FTS5/CJK+grep+向量三路混合 RRF 召回、<code>NyxDreamer</code> 离线复盘与回滚门禁。</td>
+            <td><code>#368</code> <code>#370</code> <code>#372</code> <code>#374</code></td>
+          </tr>
+          <tr data-cat="trust">
+            <td><strong>独立验证与信任</strong><br /><span class="badge ok">Trust-1 / 2</span></td>
+            <td>Post-DAG 统一 <code>Argus</code> 评审 + <code>verify_product</code> 洁净目录核验，尚无仓外 holdout 隔离与硬止损契约。</td>
+            <td>建立 <strong>独立验证四实体与连续信任流</strong>：冻结验货单、<code>$OLYMPUS_HOME</code> 仓外 <code>HoldoutVault</code>（含 <code>spec_hashes</code> 与 <code>HASH_V0</code> 迁移）、独立验货员零假绿灯裁决、2 轮硬止损、只读证据包 API 与 Zeus 连续信任流 UI。</td>
+            <td><code>#397</code> <code>#407</code> <code>#445</code> <code>#506</code> <code>#521</code> <code>#526</code> <code>#528</code></td>
+          </tr>
+          <tr data-cat="ui">
+            <td><strong>Web 工作台与 CI</strong><br /><span class="badge gold">L1 + L2 UI</span></td>
+            <td>单层 Oracle Board + Ariadne 面板；无浏览器 CI 门禁，测试串行运行。</td>
+            <td>基于 MIT T3 Code 原语 + Tailwind v4 重建 <strong>Zeus-First L1</strong> 主工作区与 <strong>Ariadne L2</strong> 驾驶舱，新增四体对齐预览卡、Editorial 单栏 GoalSpec、Steer/Queue/Cancel 与 <code>xdist</code> + Playwright 分片 CI。</td>
+            <td><code>#182</code> <code>#378</code> <code>#380</code> <code>#458</code> <code>#497</code> <code>#501</code> <code>#512</code> <code>#513</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Section 3: Six-Phase Chronological Evolution Timeline -->
+  <section class="sec">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">3. 六阶段演进时间线（按主线合入顺序）</h2>
+        <p class="sec-desc">从 2026-11-25 <code>v0.1.0</code> 后至 2026-12-27 <code>v0.2.0</code> 的完整工程路径。</p>
+      </div>
+    </div>
+
+    <div class="timeline">
+      <article class="phase-card">
+        <div class="phase-head">
+          <span class="badge indigo">Phase 1</span>
+          <span class="badge">底座解耦</span>
+        </div>
+        <h3>Multi-Workflow 与零自研切线</h3>
+        <p>启用 Playwright CI，按 ADR-0004 拆分工作流清单与暂停游标，落地 <code>opencode</code> 与 <code>pstack_*</code> 四大工作流，永久删除内置 <code>NativeDriver</code>。</p>
+        <div class="pr-strip">#182 → #192 → #193 → #195/#205/#207/#209 → #252</div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <span class="badge indigo">Phase 2</span>
+          <span class="badge">深度对齐与评测</span>
+        </div>
+        <h3>多视角辩论与 Docker 基准评测</h3>
+        <p>落地 Stage 1/2 R0–R3 辩论与 <code>deliberative_blueprint</code>，移除人为 <code>max_steps</code> 上限，建立 Docker A/B、<code>pure_pi</code> 对照臂与 FeatureBench / AlgoTune 适配器。</p>
+        <div class="pr-strip">#227 → #257 → #266/#275 → #280/#283/#284 → #307/#312</div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <span class="badge teal">Phase 3</span>
+          <span class="badge">双层编排</span>
+        </div>
+        <h3>Zeus + Hermes 命名统一与强上报</h3>
+        <p>落地 <code>GlobalStore</code>、确定性项目初始化、8 工具总管与 Zeus/Hermes 双层命名，接入 <code>codex</code>/<code>codebuddy</code>，建立强制 <code>Hermes → Zeus → User</code> 上报协议。</p>
+        <div class="pr-strip">#327 → #329 → #333 → #334/#336 → #339 → #353</div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <span class="badge warn">Phase 4</span>
+          <span class="badge">上下文系统</span>
+        </div>
+        <h3>Nyx Phase 1–3、Dream 与召回评测</h3>
+        <p>建成 <code>$OLYMPUS_HOME/context/</code> 纯 Markdown 真值库、离线 <code>NyxDreamer</code> 复盘与回滚闸门、FTS5+grep+向量三路混合 RRF 召回及专属评测集。</p>
+        <div class="pr-strip">#368 (P1) → #370 (P2 Dream) → #372 (P3 RRF) → #374 (Eval)</div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <span class="badge gold">Phase 5</span>
+          <span class="badge">双层前端重建</span>
+        </div>
+        <h3>Zeus-First L1 + Ariadne L2 成型</h3>
+        <p>基于 MIT T3 Code UI 原语 + Tailwind v4 重建双层工作台，补齐 <code>zcode</code>/<code>antigravity</code>/<code>claude_code</code> 驱动、外部 MCP Zeus 宿主机守卫与联邦多库路由。</p>
+        <div class="pr-strip">#378/#380/#382 → #408/#417/#461 → #425/#435/#441</div>
+      </article>
+
+      <article class="phase-card">
+        <div class="phase-head">
+          <span class="badge ok">Phase 6</span>
+          <span class="badge">Trust-1 与体验精修</span>
+        </div>
+        <h3>独立验证四实体与工作台收敛</h3>
+        <p>落地 Phase A Hermes 升级与 Phase B 独立验证四实体（仓外 <code>HoldoutVault</code> + 零假绿灯 + 2 轮止损 + 证据包 API）、四体对齐预览卡、Editorial GoalSpec 与分片 CI。</p>
+        <div class="pr-strip">#394/#397 → #486/#497/#501 → #512/#521/#526/#528</div>
+      </article>
+    </div>
+  </section>
+
+  <!-- Section 4: Four-Stage Version Ladder -->
+  <section class="sec">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">4. 四阶段版本阶梯坐标</h2>
+        <p class="sec-desc">清晰界定 <code>v0.2.0</code>（架构成型归档）与下一站 <code>v0.3.0</code>（12-30 送审端到端跑通版）的职责边界。</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="ladder">
+        <div class="step-box">
+          <div class="step-ver">v0.0 · 2026-11-21</div>
+          <div class="step-title">基线原型（e87b7e3）</div>
+          <p class="step-desc">确立确定性控制面、两阶段流水线、事件溯源 Ariadne 控制台与独立评测框架。</p>
+        </div>
+        <div class="step-box">
+          <div class="step-ver">v0.1.0 · 2026-11-25</div>
+          <div class="step-title">确定性 Workflow 底座（8d99eed）</div>
+          <p class="step-desc">补齐 FastAPI+OpenAPI、React SPA、Post-DAG Argus 复修与 BlackNote 27/27 验收实测。</p>
+        </div>
+        <div class="step-box current">
+          <div class="step-ver">v0.2.0 · 2026-12-27（当前）</div>
+          <div class="step-title">把完整多层架构立起来（5aba8ae）</div>
+          <p class="step-desc">External-Driver-Only + 12 工作流 + Zeus/Hermes + Nyx + 独立验证与连续信任流 + L1/L2 双层工作台全面落位。</p>
+        </div>
+        <div class="step-box">
+          <div class="step-ver">v0.3.0 · 目标 2026-12-30</div>
+          <div class="step-title">送审端到端跑通版</div>
+          <p class="step-desc">完成全链路真机端到端验收、交付打磨与评测闭环，面向正式演示与评审交付。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div>Olympus4SWE <code>v0.2.0</code> Release Archive · 所有量化数字均经 <code>git</code> 实测核验</div>
+    <div>
+      <a href="README.md">归档说明</a> ·
+      <a href="architecture-v02.html">v0.2.0 架构全景</a> ·
+      <a href="../../../CHANGELOG.md">CHANGELOG.md</a>
+    </div>
+  </footer>
+</div>
+
+<script>
+  (function () {
+    const root = document.documentElement;
+    const toggleBtn = document.getElementById('theme-toggle');
+    const modes = ['auto', 'dark', 'light'];
+    const labels = { auto: '主题：自动', dark: '主题：深色', light: '主题：浅色' };
+    let idx = 0;
+
+    function applyTheme(mode) {
+      if (mode === 'auto') {
+        root.removeAttribute('data-theme');
+      } else {
+        root.setAttribute('data-theme', mode);
+      }
+      if (toggleBtn) toggleBtn.textContent = labels[mode];
+    }
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', function () {
+        idx = (idx + 1) % modes.length;
+        applyTheme(modes[idx]);
+      });
+    }
+
+    const filterBtns = document.querySelectorAll('.filter-btn');
+    const rows = document.querySelectorAll('tbody tr[data-cat]');
+    filterBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const selected = btn.getAttribute('data-cat');
+        filterBtns.forEach(function (b) { b.classList.remove('active'); });
+        btn.classList.add('active');
+        rows.forEach(function (row) {
+          if (selected === 'all' || row.getAttribute('data-cat') === selected) {
+            row.classList.remove('hidden-row');
+          } else {
+            row.classList.add('hidden-row');
+          }
+        });
+      });
+    });
+  })();
+</script>
+</body>
+</html>

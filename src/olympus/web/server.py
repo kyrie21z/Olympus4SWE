@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import olympus.web.acceptance as delivery_review
+from olympus import __version__
 from olympus.core.contracts import ApprovalTarget, DissentDispositionRecord, new_id, utc_now
 from olympus.core.control import RunControl, has_unfulfilled_revision
 from olympus.core.global_contracts import EscalationScope, EscalationStatus
@@ -1918,7 +1919,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
 
     @api.get("/healthz", response_model=HealthResponse)
     def healthz() -> dict[str, Any]:
-        return {"ok": True, "service": "olympus-ariadne", "version": "0.1.0"}
+        return {"ok": True, "service": "olympus-ariadne", "version": __version__}
 
     @api.get("/api/runs", response_model=RunListResponse, responses=error_responses)
     def list_runs(

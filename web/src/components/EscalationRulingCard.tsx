@@ -202,7 +202,7 @@ export function EscalationRulingCard({
     escalation.pause_kind === "four_agent_spec_ruling" && Boolean(specPreview);
   const isHandoffRetryEscalation =
     isFourAgentSpecRuling &&
-    escalation.category === "failed" &&
+    (escalation.category === "failed" || escalation.category === "emergency") &&
     options.some((opt) => opt.option_id === "handoff_hermes") &&
     options.some((opt) => opt.option_id === "hold_for_now");
   const canHandoffToHermes = isHandoffRetryEscalation

@@ -3962,6 +3962,16 @@
             "title": "Scope",
             "type": "string"
           },
+          "spec_preview": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FourAgentSpecPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stale_after_seconds": {
             "title": "Stale After Seconds",
             "type": "integer"
@@ -4150,6 +4160,38 @@
         "title": "FilesystemBrowseResponse",
         "type": "object"
       },
+      "FourAgentAcceptanceItemPreview": {
+        "additionalProperties": false,
+        "description": "Read-only preview of one requirement and its acceptance criteria.",
+        "properties": {
+          "actor": {
+            "default": "",
+            "title": "Actor",
+            "type": "string"
+          },
+          "criteria": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Criteria",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "FourAgentAcceptanceItemPreview",
+        "type": "object"
+      },
       "FourAgentDeliberation": {
         "additionalProperties": false,
         "properties": {
@@ -4188,6 +4230,164 @@
           }
         },
         "title": "FourAgentDeliberation",
+        "type": "object"
+      },
+      "FourAgentForkOptionPreview": {
+        "additionalProperties": false,
+        "description": "Read-only preview of one human-decision option produced by four-agent deliberation.",
+        "properties": {
+          "is_recommended": {
+            "default": false,
+            "title": "Is Recommended",
+            "type": "boolean"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "option_id": {
+            "title": "Option Id",
+            "type": "string"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "tradeoff": {
+            "default": "",
+            "title": "Tradeoff",
+            "type": "string"
+          }
+        },
+        "required": [
+          "option_id",
+          "label"
+        ],
+        "title": "FourAgentForkOptionPreview",
+        "type": "object"
+      },
+      "FourAgentForkPreview": {
+        "additionalProperties": false,
+        "description": "Read-only preview of a blocking/non-blocking human decision fork.",
+        "properties": {
+          "blocking": {
+            "default": true,
+            "title": "Blocking",
+            "type": "boolean"
+          },
+          "chosen_answer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chosen Answer"
+          },
+          "chosen_option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chosen Option Id"
+          },
+          "decision_id": {
+            "title": "Decision Id",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/FourAgentForkOptionPreview"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "topic": {
+            "title": "Topic",
+            "type": "string"
+          },
+          "why_human_must_decide": {
+            "default": "",
+            "title": "Why Human Must Decide",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision_id",
+          "topic"
+        ],
+        "title": "FourAgentForkPreview",
+        "type": "object"
+      },
+      "FourAgentProgressSnapshot": {
+        "additionalProperties": false,
+        "description": "Compact read-only progress snapshot projected from Stage 1 four-agent events/state.",
+        "properties": {
+          "active_phase": {
+            "default": "decompose",
+            "enum": [
+              "decompose",
+              "investigate",
+              "debate",
+              "synthesize",
+              "ready"
+            ],
+            "title": "Active Phase",
+            "type": "string"
+          },
+          "ariadne_deep_link": {
+            "default": "",
+            "title": "Ariadne Deep Link",
+            "type": "string"
+          },
+          "pending_decision_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Pending Decision Count",
+            "type": "integer"
+          },
+          "resolved_conflict_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Resolved Conflict Count",
+            "type": "integer"
+          },
+          "roles_completed": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Roles Completed",
+            "type": "array"
+          },
+          "roles_running": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Roles Running",
+            "type": "array"
+          },
+          "round_index": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "title": "FourAgentProgressSnapshot",
         "type": "object"
       },
       "FourAgentRound": {
@@ -4274,6 +4474,104 @@
           "executive_summary"
         ],
         "title": "FourAgentRound",
+        "type": "object"
+      },
+      "FourAgentSpecPreview": {
+        "additionalProperties": false,
+        "description": "Compact read-only summary of a Stage 1 four-agent GoalSpec for Zeus/User rulings.",
+        "properties": {
+          "acceptance_items": {
+            "items": {
+              "$ref": "#/components/schemas/FourAgentAcceptanceItemPreview"
+            },
+            "title": "Acceptance Items",
+            "type": "array"
+          },
+          "ariadne_deep_link": {
+            "default": "",
+            "title": "Ariadne Deep Link",
+            "type": "string"
+          },
+          "can_handoff_to_hermes": {
+            "default": true,
+            "title": "Can Handoff To Hermes",
+            "type": "boolean"
+          },
+          "decision_forks": {
+            "items": {
+              "$ref": "#/components/schemas/FourAgentForkPreview"
+            },
+            "title": "Decision Forks",
+            "type": "array"
+          },
+          "executive_summary": {
+            "default": "",
+            "title": "Executive Summary",
+            "type": "string"
+          },
+          "goal_spec_hash": {
+            "default": "",
+            "title": "Goal Spec Hash",
+            "type": "string"
+          },
+          "goal_summary": {
+            "title": "Goal Summary",
+            "type": "string"
+          },
+          "handoff_blocked_reason": {
+            "default": "",
+            "title": "Handoff Blocked Reason",
+            "type": "string"
+          },
+          "observable_surfaces": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Observable Surfaces",
+            "type": "array"
+          },
+          "out_of_scope": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Out Of Scope",
+            "type": "array"
+          },
+          "resolved_conflict_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Resolved Conflict Count",
+            "type": "integer"
+          },
+          "resolved_conflict_summaries": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Resolved Conflict Summaries",
+            "type": "array"
+          },
+          "round_index": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "spec_version": {
+            "default": 1,
+            "minimum": 1.0,
+            "title": "Spec Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "goal_summary"
+        ],
+        "title": "FourAgentSpecPreview",
         "type": "object"
       },
       "GlobalInvariant": {
@@ -7261,6 +7559,29 @@
               }
             ],
             "title": "Approve Gate"
+          },
+          "fork_rulings": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Fork Rulings",
+            "type": "object"
+          },
+          "post_approve_action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "handoff_hermes",
+                  "promote_design",
+                  "revise_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Post Approve Action"
           },
           "profile_rule_text": {
             "anyOf": [
@@ -10912,6 +11233,16 @@
             },
             "title": "Dispatched Run Ids",
             "type": "array"
+          },
+          "four_agent_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FourAgentProgressSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "hermes_thread_id": {
             "anyOf": [

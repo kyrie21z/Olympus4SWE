@@ -44,11 +44,14 @@ export function parseRoute(input: URL | Location): AppRoute {
     if (segments.length >= 2 && segments[1]) {
       const runId = decodeSegment(segments[1]);
       const pathView = segments[2] ? decodeSegment(segments[2]) : "";
+      const tabParam = url.searchParams.get("tab")?.trim().toLowerCase() ?? "";
       const view: View = isView(hashView)
         ? hashView
         : isView(pathView)
           ? pathView
-          : "topology";
+          : tabParam === "spec"
+            ? "design"
+            : "topology";
       return {
         kind: "run",
         runId,

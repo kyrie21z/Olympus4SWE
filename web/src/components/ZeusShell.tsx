@@ -4082,6 +4082,21 @@ export function ZeusShell({
                           const del = item.data;
                           const tone = delegationTone(del.status);
                           const primaryRunId = del.dispatched_run_ids?.[0] ?? null;
+                          const progress = del.four_agent_progress ?? null;
+                          const progressPhaseLabel = progress
+                            ? progress.active_phase === "decompose"
+                              ? t("队长拆解")
+                              : progress.active_phase === "investigate"
+                                ? t("三专长并行")
+                                : progress.active_phase === "debate"
+                                  ? t("同伴互审辩论")
+                                  : progress.active_phase === "synthesize"
+                                    ? t("队长提炼分歧")
+                                    : t("待拍板定稿")
+                            : "";
+                          const completedRoleCount = progress?.roles_completed?.length ?? 0;
+                          const runningRoleCount = progress?.roles_running?.length ?? 0;
+                          const pendingDecisionCount = progress?.pending_decision_count ?? 0;
                           return (
                             <div
                               key={del.delegation_id}
@@ -4124,6 +4139,36 @@ export function ZeusShell({
                                 <div className="truncate text-xs text-muted-foreground">
                                   {del.summary || del.objective}
                                 </div>
+                                {progress && (
+                                  <div
+                                    className="zeus-four-agent-progress mt-0.5 flex flex-wrap items-center gap-2 rounded-md border border-border/75 bg-secondary/40 px-2 py-1 text-2xs text-foreground"
+                                    data-four-agent-progress="true"
+                                    data-phase={progress.active_phase}
+                                    data-run-id={progress.run_id}
+                                  >
+                                    <span className="font-medium text-foreground">
+                                      {t("四角色对齐")} · {progressPhaseLabel}
+                                    </span>
+                                    <span className="font-mono text-muted-foreground tabular-nums">
+                                      {t("{completed}/4 完成", { completed: completedRoleCount })}
+                                      {runningRoleCount > 0
+                                        ? ` · ${t("{running} 进行中", { running: runningRoleCount })}`
+                                        : ""}
+                                    </span>
+                                    {pendingDecisionCount > 0 && (
+                                      <UiBadge variant="warning" size="sm" className="tabular-nums">
+                                        {t("{count} 项待拍板", { count: pendingDecisionCount })}
+                                      </UiBadge>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="zeus-four-agent-debate-link ml-auto inline-flex cursor-pointer items-center gap-0.5 font-medium text-primary hover:underline"
+                                      onClick={() => handleNavigateRun(progress.run_id, "design")}
+                                    >
+                                      <span>{t("查看辩论 →")}</span>
+                                    </button>
+                                  </div>
+                                )}
                               </div>
 
                               {primaryRunId && (

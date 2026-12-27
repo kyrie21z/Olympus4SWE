@@ -8,7 +8,6 @@ import os
 import re
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -1549,6 +1548,41 @@ class AlignStage:
         )
         return (self.driver_registry or DriverRegistry()).with_factories(factories).resolve(spec)
 
+    def _recover_aligning_to_awaiting_human(
+        self,
+        run_id: str,
+        *,
+        error: str,
+        recovered_from: str,
+    ) -> None:
+        """CAS-recover ALIGNING -> AWAITING_HUMAN across transient revision bumps.
+
+        When ``_run_parallel_with_deadline`` aborts via ``shutdown(wait=False)``,
+        in-flight specialist threads may still append events and bump
+        ``state_revision`` while status remains ``ALIGNING``. Retrying boundedly
+        while status is still ``ALIGNING`` preserves CAS safety for external
+        transitions (e.g. CANCELLED/PAUSED) without stranding the run.
+        """
+        for _ in range(5):
+            cur = self.store.get_run(run_id)
+            if cur["status"] != RunStatus.ALIGNING:
+                return
+            try:
+                self.store.set_run_status(
+                    run_id,
+                    RunStatus.AWAITING_HUMAN,
+                    expected_revision=int(cur["state_revision"]),
+                    actor="align:captain",
+                    stage="align",
+                    detail={
+                        "error": error[:240],
+                        "recovered_from": recovered_from,
+                    },
+                )
+                return
+            except ConcurrencyConflictError:
+                continue
+
     def run_four_agent_deliberation(
         self,
         *,
@@ -1605,20 +1639,11 @@ class AlignStage:
             return final_spec
         except Exception as exc:
             if not isinstance(exc, ConcurrencyConflictError):
-                with suppress(ConcurrencyConflictError):
-                    cur = self.store.get_run(run_id)
-                    if cur["status"] == RunStatus.ALIGNING:
-                        self.store.set_run_status(
-                            run_id,
-                            RunStatus.AWAITING_HUMAN,
-                            expected_revision=int(cur["state_revision"]),
-                            actor="align:captain",
-                            stage="align",
-                            detail={
-                                "error": str(exc)[:240],
-                                "recovered_from": "four_agent_round_failed",
-                            },
-                        )
+                self._recover_aligning_to_awaiting_human(
+                    run_id,
+                    error=str(exc),
+                    recovered_from="four_agent_round_failed",
+                )
             raise
 
     def apply_four_agent_ruling(
@@ -1683,20 +1708,11 @@ class AlignStage:
             return final_spec
         except Exception as exc:
             if not isinstance(exc, ConcurrencyConflictError):
-                with suppress(ConcurrencyConflictError):
-                    cur = self.store.get_run(run_id)
-                    if cur["status"] == RunStatus.ALIGNING:
-                        self.store.set_run_status(
-                            run_id,
-                            RunStatus.AWAITING_HUMAN,
-                            expected_revision=int(cur["state_revision"]),
-                            actor="align:captain",
-                            stage="align",
-                            detail={
-                                "error": str(exc)[:240],
-                                "recovered_from": "four_agent_ruling_failed",
-                            },
-                        )
+                self._recover_aligning_to_awaiting_human(
+                    run_id,
+                    error=str(exc),
+                    recovered_from="four_agent_ruling_failed",
+                )
             raise
 
     def handle_four_agent_ask_and_repair(

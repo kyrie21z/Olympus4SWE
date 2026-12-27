@@ -16,6 +16,7 @@ Implements the ``hillclimb_loop`` composite deterministic primitive:
 
 from __future__ import annotations
 
+import errno
 import functools
 import hashlib
 import json
@@ -83,6 +84,7 @@ from olympus.tools.aci import (
 )
 
 _MAX_EXCERPT_CHARS = 2400
+_MAX_FROZEN_HARNESS_BYTES = 10 * 1024 * 1024
 _VERIFY_REGRESSION_TOLERANCE_REL = 0.15
 _MIN_MEANINGFUL_IMPROVEMENT_REL = 0.015
 _TRIVIAL_NOOP_CMD_RE = re.compile(
@@ -1249,12 +1251,76 @@ def _git_revert_to_commit(cwd: Path, commit_sha: str) -> None:
         raise RuntimeError(f"git clean -fdx failed: {clean_proc.stderr.strip()}")
 
 
-def _sha256_file_checked(workspace_root: Path, rel: str) -> str:
+def _git_commit_frozen_harness_baseline(
+    cwd: Path,
+    materialized_paths: Sequence[str],
+) -> str | None:
+    """Commit materialized host frozen harness files as the worktree baseline commit."""
+    if not materialized_paths:
+        return None
+    add_proc = _run_git(cwd, "-c", "core.fileMode=true", "add", "-f", "--", *materialized_paths)
+    if add_proc.returncode != 0:
+        raise RuntimeError(
+            f"git add -f for frozen harness failed: {add_proc.stderr.strip()}"
+        )
+    diff_proc = _run_git(cwd, "diff", "--cached", "--quiet", "--", *materialized_paths)
+    if diff_proc.returncode == 0:
+        return None
+    if diff_proc.returncode != 1:
+        raise RuntimeError(
+            f"git diff --cached for frozen harness failed: {diff_proc.stderr.strip()}"
+        )
+    commit_proc = _run_git(
+        cwd,
+        *_GIT_COMMIT_ENV_ARGS,
+        "commit",
+        "--no-gpg-sign",
+        "--no-verify",
+        "-m",
+        "hillclimb(baseline): materialize host frozen harness",
+        "--",
+        *materialized_paths,
+    )
+    if commit_proc.returncode != 0:
+        raise RuntimeError(
+            "git commit for frozen harness baseline failed: "
+            f"{(commit_proc.stderr or commit_proc.stdout).strip()}"
+        )
+    return _git_head_sha(cwd)
+
+
+def _validate_frozen_rel_path(rel: str) -> Path:
+    """Validate that ``rel`` is a safe repo-relative path that does not touch ``.git``."""
+    if not rel or "\x00" in rel:
+        raise ValueError(f"Unsafe frozen harness path: {rel!r}")
+    normalized = rel.replace("\\", "/")
+    raw_parts = normalized.split("/")
+    rel_path = Path(rel)
+    if (
+        rel_path.is_absolute()
+        or normalized.startswith("/")
+        or (len(normalized) >= 2 and normalized[1] == ":")
+        or not rel_path.parts
+        or ".." in rel_path.parts
+        or ".." in raw_parts
+    ):
+        raise ValueError(f"Unsafe frozen harness path: {rel!r}")
+    if any(part == ".git" for part in rel_path.parts) or any(
+        part == ".git" for part in raw_parts
+    ):
+        raise ValueError(f"Frozen harness path must not target .git: {rel!r}")
+    return rel_path
+
+
+def _sha256_file_checked(
+    workspace_root: Path,
+    rel: str,
+    *,
+    max_bytes: int = _MAX_FROZEN_HARNESS_BYTES,
+) -> str:
     """Compute SHA-256 of a regular non-symlink file strictly inside ``workspace_root``."""
     ws_resolved = workspace_root.resolve()
-    rel_path = Path(rel)
-    if rel_path.is_absolute() or ".." in rel_path.parts:
-        raise ValueError(f"Unsafe frozen harness path: {rel!r}")
+    rel_path = _validate_frozen_rel_path(rel)
     candidate = workspace_root / rel_path
     # Reject symlinked ancestors or symlinked target files to prevent indirection tampering.
     cur = workspace_root
@@ -1275,14 +1341,218 @@ def _sha256_file_checked(workspace_root: Path, rel: str) -> str:
             f"Frozen harness path must not have hardlink aliases (st_nlink={info.st_nlink}): "
             f"{rel!r}"
         )
+    if info.st_size > max_bytes:
+        raise ValueError(
+            f"Frozen harness file exceeds size limit ({info.st_size} > {max_bytes} bytes): "
+            f"{rel!r}"
+        )
     resolved = candidate.resolve()
     if resolved == ws_resolved or not resolved.is_relative_to(ws_resolved):
         raise ValueError(f"Frozen harness path escapes workspace root: {rel!r}")
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(candidate, open_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(
+                f"Frozen harness path must not traverse or be a symlink: {rel!r}"
+            ) from exc
+        raise
     digest = hashlib.sha256()
-    with candidate.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
+    total_read = 0
+    try:
+        finfo = os.fstat(fd)
+        if not stat.S_ISREG(finfo.st_mode):
+            raise FileNotFoundError(f"Frozen harness path missing or not a regular file: {rel!r}")
+        if finfo.st_nlink > 1:
+            raise ValueError(
+                f"Frozen harness path must not have hardlink aliases "
+                f"(st_nlink={finfo.st_nlink}): {rel!r}"
+            )
+        if finfo.st_size > max_bytes:
+            raise ValueError(
+                f"Frozen harness file exceeds size limit "
+                f"({finfo.st_size} > {max_bytes} bytes): {rel!r}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            for chunk in iter(lambda: fh.read(65536), b""):
+                total_read += len(chunk)
+                if total_read > max_bytes:
+                    raise ValueError(
+                        f"Frozen harness file exceeds size limit (>{max_bytes} bytes): {rel!r}"
+                    )
+                digest.update(chunk)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return digest.hexdigest()
+
+
+def _materialize_host_frozen_paths(
+    *,
+    host_root: Path,
+    sandbox_root: Path,
+    frozen_paths: Sequence[str],
+    max_bytes: int = _MAX_FROZEN_HARNESS_BYTES,
+) -> list[str]:
+    """Copy untracked or dirty host ``frozen_paths`` into ``sandbox_root`` safely.
+
+    Validates every declared path against traversal, ``.git``, symlinks, hardlink aliases,
+    non-regular files, root escape, and size limits before copying bytes and executable bit
+    atomically into ``sandbox_root``. Returns repo-relative POSIX paths that were materialized.
+    """
+    host_resolved = host_root.resolve()
+    sandbox_resolved = sandbox_root.resolve()
+    write_plan: list[tuple[Path, Path, bytes, int, str]] = []
+    seen_materialized: set[str] = set()
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+
+    # Phase 1: validate every declared path and read host bytes before writing to sandbox_root.
+    for rel in frozen_paths:
+        rel_path = _validate_frozen_rel_path(rel)
+        # Reject symlinked ancestors or target on host_root before reading.
+        cur_host = host_root
+        for part in rel_path.parts:
+            cur_host = cur_host / part
+            if cur_host.is_symlink():
+                raise ValueError(
+                    f"Frozen harness path must not traverse or be a symlink: {rel!r}"
+                )
+        host_candidate = host_root / rel_path
+        try:
+            host_info = os.lstat(host_candidate)
+        except FileNotFoundError:
+            # Missing on host_root; snapshot_frozen_harness validates sandbox_root next
+            # (and fails closed if missing in the worktree too).
+            continue
+        if not stat.S_ISREG(host_info.st_mode):
+            raise FileNotFoundError(
+                f"Frozen harness path missing or not a regular file: {rel!r}"
+            )
+        if host_info.st_nlink > 1:
+            raise ValueError(
+                f"Frozen harness path must not have hardlink aliases "
+                f"(st_nlink={host_info.st_nlink}): {rel!r}"
+            )
+        if host_info.st_size > max_bytes:
+            raise ValueError(
+                f"Frozen harness file exceeds size limit "
+                f"({host_info.st_size} > {max_bytes} bytes): {rel!r}"
+            )
+        host_candidate_resolved = host_candidate.resolve()
+        if (
+            host_candidate_resolved == host_resolved
+            or not host_candidate_resolved.is_relative_to(host_resolved)
+        ):
+            raise ValueError(f"Frozen harness path escapes workspace root: {rel!r}")
+
+        try:
+            fd = os.open(host_candidate, open_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(
+                    f"Frozen harness path must not traverse or be a symlink: {rel!r}"
+                ) from exc
+            raise
+        try:
+            finfo = os.fstat(fd)
+            if not stat.S_ISREG(finfo.st_mode):
+                raise FileNotFoundError(
+                    f"Frozen harness path missing or not a regular file: {rel!r}"
+                )
+            if finfo.st_nlink > 1:
+                raise ValueError(
+                    f"Frozen harness path must not have hardlink aliases "
+                    f"(st_nlink={finfo.st_nlink}): {rel!r}"
+                )
+            if finfo.st_size > max_bytes:
+                raise ValueError(
+                    f"Frozen harness file exceeds size limit "
+                    f"({finfo.st_size} > {max_bytes} bytes): {rel!r}"
+                )
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                host_bytes = fh.read(max_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(host_bytes) > max_bytes:
+            raise ValueError(
+                f"Frozen harness file exceeds size limit (>{max_bytes} bytes): {rel!r}"
+            )
+        host_is_exec = bool(finfo.st_mode & 0o111)
+
+        # Validate sandbox ancestors before checking or writing the destination file.
+        cur_sb = sandbox_root
+        for part in rel_path.parts[:-1]:
+            cur_sb = cur_sb / part
+            if cur_sb.is_symlink():
+                raise ValueError(
+                    f"Frozen harness path must not traverse or be a symlink: {rel!r}"
+                )
+            if cur_sb.exists() and not cur_sb.is_dir():
+                raise ValueError(
+                    f"Frozen harness ancestor is not a directory in sandbox: {rel!r}"
+                )
+        sandbox_candidate = sandbox_root / rel_path
+        sb_parent_resolved = sandbox_candidate.parent.resolve(strict=False)
+        if (
+            sb_parent_resolved != sandbox_resolved
+            and not sb_parent_resolved.is_relative_to(sandbox_resolved)
+        ):
+            raise ValueError(f"Frozen harness path escapes workspace root: {rel!r}")
+
+        needs_materialize = True
+        try:
+            sb_info = os.lstat(sandbox_candidate)
+        except FileNotFoundError:
+            sb_info = None
+
+        if sb_info is not None:
+            if stat.S_ISDIR(sb_info.st_mode):
+                raise FileNotFoundError(
+                    f"Frozen harness path missing or not a regular file: {rel!r}"
+                )
+            if stat.S_ISREG(sb_info.st_mode):
+                sb_is_exec = bool(sb_info.st_mode & 0o111)
+                if sb_info.st_size == len(host_bytes) and sb_is_exec == host_is_exec:
+                    try:
+                        sb_fd = os.open(sandbox_candidate, open_flags)
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            sb_fd = -1
+                        else:
+                            raise
+                    if sb_fd >= 0:
+                        with os.fdopen(sb_fd, "rb") as sb_fh:
+                            if sb_fh.read(max_bytes + 1) == host_bytes:
+                                needs_materialize = False
+
+        if needs_materialize:
+            posix_rel = rel_path.as_posix()
+            if posix_rel not in seen_materialized:
+                seen_materialized.add(posix_rel)
+                target_mode = 0o755 if host_is_exec else 0o644
+                write_plan.append(
+                    (rel_path, sandbox_candidate, host_bytes, target_mode, posix_rel)
+                )
+
+    # Phase 2: materialize all validated entries atomically into sandbox_root.
+    materialized: list[str] = []
+    for rel_path, sandbox_candidate, host_bytes, target_mode, posix_rel in write_plan:
+        cur_dir = sandbox_root
+        for part in rel_path.parts[:-1]:
+            cur_dir = cur_dir / part
+            if cur_dir.is_symlink():
+                raise ValueError(
+                    f"Frozen harness path must not traverse or be a symlink: {posix_rel!r}"
+                )
+            cur_dir.mkdir(exist_ok=True)
+        _atomic_replace_bytes(sandbox_candidate, host_bytes, target_mode)
+        materialized.append(posix_rel)
+
+    return materialized
 
 
 def snapshot_frozen_harness(
@@ -2725,12 +2995,27 @@ class HillclimbStage:
                     route="blocked",
                     pause_kind="blocked",
                 )
-            # 1. Freeze harness SHA-256 fingerprints BEFORE iteration 1.
+            # 1. Materialize untracked/dirty host frozen harness files into the isolated worktree
+            # and freeze SHA-256 fingerprints BEFORE iteration 1.
             try:
+                materialized_frozen = _materialize_host_frozen_paths(
+                    host_root=self.workspace_root,
+                    sandbox_root=handle.workspace_path,
+                    frozen_paths=cfg.frozen_harness_paths,
+                )
+                if materialized_frozen:
+                    new_base_commit = _git_commit_frozen_harness_baseline(
+                        handle.workspace_path,
+                        materialized_frozen,
+                    )
+                    if new_base_commit is not None:
+                        handle = replace(handle, base_commit=new_base_commit)
+                        baseline = snapshot_sandbox_state(handle)
+                        save_sandbox_baseline(handle, baseline)
                 frozen_hashes = snapshot_frozen_harness(
                     handle.workspace_path, cfg.frozen_harness_paths
                 )
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, RuntimeError) as exc:
                 raise HillclimbPause(
                     node_name,
                     f"Failed to freeze harness before iteration 1: {exc}",

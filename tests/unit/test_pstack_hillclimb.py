@@ -3584,3 +3584,361 @@ def test_hillclimb_rejects_sandbox_symlink_to_sys_executable_and_node_flags(
             cmd, host_root=host_repo, sandbox_root=sandbox_wt
         )
         assert argv is None and parse_err is not None, f"Should have rejected: {cmd}"
+
+
+def test_untracked_host_frozen_paths_materialize_survive_revert_and_promote_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Issue #577: untracked/gitignored host frozen_paths materialize, survive revert,
+    stay hash-verified, and are never overwritten or promoted back to host_root."""
+    repo = tmp_path / "repo_untracked_frozen"
+    _init_opt_repo(repo)
+    (repo / ".gitignore").write_text("benchmarks/local_bench.py\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore local bench")
+    orig_host_head = _git(repo, "rev-parse", "HEAD")
+
+    # Create untracked benchmark files (including nested, executable, and gitignored) on host_root.
+    bench_dir = repo / "benchmarks"
+    bench_dir.mkdir()
+    bench_file = bench_dir / "markdown_bench.py"
+    bench_bytes = (
+        b"import os, pathlib, sys\n"
+        b"sys.path.insert(0, os.getcwd())\n"
+        b"import solver\n"
+        b"helper = pathlib.Path('benchmarks/helper.sh')\n"
+        b"assert helper.is_file() and os.access(helper, os.X_OK)\n"
+        b"assert pathlib.Path('benchmarks/local_bench.py').is_file()\n"
+        b"assert solver.has_duplicate([1, 2, 3, 2]) is True\n"
+        b"print(f'SCORE={solver.score_value()}')\n"
+    )
+    bench_file.write_bytes(bench_bytes)
+
+    helper_file = bench_dir / "helper.sh"
+    helper_bytes = b"#!/bin/sh\necho helper-ok\n"
+    helper_file.write_bytes(helper_bytes)
+    helper_file.chmod(0o755)
+
+    ignored_file = bench_dir / "local_bench.py"
+    ignored_bytes = b"MARKER = 'gitignored-frozen'\n"
+    ignored_file.write_bytes(ignored_bytes)
+
+    orig_bench_ino = bench_file.stat().st_ino
+    orig_helper_ino = helper_file.stat().st_ino
+    orig_ignored_ino = ignored_file.stat().st_ino
+    orig_bench_hash = _sha256(bench_file)
+    orig_helper_hash = _sha256(helper_file)
+    orig_ignored_hash = _sha256(ignored_file)
+
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Untracked host frozen harness",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    cfg = HillclimbConfig(
+        frozen_harness_paths=[
+            "benchmarks/markdown_bench.py",
+            "benchmarks/helper.sh",
+            "benchmarks/local_bench.py",
+        ],
+        metric_command=f"{sys.executable} benchmarks/markdown_bench.py",
+        metric_regex=r"SCORE=([0-9]+(?:\.[0-9]+)?)",
+        direction="minimize",
+        target_value=25.0,
+        max_iterations=4,
+        plateau_patience=4,
+        write_scope=["solver.py"],
+    )
+
+    seen_iters: list[int] = []
+
+    def _worker(req: DriverTurnRequest) -> str:
+        it = int(req.actor.rsplit("_", 1)[-1])
+        seen_iters.append(it)
+        sb_bench = req.workspace_path / "benchmarks" / "markdown_bench.py"
+        sb_helper = req.workspace_path / "benchmarks" / "helper.sh"
+        sb_ignored = req.workspace_path / "benchmarks" / "local_bench.py"
+        assert sb_bench.read_bytes() == bench_bytes
+        assert sb_helper.read_bytes() == helper_bytes
+        assert bool(stat.S_IMODE(sb_helper.stat().st_mode) & 0o111)
+        assert sb_ignored.read_bytes() == ignored_bytes
+
+        if it == 1:
+            # Regression + untracked junk to trigger git reset --hard + git clean -fdx.
+            (req.workspace_path / "benchmarks" / "ephemeral.tmp").write_text(
+                "junk\n", encoding="utf-8"
+            )
+            (req.workspace_path / "solver.py").write_text(
+                "def score_value() -> int:\n    return 150\n"
+                "def has_duplicate(nums: list[int]) -> bool:\n"
+                "    return len(set(nums)) < len(nums)\n",
+                encoding="utf-8",
+            )
+            return "HYPOTHESIS: Regressing edit that must revert without deleting frozen files"
+        if it == 2:
+            # Ephemeral junk from iter 1 is gone and frozen files survived -> test tamper restore.
+            assert not (req.workspace_path / "benchmarks" / "ephemeral.tmp").exists()
+            sb_bench.write_text("print('SCORE=1')\n", encoding="utf-8")
+            return "HYPOTHESIS: Attempt to tamper with materialized frozen harness"
+        # Iter 3: frozen harness must be restored after tamper revert -> apply winning edit.
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 25\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Optimize score_value to 25"
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Minimize score using untracked benchmark",
+        config=cfg,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        apply_to_workspace=True,
+    )
+
+    assert seen_iters == [1, 2, 3]
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.baseline_metric == 100.0
+    assert report.best_metric == 25.0
+    assert report.stopped_reason == "target_reached"
+    assert [row.decision for row in report.rows] == ["revert", "rejected_tamper", "keep"]
+    assert res["hillclimb_frozen_hashes"] == {
+        "benchmarks/markdown_bench.py": orig_bench_hash,
+        "benchmarks/helper.sh": orig_helper_hash,
+        "benchmarks/local_bench.py": orig_ignored_hash,
+    }
+    assert res["applied_paths"] == ["solver.py"]
+    assert "return 25" in (repo / "solver.py").read_text(encoding="utf-8")
+
+    # Host frozen files must remain untouched (exact bytes, mode, inode) and untracked.
+    assert bench_file.read_bytes() == bench_bytes
+    assert bench_file.stat().st_ino == orig_bench_ino
+    assert helper_file.read_bytes() == helper_bytes
+    assert helper_file.stat().st_ino == orig_helper_ino
+    assert bool(stat.S_IMODE(helper_file.stat().st_mode) & 0o111)
+    assert ignored_file.read_bytes() == ignored_bytes
+    assert ignored_file.stat().st_ino == orig_ignored_ino
+    assert _git(repo, "rev-parse", "HEAD") == orig_host_head
+    status_lines = _git(repo, "status", "--porcelain", "--untracked-files=all").splitlines()
+    assert "?? benchmarks/markdown_bench.py" in status_lines
+    assert "?? benchmarks/helper.sh" in status_lines
+
+
+def test_dirty_tracked_host_frozen_path_uses_host_version_survives_revert_and_preserves_host(
+    tmp_path: Path,
+) -> None:
+    """Issue #577: dirty uncommitted edits to a tracked frozen_path on host_root are
+    materialized into the worktree, survive revert, and stay untouched on promotion."""
+    repo = tmp_path / "repo_dirty_frozen"
+    _init_opt_repo(repo)
+    orig_host_head = _git(repo, "rev-parse", "HEAD")
+
+    # Modify tracked bench.py on host_root WITHOUT committing (doubles score -> baseline 200).
+    dirty_bench = repo / "bench.py"
+    dirty_bytes = (
+        b"import solver\n"
+        b"assert solver.has_duplicate([1, 2, 3, 2]) is True\n"
+        b"print(f'SCORE={solver.score_value() * 2}')\n"
+    )
+    dirty_bench.write_bytes(dirty_bytes)
+    dirty_ino = dirty_bench.stat().st_ino
+    dirty_hash = _sha256(dirty_bench)
+
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Dirty tracked host frozen harness",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    cfg = _base_config(
+        direction="minimize",
+        target_value=40.0,
+        max_iterations=3,
+        plateau_patience=3,
+    )
+
+    def _worker(req: DriverTurnRequest) -> str:
+        it = int(req.actor.rsplit("_", 1)[-1])
+        assert (req.workspace_path / "bench.py").read_bytes() == dirty_bytes
+        if it == 1:
+            (req.workspace_path / "solver.py").write_text(
+                "def score_value() -> int:\n    return 120\n"
+                "def has_duplicate(nums: list[int]) -> bool:\n"
+                "    return len(set(nums)) < len(nums)\n",
+                encoding="utf-8",
+            )
+            return "HYPOTHESIS: Regress to 240 to exercise revert"
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 20\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Optimize to 20 (40 under dirty host harness)"
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Minimize score under dirty tracked harness",
+        config=cfg,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        apply_to_workspace=True,
+    )
+
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.baseline_metric == 200.0
+    assert report.best_metric == 40.0
+    assert report.stopped_reason == "target_reached"
+    assert [row.decision for row in report.rows] == ["revert", "keep"]
+    assert res["hillclimb_frozen_hashes"] == {"bench.py": dirty_hash}
+    assert res["applied_paths"] == ["solver.py"]
+    assert "return 20" in (repo / "solver.py").read_text(encoding="utf-8")
+    assert dirty_bench.read_bytes() == dirty_bytes
+    assert dirty_bench.stat().st_ino == dirty_ino
+    assert _git(repo, "rev-parse", "HEAD") == orig_host_head
+
+
+def test_materialize_and_freeze_rejects_unsafe_frozen_paths_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Issue #577: symlinks, traversal, .git paths, non-regular files, hardlinks, and
+    oversized files are strictly rejected (fail closed)."""
+    repo = tmp_path / "repo_unsafe_frozen"
+    _init_opt_repo(repo)
+    sandbox = tmp_path / "sandbox_unsafe_frozen"
+    sandbox.mkdir()
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.py"
+    outside_file.write_text("print('SCORE=1')\n", encoding="utf-8")
+
+    # 1. Traversal, absolute, and .git paths rejected before any filesystem copy.
+    for unsafe_rel in (
+        "../outside_dir/secret.py",
+        "benchmarks/../../outside_dir/secret.py",
+        r"..\outside_dir\secret.py",
+        str(outside_file),
+        "/etc/passwd",
+        ".git/config",
+        ".git/HEAD",
+        "sub/.git/config",
+        "",
+        ".",
+    ):
+        with pytest.raises(ValueError):
+            hillclimb_mod._materialize_host_frozen_paths(
+                host_root=repo,
+                sandbox_root=sandbox,
+                frozen_paths=[unsafe_rel],
+            )
+        with pytest.raises(ValueError):
+            snapshot_frozen_harness(repo, [unsafe_rel])
+
+    # 2. Symlink leaf, symlink ancestor directory, and broken symlink rejected.
+    bench_dir = repo / "benchmarks"
+    bench_dir.mkdir()
+    leaf_link = bench_dir / "leaf_link.py"
+    leaf_link.symlink_to(outside_file)
+    dir_link = bench_dir / "dir_link"
+    dir_link.symlink_to(outside_dir)
+    broken_link = bench_dir / "broken.py"
+    broken_link.symlink_to(tmp_path / "does_not_exist.py")
+
+    for link_rel in (
+        "benchmarks/leaf_link.py",
+        "benchmarks/dir_link/secret.py",
+        "benchmarks/broken.py",
+    ):
+        with pytest.raises(ValueError, match="symlink"):
+            hillclimb_mod._materialize_host_frozen_paths(
+                host_root=repo,
+                sandbox_root=sandbox,
+                frozen_paths=[link_rel],
+            )
+        assert not (sandbox / link_rel).exists()
+
+    # 3. Non-regular file (directory) rejected.
+    with pytest.raises(FileNotFoundError, match="not a regular file"):
+        hillclimb_mod._materialize_host_frozen_paths(
+            host_root=repo,
+            sandbox_root=sandbox,
+            frozen_paths=["benchmarks"],
+        )
+
+    # 4. Hardlink alias on host rejected.
+    hl_orig = bench_dir / "hl_orig.py"
+    hl_orig.write_text("print('SCORE=10')\n", encoding="utf-8")
+    hl_alias = bench_dir / "hl_alias.py"
+    os.link(hl_orig, hl_alias)
+    with pytest.raises(ValueError, match="hardlink"):
+        hillclimb_mod._materialize_host_frozen_paths(
+            host_root=repo,
+            sandbox_root=sandbox,
+            frozen_paths=["benchmarks/hl_orig.py"],
+        )
+    hl_alias.unlink()
+
+    # 5. Oversized file rejected against max_bytes cap; mixed valid+invalid batch writes nothing.
+    valid_untracked = bench_dir / "valid_untracked.py"
+    valid_untracked.write_text("print('SCORE=50')\n", encoding="utf-8")
+    big_file = bench_dir / "oversized.py"
+    big_file.write_bytes(b"x" * 2048)
+    with pytest.raises(ValueError, match="size limit"):
+        hillclimb_mod._materialize_host_frozen_paths(
+            host_root=repo,
+            sandbox_root=sandbox,
+            frozen_paths=["benchmarks/valid_untracked.py", "benchmarks/oversized.py"],
+            max_bytes=1024,
+        )
+    assert not (sandbox / "benchmarks" / "valid_untracked.py").exists()
+
+    # 6. End-to-end hillclimb_loop fails closed with HillclimbPause for symlink and .git paths.
+    store = RunStore(tmp_path / "olympus_unsafe.sqlite")
+    for label, bad_path, expected_match in (
+        ("symlink", "benchmarks/leaf_link.py", "symlink"),
+        ("git_meta", ".git/config", r"\.git"),
+    ):
+        run_id = store.create_run(
+            title=f"Reject {label}",
+            mode=RunMode.EXECUTION,
+            workflow_name="pstack_hillclimb",
+            workspace_root=repo,
+        )
+        bad_cfg = HillclimbConfig(
+            frozen_harness_paths=[bad_path],
+            metric_command=f"{sys.executable} bench.py",
+            metric_regex=r"SCORE=([0-9]+(?:\.[0-9]+)?)",
+            direction="minimize",
+            max_iterations=1,
+            plateau_patience=1,
+            write_scope=["solver.py"],
+        )
+        with pytest.raises(HillclimbPause, match=expected_match):
+            hillclimb_loop(
+                store=store,
+                workspace_root=repo,
+                provider=_mock_provider([]),
+                run_id=run_id,
+                raw_input="Should fail closed",
+                config=bad_cfg,
+                artifacts_root=tmp_path / f"artifacts_{label}",
+                sandbox_root=tmp_path / f"sandboxes_{label}",
+                execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+                driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _r: "")}),
+            )

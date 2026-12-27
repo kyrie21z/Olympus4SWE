@@ -538,7 +538,8 @@ export function ZeusShell({
   const [isComposing, setIsComposing] = useState(false);
   const [slashDismissedQuery, setSlashDismissedQuery] = useState<string | null>(null);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
-  const hydratedDraftKeyRef = useRef<string>(initialDraftKey);
+  const [hydratedDraftKey, setHydratedDraftKey] = useState<string>(initialDraftKey);
+  const currentDraftKeyRef = useRef<string>(initialDraftKey);
   const draftRef = useRef<string>(initialStoredDraft.text);
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -604,6 +605,7 @@ export function ZeusShell({
   const isFocusedHistorical = Boolean(threadId && headThreadId && threadId !== headThreadId);
   const targetThreadId = threadId ?? headThreadId;
   const draftStorageKey = resolveDraftStorageKey(targetThreadId);
+  currentDraftKeyRef.current = draftStorageKey;
 
   useEffect(() => {
     draftRef.current = draft;
@@ -615,15 +617,16 @@ export function ZeusShell({
 
   // Restore per-thread draft when switching threads (and migrate initial "__new__" input
   // when the homepage first resolves its head thread id without wiping user typing).
+  // Updating `hydratedDraftKey` via state batches with `setDraft` so the persistence effect
+  // skips the transition frame and never writes the previous thread's draft to the new key.
   useEffect(() => {
-    const prevKey = hydratedDraftKeyRef.current;
-    if (prevKey === draftStorageKey) return;
+    if (hydratedDraftKey === draftStorageKey) return;
 
     const restored = readComposerDraft(draftStorageKey);
     const hasCurrentInput =
       draftRef.current.length > 0 || pastedTextsRef.current.length > 0;
     const resolvingInitialHead =
-      prevKey === NEW_THREAD_DRAFT_KEY &&
+      hydratedDraftKey === NEW_THREAD_DRAFT_KEY &&
       draftStorageKey !== NEW_THREAD_DRAFT_KEY &&
       !threadId;
 
@@ -635,22 +638,22 @@ export function ZeusShell({
     ) {
       clearComposerDraft(NEW_THREAD_DRAFT_KEY);
       writeComposerDraft(draftStorageKey, draftRef.current, pastedTextsRef.current);
-      hydratedDraftKeyRef.current = draftStorageKey;
+      setHydratedDraftKey(draftStorageKey);
       return;
     }
 
-    hydratedDraftKeyRef.current = draftStorageKey;
+    setHydratedDraftKey(draftStorageKey);
     setDraft(restored.text);
     setPastedTexts(restored.pastedTexts);
     setSlashDismissedQuery(null);
     setSlashActiveIndex(0);
-  }, [draftStorageKey, threadId]);
+  }, [draftStorageKey, hydratedDraftKey, threadId]);
 
   // Persist current thread draft whenever it changes after hydration settles.
   useEffect(() => {
-    if (hydratedDraftKeyRef.current !== draftStorageKey) return;
+    if (hydratedDraftKey !== draftStorageKey) return;
     writeComposerDraft(draftStorageKey, draft, pastedTexts);
-  }, [draft, pastedTexts, draftStorageKey]);
+  }, [draft, pastedTexts, draftStorageKey, hydratedDraftKey]);
 
   useEffect(() => {
     return () => {
@@ -1346,25 +1349,39 @@ export function ZeusShell({
     setSlashActiveIndex(0);
   }, [slashQuery]);
 
-  const applySlashCommand = useCallback(
-    (entry: SlashCommandEntry) => {
-      const nextText = entry.localizedInsertTextKey
-        ? t(entry.localizedInsertTextKey)
-        : (entry.insertText ?? `${entry.command} `);
-      historyCursorRef.current = null;
+  function applySlashCommand(
+    entry: SlashCommandEntry,
+    mode: "execute" | "complete" = "execute",
+  ) {
+    if (
+      mode === "execute" &&
+      entry.kind === "command" &&
+      !entry.argsHintKey &&
+      readyComposerAttachments.length === 0 &&
+      pastedTextsRef.current.length === 0
+    ) {
       setSlashDismissedQuery(null);
       setSlashActiveIndex(0);
-      setDraft(nextText);
-      window.setTimeout(() => {
-        const el = composerRef.current;
-        if (!el) return;
-        el.focus();
-        const endPos = nextText.length;
-        el.setSelectionRange(endPos, endPos);
-      }, 0);
-    },
-    [t],
-  );
+      void submitMessage(entry.command);
+      return;
+    }
+
+    const nextText = entry.localizedInsertTextKey
+      ? t(entry.localizedInsertTextKey)
+      : (entry.insertText ?? `${entry.command} `);
+    const nextSlashQuery = matchSlashCommandQuery(nextText);
+    historyCursorRef.current = null;
+    setSlashDismissedQuery(nextSlashQuery);
+    setSlashActiveIndex(0);
+    setDraft(nextText);
+    window.setTimeout(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus();
+      const endPos = nextText.length;
+      el.setSelectionRange(endPos, endPos);
+    }, 0);
+  }
 
   const mentionMatch =
     slashSuggestions.length === 0 ? /(?:^|\s)@([A-Za-z0-9_-]*)$/.exec(draft) : null;
@@ -1736,16 +1753,26 @@ export function ZeusShell({
       attachment_id: att.attachment_id,
       name: att.name,
     }));
+    const originDraftKey = draftStorageKey;
     const currentPastedTexts = pastedTextsRef.current;
     const clearAllDraftState = (resolvedId?: string | null) => {
-      setDraft("");
-      setPastedTexts([]);
-      setPreviewPastedText(null);
-      setSlashDismissedQuery(null);
-      clearComposerDraft(draftStorageKey);
-      if (resolvedId) {
-        clearComposerDraft(resolveDraftStorageKey(resolvedId));
+      clearComposerDraft(originDraftKey);
+      const resolvedKey = resolvedId ? resolveDraftStorageKey(resolvedId) : null;
+      if (resolvedKey) {
+        clearComposerDraft(resolvedKey);
       }
+      const stillOnOrigin =
+        currentDraftKeyRef.current === originDraftKey ||
+        (originDraftKey === NEW_THREAD_DRAFT_KEY &&
+          Boolean(resolvedKey) &&
+          currentDraftKeyRef.current === resolvedKey);
+      if (stillOnOrigin) {
+        setDraft("");
+        setPastedTexts([]);
+        setPreviewPastedText(null);
+        setSlashDismissedQuery(null);
+      }
+      return stillOnOrigin;
     };
 
     if (attachmentRefs.length === 0 && currentPastedTexts.length === 0) {
@@ -1825,8 +1852,9 @@ export function ZeusShell({
           ...attachmentPayload,
           ...modelPayload,
         });
-        clearAllDraftState(sendTargetId);
-        clearComposerAttachments();
+        if (clearAllDraftState(sendTargetId)) {
+          clearComposerAttachments();
+        }
         if (steered.turn) {
           setTrackedTurn(steered.turn);
         }
@@ -1854,8 +1882,9 @@ export function ZeusShell({
           ...attachmentPayload,
           ...modelPayload,
         });
-        clearAllDraftState(sendTargetId);
-        clearComposerAttachments();
+        if (clearAllDraftState(sendTargetId)) {
+          clearComposerAttachments();
+        }
         setTrackedTurn(accepted.turn);
         await loadChapters(nextIds, sendTargetId);
         const refreshedHead = await getZeusThread(sendTargetId);
@@ -1872,8 +1901,9 @@ export function ZeusShell({
             ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
             ...(prefs.defaultModel ? { model: prefs.defaultModel } : {}),
           });
-          clearAllDraftState(conflictThreadId);
-          clearComposerAttachments();
+          if (clearAllDraftState(conflictThreadId)) {
+            clearComposerAttachments();
+          }
           if (fallback.turn) setTrackedTurn(fallback.turn);
           await loadChapters(visibleChapterIds, conflictThreadId);
           return;
@@ -1978,7 +2008,7 @@ export function ZeusShell({
                 onMouseEnter={() => setSlashActiveIndex(idx)}
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  applySlashCommand(entry);
+                  applySlashCommand(entry, "execute");
                 }}
                 className={cn(
                   "flex cursor-pointer items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
@@ -2296,7 +2326,10 @@ export function ZeusShell({
               !e.altKey
             ) {
               e.preventDefault();
-              applySlashCommand(slashSuggestions[safeSlashIndex]);
+              applySlashCommand(
+                slashSuggestions[safeSlashIndex],
+                e.key === "Tab" ? "complete" : "execute",
+              );
               return;
             }
             if (e.key === "Escape") {

@@ -2268,6 +2268,27 @@ def test_zeus_ux_polish_large_paste_slash_menu_and_unicode_strip(
         expect(composer).to_have_value("/recall ")
         expect(slash_menu).to_have_count(0)
 
+        # Argless command /settings via Tab must dismiss menu, then Enter executes navigation.
+        composer.fill("/set")
+        expect(slash_menu).to_be_visible(timeout=5_000)
+        composer.press("Tab")
+        expect(composer).to_have_value("/settings")
+        expect(slash_menu).to_have_count(0, timeout=5_000)
+        composer.press("Enter")
+        page.wait_for_url("**/settings", timeout=5_000)
+
+        # Return to Zeus and verify typing /runs + Enter executes directly without looping.
+        page.goto(f"{url}/")
+        expect(composer).to_be_visible(timeout=10_000)
+        composer.fill("/runs")
+        expect(slash_menu).to_be_visible(timeout=5_000)
+        composer.press("Enter")
+        page.wait_for_url("**/runs", timeout=5_000)
+
+        # Return to Zeus to continue remaining checks.
+        page.goto(f"{url}/")
+        expect(composer).to_be_visible(timeout=10_000)
+
         # Esc closes menu without changing input.
         composer.fill("/")
         expect(slash_menu).to_be_visible(timeout=5_000)
@@ -2366,6 +2387,165 @@ def test_zeus_ux_polish_large_paste_slash_menu_and_unicode_strip(
         assert "--- pasted-text.txt ---" in sent
         assert "HEADER_ONE" in sent and "TAIL_ONE" in sent
         assert len(sent) >= len(large_payload_1)
+
+        page.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_zeus_ux_polish_spa_thread_switch_no_draft_leak_and_inflight_send_isolation(
+    browser, tmp_path: Path
+) -> None:
+    """SPA thread switches never cross-write drafts, and in-flight sends keep target draft safe."""
+    expect = playwright.expect
+
+    send_started = threading.Event()
+    release_send = threading.Event()
+    hold_next_send = {"active": False}
+
+    def _factory(
+        *,
+        olympus_home: Path,
+        provider: Any = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        record_only: bool = False,
+        control_plane: bool = False,
+        **_: Any,
+    ) -> ZeusService:
+        mock_provider = MockLLMProvider(
+            [
+                LLMResponse(
+                    content="Done with thread A send.",
+                    usage=UsageStats(input_tokens=8, output_tokens=6),
+                )
+            ]
+        )
+        svc = ZeusService(
+            provider=mock_provider,
+            config=ZeusConfig(
+                olympus_home=olympus_home,
+                use_external_host_driver=False,
+            ),
+        )
+        orig_send = svc.send_message
+
+        def _wrapped_send(message: str, **kwargs: Any):
+            if hold_next_send["active"]:
+                send_started.set()
+                release_send.wait(timeout=10.0)
+            return orig_send(message, **kwargs)
+
+        svc.send_message = _wrapped_send  # type: ignore[method-assign]
+        return svc
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        gstore = GlobalStore(ctx["olympus_home"] / "global.db")
+        thread_a = gstore.get_or_create_zeus_thread(
+            thread_id="zt-spa-draft-a", title="SPA Draft Alpha"
+        )
+        thread_b = gstore.get_or_create_zeus_thread(
+            thread_id="zt-spa-draft-b", title="SPA Draft Beta"
+        )
+        gstore.append_zeus_message(
+            thread_id=thread_a.thread_id,
+            role="user",
+            content="Alpha seed message",
+        )
+        gstore.append_zeus_message(
+            thread_id=thread_b.thread_id,
+            role="user",
+            content="Beta seed message",
+        )
+        gstore.promote_zeus_thread_head(thread_a.thread_id)
+
+        page = browser.new_page(viewport={"width": 1360, "height": 820})
+        page.add_init_script(
+            """(() => {
+              window.__draftWrites = [];
+              const origSet = Storage.prototype.setItem;
+              Storage.prototype.setItem = function(key, value) {
+                if (typeof key === "string" && key.startsWith("olympus.zeus.draft.v1:")) {
+                  window.__draftWrites.push({ key, value: String(value) });
+                }
+                return origSet.call(this, key, value);
+              };
+            })();"""
+        )
+
+        url = ctx["url"]
+        page.goto(f"{url}/threads/{thread_a.thread_id}")
+        composer = page.locator("#zeus-composer-input")
+        expect(composer).to_be_visible(timeout=10_000)
+
+        # Ensure sidebar is pinned open and expand Past Chapters for SPA thread switching.
+        toggle_btn = page.locator("#zeus-sidebar-toggle")
+        if toggle_btn.is_visible():
+            toggle_btn.click()
+        chapters_toggle = page.locator('button:has-text("Past Chapters")').first
+        expect(chapters_toggle).to_be_visible(timeout=5_000)
+        chapters_toggle.click()
+
+        composer.fill("Alpha private draft")
+        expect(composer).to_have_value("Alpha private draft")
+
+        # SPA switch to Beta via sidebar button (no page reload).
+        beta_nav = page.locator('button:has-text("SPA Draft Beta")').first
+        expect(beta_nav).to_be_visible(timeout=5_000)
+        beta_nav.click()
+        page.wait_for_url(f"**/threads/{thread_b.thread_id}", timeout=5_000)
+        expect(composer).to_have_value("", timeout=5_000)
+
+        # Verify Alpha's draft was never written under Beta's storage key during transition.
+        writes_after_b = page.evaluate("() => window.__draftWrites")
+        beta_key = f"olympus.zeus.draft.v1:{thread_b.thread_id}"
+        assert not any(
+            entry["key"] == beta_key and "Alpha private draft" in entry["value"]
+            for entry in writes_after_b
+        ), f"Cross-thread draft leak detected: {writes_after_b}"
+
+        composer.fill("Beta private draft")
+
+        # SPA switch back to Alpha and verify Beta never leaked into Alpha.
+        alpha_nav = page.locator('button:has-text("SPA Draft Alpha")').first
+        alpha_nav.click()
+        expect(composer).to_have_value("Alpha private draft", timeout=5_000)
+        writes_after_a = page.evaluate("() => window.__draftWrites")
+        alpha_key = f"olympus.zeus.draft.v1:{thread_a.thread_id}"
+        assert not any(
+            entry["key"] == alpha_key and "Beta private draft" in entry["value"]
+            for entry in writes_after_a
+        ), f"Cross-thread draft leak detected: {writes_after_a}"
+
+        # Hold Alpha's server-side POST /messages while switching to Beta mid-flight.
+        hold_next_send["active"] = True
+
+        page.locator("#zeus-composer-send").click()
+        assert send_started.wait(timeout=5.0)
+
+        # Switch to Beta while Alpha send is still in flight and edit Beta's draft.
+        beta_nav.click()
+        page.wait_for_url(f"**/threads/{thread_b.thread_id}", timeout=5_000)
+        expect(composer).to_have_value("Beta private draft", timeout=5_000)
+        composer.fill("Beta edited mid-flight")
+
+        # Release Alpha's send response and wait for it to finish.
+        release_send.set()
+        page.wait_for_function(
+            """(k) => window.localStorage.getItem(k) === null""",
+            arg=alpha_key,
+            timeout=10_000,
+        )
+
+        # Beta's in-memory and persisted draft must remain untouched.
+        expect(composer).to_have_value("Beta edited mid-flight", timeout=5_000)
+        beta_stored = page.evaluate("(k) => window.localStorage.getItem(k)", beta_key)
+        assert beta_stored is not None and "Beta edited mid-flight" in beta_stored
+
+        # Switching back to Alpha shows its draft was properly cleared.
+        alpha_nav.click()
+        expect(composer).to_have_value("", timeout=5_000)
 
         page.close()
     finally:

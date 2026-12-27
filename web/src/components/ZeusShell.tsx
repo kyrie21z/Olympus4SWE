@@ -277,6 +277,7 @@ export function ZeusShell({
   const suppressHoverRef = useRef(false);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const projectInteractionActiveRef = useRef(false);
+  const sidebarPointerInsideRef = useRef(false);
   const [peekOpen, setPeekOpen] = useState(false);
 
   const isSidebarPeek = !sidebarPinned && sidebarHovered;
@@ -290,12 +291,14 @@ export function ZeusShell({
   }, []);
 
   const openHoverPeek = useCallback(() => {
+    sidebarPointerInsideRef.current = true;
     if (sidebarPinned || suppressHoverRef.current) return;
     clearHoverCloseTimer();
     setSidebarHovered(true);
   }, [clearHoverCloseTimer, sidebarPinned]);
 
   const scheduleCloseHoverPeek = useCallback(() => {
+    sidebarPointerInsideRef.current = false;
     if (projectInteractionActiveRef.current) return;
     clearHoverCloseTimer();
     hoverCloseTimerRef.current = window.setTimeout(() => {
@@ -472,9 +475,11 @@ export function ZeusShell({
       projectInteractionActiveRef.current = active;
       if (active) {
         clearHoverCloseTimer();
+      } else if (!sidebarPinned && !sidebarPointerInsideRef.current) {
+        scheduleCloseHoverPeek();
       }
     },
-    [clearHoverCloseTimer],
+    [clearHoverCloseTimer, scheduleCloseHoverPeek, sidebarPinned],
   );
 
   const loadChapters = useCallback(

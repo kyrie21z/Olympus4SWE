@@ -1660,6 +1660,30 @@ def test_zeus_sidebar_project_rename_archive_unarchive_and_ime_guard(
             page.locator('#zeus-active-project-list [data-project-row="blacknote-beta"]')
         ).to_be_visible()
 
+        # 6. Unpinned hover-peek sidebar retains open while using portaled ... menu
+        #    outside <aside>, then closes cleanly once dismissed outside the sidebar.
+        page.locator("#zeus-sidebar-toggle").click()
+        page.mouse.move(900, 420)
+        page.wait_for_timeout(200)
+        expect(page.locator("#zeus-sidebar")).to_have_attribute("data-state", "closed")
+        page.locator("#zeus-sidebar-toggle").hover()
+        expect(page.locator("#zeus-sidebar")).to_have_attribute("data-state", "peek")
+        page.locator('[data-project-row="blacknote-alpha"]').hover()
+        page.locator('[data-project-menu-trigger="blacknote-alpha"]').click()
+        expect(menu_a).to_be_visible()
+        # Move pointer onto portaled menu outside <aside>: hover-peek stays open.
+        menu_box = menu_a.bounding_box()
+        assert menu_box is not None
+        page.mouse.move(menu_box["x"] + 20, menu_box["y"] + 20)
+        page.wait_for_timeout(220)
+        expect(page.locator("#zeus-sidebar")).to_have_attribute("data-state", "peek")
+        # Dismiss menu by clicking empty canvas outside sidebar -> hover-peek closes.
+        page.mouse.click(960, 420)
+        expect(menu_a).to_have_count(0)
+        expect(page.locator("#zeus-sidebar")).to_have_attribute(
+            "data-state", "closed", timeout=3_000
+        )
+
         page.close()
     finally:
         _stop_server(ctx)

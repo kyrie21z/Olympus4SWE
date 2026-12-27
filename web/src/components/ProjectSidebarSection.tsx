@@ -118,8 +118,8 @@ export function ProjectSidebarSection({
     interaction.kind === "menu" ? (projectBySlug.get(interaction.slug) ?? null) : null;
 
   useEffect(() => {
-    onInteractionActiveChange?.(interaction.kind !== "idle");
-  }, [interaction.kind, onInteractionActiveChange]);
+    onInteractionActiveChange?.(interaction.kind !== "idle" || busySlug !== null);
+  }, [interaction.kind, busySlug, onInteractionActiveChange]);
 
   useEffect(() => {
     return () => {

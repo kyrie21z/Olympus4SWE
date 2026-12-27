@@ -15,6 +15,7 @@ export {
 } from "./popover";
 export { ScrollArea } from "./scroll-area";
 export { Separator } from "./separator";
+export { Skeleton, type SkeletonProps } from "./skeleton";
 export {
   Sheet,
   SheetBackdrop,

@@ -4776,6 +4776,17 @@ class ZeusService:
                     with contextlib.suppress(Exception):
                         on_state_changed()
                 raise
+            if (
+                (res.get("fenced") or not res.get("ok"))
+                and marked_running
+                and prev_delegation_status is not None
+            ):
+                with contextlib.suppress(Exception):
+                    self.store.update_delegation(
+                        recorded.delegation_id,
+                        status=prev_delegation_status,
+                        summary=prev_delegation_summary or "",
+                    )
             if on_state_changed is not None:
                 with contextlib.suppress(Exception):
                     on_state_changed()

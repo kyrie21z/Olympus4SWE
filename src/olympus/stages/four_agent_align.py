@@ -1337,7 +1337,7 @@ def _parse_ruling_payload(
         if tid in cids or (tid not in dids and tid.upper().startswith(("RC-", "CF-"))):
             conflict_overrides[tid] = raw
         elif tid != "human_rulings":
-            fork_rulings[tid] = (None, raw)
+            fork_rulings[tid] = _extract_custom_ruling(raw)
         else:
             extra_note = raw
     else:
@@ -1800,7 +1800,7 @@ def apply_four_agent_human_ruling(
                     )
                 )
                 archived_decisions.append(fork)
-            elif captain_res is not None:
+            elif plan_ruling.extra_note and captain_res is not None:
                 res_text = (
                     captain_res.resolution.strip()
                     or plan_ruling.extra_note

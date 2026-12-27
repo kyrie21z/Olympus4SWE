@@ -1703,3 +1703,88 @@ def test_four_agent_custom_fork_ruling_and_new_pending_fork_monotonic_id(
     assert all(f.decision_id != "HD-1" for f in latest.pending_decisions)
     assert any("游标分页信息流" in cf.resolution for cf in latest.resolved_conflicts)
     assert r1_spec.unresolved_blockers() == ["ambiguity:HD-2"]
+
+
+def test_four_agent_ruling_without_note_blocks_llm_from_auto_resolving_unclicked_fork(
+    tmp_path: Path,
+) -> None:
+    """Invariant #1: without human extra_note, LLM cannot clear unclicked blocking forks."""
+    store = RunStore(tmp_path / "olympus.db")
+    rid = store.create_run(title="无备注禁模型越权消解", workflow_name="spec_deliberate")
+    base = _four_agent_responder(with_pending_decision=True)
+
+    def overreaching_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "Step 4 (Final Synthesis)" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["pending_decisions"] = [
+                payload["pending_decisions"][0],
+                {
+                    "decision_id": "HD-2",
+                    "topic": "是否允许未登录用户发布笔记",
+                    "why_human_must_decide": "核心鉴权边界",
+                    "parties": ["logician", "contrarian"],
+                    "blocking": True,
+                    "options": [
+                        {
+                            "option_id": "opt_login",
+                            "label": "必须登录",
+                            "summary": "防垃圾",
+                            "supported_by": ["logician"],
+                            "recommended": True,
+                        },
+                        {
+                            "option_id": "opt_anon",
+                            "label": "允许匿名",
+                            "summary": "低门槛",
+                            "supported_by": ["contrarian"],
+                            "recommended": False,
+                        },
+                    ],
+                },
+            ]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        if "applying authoritative HUMAN rulings" in sys_txt:
+            payload = json.loads(resp.content)
+            # LLM attempts to resolve unclicked HD-2 even though human gave no extra_note
+            payload["resolved_decisions"] = [
+                {
+                    "decision_id": "HD-2",
+                    "resolution": "模型擅自决定允许匿名",
+                    "rationale": "unauthorized",
+                }
+            ]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=overreaching_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个小红书")
+    stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个小红书", workspace_mode="greenfield"
+    )
+
+    r1_spec = stage.apply_four_agent_ruling(
+        run_id=rid,
+        raw_goal="做一个小红书",
+        target_id="human_rulings",
+        message=json.dumps(
+            {"rulings": {"HD-1": {"option_id": "opt-b", "answer": "按页分页加载（每页20条）"}}},
+            ensure_ascii=False,
+        ),
+    )
+
+    # HD-2 must remain pending and blocking because the human neither clicked it nor wrote a note
+    assert r1_spec.unresolved_blockers() == ["ambiguity:HD-2"]
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    latest = summary.four_agent.rounds[-1]
+    assert [f.decision_id for f in latest.pending_decisions] == ["HD-2"]
+    assert all("模型擅自决定" not in cf.resolution for cf in latest.resolved_conflicts)

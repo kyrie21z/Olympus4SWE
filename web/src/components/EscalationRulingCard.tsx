@@ -651,14 +651,7 @@ export function EscalationRulingCard({
           </div>
         )}
 
-        {submitting && (
-        <EscalationLiveProgressStrip
-          actionHint={submittingAction}
-          escalation={escalation}
-        />
-      )}
-
-      {error && (
+        {error && (
           <p className="esc-error text-xs text-error-foreground" role="alert">
             {error}
           </p>

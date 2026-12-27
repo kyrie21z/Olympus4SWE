@@ -2130,3 +2130,65 @@ def test_resolve_user_escalation_flips_delegation_running_immediately_and_notifi
     synced_del = zeus.store.get_delegation(delegation.delegation_id)
     assert synced_del.status == "running"
     assert "第 2 轮需求对齐" in synced_del.summary
+
+
+def test_resolve_user_escalation_fenced_rolls_back_preflipped_delegation(
+    tmp_path: Path,
+) -> None:
+    """When downstream returns fenced (without raising), delegation rolls back to prior status."""
+    olympus_home, repo_root, project, _gstore = _init_project(tmp_path)
+    state_dir = Path(project.state_dir)
+    run_store, run_id, _spec_v1 = _seed_blacknote_three_fork_run(
+        state_dir=state_dir,
+        workspace_root=repo_root,
+    )
+    pings: list[int] = []
+
+    def _fencing_bridge(
+        _project: ProjectRecord,
+        _packet: EscalationPacket,
+        _ruling: EscalationRuling,
+    ) -> ZeusEscalationResumeResult:
+        return ZeusEscalationResumeResult(
+            outcome="fenced",
+            status="paused",
+            summary="Artifact hash changed before ruling applied (fenced).",
+        )
+
+    provider = _ScriptedProvider()
+    config = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(tmp_path / "repos",),
+        wait=True,
+        record_only=True,
+    )
+    zeus = ZeusService(
+        provider=provider,
+        config=config,
+        escalation_resume_bridge=_fencing_bridge,
+    )
+    thread_id, delegation = _seed_zeus_delegation(zeus=zeus, project=project, run_id=run_id)
+    zeus.store.update_delegation(
+        delegation.delegation_id, status="awaiting_human", summary="等待人工拍板"
+    )
+    draft = extract_run_pause_snapshot(run_store, run_id)
+    assert draft is not None
+    packet = zeus._materialize_escalation_packet(
+        delegation=delegation,
+        zeus_thread_id=thread_id,
+        draft=draft,
+    )
+
+    res = zeus.resolve_user_escalation(
+        packet.escalation_id,
+        selected_option_id="handoff_hermes",
+        post_approve_action="handoff_hermes",
+        approve_gate=True,
+        on_state_changed=lambda: pings.append(1),
+    )
+    assert res["ok"] is False
+    assert res["fenced"] is True
+    after_del = zeus.store.get_delegation(delegation.delegation_id)
+    assert after_del.status == "awaiting_human"
+    assert after_del.summary == "等待人工拍板"
+    assert len(pings) >= 2

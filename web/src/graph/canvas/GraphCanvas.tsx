@@ -35,6 +35,8 @@ const ZOOM_STEP = 1.2;
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, value));
 
+const isPositiveFinite = (value: number): boolean => Number.isFinite(value) && value > 0;
+
 /** What the canvas needs to know about a finished layout to frame it. */
 export interface CanvasLayout {
   signature: string;
@@ -70,6 +72,7 @@ function AutoFit({
   rootRef,
   controller,
   userMoved,
+  fitAllActive,
   minZoom,
   focusRef,
 }: {
@@ -77,6 +80,7 @@ function AutoFit({
   rootRef: RefObject<HTMLDivElement | null>;
   controller: IslandController;
   userMoved: RefObject<boolean>;
+  fitAllActive: RefObject<boolean>;
   minZoom: number;
   focusRef: RefObject<Point | null>;
 }) {
@@ -88,7 +92,24 @@ function AutoFit({
     if (!layout || !root || !flow.viewportInitialized) return false;
     const width = root.clientWidth;
     const height = root.clientHeight;
-    if (!width || !height || !layout.width || !layout.height) return false;
+    if (!width || !height || !isPositiveFinite(layout.width) || !isPositiveFinite(layout.height)) {
+      return false;
+    }
+    const topologyChanged = fitted.current !== layout.signature;
+    if (topologyChanged) fitAllActive.current = false;
+    if (fitAllActive.current) {
+      const zoom = clamp(
+        Math.min(1, (width - PAD * 2) / layout.width, (height - PAD * 2) / layout.height),
+        MIN_ZOOM,
+        1,
+      );
+      const x = (width - layout.width * zoom) / 2;
+      const y = (height - layout.height * zoom) / 2;
+      void flow.setViewport({ x: Math.round(x), y: Math.round(y), zoom });
+      fitted.current = layout.signature;
+      userMoved.current = false;
+      return true;
+    }
     const zoom = Math.max(
       minZoom,
       Math.min(1, (width - PAD * 2) / layout.width, (height - PAD * 2) / layout.height),
@@ -100,7 +121,7 @@ function AutoFit({
     fitted.current = layout.signature;
     userMoved.current = false;
     return true;
-  }, [flow, focusRef, layout, minZoom, rootRef, userMoved]);
+  }, [fitAllActive, flow, focusRef, layout, minZoom, rootRef, userMoved]);
 
   controller.fit = () => {
     fit();
@@ -133,11 +154,13 @@ function ViewportControls({
   layout,
   rootRef,
   userMoved,
+  fitAllActive,
   focusRef,
 }: {
   layout: CanvasLayout | null;
   rootRef: RefObject<HTMLDivElement | null>;
   userMoved: RefObject<boolean>;
+  fitAllActive: RefObject<boolean>;
   focusRef: RefObject<Point | null>;
 }) {
   const t = useT();
@@ -153,9 +176,10 @@ function ViewportControls({
       const x = anchorX - (anchorX - current.x) * ratio;
       const y = anchorY - (anchorY - current.y) * ratio;
       userMoved.current = true;
+      fitAllActive.current = false;
       void flow.setViewport({ x: Math.round(x), y: Math.round(y), zoom: nextZoom });
     },
-    [flow, userMoved],
+    [fitAllActive, flow, userMoved],
   );
 
   const stepZoom = useCallback(
@@ -173,7 +197,9 @@ function ViewportControls({
     if (!layout || !root || !flow.viewportInitialized) return;
     const width = root.clientWidth;
     const height = root.clientHeight;
-    if (!width || !height || !layout.width || !layout.height) return;
+    if (!width || !height || !isPositiveFinite(layout.width) || !isPositiveFinite(layout.height)) {
+      return;
+    }
     const zoom = clamp(
       Math.min(1, (width - PAD * 2) / layout.width, (height - PAD * 2) / layout.height),
       MIN_ZOOM,
@@ -181,22 +207,26 @@ function ViewportControls({
     );
     const x = (width - layout.width * zoom) / 2;
     const y = (height - layout.height * zoom) / 2;
+    fitAllActive.current = true;
     userMoved.current = false;
     void flow.setViewport({ x: Math.round(x), y: Math.round(y), zoom });
-  }, [flow, layout, rootRef, userMoved]);
+  }, [fitAllActive, flow, layout, rootRef, userMoved]);
 
   const resetOneToOne = useCallback(() => {
     const root = rootRef.current;
     if (!layout || !root || !flow.viewportInitialized) return;
     const width = root.clientWidth;
     const height = root.clientHeight;
-    if (!width || !height) return;
+    if (!width || !height || !isPositiveFinite(layout.width) || !isPositiveFinite(layout.height)) {
+      return;
+    }
     const focus = focusRef.current;
     const x = axisOffset(width, layout.width, focus ? focus.x : null, 1);
     const y = axisOffset(height, layout.height, focus ? focus.y : null, 1);
+    fitAllActive.current = false;
     userMoved.current = true;
     void flow.setViewport({ x: Math.round(x), y: Math.round(y), zoom: 1 });
-  }, [flow, focusRef, layout, rootRef, userMoved]);
+  }, [fitAllActive, flow, focusRef, layout, rootRef, userMoved]);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -289,6 +319,7 @@ export function GraphCanvas<N extends Node, E extends Edge>(props: GraphCanvasPr
   const { layout, controller } = props;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const userMoved = useRef(false);
+  const fitAllActive = useRef(false);
   const focusRef = useRef<Point | null>(props.focus ?? null);
   focusRef.current = props.focus ?? null;
 
@@ -327,7 +358,10 @@ export function GraphCanvas<N extends Node, E extends Edge>(props: GraphCanvasPr
         maxZoom={MAX_ZOOM}
         proOptions={{ hideAttribution: true }}
         onMoveStart={(event) => {
-          if (event) userMoved.current = true;
+          if (event) {
+            userMoved.current = true;
+            fitAllActive.current = false;
+          }
         }}
       >
         <AutoFit
@@ -335,6 +369,7 @@ export function GraphCanvas<N extends Node, E extends Edge>(props: GraphCanvasPr
           rootRef={rootRef}
           controller={controller}
           userMoved={userMoved}
+          fitAllActive={fitAllActive}
           minZoom={props.minFitZoom ?? DEFAULT_MIN_FIT_ZOOM}
           focusRef={focusRef}
         />
@@ -342,6 +377,7 @@ export function GraphCanvas<N extends Node, E extends Edge>(props: GraphCanvasPr
           layout={layout}
           rootRef={rootRef}
           userMoved={userMoved}
+          fitAllActive={fitAllActive}
           focusRef={focusRef}
         />
         {props.children}

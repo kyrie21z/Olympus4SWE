@@ -118,8 +118,29 @@ _FORBIDDEN_CMD_FLAGS: frozenset[str] = frozenset(
         "--experimental-loader",
         "--test-reporter-destination",
         "--test-update-snapshots",
+        "--test-global-setup",
+        "--test-rerun-failures",
         "--env-file",
         "--env-file-if-exists",
+        "--check",
+        "--run",
+        "--redirect-warnings",
+        "--cpu-prof",
+        "--cpu-prof-dir",
+        "--cpu-prof-name",
+        "--heap-prof",
+        "--heap-prof-dir",
+        "--heap-prof-name",
+        "--prof",
+        "--diagnostic-dir",
+        "--report-dir",
+        "--report-directory",
+        "--report-filename",
+        "--watch",
+        "--watch-path",
+        "--inspect",
+        "--inspect-brk",
+        "--inspect-wait",
         "--fix",
         "--fix-only",
         "--unsafe-fixes",
@@ -619,7 +640,8 @@ def _has_forbidden_flag(arg: str) -> str | None:
     if not arg.startswith("-") or arg == "-":
         return None
     flag_name = arg.split("=", 1)[0].lower()
-    if flag_name in _FORBIDDEN_CMD_FLAGS:
+    normalized_flag = flag_name.replace("_", "-") if arg.startswith("--") else flag_name
+    if flag_name in _FORBIDDEN_CMD_FLAGS or normalized_flag in _FORBIDDEN_CMD_FLAGS:
         return f"flag {flag_name!r} is forbidden in sandboxed command"
     if arg.startswith("--"):
         return None
@@ -729,7 +751,7 @@ def _resolve_trusted_executable(
         if not candidate.is_absolute() or ".." in candidate.parts:
             return None, f"relative executable path is forbidden: {label!r}"
         resolved = candidate.resolve(strict=False)
-        is_exact_sys_exe = candidate == sys_exe or resolved == sys_exe_resolved
+        is_exact_sys_exe = candidate in {sys_exe, sys_exe_resolved}
         if not is_exact_sys_exe:
             for bad in untrusted_roots:
                 if (
@@ -815,20 +837,26 @@ def _parse_safe_argv(
     if exe_issue is not None or trusted0 is None:
         return None, exe_issue or "untrusted executable"
     runner_name = Path(trusted0).name.lower()
+    if runner_name == "uv" and len(argv) >= 3 and argv[1] == "run":
+        idx = 2
+        while idx < len(argv) and argv[idx] in {"--no-sync", "--frozen", "--offline", "--quiet"}:
+            idx += 1
+        if idx < len(argv):
+            runner_name = Path(argv[idx]).name.lower()
     for arg in argv[1:]:
         flag_issue = _has_forbidden_flag(arg)
         if flag_issue is not None:
             return None, flag_issue
-        if runner_name == "node":
+        if runner_name in {"node", "node.exe"}:
             lowered = arg.lower()
-            if (
-                arg == "-r"
-                or (arg.startswith("-") and not arg.startswith("--") and "r" in arg[1:].lower())
-            ):
-                return (
-                    None,
-                    f"short flag -r (in {arg!r}) is forbidden for node in sandboxed command",
-                )
+            if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+                for ch in ("c", "e", "p", "r"):
+                    if ch in arg[1:].lower():
+                        return (
+                            None,
+                            f"short flag -{ch} (in {arg!r}) is forbidden for node in "
+                            "sandboxed command",
+                        )
             if lowered.startswith("data:") or "=data:" in lowered:
                 return (
                     None,

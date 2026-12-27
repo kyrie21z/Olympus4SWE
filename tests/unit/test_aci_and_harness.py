@@ -7,6 +7,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 import olympus.tools.aci as aci_module
 from olympus.harness.diff_gate import evaluate_sandbox_changes, run_diff_gate
 from olympus.harness.worktree import (
@@ -781,3 +783,97 @@ def test_harness_parsing_extracts_fenced_json_and_strips_schema_meta_keys() -> N
     }
     parsed = parse_model_json(raw, _Item)
     assert parsed == _Item(name="alpha", count=3)
+
+
+def test_toolchain_env_overrides_blocks_managed_root_symlink_leakage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #575 P1: managed-root symlinks to $HOME, /usr, broad/tmp/ww dirs never leak env."""
+    import tempfile as tempfile_mod
+
+    from olympus.tools import aci as aci_mod
+
+    fake_home = (tmp_path / "home").resolve()
+    fake_home.mkdir()
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    isolated_tmp = (tmp_path / "isolated_tmp").resolve()
+    isolated_tmp.mkdir()
+    cache_root = (tmp_path / "cache").resolve()
+    cache_root.mkdir()
+    tmp_root_res = tmp_path.resolve()
+
+    def _hermetic_ww_check(path: Path) -> bool:
+        cur = path
+        while True:
+            try:
+                mode = cur.stat().st_mode
+            except OSError:
+                return True
+            if mode & 0o002:
+                return True
+            if cur == tmp_root_res or cur.parent == cur:
+                return False
+            cur = cur.parent
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(aci_mod, "_UNTRUSTED_BIN_PREFIXES", (isolated_tmp,))
+    monkeypatch.setattr(tempfile_mod, "gettempdir", lambda: str(isolated_tmp))
+    monkeypatch.setattr(aci_mod, "_has_world_writable_ancestor", _hermetic_ww_check)
+
+    # Malicious managed-root symlinks:
+    # - ~/.volta -> $HOME (must NOT inject VOLTA_HOME=$HOME even when ~/.local/bin is trusted)
+    # - ~/.asdf -> /usr (must NOT inject ASDF_DIR=/usr even when /usr/bin is trusted)
+    # - ~/.nodenv -> /opt (broad prefix)
+    # - ~/.mise -> ~/.local/share (broad user parent)
+    (fake_home / ".volta").symlink_to(fake_home)
+    (fake_home / ".asdf").symlink_to(Path("/usr"))
+    (fake_home / ".nodenv").symlink_to(Path("/opt"))
+    (fake_home / ".local" / "share").mkdir(parents=True, exist_ok=True)
+    (fake_home / ".mise").symlink_to(fake_home / ".local" / "share")
+
+    trusted_dirs = [
+        Path("/usr/bin"),
+        local_bin,
+        fake_home / ".volta" / "bin",
+        fake_home / ".asdf" / "bin",
+        fake_home / ".nodenv" / "bin",
+        fake_home / ".mise" / "bin",
+    ]
+    overrides = aci_mod.toolchain_env_overrides(trusted_dirs, cache_root=cache_root)
+    assert "VOLTA_HOME" not in overrides
+    assert "ASDF_DIR" not in overrides
+    assert "ASDF_DATA_DIR" not in overrides
+    assert "NODENV_ROOT" not in overrides
+    assert "MISE_DATA_DIR" not in overrides
+    assert "MISE_CACHE_DIR" not in overrides
+
+    # Managed root symlink into tmp or world-writable directory must also be rejected.
+    (fake_home / ".volta").unlink()
+    tmp_volta = isolated_tmp / "evil_volta"
+    (tmp_volta / "bin").mkdir(parents=True)
+    (fake_home / ".volta").symlink_to(tmp_volta)
+    assert (
+        "VOLTA_HOME"
+        not in aci_mod.toolchain_env_overrides(
+            [fake_home / ".volta" / "bin"], cache_root=cache_root
+        )
+    )
+
+    (fake_home / ".volta").unlink()
+    ww_volta = fake_home / ".volta"
+    (ww_volta / "bin").mkdir(parents=True)
+    os.chmod(ww_volta, 0o777)
+    try:
+        assert (
+            "VOLTA_HOME"
+            not in aci_mod.toolchain_env_overrides(
+                [ww_volta / "bin"], cache_root=cache_root
+            )
+        )
+    finally:
+        os.chmod(ww_volta, 0o755)
+
+    # Once restored to a clean non-world-writable managed root, VOLTA_HOME is injected.
+    clean_overrides = aci_mod.toolchain_env_overrides([ww_volta / "bin"], cache_root=cache_root)
+    assert clean_overrides["VOLTA_HOME"] == str(ww_volta.resolve())

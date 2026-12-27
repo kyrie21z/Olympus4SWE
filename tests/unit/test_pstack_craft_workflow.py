@@ -2669,3 +2669,96 @@ def test_craft_bare_command_rejects_escaping_symlink_symmetrically(
             cmd, host_root=repo, sandbox_root=sandbox
         )
         assert argv is None and err is not None, f"Escaping symlink must be blocked: {cmd}"
+
+
+def test_craft_blocks_node_cli_flags_and_classifies_node_exit_9_as_env_error(
+    tmp_path: Path,
+) -> None:
+    """Issue #575 P0: block Node diagnostic/inspect/watch/check/run flags & exit 9 env error."""
+    import olympus.stages.craft as craft_mod
+
+    repo = tmp_path / "repo"
+    sandbox = tmp_path / "sandbox"
+    repo.mkdir()
+    sandbox.mkdir()
+
+    new_forbidden_flags = [
+        "--check",
+        "--run",
+        "--test-global-setup",
+        "--test-rerun-failures",
+        "--redirect-warnings",
+        "--cpu-prof",
+        "--cpu-prof-dir",
+        "--cpu-prof-name",
+        "--heap-prof",
+        "--heap-prof-dir",
+        "--heap-prof-name",
+        "--prof",
+        "--diagnostic-dir",
+        "--report-dir",
+        "--report-directory",
+        "--report-filename",
+        "--watch",
+        "--watch-path",
+        "--inspect",
+        "--inspect-brk",
+        "--inspect-wait",
+    ]
+    for flag in new_forbidden_flags:
+        for cmd in (
+            f"node --test {flag} t.test.mjs",
+            f"node --test {flag}=out t.test.mjs",
+            f"node --test {flag.upper()}=out t.test.mjs",
+            f"node --test --{flag[2:].replace('-', '_')} t.test.mjs",
+        ):
+            argv, err = craft_mod._parse_sandboxed_repro_argv(
+                cmd, host_root=repo, sandbox_root=sandbox
+            )
+            assert argv is None and err is not None, f"Should have rejected: {cmd}"
+
+    # Short -c (node --check shorthand) and bundled short flags containing c/r/e/p are blocked.
+    for cmd in (
+        "node --test -c t.test.mjs",
+        "node --test -kc t.test.mjs",
+        "node --test -kr t.test.mjs",
+        "node --test --env-file-if-exists=.env t.test.mjs",
+    ):
+        argv, err = craft_mod._parse_sandboxed_repro_argv(
+            cmd, host_root=repo, sandbox_root=sandbox
+        )
+        assert argv is None and err is not None, f"Should have rejected: {cmd}"
+
+    # Existing pytest/unittest usage stays intact.
+    for ok_cmd in ("pytest -q -rA -k test_rc tests/", "python -m unittest -v tests/test_ok.py"):
+        argv, err = craft_mod._parse_sandboxed_repro_argv(
+            ok_cmd, host_root=repo, sandbox_root=sandbox
+        )
+        assert err is None and argv is not None, (ok_cmd, err)
+
+    # Node exit code 9 (invalid CLI option/argument) must be classified as runner env error,
+    # never as proven RED.
+    for argv_case in (
+        ["node", "--test", "--unknown-flag"],
+        ["/usr/bin/node", "--test", "--unknown-flag"],
+        ["uv", "run", "--offline", "node", "--test", "--unknown-flag"],
+    ):
+        env_err = craft_mod._runner_environment_error(
+            argv_case, 9, output="node: bad option: --unknown-flag"
+        )
+        assert env_err is not None and "exit=9" in env_err
+        proven, detail = craft_mod._is_proven_failure_exit(
+            argv_case, 9, output="node: bad option: --unknown-flag"
+        )
+        assert proven is False
+        assert "exit=9" in detail
+
+    # Genuine Node test failure (exit 1) still proves RED.
+    assert (
+        craft_mod._runner_environment_error(["node", "--test"], 1, output="not ok 1 - fail")
+        is None
+    )
+    proven_red, _ = craft_mod._is_proven_failure_exit(
+        ["node", "--test"], 1, output="not ok 1 - fail"
+    )
+    assert proven_red is True

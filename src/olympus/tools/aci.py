@@ -224,24 +224,98 @@ def toolchain_env_overrides(
 ) -> dict[str, str]:
     """Return read-only toolchain root env vars needed by shim managers when HOME is isolated.
 
-    Injects only specific verified toolchain manager roots (never ``$HOME`` itself) when
-    ``trusted_dirs`` already contains an entry inside that root.
+    Injects only specific verified toolchain manager roots (never ``$HOME`` itself or broad/
+    untrusted prefixes) when ``trusted_dirs`` already contains an entry lexically inside that root.
     """
     home = Path.home()
     home_res = home.resolve(strict=False)
-    resolved_dirs = [d.resolve(strict=False) for d in trusted_dirs]
+    tmp_root = Path(tempfile.gettempdir())
+    tmp_root_res = tmp_root.resolve(strict=False)
+    untrusted_prefixes: tuple[Path, ...] = (
+        *_UNTRUSTED_BIN_PREFIXES,
+        *(p.resolve(strict=False) for p in _UNTRUSTED_BIN_PREFIXES),
+        tmp_root,
+        tmp_root_res,
+    )
+    broad_prefixes: set[Path] = {
+        Path("/"),
+        Path("/usr"),
+        Path("/usr/local"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/lib"),
+        Path("/etc"),
+        Path("/var"),
+        Path("/opt"),
+        Path("/srv"),
+        Path("/nix"),
+        Path("/home"),
+        Path("/Users"),
+        Path("/root"),
+        home,
+        home_res,
+        home / ".local",
+        home_res / ".local",
+        home / ".local" / "share",
+        home_res / ".local" / "share",
+        home / ".local" / "bin",
+        home_res / ".local" / "bin",
+        home / ".cargo",
+        home_res / ".cargo",
+    }
+    broad_prefixes |= {p.resolve(strict=False) for p in list(broad_prefixes)}
+    sensitive_home_roots: tuple[Path, ...] = tuple(
+        h / name
+        for h in (home, home_res)
+        for name in (".ssh", ".aws", ".gnupg", ".olympus", ".config")
+    )
+    allowed_symlink_parents: tuple[Path, ...] = (
+        home,
+        home_res,
+        Path("/opt"),
+        Path("/srv"),
+        Path("/nix"),
+    )
+
+    def _is_forbidden_root(path: Path) -> bool:
+        if not path.is_absolute():
+            return True
+        if path in broad_prefixes:
+            return True
+        if len(path.parts) == 3 and path.parts[1] in {"home", "Users"}:
+            return True
+        if any(path == bad or path.is_relative_to(bad) for bad in untrusted_prefixes):
+            return True
+        return any(path == bad or path.is_relative_to(bad) for bad in sensitive_home_roots)
+
+    def _safe_managed_root(root: Path) -> Path | None:
+        root_res = root.resolve(strict=False)
+        if _is_forbidden_root(root) or _is_forbidden_root(root_res):
+            return None
+        if root.is_symlink() and not any(
+            root_res != parent and root_res.is_relative_to(parent)
+            for parent in allowed_symlink_parents
+        ):
+            return None
+        if root.exists() and _has_world_writable_ancestor(root):
+            return None
+        if root_res.exists() and _has_world_writable_ancestor(root_res):
+            return None
+        return root_res if root_res.exists() else root
 
     def _matching_root(candidates: Sequence[Path]) -> Path | None:
         for root in candidates:
-            root_res = root.resolve(strict=False)
-            for raw_dir, res_dir in zip(trusted_dirs, resolved_dirs, strict=False):
-                if (
-                    raw_dir == root
-                    or raw_dir.is_relative_to(root)
-                    or res_dir == root_res
-                    or res_dir.is_relative_to(root_res)
-                ):
-                    return root_res if root_res.exists() else root
+            safe_root = _safe_managed_root(root)
+            if safe_root is None:
+                continue
+            for raw_dir in trusted_dirs:
+                if raw_dir != root and not raw_dir.is_relative_to(root):
+                    continue
+                res_dir = raw_dir.resolve(strict=False)
+                if _is_forbidden_root(res_dir):
+                    continue
+                if res_dir == safe_root or res_dir.is_relative_to(safe_root):
+                    return safe_root
         return None
 
     overrides: dict[str, str] = {}

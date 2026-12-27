@@ -126,8 +126,29 @@ _FORBIDDEN_REPRO_FLAGS: frozenset[str] = frozenset(
         "--experimental-loader",
         "--test-reporter-destination",
         "--test-update-snapshots",
+        "--test-global-setup",
+        "--test-rerun-failures",
         "--env-file",
         "--env-file-if-exists",
+        "--check",
+        "--run",
+        "--redirect-warnings",
+        "--cpu-prof",
+        "--cpu-prof-dir",
+        "--cpu-prof-name",
+        "--heap-prof",
+        "--heap-prof-dir",
+        "--heap-prof-name",
+        "--prof",
+        "--diagnostic-dir",
+        "--report-dir",
+        "--report-directory",
+        "--report-filename",
+        "--watch",
+        "--watch-path",
+        "--inspect",
+        "--inspect-brk",
+        "--inspect-wait",
         "--fix",
         "--fix-only",
         "--unsafe-fixes",
@@ -676,6 +697,8 @@ def _runner_environment_error(
         return f"pytest CLI/internal error, exit={code}"
     if runner == "unittest" and code == 2:
         return "unittest CLI/usage error, exit=2"
+    if runner in {"node", "node.exe"} and code == 9:
+        return "node CLI/usage error, exit=9"
     return None
 
 
@@ -865,7 +888,8 @@ def _has_forbidden_flag(arg: str) -> str | None:
     ):
         return f"short flag -V (in {arg!r}) is forbidden in read-only repro_command"
     flag_name = arg.split("=", 1)[0].lower()
-    if flag_name in _FORBIDDEN_REPRO_FLAGS:
+    normalized_flag = flag_name.replace("_", "-") if arg.startswith("--") else flag_name
+    if flag_name in _FORBIDDEN_REPRO_FLAGS or normalized_flag in _FORBIDDEN_REPRO_FLAGS:
         return f"flag {flag_name!r} is forbidden in read-only repro_command"
     if arg.startswith("--"):
         return None
@@ -911,13 +935,15 @@ def _parse_sandboxed_repro_argv(
         flag_issue = _has_forbidden_flag(arg)
         if flag_issue is not None:
             return None, flag_issue
-        if eff_runner == "node":
+        if eff_runner in {"node", "node.exe"}:
             lowered = arg.lower()
-            if (
-                arg == "-r"
-                or (arg.startswith("-") and not arg.startswith("--") and "r" in arg[1:].lower())
-            ):
-                return None, f"short flag -r (in {arg!r}) is forbidden for node in repro_command"
+            if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+                for ch in ("c", "e", "p", "r"):
+                    if ch in arg[1:].lower():
+                        return (
+                            None,
+                            f"short flag -{ch} (in {arg!r}) is forbidden for node in repro_command",
+                        )
             if lowered.startswith("data:") or "=data:" in lowered:
                 return None, f"data: URL argument {arg!r} is forbidden for node in repro_command"
         if host_str and host_str in arg:

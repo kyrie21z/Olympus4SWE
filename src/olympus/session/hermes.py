@@ -63,6 +63,7 @@ from olympus.harness.driver import (
     ExecutionDriversConfig,
     McpServerSpec,
 )
+from olympus.harness.holdout_isolation import collect_mask_targets
 from olympus.memory import (
     NyxMemoryError,
     NyxVault,
@@ -3456,9 +3457,21 @@ class HermesService:
         temp_unbound_dir: Path | None = None
         if effective_ws_root is not None and effective_ws_root.is_dir():
             workspace_cwd = effective_ws_root.resolve()
+            disable_native_tools = False
         else:
             temp_unbound_dir = Path(tempfile.mkdtemp(prefix="olympus-hermes-ro-"))
             workspace_cwd = temp_unbound_dir.resolve()
+            disable_native_tools = True
+
+        masked_host_paths: list[str] = []
+        strip_olympus_home = False
+        if (
+            orchestrator is not None
+            and orchestrator.config.enable_holdout_isolation
+            and orchestrator.holdout_vault.root.is_dir()
+        ):
+            masked_host_paths = list(collect_mask_targets(orchestrator.holdout_vault.root))
+            strip_olympus_home = True
 
         raw_driver_name = str(getattr(driver, "name", "") or "external").strip().lower()
         model_name = driver_opts.get("model")
@@ -3511,6 +3524,13 @@ class HermesService:
         max_transient_retries = 2
         rebuilt_after_resume_failure = False
         attempts = 0
+        trace_start = len(toolkit.tool_trace)
+
+        def _has_side_effect_tool_succeeded() -> bool:
+            return any(
+                entry.get("ok") is True and entry.get("tool") in _SIDE_EFFECT_HERMES_TOOLS
+                for entry in toolkit.tool_trace[trace_start:]
+            )
 
         def _publish_handle(handle: ActiveTurnHandle) -> None:
             if on_handle is not None:
@@ -3574,10 +3594,12 @@ class HermesService:
                         user_prompt=user_prompt,
                         actor="hermes",
                         read_only=True,
-                        disable_tools=False,
+                        disable_tools=disable_native_tools,
                         write_scope=[],
                         strict_scope=True,
                         isolation_profile="hermetic",
+                        masked_host_paths=masked_host_paths,
+                        strip_olympus_home=strip_olympus_home,
                         session_dir=session_dir,
                         session_id=session_id,
                         mcp_servers=[mcp_spec],
@@ -3604,22 +3626,26 @@ class HermesService:
                                 total_input_tokens=total_in,
                                 total_output_tokens=total_out,
                             )
-                        if (
-                            has_native_session
-                            and not rebuilt_after_resume_failure
-                            and session_dir is not None
-                        ):
-                            shutil.rmtree(session_dir, ignore_errors=True)
-                            has_native_session = False
-                            rebuilt_after_resume_failure = True
-                            continue
-                        if (
-                            transient_retries < max_transient_retries
-                            and _is_transient_provider_error(exc)
-                        ):
-                            transient_retries += 1
-                            _sleep_transient_retry(transient_retries)
-                            continue
+                        if not _has_side_effect_tool_succeeded():
+                            if (
+                                has_native_session
+                                and not rebuilt_after_resume_failure
+                                and session_dir is not None
+                                and not _is_permanent_provider_failure(str(exc))
+                            ):
+                                shutil.rmtree(session_dir, ignore_errors=True)
+                                has_native_session = False
+                                rebuilt_after_resume_failure = True
+                                continue
+                            if (
+                                transient_retries < max_transient_retries
+                                and _is_transient_provider_error(exc)
+                            ):
+                                if not has_native_session and session_dir is not None:
+                                    shutil.rmtree(session_dir, ignore_errors=True)
+                                transient_retries += 1
+                                _sleep_transient_retry(transient_retries)
+                                continue
                         return _HermesRouterOutcome(
                             final_content="",
                             steps_taken=max(1, total_steps or attempts),
@@ -3656,23 +3682,28 @@ class HermesService:
                                 total_output_tokens=total_out,
                             )
                         if (
-                            has_native_session
-                            and not rebuilt_after_resume_failure
-                            and session_dir is not None
+                            not _has_side_effect_tool_succeeded()
                             and not turn_outcome.final_content.strip()
                         ):
-                            shutil.rmtree(session_dir, ignore_errors=True)
-                            has_native_session = False
-                            rebuilt_after_resume_failure = True
-                            continue
-                        if (
-                            transient_retries < max_transient_retries
-                            and not turn_outcome.final_content.strip()
-                            and _is_transient_stop_reason(turn_outcome.stop_reason)
-                        ):
-                            transient_retries += 1
-                            _sleep_transient_retry(transient_retries)
-                            continue
+                            if (
+                                has_native_session
+                                and not rebuilt_after_resume_failure
+                                and session_dir is not None
+                                and not _is_permanent_provider_failure(turn_outcome.stop_reason)
+                            ):
+                                shutil.rmtree(session_dir, ignore_errors=True)
+                                has_native_session = False
+                                rebuilt_after_resume_failure = True
+                                continue
+                            if (
+                                transient_retries < max_transient_retries
+                                and _is_transient_stop_reason(turn_outcome.stop_reason)
+                            ):
+                                if not has_native_session and session_dir is not None:
+                                    shutil.rmtree(session_dir, ignore_errors=True)
+                                transient_retries += 1
+                                _sleep_transient_retry(transient_retries)
+                                continue
                         return _HermesRouterOutcome(
                             final_content=redact_secrets(turn_outcome.final_content),
                             steps_taken=max(1, total_steps, bridge.tool_calls_executed),
@@ -4267,15 +4298,24 @@ def _driver_accepts_on_handle(driver: Any) -> bool:
     )
 
 
+def _is_permanent_provider_failure(reason_text: str) -> bool:
+    """Return True for permanent failures (auth/budget/scope) that must not wipe session cache."""
+    lowered = (reason_text or "").strip().lower()
+    if not lowered:
+        return False
+    return (
+        any(marker in lowered for marker in _PERMANENT_PROVIDER_ERROR_MARKERS)
+        or bool(_PERMANENT_HTTP_CODE_RE.search(lowered))
+        or "budget_exhausted" in lowered
+        or "write_scope_violation" in lowered
+        or "unsupported_isolation" in lowered
+    )
+
+
 def _is_transient_stop_reason(stop_reason: str) -> bool:
     """Return True when a non-completed driver ``stop_reason`` indicates a transient failure."""
     lowered = (stop_reason or "").strip().lower()
-    if not lowered:
-        return False
-    if (
-        any(marker in lowered for marker in _PERMANENT_PROVIDER_ERROR_MARKERS)
-        or bool(_PERMANENT_HTTP_CODE_RE.search(lowered))
-    ):
+    if not lowered or _is_permanent_provider_failure(lowered):
         return False
     return (
         any(marker in lowered for marker in _TRANSIENT_PROVIDER_ERROR_MARKERS)
@@ -4463,6 +4503,9 @@ _ACTION_HERMES_TOOLS: frozenset[str] = frozenset(
         "run_local_fast_checks",
         "run_independent_verification",
     }
+)
+_SIDE_EFFECT_HERMES_TOOLS: frozenset[str] = _ACTION_HERMES_TOOLS | frozenset(
+    {"prepare_acceptance_spec", "propose_holdout_case"}
 )
 _STATUS_RECEIPT_HERMES_TOOLS: frozenset[str] = frozenset(
     {

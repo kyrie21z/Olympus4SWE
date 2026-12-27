@@ -1216,7 +1216,16 @@ class _PiTurn:
         if self._thinking_level:
             command += ["--thinking", self._thinking_level]
         if request.disable_tools:
-            command += ["--no-tools"]
+            if request.mcp_servers:
+                mcp_globs = ",".join(f"mcp__{spec.name}__*" for spec in request.mcp_servers)
+                command += [
+                    "--tools",
+                    mcp_globs,
+                    "--exclude-tools",
+                    f"{_FORBIDDEN_WRITE_TOOLS},{_READ_ONLY_TOOLS}",
+                ]
+            else:
+                command += ["--no-tools"]
         elif request.host_exec_mode:
             if _ZEUS_GUARD_PATH.is_file():
                 command += ["--extension", str(_ZEUS_GUARD_PATH)]

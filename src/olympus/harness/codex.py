@@ -32,6 +32,7 @@ from olympus.harness.driver import (
     TurnOutcome,
     format_prompt_with_images,
 )
+from olympus.harness.holdout_isolation import wrap_command_with_holdout_isolation
 from olympus.harness.receipt import build_turn_receipt
 from olympus.harness.worktree import SandboxHandle, snapshot_sandbox_state
 from olympus.tools.aci import build_sandbox_env
@@ -246,7 +247,10 @@ def _prepare_runtime(request: DriverTurnRequest, state: Path, api_key: str) -> d
     env = _runtime_env(
         state,
         build_sandbox_env(
-            request.workspace_path, host_root=request.env_root, tmp_dir=state / "tmp"
+            request.workspace_path,
+            host_root=request.env_root,
+            tmp_dir=state / "tmp",
+            strip_olympus_home=request.strip_olympus_home,
         ),
     )
     if api_key:
@@ -283,7 +287,7 @@ def _prepare_runtime(request: DriverTurnRequest, state: Path, api_key: str) -> d
         "apps = false",
         "hooks = false",
     ]
-    if request.disable_tools:
+    if request.disable_tools or (request.read_only and bool(request.mcp_servers)):
         # shell_tool gates registration even where Codex forces unified_exec on.
         config += [
             "shell_tool = false",
@@ -539,9 +543,15 @@ class _CodexTurn:
                     flags = 0
                     if sys.platform == "win32":
                         flags = subprocess.CREATE_NEW_PROCESS_GROUP
+                    command = self._command()
+                    if self.request.masked_host_paths:
+                        command = wrap_command_with_holdout_isolation(
+                            command,
+                            self.request.masked_host_paths,
+                        )
                     try:
                         process = subprocess.Popen(
-                            self._command(),
+                            command,
                             cwd=self.request.workspace_path,
                             env=env,
                             stdin=prompt,
@@ -631,7 +641,11 @@ class _CodexTurn:
         tool = _TOOL_NAMES.get(item_type) if isinstance(item_type, str) else None
         if tool is None or not isinstance(item_id, str) or item_id in self.finished_tools:
             return
-        if self.request.disable_tools:
+        native_tools_blocked = (
+            self.request.disable_tools
+            or (self.request.read_only and bool(self.request.mcp_servers))
+        )
+        if native_tools_blocked and not (bool(self.request.mcp_servers) and tool == "mcp"):
             self.failed = True
             if self.blocked_tool is None:
                 self.blocked_tool = tool
@@ -698,15 +712,25 @@ class CodexDriver:
                 reason = "budget_exhausted: Codex could not reserve a turn"
         if not reason:
             try:
-                # Keep the same deterministic matcher as the orchestrator, including for
-                # callers that invoke the Driver directly without going through Stage 2.
-                sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
-                baseline = snapshot_sandbox_state(sandbox)
+                skip_host_diff_gate = request.read_only and bool(request.mcp_servers)
+                sandbox: SandboxHandle | None = None
+                baseline: Any = None
+                if not skip_host_diff_gate:
+                    # Keep the same deterministic matcher as the orchestrator, including for
+                    # callers that invoke the Driver directly without going through Stage 2.
+                    sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
+                    baseline = snapshot_sandbox_state(sandbox)
                 try:
                     turn.execute(on_handle)
                 except _CodexAuthError as exc:
                     reason = f"codex_error: {exc}"
-                if turn.launched and not turn.cancelled:
+                if (
+                    not skip_host_diff_gate
+                    and sandbox is not None
+                    and baseline is not None
+                    and turn.launched
+                    and not turn.cancelled
+                ):
                     read_only = request.read_only or request.disable_tools
                     gate = run_diff_gate(
                         sandbox,

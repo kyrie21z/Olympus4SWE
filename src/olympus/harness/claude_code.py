@@ -163,6 +163,8 @@ def _safe_argv(command: list[str]) -> list[str]:
 
 def _allowed_tools_for(request: DriverTurnRequest) -> tuple[str, ...]:
     if request.disable_tools:
+        if request.mcp_servers:
+            return tuple(f"mcp__{spec.name}__*" for spec in request.mcp_servers)
         return ()
     base = (
         _READ_ONLY_TOOLS
@@ -429,8 +431,9 @@ class _Turn:
         if request.masked_host_paths:
             command = wrap_command_with_holdout_isolation(command, request.masked_host_paths)
         self._trace({"event": "claude_code.spawn", "argv": _safe_argv(command)})
-        self.sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
-        self.baseline = snapshot_sandbox_state(self.sandbox)
+        if not (request.read_only and request.mcp_servers):
+            self.sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
+            self.baseline = snapshot_sandbox_state(self.sandbox)
         try:
             self.process = subprocess.Popen(
                 command, cwd=request.workspace_path, env=env, stdin=subprocess.DEVNULL,

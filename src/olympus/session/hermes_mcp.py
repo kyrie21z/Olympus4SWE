@@ -183,7 +183,7 @@ class HermesMcpBridge(LocalMcpBridge):
                     if decision.prompt_message:
                         output = f"{output}\n\n[STALL GUARD HALT]\n{decision.prompt_message}"
 
-        self._emit_callback(tool_name, arguments, output, not is_err)
+            self._emit_callback(tool_name, arguments, output, not is_err)
 
         if halt_to_notify is not None and self._on_stall_halt is not None:
             with suppress(Exception):

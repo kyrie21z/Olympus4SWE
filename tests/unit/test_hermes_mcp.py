@@ -18,6 +18,7 @@ from olympus.core.store import RunStore
 from olympus.harness.antigravity import AntigravityDriver
 from olympus.harness.claude_code import _allowed_tools_for as _claude_allowed_tools_for
 from olympus.harness.claude_code import _write_claude_mcp_config
+from olympus.harness.codex import _prepare_runtime as _codex_prepare_runtime
 from olympus.harness.driver import (
     DriverTarget,
     DriverTurnRequest,
@@ -825,3 +826,280 @@ def test_hermes_stdio_mcp_proxy_forwards_jsonrpc(tmp_path: Path) -> None:
         tool_names = {t["name"] for t in responses[1]["result"]["tools"]}
         assert "list_workflows" in tool_names
 
+
+def test_hermes_unbound_disables_native_tools_and_holdout_vault_sets_masks(
+    tmp_path: Path,
+) -> None:
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    seen_unbound: list[DriverTurnRequest] = []
+
+    def _unbound_handler(request: DriverTurnRequest) -> TurnOutcome:
+        seen_unbound.append(request)
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content="Unbound reply",
+            steps_taken=1,
+            total_input_tokens=5,
+            total_output_tokens=5,
+            driver_name="pi",
+        )
+
+    unbound_provider = DriverLLMProvider(
+        target=DriverTarget(driver="pi", model="gemini-helium", thinking_level="high"),
+        workspace_root=tmp_path,
+        driver=_FakeNativeMcpDriver(_unbound_handler),
+        actor="hermes",
+    )
+    svc_unbound = HermesService(
+        store=store,
+        provider=unbound_provider,
+        config=HermesConfig(workspace_root=None, olympus_home=olympus_home),
+    )
+    t_unbound, _ = svc_unbound.send_message("Unbound question")
+    assert t_unbound.stop_reason == "completed"
+    assert len(seen_unbound) == 1
+    assert seen_unbound[0].disable_tools is True
+    assert len(seen_unbound[0].mcp_servers) == 1
+
+    # Verify drivers keep mounted MCP tools when disable_tools=True + mcp_servers non-empty
+    mcp_spec = seen_unbound[0].mcp_servers[0]
+    pi_turn = _PiTurn(
+        request=seen_unbound[0],
+        binary="pi",
+        supports_rpc=True,
+        store=None,
+        run_id=None,
+        provider=None,
+        cancel_grace_seconds=3.0,
+        term_grace_seconds=2.0,
+        scope_guard_path=tmp_path / "missing_scope_guard.ts",
+        emit=None,
+    )
+    pi_argv = pi_turn._build_command()
+    assert "--no-tools" not in pi_argv
+    assert pi_argv[pi_argv.index("--tools") + 1] == "mcp__olympus_hermes__*"
+    assert "read" in pi_argv[pi_argv.index("--exclude-tools") + 1].split(",")
+    oc_perms = _build_agent_permissions(seen_unbound[0])
+    assert oc_perms["*"] == "deny"
+    assert oc_perms["olympus_hermes_*"] == "allow"
+    assert "read" not in oc_perms
+    assert _claude_allowed_tools_for(seen_unbound[0]) == ("mcp__olympus_hermes__*",)
+
+    # Verify Codex read_only + MCP disables shell_tool/unified_exec
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    codex_state = tmp_path / "codex_state"
+    codex_state.mkdir()
+    codex_req = DriverTurnRequest(
+        workspace_path=ws,
+        env_root=ws,
+        system_prompt="hermes",
+        user_prompt="inspect",
+        actor="hermes",
+        read_only=True,
+        write_scope=[],
+        strict_scope=True,
+        strip_olympus_home=True,
+        mcp_servers=[mcp_spec],
+    )
+    _codex_prepare_runtime(codex_req, codex_state, api_key="")
+    codex_cfg = (codex_state / "config.toml").read_text(encoding="utf-8")
+    assert "shell_tool = false" in codex_cfg
+    assert "unified_exec = false" in codex_cfg
+    assert "[mcp_servers.olympus_hermes]" in codex_cfg
+
+    # Verify holdout vault masks + strip_olympus_home when orchestrator has holdout isolation
+    holdout_root = olympus_home / "projects" / "demo-proj" / "verification"
+    holdout_root.mkdir(parents=True)
+    (holdout_root / "suite.json").write_text("{}\n", encoding="utf-8")
+    seen_bound: list[DriverTurnRequest] = []
+
+    def _bound_handler(request: DriverTurnRequest) -> TurnOutcome:
+        seen_bound.append(request)
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content="Bound reply",
+            steps_taken=1,
+            total_input_tokens=5,
+            total_output_tokens=5,
+            driver_name="pi",
+        )
+
+    bound_provider = DriverLLMProvider(
+        target=DriverTarget(driver="pi", model="gemini-helium", thinking_level="high"),
+        workspace_root=ws,
+        driver=_FakeNativeMcpDriver(_bound_handler),
+        actor="hermes",
+    )
+    svc_bound = HermesService(
+        store=RunStore(tmp_path / "state2" / "olympus.db"),
+        provider=bound_provider,
+        config=HermesConfig(
+            workspace_root=ws,
+            olympus_home=olympus_home,
+            project_slug="demo-proj",
+            enable_worker_orchestration=True,
+        ),
+    )
+    try:
+        t_bound, _ = svc_bound.send_message("Check repo")
+    finally:
+        svc_bound.close()
+    assert t_bound.stop_reason == "completed"
+    assert seen_bound[0].strip_olympus_home is True
+    assert str(holdout_root.resolve()) in seen_bound[0].masked_host_paths
+
+
+def test_hermes_no_replay_after_side_effect_and_clean_cold_retry_and_preserve_warm_on_auth_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    olympus_home = tmp_path / "olympus_home"
+    monkeypatch.setattr(hermes_mod, "_sleep_transient_retry", lambda _attempt: None)
+
+    # 1. Non-idempotent side-effect tool succeeded -> must NOT replay on subsequent stream drop
+    store1 = RunStore(tmp_path / "state1" / "olympus.db")
+    dispatched: list[str] = []
+    calls_1 = 0
+
+    def _side_effect_then_drop(request: DriverTurnRequest) -> TurnOutcome:
+        nonlocal calls_1
+        calls_1 += 1
+        mcp = request.mcp_servers[0]
+        assert mcp.url is not None
+        status, resp = _post_json(
+            mcp.url,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_run",
+                    "arguments": {
+                        "workflow_name": "investigate",
+                        "title": "Investigate issue",
+                        "raw_input": "Investigate why tests failed",
+                        "rationale": "Run read-only investigation",
+                    },
+                },
+            },
+            token=request.extra_env["OLYMPUS_HERMES_MCP_TOKEN"],
+        )
+        assert status == 200
+        assert resp["result"]["isError"] is False
+        dispatched.append("ok")
+        return TurnOutcome(
+            completed=False,
+            stop_reason="stream_error: 503 service unavailable",
+            final_content="",
+            steps_taken=1,
+            total_input_tokens=10,
+            total_output_tokens=0,
+            driver_name="pi",
+        )
+
+    svc1 = HermesService(
+        store=store1,
+        provider=DriverLLMProvider(
+            target=DriverTarget(driver="pi", model="gemini-4-neon", thinking_level="high"),
+            workspace_root=ws,
+            driver=_FakeNativeMcpDriver(_side_effect_then_drop),
+            actor="hermes",
+        ),
+        config=HermesConfig(workspace_root=ws, olympus_home=olympus_home),
+    )
+    t1, _ = svc1.send_message("Dispatch investigation")
+    assert calls_1 == 1
+    assert len(dispatched) == 1
+    assert t1.stop_reason.startswith("provider_error:")
+    assert len(t1.dispatched_runs) == 1
+
+    # 2. Cold-start transient retry cleans partial session_dir before Attempt 2
+    store2 = RunStore(tmp_path / "state2" / "olympus.db")
+    partial_present_on_retry: list[bool] = []
+    calls_2 = 0
+
+    def _cold_partial_then_ok(request: DriverTurnRequest) -> TurnOutcome:
+        nonlocal calls_2
+        calls_2 += 1
+        assert request.session_dir is not None
+        if calls_2 == 1:
+            request.session_dir.mkdir(parents=True, exist_ok=True)
+            (request.session_dir / "partial.jsonl").write_text("{truncated", encoding="utf-8")
+            return TurnOutcome(
+                completed=False,
+                stop_reason="stream_error: 503 service unavailable",
+                final_content="",
+                steps_taken=1,
+                total_input_tokens=5,
+                total_output_tokens=0,
+                driver_name="pi",
+            )
+        partial_present_on_retry.append((request.session_dir / "partial.jsonl").exists())
+        request.session_dir.mkdir(parents=True, exist_ok=True)
+        (request.session_dir / "session.jsonl").write_text(
+            json.dumps({"type": "session", "id": request.session_id}) + "\n",
+            encoding="utf-8",
+        )
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content="Clean retry succeeded.",
+            steps_taken=1,
+            total_input_tokens=15,
+            total_output_tokens=10,
+            driver_name="pi",
+            session_id=request.session_id,
+            native_session_persisted=True,
+        )
+
+    svc2 = HermesService(
+        store=store2,
+        provider=DriverLLMProvider(
+            target=DriverTarget(driver="pi", model="gemini-4-neon", thinking_level="high"),
+            workspace_root=ws,
+            driver=_FakeNativeMcpDriver(_cold_partial_then_ok),
+            actor="hermes",
+        ),
+        config=HermesConfig(workspace_root=ws, olympus_home=olympus_home),
+    )
+    t2, _ = svc2.send_message("Cold retry test")
+    assert t2.stop_reason == "completed"
+    assert partial_present_on_retry == [False]
+
+    # 3. Permanent auth error on warm session does NOT wipe healthy session_dir
+    warm_calls = 0
+
+    def _warm_auth_fail(request: DriverTurnRequest) -> TurnOutcome:
+        nonlocal warm_calls
+        warm_calls += 1
+        return TurnOutcome(
+            completed=False,
+            stop_reason="provider_error: HTTP 401 unauthorized invalid_api_key",
+            final_content="",
+            steps_taken=1,
+            total_input_tokens=0,
+            total_output_tokens=0,
+            driver_name="pi",
+        )
+
+    svc2_auth_fail = HermesService(
+        store=store2,
+        provider=DriverLLMProvider(
+            target=DriverTarget(driver="pi", model="gemini-4-neon", thinking_level="high"),
+            workspace_root=ws,
+            driver=_FakeNativeMcpDriver(_warm_auth_fail),
+            actor="hermes",
+        ),
+        config=HermesConfig(workspace_root=ws, olympus_home=olympus_home),
+    )
+    t3, _ = svc2_auth_fail.send_message("Warm auth error", thread_id=t2.thread.thread_id)
+    assert warm_calls == 1
+    assert t3.stop_reason.startswith("provider_error:")
+    session_metas = list((olympus_home / "hermes_sessions").rglob(".session_meta.json"))
+    assert len(session_metas) == 1

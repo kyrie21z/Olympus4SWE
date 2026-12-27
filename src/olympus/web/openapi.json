@@ -8705,6 +8705,13 @@
       "SendZeusMessageRequest": {
         "additionalProperties": false,
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusAttachmentRef"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "base_url": {
             "anyOf": [
               {
@@ -8728,6 +8735,7 @@
             "title": "Idle Distill Minutes"
           },
           "message": {
+            "default": "",
             "title": "Message",
             "type": "string"
           },
@@ -8792,9 +8800,6 @@
             "title": "Target Project Slug"
           }
         },
-        "required": [
-          "message"
-        ],
         "title": "SendZeusMessageRequest",
         "type": "object"
       },
@@ -8915,6 +8920,13 @@
       "SteerZeusThreadRequest": {
         "additionalProperties": false,
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusAttachmentRef"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "base_url": {
             "anyOf": [
               {
@@ -8938,6 +8950,7 @@
             "title": "Idle Distill Minutes"
           },
           "message": {
+            "default": "",
             "title": "Message",
             "type": "string"
           },
@@ -9011,9 +9024,6 @@
             "title": "Target Project Slug"
           }
         },
-        "required": [
-          "message"
-        ],
         "title": "SteerZeusThreadRequest",
         "type": "object"
       },
@@ -10712,6 +10722,124 @@
         "title": "WorkspaceSummary",
         "type": "object"
       },
+      "ZeusAttachmentRef": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment_id": {
+            "minLength": 1,
+            "title": "Attachment Id",
+            "type": "string"
+          },
+          "mime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mime Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "attachment_id"
+        ],
+        "title": "ZeusAttachmentRef",
+        "type": "object"
+      },
+      "ZeusAttachmentUploadResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment": {
+            "$ref": "#/components/schemas/ZeusAttachmentView"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "attachment"
+        ],
+        "title": "ZeusAttachmentUploadResponse",
+        "type": "object"
+      },
+      "ZeusAttachmentView": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment_id": {
+            "title": "Attachment Id",
+            "type": "string"
+          },
+          "mime_type": {
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/gif",
+              "image/webp"
+            ],
+            "title": "Mime Type",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "attachment_id",
+          "name",
+          "mime_type",
+          "size_bytes",
+          "url"
+        ],
+        "title": "ZeusAttachmentView",
+        "type": "object"
+      },
       "ZeusBudgetSummary": {
         "additionalProperties": false,
         "properties": {
@@ -11104,6 +11232,13 @@
       "ZeusMessageView": {
         "additionalProperties": false,
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusAttachmentView"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "content": {
             "title": "Content",
             "type": "string"
@@ -11360,6 +11495,13 @@
       "ZeusQueuedMessageView": {
         "additionalProperties": false,
         "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusAttachmentView"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -13851,6 +13993,101 @@
           }
         },
         "summary": "Delete Workspace"
+      }
+    },
+    "/api/zeus/attachments": {
+      "post": {
+        "operationId": "upload_zeus_attachment_api_zeus_attachments_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusAttachmentUploadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Upload Zeus Attachment"
+      }
+    },
+    "/api/zeus/attachments/{attachment_id}": {
+      "get": {
+        "operationId": "get_zeus_attachment_api_zeus_attachments__attachment_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "attachment_id",
+            "required": true,
+            "schema": {
+              "title": "Attachment Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Zeus Attachment"
       }
     },
     "/api/zeus/digests": {

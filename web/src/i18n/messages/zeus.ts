@@ -502,6 +502,23 @@ export const EN: Record<string, string> = {
     "This project has {delegations} active delegation(s). Archiving hides it without deleting local files.",
   "该项目仍有活跃任务。归档仅隐藏项目，不会删除本地文件。":
     "This project still has active work. Archiving hides it without deleting local files.",
+  "上传图片失败": "Failed to upload image",
+  "附加图片（或直接 Ctrl+V 粘贴截图）": "Attach image (or paste screenshot with Ctrl+V)",
+  "松开鼠标以添加图片": "Drop images to attach",
+  "正在上传图片…": "Uploading image…",
+  "移除图片": "Remove image",
+  "重新上传": "Retry upload",
+  "仅支持 PNG、JPEG、GIF、WebP 图片（不支持 SVG）":
+    "Only PNG, JPEG, GIF, and WebP images are supported (SVG is not allowed)",
+  "单张图片不能超过 10 MiB": "Each image must be 10 MiB or smaller",
+  "单条消息最多附带 6 张图片": "Up to 6 images can be attached per message",
+  "无法读取剪贴板中的图片，请重试或点击图片按钮选择文件":
+    "Could not read image from clipboard. Retry or use the image picker button.",
+  "请等待图片上传完成或移除失败图片后再发送":
+    "Wait for image uploads to finish or remove failed images before sending",
+  "在新标签页打开原图": "Open original in new tab",
+  "关闭预览": "Close preview",
+  "查看图片": "Preview image",
 };
 
 export const ZH: Record<string, string> = {};

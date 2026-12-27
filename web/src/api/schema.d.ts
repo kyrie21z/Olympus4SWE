@@ -534,6 +534,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zeus/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upload Zeus Attachment */
+        post: operations["upload_zeus_attachment_api_zeus_attachments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/zeus/attachments/{attachment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Zeus Attachment */
+        get: operations["get_zeus_attachment_api_zeus_attachments__attachment_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/zeus/digests": {
         parameters: {
             query?: never;
@@ -4082,11 +4116,16 @@ export interface components {
         };
         /** SendZeusMessageRequest */
         SendZeusMessageRequest: {
+            /** Attachments */
+            attachments?: components["schemas"]["ZeusAttachmentRef"][];
             /** Base Url */
             base_url?: string | null;
             /** Idle Distill Minutes */
             idle_distill_minutes?: number | null;
-            /** Message */
+            /**
+             * Message
+             * @default
+             */
             message: string;
             /** Model */
             model?: string | null;
@@ -4147,11 +4186,16 @@ export interface components {
         };
         /** SteerZeusThreadRequest */
         SteerZeusThreadRequest: {
+            /** Attachments */
+            attachments?: components["schemas"]["ZeusAttachmentRef"][];
             /** Base Url */
             base_url?: string | null;
             /** Idle Distill Minutes */
             idle_distill_minutes?: number | null;
-            /** Message */
+            /**
+             * Message
+             * @default
+             */
             message: string;
             /**
              * Mode
@@ -4770,6 +4814,45 @@ export interface components {
             /** Workspace Id */
             workspace_id: string;
         };
+        /** ZeusAttachmentRef */
+        ZeusAttachmentRef: {
+            /** Attachment Id */
+            attachment_id: string;
+            /** Mime Type */
+            mime_type?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Size Bytes */
+            size_bytes?: number | null;
+            /** Url */
+            url?: string | null;
+        };
+        /** ZeusAttachmentUploadResponse */
+        ZeusAttachmentUploadResponse: {
+            attachment: components["schemas"]["ZeusAttachmentView"];
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+        };
+        /** ZeusAttachmentView */
+        ZeusAttachmentView: {
+            /** Attachment Id */
+            attachment_id: string;
+            /**
+             * Mime Type
+             * @enum {string}
+             */
+            mime_type: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+            /** Name */
+            name: string;
+            /** Size Bytes */
+            size_bytes: number;
+            /** Url */
+            url: string;
+        };
         /** ZeusBudgetSummary */
         ZeusBudgetSummary: {
             /** Active Runs */
@@ -4909,6 +4992,8 @@ export interface components {
         };
         /** ZeusMessageView */
         ZeusMessageView: {
+            /** Attachments */
+            attachments?: components["schemas"]["ZeusAttachmentView"][];
             /** Content */
             content: string;
             /** Created At */
@@ -5036,6 +5121,8 @@ export interface components {
         };
         /** ZeusQueuedMessageView */
         ZeusQueuedMessageView: {
+            /** Attachments */
+            attachments?: components["schemas"]["ZeusAttachmentView"][];
             /** Created At */
             created_at: string;
             /** Message */
@@ -6553,6 +6640,93 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeleteWorkspaceResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    upload_zeus_attachment_api_zeus_attachments_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusAttachmentUploadResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    get_zeus_attachment_api_zeus_attachments__attachment_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attachment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Bad Request */

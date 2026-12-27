@@ -1687,3 +1687,108 @@ def test_zeus_sidebar_project_rename_archive_unarchive_and_ime_guard(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_zeus_composer_paste_image_upload_and_message_echo(
+    browser, tmp_path: Path
+) -> None:
+    """Ctrl+V paste image uploads, previews in composer, echoes in bubble, and opens lightbox."""
+    expect = playwright.expect
+    received_attachments: list[list[dict[str, Any]]] = []
+
+    def _factory(
+        *,
+        olympus_home: Path,
+        provider: Any = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        record_only: bool = False,
+        control_plane: bool = False,
+        **_: Any,
+    ) -> ZeusService:
+        mock_provider = MockLLMProvider(
+            [
+                LLMResponse(
+                    content="Got your screenshot and inspected the layout.",
+                    usage=UsageStats(input_tokens=12, output_tokens=10),
+                )
+            ]
+        )
+        svc = ZeusService(
+            provider=mock_provider,
+            config=ZeusConfig(
+                olympus_home=olympus_home,
+                use_external_host_driver=False,
+            ),
+        )
+        orig_send = svc.send_message
+
+        def _wrapped_send(message: str, **kwargs: Any):
+            atts = kwargs.get("attachments") or ()
+            received_attachments.append([a.model_dump(mode="json") for a in atts])
+            return orig_send(message, **kwargs)
+
+        svc.send_message = _wrapped_send  # type: ignore[method-assign]
+        return svc
+
+    ctx = _start_server(tmp_path, zeus_service_factory=_factory)
+    try:
+        page = browser.new_page(viewport={"width": 1280, "height": 860})
+        url = ctx["url"]
+        page.goto(f"{url}/")
+        composer = page.locator("#zeus-composer-input")
+        expect(composer).to_be_visible(timeout=10_000)
+
+        # Simulate Ctrl+V pasting a PNG screenshot into #zeus-composer-input.
+        png_b64 = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+            "AAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        )
+        page.evaluate(
+            """(b64) => {
+              const bin = atob(b64);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              const file = new File([bytes], "clipboard-capture.png", { type: "image/png" });
+              const dt = new DataTransfer();
+              dt.items.add(file);
+              const ev = new ClipboardEvent("paste", {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt,
+              });
+              document.getElementById("zeus-composer-input").dispatchEvent(ev);
+            }""",
+            png_b64,
+        )
+
+        # Compact thumbnail strip appears and reaches ready state.
+        thumb = page.locator('#zeus-composer-attachments [data-attachment-status="ready"]')
+        expect(thumb).to_have_count(1, timeout=10_000)
+
+        # Send with text + pasted image.
+        composer.fill("Inspect this pasted screenshot")
+        page.locator("#zeus-composer-send").click()
+
+        # Composer strip clears and message bubble echoes the claimed image thumbnail.
+        expect(page.locator("#zeus-composer-attachments")).to_have_count(0, timeout=10_000)
+        msg_att = page.locator('[data-role="user"] [data-message-attachment]')
+        expect(msg_att).to_have_count(1, timeout=10_000)
+        expect(page.locator("#zeus-timeline")).to_contain_text(
+            "Got your screenshot and inspected the layout.", timeout=10_000
+        )
+        assert len(received_attachments) == 1
+        assert len(received_attachments[0]) == 1
+        assert received_attachments[0][0]["name"] == "clipboard-capture.png"
+        assert not received_attachments[0][0]["attachment_id"].startswith("pending-")
+
+        # Clicking the thumbnail opens the lightweight preview modal; Escape closes it.
+        msg_att.first.click()
+        lightbox = page.locator("#zeus-image-lightbox")
+        expect(lightbox).to_be_visible(timeout=5_000)
+        page.keyboard.press("Escape")
+        expect(lightbox).to_have_count(0, timeout=5_000)
+
+        page.close()
+    finally:
+        _stop_server(ctx)

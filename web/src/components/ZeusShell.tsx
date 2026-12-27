@@ -12,10 +12,13 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  ExternalLink,
   FolderGit2,
   History,
+  ImagePlus,
   Inbox,
   Layers,
+  Loader2,
   Moon,
   PanelLeft,
   Pencil,
@@ -29,7 +32,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 
 import { ApiError } from "../api/client";
 import { useZeusStream } from "../api/useZeusStream";
@@ -43,7 +46,10 @@ import {
   renameZeusThread,
   sendZeusMessage,
   steerZeusThread,
+  uploadZeusAttachment,
   type EscalationView,
+  type ZeusAttachmentRef,
+  type ZeusAttachmentView,
   type ZeusDelegationView,
   type ZeusDigestView,
   type ZeusMessageView,
@@ -137,6 +143,104 @@ function summarizeToolCall(call: Record<string, unknown>): string {
     }
   }
   return name;
+}
+
+type ComposerAttachmentItem = {
+  localId: string;
+  file: File;
+  name: string;
+  previewUrl: string;
+  status: "uploading" | "ready" | "error";
+  attachment?: ZeusAttachmentView;
+  error?: string;
+};
+
+type LightboxAttachment = {
+  url: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+};
+
+const MAX_COMPOSER_ATTACHMENTS = 6;
+const MAX_COMPOSER_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const ALLOWED_ATTACHMENT_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+const ALLOWED_ATTACHMENT_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
+
+function isSupportedImageFile(file: File): boolean {
+  const mime = (file.type || "").toLowerCase();
+  if (mime === "image/svg+xml" || /\.svg$/i.test(file.name || "")) {
+    return false;
+  }
+  if (ALLOWED_ATTACHMENT_MIMES.has(mime)) {
+    return true;
+  }
+  if (!mime && ALLOWED_ATTACHMENT_EXT_RE.test(file.name || "")) {
+    return true;
+  }
+  return false;
+}
+
+function formatAttachmentBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function makeLocalAttachmentId(): string {
+  return `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function extractClipboardImageFiles(data: DataTransfer | null): {
+  files: File[];
+  hadUnsupportedImage: boolean;
+  readFailed: boolean;
+} {
+  if (!data) {
+    return { files: [], hadUnsupportedImage: false, readFailed: false };
+  }
+  const seen = new Set<string>();
+  const files: File[] = [];
+  let hadUnsupportedImage = false;
+  let readFailed = false;
+
+  const considerFile = (file: File | null, fallbackMime = "") => {
+    if (!file) {
+      if (fallbackMime.startsWith("image/")) {
+        readFailed = true;
+      }
+      return;
+    }
+    const key = `${file.name}:${file.size}:${file.type}:${file.lastModified}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const mime = (file.type || fallbackMime || "").toLowerCase();
+    if (isSupportedImageFile(file)) {
+      files.push(file);
+    } else if (mime.startsWith("image/") || /\.svg$/i.test(file.name || "")) {
+      hadUnsupportedImage = true;
+    }
+  };
+
+  if (data.items && data.items.length > 0) {
+    for (let i = 0; i < data.items.length; i += 1) {
+      const item = data.items[i];
+      if (item.kind !== "file") continue;
+      considerFile(item.getAsFile(), item.type);
+    }
+  }
+  if (data.files && data.files.length > 0) {
+    for (let i = 0; i < data.files.length; i += 1) {
+      considerFile(data.files[i]);
+    }
+  }
+  return { files, hadUnsupportedImage, readFailed };
 }
 
 function nyxProvenanceForMessage(msg: ZeusMessageView): "recall" | "update" | null {
@@ -360,6 +464,13 @@ export function ZeusShell({
   const highlightTimerRef = useRef<number | null>(null);
 
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef<number>(0);
+  const [composerAttachments, setComposerAttachments] = useState<ComposerAttachmentItem[]>([]);
+  const composerAttachmentsRef = useRef<ComposerAttachmentItem[]>([]);
+  const [isDraggingImages, setIsDraggingImages] = useState(false);
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
+  const [lightboxAttachment, setLightboxAttachment] = useState<LightboxAttachment | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const lastFingerprintRef = useRef<string>("");
   const loadSeqRef = useRef<number>(0);
@@ -1094,17 +1205,254 @@ export function ZeusShell({
     }
   }
 
+  const clearComposerAttachments = useCallback(() => {
+    setComposerAttachments((prev) => {
+      for (const item of prev) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+      return [];
+    });
+    setAttachmentNotice(null);
+  }, []);
+
+  useEffect(() => {
+    composerAttachmentsRef.current = composerAttachments;
+  }, [composerAttachments]);
+
+  useEffect(() => {
+    return () => {
+      for (const item of composerAttachmentsRef.current) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!lightboxAttachment) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setLightboxAttachment(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxAttachment]);
+
+  const startAttachmentUpload = useCallback(
+    (localId: string, file: File) => {
+      void uploadZeusAttachment(file)
+        .then((res) => {
+          setComposerAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    status: "ready",
+                    attachment: res.attachment,
+                    name: res.attachment.name,
+                    error: undefined,
+                  }
+                : item,
+            ),
+          );
+        })
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : t("上传图片失败");
+          setComposerAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? {
+                    ...item,
+                    status: "error",
+                    error: message,
+                  }
+                : item,
+            ),
+          );
+        });
+    },
+    [t],
+  );
+
+  const enqueueImageFiles = useCallback(
+    (incoming: File[]) => {
+      if (incoming.length === 0) return;
+      const notices: string[] = [];
+      const currentCount = composerAttachmentsRef.current.length;
+      let remainingSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - currentCount);
+      const accepted: ComposerAttachmentItem[] = [];
+
+      for (const file of incoming) {
+        if (!isSupportedImageFile(file)) {
+          notices.push(t("仅支持 PNG、JPEG、GIF、WebP 图片（不支持 SVG）"));
+          continue;
+        }
+        if (file.size > MAX_COMPOSER_ATTACHMENT_BYTES) {
+          notices.push(t("单张图片不能超过 10 MiB"));
+          continue;
+        }
+        if (remainingSlots <= 0) {
+          notices.push(t("单条消息最多附带 6 张图片"));
+          break;
+        }
+        remainingSlots -= 1;
+        const localId = makeLocalAttachmentId();
+        const fallbackExt =
+          file.type === "image/jpeg"
+            ? "jpg"
+            : file.type === "image/gif"
+              ? "gif"
+              : file.type === "image/webp"
+                ? "webp"
+                : "png";
+        const displayName = file.name?.trim() || `pasted-image.${fallbackExt}`;
+        accepted.push({
+          localId,
+          file,
+          name: displayName,
+          previewUrl: URL.createObjectURL(file),
+          status: "uploading",
+        });
+      }
+
+      if (notices.length > 0) {
+        setAttachmentNotice(Array.from(new Set(notices)).join("；"));
+      } else {
+        setAttachmentNotice(null);
+      }
+      if (accepted.length === 0) return;
+
+      setComposerAttachments((prev) => [...prev, ...accepted]);
+      for (const item of accepted) {
+        startAttachmentUpload(item.localId, item.file);
+      }
+    },
+    [startAttachmentUpload, t],
+  );
+
+  const removeComposerAttachment = useCallback((localId: string) => {
+    setComposerAttachments((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((item) => item.localId !== localId);
+    });
+  }, []);
+
+  const retryComposerAttachment = useCallback(
+    (localId: string) => {
+      const target = composerAttachmentsRef.current.find((item) => item.localId === localId);
+      if (!target) return;
+      setComposerAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === localId ? { ...item, status: "uploading", error: undefined } : item,
+        ),
+      );
+      startAttachmentUpload(localId, target.file);
+    },
+    [startAttachmentUpload],
+  );
+
+  const handleComposerPaste = useCallback(
+    (e: ClipboardEvent<HTMLElement>) => {
+      const { files, hadUnsupportedImage, readFailed } = extractClipboardImageFiles(
+        e.clipboardData,
+      );
+      if (readFailed) {
+        setAttachmentNotice(t("无法读取剪贴板中的图片，请重试或点击图片按钮选择文件"));
+      } else if (hadUnsupportedImage && files.length === 0) {
+        setAttachmentNotice(t("仅支持 PNG、JPEG、GIF、WebP 图片（不支持 SVG）"));
+      }
+      if (files.length === 0) {
+        return;
+      }
+      const plainText = e.clipboardData?.getData("text/plain") ?? "";
+      if (!plainText) {
+        e.preventDefault();
+      }
+      enqueueImageFiles(files);
+    },
+    [enqueueImageFiles, t],
+  );
+
+  const handleComposerDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingImages(true);
+  }, []);
+
+  const handleComposerDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }, []);
+
+  const handleComposerDragLeave = useCallback((e: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingImages(false);
+    }
+  }, []);
+
+  const handleComposerDrop = useCallback(
+    (e: DragEvent<HTMLDivElement>) => {
+      if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDraggingImages(false);
+      const droppedFiles = Array.from(e.dataTransfer.files ?? []);
+      if (droppedFiles.length > 0) {
+        enqueueImageFiles(droppedFiles);
+      }
+    },
+    [enqueueImageFiles],
+  );
+
+  const readyComposerAttachments = useMemo(
+    () =>
+      composerAttachments
+        .filter((item) => item.status === "ready" && item.attachment)
+        .map((item) => item.attachment!),
+    [composerAttachments],
+  );
+  const hasUploadingAttachments = useMemo(
+    () => composerAttachments.some((item) => item.status === "uploading"),
+    [composerAttachments],
+  );
+  const hasFailedAttachments = useMemo(
+    () => composerAttachments.some((item) => item.status === "error"),
+    [composerAttachments],
+  );
+  const canSubmitComposer =
+    !sending &&
+    !hasUploadingAttachments &&
+    !hasFailedAttachments &&
+    (Boolean(draft.trim()) || readyComposerAttachments.length > 0);
+
   async function submitMessage(
     rawText: string,
     intent?: "send" | "steer" | "queue",
   ) {
     const text = rawText.trim();
-    if (!text || sending) return;
+    if (sending) return;
+    if (hasUploadingAttachments || hasFailedAttachments) {
+      setAttachmentNotice(t("请等待图片上传完成或移除失败图片后再发送"));
+      return;
+    }
+    const attachmentRefs: ZeusAttachmentRef[] = readyComposerAttachments.map((att) => ({
+      attachment_id: att.attachment_id,
+      name: att.name,
+    }));
+    if (!text && attachmentRefs.length === 0) return;
 
     historyCursorRef.current = null;
     draftBeforeHistoryRef.current = "";
 
-    if (text === "/recall" || text.startsWith("/recall ")) {
+    if (attachmentRefs.length === 0 && (text === "/recall" || text.startsWith("/recall "))) {
       const query = text.slice("/recall".length).trim();
       setDraft("");
       onOpenNyx({ tab: "search", searchQuery: query });
@@ -1116,6 +1464,7 @@ export function ZeusShell({
 
     setSending(true);
     setSendError(null);
+    setAttachmentNotice(null);
     try {
       let sendTargetId = targetThreadId;
       let nextIds = visibleChapterIds;
@@ -1130,15 +1479,19 @@ export function ZeusShell({
         ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
         ...(prefs.defaultModel ? { model: prefs.defaultModel } : {}),
       };
+      const attachmentPayload =
+        attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {};
 
       if (effectiveIntent === "steer" || effectiveIntent === "queue" || isActiveTurnRunning) {
         const mode = effectiveIntent === "queue" ? "queue" : "steer";
         const steered = await steerZeusThread(sendTargetId, {
           message: text,
           mode,
+          ...attachmentPayload,
           ...modelPayload,
         });
         setDraft("");
+        clearComposerAttachments();
         if (steered.turn) {
           setTrackedTurn(steered.turn);
         }
@@ -1163,9 +1516,11 @@ export function ZeusShell({
       } else {
         const accepted = await sendZeusMessage(sendTargetId, {
           message: text,
+          ...attachmentPayload,
           ...modelPayload,
         });
         setDraft("");
+        clearComposerAttachments();
         setTrackedTurn(accepted.turn);
         await loadChapters(nextIds, sendTargetId);
         const refreshedHead = await getZeusThread(sendTargetId);
@@ -1177,10 +1532,12 @@ export function ZeusShell({
           const fallback = await steerZeusThread(targetThreadId, {
             message: text,
             mode: "steer",
+            ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
             ...(prefs.defaultProvider ? { provider: prefs.defaultProvider } : {}),
             ...(prefs.defaultModel ? { model: prefs.defaultModel } : {}),
           });
           setDraft("");
+          clearComposerAttachments();
           if (fallback.turn) setTrackedTurn(fallback.turn);
           await loadChapters(visibleChapterIds, targetThreadId);
           return;
@@ -1267,10 +1624,42 @@ export function ZeusShell({
   const composerBox = (
     <div
       id="zeus-composer"
+      data-dragging={isDraggingImages ? "true" : undefined}
+      onPaste={handleComposerPaste}
+      onDragEnter={handleComposerDragEnter}
+      onDragOver={handleComposerDragOver}
+      onDragLeave={handleComposerDragLeave}
+      onDrop={handleComposerDrop}
       className={cn(
         "relative w-full min-w-0 max-w-[var(--chat-content-max-width)] overflow-hidden rounded-2xl border border-input bg-card shadow-composer transition-colors focus-within:border-ring/70 focus-within:ring-2 focus-within:ring-ring/15",
+        isDraggingImages && "border-primary bg-primary/[0.04] ring-2 ring-primary/30",
       )}
     >
+      <input
+        ref={fileInputRef}
+        id="zeus-composer-file-input"
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const selected = Array.from(e.currentTarget.files ?? []);
+          if (selected.length > 0) {
+            enqueueImageFiles(selected);
+          }
+          e.currentTarget.value = "";
+        }}
+      />
+
+      {isDraggingImages && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-2xl bg-background/75 backdrop-blur-[1px]">
+          <div className="inline-flex items-center gap-2 rounded-full border border-primary/40 bg-card px-3.5 py-1.5 text-xs font-medium text-primary shadow-sm">
+            <ImagePlus className="size-3.5" />
+            <span>{t("松开鼠标以添加图片")}</span>
+          </div>
+        </div>
+      )}
+
       {mentionSuggestions.length > 0 && (
         <div
           id="zeus-mention-menu"
@@ -1290,6 +1679,123 @@ export function ZeusShell({
               <span className="truncate text-muted-foreground">{proj.name}</span>
             </button>
           ))}
+        </div>
+      )}
+
+      {(composerAttachments.length > 0 || attachmentNotice) && (
+        <div
+          id="zeus-composer-attachments"
+          className="flex flex-col gap-2 border-b border-border/50 px-3 pt-2.5 pb-2"
+        >
+          {composerAttachments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {composerAttachments.map((item) => {
+                const isReady = item.status === "ready" && Boolean(item.attachment);
+                const isError = item.status === "error";
+                const isUploading = item.status === "uploading";
+                return (
+                  <div
+                    key={item.localId}
+                    data-composer-attachment={item.attachment?.attachment_id ?? item.localId}
+                    data-attachment-status={item.status}
+                    title={isError ? `${item.name} — ${item.error ?? t("上传图片失败")}` : item.name}
+                    className={cn(
+                      "group relative flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-secondary/50 transition-colors",
+                      isError
+                        ? "border-error/70 ring-1 ring-error/30"
+                        : "border-border/80 hover:border-ring/60",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      disabled={!isReady}
+                      aria-label={`${t("查看图片")}: ${item.name}`}
+                      onClick={() => {
+                        if (item.attachment) {
+                          setLightboxAttachment({
+                            url: item.attachment.url,
+                            name: item.attachment.name,
+                            mimeType: item.attachment.mime_type,
+                            sizeBytes: item.attachment.size_bytes,
+                          });
+                        }
+                      }}
+                      className={cn(
+                        "h-full w-full overflow-hidden p-0 focus:outline-none",
+                        isReady ? "cursor-zoom-in" : "cursor-default",
+                      )}
+                    >
+                      <img
+                        src={item.attachment?.url ?? item.previewUrl}
+                        alt={item.name}
+                        className={cn(
+                          "h-full w-full object-cover transition-opacity",
+                          isUploading && "opacity-55",
+                          isError && "opacity-45",
+                        )}
+                      />
+                    </button>
+
+                    {isUploading && (
+                      <div
+                        className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/45"
+                        aria-label={t("正在上传图片…")}
+                      >
+                        <Loader2 className="size-4 animate-spin text-foreground" />
+                      </div>
+                    )}
+
+                    {isError && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-background/60">
+                        <button
+                          type="button"
+                          data-retry-attachment={item.localId}
+                          title={item.error ? `${t("重新上传")} (${item.error})` : t("重新上传")}
+                          aria-label={t("重新上传")}
+                          onClick={() => retryComposerAttachment(item.localId)}
+                          className="inline-flex size-7 cursor-pointer items-center justify-center rounded-full border border-error/50 bg-card text-error shadow-xs transition-colors hover:bg-error-surface"
+                        >
+                          <RefreshCw className="size-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      data-remove-attachment={item.localId}
+                      aria-label={t("移除图片")}
+                      title={t("移除图片")}
+                      onClick={() => removeComposerAttachment(item.localId)}
+                      className="absolute top-0.5 right-0.5 inline-flex size-4.5 cursor-pointer items-center justify-center rounded-full bg-background/85 text-foreground shadow-xs ring-1 ring-border/70 transition-colors hover:bg-destructive hover:text-destructive-foreground"
+                    >
+                      <X className="size-2.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {attachmentNotice && (
+            <div
+              id="zeus-composer-attachment-notice"
+              role="status"
+              className="flex items-center justify-between gap-2 rounded-lg border border-error/30 bg-error-surface/80 px-2.5 py-1 text-2xs text-error-foreground"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <AlertCircle className="size-3 shrink-0" />
+                <span className="truncate">{attachmentNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAttachmentNotice(null)}
+                aria-label={t("关闭预览")}
+                className="shrink-0 cursor-pointer rounded p-0.5 hover:bg-background/30"
+              >
+                <X className="size-3" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1404,10 +1910,21 @@ export function ZeusShell({
       />
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 px-3 py-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <ModelSwitcherPopover onOpenSettings={() => onNavigate({ kind: "settings" })} />
+          <button
+            type="button"
+            id="zeus-composer-attach-btn"
+            title={t("附加图片（或直接 Ctrl+V 粘贴截图）")}
+            aria-label={t("附加图片（或直接 Ctrl+V 粘贴截图）")}
+            disabled={composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS}
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-colors hover:border-border/70 hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <ImagePlus className="size-3.5" />
+          </button>
           <span className="hidden font-mono text-2xs text-muted-foreground/75 md:inline">
-            @project · /recall
+            @project · /recall · Ctrl+V
           </span>
         </div>
 
@@ -1435,7 +1952,7 @@ export function ZeusShell({
                 variant="outline"
                 size="sm"
                 title={t("等待本轮结束后自动发送（Alt+Enter）")}
-                disabled={sending || !draft.trim()}
+                disabled={!canSubmitComposer}
                 onClick={() => void submitMessage(draft, "queue")}
                 className="gap-1.5"
               >
@@ -1457,7 +1974,7 @@ export function ZeusShell({
                   : t("安全中断当前回合后立即续跑")
                 : sendShortcutTitle
             }
-            disabled={sending || !draft.trim()}
+            disabled={!canSubmitComposer}
             onClick={() => void submitMessage(draft, isActiveTurnRunning ? "steer" : "send")}
             className="gap-1.5"
           >
@@ -2241,9 +2758,51 @@ export function ZeusShell({
                                     isHighlighted && "bg-primary/[0.08] ring-2 ring-primary/65",
                                   )}
                                 >
-                                  <div className="whitespace-pre-wrap break-words">
-                                    {msg.content}
-                                  </div>
+                                  {(msg.attachments?.length ?? 0) > 0 && (
+                                    <div
+                                      data-zeus-message-attachments={msg.message_id}
+                                      className={cn(
+                                        "flex flex-wrap gap-2",
+                                        msg.content.trim() && "mb-2",
+                                      )}
+                                    >
+                                      {msg.attachments!.map((att) => (
+                                        <button
+                                          key={att.attachment_id}
+                                          type="button"
+                                          data-message-attachment={att.attachment_id}
+                                          title={`${att.name} (${formatAttachmentBytes(att.size_bytes)})`}
+                                          aria-label={`${t("查看图片")}: ${att.name}`}
+                                          onClick={() =>
+                                            setLightboxAttachment({
+                                              url: att.url,
+                                              name: att.name,
+                                              mimeType: att.mime_type,
+                                              sizeBytes: att.size_bytes,
+                                            })
+                                          }
+                                          className="group relative cursor-zoom-in overflow-hidden rounded-xl border border-border/70 bg-background/60 transition-transform hover:scale-[1.01] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                        >
+                                          <img
+                                            src={att.url}
+                                            alt={att.name}
+                                            loading="lazy"
+                                            className={cn(
+                                              "block object-cover",
+                                              msg.attachments!.length === 1
+                                                ? "max-h-52 max-w-[260px]"
+                                                : "size-24 sm:size-28",
+                                            )}
+                                          />
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                  {msg.content.trim() && (
+                                    <div className="whitespace-pre-wrap break-words">
+                                      {msg.content}
+                                    </div>
+                                  )}
                                 </div>
                               </article>
                             );
@@ -2605,9 +3164,37 @@ export function ZeusShell({
                             </span>
                           </span>
                         </div>
-                        <p className="whitespace-pre-wrap break-words leading-relaxed">
-                          {item.message}
-                        </p>
+                        {(item.attachments?.length ?? 0) > 0 && (
+                          <div className={cn("flex flex-wrap gap-1.5", item.message.trim() && "mb-1.5")}>
+                            {item.attachments!.map((att) => (
+                              <button
+                                key={att.attachment_id}
+                                type="button"
+                                onClick={() =>
+                                  setLightboxAttachment({
+                                    url: att.url,
+                                    name: att.name,
+                                    mimeType: att.mime_type,
+                                    sizeBytes: att.size_bytes,
+                                  })
+                                }
+                                className="cursor-zoom-in overflow-hidden rounded-lg border border-border/70 bg-background/60"
+                              >
+                                <img
+                                  src={att.url}
+                                  alt={att.name}
+                                  loading="lazy"
+                                  className="size-16 object-cover"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {item.message.trim() && (
+                          <p className="whitespace-pre-wrap break-words leading-relaxed">
+                            {item.message}
+                          </p>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -2699,6 +3286,61 @@ export function ZeusShell({
           </div>
         )}
       </div>
+
+      {lightboxAttachment && (
+        <div
+          id="zeus-image-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxAttachment.name}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          onClick={() => setLightboxAttachment(null)}
+        >
+          <div
+            className="relative flex max-h-[92vh] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-border/70 px-4 py-2.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="truncate font-medium text-foreground">
+                  {lightboxAttachment.name}
+                </span>
+                {lightboxAttachment.sizeBytes ? (
+                  <span className="shrink-0 font-mono text-3xs text-muted-foreground">
+                    {formatAttachmentBytes(lightboxAttachment.sizeBytes)}
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <a
+                  href={lightboxAttachment.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-2xs font-medium text-foreground transition-colors hover:bg-accent"
+                >
+                  <ExternalLink className="size-3" />
+                  <span>{t("在新标签页打开原图")}</span>
+                </a>
+                <button
+                  type="button"
+                  aria-label={t("关闭预览")}
+                  onClick={() => setLightboxAttachment(null)}
+                  className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center justify-center overflow-auto bg-background/80 p-4">
+              <img
+                src={lightboxAttachment.url}
+                alt={lightboxAttachment.name}
+                className="max-h-[78vh] max-w-[86vw] rounded-lg object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

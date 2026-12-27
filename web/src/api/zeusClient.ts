@@ -9,6 +9,9 @@ export type ZeusThreadListResponse = Schemas["ZeusThreadListResponse"];
 export type ZeusThreadResponse = Schemas["ZeusThreadResponse"];
 export type ZeusThreadDetailResponse = Schemas["ZeusThreadDetailResponse"];
 export type ZeusMessageView = Schemas["ZeusMessageView"];
+export type ZeusAttachmentView = Schemas["ZeusAttachmentView"];
+export type ZeusAttachmentRef = Schemas["ZeusAttachmentRef"];
+export type ZeusAttachmentUploadResponse = Schemas["ZeusAttachmentUploadResponse"];
 export type ZeusDigestView = Schemas["ZeusDigestView"];
 export type ZeusDigestListResponse = Schemas["ZeusDigestListResponse"];
 export type ZeusDigestResponse = Schemas["ZeusDigestResponse"];
@@ -228,17 +231,31 @@ export async function updateZeusRuntimeConfig(
   return parseResponse<ZeusRuntimeConfigResponse>(res, tr("保存智能路由配置失败"));
 }
 
+export async function uploadZeusAttachment(
+  file: File,
+): Promise<ZeusAttachmentUploadResponse> {
+  const filename = file.name?.trim() || "pasted-image.png";
+  const res = await fetch("/api/zeus/attachments", {
+    method: "POST",
+    headers: {
+      "Content-Type": file.type || "application/octet-stream",
+      "X-Attachment-Name": encodeURIComponent(filename),
+    },
+    body: file,
+  });
+  return parseResponse<ZeusAttachmentUploadResponse>(res, tr("上传图片失败"));
+}
+
 export async function sendZeusMessage(
   threadId: string,
-  body: Pick<SendZeusMessageRequest, "message"> &
-    Partial<Omit<SendZeusMessageRequest, "message">>,
+  body: Partial<SendZeusMessageRequest>,
 ): Promise<ZeusTurnAcceptedResponse> {
   const res = await fetch(
     `/api/zeus/threads/${encodeURIComponent(threadId)}/messages`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ record_only: false, ...body }),
+      body: JSON.stringify({ message: "", record_only: false, ...body }),
     },
   );
   return parseResponse<ZeusTurnAcceptedResponse>(res, tr("发送消息给 Zeus 失败"));
@@ -253,15 +270,14 @@ export async function getZeusTurn(turnId: string): Promise<ZeusTurnStatusRespons
 
 export async function steerZeusThread(
   threadId: string,
-  body: Pick<SteerZeusThreadRequest, "message"> &
-    Partial<Omit<SteerZeusThreadRequest, "message">>,
+  body: Partial<SteerZeusThreadRequest>,
 ): Promise<ZeusSteerResponse> {
   const res = await fetch(
     `/api/zeus/threads/${encodeURIComponent(threadId)}/steer`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ record_only: false, ...body }),
+      body: JSON.stringify({ message: "", record_only: false, ...body }),
     },
   );
   return parseResponse<ZeusSteerResponse>(res, tr("中途插话或排队失败"));

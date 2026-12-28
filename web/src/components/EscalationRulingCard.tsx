@@ -29,7 +29,7 @@ import {
   type SymmetricOptionView,
   type UnresolvedBlockerInfo,
 } from "../api/zeusClient";
-import { useT } from "../i18n";
+import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
 import {
   getDistinctOptionSummary,
@@ -38,6 +38,11 @@ import {
   resolveFourAgentHeadline,
 } from "../lib/escalationDisplay";
 import { isView, type View } from "../lib/labels";
+import {
+  formatStopLossOption,
+  isStopLossEscalation,
+  parseStopLossSummary,
+} from "../lib/stopLossCard";
 import { EscalationLiveProgressStrip } from "./EscalationLiveProgressStrip";
 import {
   extractCustomForkText,
@@ -167,13 +172,18 @@ function resolvedBadgeMeta(
   return { label: t("已裁决"), variant: "success" };
 }
 
-function extractChosenLabel(escalation: EscalationView): string {
+function extractChosenLabel(escalation: EscalationView, locale: string): string {
   const payload = escalation.ruling_payload || {};
   const optionId =
     typeof payload.selected_option_id === "string" ? payload.selected_option_id : null;
   if (optionId) {
     const found = (escalation.options || []).find((opt) => opt.option_id === optionId);
-    if (found) return `${found.option_id}: ${found.label}`;
+    if (found) {
+      if (isStopLossEscalation(escalation)) {
+        return formatStopLossOption(found, locale).label;
+      }
+      return `${found.option_id}: ${found.label}`;
+    }
     return optionId;
   }
   if (typeof payload.ruling_message === "string" && payload.ruling_message.trim()) {
@@ -196,7 +206,9 @@ export function EscalationRulingCard({
   onJumpToThread,
   onDiscussInChat,
 }: EscalationRulingCardProps) {
-  const t = useT();
+  const { locale, t } = useI18n();
+  const isStopLoss = isStopLossEscalation(escalation);
+  const stopLossInfo = isStopLoss ? parseStopLossSummary(escalation) : null;
   const options: SymmetricOptionView[] = escalation.options || [];
   const specPreview = escalation.spec_preview ?? null;
   const isFourAgentSpecRuling =
@@ -341,9 +353,14 @@ export function EscalationRulingCard({
           },
           t,
         )
-      : display.headline;
+      : stopLossInfo
+        ? t("独立验货已触发 {max} 轮止损上限（已消耗 {used}/{max} 轮）", {
+            used: stopLossInfo.consumedRounds,
+            max: stopLossInfo.maxRounds,
+          })
+        : display.headline;
   const recommendedOptionId = escalation.recommended_option_id || null;
-  const evidence = escalation.hermes_evidence || [];
+  const evidence = stopLossInfo ? stopLossInfo.otherEvidence : escalation.hermes_evidence || [];
   const limitations = escalation.known_limitations || [];
   const groundingRefs = escalation.grounding_refs || [];
   const hasEvidenceBlock =
@@ -554,7 +571,11 @@ export function EscalationRulingCard({
     const effectiveMessage = isFourAgentSpecRuling
       ? trimmedNote
       : trimmedNote ||
-        (effectiveOption ? `${effectiveOption.option_id}: ${effectiveOption.label}` : "");
+        (effectiveOption
+          ? isStopLoss
+            ? formatStopLossOption(effectiveOption, locale).label
+            : `${effectiveOption.option_id}: ${effectiveOption.label}`
+          : "");
     const effectiveRuleText = saveProfileRule ? profileRuleText.trim() || null : null;
     const postApproveAction = isFourAgentSpecRuling
       ? toPostApproveAction(effectiveOptionId)
@@ -705,11 +726,12 @@ export function EscalationRulingCard({
 
   if (!isActionable) {
     const badge = resolvedBadgeMeta(escalation.status, t);
-    const chosen = extractChosenLabel(escalation);
+    const chosen = extractChosenLabel(escalation, locale);
     return (
       <section
         className="esc-receipt flex flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3 shadow-2xs"
         data-escalation-id={escalation.escalation_id}
+        data-pause-kind={escalation.pause_kind}
         data-status={escalation.status}
         data-fenced={escalation.status === "fenced" ? "true" : "false"}
       >
@@ -724,7 +746,7 @@ export function EscalationRulingCard({
               <span>{badge.label}</span>
             </UiBadge>
             <span className="esc-receipt-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium text-foreground">
-              <InlineCodeText text={display.headline} />
+              <InlineCodeText text={cardHeadline} />
             </span>
             {chosen && (
               <span className="esc-receipt-choice max-w-full break-words [overflow-wrap:anywhere] rounded-md border border-border bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
@@ -877,6 +899,7 @@ export function EscalationRulingCard({
             : cn("gap-3 rounded-xl border border-border bg-card shadow-2xs", compact ? "p-3.5" : "p-4"),
       )}
       data-escalation-id={escalation.escalation_id}
+      data-pause-kind={escalation.pause_kind}
       data-status={escalation.status}
       data-risk-tier={escalation.risk_tier}
       data-reading-mode={readingMode ? "true" : "false"}
@@ -921,6 +944,108 @@ export function EscalationRulingCard({
       <h3 className="esc-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-semibold leading-relaxed tracking-tight text-foreground">
         <InlineCodeText text={cardHeadline} />
       </h3>
+
+      {stopLossInfo && (
+        <div
+          data-testid="zeus-stop-loss-panel"
+          role="region"
+          aria-label={t("2 轮止损摘要与红牌复现")}
+          className="esc-stop-loss-panel flex min-w-0 flex-col gap-1.5 rounded-lg border border-error/40 bg-error-surface/65 p-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-error-foreground">
+              <ShieldAlert className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>{t("已达独立验货止损上限，自动暂停并交由你拍板")}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <UiBadge variant="error" size="sm" className="tabular-nums">
+                {t("已消耗 {used} / {max} 轮", {
+                  used: stopLossInfo.consumedRounds,
+                  max: stopLossInfo.maxRounds,
+                })}
+              </UiBadge>
+              <UiBadge
+                variant={stopLossInfo.verdict === "fail" ? "error" : "warning"}
+                size="sm"
+              >
+                {stopLossInfo.verdict === "fail"
+                  ? t("红牌 FAIL")
+                  : stopLossInfo.verdict === "partial"
+                    ? t("部分通过 PARTIAL")
+                    : t("未核实 UNVERIFIED")}
+              </UiBadge>
+            </div>
+          </div>
+
+          {stopLossInfo.failureSummary && (
+            <p
+              data-testid="zeus-stop-loss-failure-summary"
+              className="m-0 min-w-0 break-words [overflow-wrap:anywhere] text-xs leading-snug text-foreground"
+            >
+              <InlineCodeText text={stopLossInfo.failureSummary} />
+            </p>
+          )}
+
+          {stopLossInfo.blockingFindings.length > 0 && (
+            <ul
+              data-testid="zeus-stop-loss-repro-list"
+              className="m-0 flex max-h-36 list-none flex-col gap-1.5 overflow-y-auto p-0 pr-0.5"
+            >
+              {stopLossInfo.blockingFindings.map((finding, idx) => (
+                <li
+                  key={idx}
+                  className="flex min-w-0 flex-col gap-0.5 rounded-md border border-error/30 bg-card/95 px-2.5 py-1.5 text-xs"
+                >
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
+                    <span className="shrink-0 rounded bg-error-surface px-1.5 py-0.5 text-3xs font-semibold text-error-foreground">
+                      {t("红牌阻断")}
+                    </span>
+                    <strong className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-semibold text-foreground">
+                      <InlineCodeText text={finding.title} />
+                    </strong>
+                  </div>
+                  {finding.detail && (
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] text-2xs text-muted-foreground">
+                      <InlineCodeText text={finding.detail} />
+                    </span>
+                  )}
+                  {finding.reproSteps.length > 0 && (
+                    <div className="mt-0.5 flex flex-col gap-0.5 rounded border border-border/70 bg-muted/50 px-2 py-1 font-mono text-2xs text-foreground/90">
+                      <span className="font-sans text-3xs font-semibold text-muted-foreground">
+                        {t("复现步骤")}
+                      </span>
+                      {finding.reproSteps.map((step, sIdx) => (
+                        <span key={sIdx} className="break-words [overflow-wrap:anywhere]">
+                          {sIdx + 1}. {step}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {stopLossInfo.unverifiedItems.length > 0 && (
+            <ul className="m-0 flex list-none flex-col gap-1 p-0">
+              {stopLossInfo.unverifiedItems.map((item, idx) => (
+                <li
+                  key={idx}
+                  className="flex min-w-0 flex-wrap items-baseline gap-1.5 rounded-md border border-warning/35 bg-warning-surface/55 px-2.5 py-1.5 text-xs"
+                >
+                  <span className="shrink-0 rounded bg-warning-surface px-1.5 py-0.5 text-3xs font-semibold text-warning-foreground">
+                    {t("未核实")}
+                  </span>
+                  <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-medium text-foreground">
+                    <InlineCodeText text={item.label} />
+                    {item.reason ? `：${item.reason}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {(isFourAgentSpecRuling || escalation.gate === "spec") &&
         !isHandoffRetryEscalation &&
@@ -1055,8 +1180,12 @@ export function EscalationRulingCard({
               (opt.option_id === "handoff_hermes" || opt.option_id === "promote_design");
             const isOptionDisabled =
               submitting || (isMutatingFourAgentOption && !canHandoffToHermes);
-            const distinctSummary = getDistinctOptionSummary(opt.label, opt.summary);
-            const showFailureCost = !isPlaceholderFailureCost(opt.failure_cost);
+            const stopLossOpt = isStopLoss ? formatStopLossOption(opt, locale) : null;
+            const optionLabel = stopLossOpt ? stopLossOpt.label : opt.label;
+            const optionSummaryRaw = stopLossOpt ? stopLossOpt.summary : opt.summary;
+            const optionFailureCost = stopLossOpt ? stopLossOpt.failureCost : opt.failure_cost;
+            const distinctSummary = getDistinctOptionSummary(optionLabel, optionSummaryRaw);
+            const showFailureCost = !isPlaceholderFailureCost(optionFailureCost);
             return (
               <button
                 key={opt.option_id}
@@ -1105,7 +1234,7 @@ export function EscalationRulingCard({
                         {isSelected && <span className="size-1.5 rounded-full bg-primary-foreground" />}
                       </span>
                       <strong className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[13px] font-semibold leading-snug text-foreground">
-                        <InlineCodeText text={opt.label} />
+                        <InlineCodeText text={optionLabel} />
                       </strong>
                     </span>
                     {(isRecommended || opt.is_do_nothing_baseline) && (
@@ -1142,7 +1271,7 @@ export function EscalationRulingCard({
                       <span>{t("失败代价")}</span>
                     </span>
                     <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs leading-snug text-foreground/85">
-                      <InlineCodeText text={opt.failure_cost} />
+                      <InlineCodeText text={optionFailureCost} />
                     </span>
                   </div>
                 )}
@@ -1330,10 +1459,12 @@ export function EscalationRulingCard({
             <button
               type="button"
               className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
-              onClick={() => onNavigateRun(escalation.run_id!, "design")}
+              onClick={() =>
+                onNavigateRun(escalation.run_id!, isStopLoss ? "topology" : "design")
+              }
             >
               <GitBranch className="size-3 text-muted-foreground" />
-              <span>{escalation.run_id}#design</span>
+              <span>{isStopLoss ? t("查看执行图") : `${escalation.run_id}#design`}</span>
             </button>
           )}
           {groundingRefs.map((ref) => renderRefPill(ref))}
@@ -1360,7 +1491,19 @@ export function EscalationRulingCard({
             {submitting
               ? t("正在提交裁决…")
               : selectedOptionId
-                ? t("确认裁决（选 {opt}）", { opt: selectedOptionId })
+                ? isStopLoss
+                  ? t("确认裁决：{label}", {
+                      label: formatStopLossOption(
+                        options.find((o) => o.option_id === selectedOptionId) ?? {
+                          option_id: selectedOptionId,
+                          label: selectedOptionId,
+                          summary: "",
+                          failure_cost: "",
+                        },
+                        locale,
+                      ).label,
+                    })
+                  : t("确认裁决（选 {opt}）", { opt: selectedOptionId })
                 : t("确认裁决")}
           </Button>
         </div>

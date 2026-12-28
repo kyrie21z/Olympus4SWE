@@ -338,8 +338,12 @@ function workflowBadge(projection: RunProjection | null): string {
   const name = workflow.name || projection.workflow_name || "workflow";
   const label = WORKFLOW_LABELS[name] || name;
   if (!workflow.graph?.nodes?.length) {
-    if (name === "hermes_orchestrator" || (projection.hermes_workers?.length ?? 0) > 0) {
-      return tr("{label} · 实时 Worker 看板", { label });
+    if (
+      projection.dynamic_execution_graph ||
+      name === "hermes_orchestrator" ||
+      (projection.hermes_workers?.length ?? 0) > 0
+    ) {
+      return tr("{label} · 动态执行图 · 实时 Worker 看板", { label });
     }
     return tr("{label} · 拓扑不可用", { label });
   }
@@ -722,6 +726,9 @@ export function TopologyView({ workbench, state }: { workbench: Workbench; state
             onSelect={workbench.selectWorkflowNode}
             hasDag={hasDag}
             dagVisible={!dagHidden}
+            onJumpEvent={(seq) =>
+              workbench.openOracleTab(projection.run_id, { view: "events", eventSeq: seq })
+            }
           />
         ) : (
           <div className="wf-board" id="workflow-graph" data-workflow-view="staged" />

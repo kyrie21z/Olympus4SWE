@@ -771,6 +771,24 @@ export const EN: Record<string, string> = {
   "验货未通过": "Verification Failed",
   "独立验货发现阻塞项或未验证项，需人工介入":
     "Independent verification found blocking or unverified items requiring human review",
+  "验证止损 · 已耗 {used}/{max} 轮": "Stop-Loss · {used}/{max} rounds",
+  "独立验货已触发 {max} 轮止损（已耗 {used}/{max} 轮）：{detail}":
+    "Independent verification hit {max}-round stop-loss ({used}/{max} rounds): {detail}",
+  "独立验货已触发 {max} 轮止损（已耗 {used}/{max} 轮），请裁决下一步":
+    "Independent verification hit {max}-round stop-loss ({used}/{max} rounds); choose next step",
+  "独立验货已触发 {max} 轮止损上限（已消耗 {used}/{max} 轮）":
+    "Independent verification reached the {max}-round stop-loss cap ({used}/{max} rounds)",
+  "2 轮止损摘要与红牌复现": "2-round stop-loss summary and blocking reproduction steps",
+  "已达独立验货止损上限，自动暂停并交由你拍板":
+    "Independent verification stop-loss cap reached; paused for your decision",
+  "已消耗 {used} / {max} 轮": "{used} / {max} rounds consumed",
+  "红牌 FAIL": "FAIL (Blocking)",
+  "部分通过 PARTIAL": "PARTIAL",
+  "未核实 UNVERIFIED": "UNVERIFIED",
+  "红牌阻断": "Blocking",
+  "复现步骤": "Reproduction steps",
+  "查看执行图": "View Execution Graph",
+  "确认裁决：{label}": "Confirm: {label}",
 };
 
 export const ZH: Record<string, string> = {};

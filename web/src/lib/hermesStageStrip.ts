@@ -109,6 +109,19 @@ export function resolveHeaderStagePipeline(
   const deliveryFailed = (projection.delivery_acceptance?.counts.failed ?? 0) > 0;
   const deliveryPassed =
     projection.delivery_acceptance?.product_verification?.passed === true;
+  const latestPostDagRound = projection.post_dag?.rounds?.length
+    ? projection.post_dag.rounds[projection.post_dag.rounds.length - 1]
+    : null;
+  const dynamicGraph = projection.dynamic_execution_graph ?? null;
+  const dynamicVerdict = dynamicGraph?.latest_verdict ?? null;
+  const stopLossActive =
+    dynamicGraph?.stop_loss_triggered === true ||
+    projection.active_pause?.pause_kind === "verification_stop_loss";
+  const verificationPassedLatest =
+    deliveryPassed ||
+    postDagStatus === "passed" ||
+    latestPostDagRound?.outcome === "passed" ||
+    dynamicVerdict === "pass";
 
   // Stage 1: Hermes Dispatch
   let dispatchStatus: string;
@@ -140,11 +153,15 @@ export function resolveHeaderStagePipeline(
   let verifyStatus: string;
   if (verifierWorkers.some(isActiveWorker) || postDagStatus === "verifying") {
     verifyStatus = "active";
-  } else if (postDagStatus === "repairing" || deliveryFailed) {
+  } else if (
+    stopLossActive ||
+    postDagStatus === "repairing" ||
+    (!verificationPassedLatest && (deliveryFailed || dynamicVerdict === "fail"))
+  ) {
     verifyStatus = "blocked";
   } else if (
     runStatus === "completed" ||
-    deliveryPassed ||
+    (verificationPassedLatest && !reworkAfterVerifier && !reworkImplBlocked) ||
     (latestVerifierWorker !== null &&
       normStatus(latestVerifierWorker) === "completed" &&
       !reworkAfterVerifier &&

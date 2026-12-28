@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import { eventEvidence } from "../lib/eventEvidence";
 import { resolveWorkerCardBadgeVisibility } from "../lib/hermesStageStrip";
 import { formatTokens, WORKFLOW_LABELS } from "../lib/labels";
+import { DynamicExecutionGraph } from "./DynamicExecutionGraph";
 
 const STALE_ACTIVITY_SECONDS = 90;
 
@@ -308,9 +309,16 @@ function HermesWorkerCard({
   );
 }
 
-export function HermesWorkersBoard({ projection }: { projection: RunProjection }) {
+export function HermesWorkersBoard({
+  projection,
+  onJumpEvent,
+}: {
+  projection: RunProjection;
+  onJumpEvent?: (seq: number) => void;
+}) {
   const { t } = useI18n();
   const workers = projection.hermes_workers ?? [];
+  const dynamicGraph = projection.dynamic_execution_graph ?? null;
   const hasRunning = workers.some((worker) => worker.status === "running");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -390,10 +398,16 @@ export function HermesWorkersBoard({ projection }: { projection: RunProjection }
         </div>
       ) : null}
 
+      {dynamicGraph ? (
+        <DynamicExecutionGraph graph={dynamicGraph} onJumpEvent={onJumpEvent} />
+      ) : null}
+
       {workers.length === 0 ? (
-        <p className="wf-empty-notice" role="status">
-          {t("Hermes 编排器已就绪，等待派发首个 Worker…")}
-        </p>
+        dynamicGraph ? null : (
+          <p className="wf-empty-notice" role="status">
+            {t("Hermes 编排器已就绪，等待派发首个 Worker…")}
+          </p>
+        )
       ) : (
         <div className="wf-hermes-grid">
           {workers.map((worker) => (

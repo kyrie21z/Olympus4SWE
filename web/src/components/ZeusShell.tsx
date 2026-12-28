@@ -91,6 +91,7 @@ import {
   isSupportedImageFile,
 } from "../lib/clipboard";
 import { cn } from "../lib/cn";
+import { isStopLossEscalation, parseStopLossSummary } from "../lib/stopLossCard";
 import {
   isCommandPaletteTrigger,
   isShortcutsHelpTrigger,
@@ -4508,6 +4509,9 @@ export function ZeusShell({
                             item.data.question_summary,
                             item.data.raw_error,
                           );
+                          const escStopLoss = isStopLossEscalation(item.data)
+                            ? parseStopLossSummary(item.data)
+                            : null;
                           const escHeadline =
                             item.data.pause_kind === "four_agent_spec_ruling" &&
                             item.data.spec_preview
@@ -4521,7 +4525,18 @@ export function ZeusShell({
                                   },
                                   t,
                                 )
-                              : escDisplay.headline;
+                              : escStopLoss
+                                ? escStopLoss.failureSummary
+                                  ? t("独立验货已触发 {max} 轮止损（已耗 {used}/{max} 轮）：{detail}", {
+                                      used: escStopLoss.consumedRounds,
+                                      max: escStopLoss.maxRounds,
+                                      detail: escStopLoss.failureSummary,
+                                    })
+                                  : t("独立验货已触发 {max} 轮止损（已耗 {used}/{max} 轮），请裁决下一步", {
+                                      used: escStopLoss.consumedRounds,
+                                      max: escStopLoss.maxRounds,
+                                    })
+                                : escDisplay.headline;
                           const isFocusedInDock =
                             dockExpanded &&
                             activeDockEscalation?.escalation_id === item.data.escalation_id;
@@ -4531,7 +4546,9 @@ export function ZeusShell({
                               className={cn(
                                 "esc-timeline-anchor ml-0 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1.5 rounded-xl border px-3.5 py-2.5 text-xs transition-colors sm:ml-6 sm:flex sm:items-center sm:justify-between",
                                 isFocusedInDock
-                                  ? "border-warning/45 bg-warning-surface/45"
+                                  ? escStopLoss
+                                    ? "border-error/45 bg-error-surface/45"
+                                    : "border-warning/45 bg-warning-surface/45"
                                   : "border-border bg-card/90 hover:border-warning/40",
                               )}
                               data-escalation-id={item.data.escalation_id}
@@ -4539,9 +4556,20 @@ export function ZeusShell({
                               data-dock-active={isFocusedInDock ? "true" : "false"}
                             >
                               <div className="flex min-w-0 items-center gap-1.5 sm:shrink-0">
-                                <UiBadge variant="warning" size="sm" className="shrink-0">
+                                <UiBadge
+                                  variant={escStopLoss ? "error" : "warning"}
+                                  size="sm"
+                                  className="shrink-0"
+                                >
                                   <Scale className="size-3" aria-hidden="true" />
-                                  <span>{t("待裁决")}</span>
+                                  <span>
+                                    {escStopLoss
+                                      ? t("验证止损 · 已耗 {used}/{max} 轮", {
+                                          used: escStopLoss.consumedRounds,
+                                          max: escStopLoss.maxRounds,
+                                        })
+                                      : t("待裁决")}
+                                  </span>
                                 </UiBadge>
                                 {item.data.project_slug && (
                                   <UiBadge variant="secondary" size="sm" className="shrink-0 font-mono">

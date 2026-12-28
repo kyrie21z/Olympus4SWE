@@ -1174,6 +1174,91 @@ class HermesWorkerView(StrictModel):
     finished_at: str | None = None
 
 
+class DynamicGraphActionItem(StrictModel):
+    event_seq: int
+    event_type: str
+    label: str
+    detail: str = ""
+    tool_name: str | None = None
+    status: Literal["ok", "running", "warn", "error", "info"] = "info"
+    duration_ms: int | None = None
+    created_at: str
+
+
+class DynamicGraphNode(StrictModel):
+    node_id: str
+    kind: Literal["zeus", "hermes", "worker", "argus"]
+    role: str
+    god: str
+    title: str
+    subtitle: str = ""
+    status: Literal[
+        "pending",
+        "running",
+        "completed",
+        "passed",
+        "failed",
+        "warning",
+        "paused",
+        "cancelled",
+    ]
+    verdict: Literal["pass", "fail", "partial", "unverified_only", "stop_loss"] | None = None
+    round_index: int | None = None
+    max_rounds: int | None = None
+    worker_id: str | None = None
+    delegation_id: str | None = None
+    driver_name: str | None = None
+    model: str | None = None
+    step_count: int = 0
+    tool_calls_count: int = 0
+    duration_ms: int | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    summary: str = ""
+    changed_files_count: int = 0
+    blocking_count: int = 0
+    advisory_count: int = 0
+    unverified_count: int = 0
+    started_at: str | None = None
+    finished_at: str | None = None
+    actions: list[DynamicGraphActionItem] = Field(default_factory=list)
+
+
+class DynamicGraphEdge(StrictModel):
+    edge_id: str
+    source: str
+    target: str
+    kind: Literal["dispatch", "spawn", "verify", "escalate"]
+    label: str = ""
+
+
+class DynamicRoleTokenBreakdown(StrictModel):
+    role_id: Literal["zeus", "hermes", "hephaestus", "argus"]
+    label: str
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    duration_ms: int = 0
+    node_count: int = 0
+
+
+class DynamicExecutionGraph(StrictModel):
+    mode: Literal["dynamic_hermes"] = "dynamic_hermes"
+    nodes: list[DynamicGraphNode] = Field(default_factory=list)
+    edges: list[DynamicGraphEdge] = Field(default_factory=list)
+    role_breakdown: list[DynamicRoleTokenBreakdown] = Field(default_factory=list)
+    total_tool_calls: int = 0
+    total_tokens: int = 0
+    total_duration_ms: int = 0
+    latest_verdict: Literal[
+        "pass", "fail", "partial", "unverified_only", "stop_loss"
+    ] | None = None
+    latest_round: int = 0
+    stop_loss_triggered: bool = False
+
+
 class RunProjection(StrictModel):
     run_id: str
     title: str
@@ -1216,6 +1301,7 @@ class RunProjection(StrictModel):
     delivery_acceptance: DeliveryAcceptance | None = None
     post_dag: PostDagSummary | None = None
     hermes_workers: list[HermesWorkerView] = Field(default_factory=list)
+    dynamic_execution_graph: DynamicExecutionGraph | None = None
     events: list[RunEvent]
     latest_event_seq: int
 

@@ -25,6 +25,7 @@ import {
   resolveEscalationDisplay,
   resolveFourAgentHeadline,
 } from "../lib/escalationDisplay";
+import { isStopLossEscalation, parseStopLossSummary } from "../lib/stopLossCard";
 import type { View } from "../lib/labels";
 import {
   createInitialEscalationDraft,
@@ -164,6 +165,8 @@ export function ComposerEscalationDock({
   ).length;
   const otherOnly = currentThreadCount === 0;
   const display = resolveEscalationDisplay(active.question_summary, active.raw_error);
+  const isStopLoss = isStopLossEscalation(active);
+  const stopLossInfo = isStopLoss ? parseStopLossSummary(active) : null;
   const conciseHeadline =
     active.pause_kind === "four_agent_spec_ruling" && active.spec_preview
       ? resolveFourAgentHeadline(
@@ -175,7 +178,18 @@ export function ComposerEscalationDock({
           },
           t,
         )
-      : display.headline;
+      : stopLossInfo
+        ? stopLossInfo.failureSummary
+          ? t("独立验货已触发 {max} 轮止损（已耗 {used}/{max} 轮）：{detail}", {
+              used: stopLossInfo.consumedRounds,
+              max: stopLossInfo.maxRounds,
+              detail: stopLossInfo.failureSummary,
+            })
+          : t("独立验货已触发 {max} 轮止损（已耗 {used}/{max} 轮），请裁决下一步", {
+              used: stopLossInfo.consumedRounds,
+              max: stopLossInfo.maxRounds,
+            })
+        : display.headline;
 
   const stepPrev = () => {
     const prevIdx = (activeIndex - 1 + total) % total;
@@ -197,31 +211,43 @@ export function ComposerEscalationDock({
         data-dock-scope={isCurrentThread ? "current" : "other"}
         data-pending-count={total}
         data-active-escalation-id={active.escalation_id}
+        data-pause-kind={active.pause_kind}
         className={cn(
           "flex min-w-0 items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2 text-xs shadow-2xs transition-[border-color,box-shadow,background-color] duration-150",
           otherOnly
             ? "border-border/90 bg-card/95"
-            : "border-warning/45 bg-warning-surface/55",
-          highlighted && "ring-2 ring-warning/60",
+            : isStopLoss
+              ? "border-error/45 bg-error-surface/55"
+              : "border-warning/45 bg-warning-surface/55",
+          highlighted && (isStopLoss ? "ring-2 ring-error/60" : "ring-2 ring-warning/60"),
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <StatusDot tone="warn" pulse />
+          <StatusDot tone={isStopLoss ? "bad" : "warn"} pulse />
           {otherOnly ? (
             <span className="shrink-0 font-medium text-foreground">
               {t("其他对话有 {count} 项待裁决", { count: total })}
             </span>
           ) : (
-            <UiBadge variant="warning" size="sm" className="shrink-0 tabular-nums">
+            <UiBadge
+              variant={isStopLoss ? "error" : "warning"}
+              size="sm"
+              className="shrink-0 tabular-nums"
+            >
               <Scale className="size-3" aria-hidden="true" />
               <span>
                 {!isCurrentThread
                   ? total > 1
                     ? `${t("其他对话待裁决")} ${activeIndex + 1}/${total}`
                     : t("其他对话待裁决")
-                  : total > 1
-                    ? t("待裁决 {index}/{total}", { index: activeIndex + 1, total })
-                    : t("待裁决 {count}", { count: total })}
+                  : stopLossInfo
+                    ? t("验证止损 · 已耗 {used}/{max} 轮", {
+                        used: stopLossInfo.consumedRounds,
+                        max: stopLossInfo.maxRounds,
+                      })
+                    : total > 1
+                      ? t("待裁决 {index}/{total}", { index: activeIndex + 1, total })
+                      : t("待裁决 {count}", { count: total })}
               </span>
             </UiBadge>
           )}
@@ -302,17 +328,31 @@ export function ComposerEscalationDock({
       data-dock-scope={isCurrentThread ? "current" : "other"}
       data-pending-count={total}
       data-active-escalation-id={active.escalation_id}
+      data-pause-kind={active.pause_kind}
       className={cn(
-        "flex min-w-0 flex-col overflow-hidden rounded-2xl border border-warning/45 bg-card shadow-composer transition-[border-color,box-shadow] duration-150",
-        highlighted && "ring-2 ring-warning/60",
+        "flex min-w-0 flex-col overflow-hidden rounded-2xl border bg-card shadow-composer transition-[border-color,box-shadow] duration-150",
+        isStopLoss ? "border-error/45" : "border-warning/45",
+        highlighted && (isStopLoss ? "ring-2 ring-error/60" : "ring-2 ring-warning/60"),
       )}
     >
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 bg-warning-surface/50 px-3.5 py-2">
+      <header
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-2 border-b border-border/75 px-3.5 py-2",
+          isStopLoss ? "bg-error-surface/50" : "bg-warning-surface/50",
+        )}
+      >
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <UiBadge variant="warning" size="default" className="shrink-0">
+          <UiBadge variant={isStopLoss ? "error" : "warning"} size="default" className="shrink-0">
             <Scale className="size-3" aria-hidden="true" />
             <span>
-              {isCurrentThread ? t("待裁决") : t("其他对话待裁决")}
+              {!isCurrentThread
+                ? t("其他对话待裁决")
+                : stopLossInfo
+                  ? t("验证止损 · 已耗 {used}/{max} 轮", {
+                      used: stopLossInfo.consumedRounds,
+                      max: stopLossInfo.maxRounds,
+                    })
+                  : t("待裁决")}
             </span>
           </UiBadge>
           {active.project_slug && (

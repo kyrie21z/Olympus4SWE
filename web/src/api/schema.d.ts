@@ -2235,6 +2235,231 @@ export interface components {
             /** Statement */
             statement: string;
         };
+        /** DynamicExecutionGraph */
+        DynamicExecutionGraph: {
+            /** Edges */
+            edges?: components["schemas"]["DynamicGraphEdge"][];
+            /**
+             * Latest Round
+             * @default 0
+             */
+            latest_round: number;
+            /** Latest Verdict */
+            latest_verdict?: ("pass" | "fail" | "partial" | "unverified_only" | "stop_loss") | null;
+            /**
+             * Mode
+             * @default dynamic_hermes
+             * @constant
+             */
+            mode: "dynamic_hermes";
+            /** Nodes */
+            nodes?: components["schemas"]["DynamicGraphNode"][];
+            /** Role Breakdown */
+            role_breakdown?: components["schemas"]["DynamicRoleTokenBreakdown"][];
+            /**
+             * Stop Loss Triggered
+             * @default false
+             */
+            stop_loss_triggered: boolean;
+            /**
+             * Total Duration Ms
+             * @default 0
+             */
+            total_duration_ms: number;
+            /**
+             * Total Tokens
+             * @default 0
+             */
+            total_tokens: number;
+            /**
+             * Total Tool Calls
+             * @default 0
+             */
+            total_tool_calls: number;
+        };
+        /** DynamicGraphActionItem */
+        DynamicGraphActionItem: {
+            /** Created At */
+            created_at: string;
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /** Event Seq */
+            event_seq: number;
+            /** Event Type */
+            event_type: string;
+            /** Label */
+            label: string;
+            /**
+             * Status
+             * @default info
+             * @enum {string}
+             */
+            status: "ok" | "running" | "warn" | "error" | "info";
+            /** Tool Name */
+            tool_name?: string | null;
+        };
+        /** DynamicGraphEdge */
+        DynamicGraphEdge: {
+            /** Edge Id */
+            edge_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "dispatch" | "spawn" | "verify" | "escalate";
+            /**
+             * Label
+             * @default
+             */
+            label: string;
+            /** Source */
+            source: string;
+            /** Target */
+            target: string;
+        };
+        /** DynamicGraphNode */
+        DynamicGraphNode: {
+            /** Actions */
+            actions?: components["schemas"]["DynamicGraphActionItem"][];
+            /**
+             * Advisory Count
+             * @default 0
+             */
+            advisory_count: number;
+            /**
+             * Blocking Count
+             * @default 0
+             */
+            blocking_count: number;
+            /**
+             * Changed Files Count
+             * @default 0
+             */
+            changed_files_count: number;
+            /** Delegation Id */
+            delegation_id?: string | null;
+            /** Driver Name */
+            driver_name?: string | null;
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /** Finished At */
+            finished_at?: string | null;
+            /** God */
+            god: string;
+            /**
+             * Input Tokens
+             * @default 0
+             */
+            input_tokens: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "zeus" | "hermes" | "worker" | "argus";
+            /** Max Rounds */
+            max_rounds?: number | null;
+            /** Model */
+            model?: string | null;
+            /** Node Id */
+            node_id: string;
+            /**
+             * Output Tokens
+             * @default 0
+             */
+            output_tokens: number;
+            /** Role */
+            role: string;
+            /** Round Index */
+            round_index?: number | null;
+            /** Started At */
+            started_at?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "running" | "completed" | "passed" | "failed" | "warning" | "paused" | "cancelled";
+            /**
+             * Step Count
+             * @default 0
+             */
+            step_count: number;
+            /**
+             * Subtitle
+             * @default
+             */
+            subtitle: string;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Title */
+            title: string;
+            /**
+             * Tool Calls Count
+             * @default 0
+             */
+            tool_calls_count: number;
+            /**
+             * Total Tokens
+             * @default 0
+             */
+            total_tokens: number;
+            /**
+             * Unverified Count
+             * @default 0
+             */
+            unverified_count: number;
+            /** Verdict */
+            verdict?: ("pass" | "fail" | "partial" | "unverified_only" | "stop_loss") | null;
+            /** Worker Id */
+            worker_id?: string | null;
+        };
+        /** DynamicRoleTokenBreakdown */
+        DynamicRoleTokenBreakdown: {
+            /**
+             * Calls
+             * @default 0
+             */
+            calls: number;
+            /**
+             * Duration Ms
+             * @default 0
+             */
+            duration_ms: number;
+            /**
+             * Input Tokens
+             * @default 0
+             */
+            input_tokens: number;
+            /** Label */
+            label: string;
+            /**
+             * Node Count
+             * @default 0
+             */
+            node_count: number;
+            /**
+             * Output Tokens
+             * @default 0
+             */
+            output_tokens: number;
+            /**
+             * Role Id
+             * @enum {string}
+             */
+            role_id: "zeus" | "hermes" | "hephaestus" | "argus";
+            /**
+             * Total Tokens
+             * @default 0
+             */
+            total_tokens: number;
+        };
         /**
          * EarsPattern
          * @enum {string}
@@ -4184,6 +4409,7 @@ export interface components {
             design?: components["schemas"]["DesignSpec"] | null;
             /** Design Approved */
             design_approved: boolean;
+            dynamic_execution_graph?: components["schemas"]["DynamicExecutionGraph"] | null;
             /** Events */
             events: components["schemas"]["RunEvent"][];
             failure_summary?: components["schemas"]["FailureSummary"];

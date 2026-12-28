@@ -3598,6 +3598,480 @@
         "title": "DivergencePoint",
         "type": "object"
       },
+      "DynamicExecutionGraph": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/DynamicGraphEdge"
+            },
+            "title": "Edges",
+            "type": "array"
+          },
+          "latest_round": {
+            "default": 0,
+            "title": "Latest Round",
+            "type": "integer"
+          },
+          "latest_verdict": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pass",
+                  "fail",
+                  "partial",
+                  "unverified_only",
+                  "stop_loss"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Verdict"
+          },
+          "mode": {
+            "const": "dynamic_hermes",
+            "default": "dynamic_hermes",
+            "title": "Mode",
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/DynamicGraphNode"
+            },
+            "title": "Nodes",
+            "type": "array"
+          },
+          "role_breakdown": {
+            "items": {
+              "$ref": "#/components/schemas/DynamicRoleTokenBreakdown"
+            },
+            "title": "Role Breakdown",
+            "type": "array"
+          },
+          "stop_loss_triggered": {
+            "default": false,
+            "title": "Stop Loss Triggered",
+            "type": "boolean"
+          },
+          "total_duration_ms": {
+            "default": 0,
+            "title": "Total Duration Ms",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "default": 0,
+            "title": "Total Tokens",
+            "type": "integer"
+          },
+          "total_tool_calls": {
+            "default": 0,
+            "title": "Total Tool Calls",
+            "type": "integer"
+          }
+        },
+        "title": "DynamicExecutionGraph",
+        "type": "object"
+      },
+      "DynamicGraphActionItem": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "event_seq": {
+            "title": "Event Seq",
+            "type": "integer"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "status": {
+            "default": "info",
+            "enum": [
+              "ok",
+              "running",
+              "warn",
+              "error",
+              "info"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tool_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Name"
+          }
+        },
+        "required": [
+          "event_seq",
+          "event_type",
+          "label",
+          "created_at"
+        ],
+        "title": "DynamicGraphActionItem",
+        "type": "object"
+      },
+      "DynamicGraphEdge": {
+        "additionalProperties": false,
+        "properties": {
+          "edge_id": {
+            "title": "Edge Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "dispatch",
+              "spawn",
+              "verify",
+              "escalate"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "default": "",
+            "title": "Label",
+            "type": "string"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "edge_id",
+          "source",
+          "target",
+          "kind"
+        ],
+        "title": "DynamicGraphEdge",
+        "type": "object"
+      },
+      "DynamicGraphNode": {
+        "additionalProperties": false,
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/DynamicGraphActionItem"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "advisory_count": {
+            "default": 0,
+            "title": "Advisory Count",
+            "type": "integer"
+          },
+          "blocking_count": {
+            "default": 0,
+            "title": "Blocking Count",
+            "type": "integer"
+          },
+          "changed_files_count": {
+            "default": 0,
+            "title": "Changed Files Count",
+            "type": "integer"
+          },
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegation Id"
+          },
+          "driver_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Name"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "god": {
+            "title": "God",
+            "type": "string"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "zeus",
+              "hermes",
+              "worker",
+              "argus"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_rounds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Rounds"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "round_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Round Index"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "passed",
+              "failed",
+              "warning",
+              "paused",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "step_count": {
+            "default": 0,
+            "title": "Step Count",
+            "type": "integer"
+          },
+          "subtitle": {
+            "default": "",
+            "title": "Subtitle",
+            "type": "string"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "tool_calls_count": {
+            "default": 0,
+            "title": "Tool Calls Count",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "default": 0,
+            "title": "Total Tokens",
+            "type": "integer"
+          },
+          "unverified_count": {
+            "default": 0,
+            "title": "Unverified Count",
+            "type": "integer"
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pass",
+                  "fail",
+                  "partial",
+                  "unverified_only",
+                  "stop_loss"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verdict"
+          },
+          "worker_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worker Id"
+          }
+        },
+        "required": [
+          "node_id",
+          "kind",
+          "role",
+          "god",
+          "title",
+          "status"
+        ],
+        "title": "DynamicGraphNode",
+        "type": "object"
+      },
+      "DynamicRoleTokenBreakdown": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "default": 0,
+            "title": "Calls",
+            "type": "integer"
+          },
+          "duration_ms": {
+            "default": 0,
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "node_count": {
+            "default": 0,
+            "title": "Node Count",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "role_id": {
+            "enum": [
+              "zeus",
+              "hermes",
+              "hephaestus",
+              "argus"
+            ],
+            "title": "Role Id",
+            "type": "string"
+          },
+          "total_tokens": {
+            "default": 0,
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "role_id",
+          "label"
+        ],
+        "title": "DynamicRoleTokenBreakdown",
+        "type": "object"
+      },
       "EarsPattern": {
         "enum": [
           "ubiquitous",
@@ -8570,6 +9044,16 @@
           "design_approved": {
             "title": "Design Approved",
             "type": "boolean"
+          },
+          "dynamic_execution_graph": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DynamicExecutionGraph"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "events": {
             "items": {

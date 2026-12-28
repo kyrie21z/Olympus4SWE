@@ -90,6 +90,61 @@ test("resolveHeaderStagePipeline renders live Hermes 3-stage strip instead of 5 
   assert.equal(sdlc.mode, "sdlc");
   assert.equal(sdlc.stages.length, 5);
   assert.equal(sdlc.stages[0]?.id, "align");
+
+  // Round 3 PASS via dynamic_execution_graph marks Verify as done (never stuck on waiting clock)
+  const round3Passed = resolveHeaderStagePipeline({
+    ...runningProj,
+    status: "running",
+    hermes_workers: [
+      { worker_id: "w-1", role: "builder", title: "Build", status: "completed", started_at: "2026-12-27T10:00:00Z" },
+    ],
+    delivery_acceptance: {
+      counts: { passed: 3, failed: 1, unverified: 0, total: 4 },
+      product_verification: null,
+    },
+    dynamic_execution_graph: {
+      mode: "dynamic_hermes",
+      nodes: [],
+      edges: [],
+      role_breakdown: [],
+      total_tool_calls: 5,
+      total_tokens: 1000,
+      total_duration_ms: 5000,
+      latest_verdict: "pass",
+      latest_round: 3,
+      stop_loss_triggered: false,
+    },
+  } as unknown as RunProjection);
+  assert.deepEqual(
+    round3Passed.stages.map((s) => [s.id, s.status]),
+    [
+      ["hermes_dispatch", "done"],
+      ["hermes_execute", "done"],
+      ["hermes_verify", "done"],
+    ],
+  );
+
+  // Stop-loss escalation marks Verify as blocked
+  const stopLoss = resolveHeaderStagePipeline({
+    ...runningProj,
+    status: "paused",
+    hermes_workers: [
+      { worker_id: "w-1", role: "builder", title: "Build", status: "completed", started_at: "2026-12-27T10:00:00Z" },
+    ],
+    dynamic_execution_graph: {
+      mode: "dynamic_hermes",
+      nodes: [],
+      edges: [],
+      role_breakdown: [],
+      total_tool_calls: 4,
+      total_tokens: 900,
+      total_duration_ms: 4000,
+      latest_verdict: "stop_loss",
+      latest_round: 2,
+      stop_loss_triggered: true,
+    },
+  } as unknown as RunProjection);
+  assert.equal(stopLoss.stages[2]?.status, "blocked");
 });
 
 test("resolveWorkerCardBadgeVisibility deduplicates repeated worker_id across title and worktree_label", () => {

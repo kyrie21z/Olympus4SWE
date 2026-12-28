@@ -11,6 +11,7 @@ interface WorkflowStagesProps {
   onSelect: (id: string) => void;
   hasDag: boolean;
   dagVisible: boolean;
+  onJumpEvent?: (seq: number) => void;
 }
 
 function StepCard({
@@ -140,16 +141,18 @@ export function WorkflowStages({
   onSelect,
   hasDag,
   dagVisible,
+  onJumpEvent,
 }: WorkflowStagesProps) {
   const t = useT();
   const { columns } = buildWorkflowStages(projection);
 
   if (!columns.length) {
     if (
+      projection.dynamic_execution_graph ||
       projection.workflow_name === "hermes_orchestrator" ||
       (projection.hermes_workers?.length ?? 0) > 0
     ) {
-      return <HermesWorkersBoard projection={projection} />;
+      return <HermesWorkersBoard projection={projection} onJumpEvent={onJumpEvent} />;
     }
     return (
       <div

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 
-import type { RunProjection, RunSummary } from "../api/types";
+import type { DynamicExecutionGraph, RunProjection, RunSummary } from "../api/types";
 import { useRunEventHistory } from "../api/useRunEventHistory";
 import { useI18n, useT } from "../i18n";
 import { analysisEvent, executionAnalysis } from "../lib/executionAnalysis";
@@ -59,8 +59,246 @@ export function ExecutionAnalysis(props: Props) {
     {loading && <p role="status">{t("正在读取完整历史…")}</p>}
     {failed && <Notice level="warn">{t("未能读取完整历史。")} <button type="button" className="btn"
       onClick={retry}>{t("重试")}</button></Notice>}
-    {data && <Report {...props} data={data} current={history?.through === run.latest_event_seq} />}
+    {data && (
+      run.dynamic_execution_graph && data.tasks.length === 0 ? (
+        <DynamicReport
+          {...props}
+          graph={run.dynamic_execution_graph}
+          data={data}
+          current={history?.through === run.latest_event_seq}
+        />
+      ) : (
+        <Report {...props} data={data} current={history?.through === run.latest_event_seq} />
+      )
+    )}
   </section>;
+}
+
+function DynamicReport({
+  graph,
+  data,
+  run,
+  onEvidence,
+  current,
+}: Props & { graph: DynamicExecutionGraph; data: Analysis; current: boolean }) {
+  const { locale, t } = useI18n();
+  const [byTime, sortTime] = useState(true);
+  const [selectedId, setSelectedId] = useState("");
+  const number = (n: number) => n.toLocaleString(locale);
+  const percent = (value: number) =>
+    value.toLocaleString(locale, { style: "percent", maximumFractionDigits: 2 });
+
+  const budget = run.budget;
+  const nodes = graph.nodes ?? [];
+  const breakdown = graph.role_breakdown ?? [];
+  const rankedNodes = nodes
+    .slice()
+    .sort((a, b) =>
+      byTime
+        ? (b.duration_ms ?? 0) - (a.duration_ms ?? 0) || (b.total_tokens ?? 0) - (a.total_tokens ?? 0)
+        : (b.total_tokens ?? 0) - (a.total_tokens ?? 0) || (b.duration_ms ?? 0) - (a.duration_ms ?? 0),
+    );
+  const chosenNode = rankedNodes.find((n) => n.node_id === selectedId) ?? rankedNodes[0];
+  const maxMetric = byTime
+    ? Math.max(1, rankedNodes[0]?.duration_ms ?? 0)
+    : Math.max(1, rankedNodes[0]?.total_tokens ?? 0);
+  const maxRoleTokens = breakdown.reduce((m, r) => Math.max(m, r.total_tokens ?? 0), 0);
+  const knownTools = data.totals.count - data.totals.unknown;
+  const totalTokens = Math.max(budget.total_tokens, graph.total_tokens ?? 0);
+  const totalTools = Math.max(graph.total_tool_calls ?? 0, data.totals.count);
+  const totalDurMs = graph.total_duration_ms ?? 0;
+  const latestRound = graph.latest_round ?? 0;
+
+  const metrics: Array<[string, string, string?]> = [
+    [t("已结算调用"), current ? number(budget.calls_used) : "—"],
+    [t("总 Token"), number(totalTokens)],
+    [
+      t("缓存命中率"),
+      current && budget.input_tokens + budget.cache_read_tokens > 0
+        ? percent(budget.cache_hit_rate)
+        : "—",
+    ],
+    [
+      t("工具调用总数"),
+      number(totalTools),
+      knownTools > 0 ? `${t("成功率")} ${percent(data.totals.ok / knownTools)}` : undefined,
+    ],
+    [
+      t("动态执行节点"),
+      number(nodes.length),
+      latestRound > 0 ? t("Argus {n} 轮", { n: latestRound }) : undefined,
+    ],
+    [
+      t("累计节点耗时"),
+      totalDurMs > 0 ? formatDurationMs(totalDurMs) : "—",
+    ],
+  ];
+
+  function bar(value: number, max: number) {
+    return (
+      <span className="analysis-track" aria-hidden="true">
+        <i style={{ width: max ? `${(value / max) * 100}%` : 0 }} />
+      </span>
+    );
+  }
+
+  function evidence(seq?: number) {
+    return seq && seq > 0 ? (
+      <button
+        type="button"
+        className="analysis-seq"
+        onClick={() => onEvidence(run.run_id, { view: "events", seq })}
+      >
+        #{seq} ↗
+      </button>
+    ) : null;
+  }
+
+  return (
+    <div data-testid="dynamic-execution-analysis">
+      <dl className="analysis-stats">
+        {metrics.map(([label, value, note]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>
+              {value} <small>{note ?? ""}</small>
+            </dd>
+          </div>
+        ))}
+      </dl>
+
+      <div className="analysis-grid">
+        <Card>
+          <header className="card-head">
+            <h3 className="card-title">{t("动态角色与节点排行")}</h3>
+            <div className="analysis-switch">
+              <button type="button" className="btn" aria-pressed={byTime} onClick={() => sortTime(true)}>
+                {t("累计耗时")}
+              </button>
+              <button type="button" className="btn" aria-pressed={!byTime} onClick={() => sortTime(false)}>
+                Token
+              </button>
+            </div>
+          </header>
+          <div className="analysis-list analysis-ranking" data-testid="dynamic-node-ranking">
+            {rankedNodes.map((n) => (
+              <button
+                type="button"
+                key={n.node_id}
+                className="analysis-row"
+                aria-pressed={n === chosenNode}
+                onClick={() => setSelectedId(n.node_id)}
+              >
+                <span>
+                  {n.title.startsWith(n.god) ? n.title : `${n.god} · ${n.title}`}
+                </span>
+                {byTime
+                  ? bar(n.duration_ms ?? 0, maxMetric)
+                  : bar(n.total_tokens ?? 0, maxMetric)}
+                <b>
+                  {byTime
+                    ? n.duration_ms && n.duration_ms > 0
+                      ? formatDurationMs(n.duration_ms)
+                      : "—"
+                    : number(n.total_tokens ?? 0)}
+                </b>
+              </button>
+            ))}
+          </div>
+          <p className="card-note">{t("按真实动态编排节点统计耗时与 Token；点击节点检视工具动作流与产出。")}</p>
+        </Card>
+
+        {chosenNode ? (
+          <Card>
+            <header className="card-head">
+              <h3 className="card-title">
+                {chosenNode.title.startsWith(chosenNode.god)
+                  ? chosenNode.title
+                  : `${chosenNode.god} · ${chosenNode.title}`}
+              </h3>
+              <Badge>{chosenNode.verdict ? chosenNode.verdict.toUpperCase() : chosenNode.status}</Badge>
+            </header>
+            {chosenNode.summary ? <p>{chosenNode.summary}</p> : null}
+            <div className="analysis-line">
+              <Badge>
+                {chosenNode.duration_ms && chosenNode.duration_ms > 0
+                  ? formatDurationMs(chosenNode.duration_ms)
+                  : "—"}
+              </Badge>
+              <Badge>{number(chosenNode.total_tokens ?? 0)} Token</Badge>
+              <Badge>
+                {t("步数")} {chosenNode.step_count ?? 0}
+              </Badge>
+            </div>
+            <div className="analysis-list">
+              {(chosenNode.actions ?? []).length === 0 ? (
+                <p className="card-note">{t("该节点暂无工具动作记录。")}</p>
+              ) : (
+                (chosenNode.actions ?? []).slice(0, 12).map((act, idx) => (
+                  <div key={`${act.event_seq}-${idx}`} className="analysis-line">
+                    <strong>{act.tool_name ?? act.label}</strong>
+                    <span>{act.detail || act.label}</span>
+                    {evidence(act.event_seq)}
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+        ) : null}
+      </div>
+
+      <div className="analysis-grid">
+        <Card title={t("角色 Token 与耗时分布")} note={t("按真实角色聚合")}>
+          {breakdown.length === 0 ? (
+            <p>{t("尚无模型结算记录。")}</p>
+          ) : (
+            <div className="analysis-list" data-testid="dynamic-analysis-role-breakdown">
+              {breakdown.map((row) => (
+                <div className="analysis-row" key={row.role_id}>
+                  <span>
+                    {t(row.label)} · {row.calls ?? 0}
+                  </span>
+                  {bar(row.total_tokens ?? 0, maxRoleTokens)}
+                  <b>
+                    {number(row.total_tokens ?? 0)}
+                    {(row.duration_ms ?? 0) > 0 ? ` · ${formatDurationMs(row.duration_ms ?? 0)}` : ""}
+                  </b>
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="card-note">
+            {t("数字为该角色所有动态节点与结算事件聚合值，包含 Hermes 编排、Hephaestus 工兵与 Argus 独立验货。")}
+          </p>
+        </Card>
+
+        <Card title={t("工具异常分布")}>
+          <p>
+            {t("工具调用")} {totalTools} ·{" "}
+            {t("工具错误")} {data.totals.error} · {t("工具拒绝")} {data.totals.denied}
+          </p>
+          {data.anomalies.length === 0 ? (
+            <p className="card-note">{t("未观测到工具执行异常或权限拦截。")}</p>
+          ) : (
+            data.anomalies.map(([tool, calls]) => (
+              <details key={tool ?? ""}>
+                <summary>
+                  {tool ?? t("未知工具")} × {calls.length} {t("查看异常事件")}
+                </summary>
+                <div className="analysis-list">
+                  {calls.map((c) => (
+                    <div className="analysis-line" key={c.seq}>
+                      <span data-outcome={c.outcome}>{c.outcome}</span> {evidence(c.seq)}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            ))
+          )}
+        </Card>
+      </div>
+    </div>
+  );
 }
 
 function Report({ data, run, workbench, onEvidence, current }: Props & { data: Analysis; current: boolean }) {

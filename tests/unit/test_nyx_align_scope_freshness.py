@@ -657,6 +657,52 @@ def test_zeus_recall_scopes_to_bound_project_and_excludes_archived_unless_named(
             resolved_project=None,
         )
         assert l_red.lesson_id in named_archived_ctx
+
+        # Tool-level recall_memory defaults to self.bound_project when project_slug is omitted
+        tk_alpha = ZeusToolkit(
+            service=service,
+            thread_id=thread.thread_id,
+            user_message_id="zmsg-recall-alpha",
+            initial_project=alpha_proj,
+        )
+        res_tk_alpha = json.loads(
+            tk_alpha.execute("recall_memory", {"query": "webhook", "sources": ["memory"]})
+        )
+        assert res_tk_alpha["ok"] is True
+        alpha_hit_slugs = {h["project_slug"] for h in res_tk_alpha["hits"]}
+        assert "alpha" in alpha_hit_slugs
+        assert "beta" not in alpha_hit_slugs
+        assert "rednode" not in alpha_hit_slugs
+
+        # Explicit cross-project wildcard still excludes archived rednode unless named
+        res_tk_all = json.loads(
+            tk_alpha.execute(
+                "recall_memory",
+                {"query": "webhook", "sources": ["memory"], "project_slug": "all"},
+            )
+        )
+        assert res_tk_all["ok"] is True
+        all_hit_slugs = {h["project_slug"] for h in res_tk_all["hits"]}
+        assert {"alpha", "beta"}.issubset(all_hit_slugs)
+        assert "rednode" not in all_hit_slugs
+
+        # Bound to archived rednode: recall_memory without project_slug keeps rednode visible
+        rednode_proj = service.store.find_project("rednode")
+        assert rednode_proj is not None
+        tk_red = ZeusToolkit(
+            service=service,
+            thread_id=thread.thread_id,
+            user_message_id="zmsg-recall-red",
+            initial_project=rednode_proj,
+        )
+        res_tk_red = json.loads(
+            tk_red.execute("recall_memory", {"query": "webhook", "sources": ["memory"]})
+        )
+        assert res_tk_red["ok"] is True
+        red_hit_slugs = {h["project_slug"] for h in res_tk_red["hits"]}
+        assert "rednode" in red_hit_slugs
+        assert "alpha" not in red_hit_slugs
+        assert "beta" not in red_hit_slugs
     finally:
         service.close()
 
@@ -931,5 +977,26 @@ def test_project_context_rolling_cap_5_denoised_idempotent_and_fresh_read(
             if marker in proj_tail:
                 proj_tail = proj_tail.split(marker, 1)[0]
         assert 1_200 < len(proj_tail.strip()) <= 2_000
+
+        # Tool-level bind_project_context also uses fresh 2,000-char read (not 1,200 naive slice)
+        user_msg = service.store.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="绑定 nova",
+        )
+        tk_bind = ZeusToolkit(
+            service=service,
+            thread_id=thread.thread_id,
+            user_message_id=user_msg.message_id,
+        )
+        bind_res = json.loads(
+            tk_bind.execute("bind_project_context", {"project_ref": "nova"})
+        )
+        assert bind_res["ok"] is True
+        bound_summary = bind_res["summary_markdown"]
+        assert 1_200 < len(bound_summary) <= 2_000
+        assert "Ship milestone #8" in bound_summary
+        assert "Enforce boundary policy #8." in bound_summary
+        assert "OLD_SCRATCH_BLOCK" not in bound_summary
     finally:
         service.close()

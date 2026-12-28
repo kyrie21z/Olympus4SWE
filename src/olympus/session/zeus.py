@@ -3311,8 +3311,8 @@ class ZeusToolkit:
         ][-6:]
         summary_md = ""
         try:
-            summary_md = self._service.context_store.read_project_context(
-                proj.slug, max_chars=1200
+            summary_md = self._service.context_store.read_project_context_fresh(
+                proj.slug, max_chars=2_000
             ).strip()
         except (GlobalContextError, OSError):
             summary_md = ""
@@ -3991,17 +3991,23 @@ class ZeusToolkit:
         raw_proj = str(args.get("project_slug") or "").strip()
         resolved_proj: str | None = None
         if raw_proj:
-            existing_proj = self._service.store.find_project(raw_proj)
-            resolved_proj = existing_proj.slug if existing_proj is not None else raw_proj
+            if raw_proj.lower() not in ("*", "all", "global", "none"):
+                existing_proj = self._service.store.find_project(raw_proj)
+                resolved_proj = existing_proj.slug if existing_proj is not None else raw_proj
+        elif self.bound_project is not None:
+            resolved_proj = self.bound_project.slug
 
         regex = bool(args.get("regex", False))
         include_retired = bool(args.get("include_retired", False))
         raw_limit = args.get("limit", 6)
         limit = max(1, min(20, int(raw_limit))) if isinstance(raw_limit, int) else 6
 
+        effective_bound_slug = resolved_proj or (
+            self.bound_project.slug if self.bound_project is not None else None
+        )
         excluded_archived = _resolve_excluded_archived_slugs(
             self._service.store.list_projects(include_archived=True),
-            bound_project_slug=resolved_proj,
+            bound_project_slug=effective_bound_slug,
             query=query,
         )
 

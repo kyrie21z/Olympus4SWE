@@ -45,6 +45,7 @@ from olympus.harness.catalog import (
     ModelSlotConfig,
     RoleModelDefaults,
 )
+from olympus.web.deliberation_theater import DeliberationTheaterProjection
 from olympus.web.zeus_schemas import (
     CreateZeusThreadRequest,
     EscalationListResponse,
@@ -1148,6 +1149,7 @@ class HermesWorkerView(StrictModel):
     changed_files: list[str] = Field(default_factory=list)
     diff_stat: str = ""
     promoted: bool = False
+    plan_step_id: str | None = None
     started_at: str
     updated_at: str
     finished_at: str | None = None
@@ -1166,7 +1168,7 @@ class DynamicGraphActionItem(StrictModel):
 
 class DynamicGraphNode(StrictModel):
     node_id: str
-    kind: Literal["zeus", "hermes", "worker", "argus"]
+    kind: Literal["zeus", "hermes", "worker", "argus", "delivery"]
     role: str
     god: str
     title: str
@@ -1181,6 +1183,12 @@ class DynamicGraphNode(StrictModel):
         "paused",
         "cancelled",
     ]
+    is_planned: bool = False
+    node_state: Literal["actual", "planned", "fence_pending"] = "actual"
+    plan_step_id: str | None = None
+    plan_phase: Literal["discover", "implement", "verify", "other"] | None = None
+    plan_depends_on: list[str] = Field(default_factory=list)
+    trigger_condition: str = ""
     verdict: Literal["pass", "fail", "partial", "unverified_only", "stop_loss"] | None = None
     round_index: int | None = None
     max_rounds: int | None = None
@@ -1208,8 +1216,18 @@ class DynamicGraphEdge(StrictModel):
     edge_id: str
     source: str
     target: str
-    kind: Literal["dispatch", "spawn", "verify", "escalate"]
+    kind: Literal["dispatch", "spawn", "verify", "escalate", "plan_flow", "fence_flow"]
     label: str = ""
+    is_planned: bool = False
+
+
+class DynamicPlanProgress(StrictModel):
+    completed_facts: int = 0
+    running_facts: int = 0
+    planned_remaining: int = 0
+    includes_verify_fence: bool = False
+    has_soft_plan: bool = False
+    next_step_label: str | None = None
 
 
 class DynamicRoleTokenBreakdown(StrictModel):
@@ -1251,6 +1269,7 @@ class DynamicExecutionGraph(StrictModel):
     latest_round: int = 0
     stop_loss_triggered: bool = False
     benchmark_guard: DynamicBenchmarkGuardView | None = None
+    plan_progress: DynamicPlanProgress = Field(default_factory=DynamicPlanProgress)
 
 
 class RunProjection(StrictModel):
@@ -1285,6 +1304,7 @@ class RunProjection(StrictModel):
     unresolved_blockers: list[UnresolvedBlockerInfo] = Field(default_factory=list)
     clarification_notes: list[ClarificationNoteView] = Field(default_factory=list)
     deliberation: DeliberationView | None = None
+    deliberation_theater: DeliberationTheaterProjection | None = None
     spec: GoalSpec | None = None
     design: DesignSpec | None = None
     plan: TaskPlan | None = None

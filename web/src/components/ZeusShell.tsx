@@ -132,6 +132,7 @@ import {
   resolveFourAgentHeadline,
 } from "../lib/escalationDisplay";
 import { downloadChapterMarkdown } from "../lib/exportTranscript";
+import { selectLiveStageTarget } from "../lib/deliberationPlayback";
 import type { View } from "../lib/labels";
 import { extractToolName } from "../lib/toolCallFormat";
 import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
@@ -157,6 +158,7 @@ import { EscalationRulingCard } from "./EscalationRulingCard";
 import { VerificationEvidenceModal } from "./VerificationEvidenceModal";
 import { VerificationReceiptCard } from "./VerificationReceiptCard";
 import { ZeusHandoffExecutionCard } from "./ZeusHandoffExecutionCard";
+import { ZeusLiveStagePanel } from "./ZeusLiveStagePanel";
 import { InlineCodeText } from "./InlineCodeText";
 import { ProjectSidebarSection } from "./ProjectSidebarSection";
 import { MarkdownContent } from "./MarkdownContent";
@@ -447,6 +449,8 @@ export function ZeusShell({
 
   const [sidebarPinned, setSidebarPinned] = useState(false);
   const [sidebarHovered, setSidebarHovered] = useState(false);
+  const [liveStageCollapsed, setLiveStageCollapsed] = useState(false);
+  const [liveStageDrawerOpen, setLiveStageDrawerOpen] = useState(false);
   const suppressHoverRef = useRef(false);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const projectInteractionActiveRef = useRef(false);
@@ -994,6 +998,55 @@ export function ZeusShell({
   }, [localTurn, targetThreadId, loadChapters, setTrackedTurn, visibleChapterIds]);
 
   const activeDetail = targetThreadId ? chaptersById[targetThreadId] ?? null : null;
+
+  const liveStageSelection = useMemo(() => {
+    const candidateRunIds: string[] = [];
+    const orderedChapters: ZeusThreadDetailResponse[] = [];
+    if (activeDetail) orderedChapters.push(activeDetail);
+    for (let i = visibleChapterIds.length - 1; i >= 0; i -= 1) {
+      const id = visibleChapterIds[i];
+      if (!id || id === targetThreadId) continue;
+      const detail = chaptersById[id];
+      if (detail) orderedChapters.push(detail);
+    }
+
+    for (const detail of orderedChapters) {
+      const delegations = detail.delegations ?? [];
+      for (let i = delegations.length - 1; i >= 0; i -= 1) {
+        const del = delegations[i];
+        if (!del) continue;
+        const matched = trustFlow.matchedRunIdsByDelegation[del.delegation_id] ?? [];
+        for (let j = matched.length - 1; j >= 0; j -= 1) {
+          const rid = matched[j]?.trim();
+          if (rid) candidateRunIds.push(rid);
+        }
+        const dispatched = del.dispatched_run_ids ?? [];
+        for (let j = dispatched.length - 1; j >= 0; j -= 1) {
+          const rid = dispatched[j]?.trim();
+          if (rid) candidateRunIds.push(rid);
+        }
+      }
+      const escalations = detail.escalations ?? [];
+      for (let i = escalations.length - 1; i >= 0; i -= 1) {
+        const esc = escalations[i];
+        if (esc?.run_id && esc.run_id.trim()) {
+          candidateRunIds.push(esc.run_id.trim());
+        }
+      }
+    }
+
+    return selectLiveStageTarget({
+      candidateRunIds,
+      projectionsByRunId: trustFlow.projectionsByRunId,
+    });
+  }, [
+    activeDetail,
+    chaptersById,
+    targetThreadId,
+    trustFlow.matchedRunIdsByDelegation,
+    trustFlow.projectionsByRunId,
+    visibleChapterIds,
+  ]);
 
   const activeTurn: ZeusTurnStatus | null = useMemo(() => {
     const candidates: ZeusTurnStatus[] = [];
@@ -3671,6 +3724,51 @@ export function ZeusShell({
                     })}
                   </span>
                 </Button>
+
+                {liveStageSelection.recommendedTab !== null && (
+                  <>
+                    {liveStageCollapsed && (
+                      <Button
+                        type="button"
+                        id="zeus-live-stage-reopen"
+                        data-testid="live-stage-reopen-btn"
+                        variant="outline"
+                        size="compact"
+                        onClick={() => setLiveStageCollapsed(false)}
+                        className="hidden gap-1.5 border-primary/35 bg-primary/[0.06] text-xs font-medium text-foreground hover:bg-primary/10 xl:inline-flex"
+                        title={t("展开左侧实时执行舞台")}
+                      >
+                        <PanelLeft className="size-3.5 text-primary" />
+                        <span>
+                          {liveStageSelection.recommendedTab === "theater"
+                            ? t("展开讨论剧场")
+                            : t("展开执行拓扑")}
+                        </span>
+                      </Button>
+                    )}
+
+                    <Button
+                      type="button"
+                      id="zeus-live-stage-drawer-trigger"
+                      data-testid="live-stage-drawer-trigger"
+                      variant="outline"
+                      size="compact"
+                      onClick={() => setLiveStageDrawerOpen(true)}
+                      className="inline-flex gap-1.5 border-primary/35 bg-primary/[0.06] text-xs font-medium text-foreground hover:bg-primary/10 xl:hidden"
+                      title={t("以抽屉展开实时执行舞台")}
+                    >
+                      <StatusDot
+                        tone={liveStageSelection.isLiveActivity ? "live" : "ok"}
+                        pulse={liveStageSelection.isLiveActivity}
+                      />
+                      <span>
+                        {liveStageSelection.recommendedTab === "theater"
+                          ? t("实时舞台 · 讨论剧场")
+                          : t("实时舞台 · 执行进度")}
+                      </span>
+                    </Button>
+                  </>
+                )}
               </>
             )}
 
@@ -3805,6 +3903,14 @@ export function ZeusShell({
         ) : (
           /* ── Continuous Zeus Surface (Single Mounted Main + Stable Composer Host) + Optional Right Project Q&A Rail ── */
           <div className="flex min-h-0 flex-1 overflow-hidden">
+          <ZeusLiveStagePanel
+            selection={liveStageSelection}
+            desktopCollapsed={liveStageCollapsed}
+            onToggleDesktopCollapsed={() => setLiveStageCollapsed((prev) => !prev)}
+            drawerOpen={liveStageDrawerOpen}
+            onCloseDrawer={() => setLiveStageDrawerOpen(false)}
+            onOpenRun={handleNavigateRun}
+          />
           <main
             data-zeus-layout={isEmptyState ? "empty" : "timeline"}
             className={cn(

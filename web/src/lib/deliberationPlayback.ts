@@ -1,0 +1,655 @@
+import type {
+  DeliberationTheaterProjection,
+  RunProjection,
+  TheaterCritiqueEdge,
+  TheaterUtterance,
+} from "../api/types";
+
+export type TheaterRole = "captain" | "researcher" | "logician" | "contrarian";
+export type TheaterTargetRole = TheaterRole | "all";
+export type PlaybackMode = "live_queue" | "replaying" | "paused" | "completed_static";
+export type SeatPlaybackVisual =
+  | "idle"
+  | "thinking"
+  | "queued"
+  | "speaking"
+  | "done"
+  | "failed";
+
+export interface PlaybackState {
+  runKey: string;
+  mode: PlaybackMode;
+  queue: string[];
+  activeUtteranceId: string | null;
+  activeRemainingMs: number;
+  activeDurationMs: number;
+  spokenIds: string[];
+  knownIds: string[];
+  pausedFrom: "live_queue" | "replaying" | null;
+}
+
+export interface SeatVisualInfo {
+  role: TheaterRole;
+  label: string;
+  visual: SeatPlaybackVisual;
+  queuePosition: number | null;
+  utteranceCount: number;
+  durationMs: number | null;
+  currentPhase: string | null;
+}
+
+export interface VisibleCritiqueEdge {
+  edge: TheaterCritiqueEdge;
+  isActive: boolean;
+}
+
+export type LiveStageTab = "theater" | "topology";
+
+export interface LiveStageSelection {
+  theaterRunId: string | null;
+  theaterProjection: RunProjection | null;
+  topologyRunId: string | null;
+  topologyProjection: RunProjection | null;
+  recommendedTab: LiveStageTab | null;
+  hasBoth: boolean;
+  isLiveActivity: boolean;
+}
+
+export const THEATER_ROLES: readonly TheaterRole[] = [
+  "captain",
+  "researcher",
+  "logician",
+  "contrarian",
+] as const;
+
+export const MIN_BUBBLE_DURATION_MS = 2800;
+export const MAX_BUBBLE_DURATION_MS = 4000;
+
+export function theaterRunKey(theater: DeliberationTheaterProjection): string {
+  return `${theater.run_id}:r${theater.round_index}`;
+}
+
+export function orderedTheaterUtterances(
+  theater: DeliberationTheaterProjection,
+): TheaterUtterance[] {
+  const list = [...(theater.utterances ?? [])];
+  list.sort((a, b) => {
+    if (a.order_index !== b.order_index) return a.order_index - b.order_index;
+    const seqA = a.event_seq ?? Number.MAX_SAFE_INTEGER;
+    const seqB = b.event_seq ?? Number.MAX_SAFE_INTEGER;
+    if (seqA !== seqB) return seqA - seqB;
+    return a.utterance_id.localeCompare(b.utterance_id);
+  });
+  return list;
+}
+
+export function indexUtterancesById(
+  theater: DeliberationTheaterProjection,
+): Record<string, TheaterUtterance> {
+  const out: Record<string, TheaterUtterance> = {};
+  for (const item of theater.utterances ?? []) {
+    out[item.utterance_id] = item;
+  }
+  return out;
+}
+
+/**
+ * Adaptive display duration in [2800, 4000] ms based on readable text length.
+ */
+export function computeUtteranceDurationMs(
+  utterance: Pick<TheaterUtterance, "speech_summary" | "key_points" | "critiques"> | undefined,
+): number {
+  if (!utterance) return 3200;
+  const summaryChars = (utterance.speech_summary ?? "").trim().length;
+  const pointsChars = (utterance.key_points ?? []).join("").trim().length;
+  const critiqueWeight = (utterance.critiques ?? []).length * 18;
+  const effectiveChars = summaryChars + Math.round(pointsChars * 0.45) + critiqueWeight;
+  const clamped = Math.max(30, Math.min(150, effectiveChars));
+  const ratio = (clamped - 30) / (150 - 30);
+  const rawMs = MIN_BUBBLE_DURATION_MS + ratio * (MAX_BUBBLE_DURATION_MS - MIN_BUBBLE_DURATION_MS);
+  return Math.round(rawMs / 50) * 50;
+}
+
+export function createInitialPlaybackState(
+  theater: DeliberationTheaterProjection,
+): PlaybackState {
+  const ordered = orderedTheaterUtterances(theater);
+  const allIds = ordered.map((u) => u.utterance_id);
+  const runKey = theaterRunKey(theater);
+
+  if (theater.is_completed && !theater.is_live) {
+    return {
+      runKey,
+      mode: "completed_static",
+      queue: [],
+      activeUtteranceId: null,
+      activeRemainingMs: 0,
+      activeDurationMs: 0,
+      spokenIds: allIds,
+      knownIds: allIds,
+      pausedFrom: null,
+    };
+  }
+
+  if (ordered.length === 0) {
+    return {
+      runKey,
+      mode: "live_queue",
+      queue: [],
+      activeUtteranceId: null,
+      activeRemainingMs: 0,
+      activeDurationMs: 0,
+      spokenIds: [],
+      knownIds: [],
+      pausedFrom: null,
+    };
+  }
+
+  const first = ordered[0]!;
+  const duration = computeUtteranceDurationMs(first);
+  return {
+    runKey,
+    mode: "live_queue",
+    queue: allIds.slice(1),
+    activeUtteranceId: first.utterance_id,
+    activeRemainingMs: duration,
+    activeDurationMs: duration,
+    spokenIds: [],
+    knownIds: allIds,
+    pausedFrom: null,
+  };
+}
+
+/**
+ * Ingest new projection snapshots strictly honoring the non-interrupting FIFO queue:
+ * if an agent is currently speaking, newly completed agents are appended to the tail
+ * of `queue` and NEVER preempt or overlap `activeUtteranceId`.
+ */
+export function ingestTheaterUpdate(
+  state: PlaybackState,
+  theater: DeliberationTheaterProjection,
+): PlaybackState {
+  const nextRunKey = theaterRunKey(theater);
+  if (state.runKey !== nextRunKey) {
+    return createInitialPlaybackState(theater);
+  }
+
+  const ordered = orderedTheaterUtterances(theater);
+  const byId = indexUtterancesById(theater);
+  const knownSet = new Set(state.knownIds);
+  const newlyArrived = ordered.filter((u) => !knownSet.has(u.utterance_id));
+
+  if (newlyArrived.length === 0) {
+    if (
+      (state.mode === "live_queue" || state.mode === "paused") &&
+      theater.is_completed &&
+      !theater.is_live &&
+      state.activeUtteranceId === null &&
+      state.queue.length === 0
+    ) {
+      return {
+        ...state,
+        mode: "completed_static",
+        pausedFrom: null,
+      };
+    }
+    return state;
+  }
+
+  const newIds = newlyArrived.map((u) => u.utterance_id);
+  const nextKnownIds = [...state.knownIds, ...newIds];
+
+  if (state.mode === "completed_static") {
+    if (!theater.is_live) {
+      return {
+        ...state,
+        spokenIds: [...state.spokenIds, ...newIds],
+        knownIds: nextKnownIds,
+      };
+    }
+    // A new phase resumed on the same round while user was in static view.
+    const first = newlyArrived[0]!;
+    const duration = computeUtteranceDurationMs(first);
+    return {
+      ...state,
+      mode: "live_queue",
+      activeUtteranceId: first.utterance_id,
+      activeRemainingMs: duration,
+      activeDurationMs: duration,
+      queue: newIds.slice(1),
+      knownIds: nextKnownIds,
+      pausedFrom: null,
+    };
+  }
+
+  if (state.activeUtteranceId !== null || state.mode === "paused") {
+    return {
+      ...state,
+      queue: [...state.queue, ...newIds],
+      knownIds: nextKnownIds,
+    };
+  }
+
+  // Idle live/replay queue with no current speaker: pop head immediately.
+  const combinedQueue = [...state.queue, ...newIds];
+  const nextActiveId = combinedQueue[0] ?? null;
+  const remainingQueue = combinedQueue.slice(1);
+  const duration = nextActiveId ? computeUtteranceDurationMs(byId[nextActiveId]) : 0;
+
+  return {
+    ...state,
+    activeUtteranceId: nextActiveId,
+    activeRemainingMs: duration,
+    activeDurationMs: duration,
+    queue: remainingQueue,
+    knownIds: nextKnownIds,
+  };
+}
+
+export function tickPlayback(
+  state: PlaybackState,
+  deltaMs: number,
+  theater: DeliberationTheaterProjection,
+): PlaybackState {
+  if (
+    deltaMs <= 0 ||
+    state.mode === "paused" ||
+    state.mode === "completed_static" ||
+    state.activeUtteranceId === null
+  ) {
+    return state;
+  }
+
+  const remaining = state.activeRemainingMs - deltaMs;
+  if (remaining > 0) {
+    return {
+      ...state,
+      activeRemainingMs: remaining,
+    };
+  }
+
+  return popNextSpeaker(state, theater);
+}
+
+function popNextSpeaker(
+  state: PlaybackState,
+  theater: DeliberationTheaterProjection,
+): PlaybackState {
+  const byId = indexUtterancesById(theater);
+  const nextSpoken =
+    state.activeUtteranceId && !state.spokenIds.includes(state.activeUtteranceId)
+      ? [...state.spokenIds, state.activeUtteranceId]
+      : state.spokenIds;
+
+  if (state.queue.length > 0) {
+    const nextActiveId = state.queue[0]!;
+    const duration = computeUtteranceDurationMs(byId[nextActiveId]);
+    return {
+      ...state,
+      activeUtteranceId: nextActiveId,
+      activeRemainingMs: duration,
+      activeDurationMs: duration,
+      queue: state.queue.slice(1),
+      spokenIds: nextSpoken,
+    };
+  }
+
+  const shouldSettleStatic =
+    state.mode === "replaying" ||
+    state.pausedFrom === "replaying" ||
+    (theater.is_completed && !theater.is_live);
+
+  return {
+    ...state,
+    mode: shouldSettleStatic ? "completed_static" : state.mode,
+    activeUtteranceId: null,
+    activeRemainingMs: 0,
+    activeDurationMs: 0,
+    queue: [],
+    spokenIds: nextSpoken,
+    pausedFrom: shouldSettleStatic ? null : state.pausedFrom,
+  };
+}
+
+export function advanceNextUtterance(
+  state: PlaybackState,
+  theater: DeliberationTheaterProjection,
+): PlaybackState {
+  if (state.mode === "completed_static") {
+    return state;
+  }
+  if (state.activeUtteranceId === null && state.queue.length === 0) {
+    if (theater.is_completed && !theater.is_live) {
+      return { ...state, mode: "completed_static", pausedFrom: null };
+    }
+    return state;
+  }
+  return popNextSpeaker(state, theater);
+}
+
+export function togglePausePlayback(
+  state: PlaybackState,
+  theater?: DeliberationTheaterProjection,
+): PlaybackState {
+  if (state.mode === "completed_static") {
+    return state;
+  }
+  if (state.mode === "paused") {
+    const resumeMode = state.pausedFrom ?? "live_queue";
+    if (state.activeUtteranceId === null) {
+      if (state.queue.length > 0) {
+        const byId = theater ? indexUtterancesById(theater) : {};
+        const nextActiveId = state.queue[0]!;
+        const duration = computeUtteranceDurationMs(byId[nextActiveId]);
+        return {
+          ...state,
+          mode: resumeMode,
+          activeUtteranceId: nextActiveId,
+          activeRemainingMs: duration,
+          activeDurationMs: duration,
+          queue: state.queue.slice(1),
+          pausedFrom: null,
+        };
+      }
+      if (theater && theater.is_completed && !theater.is_live) {
+        return {
+          ...state,
+          mode: "completed_static",
+          pausedFrom: null,
+        };
+      }
+    }
+    return {
+      ...state,
+      mode: resumeMode,
+      pausedFrom: null,
+    };
+  }
+  return {
+    ...state,
+    mode: "paused",
+    pausedFrom: state.mode,
+  };
+}
+
+export function skipToAllStatic(
+  state: PlaybackState,
+  theater: DeliberationTheaterProjection,
+): PlaybackState {
+  const ordered = orderedTheaterUtterances(theater);
+  const allIds = ordered.map((u) => u.utterance_id);
+  return {
+    ...state,
+    runKey: theaterRunKey(theater),
+    mode: "completed_static",
+    queue: [],
+    activeUtteranceId: null,
+    activeRemainingMs: 0,
+    activeDurationMs: 0,
+    spokenIds: allIds,
+    knownIds: allIds,
+    pausedFrom: null,
+  };
+}
+
+export function restartReplay(theater: DeliberationTheaterProjection): PlaybackState {
+  const ordered = orderedTheaterUtterances(theater);
+  const allIds = ordered.map((u) => u.utterance_id);
+  const runKey = theaterRunKey(theater);
+
+  if (ordered.length === 0) {
+    return {
+      runKey,
+      mode: theater.is_live ? "live_queue" : "completed_static",
+      queue: [],
+      activeUtteranceId: null,
+      activeRemainingMs: 0,
+      activeDurationMs: 0,
+      spokenIds: [],
+      knownIds: [],
+      pausedFrom: null,
+    };
+  }
+
+  const first = ordered[0]!;
+  const duration = computeUtteranceDurationMs(first);
+  return {
+    runKey,
+    mode: "replaying",
+    queue: allIds.slice(1),
+    activeUtteranceId: first.utterance_id,
+    activeRemainingMs: duration,
+    activeDurationMs: duration,
+    spokenIds: [],
+    knownIds: allIds,
+    pausedFrom: null,
+  };
+}
+
+export function deriveSeatVisuals(
+  state: PlaybackState,
+  theater: DeliberationTheaterProjection,
+): Record<TheaterRole, SeatVisualInfo> {
+  const byId = indexUtterancesById(theater);
+  const activeUtterance = state.activeUtteranceId ? byId[state.activeUtteranceId] : undefined;
+  const spokenSet = new Set(state.spokenIds);
+  const seatByRole = new Map((theater.seats ?? []).map((s) => [s.role, s]));
+
+  // Map role -> 1-based earliest queue position
+  const roleQueuePos = new Map<TheaterRole, number>();
+  state.queue.forEach((uid, idx) => {
+    const utt = byId[uid];
+    if (utt && !roleQueuePos.has(utt.agent_role)) {
+      roleQueuePos.set(utt.agent_role, idx + 1);
+    }
+  });
+
+  const spokenRoles = new Set<TheaterRole>();
+  for (const uid of spokenSet) {
+    const utt = byId[uid];
+    if (utt) spokenRoles.add(utt.agent_role);
+  }
+
+  const defaultLabels: Record<TheaterRole, string> = {
+    captain: "总控队长",
+    researcher: "事实调研",
+    logician: "逻辑推演",
+    contrarian: "反共识审视",
+  };
+
+  const result = {} as Record<TheaterRole, SeatVisualInfo>;
+  for (const role of THEATER_ROLES) {
+    const seat = seatByRole.get(role);
+    const qPos = roleQueuePos.get(role) ?? null;
+    let visual: SeatPlaybackVisual = "idle";
+
+    if (activeUtterance?.agent_role === role) {
+      visual = "speaking";
+    } else if (qPos !== null && state.mode !== "completed_static") {
+      visual = "queued";
+    } else if (seat?.status === "thinking") {
+      visual = "thinking";
+    } else if (seat?.status === "failed") {
+      visual = "failed";
+    } else if (
+      spokenRoles.has(role) ||
+      (state.mode === "completed_static" && seat?.status === "done")
+    ) {
+      visual = "done";
+    } else if (seat?.status === "done") {
+      visual = "done";
+    }
+
+    result[role] = {
+      role,
+      label: seat?.label ?? defaultLabels[role],
+      visual,
+      queuePosition: visual === "queued" ? qPos : null,
+      utteranceCount: seat?.utterance_count ?? 0,
+      durationMs: seat?.duration_ms ?? null,
+      currentPhase: seat?.current_phase ?? null,
+    };
+  }
+
+  return result;
+}
+
+export function deriveVisibleCritiqueEdges(
+  state: PlaybackState,
+  theater: DeliberationTheaterProjection,
+): VisibleCritiqueEdge[] {
+  const allEdges = theater.cross_critique_edges ?? [];
+  if (allEdges.length === 0) return [];
+
+  if (state.mode === "completed_static") {
+    return allEdges.map((edge) => ({ edge, isActive: false }));
+  }
+
+  const byId = indexUtterancesById(theater);
+  const visibleEdgeIds = new Set<string>();
+  const activeEdgeIds = new Set<string>();
+
+  for (const uid of state.spokenIds) {
+    const utt = byId[uid];
+    for (const c of utt?.critiques ?? []) {
+      visibleEdgeIds.add(c.edge_id);
+    }
+  }
+  if (state.activeUtteranceId) {
+    const activeUtt = byId[state.activeUtteranceId];
+    for (const c of activeUtt?.critiques ?? []) {
+      visibleEdgeIds.add(c.edge_id);
+      activeEdgeIds.add(c.edge_id);
+    }
+  }
+
+  return allEdges
+    .filter((edge) => visibleEdgeIds.has(edge.edge_id))
+    .map((edge) => ({
+      edge,
+      isActive: activeEdgeIds.has(edge.edge_id),
+    }));
+}
+
+const ACTIVE_WORKER_STATUSES = new Set(["running", "spawning", "queued", "pending"]);
+const ACTIVE_POST_DAG_STATUSES = new Set(["running", "verifying", "repairing"]);
+
+export function isProjectionActivelyExecuting(proj: RunProjection): boolean {
+  if (proj.hermes_workers?.some((w) => ACTIVE_WORKER_STATUSES.has(w.status))) {
+    return true;
+  }
+  if (proj.post_dag?.status && ACTIVE_POST_DAG_STATUSES.has(proj.post_dag.status)) {
+    return true;
+  }
+  const graph = proj.dynamic_execution_graph;
+  if (
+    graph?.nodes?.some(
+      (n) => n.status === "running" && n.kind !== "zeus" && n.kind !== "hermes",
+    )
+  ) {
+    return true;
+  }
+  const isHermesContainer =
+    proj.workflow_name === "hermes_orchestrator" || proj.run_id.startsWith("orch-");
+  if (isHermesContainer) {
+    return false;
+  }
+  return proj.status === "running";
+}
+
+function parseIsoMs(raw?: string | null): number {
+  if (!raw) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Deterministic selector deciding which run drives the Left Live Execution Stage
+ * (`DeliberationTheater` vs `DynamicExecutionGraph`) and the auto-switched default tab.
+ */
+export function selectLiveStageTarget(args: {
+  candidateRunIds: readonly string[];
+  projectionsByRunId: Record<string, RunProjection>;
+}): LiveStageSelection {
+  const seen = new Set<string>();
+  const orderedProjs: RunProjection[] = [];
+  for (const rawId of args.candidateRunIds) {
+    const id = rawId.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const proj = args.projectionsByRunId[id];
+    if (proj) orderedProjs.push(proj);
+  }
+
+  let bestTheater: RunProjection | null = null;
+  let bestTopology: RunProjection | null = null;
+
+  for (const proj of orderedProjs) {
+    if (proj.deliberation_theater) {
+      if (!bestTheater) {
+        bestTheater = proj;
+      } else {
+        const curLive = Boolean(proj.deliberation_theater.is_live);
+        const prevLive = Boolean(bestTheater.deliberation_theater?.is_live);
+        if (
+          (curLive && !prevLive) ||
+          (curLive === prevLive &&
+            parseIsoMs(proj.updated_at) > parseIsoMs(bestTheater.updated_at))
+        ) {
+          bestTheater = proj;
+        }
+      }
+    }
+
+    const hasTopology = Boolean(
+      proj.dynamic_execution_graph && (proj.dynamic_execution_graph.nodes?.length ?? 0) > 0,
+    );
+    if (hasTopology) {
+      if (!bestTopology) {
+        bestTopology = proj;
+      } else {
+        const curLive = isProjectionActivelyExecuting(proj);
+        const prevLive = isProjectionActivelyExecuting(bestTopology);
+        if (
+          (curLive && !prevLive) ||
+          (curLive === prevLive &&
+            parseIsoMs(proj.updated_at) > parseIsoMs(bestTopology.updated_at))
+        ) {
+          bestTopology = proj;
+        }
+      }
+    }
+  }
+
+  const theaterLive = Boolean(bestTheater?.deliberation_theater?.is_live);
+  const topologyLive = Boolean(bestTopology && isProjectionActivelyExecuting(bestTopology));
+
+  let recommendedTab: LiveStageTab | null = null;
+  if (topologyLive && theaterLive && bestTopology && bestTheater) {
+    const topoTs = parseIsoMs(bestTopology.updated_at);
+    const theaterTs = parseIsoMs(bestTheater.updated_at);
+    recommendedTab = topoTs >= theaterTs ? "topology" : "theater";
+  } else if (topologyLive && bestTopology) {
+    recommendedTab = "topology";
+  } else if (theaterLive && bestTheater) {
+    recommendedTab = "theater";
+  } else if (bestTopology && bestTheater) {
+    const topoTs = parseIsoMs(bestTopology.updated_at);
+    const theaterTs = parseIsoMs(bestTheater.updated_at);
+    recommendedTab = topoTs > theaterTs ? "topology" : "theater";
+  } else if (bestTheater) {
+    recommendedTab = "theater";
+  } else if (bestTopology) {
+    recommendedTab = "topology";
+  }
+
+  return {
+    theaterRunId: bestTheater?.run_id ?? null,
+    theaterProjection: bestTheater,
+    topologyRunId: bestTopology?.run_id ?? null,
+    topologyProjection: bestTopology,
+    recommendedTab,
+    hasBoth: Boolean(bestTheater && bestTopology),
+    isLiveActivity: theaterLive || topologyLive,
+  };
+}

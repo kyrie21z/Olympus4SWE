@@ -79,6 +79,7 @@ from olympus.web.approval_review import (
     goal_review_sections,
     plan_review_sections,
 )
+from olympus.web.deliberation_theater import build_deliberation_theater
 from olympus.web.schemas import TurnReceipt
 
 _LOGGER = logging.getLogger(__name__)
@@ -1684,6 +1685,7 @@ def _build_hermes_workers(
                 "changed_files": [str(p) for p in record.changed_files[:40]],
                 "diff_stat": _scrub_worker_text(record.diff_stat, max_chars=160),
                 "promoted": bool(record.promoted),
+                "plan_step_id": record.plan_step_id,
                 "started_at": record.created_at.isoformat(),
                 "updated_at": record.updated_at.isoformat(),
                 "finished_at": record.finished_at.isoformat() if record.finished_at else None,
@@ -1702,6 +1704,7 @@ def _build_hermes_workers(
 
 _DYNAMIC_HERMES_EVENT_TYPES: frozenset[str] = frozenset(
     {
+        "hermes.plan_updated",
         "hermes.tool_called",
         "hermes.worker_spawned",
         "hermes.worker_completed",
@@ -1712,6 +1715,59 @@ _DYNAMIC_HERMES_EVENT_TYPES: frozenset[str] = frozenset(
         "hermes.worker_promotion_rejected",
     }
 )
+
+_PLAN_PHASE_LABELS: dict[str, str] = {
+    "discover": "探索",
+    "implement": "实现",
+    "verify": "验证",
+    "other": "步骤",
+}
+_PLAN_PHASE_TO_ROLE: dict[str, str] = {
+    "discover": "explorer",
+    "implement": "builder",
+    "verify": "verifier",
+    "other": "builder",
+}
+
+
+def _parse_plan_steps_payload(raw_steps: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_steps, list):
+        return []
+    parsed: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in raw_steps[:20]:
+        if not isinstance(item, Mapping):
+            continue
+        raw_id = str(item.get("id") or "").strip()
+        raw_label = _scrub_worker_text(str(item.get("label") or "").strip(), max_chars=160)
+        if not raw_id or not raw_label or raw_id in seen_ids:
+            continue
+        seen_ids.add(raw_id)
+        raw_phase = str(item.get("phase") or "implement").strip().lower()
+        phase = raw_phase if raw_phase in _PLAN_PHASE_LABELS else "implement"
+        raw_status = str(item.get("status") or "pending").strip().lower()
+        status = (
+            raw_status
+            if raw_status in ("pending", "in_progress", "done", "skipped")
+            else "pending"
+        )
+        raw_deps = item.get("depends_on")
+        deps: list[str] = []
+        if isinstance(raw_deps, list):
+            for d in raw_deps[:10]:
+                dep = str(d or "").strip()
+                if dep and dep != raw_id and dep not in deps:
+                    deps.append(dep)
+        parsed.append(
+            {
+                "id": raw_id,
+                "label": raw_label,
+                "phase": phase,
+                "status": status,
+                "depends_on": deps,
+            }
+        )
+    return parsed
 
 
 def _parse_iso_dt(value: Any) -> datetime | None:
@@ -1885,6 +1941,8 @@ def _build_dynamic_execution_graph(
     latest_round = 0
     latest_argus_seq = 0
     latest_worker_spawn_seq = 0
+    latest_plan_steps: list[dict[str, Any]] = []
+    worker_spawn_plan_steps: dict[str, str] = {}
     benchmark_guard_state: dict[str, Any] | None = None
     hermes_first_ts: str | None = None
     hermes_last_ts: str | None = None
@@ -2184,9 +2242,38 @@ def _build_dynamic_execution_graph(
                         "created_at": ev_ts,
                     },
                 )
+        elif etype == "hermes.plan_updated":
+            if hermes_first_ts is None:
+                hermes_first_ts = ev_ts
+            hermes_last_ts = ev_ts
+            parsed_steps = _parse_plan_steps_payload(payload.get("steps"))
+            latest_plan_steps = parsed_steps
+            plan_summary = _scrub_worker_text(
+                str(payload.get("summary") or ""), max_chars=180
+            )
+            step_preview = " → ".join(s["label"] for s in parsed_steps[:3])
+            if len(parsed_steps) > 3:
+                step_preview += f" 等 {len(parsed_steps)} 步"
+            _add_action(
+                hermes_actions,
+                {
+                    "event_seq": ev.event_seq,
+                    "event_type": etype,
+                    "label": f"刷新执行计划（{len(parsed_steps)} 步）",
+                    "detail": plan_summary or step_preview,
+                    "tool_name": "update_plan",
+                    "status": "ok",
+                    "duration_ms": None,
+                    "created_at": ev_ts,
+                },
+            )
         elif etype.startswith("hermes.worker_"):
             if etype == "hermes.worker_spawned":
                 latest_worker_spawn_seq = max(latest_worker_spawn_seq, ev.event_seq)
+                spawn_w_id = str(payload.get("worker_id") or "").strip()
+                spawn_step_id = str(payload.get("plan_step_id") or "").strip()
+                if spawn_w_id and spawn_step_id:
+                    worker_spawn_plan_steps[spawn_w_id] = spawn_step_id
             if hermes_first_ts is None:
                 hermes_first_ts = ev_ts
             hermes_last_ts = ev_ts
@@ -2397,11 +2484,21 @@ def _build_dynamic_execution_graph(
     edges: list[dict[str, Any]] = []
 
     # Build Hephaestus worker nodes
+    latest_plan_by_id: dict[str, dict[str, Any]] = {
+        step["id"]: step for step in latest_plan_steps
+    }
     hephaestus_nodes: list[dict[str, Any]] = []
     for w in impl_workers:
         w_id = str(w["worker_id"])
         w_role = str(w.get("role") or "builder")
         w_status = _normalize_worker_graph_status(str(w.get("status") or "pending"))
+        raw_plan_step = w.get("plan_step_id")
+        w_plan_step_id = (
+            str(raw_plan_step).strip()
+            if isinstance(raw_plan_step, str) and raw_plan_step.strip()
+            else worker_spawn_plan_steps.get(w_id)
+        )
+        matched_plan_step = latest_plan_by_id.get(w_plan_step_id) if w_plan_step_id else None
         w_dur = _duration_ms_between(
             w.get("started_at"), w.get("finished_at") or w.get("updated_at")
         )
@@ -2444,6 +2541,14 @@ def _build_dynamic_execution_graph(
                 "title": str(w.get("title") or w_id),
                 "subtitle": f"{w_role} · {w.get('model') or w.get('driver_name') or 'worker'}",
                 "status": w_status,
+                "is_planned": False,
+                "node_state": "actual",
+                "plan_step_id": w_plan_step_id,
+                "plan_phase": matched_plan_step["phase"] if matched_plan_step else None,
+                "plan_depends_on": (
+                    list(matched_plan_step["depends_on"]) if matched_plan_step else []
+                ),
+                "trigger_condition": "",
                 "verdict": None,
                 "round_index": None,
                 "max_rounds": None,
@@ -2503,6 +2608,15 @@ def _build_dynamic_execution_graph(
                         combined_actions.append(act)
             verdict_val = r_entry["verdict"]
             round_label = f"Argus 独立验货 · 第 {r_key} 轮"
+            raw_v_plan_step = matched_vw.get("plan_step_id") if matched_vw else None
+            v_plan_step_id = (
+                str(raw_v_plan_step).strip()
+                if isinstance(raw_v_plan_step, str) and raw_v_plan_step.strip()
+                else (worker_spawn_plan_steps.get(w_id) if w_id else None)
+            )
+            matched_v_plan = (
+                latest_plan_by_id.get(v_plan_step_id) if v_plan_step_id else None
+            )
             argus_nodes.append(
                 {
                     "node_id": f"argus:round-{r_key}",
@@ -2512,6 +2626,14 @@ def _build_dynamic_execution_graph(
                     "title": round_label,
                     "subtitle": f"Round {r_key}/{r_entry['max_rounds']}",
                     "status": r_entry["status"],
+                    "is_planned": False,
+                    "node_state": "actual",
+                    "plan_step_id": v_plan_step_id,
+                    "plan_phase": matched_v_plan["phase"] if matched_v_plan else None,
+                    "plan_depends_on": (
+                        list(matched_v_plan["depends_on"]) if matched_v_plan else []
+                    ),
+                    "trigger_condition": "",
                     "verdict": verdict_val,
                     "round_index": r_key,
                     "max_rounds": r_entry["max_rounds"],
@@ -2594,6 +2716,15 @@ def _build_dynamic_execution_graph(
                         ),
                     }
                 )
+            raw_v_plan_step = vw.get("plan_step_id")
+            v_plan_step_id = (
+                str(raw_v_plan_step).strip()
+                if isinstance(raw_v_plan_step, str) and raw_v_plan_step.strip()
+                else worker_spawn_plan_steps.get(w_id)
+            )
+            matched_v_plan = (
+                latest_plan_by_id.get(v_plan_step_id) if v_plan_step_id else None
+            )
             argus_nodes.append(
                 {
                     "node_id": f"argus:worker-{w_id}",
@@ -2605,6 +2736,14 @@ def _build_dynamic_execution_graph(
                         f"Round {idx} · {vw.get('model') or vw.get('driver_name') or 'verifier'}"
                     ),
                     "status": "passed" if verdict_val == "pass" else w_status,
+                    "is_planned": False,
+                    "node_state": "actual",
+                    "plan_step_id": v_plan_step_id,
+                    "plan_phase": matched_v_plan["phase"] if matched_v_plan else None,
+                    "plan_depends_on": (
+                        list(matched_v_plan["depends_on"]) if matched_v_plan else []
+                    ),
+                    "trigger_condition": "",
                     "verdict": verdict_val,
                     "round_index": idx,
                     "max_rounds": max(2, len(verifier_workers)),
@@ -2725,6 +2864,12 @@ def _build_dynamic_execution_graph(
         "title": "Zeus 派单与裁决",
         "subtitle": "止损裁决等待中" if stop_loss_triggered else "总控派单",
         "status": zeus_status,
+        "is_planned": False,
+        "node_state": "actual",
+        "plan_step_id": None,
+        "plan_phase": None,
+        "plan_depends_on": [],
+        "trigger_condition": "",
         "verdict": "stop_loss" if stop_loss_triggered else None,
         "round_index": None,
         "max_rounds": None,
@@ -2764,6 +2909,12 @@ def _build_dynamic_execution_graph(
         "title": "Hermes 编排总管",
         "subtitle": f"{hermes_tool_calls} 次工具调用" if hermes_tool_calls else workflow_name,
         "status": hermes_status,
+        "is_planned": False,
+        "node_state": "actual",
+        "plan_step_id": None,
+        "plan_phase": None,
+        "plan_depends_on": [],
+        "trigger_condition": "",
         "verdict": None,
         "round_index": None,
         "max_rounds": None,
@@ -2789,67 +2940,324 @@ def _build_dynamic_execution_graph(
         "actions": hermes_actions,
     }
 
+    # Dual-layer projection: materialize soft plan steps in place & append tail fences.
+    is_terminal_run = run_status in (
+        RunStatus.COMPLETED,
+        RunStatus.FAILED,
+        RunStatus.CANCELLED,
+    )
+    current_wave_passed = effective_latest_verdict == "pass"
+
+    materialized_step_to_node: dict[str, str] = {}
+    for actual_node in (*hephaestus_nodes, *argus_nodes):
+        step_id = actual_node.get("plan_step_id")
+        if isinstance(step_id, str) and step_id:
+            materialized_step_to_node[step_id] = actual_node["node_id"]
+    if argus_nodes:
+        fallback_argus_node_id = argus_nodes[-1]["node_id"]
+        for vw in verifier_workers:
+            vw_id = str(vw.get("worker_id") or "").strip()
+            raw_vw_step = vw.get("plan_step_id")
+            vw_step = (
+                str(raw_vw_step).strip()
+                if isinstance(raw_vw_step, str) and raw_vw_step.strip()
+                else worker_spawn_plan_steps.get(vw_id)
+            )
+            if vw_step and vw_step not in materialized_step_to_node:
+                materialized_step_to_node[vw_step] = fallback_argus_node_id
+
+    planned_nodes: list[dict[str, Any]] = []
+    step_id_to_node_id: dict[str, str] = dict(materialized_step_to_node)
+    if not is_terminal_run and not current_wave_passed:
+        for step in latest_plan_steps:
+            sid = step["id"]
+            if sid in materialized_step_to_node:
+                continue
+            if step["status"] in ("done", "skipped"):
+                continue
+            phase = step["phase"]
+            phase_label = _PLAN_PHASE_LABELS.get(phase, "步骤")
+            deps = list(step["depends_on"])
+            dep_labels = [
+                latest_plan_by_id[d]["label"] if d in latest_plan_by_id else d
+                for d in deps
+            ]
+            trigger_cond = (
+                f"等待前置步骤完成后由 Hermes 派工：{'、'.join(dep_labels)}"
+                if dep_labels
+                else "待 Hermes 按需拆解并派发执行单元（声明式软计划，可中途动态调整）"
+            )
+            p_node_id = f"plan:{sid}"
+            step_id_to_node_id[sid] = p_node_id
+            planned_nodes.append(
+                {
+                    "node_id": p_node_id,
+                    "kind": "worker",
+                    "role": _PLAN_PHASE_TO_ROLE.get(phase, "builder"),
+                    "god": "Hephaestus",
+                    "title": step["label"],
+                    "subtitle": f"计划步骤 · {phase_label}",
+                    "status": "pending",
+                    "is_planned": True,
+                    "node_state": "planned",
+                    "plan_step_id": sid,
+                    "plan_phase": phase,
+                    "plan_depends_on": deps,
+                    "trigger_condition": trigger_cond,
+                    "verdict": None,
+                    "round_index": None,
+                    "max_rounds": None,
+                    "worker_id": None,
+                    "delegation_id": None,
+                    "driver_name": None,
+                    "model": None,
+                    "step_count": 0,
+                    "tool_calls_count": 0,
+                    "duration_ms": None,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                    "summary": f"软计划步骤（{phase_label}）：{step['label']}。{trigger_cond}",
+                    "changed_files_count": 0,
+                    "blocking_count": 0,
+                    "advisory_count": 0,
+                    "unverified_count": 0,
+                    "started_at": None,
+                    "finished_at": None,
+                    "actions": [],
+                }
+            )
+
+    fence_nodes: list[dict[str, Any]] = []
+    if not is_terminal_run and not current_wave_passed and not stop_loss_triggered:
+        if not any_active_argus:
+            fence_nodes.append(
+                {
+                    "node_id": "fence:argus-verify",
+                    "kind": "argus",
+                    "role": "verifier",
+                    "god": "Argus",
+                    "title": "Test-Diff 审计 & Argus 独立验货",
+                    "subtitle": "必过护栏 · 独立验货",
+                    "status": "pending",
+                    "is_planned": True,
+                    "node_state": "fence_pending",
+                    "plan_step_id": None,
+                    "plan_phase": "verify",
+                    "plan_depends_on": [],
+                    "trigger_condition": (
+                        "实现单元收敛并完成变更合入后，"
+                        "自动触发 Test-Diff 审计与冷启动 Argus 独立验货。"
+                    ),
+                    "verdict": None,
+                    "round_index": None,
+                    "max_rounds": None,
+                    "worker_id": None,
+                    "delegation_id": None,
+                    "driver_name": None,
+                    "model": None,
+                    "step_count": 0,
+                    "tool_calls_count": 0,
+                    "duration_ms": None,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                    "summary": (
+                        "确定性尾端物理护栏：独立核查 Test-Diff 与冻结验货单，未通过前不放行绿灯。"
+                    ),
+                    "changed_files_count": 0,
+                    "blocking_count": 0,
+                    "advisory_count": 0,
+                    "unverified_count": 0,
+                    "started_at": None,
+                    "finished_at": None,
+                    "actions": [],
+                }
+            )
+        fence_nodes.append(
+            {
+                "node_id": "fence:l0-delivery",
+                "kind": "delivery",
+                "role": "delivery",
+                "god": "Zeus",
+                "title": "L0 验货交付",
+                "subtitle": "必过护栏 · 交付收敛",
+                "status": "pending",
+                "is_planned": True,
+                "node_state": "fence_pending",
+                "plan_step_id": None,
+                "plan_phase": "verify",
+                "plan_depends_on": ["fence:argus-verify"] if not any_active_argus else [],
+                "trigger_condition": (
+                    "Argus 独立验货通过后，汇总带图证据包与验货回执并向 Zeus 完成 L0 交付。"
+                ),
+                "verdict": None,
+                "round_index": None,
+                "max_rounds": None,
+                "worker_id": None,
+                "delegation_id": None,
+                "driver_name": None,
+                "model": None,
+                "step_count": 0,
+                "tool_calls_count": 0,
+                "duration_ms": None,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "summary": "确定性尾端物理护栏：本轮交付在验货通过并进入完成态后自动收敛。",
+                "changed_files_count": 0,
+                "blocking_count": 0,
+                "advisory_count": 0,
+                "unverified_count": 0,
+                "started_at": None,
+                "finished_at": None,
+                "actions": [],
+            }
+        )
+
     nodes.append(zeus_node)
     nodes.append(hermes_node)
     nodes.extend(hephaestus_nodes)
+    nodes.extend(planned_nodes)
     nodes.extend(argus_nodes)
+    nodes.extend(fence_nodes)
 
-    edges.append(
-        {
-            "edge_id": "zeus->hermes",
-            "source": "zeus",
-            "target": "hermes",
-            "kind": "dispatch",
-            "label": "派单",
-        }
-    )
-    for hn in hephaestus_nodes:
+    seen_edge_ids: set[str] = set()
+
+    def _add_edge(
+        source: str,
+        target: str,
+        kind: str,
+        label: str,
+        *,
+        is_planned: bool = False,
+    ) -> None:
+        eid = f"{source}->{target}"
+        if eid in seen_edge_ids:
+            return
+        seen_edge_ids.add(eid)
         edges.append(
             {
-                "edge_id": f"hermes->{hn['node_id']}",
-                "source": "hermes",
-                "target": hn["node_id"],
-                "kind": "spawn",
-                "label": str(hn["role"]),
+                "edge_id": eid,
+                "source": source,
+                "target": target,
+                "kind": kind,
+                "label": label,
+                "is_planned": is_planned,
             }
         )
+
+    _add_edge("zeus", "hermes", "dispatch", "派单", is_planned=False)
+    for hn in hephaestus_nodes:
+        _add_edge("hermes", hn["node_id"], "spawn", str(hn["role"]), is_planned=False)
+
+    # Dashed edges for soft-plan steps (`depends_on` or sequential fallback)
+    planned_sources_used: set[str] = set()
+    prev_resolved_step_node: str | None = None
+    for step in latest_plan_steps:
+        sid = step["id"]
+        cur_node_id = step_id_to_node_id.get(sid)
+        if not cur_node_id:
+            continue
+        if cur_node_id.startswith("plan:"):
+            dep_targets = [
+                step_id_to_node_id[d]
+                for d in step["depends_on"]
+                if d in step_id_to_node_id and step_id_to_node_id[d] != cur_node_id
+            ]
+            if dep_targets:
+                for dep_src in dep_targets:
+                    _add_edge(dep_src, cur_node_id, "plan_flow", "计划依赖", is_planned=True)
+                    planned_sources_used.add(dep_src)
+            elif prev_resolved_step_node and prev_resolved_step_node != cur_node_id:
+                _add_edge(
+                    prev_resolved_step_node,
+                    cur_node_id,
+                    "plan_flow",
+                    "顺序计划",
+                    is_planned=True,
+                )
+                planned_sources_used.add(prev_resolved_step_node)
+            else:
+                _add_edge("hermes", cur_node_id, "plan_flow", "计划路线", is_planned=True)
+        prev_resolved_step_node = cur_node_id
+
     if argus_nodes:
         verify_sources = [n["node_id"] for n in hephaestus_nodes] or ["hermes"]
         for an in argus_nodes:
             for src in verify_sources:
-                edges.append(
-                    {
-                        "edge_id": f"{src}->{an['node_id']}",
-                        "source": src,
-                        "target": an["node_id"],
-                        "kind": "verify",
-                        "label": "独立验货",
-                    }
-                )
+                _add_edge(src, an["node_id"], "verify", "独立验货", is_planned=False)
         if stop_loss_round is not None:
             escalate_source = f"argus:round-{stop_loss_round}"
             if not any(n["node_id"] == escalate_source for n in argus_nodes):
                 escalate_source = argus_nodes[-1]["node_id"]
-            edges.append(
-                {
-                    "edge_id": f"{escalate_source}->zeus",
-                    "source": escalate_source,
-                    "target": "zeus",
-                    "kind": "escalate",
-                    "label": "2 轮止损升级",
-                }
-            )
+            _add_edge(escalate_source, "zeus", "escalate", "2 轮止损升级", is_planned=False)
         elif stop_loss_triggered:
             last_argus = argus_nodes[-1]["node_id"]
-            edges.append(
-                {
-                    "edge_id": f"{last_argus}->zeus",
-                    "source": last_argus,
-                    "target": "zeus",
-                    "kind": "escalate",
-                    "label": "2 轮止损升级",
-                }
+            _add_edge(last_argus, "zeus", "escalate", "2 轮止损升级", is_planned=False)
+
+    # Dashed edges into deterministic tail fences
+    has_verify_fence = any(n["node_id"] == "fence:argus-verify" for n in fence_nodes)
+    has_delivery_fence = any(n["node_id"] == "fence:l0-delivery" for n in fence_nodes)
+    if has_verify_fence:
+        leaf_planned = [
+            pn["node_id"]
+            for pn in planned_nodes
+            if pn["node_id"] not in planned_sources_used
+        ]
+        fence_sources = (
+            leaf_planned
+            or [n["node_id"] for n in hephaestus_nodes]
+            or ["hermes"]
+        )
+        for src in fence_sources:
+            _add_edge(
+                src,
+                "fence:argus-verify",
+                "fence_flow",
+                "必过验货护栏",
+                is_planned=True,
             )
+    if has_delivery_fence:
+        if has_verify_fence:
+            delivery_sources = ["fence:argus-verify"]
+        elif argus_nodes:
+            delivery_sources = [argus_nodes[-1]["node_id"]]
+        else:
+            delivery_sources = ["hermes"]
+        for src in delivery_sources:
+            _add_edge(
+                src,
+                "fence:l0-delivery",
+                "fence_flow",
+                "L0 交付收敛",
+                is_planned=True,
+            )
+
+    completed_facts = sum(
+        1 for n in hephaestus_nodes if n["status"] in ("completed", "passed")
+    ) + sum(
+        1
+        for n in argus_nodes
+        if n["status"] in ("completed", "passed") or n.get("verdict") == "pass"
+    )
+    running_facts = sum(
+        1 for n in hephaestus_nodes if n["status"] in ("running", "pending")
+    ) + sum(1 for n in argus_nodes if n["status"] == "running")
+    planned_remaining = len(planned_nodes) + len(fence_nodes)
+    next_step_label: str | None = (
+        planned_nodes[0]["title"]
+        if planned_nodes
+        else (fence_nodes[0]["title"] if fence_nodes else None)
+    )
+    plan_progress = {
+        "completed_facts": completed_facts,
+        "running_facts": running_facts,
+        "planned_remaining": planned_remaining,
+        "includes_verify_fence": has_verify_fence,
+        "has_soft_plan": bool(latest_plan_steps),
+        "next_step_label": next_step_label,
+    }
 
     role_labels = {
         "zeus": "Zeus 派单/裁决",
@@ -2894,6 +3302,7 @@ def _build_dynamic_execution_graph(
         "latest_round": latest_round,
         "stop_loss_triggered": stop_loss_triggered,
         "benchmark_guard": benchmark_guard_state,
+        "plan_progress": plan_progress,
     }
 
 def _hermes_progress_summary(
@@ -2917,6 +3326,12 @@ def _hermes_progress_summary(
     step_suffix = f"（{steps} 步）" if steps > 0 else ""
     raw_err = payload.get("error_message")
     err_reason = _scrub_worker_text(str(raw_err), max_chars=80) if isinstance(raw_err, str) else ""
+    if kind == "hermes.plan_updated":
+        step_count = payload.get("step_count")
+        if not isinstance(step_count, int):
+            raw_steps = payload.get("steps")
+            step_count = len(raw_steps) if isinstance(raw_steps, list) else 0
+        return f"Hermes 更新执行计划（{step_count} 步）"
     if kind == "hermes.tool_called":
         tool_name = str(payload.get("tool_name") or "tool").strip() or "tool"
         ok = payload.get("ok")
@@ -2973,6 +3388,7 @@ def _build_run_progress(
         "product.verified",
         "post_dag.repro_rechecked", "post_dag.repair_turn_completed",
         "post_dag.repair_applied", "post_dag.repair_rejected",
+        "hermes.plan_updated",
         "hermes.tool_called",
         "hermes.worker_spawned", "hermes.worker_completed",
         "hermes.worker_failed", "hermes.worker_timed_out",
@@ -4087,6 +4503,21 @@ def build_run_projection(
     deliberation = _build_deliberation_view(
         events, spec, run_dir=run_dir, fallback_dir=fallback_run_dir
     )
+    stage1_four_agent = (
+        deliberation["stage1"].get("four_agent")
+        if deliberation is not None and deliberation.get("stage1") is not None
+        else None
+    )
+    deliberation_theater_model = build_deliberation_theater(
+        run_id=run_id,
+        events=events,
+        four_agent=stage1_four_agent,
+    )
+    deliberation_theater = (
+        deliberation_theater_model.model_dump(mode="json")
+        if deliberation_theater_model is not None
+        else None
+    )
     stage2_view = deliberation["stage2"] if deliberation is not None else None
     stage2_persisted = (
         _read_deliberation_json(run_dir, fallback_run_dir, "deliberation-design.json") is not None
@@ -4771,6 +5202,7 @@ def build_run_projection(
         ),
         "clarification_notes": clarification_notes,
         "deliberation": deliberation,
+        "deliberation_theater": deliberation_theater,
         "spec": spec.model_dump(mode="json") if spec else None,
         "design": design.model_dump(mode="json") if design else None,
         "plan": plan.model_dump(mode="json") if plan else None,

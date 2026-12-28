@@ -591,6 +591,141 @@ _ROLE_LABELS: dict[FourAgentRole, str] = {
 }
 
 
+def _theater_clip(value: Any, max_chars: int = 220) -> str:
+    text = " ".join(str(value or "").split()).strip()
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1].rstrip() + "…"
+
+
+def _theater_points(items: Sequence[Any], limit: int = 3, max_chars: int = 120) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        text = _theater_clip(raw, max_chars=max_chars)
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _stance_severity(stance: str) -> str:
+    mapping = {
+        "challenge": "high",
+        "verify": "medium",
+        "refine": "low",
+        "agree": "info",
+    }
+    return mapping.get(stance, "medium")
+
+
+def _plan_theater_payload(plan: CaptainPlan) -> dict[str, Any]:
+    points = _theater_points(
+        list(plan.key_tensions) or [m.mission for m in plan.mandates],
+        limit=3,
+    )
+    return {
+        "plan": plan.model_dump(mode="json"),
+        "speech_summary": _theater_clip(plan.problem_framing, 220),
+        "key_points": points,
+        "critiques": [],
+    }
+
+
+def _report_theater_payload(role: SpecialistRole, report: SpecialistReport) -> dict[str, Any]:
+    normalized = report.model_copy(update={"role": role}) if report.role != role else report
+    top_finding = normalized.findings[0].title if normalized.findings else ""
+    summary = (
+        _theater_clip(f"{normalized.headline}（重点：{top_finding}）", 220)
+        if top_finding and top_finding not in normalized.headline
+        else _theater_clip(normalized.headline, 220)
+    )
+    points = _theater_points(
+        [f.title for f in normalized.findings]
+        + list(normalized.proposed_requirements)
+        + list(normalized.blind_spots_flagged),
+        limit=3,
+    )
+    return {
+        "report": normalized.model_dump(mode="json"),
+        "speech_summary": summary,
+        "key_points": points,
+        "critiques": [],
+    }
+
+
+def _debate_theater_payload(
+    role: SpecialistRole, messages: Sequence[PeerDebateMessage]
+) -> dict[str, Any]:
+    normalized_msgs = [
+        msg.model_copy(update={"from_role": role}) for msg in messages
+    ]
+    claims = [_theater_clip(msg.claim, 120) for msg in normalized_msgs if msg.claim.strip()]
+    summary = (
+        _theater_clip("；".join(claims[:2]), 220)
+        if claims
+        else f"{_ROLE_LABELS[role]} 完成同伴交叉互审。"
+    )
+    critiques = [
+        {
+            "from_agent": role,
+            "to_agent": msg.to_role,
+            "topic": _theater_clip(msg.claim, 90),
+            "summary": _theater_clip(
+                f"{msg.claim}：{msg.reasoning}" if msg.reasoning else msg.claim,
+                220,
+            ),
+            "severity": _stance_severity(msg.stance),
+            "stance": msg.stance,
+            "suggested_resolution": (
+                _theater_clip(msg.suggested_resolution, 160)
+                if msg.suggested_resolution
+                else None
+            ),
+        }
+        for msg in normalized_msgs
+    ]
+    return {
+        "debate_messages": [msg.model_dump(mode="json") for msg in normalized_msgs],
+        "speech_summary": summary,
+        "key_points": _theater_points(claims, limit=3),
+        "critiques": critiques,
+    }
+
+
+def _synthesis_theater_payload(synth: _CaptainSynthesisOutput) -> dict[str, Any]:
+    points = _theater_points(
+        list(synth.adopted_insights)
+        + [f"已收敛：{c.topic}" for c in synth.resolved_conflicts]
+        + [f"待裁决：{d.topic}" for d in synth.pending_decisions],
+        limit=3,
+    )
+    return {
+        "speech_summary": _theater_clip(synth.executive_summary, 240),
+        "key_points": points,
+        "critiques": [],
+    }
+
+
+def _ruling_theater_payload(ruling: _CaptainRulingOutput) -> dict[str, Any]:
+    points = _theater_points(
+        [f"已合并：{c.resolution}" for c in ruling.merged_conflicts]
+        + [f"待裁决：{d.topic}" for d in ruling.new_pending_decisions],
+        limit=3,
+    )
+    return {
+        "speech_summary": _theater_clip(ruling.executive_summary, 240),
+        "key_points": points,
+        "critiques": [],
+    }
+
+
 def run_four_agent_round(
     *,
     store: RunStore,
@@ -805,7 +940,7 @@ def run_four_agent_round(
             model_cls=CaptainPlan,
             disable_tools=True,
             summarize=lambda p: p.problem_framing,
-            extra_completed_payload=lambda p: {"plan": p.model_dump(mode="json")},
+            extra_completed_payload=_plan_theater_payload,
         )
         round_metrics.append(m_plan)
 
@@ -838,11 +973,7 @@ def run_four_agent_round(
                 model_cls=SpecialistReport,
                 disable_tools=(role != "researcher" or not is_brownfield),
                 summarize=lambda r: r.headline,
-                extra_completed_payload=lambda r: {
-                    "report": (
-                        r.model_copy(update={"role": role}) if r.role != role else r
-                    ).model_dump(mode="json")
-                },
+                extra_completed_payload=lambda r: _report_theater_payload(role, r),
             )
             if report.role != role:
                 report = report.model_copy(update={"role": role})
@@ -885,12 +1016,9 @@ def run_four_agent_round(
                     if o.messages
                     else f"{_ROLE_LABELS[role]} 完成同伴互审"
                 ),
-                extra_completed_payload=lambda o: {
-                    "debate_messages": [
-                        msg.model_copy(update={"from_role": role}).model_dump(mode="json")
-                        for msg in o.messages
-                    ]
-                },
+                extra_completed_payload=lambda o: _debate_theater_payload(
+                    role, o.messages
+                ),
             )
             cleaned_msgs = [
                 msg.model_copy(update={"from_role": role}) for msg in out.messages
@@ -967,6 +1095,7 @@ def run_four_agent_round(
             model_cls=_CaptainSynthesisOutput,
             disable_tools=True,
             summarize=lambda s: s.executive_summary,
+            extra_completed_payload=_synthesis_theater_payload,
             validator=_validate_synth if strict_canonical else None,
             max_validation_retries=1 if strict_canonical else 0,
             on_validation_exhausted=_record_synth_exhausted if strict_canonical else None,
@@ -1980,6 +2109,7 @@ def apply_four_agent_human_ruling(
                 "stage": "align_deliberation",
                 "round_index": next_round_index,
                 **metric.model_dump(mode="json"),
+                **_ruling_theater_payload(ruling_out),
             },
         )
 

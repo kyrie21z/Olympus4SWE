@@ -1,0 +1,381 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type {
+  DeliberationTheaterProjection,
+  RunProjection,
+  TheaterUtterance,
+} from "../src/api/types.ts";
+import {
+  MAX_BUBBLE_DURATION_MS,
+  MIN_BUBBLE_DURATION_MS,
+  advanceNextUtterance,
+  computeUtteranceDurationMs,
+  createInitialPlaybackState,
+  deriveSeatVisuals,
+  deriveVisibleCritiqueEdges,
+  ingestTheaterUpdate,
+  isProjectionActivelyExecuting,
+  restartReplay,
+  selectLiveStageTarget,
+  skipToAllStatic,
+  tickPlayback,
+  togglePausePlayback,
+} from "../src/lib/deliberationPlayback.ts";
+
+function mkUtterance(
+  id: string,
+  role: TheaterUtterance["agent_role"],
+  phase: TheaterUtterance["phase"],
+  orderIndex: number,
+  summary: string,
+  critiques: TheaterUtterance["critiques"] = [],
+): TheaterUtterance {
+  return {
+    utterance_id: id,
+    round_index: 0,
+    phase,
+    agent_role: role,
+    agent_label: role,
+    speech_summary: summary,
+    key_points: ["要点一"],
+    critiques,
+    completed_at: `2026-12-28T08:00:0${orderIndex + 1}Z`,
+    duration_ms: 1200,
+    event_seq: orderIndex + 1,
+    order_index: orderIndex,
+    status: "completed",
+  };
+}
+
+function mkLiveTheater(
+  utterances: TheaterUtterance[],
+  overrides: Partial<DeliberationTheaterProjection> = {},
+): DeliberationTheaterProjection {
+  const edges = utterances.flatMap((u) => u.critiques ?? []);
+  return {
+    run_id: "run-delib-1",
+    round_index: 0,
+    total_rounds: 1,
+    phase: "investigating",
+    is_live: true,
+    is_completed: false,
+    source: "events",
+    captain_assignment: {
+      round_index: 0,
+      problem_framing: "设计不抢话漫画剧场",
+      key_tensions: ["并发计算 vs 串行阅读"],
+      mandates: [],
+    },
+    seats: [
+      { role: "captain", label: "总控队长", status: "done", utterance_count: 1 },
+      { role: "researcher", label: "事实调研", status: "thinking", utterance_count: 0 },
+      { role: "logician", label: "逻辑推演", status: "thinking", utterance_count: 0 },
+      { role: "contrarian", label: "反共识审视", status: "done", utterance_count: 1 },
+    ],
+    utterances,
+    cross_critique_edges: edges,
+    resolved_conflict_count: 0,
+    pending_decision_count: 1,
+    executive_summary: null,
+    ...overrides,
+  };
+}
+
+test("FIFO non-interrupting rule: B and C arriving while A speaks strictly queue without overlap", () => {
+  const uttA = mkUtterance("u-a", "contrarian", "investigate", 0, "反共识先完成调研并开始发言。");
+  const initialTheater = mkLiveTheater([uttA]);
+  let state = createInitialPlaybackState(initialTheater);
+
+  assert.equal(state.mode, "live_queue");
+  assert.equal(state.activeUtteranceId, "u-a");
+  assert.deepEqual(state.queue, []);
+  assert.ok(
+    state.activeDurationMs >= MIN_BUBBLE_DURATION_MS &&
+      state.activeDurationMs <= MAX_BUBBLE_DURATION_MS,
+  );
+
+  // Advance halfway through A's bubble, then B (researcher) and C (logician) complete!
+  state = tickPlayback(state, 1000, initialTheater);
+  const uttB = mkUtterance("u-b", "researcher", "investigate", 1, "调研员稍后完成并进入排队。");
+  const uttC = mkUtterance("u-c", "logician", "investigate", 2, "逻辑官最后完成并排在 B 之后。");
+  const updatedTheater = mkLiveTheater([uttA, uttB, uttC], {
+    seats: [
+      { role: "captain", label: "总控队长", status: "done", utterance_count: 1 },
+      { role: "researcher", label: "事实调研", status: "done", utterance_count: 1 },
+      { role: "logician", label: "逻辑推演", status: "done", utterance_count: 1 },
+      { role: "contrarian", label: "反共识审视", status: "done", utterance_count: 1 },
+    ],
+  });
+
+  state = ingestTheaterUpdate(state, updatedTheater);
+
+  // A MUST stay active uninterrupted; B and C strictly wait in FIFO queue.
+  assert.equal(state.activeUtteranceId, "u-a");
+  assert.deepEqual(state.queue, ["u-b", "u-c"]);
+
+  const visuals = deriveSeatVisuals(state, updatedTheater);
+  const speakingSeats = Object.values(visuals).filter((s) => s.visual === "speaking");
+  assert.equal(speakingSeats.length, 1);
+  assert.equal(speakingSeats[0]?.role, "contrarian");
+  assert.equal(visuals.researcher.visual, "queued");
+  assert.equal(visuals.researcher.queuePosition, 1);
+  assert.equal(visuals.logician.visual, "queued");
+  assert.equal(visuals.logician.queuePosition, 2);
+
+  // Finish A -> B becomes sole speaker, C stays queued at #1
+  state = tickPlayback(state, state.activeRemainingMs + 50, updatedTheater);
+  assert.equal(state.activeUtteranceId, "u-b");
+  assert.deepEqual(state.queue, ["u-c"]);
+  assert.deepEqual(state.spokenIds, ["u-a"]);
+
+  const visualsB = deriveSeatVisuals(state, updatedTheater);
+  assert.equal(visualsB.researcher.visual, "speaking");
+  assert.equal(visualsB.logician.visual, "queued");
+  assert.equal(visualsB.logician.queuePosition, 1);
+  assert.equal(visualsB.contrarian.visual, "done");
+
+  // Finish B -> C becomes sole speaker
+  state = tickPlayback(state, state.activeRemainingMs + 50, updatedTheater);
+  assert.equal(state.activeUtteranceId, "u-c");
+  assert.deepEqual(state.queue, []);
+  assert.deepEqual(state.spokenIds, ["u-a", "u-b"]);
+});
+
+test("adaptive duration stays strictly within 2800-4000ms", () => {
+  const shortMs = computeUtteranceDurationMs({
+    speech_summary: "简短结论。",
+    key_points: [],
+    critiques: [],
+  });
+  const midMs = computeUtteranceDurationMs({
+    speech_summary:
+      "这是一段中等长度的架构评审结论，用于验证字数自适应时长能够平滑落在区间中段。",
+    key_points: ["要点一：确保不抢话", "要点二：保持左侧舞台留白"],
+    critiques: [],
+  });
+  const longMs = computeUtteranceDurationMs({
+    speech_summary:
+      "这是一段非常详细的架构评审结论，包含多个维度的边界条件、状态机不变式与回退策略说明，长度远超常规单句摘要，用于验证上限钳位。" +
+      "同时还涵盖了历史 artifact 兼容回填、双主题暖石色彩对比度、宽窄屏抽屉自适应以及并发事件乱序到达时的确定性时间戳排序保障。",
+    key_points: [
+      "要点一：严格遵守 v0.4.1 限写域零冲突隔离",
+      "要点二：队列中待发言角色明确显示排队编号且绝不覆盖当前气泡",
+      "要点三：支持暂停、下一句、展开全部与一键重播控制条",
+    ],
+    critiques: [
+      {
+        edge_id: "e1",
+        round_index: 0,
+        from_agent: "contrarian",
+        to_agent: "logician",
+        topic: "并发边界",
+        summary: "需要防御并发乱序到达",
+        severity: "high",
+      },
+    ],
+  });
+
+  assert.equal(shortMs, MIN_BUBBLE_DURATION_MS);
+  assert.ok(midMs > MIN_BUBBLE_DURATION_MS && midMs < MAX_BUBBLE_DURATION_MS);
+  assert.equal(longMs, MAX_BUBBLE_DURATION_MS);
+  assert.ok(shortMs < midMs && midMs < longMs);
+});
+
+test("pause, next, skip-to-static, and replay transitions work deterministically", () => {
+  const utt1 = mkUtterance("u1", "captain", "decompose", 0, "队长派题。");
+  const utt2 = mkUtterance("u2", "contrarian", "debate", 1, "反共识向逻辑官指出问题。", [
+    {
+      edge_id: "edge-1",
+      round_index: 0,
+      from_agent: "contrarian",
+      to_agent: "logician",
+      topic: "边界校验",
+      summary: "向逻辑官指出：需防御空队列重播。",
+      severity: "high",
+      resolved: true,
+    },
+  ]);
+  const completedTheater = mkLiveTheater([utt1, utt2], {
+    phase: "completed",
+    is_live: false,
+    is_completed: true,
+    executive_summary: "讨论已收敛。",
+  });
+
+  // Completed runs default directly to static full view (never forcing wait)
+  let state = createInitialPlaybackState(completedTheater);
+  assert.equal(state.mode, "completed_static");
+  assert.deepEqual(state.spokenIds, ["u1", "u2"]);
+  assert.equal(deriveVisibleCritiqueEdges(state, completedTheater).length, 1);
+
+  // One-click replay starts cleanly at u1 with u2 queued
+  state = restartReplay(completedTheater);
+  assert.equal(state.mode, "replaying");
+  assert.equal(state.activeUtteranceId, "u1");
+  assert.deepEqual(state.queue, ["u2"]);
+  assert.equal(deriveVisibleCritiqueEdges(state, completedTheater).length, 0);
+
+  // Pause freezes remaining time
+  state = togglePausePlayback(state);
+  assert.equal(state.mode, "paused");
+  const frozenRemaining = state.activeRemainingMs;
+  state = tickPlayback(state, 1500, completedTheater);
+  assert.equal(state.activeRemainingMs, frozenRemaining);
+
+  // Next advances cleanly to u2 and highlights its cross-critique edge
+  state = advanceNextUtterance(state, completedTheater);
+  assert.equal(state.activeUtteranceId, "u2");
+  const edgesAtU2 = deriveVisibleCritiqueEdges(state, completedTheater);
+  assert.equal(edgesAtU2.length, 1);
+  assert.equal(edgesAtU2[0]?.isActive, true);
+
+  // Resume + skip expands everything immediately without blocking pending decisions
+  state = togglePausePlayback(state);
+  assert.equal(state.mode, "replaying");
+  state = skipToAllStatic(state, completedTheater);
+  assert.equal(state.mode, "completed_static");
+  assert.equal(state.activeUtteranceId, null);
+  assert.deepEqual(state.queue, []);
+  assert.deepEqual(state.spokenIds, ["u1", "u2"]);
+  assert.equal(completedTheater.pending_decision_count, 1);
+});
+
+test("selectLiveStageTarget auto-switches between DeliberationTheater and Execute topology", () => {
+  const alignProj = {
+    run_id: "align-01",
+    status: "awaiting_human",
+    updated_at: "2026-12-28T08:05:00Z",
+    deliberation_theater: mkLiveTheater([], {
+      run_id: "align-01",
+      is_live: false,
+      is_completed: true,
+      phase: "completed",
+    }),
+    dynamic_execution_graph: null,
+    hermes_workers: [],
+  } as unknown as RunProjection;
+
+  const orchProj = {
+    run_id: "orch-02",
+    status: "running",
+    updated_at: "2026-12-28T08:10:00Z",
+    deliberation_theater: null,
+    dynamic_execution_graph: {
+      nodes: [
+        {
+          node_id: "w1",
+          kind: "worker",
+          label: "Builder",
+          status: "running",
+        },
+      ],
+      edges: [],
+    },
+    hermes_workers: [],
+  } as unknown as RunProjection;
+
+  // Align only -> theater
+  const alignOnly = selectLiveStageTarget({
+    candidateRunIds: ["align-01"],
+    projectionsByRunId: { "align-01": alignProj },
+  });
+  assert.equal(alignOnly.recommendedTab, "theater");
+  assert.equal(alignOnly.hasBoth, false);
+
+  // Active Execute orch-* present alongside Align -> auto-switches to topology & shows tab toggle
+  const bothActive = selectLiveStageTarget({
+    candidateRunIds: ["orch-02", "align-01"],
+    projectionsByRunId: { "align-01": alignProj, "orch-02": orchProj },
+  });
+  assert.equal(bothActive.recommendedTab, "topology");
+  assert.equal(bothActive.hasBoth, true);
+  assert.equal(bothActive.isLiveActivity, true);
+  assert.equal(bothActive.theaterRunId, "align-01");
+  assert.equal(bothActive.topologyRunId, "orch-02");
+});
+
+test("completed brownfield explorer orch-* never hijacks live DeliberationTheater or triggers active polling", () => {
+  const finishedExplorerOrch = {
+    run_id: "orch-explorer-01",
+    workflow_name: "hermes_orchestrator",
+    status: "running", // shared container stays running after explorer completes
+    updated_at: "2026-12-28T08:01:00Z",
+    deliberation_theater: null,
+    dynamic_execution_graph: {
+      nodes: [
+        { node_id: "zeus", kind: "zeus", label: "Zeus", status: "completed" },
+        { node_id: "hermes", kind: "hermes", label: "Hermes", status: "running" },
+        { node_id: "wrk-exp", kind: "worker", label: "Explorer", status: "completed" },
+      ],
+      edges: [],
+    },
+    hermes_workers: [{ worker_id: "wrk-exp", status: "completed" }],
+    post_dag: null,
+  } as unknown as RunProjection;
+
+  const liveAlignProj = {
+    run_id: "align-live-02",
+    workflow_name: "product_blueprint",
+    status: "running",
+    updated_at: "2026-12-28T08:02:00Z",
+    deliberation_theater: mkLiveTheater(
+      [mkUtterance("u-live", "captain", "decompose", 0, "队长正在派题。")],
+      { run_id: "align-live-02", is_live: true, is_completed: false },
+    ),
+    dynamic_execution_graph: null,
+    hermes_workers: [],
+    post_dag: null,
+  } as unknown as RunProjection;
+
+  assert.equal(isProjectionActivelyExecuting(finishedExplorerOrch), false);
+
+  const selection = selectLiveStageTarget({
+    candidateRunIds: ["orch-explorer-01", "align-live-02"],
+    projectionsByRunId: {
+      "orch-explorer-01": finishedExplorerOrch,
+      "align-live-02": liveAlignProj,
+    },
+  });
+  assert.equal(selection.recommendedTab, "theater");
+  assert.equal(selection.hasBoth, true);
+  assert.equal(selection.isLiveActivity, true);
+});
+
+test("live pause -> next on last speaker resumes newly arrived utterances and converges cleanly on completion", () => {
+  const u1 = mkUtterance("u1", "captain", "decompose", 0, "队长派题。");
+  const live1 = mkLiveTheater([u1]);
+  let state = createInitialPlaybackState(live1);
+
+  // Pause then click Next while queue is empty -> activeUtteranceId becomes null
+  state = togglePausePlayback(state, live1);
+  assert.equal(state.mode, "paused");
+  state = advanceNextUtterance(state, live1);
+  assert.equal(state.mode, "paused");
+  assert.equal(state.activeUtteranceId, null);
+  assert.deepEqual(state.spokenIds, ["u1"]);
+
+  // Branch A: New utterance arrives while paused, then user resumes -> must pop u2 immediately
+  const u2 = mkUtterance("u2", "researcher", "investigate", 1, "调研员完成汇报。");
+  const live2 = mkLiveTheater([u1, u2]);
+  const withArrival = ingestTheaterUpdate(state, live2);
+  assert.deepEqual(withArrival.queue, ["u2"]);
+  assert.equal(withArrival.activeUtteranceId, null);
+
+  const resumed = togglePausePlayback(withArrival, live2);
+  assert.equal(resumed.mode, "live_queue");
+  assert.equal(resumed.activeUtteranceId, "u2");
+  assert.deepEqual(resumed.queue, []);
+  assert.ok(resumed.activeRemainingMs >= MIN_BUBBLE_DURATION_MS);
+
+  // Branch B: Round finishes with no new utterances while paused with empty queue -> converges to completed_static
+  const finished = mkLiveTheater([u1], {
+    phase: "completed",
+    is_live: false,
+    is_completed: true,
+    executive_summary: "已收敛。",
+  });
+  const settled = ingestTheaterUpdate(state, finished);
+  assert.equal(settled.mode, "completed_static");
+  assert.equal(settled.pausedFrom, null);
+});

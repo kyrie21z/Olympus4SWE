@@ -14,6 +14,7 @@ import {
   extractReceiptCriteria,
   filterHermesWorkersForDelegation,
   findMatchingHermesOrchestratorRunIds,
+  formatDualLayerPlanProgress,
   formatEvidenceBundleButtonLabel,
   groupVerificationItemsBySource,
   matchLatestReceiptForRunIds,
@@ -1512,4 +1513,70 @@ test("matchLatestReceiptForRunIds refuses receipt tagged with a different delega
     matchLatestReceiptForRunIds([del2Receipt], ["orch-shared-1"], "del-2")?.receipt_id,
     "rcpt-del-2",
   );
+});
+
+test("formatDualLayerPlanProgress and resolveHandoffExecutionViewModel surface same-source plan_progress", () => {
+  assert.equal(formatDualLayerPlanProgress(null), null);
+  assert.equal(
+    formatDualLayerPlanProgress({
+      completed_facts: 2,
+      running_facts: 1,
+      planned_remaining: 2,
+      includes_verify_fence: true,
+      has_soft_plan: true,
+      next_step_label: "Test-Diff 审计 & Argus 独立验货",
+    }),
+    "已完成 2 · 进行中 1 · 计划剩余 2（含独立验货）",
+  );
+  assert.equal(
+    formatDualLayerPlanProgress({
+      completed_facts: 3,
+      running_facts: 0,
+      planned_remaining: 0,
+      includes_verify_fence: false,
+      has_soft_plan: true,
+      next_step_label: null,
+    }),
+    "已完成 3 · 进行中 0 · 计划已收敛",
+  );
+
+  const vm = resolveHandoffExecutionViewModel({
+    delegation: {
+      delegation_id: "del-plan-prog",
+      zeus_thread_id: "th-plan-prog",
+      project_slug: "demo-app",
+      kind: "project_hermes",
+      objective: "Build dual-layer topology",
+      status: "running",
+      dispatched_run_ids: ["orch-plan-prog"],
+      created_at: "2026-12-28T10:00:00Z",
+      updated_at: "2026-12-28T10:02:00Z",
+    },
+    projection: {
+      run_id: "orch-plan-prog",
+      workflow_name: "hermes_orchestrator",
+      status: "running",
+      stage_pipeline: [],
+      hermes_workers: [
+        { worker_id: "w-1", role: "builder", title: "Backend", status: "completed", step_count: 4 },
+        { worker_id: "w-2", role: "builder", title: "Frontend", status: "running", step_count: 2 },
+      ],
+      dynamic_execution_graph: {
+        mode: "dynamic_hermes",
+        nodes: [],
+        edges: [],
+        role_breakdown: [],
+        plan_progress: {
+          completed_facts: 1,
+          running_facts: 1,
+          planned_remaining: 3,
+          includes_verify_fence: true,
+          has_soft_plan: true,
+          next_step_label: "补齐契约测试",
+        },
+      },
+    } as unknown as RunProjection,
+  });
+  assert.equal(vm.planProgressSummary, "已完成 1 · 进行中 1 · 计划剩余 3（含独立验货）");
+  assert.equal(vm.planProgress?.next_step_label, "补齐契约测试");
 });

@@ -25,6 +25,8 @@ from typing import Any, Literal
 from olympus.core.contracts import (
     BudgetLedger,
     BudgetPolicy,
+    HermesPlanPayload,
+    HermesPlanStep,
     PromotionReceipt,
     RunMode,
     RunStatus,
@@ -520,10 +522,11 @@ class WorkerOrchestrator:
         self,
         run_id: str,
         *,
-        worker_id: str,
-        worker_role: str,
+        worker_id: str | None = None,
+        worker_role: str | None = None,
+        reason: str | None = None,
     ) -> None:
-        """Advance a newly created or paused backing run to RUNNING on worker spawn.
+        """Advance a newly created or paused backing run to RUNNING.
 
         Terminal or other non-resumable statuses are left untouched.
         """
@@ -538,6 +541,13 @@ class WorkerOrchestrator:
                 RunStatus.AWAITING_HUMAN,
             ):
                 return
+            detail: dict[str, Any] = {}
+            if worker_id is not None:
+                detail["worker_id"] = worker_id
+            if worker_role is not None:
+                detail["worker_role"] = worker_role
+            if reason is not None:
+                detail["reason"] = reason
             try:
                 self.store.set_run_status(
                     run_id,
@@ -545,12 +555,12 @@ class WorkerOrchestrator:
                     expected_revision=int(snap["state_revision"]),
                     actor="hermes",
                     stage="hermes_orchestrator",
-                    detail={"worker_id": worker_id, "worker_role": worker_role},
+                    detail=detail,
                 )
                 return
             except ConcurrencyConflictError:
                 continue
-            except Exception:  # noqa: BLE001 - never fail worker spawn on non-fatal status transition
+            except Exception:  # noqa: BLE001 - never fail caller on non-fatal status transition
                 return
 
     def _mark_backing_run_paused(self, run_id: str, *, reason: str) -> None:
@@ -706,6 +716,58 @@ class WorkerOrchestrator:
             for display_path, content in loaded_skills:
                 lines.append(f"\n### Skill: {display_path}\n{content}")
         return "\n".join(lines)
+
+    def update_plan(
+        self,
+        steps: Sequence[HermesPlanStep | Mapping[str, Any]],
+        *,
+        thread_id: str,
+        run_id: str | None = None,
+        delegation_id: str | None = None,
+        summary: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a non-blocking declarative soft plan snapshot on the backing run.
+
+        Strictly observational (`Rail -> Fence`): never locks concurrency slots,
+        never blocks `spawn_worker` or `run_independent_verification`, and can be
+        called repeatedly as Hermes adapts its route mid-flight.
+        """
+        if self._closed:
+            raise WorkerGuardrailError("WorkerOrchestrator has been shut down.")
+        plan = HermesPlanPayload.model_validate({"steps": list(steps)})
+        target_run_id = run_id or self._ensure_backing_run(thread_id)
+        self._mark_backing_run_running(target_run_id, reason="plan_updated")
+        clean_delegation_id = (
+            delegation_id.strip()
+            if isinstance(delegation_id, str) and delegation_id.strip()
+            else None
+        )
+        clean_summary = (
+            _sanitize_worker_action(summary, max_chars=240)
+            if isinstance(summary, str) and summary.strip()
+            else ""
+        )
+        serialized_steps = [step.model_dump(mode="json") for step in plan.steps]
+        self._emit_event(
+            target_run_id,
+            event_type="hermes.plan_updated",
+            actor="hermes",
+            payload={
+                "thread_id": thread_id,
+                "delegation_id": clean_delegation_id,
+                "steps": serialized_steps,
+                "step_count": len(serialized_steps),
+                "summary": clean_summary,
+            },
+        )
+        return {
+            "ok": True,
+            "run_id": target_run_id,
+            "step_count": len(serialized_steps),
+            "step_ids": [step.id for step in plan.steps],
+            "steps": serialized_steps,
+            "summary": clean_summary,
+        }
 
     def spawn_worker(
         self,
@@ -918,6 +980,7 @@ class WorkerOrchestrator:
                 last_activity_at=utc_now(),
                 acceptance_spec_hash=spec.acceptance_spec_hash,
                 verification_round=spec.verification_round,
+                plan_step_id=spec.plan_step_id,
             )
             self.store.create_hermes_worker(record)
             self._mark_backing_run_running(
@@ -940,6 +1003,7 @@ class WorkerOrchestrator:
                     "read_only": spec.read_only,
                     "write_scope": normalized_scope,
                     "depth": next_depth,
+                    "plan_step_id": spec.plan_step_id,
                 },
             )
 

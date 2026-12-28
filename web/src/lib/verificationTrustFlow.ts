@@ -3,7 +3,7 @@
  * Zeus Verification Trust Flow. Server-side aggregation (`latest_by_run`,
  * `criterion_summary`, `delegation_id`) lives in `src/olympus/web/verification_api.py`.
  */
-import type { HermesWorkerView, RunProjection, RunSummary } from "../api/types";
+import type { DynamicPlanProgress, HermesWorkerView, RunProjection, RunSummary } from "../api/types";
 import type {
   EscalationView,
   VerificationArtifactItem,
@@ -104,6 +104,30 @@ export interface HandoffExecutionViewModel {
   queuedWorkers: number;
   hiddenHistoricalWorkerCount: number;
   workers: HandoffWorkerRow[];
+  planProgress: DynamicPlanProgress | null;
+  planProgressSummary: string | null;
+}
+
+export function formatDualLayerPlanProgress(
+  progress: DynamicPlanProgress | null | undefined,
+  t: TrustTranslateFn = defaultTranslate,
+): string | null {
+  if (!progress) return null;
+  const completed = Math.max(0, progress.completed_facts ?? 0);
+  const running = Math.max(0, progress.running_facts ?? 0);
+  const remaining = Math.max(0, progress.planned_remaining ?? 0);
+  if (completed === 0 && running === 0 && remaining === 0) return null;
+  const parts = [
+    t("已完成 {count}", { count: completed }),
+    t("进行中 {count}", { count: running }),
+  ];
+  if (remaining > 0) {
+    const suffix = progress.includes_verify_fence ? t("（含独立验货）") : "";
+    parts.push(`${t("计划剩余 {count}", { count: remaining })}${suffix}`);
+  } else {
+    parts.push(t("计划已收敛"));
+  }
+  return parts.join(" · ");
 }
 
 export interface ScopedHermesWorkersResult {
@@ -831,6 +855,9 @@ export function resolveHandoffExecutionViewModel(args: {
     },
   };
 
+  const planProgress = args.projection?.dynamic_execution_graph?.plan_progress ?? null;
+  const planProgressSummary = formatDualLayerPlanProgress(planProgress, t);
+
   return {
     isHermesFlow,
     isSpecHandoff,
@@ -846,6 +873,8 @@ export function resolveHandoffExecutionViewModel(args: {
     queuedWorkers,
     hiddenHistoricalWorkerCount: hiddenHistoricalCount,
     workers,
+    planProgress,
+    planProgressSummary,
   };
 }
 

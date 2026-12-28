@@ -3730,6 +3730,9 @@
             "title": "Nodes",
             "type": "array"
           },
+          "plan_progress": {
+            "$ref": "#/components/schemas/DynamicPlanProgress"
+          },
           "role_breakdown": {
             "items": {
               "$ref": "#/components/schemas/DynamicRoleTokenBreakdown"
@@ -3836,12 +3839,19 @@
             "title": "Edge Id",
             "type": "string"
           },
+          "is_planned": {
+            "default": false,
+            "title": "Is Planned",
+            "type": "boolean"
+          },
           "kind": {
             "enum": [
               "dispatch",
               "spawn",
               "verify",
-              "escalate"
+              "escalate",
+              "plan_flow",
+              "fence_flow"
             ],
             "title": "Kind",
             "type": "string"
@@ -3947,12 +3957,18 @@
             "title": "Input Tokens",
             "type": "integer"
           },
+          "is_planned": {
+            "default": false,
+            "title": "Is Planned",
+            "type": "boolean"
+          },
           "kind": {
             "enum": [
               "zeus",
               "hermes",
               "worker",
-              "argus"
+              "argus",
+              "delivery"
             ],
             "title": "Kind",
             "type": "string"
@@ -3983,10 +3999,55 @@
             "title": "Node Id",
             "type": "string"
           },
+          "node_state": {
+            "default": "actual",
+            "enum": [
+              "actual",
+              "planned",
+              "fence_pending"
+            ],
+            "title": "Node State",
+            "type": "string"
+          },
           "output_tokens": {
             "default": 0,
             "title": "Output Tokens",
             "type": "integer"
+          },
+          "plan_depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Plan Depends On",
+            "type": "array"
+          },
+          "plan_phase": {
+            "anyOf": [
+              {
+                "enum": [
+                  "discover",
+                  "implement",
+                  "verify",
+                  "other"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Phase"
+          },
+          "plan_step_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Step Id"
           },
           "role": {
             "title": "Role",
@@ -4057,6 +4118,11 @@
             "title": "Total Tokens",
             "type": "integer"
           },
+          "trigger_condition": {
+            "default": "",
+            "title": "Trigger Condition",
+            "type": "string"
+          },
           "unverified_count": {
             "default": 0,
             "title": "Unverified Count",
@@ -4101,6 +4167,49 @@
           "status"
         ],
         "title": "DynamicGraphNode",
+        "type": "object"
+      },
+      "DynamicPlanProgress": {
+        "additionalProperties": false,
+        "properties": {
+          "completed_facts": {
+            "default": 0,
+            "title": "Completed Facts",
+            "type": "integer"
+          },
+          "has_soft_plan": {
+            "default": false,
+            "title": "Has Soft Plan",
+            "type": "boolean"
+          },
+          "includes_verify_fence": {
+            "default": false,
+            "title": "Includes Verify Fence",
+            "type": "boolean"
+          },
+          "next_step_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Step Label"
+          },
+          "planned_remaining": {
+            "default": 0,
+            "title": "Planned Remaining",
+            "type": "integer"
+          },
+          "running_facts": {
+            "default": 0,
+            "title": "Running Facts",
+            "type": "integer"
+          }
+        },
+        "title": "DynamicPlanProgress",
         "type": "object"
       },
       "DynamicRoleTokenBreakdown": {
@@ -5475,6 +5584,17 @@
             "default": 0,
             "title": "Output Tokens",
             "type": "integer"
+          },
+          "plan_step_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Step Id"
           },
           "promoted": {
             "default": false,

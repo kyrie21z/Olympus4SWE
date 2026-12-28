@@ -365,3 +365,343 @@ def test_stop_loss_unlock_round3_pass_and_hermes_verifier_round_tokens(tmp_path:
     assert argus_role.calls == 3
     assert hermes_role.total_tokens == 500
     assert graph.total_tokens == proj.budget.total_tokens
+    assert graph.plan_progress.planned_remaining == 0
+    assert graph.plan_progress.includes_verify_fence is False
+
+
+def test_v041_dual_layer_in_place_materialization_replan_and_irreversible_history(
+    tmp_path: Path,
+) -> None:
+    """In-place materialization, replanning without losing solid facts, and dashed edges."""
+    from olympus.session.worker_orchestrator import WorkerOrchestrator
+
+    store = RunStore(tmp_path / "runs.db")
+    run_id = "orch-v041-replan"
+    store.create_run(
+        run_id=run_id,
+        title="Dual-layer dynamic topology test",
+        mode=RunMode.EXECUTION,
+        workflow_name="hermes_orchestrator",
+        workspace_root=str(tmp_path),
+        budget_policy=BudgetPolicy(max_llm_calls=40),
+    )
+    store.set_run_status(run_id, RunStatus.RUNNING, actor="zeus", stage="orchestrate")
+    base = datetime(2026, 12, 28, 10, 0, 0, tzinfo=UTC)
+
+    orch = WorkerOrchestrator(
+        store=store, workspace_root=tmp_path, state_dir=tmp_path / ".olympus"
+    )
+    # 1. Initial soft plan (zero-lock, purely observational)
+    receipt1 = orch.update_plan(
+        [
+            {
+                "id": "step-discover",
+                "label": "摸底路由与协议",
+                "phase": "discover",
+                "status": "done",
+            },
+            {
+                "id": "step-backend",
+                "label": "实现后端软计划原语",
+                "phase": "implement",
+                "status": "in_progress",
+                "depends_on": ["step-discover"],
+            },
+            {
+                "id": "step-frontend",
+                "label": "实现前端双态拓扑",
+                "phase": "implement",
+                "status": "pending",
+                "depends_on": ["step-backend"],
+            },
+            {
+                "id": "step-tests",
+                "label": "补齐契约与端到端单测",
+                "phase": "verify",
+                "status": "pending",
+                "depends_on": ["step-frontend"],
+            },
+        ],
+        thread_id="hth-v041",
+        run_id=run_id,
+        delegation_id="del-v041",
+        summary="Initial 4-step plan",
+    )
+    assert receipt1["ok"] is True
+    assert receipt1["step_count"] == 4
+
+    # 2. Spawn real workers: one historical (later dropped) and one matching step-backend
+    store.create_hermes_worker(
+        WorkerRecord(
+            worker_id="wrk-discover-1",
+            run_id=run_id,
+            thread_id="hth-v041",
+            delegation_id="del-v041",
+            title="摸底路由与协议",
+            worker_role="explorer",
+            status="completed",
+            driver_name="pi",
+            model="gemini-4-neon",
+            steps_taken=3,
+            input_tokens=400,
+            output_tokens=150,
+            plan_step_id="step-discover",
+            created_at=base,
+            updated_at=base + timedelta(seconds=10),
+            finished_at=base + timedelta(seconds=10),
+        )
+    )
+    store.create_hermes_worker(
+        WorkerRecord(
+            worker_id="wrk-backend-1",
+            run_id=run_id,
+            thread_id="hth-v041",
+            delegation_id="del-v041",
+            title="实现后端软计划原语",
+            worker_role="builder",
+            status="running",
+            driver_name="pi",
+            model="gemini-4-neon",
+            steps_taken=2,
+            input_tokens=600,
+            output_tokens=200,
+            plan_step_id="step-backend",
+            last_action="edit_file · src/olympus/web/projection.py",
+            created_at=base + timedelta(seconds=12),
+            updated_at=base + timedelta(seconds=22),
+        )
+    )
+
+    # Check in-place materialization BEFORE replan
+    proj1 = RunProjection.model_validate(build_run_projection(store, tmp_path, run_id))
+    g1 = proj1.dynamic_execution_graph
+    assert g1 is not None
+    ids1 = [n.node_id for n in g1.nodes]
+    # step-discover and step-backend materialized into real solid workers (no duplicate ghost!)
+    assert "worker:wrk-discover-1" in ids1
+    assert "worker:wrk-backend-1" in ids1
+    assert "plan:step-discover" not in ids1
+    assert "plan:step-backend" not in ids1
+    # Unstarted steps remain dashed ghost nodes + 2 deterministic tail fences
+    assert "plan:step-frontend" in ids1
+    assert "plan:step-tests" in ids1
+    assert "fence:argus-verify" in ids1
+    assert "fence:l0-delivery" in ids1
+
+    backend_node = next(n for n in g1.nodes if n.node_id == "worker:wrk-backend-1")
+    assert backend_node.is_planned is False
+    assert backend_node.node_state == "actual"
+    assert backend_node.plan_step_id == "step-backend"
+
+    fe_ghost = next(n for n in g1.nodes if n.node_id == "plan:step-frontend")
+    assert fe_ghost.is_planned is True
+    assert fe_ghost.node_state == "planned"
+    assert fe_ghost.plan_depends_on == ["step-backend"]
+
+    # Dashed dependency edge connects materialized worker -> next planned ghost step
+    assert any(
+        e.source == "worker:wrk-backend-1"
+        and e.target == "plan:step-frontend"
+        and e.is_planned is True
+        and e.kind == "plan_flow"
+        for e in g1.edges
+    )
+    assert any(
+        e.source == "plan:step-tests"
+        and e.target == "fence:argus-verify"
+        and e.is_planned is True
+        and e.kind == "fence_flow"
+        for e in g1.edges
+    )
+    assert g1.plan_progress.completed_facts == 1
+    assert g1.plan_progress.running_facts == 1
+    assert g1.plan_progress.planned_remaining == sum(1 for n in g1.nodes if n.is_planned)
+    assert g1.plan_progress.planned_remaining == 4  # 2 soft steps + 2 tail fences
+    assert g1.plan_progress.includes_verify_fence is True
+    assert g1.plan_progress.has_soft_plan is True
+    assert g1.plan_progress.next_step_label == "实现前端双态拓扑"
+
+    # 3. Dynamic replan: delete step-discover & step-tests, add step-css, mark step-skip skipped
+    orch.update_plan(
+        [
+            {
+                "id": "step-backend",
+                "label": "实现后端软计划原语",
+                "phase": "implement",
+                "status": "done",
+            },
+            {
+                "id": "step-skip",
+                "label": "已取消的旧方案",
+                "phase": "other",
+                "status": "skipped",
+            },
+            {
+                "id": "step-frontend",
+                "label": "实现前端双态拓扑与主屏卡片",
+                "phase": "implement",
+                "status": "pending",
+                "depends_on": ["step-backend"],
+            },
+        ],
+        thread_id="hth-v041",
+        run_id=run_id,
+        summary="Replanned after scope simplification",
+    )
+
+    proj2 = RunProjection.model_validate(build_run_projection(store, tmp_path, run_id))
+    g2 = proj2.dynamic_execution_graph
+    assert g2 is not None
+    ids2 = [n.node_id for n in g2.nodes]
+    # Historical solid worker wrk-discover-1 stays intact even after step-discover is deleted!
+    assert "worker:wrk-discover-1" in ids2
+    assert "worker:wrk-backend-1" in ids2
+    # Skipped & removed future steps do not appear as ghosts
+    assert "plan:step-skip" not in ids2
+    assert "plan:step-tests" not in ids2
+    assert "plan:step-frontend" in ids2
+    assert "fence:argus-verify" in ids2
+    assert "fence:l0-delivery" in ids2
+    assert g2.plan_progress.planned_remaining == 3
+
+
+def test_v041_no_update_plan_fallback_and_tail_fence_convergence(tmp_path: Path) -> None:
+    """Graceful fallback without update_plan + Argus running & terminal convergence."""
+    store = RunStore(tmp_path / "runs.db")
+    run_id = "orch-v041-fallback"
+    store.create_run(
+        run_id=run_id,
+        title="No soft plan fallback run",
+        mode=RunMode.EXECUTION,
+        workflow_name="hermes_orchestrator",
+        workspace_root=str(tmp_path),
+    )
+    store.set_run_status(run_id, RunStatus.RUNNING, actor="zeus", stage="orchestrate")
+    base = datetime(2026, 12, 28, 11, 0, 0, tzinfo=UTC)
+
+    store.create_hermes_worker(
+        WorkerRecord(
+            worker_id="wrk-impl-1",
+            run_id=run_id,
+            thread_id="hth-fb",
+            title="Fix auth middleware",
+            worker_role="builder",
+            status="completed",
+            driver_name="pi",
+            model="gemini-4-neon",
+            created_at=base,
+            updated_at=base + timedelta(seconds=15),
+            finished_at=base + timedelta(seconds=15),
+        )
+    )
+
+    # Phase A: No update_plan called -> tail fences still mounted automatically
+    proj_a = RunProjection.model_validate(build_run_projection(store, tmp_path, run_id))
+    ga = proj_a.dynamic_execution_graph
+    assert ga is not None
+    assert ga.plan_progress.has_soft_plan is False
+    assert ga.plan_progress.completed_facts == 1
+    assert ga.plan_progress.running_facts == 0
+    assert ga.plan_progress.planned_remaining == 2
+    assert ga.plan_progress.includes_verify_fence is True
+    assert ga.plan_progress.next_step_label == "Test-Diff 审计 & Argus 独立验货"
+    assert {n.node_id for n in ga.nodes if n.is_planned} == {
+        "fence:argus-verify",
+        "fence:l0-delivery",
+    }
+
+    # Phase B: Argus independent_verify actually starts -> verify fence converges in place!
+    store.append_event(
+        run_id=run_id,
+        stage="verify",
+        event_type=VERIFICATION_EVENT_ROUND_STARTED,
+        actor="argus",
+        payload={"round": 1, "max_rounds": 2, "verifier_driver": "pi"},
+    )
+    proj_b = RunProjection.model_validate(build_run_projection(store, tmp_path, run_id))
+    gb = proj_b.dynamic_execution_graph
+    assert gb is not None
+    assert "argus:round-1" in {n.node_id for n in gb.nodes if not n.is_planned}
+    assert "fence:argus-verify" not in {n.node_id for n in gb.nodes}
+    assert "fence:l0-delivery" in {n.node_id for n in gb.nodes if n.is_planned}
+    assert gb.plan_progress.running_facts == 1
+    assert gb.plan_progress.planned_remaining == 1
+    assert gb.plan_progress.includes_verify_fence is False
+    assert gb.plan_progress.next_step_label == "L0 验货交付"
+
+    # Phase C: Argus PASS & run COMPLETED -> all tail fences converge cleanly
+    store.append_event(
+        run_id=run_id,
+        stage="verify",
+        event_type=VERIFICATION_EVENT_ROUND_COMPLETED,
+        actor="argus",
+        payload={"round": 1, "max_rounds": 2, "verdict": "pass", "blocking_count": 0},
+    )
+    store.set_run_status(run_id, RunStatus.COMPLETED, actor="hermes", stage="verify")
+    proj_c = RunProjection.model_validate(build_run_projection(store, tmp_path, run_id))
+    gc = proj_c.dynamic_execution_graph
+    assert gc is not None
+    assert all(not n.is_planned for n in gc.nodes)
+    assert gc.plan_progress.completed_facts == 2
+    assert gc.plan_progress.running_facts == 0
+    assert gc.plan_progress.planned_remaining == 0
+    assert gc.plan_progress.includes_verify_fence is False
+    assert gc.plan_progress.next_step_label is None
+
+
+def test_v041_update_plan_mcp_tool_validation_and_telemetry(tmp_path: Path) -> None:
+    """HermesToolkit & HermesMcpBridge expose update_plan with validation and zero blocking."""
+    import json
+
+    from olympus.session.hermes import HermesToolkit, load_workflow_catalog
+    from olympus.session.hermes_mcp import HermesMcpBridge, extract_plan_update_telemetry
+    from olympus.session.worker_orchestrator import WorkerOrchestrator
+
+    store = RunStore(tmp_path / "runs.db")
+    orch = WorkerOrchestrator(
+        store=store, workspace_root=tmp_path, state_dir=tmp_path / ".olympus"
+    )
+    toolkit = HermesToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=None,
+        workspace_root=tmp_path,
+        worker_orchestrator=orch,
+        thread_id="hth-mcp-plan",
+    )
+    bridge = HermesMcpBridge(toolkit=toolkit)
+    tool_names = {t["name"] for t in bridge._list_mcp_tools()}
+    assert "update_plan" in tool_names
+    spawn_schema = next(t for t in bridge._list_mcp_tools() if t["name"] == "spawn_worker")
+    assert "plan_step_id" in spawn_schema["inputSchema"]["properties"]
+
+    # Valid call succeeds & extracts telemetry
+    raw_ok = toolkit.execute(
+        "update_plan",
+        {
+            "steps": [
+                {"id": "s1", "label": "Inspect", "phase": "discover", "status": "in_progress"},
+                {"id": "s2", "label": "Implement", "depends_on": ["s1"]},
+            ],
+            "summary": "2-step plan",
+        },
+    )
+    parsed = json.loads(raw_ok)
+    assert parsed["ok"] is True
+    assert parsed["step_count"] == 2
+    telemetry = extract_plan_update_telemetry("update_plan", raw_ok)
+    assert telemetry is not None
+    assert telemetry["step_ids"] == ["s1", "s2"]
+
+    # Duplicate step IDs & >20 steps rejected cleanly without crashing
+    dup_err = toolkit.execute(
+        "update_plan",
+        {"steps": [{"id": "dup", "label": "A"}, {"id": "dup", "label": "B"}]},
+    )
+    assert dup_err.startswith("Error:")
+
+    too_many_err = toolkit.execute(
+        "update_plan",
+        {"steps": [{"id": f"s{i}", "label": f"Step {i}"} for i in range(21)]},
+    )
+    assert too_many_err.startswith("Error:")

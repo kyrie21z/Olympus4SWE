@@ -2283,6 +2283,7 @@ export interface components {
             mode: "dynamic_hermes";
             /** Nodes */
             nodes?: components["schemas"]["DynamicGraphNode"][];
+            plan_progress?: components["schemas"]["DynamicPlanProgress"];
             /** Role Breakdown */
             role_breakdown?: components["schemas"]["DynamicRoleTokenBreakdown"][];
             /**
@@ -2337,10 +2338,15 @@ export interface components {
             /** Edge Id */
             edge_id: string;
             /**
+             * Is Planned
+             * @default false
+             */
+            is_planned: boolean;
+            /**
              * Kind
              * @enum {string}
              */
-            kind: "dispatch" | "spawn" | "verify" | "escalate";
+            kind: "dispatch" | "spawn" | "verify" | "escalate" | "plan_flow" | "fence_flow";
             /**
              * Label
              * @default
@@ -2386,10 +2392,15 @@ export interface components {
              */
             input_tokens: number;
             /**
+             * Is Planned
+             * @default false
+             */
+            is_planned: boolean;
+            /**
              * Kind
              * @enum {string}
              */
-            kind: "zeus" | "hermes" | "worker" | "argus";
+            kind: "zeus" | "hermes" | "worker" | "argus" | "delivery";
             /** Max Rounds */
             max_rounds?: number | null;
             /** Model */
@@ -2397,10 +2408,22 @@ export interface components {
             /** Node Id */
             node_id: string;
             /**
+             * Node State
+             * @default actual
+             * @enum {string}
+             */
+            node_state: "actual" | "planned" | "fence_pending";
+            /**
              * Output Tokens
              * @default 0
              */
             output_tokens: number;
+            /** Plan Depends On */
+            plan_depends_on?: string[];
+            /** Plan Phase */
+            plan_phase?: ("discover" | "implement" | "verify" | "other") | null;
+            /** Plan Step Id */
+            plan_step_id?: string | null;
             /** Role */
             role: string;
             /** Round Index */
@@ -2440,6 +2463,11 @@ export interface components {
              */
             total_tokens: number;
             /**
+             * Trigger Condition
+             * @default
+             */
+            trigger_condition: string;
+            /**
              * Unverified Count
              * @default 0
              */
@@ -2448,6 +2476,36 @@ export interface components {
             verdict?: ("pass" | "fail" | "partial" | "unverified_only" | "stop_loss") | null;
             /** Worker Id */
             worker_id?: string | null;
+        };
+        /** DynamicPlanProgress */
+        DynamicPlanProgress: {
+            /**
+             * Completed Facts
+             * @default 0
+             */
+            completed_facts: number;
+            /**
+             * Has Soft Plan
+             * @default false
+             */
+            has_soft_plan: boolean;
+            /**
+             * Includes Verify Fence
+             * @default false
+             */
+            includes_verify_fence: boolean;
+            /** Next Step Label */
+            next_step_label?: string | null;
+            /**
+             * Planned Remaining
+             * @default 0
+             */
+            planned_remaining: number;
+            /**
+             * Running Facts
+             * @default 0
+             */
+            running_facts: number;
         };
         /** DynamicRoleTokenBreakdown */
         DynamicRoleTokenBreakdown: {
@@ -3088,6 +3146,8 @@ export interface components {
              * @default 0
              */
             output_tokens: number;
+            /** Plan Step Id */
+            plan_step_id?: string | null;
             /**
              * Promoted
              * @default false

@@ -6,6 +6,7 @@ import type { EscalationView, ZeusDelegationView } from "../src/api/zeusClient.t
 import { buildLiveStageProjectEntries } from "../src/lib/deliberationPlayback.ts";
 import {
   groupEscalationsByProject,
+  reconcileDockProjectFilter,
   resolveEscalationStageBadge,
 } from "../src/lib/multiprojectUx.ts";
 
@@ -242,5 +243,63 @@ describe("buildLiveStageProjectEntries", () => {
     });
     assert.equal(entries.length, 1);
     assert.equal(entries[0]?.projectSlug, "blacknote-v2");
+  });
+});
+
+describe("reconcileDockProjectFilter", () => {
+  it("keeps project filter and advances to next card in project when previous card resolves", () => {
+    const remaining = [
+      makeEscalation({
+        escalation_id: "esc-a1",
+        project_id: "proj-a",
+        project_slug: "blacknote-v2",
+      }),
+      makeEscalation({
+        escalation_id: "esc-b2",
+        project_id: "proj-b",
+        project_slug: "api-service",
+      }),
+    ];
+    const { groups } = groupEscalationsByProject(remaining);
+    // Parent fell back to esc-a1 after esc-b1 was resolved, while user was filtered on proj-b.
+    const res = reconcileDockProjectFilter({
+      prevActiveEscalationId: "esc-b1",
+      activeEscalationId: "esc-a1",
+      selectedProjectKey: "proj-b",
+      escalations: remaining,
+      projectGroups: groups,
+    });
+    assert.equal(res.nextProjectKey, "proj-b");
+    assert.equal(res.redirectEscalationId, "esc-b2");
+  });
+
+  it("resets filter to all on genuine external selection when previous card is still pending", () => {
+    const pending = [
+      makeEscalation({
+        escalation_id: "esc-a1",
+        project_id: "proj-a",
+        project_slug: "blacknote-v2",
+      }),
+      makeEscalation({
+        escalation_id: "esc-b1",
+        project_id: "proj-b",
+        project_slug: "api-service",
+      }),
+      makeEscalation({
+        escalation_id: "esc-b2",
+        project_id: "proj-b",
+        project_slug: "api-service",
+      }),
+    ];
+    const { groups } = groupEscalationsByProject(pending);
+    const res = reconcileDockProjectFilter({
+      prevActiveEscalationId: "esc-b1",
+      activeEscalationId: "esc-a1",
+      selectedProjectKey: "proj-b",
+      escalations: pending,
+      projectGroups: groups,
+    });
+    assert.equal(res.nextProjectKey, "all");
+    assert.equal(res.redirectEscalationId, null);
   });
 });

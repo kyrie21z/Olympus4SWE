@@ -163,3 +163,61 @@ export function groupEscalationsByProject(
     isMultiProject: groups.length >= 2,
   };
 }
+
+export interface DockFilterReconciliation {
+  nextProjectKey: string;
+  redirectEscalationId: string | null;
+}
+
+/**
+ * Distinguish a genuine external selection (e.g. clicking a timeline card from another
+ * project while the previous card is still pending) from a parent fallback triggered
+ * because the previous card was just resolved or superseded.
+ */
+export function reconcileDockProjectFilter(args: {
+  prevActiveEscalationId: string | null;
+  activeEscalationId: string | null;
+  selectedProjectKey: string;
+  escalations: readonly EscalationView[];
+  projectGroups: readonly EscalationProjectGroup[];
+}): DockFilterReconciliation {
+  const {
+    prevActiveEscalationId,
+    activeEscalationId,
+    selectedProjectKey,
+    escalations,
+    projectGroups,
+  } = args;
+
+  if (
+    prevActiveEscalationId === activeEscalationId ||
+    !activeEscalationId ||
+    selectedProjectKey === "all"
+  ) {
+    return { nextProjectKey: selectedProjectKey, redirectEscalationId: null };
+  }
+
+  const matched = escalations.find((item) => item.escalation_id === activeEscalationId);
+  if (!matched || resolveEntityProjectKey(matched) === selectedProjectKey) {
+    return { nextProjectKey: selectedProjectKey, redirectEscalationId: null };
+  }
+
+  const prevStillPending =
+    Boolean(prevActiveEscalationId) &&
+    escalations.some((item) => item.escalation_id === prevActiveEscalationId);
+  if (prevStillPending) {
+    return { nextProjectKey: "all", redirectEscalationId: null };
+  }
+
+  const remainingGroup = projectGroups.find(
+    (group) => group.projectKey === selectedProjectKey && group.escalations.length > 0,
+  );
+  if (remainingGroup) {
+    return {
+      nextProjectKey: selectedProjectKey,
+      redirectEscalationId: remainingGroup.escalations[0].escalation_id,
+    };
+  }
+
+  return { nextProjectKey: "all", redirectEscalationId: null };
+}

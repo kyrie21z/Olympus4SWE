@@ -125,7 +125,7 @@
 
 .zeus-live-stage-project-pill:hover {
   color: var(--text-ink);
-  border-color: var(--line-strong);
+  border-color: var(--theater-border-strong);
 }
 
 .zeus-live-stage-project-pill[data-active="true"] {

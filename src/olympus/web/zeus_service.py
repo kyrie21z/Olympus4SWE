@@ -2651,15 +2651,19 @@ class ZeusWebBridge:
 
             target_record = existing_by_req if existing_by_req is not None else current
             expected_project_id = (req.expected_project_id or "").strip() or None
+            actual_project_id = (
+                (target_record.project_id or "").strip() or None
+                if target_record is not None
+                else None
+            )
             if (
                 expected_project_id is not None
                 and target_record is not None
-                and target_record.project_id
-                and target_record.project_id != expected_project_id
+                and actual_project_id != expected_project_id
             ):
                 raise ConcurrencyConflictError(
                     f"Escalation '{escalation_id}' belongs to project "
-                    f"'{target_record.project_id}', not '{expected_project_id}'"
+                    f"'{actual_project_id or 'unscoped'}', not '{expected_project_id}'"
                 )
 
             target_delegation_id = target_record.delegation_id if target_record is not None else ""

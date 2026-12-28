@@ -375,6 +375,41 @@ def test_multiproject_stage_labels_and_cross_project_ruling_guard(
         )
     assert resolved_calls == []
 
+    # Unscoped (project_id=None) escalation must also reject a non-None expected_project_id.
+    del_scratch = gstore.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=thread.thread_id,
+            project_id=None,
+            kind="general_scratch",
+            objective="General scratch check",
+            status="awaiting_human",
+        )
+    )
+    esc_unscoped = gstore.create_escalation(
+        EscalationPacket(
+            delegation_id=del_scratch.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            project_id=None,
+            pause_kind="clarify",
+            category="clarification",
+            risk_tier="low",
+            scope="user_inbox",
+            status="awaiting_user",
+            round_index=1,
+            question_summary="Confirm scratch option",
+        )
+    )
+    with pytest.raises(ConcurrencyConflictError, match="unscoped"):
+        bridge.resolve_escalation(
+            esc_unscoped.escalation_id,
+            ResolveEscalationRequest(
+                ruling_request_id="req-unscoped-mismatch",
+                expected_project_id=proj_a.project_id,
+                ruling_message="approve",
+            ),
+        )
+    assert resolved_calls == []
+
     # Holding Project A's sync lock must NOT block resolving Project B's escalation.
     del_a_lock = bridge._delegation_sync_lock_for(del_a.delegation_id)
     assert del_a_lock.acquire(blocking=False)

@@ -27,7 +27,7 @@ import {
 } from "../lib/escalationDisplay";
 import {
   groupEscalationsByProject,
-  resolveEntityProjectKey,
+  reconcileDockProjectFilter,
   resolveEntityProjectLabel,
   resolveEscalationStageBadge,
 } from "../lib/multiprojectUx";
@@ -88,17 +88,34 @@ export function ComposerEscalationDock({
     [escalations, t],
   );
 
-  // If the parent externally selected an escalation outside the active project filter
-  // (for example via clicking a timeline card), reset filter to "all" so selection is respected.
+  // Distinguish a genuine external selection (timeline click while previous card is still
+  // pending) from a parent fallback after resolving/superseding the previous card.
   useEffect(() => {
-    if (prevActiveEscalationIdRef.current === activeEscalationId) return;
-    prevActiveEscalationIdRef.current = activeEscalationId;
-    if (!activeEscalationId || selectedProjectKey === "all") return;
-    const matched = escalations.find((item) => item.escalation_id === activeEscalationId);
-    if (matched && resolveEntityProjectKey(matched) !== selectedProjectKey) {
-      setSelectedProjectKey("all");
+    const prevId = prevActiveEscalationIdRef.current;
+    if (prevId === activeEscalationId) return;
+    const { nextProjectKey, redirectEscalationId } = reconcileDockProjectFilter({
+      prevActiveEscalationId: prevId,
+      activeEscalationId,
+      selectedProjectKey,
+      escalations,
+      projectGroups,
+    });
+    if (redirectEscalationId) {
+      prevActiveEscalationIdRef.current = redirectEscalationId;
+      onSelectEscalationId(redirectEscalationId);
+      return;
     }
-  }, [activeEscalationId, escalations, selectedProjectKey]);
+    prevActiveEscalationIdRef.current = activeEscalationId;
+    if (nextProjectKey !== selectedProjectKey) {
+      setSelectedProjectKey(nextProjectKey);
+    }
+  }, [
+    activeEscalationId,
+    escalations,
+    onSelectEscalationId,
+    projectGroups,
+    selectedProjectKey,
+  ]);
 
   // Collapse filter back to "all" whenever <= 1 project remains or the filtered project empties.
   const effectiveProjectKey = useMemo(() => {
@@ -207,12 +224,21 @@ export function ComposerEscalationDock({
         delete next[resolvedEsc.escalation_id];
         return next;
       });
+      if (effectiveProjectKey !== "all") {
+        const nextInProject = filteredEscalations.find(
+          (item) => item.escalation_id !== resolvedEsc.escalation_id,
+        );
+        if (nextInProject) {
+          prevActiveEscalationIdRef.current = nextInProject.escalation_id;
+          onSelectEscalationId(nextInProject.escalation_id);
+        }
+      }
       if (total <= 1) {
         setZoomOpen(false);
       }
       onResolved(resolvedEsc, result);
     },
-    [onResolved, total],
+    [effectiveProjectKey, filteredEscalations, onResolved, onSelectEscalationId, total],
   );
 
   if (!active || !activeDraft) return null;

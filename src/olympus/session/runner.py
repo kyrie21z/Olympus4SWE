@@ -3180,6 +3180,9 @@ def extract_run_four_agent_progress_readonly(
     return progress.model_dump(mode="json") if progress is not None else None
 
 
+_COLD_RECONCILE_REASON = "service_restarted_without_live_executor"
+
+
 def extract_run_pause_snapshot_readonly(
     db_path: Path,
     run_id: str,
@@ -3203,9 +3206,12 @@ def extract_run_pause_snapshot_readonly(
         ws_root_col = (
             "workspace_root" if "workspace_root" in col_names else "NULL AS workspace_root"
         )
+        reconcile_col = (
+            "reconcile_reason" if "reconcile_reason" in col_names else "NULL AS reconcile_reason"
+        )
         run_row = conn.execute(
             f"SELECT run_id, workflow_name, status, {ws_mode_col}, {ws_root_col}, "
-            "spec_json, design_json, plan_json "
+            f"{reconcile_col}, spec_json, design_json, plan_json "
             "FROM runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
@@ -3213,6 +3219,8 @@ def extract_run_pause_snapshot_readonly(
             return None
         raw_status = str(run_row["status"] or "").lower()
         if raw_status in ("completed", "cancelled", "failed"):
+            return None
+        if str(run_row["reconcile_reason"] or "").strip() == _COLD_RECONCILE_REASON:
             return None
 
         event_rows = conn.execute(
@@ -3222,6 +3230,16 @@ def extract_run_pause_snapshot_readonly(
         pause_event_payload: dict[str, Any] | None = None
         for ev in event_rows:
             ev_type = str(ev["event_type"])
+            if ev_type == "run.reconciled":
+                if pause_event_payload is None:
+                    loaded = json.loads(str(ev["payload_json"] or "{}"))
+                    if (
+                        isinstance(loaded, dict)
+                        and str(loaded.get("reconcile_reason") or "").strip()
+                        == _COLD_RECONCILE_REASON
+                    ):
+                        return None
+                continue
             if ev_type == "session.paused":
                 loaded = json.loads(str(ev["payload_json"] or "{}"))
                 if isinstance(loaded, dict):
@@ -3514,8 +3532,19 @@ def extract_run_pause_snapshot(store: RunStore, run_id: str) -> dict[str, Any] |
         return None
 
     raw_status = str(snap.get("status") or "").lower()
+    if store.get_run_reconcile_reason(run_id) == _COLD_RECONCILE_REASON:
+        return None
     pause_event_payload: dict[str, Any] | None = None
     for event in reversed(events):
+        if event.event_type == "run.reconciled":
+            if (
+                pause_event_payload is None
+                and isinstance(event.payload, dict)
+                and str(event.payload.get("reconcile_reason") or "").strip()
+                == _COLD_RECONCILE_REASON
+            ):
+                return None
+            continue
         if event.event_type == "session.paused":
             if isinstance(event.payload, dict):
                 pause_event_payload = dict(event.payload)

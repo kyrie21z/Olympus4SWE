@@ -135,6 +135,7 @@ from olympus.session.hermes import (
     resolve_hermes_memory_lessons,
     resolve_hermes_nyx_skills_dir,
     summarize_escalation_with_hermes,
+    wrap_driver_with_optional_quota_fallback,
 )
 from olympus.session.mcp_bridge import (
     NativeSessionKey,
@@ -389,6 +390,8 @@ class ZeusConfig:
     reviewer_driver: str | None = None
     pi_provider: str | None = None
     thinking_level: str | None = None
+    fallback_driver: str | None = None
+    fallback_model: str | None = None
     execution_drivers: ExecutionDriversConfig | None = None
     idle_distill_minutes: int = 20
     auto_distill_on_gap: bool = True
@@ -712,6 +715,8 @@ def build_default_project_hermes_bridge(
                 reviewer_driver=config.reviewer_driver,
                 pi_provider=config.pi_provider,
                 thinking_level=config.thinking_level,
+                fallback_driver=config.fallback_driver,
+                fallback_model=config.fallback_model,
                 execution_drivers=config.execution_drivers,
                 global_context_snippet=global_ctx,
                 project_context_snippet=project_ctx,
@@ -1129,6 +1134,8 @@ def _handoff_approved_spec_to_hermes(
             reviewer_driver=config.reviewer_driver,
             pi_provider=config.pi_provider,
             thinking_level=config.thinking_level,
+            fallback_driver=config.fallback_driver,
+            fallback_model=config.fallback_model,
             execution_drivers=config.execution_drivers,
             global_context_snippet=global_ctx,
             project_context_snippet=project_ctx,
@@ -1509,6 +1516,8 @@ def build_default_escalation_resume_bridge(
                     reviewer_driver=config.reviewer_driver,
                     pi_provider=config.pi_provider,
                     thinking_level=config.thinking_level,
+                    fallback_driver=config.fallback_driver,
+                    fallback_model=config.fallback_model,
                     execution_drivers=config.execution_drivers,
                     global_context_snippet=global_ctx,
                     project_context_snippet=project_ctx,
@@ -1803,6 +1812,9 @@ def _read_unrecovered_hermes_handoff_failures_readonly(
             conn.close()
 
 
+_COLD_RECONCILE_REASON = "service_restarted_without_live_executor"
+
+
 def _read_runs_by_ids_readonly(
     db_path: Path,
     run_ids: Sequence[str],
@@ -1816,10 +1828,18 @@ def _read_runs_by_ids_readonly(
     conn: sqlite3.Connection | None = None
     try:
         conn = open_sqlite_readonly(db_path, timeout=5.0)
+        col_names = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        reconcile_col = (
+            "reconcile_reason" if "reconcile_reason" in col_names else "NULL AS reconcile_reason"
+        )
         placeholders = ", ".join("?" for _ in run_ids)
         rows = conn.execute(
             f"""
-            SELECT run_id, title, status, workflow_name, mode, created_at, updated_at
+            SELECT run_id, title, status, workflow_name, mode, {reconcile_col},
+                   created_at, updated_at
             FROM runs
             WHERE run_id IN ({placeholders})
             """,
@@ -5207,10 +5227,20 @@ class ZeusService:
                 if getattr(self.provider, "supports_external_driver", False)
                 else None
             )
-            return self.host_driver, {
+            eff_thinking = provider_thinking or self.config.thinking_level
+            wrapped = wrap_driver_with_optional_quota_fallback(
+                self.host_driver,
+                primary_model=raw_model,
+                fallback_driver=self.config.fallback_driver,
+                fallback_model=self.config.fallback_model,
+                execution_drivers=self.config.execution_drivers,
+                thinking_level=eff_thinking,
+                pi_provider=self.config.pi_provider,
+            )
+            return wrapped, {
                 "model": raw_model,
                 "pi_provider": self.config.pi_provider,
-                "thinking_level": provider_thinking or self.config.thinking_level,
+                "thinking_level": eff_thinking,
                 "context_window": None,
             }
         if getattr(self.provider, "supports_external_driver", False):
@@ -5230,15 +5260,28 @@ class ZeusService:
                     or provider_thinking
                     or self.config.thinking_level
                 )
-                return unwrapped, {
+                context_window = getattr(target, "context_window", None)
+                wrapped = wrap_driver_with_optional_quota_fallback(
+                    unwrapped,
+                    primary_model=raw_model,
+                    fallback_driver=self.config.fallback_driver,
+                    fallback_model=self.config.fallback_model,
+                    target=target,
+                    execution_drivers=self.config.execution_drivers,
+                    thinking_level=thinking_level,
+                    pi_provider=effective_pi,
+                    context_window=context_window,
+                )
+                return wrapped, {
                     "model": raw_model,
                     "pi_provider": effective_pi,
                     "thinking_level": thinking_level,
-                    "context_window": getattr(target, "context_window", None),
+                    "context_window": context_window,
                 }
             return None
         spec = (self.config.host_driver_spec or "").strip()
         if spec:
+            eff_thinking = provider_thinking or self.config.thinking_level
             registry = DriverRegistry(
                 factories=default_driver_factories(
                     store=None,
@@ -5247,13 +5290,22 @@ class ZeusService:
                     execution_drivers=self.config.execution_drivers,
                 )
             )
-            resolved, _ = registry.resolve(spec)
+            resolved, model_override = registry.resolve(spec)
             if not bool(getattr(resolved, "supports_mcp_servers", False)):
                 return None
-            return resolved, {
-                "model": None,
+            wrapped = wrap_driver_with_optional_quota_fallback(
+                resolved,
+                primary_model=model_override,
+                fallback_driver=self.config.fallback_driver,
+                fallback_model=self.config.fallback_model,
+                execution_drivers=self.config.execution_drivers,
+                thinking_level=eff_thinking,
+                pi_provider=self.config.pi_provider,
+            )
+            return wrapped, {
+                "model": model_override,
                 "pi_provider": self.config.pi_provider,
-                "thinking_level": provider_thinking or self.config.thinking_level,
+                "thinking_level": eff_thinking,
                 "context_window": None,
             }
         return None
@@ -6201,14 +6253,33 @@ class ZeusService:
                             status="superseded",
                             ruling_payload_patch={"superseded_reason": "run_completed"},
                         )
+                cold_reconciled_run_ids = {
+                    str(run_entry.get("run_id") or "")
+                    for run_entry in runs
+                    if str(run_entry.get("reconcile_reason") or "").strip()
+                    == _COLD_RECONCILE_REASON
+                }
+                delegation_reconcile_reason: str | None = None
+                with contextlib.suppress(Exception):
+                    delegation_reconcile_reason = self.store.get_delegation_reconcile_reason(
+                        delegation.delegation_id
+                    )
                 tracked_keys = {(esc.run_id, esc.artifact_hash) for esc in existing_tracked}
                 max_tracked_round = max(
                     (esc.round_index for esc in existing_tracked),
                     default=-1,
                 )
                 for run_id in delegation.dispatched_run_ids:
+                    if run_id in cold_reconciled_run_ids:
+                        continue
                     snap = extract_run_pause_snapshot_readonly(db_path, run_id)
                     if snap is None:
+                        continue
+                    if (
+                        delegation.status == "paused"
+                        and delegation_reconcile_reason == _COLD_RECONCILE_REASON
+                        and str(snap.get("pause_kind") or "clarify") == "clarify"
+                    ):
                         continue
                     key = (run_id, str(snap.get("artifact_hash") or ""))
                     if key not in tracked_keys:

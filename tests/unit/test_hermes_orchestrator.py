@@ -162,11 +162,13 @@ def test_hermes_orchestrator_reads_skill_spawns_waits_and_promotes(tmp_path: Pat
                 usage=UsageStats(input_tokens=50, output_tokens=25),
             )
         if step["n"] == 2:
-            # Verify direct_agent is hidden from list_workflows and capture worker_id
+            # Verify direct_agent and legacy static workflows are hidden from list_workflows
+            # under Rail->Fence defaults while core alignment workflows remain visible.
             wf_out = json.loads(messages[-2].content)
             wf_names = [w["name"] for w in wf_out["workflows"]]
             assert "direct_agent" not in wf_names
-            assert "repo_fast_patch" in wf_names
+            assert "repo_fast_patch" not in wf_names
+            assert "spec_deliberate" in wf_names
             spawn_out = json.loads(messages[-1].content)
             spawned_id["id"] = spawn_out["worker_id"]
             return LLMResponse(
@@ -355,7 +357,7 @@ def test_hermes_escalation_cancels_active_workers_and_gates_direct_agent(
         assert len(rejected_tool_outputs) == 1
         assert "deprecated" in rejected_tool_outputs[0].lower()
         assert "spawn_worker" in rejected_tool_outputs[0]
-        assert "full_sdlc_tdd" in rejected_tool_outputs[0]
+        assert "spec_deliberate" in rejected_tool_outputs[0]
         assert "Choose a specialized workflow from:" not in rejected_tool_outputs[0]
         after_from = rejected_tool_outputs[0].split("from:", 1)[-1]
         assert "direct_agent" not in after_from

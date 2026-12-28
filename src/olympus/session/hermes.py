@@ -25,7 +25,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -57,12 +57,15 @@ from olympus.graph.loader import (
     load_workflow,
     scope_entry_within_bounds,
 )
+from olympus.harness.cli_env import resolve_fallback_driver_env
 from olympus.harness.driver import (
     ActiveTurnHandle,
     AgentDriver,
     DriverTurnRequest,
     ExecutionDriversConfig,
     McpServerSpec,
+    QuotaFallbackDriver,
+    default_driver_factories,
 )
 from olympus.harness.holdout_isolation import collect_mask_targets
 from olympus.memory import (
@@ -73,8 +76,18 @@ from olympus.memory import (
 )
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
-from olympus.session.hermes_mcp import HermesMcpBridge
-from olympus.session.skills import discover_project_skills, format_project_skills_index
+from olympus.session.hermes_mcp import HermesMcpBridge, extract_benchmark_guard_telemetry
+from olympus.session.router import (
+    LEGACY_STATIC_WORKFLOWS,
+    classify_rail_to_fence_route,
+    detect_explicit_workflow_opt_in,
+)
+from olympus.session.skills import (
+    discover_builtin_pstack_skills,
+    discover_project_skills,
+    format_builtin_pstack_skills_index,
+    format_project_skills_index,
+)
 from olympus.session.stall_guard import (
     DEFAULT_SAFETY_MAX_STEPS,
     StallDecision,
@@ -120,13 +133,39 @@ _ORCHESTRATOR_CONTROL_TOOLS: frozenset[str] = frozenset(
         "run_local_fast_checks",
         "run_independent_verification",
         "propose_holdout_case",
+        "benchmark_guard_freeze",
+        "benchmark_guard_evaluate",
     }
 )
+_COLD_RECONCILE_REASON = "service_restarted_without_live_executor"
 _ALLOWED_HERMES_TOOLS: frozenset[str] = _READ_ONLY_WORKSPACE_TOOLS | _HERMES_CONTROL_TOOLS
 _HERMES_ORCHESTRATOR_PROMPT_ADDENDUM = """## Project Orchestrator Mode (Active)
 You are the single project Orchestrator. You still NEVER edit files or run shell commands yourself.
-Instead, you coordinate two complementary execution modes with clear boundaries:
-1. **Tiered Alignment & Deterministic Workflows** (`list_workflows`, `dispatch_run`):
+Instead, you coordinate **Rail -> Fence** (Hermes + `pstack/*.md` Markdown Skills + deterministic
+physical primitives) as the PRIMARY default execution path, paired with first-class alignment:
+1. **Default Execution Path (`Rail -> Fence`: Skills + Physical Primitives)**:
+   - For ordinary natural-language coding, bugfix, feature/refactor, performance optimization, and
+     dual-approach bake-off requests, execute DIRECTLY with built-in `pstack/*.md` Skills
+     (`spawn_worker.skill_refs`) + deterministic physical primitives rather than routing into
+     static multi-step YAML workflows:
+     - **Bug fixes**: `pstack/bugfix` + `spawn_worker` (isolated `worktree` + `Test-Diff`
+       audit) -> `promote_worker_changes` -> `run_local_fast_checks` ->
+       `run_independent_verification`.
+     - **Features / Refactors**: `pstack/craft` + `prepare_acceptance_spec` + `spawn_worker` ->
+       `promote_worker_changes` -> `run_independent_verification` (cold-start blind review +
+       `Test-Diff` audit gate).
+     - **Scalar Performance Optimization**: `pstack/hillclimb` + `benchmark_guard_freeze`
+       (SHA-256 frozen harness + baseline checkpoint) -> iterative `spawn_worker` hypotheses ->
+       `benchmark_guard_evaluate` (deterministic `keep`/`revert`/`tamper_rejected`) ->
+       `run_independent_verification`.
+     - **Dual-Approach Bake-Off / Arena**: `pstack/arena` + parallel disjoint `spawn_worker`
+       candidates in isolated worktrees -> cold-start blind review (`pstack/interrogate`) ->
+       `promote_worker_changes` -> `run_independent_verification`.
+   - Legacy static multi-step YAML workflows (`pstack_bugfix`, `pstack_craft`, `pstack_hillclimb`,
+     `pstack_arena`, `repo_fast_patch`, `full_sdlc_tdd`, `full_sdlc_tdd_review`, `investigate`)
+     are **explicit opt-in only** (dispatch via `dispatch_run` ONLY when the user explicitly names
+     the workflow).
+2. **First-Class Multi-Perspective Alignment & Blueprints** (`list_workflows`, `dispatch_run`):
    - **Tiered Greenfield / Ambiguous Multi-Module Rule (Route A+ / 2A)**:
      - Whenever the user proposes a vague 0-to-1 greenfield product, broad new application/MVP
        (e.g. "build a community/AI app like X" / "从零新建产品/MVP/类似XX的AI应用或社群"), or
@@ -138,8 +177,8 @@ Instead, you coordinate two complementary execution modes with clear boundaries:
        `dispatch_run("full_sdlc_tdd")` directly when the user explicitly requests the full
        DesignSpec + TaskPlan + TDD workflow upfront).
      - For clear, localized edits or `[Alignment Mode: light]`, do NOT trigger `spec_deliberate`:
-       use lightweight `prepare_acceptance_spec` + `spawn_worker` (or `repo_fast_patch` /
-       `pstack_craft` / `pstack_bugfix` as appropriate).
+       use lightweight `prepare_acceptance_spec` + `spawn_worker` with the matching `pstack/*.md`
+       skill (`pstack/bugfix`, `pstack/craft`, `pstack/hillclimb`, or `pstack/arena`).
      - For read-only plan/blueprint/RFC requests (no code edits), continue using
        `dispatch_run("product_blueprint")` (single clear architecture direction) or
        `dispatch_run("deliberative_blueprint")` (contested multi-route RFC / tradeoffs).
@@ -153,32 +192,31 @@ Instead, you coordinate two complementary execution modes with clear boundaries:
        `run_local_fast_checks` -> `run_independent_verification` with 2-round stop-loss).
      - MUST NOT re-dispatch `spec_deliberate` or `full_sdlc_tdd` on an `[ACCEPTED_SPEC_HANDOFF]`
        turn.
-2. **Targeted Execution & Local Ops — Worker Orchestration** (`spawn_worker`, `check_workers`,
-   `cancel_worker`, `promote_worker_changes`):
+3. **Targeted Execution & Local Ops — Worker Orchestration** (`spawn_worker`, `check_workers`,
+   `cancel_worker`, `promote_worker_changes`, `benchmark_guard_freeze`, `benchmark_guard_evaluate`):
    - Use workers for: (a) local ops & diagnostics, (b) clear, narrow ad-hoc chores or tasks guided
-     by discovered project Markdown playbooks/skills, or (c) parallel disjoint `write_scope`
-     execution *after* requirements/scope are aligned (via `[ACCEPTED_SPEC_HANDOFF]` or settled
-     `TaskPlan` / `AcceptanceSpec`).
+     by built-in `pstack/*.md` or discovered project Markdown playbooks/skills, or (c) parallel
+     disjoint `write_scope` execution *after* requirements/scope are aligned (via
+     `[ACCEPTED_SPEC_HANDOFF]` or settled `TaskPlan` / `AcceptanceSpec`).
    - Decompose parallel work into disjoint `write_scope` slices; spawn external `AgentDriver`
      workers in isolated `worktree` sandboxes; use `check_workers(wait=true)` instead of polling;
      verify & atomically apply completed changes with `promote_worker_changes`.
-   - Pass relevant discovered skill paths or names in `spawn_worker.skill_refs` when workers need
-     project-specific instructions.
+   - Pass relevant built-in (`pstack/bugfix`, `pstack/craft`, `pstack/hillclimb`, `pstack/arena`)
+     or discovered project skill paths/names in `spawn_worker.skill_refs`.
    - `dispatch_run("direct_agent")` is deprecated and disabled when worker orchestration is active;
-     use a specialized workflow or `spawn_worker` instead.
+     use `spawn_worker` with `pstack/*.md` skills or a first-class alignment workflow instead.
    - **Lightweight Local Ops & Diagnostics Fast Lane** (`worker_role="ops"`,
      `workspace_isolation="shared"`, `read_only=False`): for git commit/branch/status, starting or
      probing a local dev server, DB inspection/seeding, or login debugging, spawn a single short
      `ops` worker and await it with `check_workers(wait=true)`. NEVER route local ops/diagnostics
-     to `dispatch_run("repo_fast_patch")` or `pstack_craft`, and NEVER claim an action succeeded
-     (commit SHA, PID, running server, dispatched workflow) without calling an execution tool and
-     reporting its real output.
+     to static workflows, and NEVER claim an action succeeded (commit SHA, PID, running server,
+     dispatched workflow) without calling an execution tool and reporting its real output.
    - **Read-Only Workers Have NO Bash/Shell Tool**: `read_only=True` (and `worker_role="explorer"`)
      has filesystem read/grep tools ONLY and NO bash/shell execution tool. Therefore, ANY
      command-based probe (checking `node`/`python`/`uv`/`pnpm` versions, `git status`, running
      tests, checking ports) MUST use `worker_role="ops"`, `workspace_isolation="shared"`,
      `read_only=False` (NEVER `worker_role="explorer"` or `read_only=True`).
-3. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
+4. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
    `run_local_fast_checks`, `run_independent_verification`, `propose_holdout_case`):
    - Before coding high-risk clear/localized tasks (money/concurrency, auth/permissions, DB
      migration, core flows) that did not arrive via `[ACCEPTED_SPEC_HANDOFF]`, call
@@ -191,11 +229,11 @@ Instead, you coordinate two complementary execution modes with clear boundaries:
      reports blocking findings, stop immediately and escalate to Zeus/user with evidence.
    - After a passing receipt, optionally call `propose_holdout_case` to grow the out-of-repo
      holdout suite (mutating/disabling existing holdout cases always requires human approval).
-4. **Safety & Escalation**:
+5. **Safety & Escalation**:
    - Deterministic guardrails enforce concurrency limits, recursion depth, write-scope mutual
-     exclusion, holdout physical isolation, monotonic budget, timeouts, and DiffGate. If a
-     guardrail, 2-round stop-loss, or conflict cannot be resolved safely, cancel/settle active
-     workers and escalate clearly."""
+     exclusion, holdout physical isolation, SHA-256 benchmark tamper checks, monotonic budget,
+     timeouts, and DiffGate. If a guardrail, 2-round stop-loss, or conflict cannot be resolved
+     safely, cancel/settle active workers and escalate clearly."""
 _MUTATING_STOP_AFTERS: frozenset[str] = frozenset({"execute", "verify"})
 _MUTATING_NODE_TYPES: frozenset[str] = frozenset(
     {
@@ -310,7 +348,8 @@ _HERMES_SYSTEM_PROMPT = (
 
 _HERMES_ORCHESTRATOR_DIRECT_AGENT_DISABLED = (
     '   - `dispatch_run("direct_agent")` is deprecated and disabled when worker orchestration is '
-    "active;\n     use a specialized workflow or `spawn_worker` instead."
+    "active;\n     use `spawn_worker` with `pstack/*.md` skills or a first-class alignment "
+    "workflow instead."
 )
 _HERMES_ORCHESTRATOR_DIRECT_AGENT_COMPAT = (
     '   - Prefer specialized workflows or `spawn_worker` over deprecated '
@@ -418,6 +457,8 @@ class HermesConfig:
     reviewer_driver: str | None = None
     pi_provider: str | None = None
     thinking_level: str | None = None
+    fallback_driver: str | None = None
+    fallback_model: str | None = None
     execution_drivers: ExecutionDriversConfig | None = None
     role_drivers: dict[str, str] = field(default_factory=dict)
     temperature: float = 0.0
@@ -432,10 +473,116 @@ class HermesConfig:
     nyx_skills_dir: Path | None = None
     orchestrator_config: WorkerOrchestratorConfig | None = None
     include_deprecated_workflows: bool | None = None
+    include_legacy_workflows: bool | None = None
     project_slug: str | None = None
     olympus_home: Path | None = None
     native_session_persistence: bool = True
     on_tool_event: Callable[[dict[str, Any]], None] | None = None
+
+
+def wrap_driver_with_optional_quota_fallback(
+    driver: AgentDriver,
+    *,
+    primary_model: str | None = None,
+    fallback_driver: str | None = None,
+    fallback_model: str | None = None,
+    target: Any | None = None,
+    execution_drivers: ExecutionDriversConfig | None = None,
+    thinking_level: str | None = None,
+    pi_provider: str | None = None,
+    context_window: int | None = None,
+    store: RunStore | None = None,
+    run_id: str | None = None,
+) -> AgentDriver:
+    """Wrap ``driver`` with :class:`QuotaFallbackDriver` iff a fallback chain is configured.
+
+    Returns ``driver`` unchanged (zero side effects) when no ``fallback_driver`` is configured
+    or when ``driver`` is already a ``QuotaFallbackDriver``.
+    """
+    if isinstance(driver, QuotaFallbackDriver):
+        return driver
+
+    raw_primary_name = str(getattr(driver, "name", "") or "").strip().lower()
+    primary_canon = "antigravity" if raw_primary_name == "agy" else raw_primary_name
+
+    fb_driver = (fallback_driver or "").strip() or None
+    fb_model = (fallback_model or "").strip() or None
+
+    if fb_driver is None and target is not None:
+        t_fb_drv = getattr(target, "fallback_driver", None)
+        t_fb_mdl = getattr(target, "fallback_model", None)
+        if isinstance(t_fb_drv, str) and t_fb_drv.strip():
+            fb_driver = t_fb_drv.strip()
+            if fb_model is None and isinstance(t_fb_mdl, str) and t_fb_mdl.strip():
+                fb_model = t_fb_mdl.strip()
+
+    if fb_driver is None and execution_drivers is not None:
+        if execution_drivers.fallback_driver:
+            fb_driver = execution_drivers.fallback_driver.strip() or None
+            if fb_model is None and execution_drivers.fallback_model:
+                fb_model = execution_drivers.fallback_model.strip() or None
+        else:
+            for slot_target in execution_drivers._slot_targets():
+                slot_canon = (
+                    "antigravity"
+                    if slot_target.driver.strip().lower() == "agy"
+                    else slot_target.driver.strip().lower()
+                )
+                if slot_canon == primary_canon and slot_target.fallback_driver:
+                    fb_driver = slot_target.fallback_driver.strip() or None
+                    if fb_model is None and slot_target.fallback_model:
+                        fb_model = slot_target.fallback_model.strip() or None
+                    break
+
+    if fb_driver is None:
+        env_driver, env_model = resolve_fallback_driver_env()
+        if env_driver:
+            fb_driver = env_driver
+            if fb_model is None:
+                fb_model = env_model
+
+    if not fb_driver:
+        return driver
+
+    fb_canon = "antigravity" if fb_driver.lower() == "agy" else fb_driver.lower()
+    if fb_canon == primary_canon and (
+        fb_model is None or fb_model == (primary_model or "").strip()
+    ):
+        return driver
+
+    base_settings = ExecutionDriversConfig(
+        pi_provider=(
+            pi_provider
+            or (execution_drivers.pi_provider if execution_drivers is not None else None)
+        ),
+        thinking_level=(
+            thinking_level
+            or (execution_drivers.thinking_level if execution_drivers is not None else None)
+        ),
+        context_window=(
+            context_window
+            or (execution_drivers.context_window if execution_drivers is not None else None)
+        ),
+    )
+    raw_factories = default_driver_factories(
+        store=store,
+        run_id=run_id,
+        provider=None,
+        execution_drivers=base_settings,
+    )
+    fb_factory = raw_factories.get(fb_driver) or raw_factories.get(fb_canon)
+    if fb_factory is None:
+        return driver
+
+    return QuotaFallbackDriver(
+        driver,
+        fallback_factory=fb_factory,
+        fallback_driver_name=fb_canon,
+        fallback_model=fb_model,
+        store=store,
+        run_id=run_id,
+        default_thinking_level=thinking_level,
+    )
 
 
 def resolve_hermes_context_snippets(
@@ -650,8 +797,11 @@ def summarize_workflow_catalog(
     catalog: Mapping[str, WorkflowDefinition],
     *,
     include_deprecated: bool = True,
+    include_legacy: bool = True,
+    explicit_opt_in: Collection[str] = (),
 ) -> list[dict[str, Any]]:
     """Render deterministic manifest metadata exposed to Hermes and Web/CLI callers."""
+    opt_in_set = frozenset(str(x).strip() for x in explicit_opt_in if str(x).strip())
     entries: list[dict[str, Any]] = []
     ordered_names = sorted(
         catalog,
@@ -660,6 +810,12 @@ def summarize_workflow_catalog(
     for name in ordered_names:
         definition = catalog[name]
         if not include_deprecated and definition.family == "direct":
+            continue
+        if (
+            not include_legacy
+            and definition.name in LEGACY_STATIC_WORKFLOWS
+            and definition.name not in opt_in_set
+        ):
             continue
         entries.append(
             {
@@ -1032,6 +1188,8 @@ class HermesToolkit:
         execution_tracker: RunExecutionTracker | None = None,
         worker_orchestrator: WorkerOrchestrator | None = None,
         include_deprecated_workflows: bool | None = None,
+        include_legacy_workflows: bool | None = None,
+        explicit_opt_in_workflows: Collection[str] = (),
     ) -> None:
         self.store = store
         self.catalog = dict(catalog)
@@ -1068,6 +1226,14 @@ class HermesToolkit:
             (worker_orchestrator is None)
             if include_deprecated_workflows is None
             else include_deprecated_workflows
+        )
+        self._include_legacy_workflows = (
+            (worker_orchestrator is None or bool(include_deprecated_workflows))
+            if include_legacy_workflows is None
+            else include_legacy_workflows
+        )
+        self._explicit_opt_in_workflows: frozenset[str] = frozenset(
+            str(x).strip() for x in explicit_opt_in_workflows if str(x).strip()
         )
         self._allowed_tools: frozenset[str] = (
             _ALLOWED_HERMES_TOOLS | _ORCHESTRATOR_CONTROL_TOOLS
@@ -1593,6 +1759,100 @@ class HermesToolkit:
                     "additionalProperties": False,
                 },
             ),
+            "benchmark_guard_freeze": ToolSpec(
+                name="benchmark_guard_freeze",
+                description=(
+                    "Deterministically lock frozen benchmark harness paths (SHA-256 anti-tamper), "
+                    "create the initial git checkpoint, and measure the baseline metric inside "
+                    "an isolated sandbox before any optimization edits."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "frozen_paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Repo-relative paths to SHA-256 lock and protect from tampering."
+                            ),
+                        },
+                        "command": {
+                            "type": "string",
+                            "description": "Direct benchmark command without shell metacharacters.",
+                        },
+                        "metric_regex": {
+                            "type": "string",
+                            "description": (
+                                "Regex with one capture group (or full match) parsing a "
+                                "single finite float."
+                            ),
+                        },
+                        "direction": {
+                            "type": "string",
+                            "enum": ["lower_is_better", "higher_is_better"],
+                            "description": (
+                                "Whether smaller or larger metric values represent improvement."
+                            ),
+                        },
+                        "equivalence_cmd": {
+                            "type": "string",
+                            "description": (
+                                "Optional equivalence/correctness test command run on baseline."
+                            ),
+                        },
+                        "worker_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional isolated worker worktree ID to freeze instead of "
+                                "workspace root."
+                            ),
+                        },
+                        "timeout_s": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 600,
+                            "description": "Per-command timeout in seconds (default 60).",
+                        },
+                    },
+                    "required": ["frozen_paths", "command", "metric_regex"],
+                    "additionalProperties": False,
+                },
+            ),
+            "benchmark_guard_evaluate": ToolSpec(
+                name="benchmark_guard_evaluate",
+                description=(
+                    "Verify SHA-256 integrity of frozen_paths, run optional equivalence tests "
+                    "and the frozen benchmark command, and deterministically keep (git commit "
+                    "checkpoint) or revert / tamper_rejected with byte-exact restore."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "guard_id": {
+                            "type": "string",
+                            "description": (
+                                "Frozen guard session ID returned by benchmark_guard_freeze "
+                                "(defaults to latest in thread)."
+                            ),
+                        },
+                        "equivalence_cmd": {
+                            "type": "string",
+                            "description": (
+                                "Optional equivalence/correctness test command run before "
+                                "benchmarking."
+                            ),
+                        },
+                        "hypothesis": {
+                            "type": "string",
+                            "description": (
+                                "Concise optimization hypothesis recorded on kept checkpoints "
+                                "and events."
+                            ),
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            ),
         }
 
     def tool_specs(self) -> list[ToolSpec]:
@@ -1709,6 +1969,10 @@ class HermesToolkit:
             return self._exec_run_independent_verification(arguments)
         if name == "propose_holdout_case":
             return self._exec_propose_holdout_case(arguments)
+        if name == "benchmark_guard_freeze":
+            return self._exec_benchmark_guard_freeze(arguments)
+        if name == "benchmark_guard_evaluate":
+            return self._exec_benchmark_guard_evaluate(arguments)
         return f"Error: unknown tool '{name}'."
 
     def _record_trace(
@@ -1803,6 +2067,8 @@ class HermesToolkit:
         workflows = summarize_workflow_catalog(
             self.catalog,
             include_deprecated=self._include_deprecated_workflows,
+            include_legacy=self._include_legacy_workflows,
+            explicit_opt_in=self._explicit_opt_in_workflows,
         )
         payload = {"workflows": workflows}
         text = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -1840,7 +2106,12 @@ class HermesToolkit:
         visible_names = sorted(
             name
             for name, wf_def in self.catalog.items()
-            if self._include_deprecated_workflows or wf_def.family != "direct"
+            if (self._include_deprecated_workflows or wf_def.family != "direct")
+            and (
+                self._include_legacy_workflows
+                or name not in LEGACY_STATIC_WORKFLOWS
+                or name in self._explicit_opt_in_workflows
+            )
         )
         if workflow_name not in self.catalog:
             available = ", ".join(visible_names)
@@ -1863,6 +2134,36 @@ class HermesToolkit:
             err = (
                 f"Error: workflow '{workflow_name}' is deprecated and disabled in this session "
                 f"(include_deprecated_workflows=False). {alternative}"
+            )
+            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
+            return err
+        if (
+            not self._include_legacy_workflows
+            and workflow_name in LEGACY_STATIC_WORKFLOWS
+            and workflow_name not in self._explicit_opt_in_workflows
+        ):
+            skill_hint = {
+                "pstack_hillclimb": (
+                    "pstack/hillclimb + benchmark_guard_freeze / spawn_worker / "
+                    "benchmark_guard_evaluate / run_independent_verification"
+                ),
+                "pstack_bugfix": (
+                    "pstack/bugfix + spawn_worker / promote_worker_changes / "
+                    "run_independent_verification"
+                ),
+                "pstack_arena": (
+                    "pstack/arena + parallel spawn_worker / pstack/interrogate / "
+                    "run_independent_verification"
+                ),
+            }.get(
+                workflow_name,
+                "pstack/craft + prepare_acceptance_spec / spawn_worker / "
+                "promote_worker_changes / run_independent_verification",
+            )
+            err = (
+                f"Error: legacy static workflow '{workflow_name}' is opt-in only under "
+                f"Rail->Fence default routing. Execute directly using {skill_hint} "
+                f"(or explicitly name '{workflow_name}' in the user request to opt in)."
             )
             self._record_trace("dispatch_run", arguments, ok=False, summary=err)
             return err
@@ -2800,6 +3101,94 @@ class HermesToolkit:
         )
         return json.dumps(result, indent=2, ensure_ascii=False)
 
+    def _exec_benchmark_guard_freeze(self, arguments: dict[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("benchmark_guard_freeze", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("benchmark_guard_freeze", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("benchmark_guard_freeze")
+        if orchestrator is None or self.thread_id is None:
+            return "Error: Worker orchestrator is not enabled for benchmark_guard_freeze."
+        raw_direction = arguments.get("direction") or "lower_is_better"
+        direction: Literal["lower_is_better", "higher_is_better"] = (
+            "higher_is_better" if raw_direction == "higher_is_better" else "lower_is_better"
+        )
+        try:
+            result = orchestrator.benchmark_guard_freeze(
+                self.thread_id,
+                frozen_paths=arguments["frozen_paths"],
+                command=str(arguments["command"]).strip(),
+                metric_regex=str(arguments["metric_regex"]),
+                direction=direction,
+                equivalence_cmd=(
+                    str(arguments["equivalence_cmd"]).strip()
+                    if arguments.get("equivalence_cmd")
+                    else None
+                ),
+                worker_id=(
+                    str(arguments["worker_id"]).strip()
+                    if arguments.get("worker_id")
+                    else None
+                ),
+                timeout_s=int(arguments.get("timeout_s") or 60),
+            )
+        except (WorkerGuardrailError, KeyError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("benchmark_guard_freeze", arguments, ok=False, summary=err)
+            return err
+        self._record_trace(
+            "benchmark_guard_freeze",
+            arguments,
+            ok=True,
+            summary=(
+                f"guard={result.get('guard_id')} baseline={result.get('baseline_metric')} "
+                f"commit={str(result.get('baseline_commit') or '')[:10]}"
+            ),
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    def _exec_benchmark_guard_evaluate(self, arguments: dict[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("benchmark_guard_evaluate", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("benchmark_guard_evaluate", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("benchmark_guard_evaluate")
+        if orchestrator is None or self.thread_id is None:
+            return "Error: Worker orchestrator is not enabled for benchmark_guard_evaluate."
+        try:
+            result = orchestrator.benchmark_guard_evaluate(
+                self.thread_id,
+                guard_id=(
+                    str(arguments["guard_id"]).strip()
+                    if arguments.get("guard_id")
+                    else None
+                ),
+                equivalence_cmd=(
+                    str(arguments["equivalence_cmd"]).strip()
+                    if arguments.get("equivalence_cmd")
+                    else None
+                ),
+                hypothesis=str(arguments.get("hypothesis") or ""),
+            )
+        except (WorkerGuardrailError, KeyError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("benchmark_guard_evaluate", arguments, ok=False, summary=err)
+            return err
+        decision = str(result.get("decision") or "revert")
+        self._record_trace(
+            "benchmark_guard_evaluate",
+            arguments,
+            ok=(decision != "tamper_rejected"),
+            summary=(
+                f"guard={result.get('guard_id')} round={result.get('round_index')} "
+                f"decision={decision} current={result.get('current')} "
+                f"best={result.get('best')} speedup_pct={result.get('speedup_pct')}"
+            ),
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
 
 class HermesService:
     """Workspace-scoped Hermes Project Chief-of-Staff orchestration service.
@@ -2853,6 +3242,8 @@ class HermesService:
                 thinking_level=self.config.thinking_level or base.thinking_level,
                 pi_provider=self.config.pi_provider or base.pi_provider,
                 context_window=base.context_window,
+                fallback_driver=self.config.fallback_driver or base.fallback_driver,
+                fallback_model=self.config.fallback_model or base.fallback_model,
             )
         else:
             eff_stage = self.config.stage_driver
@@ -2860,6 +3251,8 @@ class HermesService:
             eff_reviewer = self.config.reviewer_driver
             eff_thinking = self.config.thinking_level
             eff_pi_provider = self.config.pi_provider
+            eff_fb_driver = self.config.fallback_driver
+            eff_fb_model = self.config.fallback_model
             env_home = os.getenv("OLYMPUS_HOME", "").strip()
             effective_home = self.config.olympus_home or (
                 Path(env_home) if env_home else None
@@ -2876,6 +3269,8 @@ class HermesService:
                     role_drivers=self.config.role_drivers or None,
                     thinking_level=eff_thinking,
                     pi_provider=eff_pi_provider,
+                    fallback_driver=eff_fb_driver,
+                    fallback_model=eff_fb_model,
                 )
             else:
                 exec_drivers = ExecutionDriversConfig.resolve(
@@ -2885,6 +3280,8 @@ class HermesService:
                     thinking_level=eff_thinking,
                     pi_provider=eff_pi_provider,
                     role_drivers=self.config.role_drivers or None,
+                    fallback_driver=eff_fb_driver,
+                    fallback_model=eff_fb_model,
                 )
         self._worker_orchestrator = WorkerOrchestrator(
             store=self.store,
@@ -3084,6 +3481,7 @@ class HermesService:
         constraints: Sequence[str],
         orchestrator_active: bool | None = None,
         include_deprecated: bool | None = None,
+        route_hint: Mapping[str, Any] | None = None,
     ) -> str:
         sections: list[str] = []
         ws_lines = [
@@ -3170,6 +3568,34 @@ class HermesService:
             else include_deprecated
         )
         if effective_orchestrator_active:
+            builtin_pstack_index = format_builtin_pstack_skills_index(
+                discover_builtin_pstack_skills()
+            )
+            if builtin_pstack_index:
+                sections.append(
+                    f"## Built-in Rail->Fence Playbook Skills (pstack/*.md)\n{builtin_pstack_index}"
+                )
+            if route_hint:
+                mode = str(route_hint.get("mode") or "rail_to_fence")
+                skills_hint = ", ".join(str(s) for s in route_hint.get("recommended_skills") or ())
+                prims_hint = ", ".join(
+                    str(p) for p in route_hint.get("recommended_primitives") or ()
+                )
+                hint_lines = [f"mode: {mode}"]
+                if route_hint.get("task_kind"):
+                    hint_lines.append(f"task_kind: {route_hint['task_kind']}")
+                if skills_hint:
+                    hint_lines.append(f"recommended_skills: {skills_hint}")
+                if prims_hint:
+                    hint_lines.append(f"recommended_primitives: {prims_hint}")
+                if route_hint.get("explicit_workflows"):
+                    hint_lines.append(
+                        "explicit_opt_in_workflows: "
+                        + ", ".join(str(w) for w in route_hint["explicit_workflows"])
+                    )
+                sections.append(
+                    "## Active Turn Route Hint (Rail -> Fence)\n" + "\n".join(hint_lines)
+                )
             sections.append(
                 _render_hermes_orchestrator_addendum(
                     include_deprecated=effective_include_deprecated
@@ -3230,6 +3656,7 @@ class HermesService:
         constraints: Sequence[str],
         orchestrator_active: bool | None = None,
         include_deprecated: bool | None = None,
+        route_hint: Mapping[str, Any] | None = None,
     ) -> list[ChatMessage]:
         effective_orchestrator_active = (
             self._worker_orchestrator is not None
@@ -3248,6 +3675,7 @@ class HermesService:
             constraints=constraints,
             orchestrator_active=effective_orchestrator_active,
             include_deprecated=effective_include_deprecated,
+            route_hint=route_hint,
         )
         # Group cleaned history into complete (user, assistant) turn pairs so Q&A pairs are
         # never split or orphaned when sliced by history_limit, and enforce one unified
@@ -3418,11 +3846,24 @@ class HermesService:
             or getattr(self.provider, "thinking_level", None)
             or self.config.thinking_level
         )
-        return unwrapped, {
+        context_window = getattr(target, "context_window", None)
+        wrapped_driver = wrap_driver_with_optional_quota_fallback(
+            unwrapped,
+            primary_model=raw_model,
+            fallback_driver=self.config.fallback_driver,
+            fallback_model=self.config.fallback_model,
+            target=target,
+            execution_drivers=self.config.execution_drivers,
+            thinking_level=thinking_level,
+            pi_provider=effective_pi,
+            context_window=context_window,
+            store=self.store,
+        )
+        return wrapped_driver, {
             "model": raw_model,
             "pi_provider": effective_pi,
             "thinking_level": thinking_level,
-            "context_window": getattr(target, "context_window", None),
+            "context_window": context_window,
         }
 
     def _emit_live_tool_event(
@@ -3452,6 +3893,9 @@ class HermesService:
             "summary": redact_secrets(output)[:240],
             "tool_call_index": tool_call_index,
         }
+        bg_telemetry = extract_benchmark_guard_telemetry(tool_name, output)
+        if bg_telemetry is not None:
+            payload["benchmark_guard"] = bg_telemetry
 
         orch_run_id: str | None = None
         for card in reversed(toolkit.dispatched_runs):
@@ -3850,9 +4294,23 @@ class HermesService:
             if self.config.include_deprecated_workflows is None
             else self.config.include_deprecated_workflows
         )
+        include_legacy = (
+            (orchestrator is None or bool(self.config.include_deprecated_workflows))
+            if self.config.include_legacy_workflows is None
+            else self.config.include_legacy_workflows
+        )
         catalog = load_workflow_catalog(self.config.custom_workflows)
+        explicit_opt_in = detect_explicit_workflow_opt_in(clean_message, catalog.keys())
+        route_hint = (
+            classify_rail_to_fence_route(clean_message, available_workflows=catalog.keys())
+            if orchestrator is not None
+            else None
+        )
         catalog_summary = summarize_workflow_catalog(
-            catalog, include_deprecated=include_deprecated
+            catalog,
+            include_deprecated=include_deprecated,
+            include_legacy=include_legacy,
+            explicit_opt_in=explicit_opt_in,
         )
         dispatcher = (
             run_dispatcher
@@ -3891,6 +4349,8 @@ class HermesService:
             execution_tracker=self._execution_tracker,
             worker_orchestrator=orchestrator,
             include_deprecated_workflows=include_deprecated,
+            include_legacy_workflows=include_legacy,
+            explicit_opt_in_workflows=explicit_opt_in,
         )
         initial_messages = self._build_turn_messages(
             thread=thread,
@@ -3900,6 +4360,7 @@ class HermesService:
             constraints=constraints,
             orchestrator_active=orchestrator is not None,
             include_deprecated=include_deprecated,
+            route_hint=route_hint,
         )
         native_driver_info = self._resolve_native_driver()
         if native_driver_info is not None:
@@ -5288,6 +5749,8 @@ def extract_hermes_escalation_draft(
     for run in turn.dispatched_runs:
         if run.workflow_name == "hermes_orchestrator":
             continue
+        if store.get_run_reconcile_reason(run.run_id) == _COLD_RECONCILE_REASON:
+            continue
         snapshot = extract_run_pause_snapshot(store, run.run_id)
         if snapshot is not None:
             snapshot["hermes_thread_id"] = turn.thread.thread_id
@@ -5458,4 +5921,5 @@ __all__ = [
     "resolve_hermes_context_snippets",
     "resolve_hermes_memory_lessons",
     "summarize_workflow_catalog",
+    "wrap_driver_with_optional_quota_fallback",
 ]

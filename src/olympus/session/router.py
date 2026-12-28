@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Collection
 from typing import Any, Literal
 
 from pydantic import ConfigDict
@@ -1002,4 +1003,159 @@ def _extract_json(content: str) -> str:
     return extract_json_payload(content)
 
 
-__all__ = ["ReplyIntent", "parse_reply"]
+CORE_ALIGNMENT_WORKFLOWS: frozenset[str] = frozenset(
+    {"spec_deliberate", "product_blueprint", "deliberative_blueprint"}
+)
+LEGACY_STATIC_WORKFLOWS: frozenset[str] = frozenset(
+    {
+        "pstack_bugfix",
+        "pstack_craft",
+        "pstack_hillclimb",
+        "pstack_arena",
+        "repo_fast_patch",
+        "full_sdlc_tdd",
+        "full_sdlc_tdd_review",
+        "investigate",
+        "direct_agent",
+    }
+)
+
+_PERF_OPTIMIZATION_RE = re.compile(
+    r"(?:\b(?:optimi[sz]e|optimi[sz]ation|benchmark|latency|throughput|speedup|faster|"
+    r"hillclimb|profile|profiling|p95|p99|qps|memory\s+footprint)\b|"
+    r"性能优化|优化.*性能|提速|变快|基准测试|延迟|吞吐|压测|耗时)",
+    re.IGNORECASE,
+)
+_ARENA_BAKEOFF_RE = re.compile(
+    r"(?:\b(?:arena|bake[\s-]?off|competing\s+approaches?|compare\s+two|dual\s+approach|graft)\b|"
+    r"双方案|多方案|比拼|赛马|对比两种实现)",
+    re.IGNORECASE,
+)
+_BUGFIX_RE = re.compile(
+    r"(?:\b(?:bug|bugfix|fix|crash|traceback|regression|broken|failing\s+test|500|exception)\b|"
+    r"修\s*bug|修复|报错|崩溃|异常|回归|失败)",
+    re.IGNORECASE,
+)
+_FOUR_AGENT_TRIGGER_RE = re.compile(
+    r"(?:\[\s*Alignment\s+Mode\s*:\s*four_agent\s*\]|\bfour[\s-]?agent\b|\bspec_deliberate\b|"
+    r"四方讨论|多体讨论|多视角对齐)",
+    re.IGNORECASE,
+)
+
+
+def detect_explicit_workflow_opt_in(
+    message: str,
+    workflow_names: Collection[str],
+) -> frozenset[str]:
+    """Return workflow names explicitly referenced by identifier in ``message``."""
+    text = (message or "").strip()
+    if not text or not workflow_names:
+        return frozenset()
+    matched: set[str] = set()
+    for name in workflow_names:
+        cleaned = str(name).strip()
+        if not cleaned:
+            continue
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9_-]){re.escape(cleaned)}(?![A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        if pattern.search(text):
+            matched.add(cleaned)
+    return frozenset(matched)
+
+
+def classify_rail_to_fence_route(
+    message: str,
+    *,
+    available_workflows: Collection[str] = (),
+) -> dict[str, Any]:
+    """Deterministically classify a natural-language request under ``Rail -> Fence`` defaults.
+
+    - Ordinary natural-language requests default to ``rail_to_fence`` (Hermes + ``pstack/*.md``
+      Markdown Skills + deterministic physical primitives).
+    - Four-Agent Deliberation (``spec_deliberate``) remains first-class for explicit
+      multi-perspective alignment.
+    - Legacy static multi-step YAML workflows are strictly opt-in when explicitly named.
+    """
+    candidates = set(available_workflows) if available_workflows else (
+        set(CORE_ALIGNMENT_WORKFLOWS) | set(LEGACY_STATIC_WORKFLOWS)
+    )
+    explicit = detect_explicit_workflow_opt_in(message, candidates)
+    explicit_legacy = sorted(explicit & LEGACY_STATIC_WORKFLOWS)
+    if explicit_legacy:
+        return {
+            "mode": "explicit_legacy_workflow",
+            "explicit_workflows": explicit_legacy,
+            "recommended_skills": [],
+            "recommended_primitives": ["dispatch_run"],
+        }
+    if "spec_deliberate" in explicit or _FOUR_AGENT_TRIGGER_RE.search(message or ""):
+        return {
+            "mode": "four_agent_deliberation",
+            "workflow": "spec_deliberate",
+            "explicit_workflows": sorted(explicit),
+            "recommended_skills": [],
+            "recommended_primitives": ["dispatch_run"],
+        }
+    if _PERF_OPTIMIZATION_RE.search(message or ""):
+        return {
+            "mode": "rail_to_fence",
+            "task_kind": "optimization",
+            "explicit_workflows": sorted(explicit),
+            "recommended_skills": ["pstack/hillclimb", "pstack/verify"],
+            "recommended_primitives": [
+                "benchmark_guard_freeze",
+                "spawn_worker",
+                "benchmark_guard_evaluate",
+                "run_independent_verification",
+            ],
+        }
+    if _ARENA_BAKEOFF_RE.search(message or ""):
+        return {
+            "mode": "rail_to_fence",
+            "task_kind": "arena",
+            "explicit_workflows": sorted(explicit),
+            "recommended_skills": ["pstack/arena", "pstack/interrogate", "pstack/verify"],
+            "recommended_primitives": [
+                "spawn_worker",
+                "check_workers",
+                "promote_worker_changes",
+                "run_independent_verification",
+            ],
+        }
+    if _BUGFIX_RE.search(message or ""):
+        return {
+            "mode": "rail_to_fence",
+            "task_kind": "bugfix",
+            "explicit_workflows": sorted(explicit),
+            "recommended_skills": ["pstack/bugfix", "pstack/verify"],
+            "recommended_primitives": [
+                "spawn_worker",
+                "promote_worker_changes",
+                "run_local_fast_checks",
+                "run_independent_verification",
+            ],
+        }
+    return {
+        "mode": "rail_to_fence",
+        "task_kind": "craft",
+        "explicit_workflows": sorted(explicit),
+        "recommended_skills": ["pstack/craft", "pstack/interrogate", "pstack/verify"],
+        "recommended_primitives": [
+            "prepare_acceptance_spec",
+            "spawn_worker",
+            "promote_worker_changes",
+            "run_independent_verification",
+        ],
+    }
+
+
+__all__ = [
+    "CORE_ALIGNMENT_WORKFLOWS",
+    "LEGACY_STATIC_WORKFLOWS",
+    "ReplyIntent",
+    "classify_rail_to_fence_route",
+    "detect_explicit_workflow_opt_in",
+    "parse_reply",
+]

@@ -62,6 +62,11 @@ from olympus.core.verification_contracts import (
     infer_verification_risk_tier,
     select_pilot_checklist,
 )
+from olympus.harness.benchmark_guard import (
+    BenchmarkDirection,
+    BenchmarkGuardError,
+    BenchmarkGuardSession,
+)
 from olympus.harness.diff_gate import (
     detect_escaping_symlinks,
     extract_test_diff_audit,
@@ -287,6 +292,16 @@ class _LiveWorker:
     cancel_reason: str = ""
 
 
+@dataclass
+class _ThreadBenchmarkGuard:
+    guard_id: str
+    thread_id: str
+    workspace: Path
+    direction: BenchmarkDirection
+    session: BenchmarkGuardSession
+    worker_id: str | None = None
+
+
 def _build_diff_stat(changed_files: Sequence[str], diff_text: str) -> str:
     if not changed_files:
         return "0 files changed"
@@ -397,6 +412,8 @@ class WorkerOrchestrator:
         self._thread_last_verdicts: dict[str, str] = {}
         self._thread_escalation_drafts: dict[str, dict[str, Any]] = {}
         self._worker_vault_baselines: dict[str, str] = {}
+        self._benchmark_guards: dict[str, _ThreadBenchmarkGuard] = {}
+        self._thread_latest_guard_id: dict[str, str] = {}
         self._hydrated_threads: set[str] = set()
         self._pool = ThreadPoolExecutor(
             max_workers=self.config.clamped_concurrency(),
@@ -2685,6 +2702,221 @@ class WorkerOrchestrator:
                 for wid, live in self._active.items()
                 if thread_id is None or live.thread_id == thread_id
             )
+
+    def _resolve_benchmark_guard_workspace(
+        self,
+        thread_id: str,
+        worker_id: str | None = None,
+    ) -> tuple[Path, Path | None]:
+        """Resolve a containment-checked workspace (and optional host_root) for benchmark_guard."""
+        if not worker_id:
+            return self.workspace_root, None
+        cleaned_wid = worker_id.strip()
+        worktree_path: Path | None = None
+        with self._lock:
+            live = self._active.get(cleaned_wid)
+            if live is not None:
+                if live.thread_id != thread_id:
+                    raise WorkerGuardrailError(
+                        f"Worker '{cleaned_wid}' does not belong to thread '{thread_id}'."
+                    )
+                if live.sandbox is not None:
+                    worktree_path = live.sandbox.workspace_path.resolve()
+            elif cleaned_wid in self._retained:
+                handle, _baseline = self._retained[cleaned_wid]
+                worktree_path = handle.workspace_path.resolve()
+        record = self.store.get_hermes_worker(cleaned_wid)
+        if record is None:
+            raise WorkerGuardrailError(f"Worker '{cleaned_wid}' was not found.")
+        if record.thread_id != thread_id:
+            raise WorkerGuardrailError(
+                f"Worker '{cleaned_wid}' does not belong to thread '{thread_id}'."
+            )
+        if worktree_path is None:
+            if not record.worktree_path:
+                raise WorkerGuardrailError(
+                    f"Worker '{cleaned_wid}' does not have an isolated worktree."
+                )
+            worktree_path = Path(record.worktree_path).resolve()
+
+        sandbox_root = self._sandbox_root().resolve()
+        if worktree_path != self.workspace_root and not worktree_path.is_relative_to(sandbox_root):
+            raise WorkerGuardrailError(
+                f"Worker worktree '{worktree_path}' escapes sandbox root '{sandbox_root}'."
+            )
+        if not worktree_path.is_dir():
+            raise WorkerGuardrailError(
+                f"Worker worktree '{worktree_path}' does not exist."
+            )
+        host_root = self.workspace_root if worktree_path != self.workspace_root else None
+        return worktree_path, host_root
+
+    @staticmethod
+    def _compute_speedup_pct(
+        direction: BenchmarkDirection,
+        baseline: float,
+        current: float | None,
+    ) -> float | None:
+        if current is None or baseline == 0:
+            return None
+        delta = (baseline - current) if direction == "lower_is_better" else (current - baseline)
+        return round(delta / abs(baseline) * 100.0, 4)
+
+    def benchmark_guard_freeze(
+        self,
+        thread_id: str,
+        *,
+        frozen_paths: Sequence[str],
+        command: str | Sequence[str],
+        metric_regex: str,
+        direction: BenchmarkDirection = "lower_is_better",
+        equivalence_cmd: str | Sequence[str] | None = None,
+        worker_id: str | None = None,
+        timeout_s: int = 60,
+        require_fs_isolation: bool = True,
+    ) -> dict[str, Any]:
+        """Freeze benchmark harness paths (SHA-256), create git checkpoint, and run baseline."""
+        if direction not in ("lower_is_better", "higher_is_better"):
+            raise ValueError(
+                f"direction must be 'lower_is_better' or 'higher_is_better', got {direction!r}"
+            )
+        cleaned_paths = [str(p).strip() for p in frozen_paths if str(p).strip()]
+        if not cleaned_paths:
+            raise ValueError("frozen_paths must be a non-empty list of repo-relative paths.")
+        clamped_timeout = max(1, min(int(timeout_s), 600))
+        target_ws, host_root = self._resolve_benchmark_guard_workspace(
+            thread_id, worker_id=worker_id
+        )
+        run_id = self._ensure_backing_run(thread_id)
+        session = BenchmarkGuardSession(
+            require_fs_isolation=require_fs_isolation,
+            timeout_s=clamped_timeout,
+        )
+        try:
+            receipt = session.freeze_baseline(
+                target_ws,
+                frozen_paths=cleaned_paths,
+                command=command,
+                direction=direction,
+                metric_regex=metric_regex,
+                host_root=host_root,
+                equivalence_cmd=equivalence_cmd,
+            )
+        except (BenchmarkGuardError, ValueError, OSError) as exc:
+            raise WorkerGuardrailError(f"benchmark_guard_freeze failed: {exc}") from exc
+
+        guard_id = new_id("bguard")
+        entry = _ThreadBenchmarkGuard(
+            guard_id=guard_id,
+            thread_id=thread_id,
+            workspace=target_ws,
+            direction=direction,
+            session=session,
+            worker_id=worker_id.strip() if worker_id and worker_id.strip() else None,
+        )
+        with self._lock:
+            self._benchmark_guards[guard_id] = entry
+            self._thread_latest_guard_id[thread_id] = guard_id
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "guard_id": guard_id,
+            "run_id": run_id,
+            "worker_id": entry.worker_id,
+            **receipt.model_dump(mode="json"),
+        }
+        self._emit_event(
+            run_id,
+            event_type="benchmark_guard.frozen",
+            actor="hermes_orchestrator",
+            payload={
+                "thread_id": thread_id,
+                "guard_id": guard_id,
+                "worker_id": entry.worker_id,
+                "workspace": receipt.workspace,
+                "baseline_commit": receipt.baseline_commit,
+                "baseline_metric": receipt.baseline_metric,
+                "direction": receipt.direction,
+                "isolation_level": receipt.isolation_level,
+                "frozen_paths": sorted(receipt.frozen_hashes.keys()),
+            },
+        )
+        return payload
+
+    def benchmark_guard_evaluate(
+        self,
+        thread_id: str,
+        *,
+        guard_id: str | None = None,
+        equivalence_cmd: str | Sequence[str] | None = None,
+        hypothesis: str = "",
+    ) -> dict[str, Any]:
+        """Run tamper check, equivalence tests, and benchmark; deterministically keep/revert."""
+        with self._lock:
+            resolved_id = (
+                guard_id.strip()
+                if guard_id and guard_id.strip()
+                else self._thread_latest_guard_id.get(thread_id)
+            )
+            entry = self._benchmark_guards.get(resolved_id) if resolved_id else None
+        if entry is None:
+            raise WorkerGuardrailError(
+                "No frozen benchmark guard session found for this thread. "
+                "Call benchmark_guard_freeze first."
+            )
+        if entry.thread_id != thread_id:
+            raise WorkerGuardrailError(
+                f"Benchmark guard '{entry.guard_id}' does not belong to thread '{thread_id}'."
+            )
+        run_id = self._ensure_backing_run(thread_id)
+        try:
+            receipt = entry.session.evaluate_and_decide(
+                equivalence_cmd=equivalence_cmd,
+                hypothesis=hypothesis,
+            )
+        except (BenchmarkGuardError, ValueError, OSError) as exc:
+            raise WorkerGuardrailError(f"benchmark_guard_evaluate failed: {exc}") from exc
+
+        speedup_pct = self._compute_speedup_pct(
+            entry.direction,
+            receipt.baseline,
+            receipt.current,
+        )
+        cleaned_hyp = hypothesis.strip()
+        payload: dict[str, Any] = {
+            "ok": receipt.decision != "tamper_rejected",
+            "guard_id": entry.guard_id,
+            "run_id": run_id,
+            "worker_id": entry.worker_id,
+            "direction": entry.direction,
+            "hypothesis": cleaned_hyp,
+            "speedup_pct": speedup_pct,
+            **receipt.model_dump(mode="json"),
+        }
+        self._emit_event(
+            run_id,
+            event_type="benchmark_guard.evaluated",
+            actor="hermes_orchestrator",
+            payload={
+                "thread_id": thread_id,
+                "guard_id": entry.guard_id,
+                "worker_id": entry.worker_id,
+                "direction": entry.direction,
+                "hypothesis": cleaned_hyp,
+                "decision": receipt.decision,
+                "round_index": receipt.round_index,
+                "baseline": receipt.baseline,
+                "best": receipt.best,
+                "current": receipt.current,
+                "delta_pct": receipt.delta_pct,
+                "speedup_pct": speedup_pct,
+                "checkpoint_commit": receipt.checkpoint_commit,
+                "tampered_paths": list(receipt.tampered_paths),
+                "equivalence_passed": receipt.equivalence_passed,
+                "reason": receipt.reason,
+            },
+        )
+        return payload
 
     def budget_summary(self, thread_id: str) -> dict[str, Any] | None:
         with self._lock:

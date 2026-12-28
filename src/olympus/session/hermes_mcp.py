@@ -192,6 +192,50 @@ class HermesMcpBridge(LocalMcpBridge):
         return output, is_err
 
 
+BENCHMARK_GUARD_MCP_TOOLS: frozenset[str] = frozenset(
+    {"benchmark_guard_freeze", "benchmark_guard_evaluate"}
+)
+
+
+def extract_benchmark_guard_telemetry(
+    tool_name: str,
+    output: str,
+) -> dict[str, Any] | None:
+    """Extract structured ``benchmark_guard`` metrics from a tool JSON receipt."""
+    if tool_name not in BENCHMARK_GUARD_MCP_TOOLS:
+        return None
+    stripped = output.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    keys = (
+        "guard_id",
+        "decision",
+        "round_index",
+        "direction",
+        "baseline",
+        "baseline_metric",
+        "baseline_commit",
+        "best",
+        "current",
+        "delta_pct",
+        "speedup_pct",
+        "checkpoint_commit",
+        "tampered_paths",
+        "equivalence_passed",
+        "isolation_level",
+        "hypothesis",
+        "reason",
+    )
+    telemetry = {k: parsed[k] for k in keys if k in parsed}
+    return telemetry or None
+
+
 def run_hermes_stdio_mcp_proxy() -> int:
     """Line-delimited JSON-RPC stdio proxy forwarding to ``OLYMPUS_HERMES_MCP_URL``."""
     return run_stdio_mcp_proxy(
@@ -203,9 +247,11 @@ def run_hermes_stdio_mcp_proxy() -> int:
 
 
 __all__ = [
+    "BENCHMARK_GUARD_MCP_TOOLS",
     "HermesMcpBridge",
     "HermesToolCallCallback",
     "HermesToolkitLike",
+    "extract_benchmark_guard_telemetry",
     "run_hermes_stdio_mcp_proxy",
 ]
 

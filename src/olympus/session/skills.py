@@ -22,6 +22,7 @@ _DEFAULT_MAX_ENTRIES = 20
 _DEFAULT_MAX_INDEX_CHARS = 2_500
 _DEFAULT_SUMMARY_CHARS = 160
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+BUILTIN_PSTACK_SKILLS_DIR: Path = Path(__file__).resolve().parent.parent / "skills" / "pstack"
 
 
 def _is_contained(candidate: Path, allowed_root: Path) -> bool:
@@ -220,6 +221,56 @@ def discover_project_skills(
     return entries
 
 
+def discover_builtin_pstack_skills(
+    *,
+    skills_dir: Path | None = None,
+    max_scan_bytes: int = _DEFAULT_MAX_SCAN_BYTES,
+) -> list[ProjectSkillEntry]:
+    """Discover built-in Olympus ``pstack/*.md`` cognitive playbook skills (read-only)."""
+    root = (skills_dir or BUILTIN_PSTACK_SKILLS_DIR).resolve()
+    if not root.is_dir():
+        return []
+    entries: list[ProjectSkillEntry] = []
+    for path in sorted(root.glob("*.md")):
+        if not _is_contained(path, root):
+            continue
+        display = f"pstack/{path.stem}"
+        entry = _build_entry(
+            path,
+            display_path=display,
+            source="olympus",
+            max_scan_bytes=max_scan_bytes,
+        )
+        if entry is None:
+            continue
+        entries.append(entry.model_copy(update={"name": display}))
+    return entries
+
+
+def format_builtin_pstack_skills_index(
+    entries: Sequence[ProjectSkillEntry],
+    *,
+    max_chars: int = _DEFAULT_MAX_INDEX_CHARS,
+) -> str:
+    """Format built-in ``pstack/*.md`` playbooks as a compact L0 index for Rail->Fence mode."""
+    if not entries:
+        return ""
+    lines: list[str] = [
+        "Built-in Olympus Rail->Fence playbooks (pass any `pstack/<name>` ref in "
+        "`spawn_worker.skill_refs` and pair with deterministic physical primitives):"
+    ]
+    used = len(lines[0])
+    for entry in entries:
+        summary_part = f" — {entry.summary}" if entry.summary else ""
+        line = f"- `{entry.display_path}`{summary_part}"
+        if used + len(line) + 1 > max_chars:
+            lines.append("- ...(additional built-in playbooks truncated)")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines)
+
+
 def format_project_skills_index(
     entries: Sequence[ProjectSkillEntry],
     *,
@@ -273,6 +324,7 @@ def load_skill_ref_contents(
 
     root = workspace_root.resolve() if workspace_root is not None else None
     nyx_root = nyx_skills_dir.resolve() if nyx_skills_dir is not None else None
+    builtin_pstack_root = BUILTIN_PSTACK_SKILLS_DIR.resolve()
 
     loaded: list[tuple[str, str]] = []
     seen_resolved: set[Path] = set()
@@ -291,6 +343,13 @@ def load_skill_ref_contents(
             target_path = Path(matched.abs_path)
             display = matched.display_path
             allowed_root = nyx_root if matched.source == "nyx" else root
+        elif ref.startswith("pstack/") and builtin_pstack_root.is_dir():
+            rel_name = ref.removeprefix("pstack/").strip()
+            if rel_name and "/" not in rel_name and "\\" not in rel_name and ".." not in rel_name:
+                fname = rel_name if rel_name.endswith(".md") else f"{rel_name}.md"
+                target_path = builtin_pstack_root / fname
+                allowed_root = builtin_pstack_root
+                display = f"pstack/{Path(fname).stem}"
         elif ref.startswith("nyx-skill:") and nyx_root is not None:
             fname = ref.removeprefix("nyx-skill:").strip()
             target_path = nyx_root / fname

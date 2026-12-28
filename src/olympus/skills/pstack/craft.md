@@ -7,6 +7,6 @@
 
 ## Deterministic Physical Primitives
 - **`spawn_worker`**: Run isolated implementation and targeted test execution inside a git worktree bounded by `write_scope` and `DiffGate`.
-- **`benchmark_guard`** *(when optimizing measurable performance)*: Freeze benchmark paths with SHA-256 anti-tamper protection and enforce deterministic `keep` / `revert` checkpoints.
+- **`benchmark_guard_freeze` / `benchmark_guard_evaluate`** *(when optimizing measurable performance)*: Freeze benchmark paths with SHA-256 anti-tamper protection and enforce deterministic `keep` / `revert` / `tamper_rejected` checkpoints.
 - **`blind_review`**: Trigger cold-start, zero-history adversarial interrogation and code-quality audit on the candidate diff (including test-diff scrutiny against the frozen `GoalSpec`).
 - **`independent_verify`**: Verify the final deliverable against real runnable surfaces (tests, CLI, API, or browser QA) with verbatim exit codes and evidence; stop after 2 failed heavy verify rounds and escalate to Zeus.

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
@@ -44,10 +45,17 @@ from olympus.session.mcp_bridge import (
 from olympus.session.mcp_bridge import (
     run_stdio_mcp_proxy as _run_generic_stdio_mcp_proxy,
 )
+from olympus.session.stall_guard import (
+    DEFAULT_SAFETY_MAX_STEPS,
+    StallDecision,
+    StallToolEvent,
+    _LoopStallGuard,
+)
 
 REQUEST_USER_CONFIRMATION_TOOL = "request_user_confirmation"
 
 ZeusToolkitLike = ToolkitLike
+ZeusToolEventCallback = Callable[[str, dict[str, Any], str, bool], None]
 
 
 @dataclass
@@ -240,7 +248,11 @@ class ZeusMcpBridge(LocalMcpBridge):
         default_cwd: Path | None = None,
         broker: HostApprovalBroker | None = None,
         approval_timeout_seconds: int = DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS,
+        max_tool_calls: int = DEFAULT_SAFETY_MAX_STEPS,
+        stall_guard: _LoopStallGuard | None = None,
         on_tool_call: Callable[[str, dict[str, Any], str], None] | None = None,
+        on_tool_event: ZeusToolEventCallback | None = None,
+        on_stall_halt: Callable[[StallDecision], None] | None = None,
     ) -> None:
         super().__init__(
             server_name="olympus-zeus",
@@ -258,8 +270,17 @@ class ZeusMcpBridge(LocalMcpBridge):
         self._approval_timeout_seconds = max(
             5, min(int(approval_timeout_seconds), DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS)
         )
+        self._max_tool_calls = max(1, int(max_tool_calls))
+        self._stall_guard = stall_guard or _LoopStallGuard()
         self._on_tool_call = on_tool_call
+        self._on_tool_event = on_tool_event
+        self._on_stall_halt = on_stall_halt
         self._lock = threading.Lock()
+        self._exec_lock = threading.RLock()
+        self._tool_calls_executed = 0
+        self._confirmation_calls_approved = 0
+        self._stall_halt: StallDecision | None = None
+        self._circuit_breaker_tripped = False
         self._approved_hashes: set[str] = set()
         self._pending_confirm_actions: dict[
             str, tuple[str, dict[str, Any], str, HostExecVerdict]
@@ -272,6 +293,26 @@ class ZeusMcpBridge(LocalMcpBridge):
         self._zeus_tool_names: frozenset[str] = frozenset(
             spec.name for spec in toolkit.tool_specs()
         )
+
+    @property
+    def tool_calls_executed(self) -> int:
+        with self._exec_lock:
+            return self._tool_calls_executed
+
+    @property
+    def confirmation_calls_approved(self) -> int:
+        with self._exec_lock:
+            return self._confirmation_calls_approved
+
+    @property
+    def stall_halt(self) -> StallDecision | None:
+        with self._exec_lock:
+            return self._stall_halt
+
+    @property
+    def circuit_breaker_tripped(self) -> bool:
+        with self._exec_lock:
+            return self._circuit_breaker_tripped
 
     def close(self) -> None:
         with self._lock:
@@ -338,25 +379,140 @@ class ZeusMcpBridge(LocalMcpBridge):
 
     # ---- MCP tool execution -------------------------------------------------
 
+    def _emit_callbacks(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        output: str,
+        ok: bool,
+    ) -> None:
+        if self._on_tool_call is not None:
+            with suppress(Exception):
+                self._on_tool_call(tool_name, arguments, output)
+        if self._on_tool_event is not None:
+            with suppress(Exception):
+                self._on_tool_event(tool_name, arguments, output, ok)
+
+    def _check_budget_and_halt_locked(self) -> tuple[str, bool] | None:
+        if self._stall_halt is not None:
+            return (
+                "[STALL GUARD HALT] Tool execution is halted for this turn "
+                f"({self._stall_halt.reason or 'stalled'}). Stop calling tools and "
+                "immediately return your concise summary of verified progress and blockers."
+            ), True
+        if self._tool_calls_executed >= self._max_tool_calls:
+            self._circuit_breaker_tripped = True
+            return (
+                f"[SAFETY CIRCUIT BREAKER] Reached maximum tool call budget "
+                f"({self._max_tool_calls}). Stop calling tools and immediately "
+                "synthesize your final summary from the evidence already collected."
+            ), True
+        return None
+
+    def _record_stall_step_locked(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        output: str,
+        ok: bool | None,
+    ) -> tuple[str, StallDecision | None]:
+        self._tool_calls_executed += 1
+        decision = self._stall_guard.record_step(
+            [
+                StallToolEvent(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    output=output,
+                    ok=ok,
+                )
+            ]
+        )
+        halt_to_notify: StallDecision | None = None
+        if decision.action == "pivot" and decision.prompt_message:
+            output = f"{output}\n\n[STALL GUARD PIVOT]\n{decision.prompt_message}"
+        elif decision.action == "halt":
+            self._stall_halt = decision
+            halt_to_notify = decision
+            if decision.prompt_message:
+                output = f"{output}\n\n[STALL GUARD HALT]\n{decision.prompt_message}"
+        return output, halt_to_notify
+
     def _execute_mcp_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+        with self._exec_lock:
+            blocked = self._check_budget_and_halt_locked()
+        if blocked is not None:
+            output, is_err = blocked
+            self._emit_callbacks(tool_name, arguments, output, not is_err)
+            return output, is_err
+
         if tool_name == REQUEST_USER_CONFIRMATION_TOOL:
+            # Never hold _exec_lock while blocking on broker.wait(...), so turn
+            # cancellation and concurrent /policy/check requests stay responsive.
             result = self._exec_request_user_confirmation(arguments)
-            text = json.dumps(result, ensure_ascii=False)
-            if self._on_tool_call is not None:
-                self._on_tool_call(tool_name, arguments, text)
-            return text, not bool(result.get("ok", True))
+            text = redact_secrets(json.dumps(result, ensure_ascii=False))
+            is_err = not bool(result.get("ok", True))
+            with self._exec_lock:
+                if bool(result.get("approved")):
+                    self._confirmation_calls_approved += 1
+                text, halt_to_notify = self._record_stall_step_locked(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    output=text,
+                    ok=not is_err,
+                )
+            self._emit_callbacks(tool_name, arguments, text, not is_err)
+            if halt_to_notify is not None and self._on_stall_halt is not None:
+                with suppress(Exception):
+                    self._on_stall_halt(halt_to_notify)
+            return text, is_err
 
-        if tool_name in self._zeus_tool_names:
-            output = self._toolkit.execute(tool_name, arguments)
-            redacted = redact_secrets(output)
-            if self._on_tool_call is not None:
-                self._on_tool_call(tool_name, arguments, redacted)
-            return redacted, _infer_tool_output_error(redacted)
+        if tool_name not in self._zeus_tool_names:
+            unknown_msg = json.dumps(
+                {"ok": False, "error": f"Unknown Zeus MCP tool '{tool_name}'."},
+                ensure_ascii=False,
+            )
+            self._emit_callbacks(tool_name, arguments, unknown_msg, False)
+            return unknown_msg, True
 
-        return json.dumps(
-            {"ok": False, "error": f"Unknown Zeus MCP tool '{tool_name}'."},
-            ensure_ascii=False,
-        ), True
+        halt_to_notify = None
+        with self._exec_lock:
+            blocked = self._check_budget_and_halt_locked()
+            if blocked is not None:
+                output, is_err = blocked
+            else:
+                raw_trace = getattr(self._toolkit, "tool_trace", None)
+                trace_len_before = len(raw_trace) if isinstance(raw_trace, list) else -1
+                try:
+                    raw_output = self._toolkit.execute(tool_name, arguments)
+                except Exception as exc:  # noqa: BLE001 - surface error cleanly over MCP
+                    raw_output = json.dumps(
+                        {"ok": False, "error": f"{tool_name} failed: {exc}"},
+                        ensure_ascii=False,
+                    )
+                    tool_ok: bool | None = False
+                else:
+                    if isinstance(raw_trace, list) and len(raw_trace) > trace_len_before >= 0:
+                        tool_ok = bool(raw_trace[-1].get("ok"))
+                    else:
+                        tool_ok = not (
+                            raw_output.startswith("Error:")
+                            or _infer_tool_output_error(raw_output)
+                        )
+                output = redact_secrets(raw_output)
+                is_err = tool_ok is False or _infer_tool_output_error(output)
+                output, halt_to_notify = self._record_stall_step_locked(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    output=output,
+                    ok=tool_ok,
+                )
+
+        self._emit_callbacks(tool_name, arguments, output, not is_err)
+        if halt_to_notify is not None and self._on_stall_halt is not None:
+            with suppress(Exception):
+                self._on_stall_halt(halt_to_notify)
+        return output, is_err
 
     def _exec_request_user_confirmation(self, args: dict[str, Any]) -> dict[str, Any]:
         action_summary = str(args.get("action_summary") or "").strip()
@@ -556,6 +712,7 @@ __all__ = [
     "PendingHostApproval",
     "REQUEST_USER_CONFIRMATION_TOOL",
     "ZeusMcpBridge",
+    "ZeusToolEventCallback",
     "ZeusToolkitLike",
     "get_host_approval_broker",
     "run_stdio_mcp_proxy",

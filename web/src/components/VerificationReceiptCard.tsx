@@ -1,23 +1,32 @@
 /*
- * L0 Delivery Verification Receipt Card for Zeus main screen (Trust-2).
+ * L0 Delivery Verification Receipt Card for Zeus main screen (Trust-2 / Wave 1B).
  * Connects directly to Trust-1 `VerificationReceiptView` with strict zero
- * false-green verdict lighting, quantitative counts, first-screen exposure
- * of blocking / unverified reasons, and a high-scent CTA into the L1 modal.
+ * false-green verdict lighting, first-screen per-criterion checklist (default 6
+ * rows + inline expand-all toggle), quantitative counts, red/yellow highlights,
+ * and a high-scent CTA into the L1 evidence modal.
  */
+import { useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  HelpCircle,
   ShieldAlert,
   XCircle,
 } from "lucide-react";
 
-import type { VerificationReceiptView } from "../api/zeusClient";
+import type {
+  VerificationCriterionSummary,
+  VerificationReceiptView,
+} from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
 import {
   computeReceiptMetrics,
   extractFirstScreenHighlights,
+  extractReceiptCriteria,
   formatEvidenceBundleButtonLabel,
   resolveVerdictPresentation,
 } from "../lib/verificationTrustFlow";
@@ -30,6 +39,8 @@ export interface VerificationReceiptCardProps {
   className?: string;
 }
 
+const DEFAULT_VISIBLE_CRITERIA = 6;
+
 function riskTierLabel(
   tier: VerificationReceiptView["risk_tier"],
   t: (k: string) => string,
@@ -39,16 +50,46 @@ function riskTierLabel(
   return t("标准验货");
 }
 
+function criterionStatusFallback(
+  item: VerificationCriterionSummary,
+  t: (k: string, p?: Record<string, string | number>) => string,
+): string {
+  if (item.observed && item.observed.trim()) return item.observed.trim();
+  if (item.status === "passed") return t("已实测通过");
+  if (item.status === "failed") return t("实测未通过");
+  if (item.external_dep_name) {
+    return t("未验证（缺失 {dep}）", { dep: item.external_dep_name });
+  }
+  return item.status === "skipped" ? t("已跳过") : t("未验证");
+}
+
+function criterionSourceTag(
+  source: VerificationCriterionSummary["source"],
+  t: (k: string) => string,
+): string | null {
+  if (source === "holdout") return t("保底");
+  if (source === "exploratory") return t("巡检");
+  return null;
+}
+
 export function VerificationReceiptCard({
   receipt,
   onOpenEvidenceBundle,
   className,
 }: VerificationReceiptCardProps) {
   const t = useT();
+  const [criteriaExpanded, setCriteriaExpanded] = useState(false);
+
   const verdict = resolveVerdictPresentation(receipt, t);
   const metrics = computeReceiptMetrics(receipt);
   const highlights = extractFirstScreenHighlights(receipt, t);
+  const criteria = extractReceiptCriteria(receipt);
   const ctaLabel = formatEvidenceBundleButtonLabel(receipt, t);
+
+  const visibleCriteria = criteriaExpanded
+    ? criteria
+    : criteria.slice(0, DEFAULT_VISIBLE_CRITERIA);
+  const hasMoreCriteria = criteria.length > DEFAULT_VISIBLE_CRITERIA;
 
   const cardToneClass =
     verdict.tone === "success"
@@ -88,7 +129,12 @@ export function VerificationReceiptCard({
       aria-label={t("L0 交货验货卡：{badge}", { badge: verdict.badgeText })}
     >
       {/* Traffic-light decision header */}
-      <div className={cn("flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5", accentBarClass)}>
+      <div
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5",
+          accentBarClass,
+        )}
+      >
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <UiBadge
             variant={verdict.tone}
@@ -240,6 +286,122 @@ export function VerificationReceiptCard({
           </div>
         )}
 
+        {/* First-screen per-criterion checklist (zero-click trust visibility) */}
+        {criteria.length > 0 && (
+          <div
+            className="zeus-receipt-criterion-list overflow-hidden rounded-lg border border-border/75 bg-background/55"
+            data-testid="receipt-criterion-checklist"
+            data-total-criteria={criteria.length}
+            data-expanded={criteriaExpanded ? "true" : "false"}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-2.5 py-1.5">
+              <span className="text-2xs font-medium text-foreground">
+                {t("逐条验收清单")}
+              </span>
+              <span className="font-mono text-3xs tabular-nums text-muted-foreground">
+                {criteriaExpanded
+                  ? t("共 {total} 条", { total: criteria.length })
+                  : hasMoreCriteria
+                    ? t("显示 {shown}/{total} 条", {
+                        shown: visibleCriteria.length,
+                        total: criteria.length,
+                      })
+                    : t("共 {total} 条", { total: criteria.length })}
+              </span>
+            </div>
+            <ul className="m-0 divide-y divide-border/50 list-none p-0">
+              {visibleCriteria.map((item) => {
+                const isPassed = item.status === "passed";
+                const isFailed = item.status === "failed";
+                const StatusIcon = isPassed
+                  ? CheckCircle2
+                  : isFailed
+                    ? XCircle
+                    : HelpCircle;
+                const iconClass = isPassed
+                  ? "text-success"
+                  : isFailed
+                    ? "text-error"
+                    : "text-warning";
+                const statusGlyph = isPassed ? "✓" : isFailed ? "✗" : "?";
+                const sourceTag = criterionSourceTag(item.source, t);
+                const statusText = criterionStatusFallback(item, t);
+
+                return (
+                  <li
+                    key={`${item.source}:${item.id}`}
+                    className="zeus-receipt-criterion-row flex items-center gap-2 px-2.5 py-1.5 text-xs transition-colors hover:bg-muted/25"
+                    data-criterion-id={item.id}
+                    data-criterion-status={item.status}
+                    data-criterion-source={item.source}
+                  >
+                    <StatusIcon
+                      className={cn("size-3.5 shrink-0", iconClass)}
+                      aria-hidden="true"
+                    />
+                    <span className="sr-only">{statusGlyph}</span>
+                    <code className="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 font-mono text-3xs font-medium tabular-nums text-foreground/90">
+                      {item.id}
+                    </code>
+                    <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                      {item.title}
+                    </span>
+                    {sourceTag && (
+                      <UiBadge
+                        variant="outline"
+                        size="sm"
+                        className="shrink-0 text-3xs"
+                      >
+                        {sourceTag}
+                      </UiBadge>
+                    )}
+                    <span
+                      className={cn(
+                        "hidden max-w-[14rem] shrink-0 truncate text-3xs sm:inline",
+                        isFailed
+                          ? "text-error-foreground"
+                          : !isPassed
+                            ? "text-warning-foreground"
+                            : "text-muted-foreground",
+                      )}
+                      title={statusText}
+                    >
+                      {statusText}
+                    </span>
+                    {(item.evidence_count ?? 0) > 0 && (
+                      <span className="shrink-0 rounded-full border border-border/70 bg-card/80 px-1.5 py-0.2 font-mono text-3xs tabular-nums text-muted-foreground">
+                        {t("{n} 证", { n: item.evidence_count ?? 0 })}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+            {hasMoreCriteria && (
+              <div className="border-t border-border/60 bg-muted/20 px-2.5 py-1">
+                <button
+                  type="button"
+                  className="zeus-receipt-criteria-toggle inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-1 text-2xs font-medium text-primary transition-transform duration-150 hover:bg-accent/50 active:scale-[0.99]"
+                  aria-expanded={criteriaExpanded}
+                  onClick={() => setCriteriaExpanded((prev) => !prev)}
+                >
+                  {criteriaExpanded ? (
+                    <>
+                      <span>{t("收起至前 {n} 条", { n: DEFAULT_VISIBLE_CRITERIA })}</span>
+                      <ChevronUp className="size-3.5 shrink-0" aria-hidden="true" />
+                    </>
+                  ) : (
+                    <>
+                      <span>{t("展开全部 {total} 条", { total: criteria.length })}</span>
+                      <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Concise human summary when clean pass */}
         {highlights.length === 0 && receipt.summary && (
           <p className="m-0 text-xs leading-relaxed text-muted-foreground">
@@ -261,7 +423,7 @@ export function VerificationReceiptCard({
             type="button"
             variant={verdict.tone === "error" ? "destructive-outline" : "outline"}
             size="sm"
-            className="zeus-open-evidence-bundle-btn"
+            className="zeus-open-evidence-bundle-btn active:scale-[0.98]"
             onClick={() => onOpenEvidenceBundle(receipt)}
           >
             <span>{ctaLabel}</span>

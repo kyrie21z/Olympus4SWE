@@ -79,6 +79,7 @@ export type UpdateNyxProjectRequest = Schemas["UpdateNyxProjectRequest"];
 export type UpsertNyxLessonRequest = Schemas["UpsertNyxLessonRequest"];
 
 export type VerificationArtifactItem = Schemas["VerificationArtifactItem"];
+export type VerificationCriterionSummary = Schemas["VerificationCriterionSummary"];
 export type VerificationFindingSummary = Schemas["VerificationFindingSummary"];
 export type VerificationReceiptItemSummary = Schemas["VerificationReceiptItemSummary"];
 export type VerificationReceiptView = Schemas["VerificationReceiptView"];
@@ -502,11 +503,12 @@ export async function listNyxOverrides(): Promise<NyxOverridesResponse> {
 
 export async function listProjectVerificationReceipts(
   projectSlug: string,
-  options?: { runId?: string | null; limit?: number },
+  options?: { runId?: string | null; limit?: number; deduplicate?: boolean },
 ): Promise<VerificationReceiptsResponse> {
   const params = new URLSearchParams();
   if (options?.limit != null) params.set("limit", String(options.limit));
   if (options?.runId && options.runId.trim()) params.set("run_id", options.runId.trim());
+  if (options?.deduplicate) params.set("deduplicate", "true");
   const qs = params.toString();
   const base = `/api/projects/${encodeURIComponent(projectSlug)}/verification-receipts`;
   const res = await fetch(qs ? `${base}?${qs}` : base, { cache: "no-store" });

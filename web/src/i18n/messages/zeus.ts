@@ -756,6 +756,21 @@ export const EN: Record<string, string> = {
     "Click \"View orchestration ↗\" to inspect the blocking cause.",
   "已收起更早轮次的 {count} 个历史单元，可点击「查看编排详情 ↗」查阅全史":
     "Collapsed {count} earlier-round historical units — open \"View orchestration ↗\" for full history",
+  "逐条验收清单": "Per-Criterion Checklist",
+  "共 {total} 条": "{total} total",
+  "显示 {shown}/{total} 条": "Showing {shown}/{total}",
+  "展开全部 {total} 条": "Show all {total} criteria",
+  "收起至前 {n} 条": "Collapse to top {n}",
+  "已实测通过": "Verified passed",
+  "实测未通过": "Failed live check",
+  "未验证（缺失 {dep}）": "Unverified (missing {dep})",
+  "已跳过": "Skipped",
+  "保底": "Holdout",
+  "巡检": "Explore",
+  "{n} 证": "{n} ev.",
+  "验货未通过": "Verification Failed",
+  "独立验货发现阻塞项或未验证项，需人工介入":
+    "Independent verification found blocking or unverified items requiring human review",
 };
 
 export const ZH: Record<string, string> = {};

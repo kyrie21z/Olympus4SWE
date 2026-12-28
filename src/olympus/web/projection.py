@@ -1074,6 +1074,23 @@ def _build_stage_pipeline(
         exec_state = "pending"
         verify_state = "pending"
 
+    raw_node_statuses = (
+        workflow_view.get("node_statuses") if isinstance(workflow_view, dict) else None
+    )
+    node_statuses: dict[str, Any] = (
+        raw_node_statuses if isinstance(raw_node_statuses, dict) else {}
+    )
+    if (
+        exec_state == "pending"
+        and str(node_statuses.get("execute") or "").strip().lower() in _ACTIVE_NODE_STATUSES
+    ):
+        exec_state = "active"
+    if (
+        verify_state == "pending"
+        and str(node_statuses.get("verify") or "").strip().lower() in _ACTIVE_NODE_STATUSES
+    ):
+        verify_state = "active"
+
     return [
         {"id": "align", "label": "要求", "status": align_state},
         {"id": "design", "label": "设计", "status": design_state},
@@ -3434,8 +3451,31 @@ def build_run_projection(
             triage_payload = dict(event.payload)
 
     hermes_workers = _build_hermes_workers(store, run_id, workflow_name=workflow_name)
+    stage_pipeline = _build_stage_pipeline(
+        snap,
+        spec_approved,
+        plan_approved,
+        design_approved,
+        stop_after=workflow_view.get("stop_after"),
+        workflow_view=workflow_view,
+    )
+    effective_status = _derive_effective_run_status(
+        snap["status"],
+        workflow_view=workflow_view,
+        stage_pipeline=stage_pipeline,
+        hermes_workers=hermes_workers,
+        post_dag=post_dag,
+    )
+    effective_snap = (
+        snap if effective_status == snap["status"] else {**snap, "status": effective_status}
+    )
+    board_state = classify_run_board(
+        effective_snap,
+        events,
+        workflow_view=workflow_view,
+    )
     recent_progress, key_outputs = _build_run_progress(
-        snap, events, dag_nodes, run_dir, hermes_workers=hermes_workers
+        effective_snap, events, dag_nodes, run_dir, hermes_workers=hermes_workers
     )
     return {
         "run_id": snap["run_id"],
@@ -3443,7 +3483,8 @@ def build_run_projection(
         "raw_input": raw_input,
         "workspace_root": snap.get("workspace_root") or str(Path(workspace_root).resolve()),
         "mode": snap["mode"].value,
-        "status": snap["status"].value,
+        "status": effective_status.value,
+        "status_badge": board_state.status_badge,
         "state_revision": snap["state_revision"],
         "created_at": snap["created_at"],
         "updated_at": snap["updated_at"],
@@ -3456,14 +3497,7 @@ def build_run_projection(
         "spec_approved": spec_approved,
         "design_approved": design_approved,
         "plan_approved": plan_approved,
-        "stage_pipeline": _build_stage_pipeline(
-            snap,
-            spec_approved,
-            plan_approved,
-            design_approved,
-            stop_after=workflow_view.get("stop_after"),
-            workflow_view=workflow_view,
-        ),
+        "stage_pipeline": stage_pipeline,
         "budget": {
             "calls_used": ledger.llm_calls_used,
             "calls_reserved": ledger.llm_calls_reserved,
@@ -3523,6 +3557,68 @@ def build_run_projection(
         "latest_event_seq": events[-1].event_seq if events else 0,
     }
 
+_ACTIVE_NODE_STATUSES: frozenset[str] = frozenset({"running", "active", "in_progress"})
+_ACTIVE_WORKER_STATUSES: frozenset[str] = frozenset({"running", "spawning", "queued", "pending"})
+_ACTIVE_POST_DAG_STATUSES: frozenset[str] = frozenset({"running", "verifying", "repairing"})
+
+
+def _derive_effective_run_status(
+    raw_status: RunStatus | str,
+    *,
+    workflow_view: Mapping[str, Any] | None = None,
+    stage_pipeline: Sequence[Mapping[str, Any]] = (),
+    hermes_workers: Sequence[Mapping[str, Any]] = (),
+    post_dag: Mapping[str, Any] | None = None,
+) -> RunStatus:
+    """Promote stale ``created`` status when live workflow/worker execution is active.
+
+    Ensures Run Detail top badges, Runs List summaries, and Stage 04 indicators share
+    one deterministic status contract even if a workflow engine started a node before
+    persisting a ``runs.status`` transition.
+    """
+    status = raw_status if isinstance(raw_status, RunStatus) else RunStatus(str(raw_status))
+    if status != RunStatus.CREATED:
+        return status
+
+    for stage in stage_pipeline:
+        if str(stage.get("status") or "").strip().lower() == "active":
+            stage_id = str(stage.get("id") or "").strip().lower()
+            if stage_id == "align":
+                return RunStatus.ALIGNING
+            if stage_id == "design":
+                return RunStatus.DESIGNING
+            if stage_id == "plan":
+                return RunStatus.PLANNING
+            return RunStatus.RUNNING
+
+    node_statuses = (workflow_view or {}).get("node_statuses")
+    if isinstance(node_statuses, Mapping):
+        for node_id, node_status in node_statuses.items():
+            if str(node_status or "").strip().lower() in _ACTIVE_NODE_STATUSES:
+                nid = str(node_id).strip().lower()
+                if nid in {"intake", "align", "critic", "deliberate"}:
+                    return RunStatus.ALIGNING
+                if nid in {"design", "validate_design", "deliberate_design"}:
+                    return RunStatus.DESIGNING
+                if nid in {"plan", "validate_plan"}:
+                    return RunStatus.PLANNING
+                return RunStatus.RUNNING
+
+    if any(
+        str(worker.get("status") or "").strip().lower() in _ACTIVE_WORKER_STATUSES
+        for worker in hermes_workers
+    ):
+        return RunStatus.RUNNING
+
+    if (
+        isinstance(post_dag, Mapping)
+        and str(post_dag.get("status") or "").strip().lower() in _ACTIVE_POST_DAG_STATUSES
+    ):
+        return RunStatus.RUNNING
+
+    return status
+
+
 def _resolve_workspace_meta(
     store: RunStore,
     snap: Mapping[str, Any],
@@ -3561,15 +3657,34 @@ def build_run_summary(
     snap = store.get_run(run_id, include_approval_baselines=True)
     events = store.list_events(run_id, after_seq=0)
     approved = snap["artifact_approved"]
+    workflow_name = str(snap.get("workflow_name") or "product_blueprint")
     workflow_view = build_workflow_view(
-        str(snap.get("workflow_name") or "product_blueprint"),
+        workflow_name,
         events,
         snap["status"],
         spec_approved=approved[ApprovalTarget.GOAL_SPEC],
         design_approved=approved[ApprovalTarget.DESIGN_SPEC],
         plan_approved=approved[ApprovalTarget.TASK_PLAN],
     )
-    state = classify_run_board(snap, events, workflow_view=workflow_view)
+    stage_pipeline = _build_stage_pipeline(
+        snap,
+        approved[ApprovalTarget.GOAL_SPEC],
+        approved[ApprovalTarget.TASK_PLAN],
+        approved[ApprovalTarget.DESIGN_SPEC],
+        stop_after=workflow_view.get("stop_after"),
+        workflow_view=workflow_view,
+    )
+    hermes_workers = _build_hermes_workers(store, run_id, workflow_name=workflow_name)
+    effective_status = _derive_effective_run_status(
+        snap["status"],
+        workflow_view=workflow_view,
+        stage_pipeline=stage_pipeline,
+        hermes_workers=hermes_workers,
+    )
+    effective_snap = (
+        snap if effective_status == snap["status"] else {**snap, "status": effective_status}
+    )
+    state = classify_run_board(effective_snap, events, workflow_view=workflow_view)
     resolved_ws_id, resolved_ws_name = _resolve_workspace_meta(
         store, snap, workspaces, workspaces_by_root
     )
@@ -3577,7 +3692,7 @@ def build_run_summary(
         "run_id": str(snap["run_id"]),
         "title": str(snap["title"]),
         "mode": snap["mode"].value,
-        "status": snap["status"].value,
+        "status": effective_status.value,
         "state_revision": int(snap["state_revision"]),
         "workflow_name": str(snap.get("workflow_name") or "product_blueprint"),
         "created_at": str(snap["created_at"]),

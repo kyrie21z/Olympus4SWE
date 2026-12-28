@@ -1558,3 +1558,31 @@ def test_projection_redacts_resynthesis_error_and_workflow_last_error(
         assert "hunter299" not in text
         assert "session_abc123456789" not in text
         assert "[REDACTED" in text
+
+
+def test_projection_and_summary_promote_created_when_stage_04_is_running(tmp_path: Path) -> None:
+    """When STAGE 04 (`execute`) starts before `runs.status` transitions, top badge stays synced."""
+    from olympus.web.projection import build_run_summary
+
+    store = RunStore(tmp_path / "stage04_status.db")
+    run_id = store.create_run(
+        run_id="run-stage04-live",
+        title="Stage 04 running while DB row created",
+        workflow_name="full_sdlc_tdd",
+    )
+    store.append_event(
+        run_id=run_id,
+        stage="graph",
+        event_type="graph.node_started",
+        actor="workflow_engine",
+        payload={"node": "execute", "kind": "orchestrate"},
+    )
+
+    proj = build_run_projection(store, tmp_path, run_id)
+    validated = RunProjection.model_validate(proj)
+    assert validated.status == "running"
+    assert validated.status_badge == "running"
+
+    summary = build_run_summary(store, run_id)
+    assert summary["status"] == "running"
+    assert summary["status_badge"] == "running"

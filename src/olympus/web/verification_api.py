@@ -7,8 +7,10 @@ zero database writes, host-path/secret redaction, and strict traversal/symlink g
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -74,6 +76,18 @@ class VerificationArtifactItem(StrictModel):
     is_image: bool = False
 
 
+class VerificationCriterionSummary(StrictModel):
+    """Lightweight L0 checklist row surfaced directly on the delivery card."""
+
+    id: str
+    title: str
+    status: VerificationItemStatus
+    evidence_count: int = Field(default=0, ge=0)
+    source: Literal["acceptance_spec", "holdout", "exploratory"]
+    observed: str = ""
+    external_dep_name: str | None = None
+
+
 class VerificationReceiptItemSummary(StrictModel):
     """One acceptance/holdout/pilot item inside an L0/L1 verification receipt card."""
 
@@ -128,6 +142,11 @@ class VerificationReceiptView(StrictModel):
     duration_ms: int = Field(default=0, ge=0)
     budget_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     unverified_dependencies: list[str] = Field(default_factory=list)
+    delegation_id: str | None = None
+    delivery_group_key: str = ""
+    is_latest_for_run: bool = True
+    is_latest_for_group: bool = True
+    criterion_summary: list[VerificationCriterionSummary] = Field(default_factory=list)
     items: list[VerificationReceiptItemSummary] = Field(default_factory=list)
     blocking_findings: list[VerificationFindingSummary] = Field(default_factory=list)
     advisory_findings: list[VerificationFindingSummary] = Field(default_factory=list)
@@ -141,6 +160,8 @@ class VerificationReceiptsResponse(StrictModel):
     ok: bool = True
     project_slug: str
     total: int = Field(default=0, ge=0)
+    latest_receipt: VerificationReceiptView | None = None
+    latest_by_run: list[VerificationReceiptView] = Field(default_factory=list)
     receipts: list[VerificationReceiptView] = Field(default_factory=list)
 
 
@@ -319,12 +340,86 @@ def _resolve_safe_artifact_entry(
     )
 
 
+_CRITERION_SOURCE_RANK: dict[str, int] = {
+    "acceptance_spec": 0,
+    "holdout": 1,
+    "exploratory": 2,
+}
+
+
+def _load_run_to_delegation_map(olympus_home: Path, slug: str) -> dict[str, str]:
+    """Read-only lookup mapping dispatched ``run_id`` -> latest ``delegation_id``."""
+    global_db = olympus_home / "global.db"
+    if not global_db.is_file():
+        return {}
+    conn: sqlite3.Connection | None = None
+    mapping: dict[str, str] = {}
+    try:
+        conn = open_sqlite_readonly(global_db)
+        rows = conn.execute(
+            """
+            SELECT d.delegation_id, d.dispatched_run_ids_json
+            FROM delegations d
+            LEFT JOIN projects p ON d.project_id = p.project_id
+            WHERE p.slug = ? OR p.project_id = ?
+            ORDER BY d.updated_at DESC, d.created_at DESC
+            """,
+            (slug, slug),
+        ).fetchall()
+        for row in rows:
+            delegation_id = str(row["delegation_id"] or "").strip()
+            if not delegation_id:
+                continue
+            raw_json = str(row["dispatched_run_ids_json"] or "[]")
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, list):
+                continue
+            for raw_run_id in parsed:
+                run_id = str(raw_run_id or "").strip()
+                if run_id:
+                    mapping.setdefault(run_id, delegation_id)
+    except sqlite3.Error:
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+    return mapping
+
+
+def _count_item_evidence(
+    item_id: str,
+    direct_artifact: VerificationArtifactItem | None,
+    all_artifacts: Sequence[VerificationArtifactItem],
+) -> int:
+    """Count distinct allowlisted artifacts attributable to one verification item."""
+    matched: set[str] = set()
+    if direct_artifact is not None:
+        matched.add(direct_artifact.relpath)
+    normalized_token = re.sub(r"[^a-z0-9]+", "", item_id.lower())
+    raw_lower = item_id.lower().strip()
+    if len(normalized_token) >= 3:
+        raw_pattern = rf"(?<![a-z0-9]){re.escape(raw_lower)}(?![a-z0-9])" if raw_lower else ""
+        for art in all_artifacts:
+            name_norm = re.sub(r"[^a-z0-9]+", "", art.filename.lower())
+            if normalized_token in name_norm or (
+                raw_pattern and re.search(raw_pattern, art.relpath.lower())
+            ):
+                matched.add(art.relpath)
+    return len(matched)
+
+
 def _project_receipt_view(
     receipt: VerificationReceipt,
     *,
     slug: str,
     verification_dir: Path,
     olympus_home: Path,
+    delegation_id: str | None = None,
+    is_latest_for_run: bool = True,
+    is_latest_for_group: bool = True,
 ) -> VerificationReceiptView:
     artifacts_by_rel: dict[str, VerificationArtifactItem] = {}
 
@@ -459,6 +554,31 @@ def _project_receipt_view(
     all_artifacts = sorted(artifacts_by_rel.values(), key=lambda a: a.relpath)
     screenshots = [a for a in all_artifacts if a.is_image]
 
+    artifact_by_url = {a.url: a for a in all_artifacts}
+    indexed_criteria: list[tuple[int, int, VerificationCriterionSummary]] = []
+    for idx, iv in enumerate(item_views):
+        direct_art = artifact_by_url.get(iv.evidence_url) if iv.evidence_url else None
+        indexed_criteria.append(
+            (
+                _CRITERION_SOURCE_RANK.get(iv.source, 99),
+                idx,
+                VerificationCriterionSummary(
+                    id=iv.item_id,
+                    title=iv.title,
+                    status=iv.status,
+                    evidence_count=_count_item_evidence(
+                        iv.item_id, direct_art, all_artifacts
+                    ),
+                    source=iv.source,
+                    observed=iv.evidence_summary or iv.unverified_reason,
+                    external_dep_name=iv.external_dep_name,
+                ),
+            )
+        )
+    indexed_criteria.sort(key=lambda entry: (entry[0], entry[1]))
+    criterion_summary = [entry[2] for entry in indexed_criteria]
+    delivery_group_key = delegation_id or receipt.run_id
+
     return VerificationReceiptView(
         receipt_id=receipt.receipt_id,
         run_id=receipt.run_id,
@@ -490,6 +610,11 @@ def _project_receipt_view(
         duration_ms=receipt.duration_ms,
         budget_ratio=receipt.budget_ratio,
         unverified_dependencies=list(receipt.unverified_dependencies),
+        delegation_id=delegation_id,
+        delivery_group_key=delivery_group_key,
+        is_latest_for_run=is_latest_for_run,
+        is_latest_for_group=is_latest_for_group,
+        criterion_summary=criterion_summary,
         items=item_views,
         blocking_findings=blocking_views,
         advisory_findings=advisory_views,
@@ -538,6 +663,7 @@ def build_verification_router(
         slug: str,
         limit: int = Query(default=20, ge=1, le=100),
         run_id: str | None = Query(default=None),
+        deduplicate: bool = Query(default=False),
     ) -> VerificationReceiptsResponse | JSONResponse:
         safe_slug = _validate_project_key(slug)
         if safe_slug is None:
@@ -552,13 +678,25 @@ def build_verification_router(
 
         verification_dir = _resolve_verification_dir(resolved_home, safe_slug)
         if verification_dir is None:
-            return VerificationReceiptsResponse(project_slug=safe_slug, total=0, receipts=[])
+            return VerificationReceiptsResponse(
+                project_slug=safe_slug,
+                total=0,
+                latest_receipt=None,
+                latest_by_run=[],
+                receipts=[],
+            )
 
         receipts_root = verification_dir / "receipts"
         if not receipts_root.is_dir() or _has_symlink_below(verification_dir, receipts_root):
-            return VerificationReceiptsResponse(project_slug=safe_slug, total=0, receipts=[])
+            return VerificationReceiptsResponse(
+                project_slug=safe_slug,
+                total=0,
+                latest_receipt=None,
+                latest_by_run=[],
+                receipts=[],
+            )
 
-        loaded_receipts: list[VerificationReceipt] = []
+        receipts_by_id: dict[str, VerificationReceipt] = {}
         run_dirs = (
             [receipts_root / safe_run_id]
             if safe_run_id is not None
@@ -589,25 +727,76 @@ def build_verification_router(
                     )
                 except Exception:  # noqa: BLE001 - skip corrupted/unreadable receipt files
                     continue
-                loaded_receipts.append(parsed)
+                existing = receipts_by_id.get(parsed.receipt_id)
+                if existing is None or (
+                    parsed.created_at.timestamp(),
+                    parsed.round_index,
+                ) > (
+                    existing.created_at.timestamp(),
+                    existing.round_index,
+                ):
+                    receipts_by_id[parsed.receipt_id] = parsed
 
-        loaded_receipts.sort(
-            key=lambda r: (r.created_at.timestamp(), r.run_id, r.round_index),
+        loaded_receipts = sorted(
+            receipts_by_id.values(),
+            key=lambda r: (
+                r.created_at.timestamp(),
+                r.round_index,
+                r.run_id,
+                r.receipt_id,
+            ),
             reverse=True,
         )
-        total = len(loaded_receipts)
-        views = [
-            _project_receipt_view(
+        run_to_delegation = _load_run_to_delegation_map(resolved_home, safe_slug)
+
+        seen_runs: set[str] = set()
+        seen_groups: set[str] = set()
+        latest_run_flags: dict[str, bool] = {}
+        latest_group_flags: dict[str, bool] = {}
+        latest_group_receipts: list[VerificationReceipt] = []
+
+        for receipt in loaded_receipts:
+            is_latest_run = receipt.run_id not in seen_runs
+            seen_runs.add(receipt.run_id)
+            latest_run_flags[receipt.receipt_id] = is_latest_run
+
+            group_key = run_to_delegation.get(receipt.run_id) or receipt.run_id
+            is_latest_group = group_key not in seen_groups
+            seen_groups.add(group_key)
+            latest_group_flags[receipt.receipt_id] = is_latest_group
+            if is_latest_group:
+                latest_group_receipts.append(receipt)
+
+        projected_cache: dict[str, VerificationReceiptView] = {}
+
+        def _get_view(receipt: VerificationReceipt) -> VerificationReceiptView:
+            cached = projected_cache.get(receipt.receipt_id)
+            if cached is not None:
+                return cached
+            view = _project_receipt_view(
                 receipt,
                 slug=safe_slug,
                 verification_dir=verification_dir,
                 olympus_home=resolved_home,
+                delegation_id=run_to_delegation.get(receipt.run_id),
+                is_latest_for_run=latest_run_flags.get(receipt.receipt_id, True),
+                is_latest_for_group=latest_group_flags.get(receipt.receipt_id, True),
             )
-            for receipt in loaded_receipts[:limit]
-        ]
+            projected_cache[receipt.receipt_id] = view
+            return view
+
+        latest_by_run_views = [_get_view(r) for r in latest_group_receipts[:limit]]
+        selected_receipts = (
+            latest_group_receipts[:limit] if deduplicate else loaded_receipts[:limit]
+        )
+        views = [_get_view(r) for r in selected_receipts]
+        total = len(latest_group_receipts) if deduplicate else len(loaded_receipts)
+
         return VerificationReceiptsResponse(
             project_slug=safe_slug,
             total=total,
+            latest_receipt=latest_by_run_views[0] if latest_by_run_views else None,
+            latest_by_run=latest_by_run_views,
             receipts=views,
         )
 
@@ -698,6 +887,7 @@ __all__ = [
     "IMAGE_ARTIFACT_EXTENSIONS",
     "MAX_VERIFICATION_ARTIFACT_BYTES",
     "VerificationArtifactItem",
+    "VerificationCriterionSummary",
     "VerificationFindingSummary",
     "VerificationReceiptItemSummary",
     "VerificationReceiptView",

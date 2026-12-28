@@ -1181,6 +1181,7 @@ class RunProjection(StrictModel):
     workspace_root: str
     mode: str
     status: str
+    status_badge: str = ""
     state_revision: int
     created_at: str
     updated_at: str

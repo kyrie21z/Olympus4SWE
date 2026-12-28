@@ -71,15 +71,6 @@ export function ZeusHandoffExecutionCard({
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  useEffect(() => {
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [effectiveStartMs]);
-
-  const elapsedSec = Math.max(0, Math.floor((nowMs - effectiveStartMs) / 1000));
   const action = resolveEscalationAction(escalation, actionHint);
   const vm = resolveHandoffExecutionViewModel({
     delegation,
@@ -90,6 +81,18 @@ export function ZeusHandoffExecutionCard({
     nowMs,
     t,
   });
+  const isSettled = vm.phase === "completed" || vm.phase === "failed";
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    if (isSettled) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [effectiveStartMs, isSettled]);
+
+  const elapsedSec = Math.max(0, Math.floor((nowMs - effectiveStartMs) / 1000));
   const detailTarget = resolveHandoffDetailTarget({
     delegation,
     escalation,
@@ -217,8 +220,10 @@ export function ZeusHandoffExecutionCard({
         aria-label={t("连续交付阶段")}
       >
         {steps.map((step, idx) => {
-          const isDone = idx < vm.activeStepIndex;
-          const isCurrent = idx === vm.activeStepIndex;
+          const isDone =
+            vm.phase === "completed" ? true : idx < vm.activeStepIndex;
+          const isCurrent =
+            vm.phase === "completed" ? false : idx === vm.activeStepIndex;
           const activeStepClass =
             step.key === "verify"
               ? vm.phase === "repairing"

@@ -38,7 +38,14 @@ def test_verification_receipts_empty_ordering_redaction_and_artifacts(tmp_path: 
     # Empty project returns 200 with empty list (strictly read-only, creates no dir).
     empty = client.get("/api/projects/shop-app/verification-receipts")
     assert empty.status_code == 200
-    assert empty.json() == {"ok": True, "project_slug": "shop-app", "total": 0, "receipts": []}
+    assert empty.json() == {
+        "ok": True,
+        "project_slug": "shop-app",
+        "total": 0,
+        "latest_receipt": None,
+        "latest_by_run": [],
+        "receipts": [],
+    }
     assert not (olympus_home / "projects" / "shop-app").exists()
 
     vault = HoldoutVault("shop-app", olympus_home=olympus_home)
@@ -249,6 +256,181 @@ def test_verification_receipts_resolves_project_id_via_global_db_readonly(tmp_pa
     assert payload["total"] == 1
     assert payload["receipts"][0]["run_id"] == "run-gdb"
     assert payload["receipts"][0]["verdict"] == "pass"
+
+
+def test_verification_receipts_aggregation_criterion_summary_and_deduplication(
+    tmp_path: Path,
+) -> None:
+    """Backend aggregates latest rounds per run/delegation and emits L0 criterion_summary."""
+    olympus_home = tmp_path / "olympus_home"
+    vault = HoldoutVault("notes-app", olympus_home=olympus_home)
+    vault.ensure_layout()
+
+    art_r2 = vault.run_artifacts_dir("run-a") / "round_2"
+    art_r2.mkdir(parents=True, exist_ok=True)
+    shot_req1 = art_r2 / "req-01-desktop.png"
+    shot_req1.write_bytes(b"\x89PNG\r\n\x1a\nfake-desktop")
+    shot_req1_mobile = art_r2 / "req-01-mobile.png"
+    shot_req1_mobile.write_bytes(b"\x89PNG\r\n\x1a\nfake-mobile")
+    log_file = art_r2 / "run.log"
+    log_file.write_text("all green\n", encoding="utf-8")
+
+    t0 = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+    r1_fail, _ = validate_and_normalize_receipt(
+        VerificationReceipt(
+            receipt_id="rcpt-a-r1",
+            run_id="run-a",
+            project_slug="notes-app",
+            round_index=1,
+            max_rounds=2,
+            items=[
+                VerificationItemResult(
+                    item_id="REQ-01",
+                    source="acceptance_spec",
+                    title="Notes create & persist",
+                    status="failed",
+                    observed="500 on POST /notes",
+                ),
+            ],
+            findings=[
+                VerificationFinding(
+                    severity="blocking",
+                    title="POST /notes returned 500",
+                    description="Database table missing",
+                )
+            ],
+            created_at=t0,
+        )
+    )
+    vault.save_receipt(r1_fail)
+
+    r2_pass, _ = validate_and_normalize_receipt(
+        VerificationReceipt(
+            receipt_id="rcpt-a-r2",
+            run_id="run-a",
+            project_slug="notes-app",
+            round_index=2,
+            max_rounds=2,
+            items=[
+                VerificationItemResult(
+                    item_id="HOLD-01",
+                    source="holdout",
+                    title="Reload keeps notes",
+                    status="passed",
+                    evidence_ref=str(log_file.resolve()),
+                    observed="Reload verified",
+                ),
+                VerificationItemResult(
+                    item_id="REQ-01",
+                    source="acceptance_spec",
+                    title="Notes create & persist",
+                    status="passed",
+                    evidence_ref=str(shot_req1.resolve()),
+                    observed="HTTP 201 & persisted across reload",
+                ),
+                VerificationItemResult(
+                    item_id="REQ-02",
+                    source="acceptance_spec",
+                    title="Markdown preview renders",
+                    status="unverified",
+                    external_dep_name="cdn_fonts",
+                    unverified_reason="Offline sandbox cannot load external font CDN",
+                ),
+            ],
+            artifact_paths=[
+                str(shot_req1.resolve()),
+                str(shot_req1_mobile.resolve()),
+                str(log_file.resolve()),
+            ],
+            created_at=t0 + timedelta(minutes=5),
+        ),
+        existing_artifact_paths=[
+            str(shot_req1.resolve()),
+            str(shot_req1_mobile.resolve()),
+            str(log_file.resolve()),
+        ],
+    )
+    vault.save_receipt(r2_pass)
+
+    # Seed global.db delegation linking run-a -> del-notes-1
+    global_db = olympus_home / "global.db"
+    conn = sqlite3.connect(global_db)
+    conn.execute(
+        """
+        CREATE TABLE projects (
+            project_id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL,
+            state_dir TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE delegations (
+            delegation_id TEXT PRIMARY KEY,
+            project_id TEXT,
+            dispatched_run_ids_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO projects (project_id, slug, state_dir) VALUES (?, ?, ?)",
+        ("proj-notes", "notes-app", str(olympus_home / "projects" / "notes-app")),
+    )
+    conn.execute(
+        """
+        INSERT INTO delegations (
+            delegation_id, project_id, dispatched_run_ids_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            "del-notes-1",
+            "proj-notes",
+            json.dumps(["run-align-0", "run-a"]),
+            "2026-12-27T11:55:00Z",
+            "2026-12-27T12:06:00Z",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    client = _make_client(tmp_path, olympus_home)
+    resp = client.get("/api/projects/notes-app/verification-receipts")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    # Backwards-compatible receipts keeps both rounds newest-first; latest_by_run deduplicates!
+    assert data["total"] == 2
+    assert [r["receipt_id"] for r in data["receipts"]] == ["rcpt-a-r2", "rcpt-a-r1"]
+    assert data["latest_receipt"]["receipt_id"] == "rcpt-a-r2"
+    assert [r["receipt_id"] for r in data["latest_by_run"]] == ["rcpt-a-r2"]
+
+    latest = data["latest_receipt"]
+    assert latest["delegation_id"] == "del-notes-1"
+    assert latest["delivery_group_key"] == "del-notes-1"
+    assert latest["is_latest_for_run"] is True
+    assert latest["is_latest_for_group"] is True
+    assert data["receipts"][1]["is_latest_for_run"] is False
+    assert data["receipts"][1]["is_latest_for_group"] is False
+
+    # criterion_summary puts acceptance_spec before holdout, with accurate evidence_count
+    cs = latest["criterion_summary"]
+    assert [c["id"] for c in cs] == ["REQ-01", "REQ-02", "HOLD-01"]
+    assert cs[0]["source"] == "acceptance_spec"
+    assert cs[0]["status"] == "passed"
+    assert cs[0]["evidence_count"] == 2
+    assert cs[1]["status"] == "unverified"
+    assert cs[1]["external_dep_name"] == "cdn_fonts"
+    assert cs[2]["source"] == "holdout"
+    assert cs[2]["evidence_count"] == 1
+
+    # deduplicate=true collapses receipts list directly to latest per group
+    dedup = client.get("/api/projects/notes-app/verification-receipts?deduplicate=true")
+    assert dedup.status_code == 200
+    assert dedup.json()["total"] == 1
+    assert [r["receipt_id"] for r in dedup.json()["receipts"]] == ["rcpt-a-r2"]
 
 
 def test_verification_artifacts_security_gates_traversal_symlink_allowlist_and_size(

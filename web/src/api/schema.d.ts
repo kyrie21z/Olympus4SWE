@@ -4222,6 +4222,11 @@ export interface components {
             state_revision: number;
             /** Status */
             status: string;
+            /**
+             * Status Badge
+             * @default
+             */
+            status_badge: string;
             /** Swimlanes */
             swimlanes: components["schemas"]["SwimlaneRow"][];
             /** Title */
@@ -4877,6 +4882,38 @@ export interface components {
             url: string;
         };
         /**
+         * VerificationCriterionSummary
+         * @description Lightweight L0 checklist row surfaced directly on the delivery card.
+         */
+        VerificationCriterionSummary: {
+            /**
+             * Evidence Count
+             * @default 0
+             */
+            evidence_count: number;
+            /** External Dep Name */
+            external_dep_name?: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Observed
+             * @default
+             */
+            observed: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "acceptance_spec" | "holdout" | "exploratory";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "passed" | "failed" | "unverified" | "skipped";
+            /** Title */
+            title: string;
+        };
+        /**
          * VerificationFindingSummary
          * @description One red (blocking) or yellow (advisory) verification finding.
          */
@@ -4984,6 +5021,15 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Criterion Summary */
+            criterion_summary?: components["schemas"]["VerificationCriterionSummary"][];
+            /** Delegation Id */
+            delegation_id?: string | null;
+            /**
+             * Delivery Group Key
+             * @default
+             */
+            delivery_group_key: string;
             /**
              * Duration Ms
              * @default 0
@@ -5009,6 +5055,16 @@ export interface components {
              * @default 0
              */
             holdout_total: number;
+            /**
+             * Is Latest For Group
+             * @default true
+             */
+            is_latest_for_group: boolean;
+            /**
+             * Is Latest For Run
+             * @default true
+             */
+            is_latest_for_run: boolean;
             /**
              * Isolation Mode
              * @enum {string}
@@ -5060,6 +5116,9 @@ export interface components {
          * @description Reverse-chronological list of verification receipts for one project.
          */
         VerificationReceiptsResponse: {
+            /** Latest By Run */
+            latest_by_run?: components["schemas"]["VerificationReceiptView"][];
+            latest_receipt?: components["schemas"]["VerificationReceiptView"] | null;
             /**
              * Ok
              * @default true
@@ -6601,6 +6660,7 @@ export interface operations {
             query?: {
                 limit?: number;
                 run_id?: string | null;
+                deduplicate?: boolean;
             };
             header?: never;
             path: {

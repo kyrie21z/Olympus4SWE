@@ -1539,3 +1539,322 @@ def test_direct_dispatch_worker_scoping_copy_and_ruling_l0_hierarchy(
             context.close()
     finally:
         _stop_server(ctx)
+
+
+def test_wave1b_l0_checklist_delivery_promotion_and_three_surface_status_alignment(
+    tmp_path: Path, browser: Any
+) -> None:
+    """Real FastAPI + Chromium E2E for Wave 1B across light & dark themes.
+
+    1. L0 VerificationReceiptCard exposes per-criterion checklist on first screen
+       (6 rows visible by default, inline expand-all to 10 rows, L1 modal opens cleanly).
+    2. When a newer Zeus delivery assistant message exists after an older resolved ruling,
+       the L0 receipt promotes to the chapter bottom delivery slot (`delivery-turn`)
+       with strictly 1 render (never buried under the old ruling card, zero duplicates).
+    3. Three-surface status unification: Zeus top bar reflects active project runs, and
+       Run Detail top badge shows `运行中` (never stale `已创建`) when STAGE 04 is active.
+    """
+    capture_dir_raw = os.environ.get("OLYMPUS_WAVE1B_CAPTURE_DIR", "").strip()
+    capture_dir = Path(capture_dir_raw) if capture_dir_raw else None
+    if capture_dir is not None:
+        capture_dir.mkdir(parents=True, exist_ok=True)
+
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        proj_root = tmp_path / "wave1b-repo"
+        proj_root.mkdir(parents=True, exist_ok=True)
+        proj_state_dir = olympus_home / "projects" / "wave1b-app"
+        proj_state_dir.mkdir(parents=True, exist_ok=True)
+
+        global_store = GlobalStore(olympus_home / "global.db")
+        project = ProjectRecord(
+            project_id="proj-wave1b",
+            slug="wave1b-app",
+            name="Wave1B App",
+            root_path=str(proj_root),
+            state_dir=str(proj_state_dir),
+            context_path=str(proj_state_dir / "context.md"),
+        )
+        global_store.create_project(project)
+
+        proj_store = RunStore(proj_state_dir / "olympus.db")
+        # 1. Completed delivery run with 10 verification criteria (8 acceptance + 2 holdout)
+        run_delivered = "run-wave1b-delivered"
+        proj_store.create_run(
+            run_id=run_delivered,
+            title="Wave1B Checkout Delivery",
+            workflow_name="full_sdlc_tdd",
+            workspace_root=str(proj_root),
+        )
+        proj_store.set_run_status(run_delivered, RunStatus.COMPLETED)
+
+        # 2. Live STAGE 04 run whose DB row stayed `created` while `execute` node started
+        run_stage04 = "run-wave1b-stage04"
+        proj_store.create_run(
+            run_id=run_stage04,
+            title="Wave1B Live Stage 04 Run",
+            workflow_name="full_sdlc_tdd",
+            workspace_root=str(proj_root),
+        )
+        proj_store.append_event(
+            run_id=run_stage04,
+            stage="graph",
+            event_type="graph.node_started",
+            actor="workflow_engine",
+            payload={"node": "execute", "kind": "orchestrate"},
+        )
+
+        # Seed verification receipt with 10 criteria + real screenshots & redacted log
+        vault = HoldoutVault("wave1b-app", olympus_home=olympus_home)
+        vault.ensure_layout()
+        art_dir = vault.run_artifacts_dir(run_delivered) / "round_1"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        shot_desktop = art_dir / "req-01-desktop.png"
+        shot_desktop.write_bytes(_make_valid_png(480, 280, accent_rgb=(36, 174, 118)))
+        shot_mobile = art_dir / "req-02-mobile.png"
+        shot_mobile.write_bytes(_make_valid_png(360, 240, accent_rgb=(56, 130, 246)))
+        log_file = art_dir / "verifier.log"
+        log_file.write_text("REQ-01..REQ-08 PASS\nHOLD-01..HOLD-02 PASS\n", encoding="utf-8")
+
+        criteria_items: list[VerificationItemResult] = [
+            VerificationItemResult(
+                item_id=f"REQ-0{i}",
+                source="acceptance_spec",
+                title=f"核心验收项 #{i}：业务流程闭环通过",
+                status="passed",
+                evidence_ref=str(shot_desktop.resolve() if i == 1 else log_file.resolve()),
+                observed=f"Chromium 实测通过 · HTTP 200 (#{i})",
+            )
+            for i in range(1, 9)
+        ] + [
+            VerificationItemResult(
+                item_id="HOLD-01",
+                source="holdout",
+                title="隐蔽保底项：刷新后数据持久不丢失",
+                status="passed",
+                evidence_ref=str(shot_mobile.resolve()),
+                observed="Reload 持久化实测通过",
+            ),
+            VerificationItemResult(
+                item_id="HOLD-02",
+                source="holdout",
+                title="隐蔽保底项：错误输入安全拦截",
+                status="passed",
+                evidence_ref=str(log_file.resolve()),
+                observed="422 校验拦截通过",
+            ),
+        ]
+
+        receipt, _ = validate_and_normalize_receipt(
+            VerificationReceipt(
+                receipt_id="rcpt-wave1b-10-items",
+                run_id=run_delivered,
+                project_slug="wave1b-app",
+                round_index=1,
+                max_rounds=2,
+                risk_tier="full",
+                acceptance_spec_hash="sha256:spec_wave1b",
+                holdout_manifest_hash="sha256:man_wave1b",
+                isolation_level="os_bwrap",
+                items=criteria_items,
+                findings=[],
+                artifact_paths=[
+                    str(shot_desktop.resolve()),
+                    str(shot_mobile.resolve()),
+                    str(log_file.resolve()),
+                ],
+                summary=(
+                    "全部 8 条需求验收项与 2 条隐蔽保底项已实机通过，"
+                    "附 2 张实机截图与脱敏日志。"
+                ),
+                created_at=datetime(2026, 12, 27, 14, 15, 0, tzinfo=UTC),
+                duration_ms=4200,
+            ),
+            existing_artifact_paths=[
+                str(shot_desktop.resolve()),
+                str(shot_mobile.resolve()),
+                str(log_file.resolve()),
+            ],
+        )
+        vault.save_receipt(receipt)
+
+        # Seed chapter where resolved escalation is EARLIER than Zeus's delivery reply
+        thread = global_store.get_or_create_zeus_thread(
+            thread_id="zeus-wave1b-main",
+            title="Wave1B 验货可见性对话",
+            pinned=True,
+        )
+        t_start = datetime.now(UTC) - timedelta(minutes=15)
+        global_store.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="请按冻结验货单完成 wave1b-app 交付并附实机验货证据。",
+            project_id=project.project_id,
+            project_slug=project.slug,
+        )
+        delegation = DelegationRecord(
+            delegation_id="del-wave1b-001",
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="Deliver wave1b-app with full verification",
+            status="completed",
+            dispatched_run_ids=[run_delivered],
+            summary="已交付并通过独立验货",
+            created_at=(t_start + timedelta(minutes=1)).isoformat(),
+            updated_at=(t_start + timedelta(minutes=12)).isoformat(),
+        )
+        global_store.create_delegation(delegation)
+        global_store.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-wave1b-old-ruling",
+                delegation_id=delegation.delegation_id,
+                zeus_thread_id=thread.thread_id,
+                run_id=run_delivered,
+                project_id=project.project_id,
+                scope="user_inbox",
+                category="approval",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                status="user_resolved",
+                question_summary="确认冻结验货单并交棒 Hermes 实现",
+                ruling_payload={
+                    "selected_option_id": "handoff_hermes",
+                    "post_approve_action": "handoff_hermes",
+                },
+                created_at=(t_start + timedelta(minutes=1)).isoformat(),
+                updated_at=(t_start + timedelta(minutes=2)).isoformat(),
+            )
+        )
+        # Newer assistant delivery reply AFTER the older ruling
+        global_store.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content="已完成 wave1b-app 全部实现与独立验货，下方为本次交货验货卡与逐条实测结果。",
+            project_id=project.project_id,
+            project_slug=project.slug,
+        )
+
+        for theme in ("light", "dark"):
+            context = browser.new_context(viewport={"width": 1440, "height": 920})
+            page = context.new_page()
+            page.add_init_script(
+                f"window.localStorage.setItem('olympus-theme', {theme!r});"
+                "window.localStorage.setItem('olympus-locale', 'zh');"
+            )
+            console_errors, bad_responses = _attach_error_collectors(page)
+            page_errors: list[str] = []
+            page.on(
+                "pageerror",
+                lambda err, _errs=page_errors: _errs.append(str(err)),
+            )
+
+            page.goto(f"{ctx['url']}/#/zeus", wait_until="domcontentloaded")
+
+            # 1. Verify receipt promoted to latest delivery slot at chapter bottom (strictly once)
+            all_cards = page.locator(
+                '.zeus-verification-receipt-card[data-receipt-id="rcpt-wave1b-10-items"]'
+            )
+            all_cards.first.wait_for(state="visible", timeout=15000)
+            assert all_cards.count() == 1
+
+            old_esc_container = page.locator(
+                'div:has(> [data-escalation-id="esc-wave1b-old-ruling"])'
+            )
+            assert old_esc_container.locator(".zeus-verification-receipt-card").count() == 0
+
+            delivery_slot = page.locator('[data-receipt-slot="delivery-turn"]')
+            delivery_slot.wait_for(state="visible", timeout=10000)
+            assert (
+                delivery_slot.locator(
+                    '.zeus-verification-receipt-card[data-receipt-id="rcpt-wave1b-10-items"]'
+                ).count()
+                == 1
+            )
+
+            # 2. Verify L0 first-screen checklist (6 default -> expand to 10)
+            checklist = all_cards.first.locator('[data-testid="receipt-criterion-checklist"]')
+            checklist.wait_for(state="visible", timeout=10000)
+            rows = checklist.locator(".zeus-receipt-criterion-row")
+            assert rows.count() == 6
+            assert "REQ-01" in checklist.inner_text()
+            assert "REQ-06" in checklist.inner_text()
+            assert "HOLD-02" not in checklist.inner_text()
+
+            if capture_dir is not None:
+                all_cards.first.scroll_into_view_if_needed()
+                page.screenshot(
+                    path=str(capture_dir / f"01-zeus-l0-default-{theme}.png"),
+                    full_page=False,
+                )
+
+            toggle_btn = checklist.locator(".zeus-receipt-criteria-toggle")
+            toggle_btn.wait_for(state="visible", timeout=10000)
+            assert "展开全部 10 条" in toggle_btn.inner_text()
+            toggle_btn.click()
+            assert rows.count() == 10
+            assert "REQ-08" in checklist.inner_text()
+            assert "HOLD-02" in checklist.inner_text()
+            assert "收起至前 6 条" in toggle_btn.inner_text()
+
+            if capture_dir is not None:
+                all_cards.first.scroll_into_view_if_needed()
+                page.screenshot(
+                    path=str(capture_dir / f"02-zeus-l0-expanded-{theme}.png"),
+                    full_page=False,
+                )
+
+            # 3. Verify Zeus top bar reflects unified active count (1 active STAGE 04 run!)
+            top_status_btn = page.locator("header button", has_text="项推进中").first
+            top_status_btn.wait_for(state="visible", timeout=10000)
+            assert "1 项推进中" in top_status_btn.inner_text()
+
+            # 4. Verify L1 evidence modal opens cleanly with real screenshots
+            all_cards.first.locator(".zeus-open-evidence-bundle-btn").click()
+            modal = page.locator("dialog#verification-evidence-dialog")
+            modal.wait_for(state="visible", timeout=10000)
+            assert modal.evaluate("el => el.open") is True
+            first_img = modal.locator("img").first
+            first_img.wait_for(state="visible", timeout=10000)
+            assert first_img.evaluate("img => img.complete && img.naturalWidth > 0") is True
+
+            if capture_dir is not None:
+                page.screenshot(
+                    path=str(capture_dir / f"03-zeus-l1-modal-{theme}.png"),
+                    full_page=False,
+                )
+
+            modal.locator(".verification-modal-close").click()
+            modal.wait_for(state="hidden", timeout=10000)
+
+            # 5. Navigate to Run Detail -> verify top badge is `运行中`, NOT `已创建`
+            page.goto(f"{ctx['url']}/runs/{run_stage04}", wait_until="domcontentloaded")
+            kicker = page.locator("#run-kicker")
+            kicker.wait_for(state="visible", timeout=15000)
+            page.wait_for_function(
+                "() => (document.getElementById('run-kicker')?.textContent || '')"
+                ".includes('运行中')",
+                timeout=15000,
+            )
+            kicker_text = kicker.inner_text()
+            assert "运行中" in kicker_text
+            assert "已创建" not in kicker_text
+            assert (
+                page.locator('#stage-pipeline [data-stage-id="execute"]').get_attribute(
+                    "data-status"
+                )
+                == "active"
+            )
+
+            if capture_dir is not None:
+                page.screenshot(
+                    path=str(capture_dir / f"04-run-detail-stage04-{theme}.png"),
+                    full_page=False,
+                )
+
+            assert console_errors == [], f"[{theme}] Unexpected console errors: {console_errors}"
+            assert page_errors == [], f"[{theme}] Unexpected page errors: {page_errors}"
+            assert bad_responses == [], f"[{theme}] Unexpected 4xx/5xx responses: {bad_responses}"
+            context.close()
+    finally:
+        _stop_server(ctx)

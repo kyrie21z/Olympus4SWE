@@ -9,7 +9,9 @@ import type {
 import type { RunProjection, RunSummary } from "../src/api/types.ts";
 import {
   computeReceiptMetrics,
+  computeUnifiedActiveCount,
   extractFirstScreenHighlights,
+  extractReceiptCriteria,
   filterHermesWorkersForDelegation,
   findMatchingHermesOrchestratorRunIds,
   formatEvidenceBundleButtonLabel,
@@ -19,6 +21,7 @@ import {
   partitionVerificationArtifacts,
   pickUnattachedProjectReceipts,
   planChapterReceiptOwnership,
+  resolveEffectiveRunStatus,
   resolveHandoffDetailTarget,
   resolveHandoffExecutionViewModel,
   resolveVerdictPresentation,
@@ -1305,4 +1308,140 @@ test("filterHermesWorkersForDelegation uses escalation.created_at before updated
     result.workers.map((w) => w.worker_id),
     ["wrk-during-ruling"],
   );
+});
+
+test("extractReceiptCriteria prefers backend criterion_summary and falls back cleanly to sorted items", () => {
+  const withSummary = makeReceipt({
+    criterion_summary: [
+      {
+        id: "REQ-01",
+        title: "First criterion",
+        status: "passed",
+        evidence_count: 2,
+        source: "acceptance_spec",
+        observed: "Verified in Chromium",
+      },
+    ],
+  });
+  const fromSummary = extractReceiptCriteria(withSummary);
+  assert.equal(fromSummary.length, 1);
+  assert.equal(fromSummary[0].id, "REQ-01");
+  assert.equal(fromSummary[0].evidence_count, 2);
+
+  const legacy = makeReceipt({
+    criterion_summary: [],
+    items: [
+      { item_id: "HOLD-1", source: "holdout", title: "Holdout", status: "passed", evidence_summary: "ok" },
+      { item_id: "REQ-2", source: "acceptance_spec", title: "Spec", status: "failed", evidence_summary: "err" },
+    ],
+  });
+  assert.deepEqual(
+    extractReceiptCriteria(legacy).map((c) => c.id),
+    ["REQ-2", "HOLD-1"],
+  );
+});
+
+test("planChapterReceiptOwnership promotes receipt to chapter bottom when newer delivery reply exists", () => {
+  const rcpt = makeReceipt({
+    receipt_id: "rcpt-latest-delivery",
+    run_id: "run-impl-9",
+    delegation_id: "del-9",
+  });
+  const chapter = {
+    messages: [
+      { role: "user", created_at: "2026-12-27T10:00:00Z", project_slug: "demo-app" },
+      { role: "assistant", created_at: "2026-12-27T10:15:00Z", project_slug: "demo-app" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-9",
+        zeus_thread_id: "th-9",
+        project_slug: "demo-app",
+        kind: "project_hermes" as const,
+        objective: "Ship checkout",
+        status: "completed" as const,
+        dispatched_run_ids: ["run-impl-9"],
+        summary: "Delivered",
+        created_at: "2026-12-27T10:00:30Z",
+        updated_at: "2026-12-27T10:14:00Z",
+      },
+    ],
+    escalations: [
+      {
+        escalation_id: "esc-old-9",
+        delegation_id: "del-9",
+        zeus_thread_id: "th-9",
+        run_id: "run-align-9",
+        project_slug: "demo-app",
+        scope: "user_inbox" as const,
+        category: "approval" as const,
+        status: "user_resolved" as const,
+        question_summary: "Approve spec",
+        ruling_payload: { post_approve_action: "handoff_hermes" },
+        created_at: "2026-12-27T10:00:40Z",
+        updated_at: "2026-12-27T10:01:00Z",
+      },
+    ],
+  };
+
+  const plan = planChapterReceiptOwnership([chapter], { "demo-app": [rcpt] });
+  assert.equal(plan.receiptByEscalationId.has("esc-old-9"), false);
+  assert.equal(plan.receiptByDelegationId.has("del-9"), false);
+  assert.deepEqual(
+    (plan.deliveryReceiptsByChapterIdx.get(0) ?? []).map((r) => r.receipt_id),
+    ["rcpt-latest-delivery"],
+  );
+  assert.equal(plan.assignedReceiptIds.size, 1);
+});
+
+test("resolveEffectiveRunStatus and computeUnifiedActiveCount keep three surfaces aligned", () => {
+  const staleCreatedWithStage04 = {
+    run_id: "run-s04",
+    status: "created",
+    stage_pipeline: [{ id: "execute", label: "执行", status: "active" }],
+    workflow: { node_statuses: { execute: "running" } },
+    hermes_workers: [],
+  } as unknown as RunProjection;
+  assert.equal(resolveEffectiveRunStatus(staleCreatedWithStage04), "running");
+
+  const completedProj = {
+    run_id: "run-done",
+    status: "completed",
+    stage_pipeline: [],
+    hermes_workers: [],
+  } as unknown as RunProjection;
+  assert.equal(resolveEffectiveRunStatus(completedProj), "completed");
+
+  const activeCountWithDirectRun = computeUnifiedActiveCount({
+    snapshot: {
+      running_delegation_count: 0,
+      projects: [{ active_delegation_count: 0, active_run_count: 2 }],
+    } as unknown as Parameters<typeof computeUnifiedActiveCount>[0]["snapshot"],
+  });
+  assert.equal(activeCountWithDirectRun, 2);
+
+  // Delivered pass_with_advisories settles handoff card cleanly (no stale executing copy)
+  const settledAdvisoryVm = resolveHandoffExecutionViewModel({
+    delegation: {
+      delegation_id: "del-adv",
+      zeus_thread_id: "th-1",
+      project_slug: "demo-app",
+      kind: "project_hermes",
+      objective: "Ship",
+      status: "running",
+      dispatched_run_ids: ["orch-adv"],
+      summary: "已冻结验货单，Hermes 正在编排实现",
+      created_at: "2026-12-27T10:00:00Z",
+      updated_at: "2026-12-27T10:05:00Z",
+    },
+    latestReceipt: makeReceipt({
+      verdict: "pass",
+      advisory_count: 1,
+      advisory_findings: [
+        { finding_id: "a-1", severity: "advisory", title: "Minor spacing", description: "4px gap" },
+      ],
+    }),
+  });
+  assert.equal(settledAdvisoryVm.phase, "completed");
+  assert.equal(settledAdvisoryVm.activeStepIndex, 2);
 });

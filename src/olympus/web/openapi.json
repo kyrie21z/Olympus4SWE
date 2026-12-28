@@ -8703,6 +8703,11 @@
             "title": "Status",
             "type": "string"
           },
+          "status_badge": {
+            "default": "",
+            "title": "Status Badge",
+            "type": "string"
+          },
           "swimlanes": {
             "items": {
               "$ref": "#/components/schemas/SwimlaneRow"
@@ -10515,6 +10520,69 @@
         "title": "VerificationArtifactItem",
         "type": "object"
       },
+      "VerificationCriterionSummary": {
+        "additionalProperties": false,
+        "description": "Lightweight L0 checklist row surfaced directly on the delivery card.",
+        "properties": {
+          "evidence_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Evidence Count",
+            "type": "integer"
+          },
+          "external_dep_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Dep Name"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "observed": {
+            "default": "",
+            "title": "Observed",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "acceptance_spec",
+              "holdout",
+              "exploratory"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "unverified",
+              "skipped"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "status",
+          "source"
+        ],
+        "title": "VerificationCriterionSummary",
+        "type": "object"
+      },
       "VerificationFindingSummary": {
         "additionalProperties": false,
         "description": "One red (blocking) or yellow (advisory) verification finding.",
@@ -10724,6 +10792,29 @@
             "title": "Created At",
             "type": "string"
           },
+          "criterion_summary": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationCriterionSummary"
+            },
+            "title": "Criterion Summary",
+            "type": "array"
+          },
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegation Id"
+          },
+          "delivery_group_key": {
+            "default": "",
+            "title": "Delivery Group Key",
+            "type": "string"
+          },
           "duration_ms": {
             "default": 0,
             "minimum": 0.0,
@@ -10752,6 +10843,16 @@
             "minimum": 0.0,
             "title": "Holdout Total",
             "type": "integer"
+          },
+          "is_latest_for_group": {
+            "default": true,
+            "title": "Is Latest For Group",
+            "type": "boolean"
+          },
+          "is_latest_for_run": {
+            "default": true,
+            "title": "Is Latest For Run",
+            "type": "boolean"
           },
           "isolation_mode": {
             "enum": [
@@ -10869,6 +10970,23 @@
         "additionalProperties": false,
         "description": "Reverse-chronological list of verification receipts for one project.",
         "properties": {
+          "latest_by_run": {
+            "items": {
+              "$ref": "#/components/schemas/VerificationReceiptView"
+            },
+            "title": "Latest By Run",
+            "type": "array"
+          },
+          "latest_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerificationReceiptView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "ok": {
             "default": true,
             "title": "Ok",
@@ -14073,6 +14191,16 @@
                 }
               ],
               "title": "Run Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "deduplicate",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Deduplicate",
+              "type": "boolean"
             }
           }
         ],

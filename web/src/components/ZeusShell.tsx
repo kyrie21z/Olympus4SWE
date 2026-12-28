@@ -135,6 +135,7 @@ import type { View } from "../lib/labels";
 import { extractToolName } from "../lib/toolCallFormat";
 import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
 import {
+  computeUnifiedActiveCount,
   matchLatestReceiptForRunIds,
   mergeDelegationRunIds,
   planChapterReceiptOwnership,
@@ -587,7 +588,6 @@ export function ZeusShell({
     [snapshot?.pending_escalations],
   );
   const pendingCount = snapshot?.pending_escalation_count ?? pendingEscalations.length;
-  const runningCount = snapshot?.running_delegation_count ?? 0;
 
   // Continuous-agent model: default "/" always anchors to the authoritative pinned head chapter
   // and seamlessly stitches recent chapters chronologically leading into the active head.
@@ -931,6 +931,16 @@ export function ZeusShell({
     activeProjectSlug: projectRailSlug,
     hasActivelyRunningDelegation,
   });
+
+  const runningCount = useMemo(
+    () =>
+      computeUnifiedActiveCount({
+        snapshot,
+        chaptersById,
+        projectionsByRunId: trustFlow.projectionsByRunId,
+      }),
+    [chaptersById, snapshot, trustFlow.projectionsByRunId],
+  );
 
   useEffect(() => {
     if (activeMode !== "zeus" || !hasActivelyRunningDelegation || visibleChapterIds.length === 0) {
@@ -3897,6 +3907,8 @@ export function ZeusShell({
                       }
                     }
                   }
+                  const chapterDeliveryReceipts =
+                    receiptOwnership.deliveryReceiptsByChapterIdx.get(chapterIdx) ?? [];
                   const chapterUnattached =
                     receiptOwnership.unattachedReceiptsByChapterIdx.get(chapterIdx) ?? [];
                   return (
@@ -4674,8 +4686,20 @@ export function ZeusShell({
                         );
                       })}
 
-                      {chapterUnattached.length > 0 && (
-                        <div className="ml-0 flex flex-col gap-2.5 sm:ml-6">
+                      {(chapterDeliveryReceipts.length > 0 || chapterUnattached.length > 0) && (
+                        <div
+                          className="ml-0 flex flex-col gap-2.5 sm:ml-6"
+                          data-receipt-slot={
+                            chapterDeliveryReceipts.length > 0 ? "delivery-turn" : "unattached"
+                          }
+                        >
+                          {chapterDeliveryReceipts.map((receipt) => (
+                            <VerificationReceiptCard
+                              key={receipt.receipt_id}
+                              receipt={receipt}
+                              onOpenEvidenceBundle={setActiveEvidenceReceipt}
+                            />
+                          ))}
                           {chapterUnattached.map((receipt) => (
                             <VerificationReceiptCard
                               key={receipt.receipt_id}

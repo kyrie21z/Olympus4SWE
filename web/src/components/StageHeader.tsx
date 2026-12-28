@@ -2,6 +2,7 @@ import { Fragment } from "react";
 
 import { localized, useT } from "../i18n";
 import { resolveHeaderStagePipeline } from "../lib/hermesStageStrip";
+import { resolveEffectiveRunStatus } from "../lib/verificationTrustFlow";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { statusMeta, VIEWS, type View } from "../lib/labels";
 import { highlightProgress } from "../lib/readingPosition";
@@ -76,14 +77,15 @@ export function StageHeader({ workbench, state, onReplay }: {
 }) {
   const t = useT();
   const projection = state.projection;
-  const runMeta = projection ? statusMeta(projection.status) : null;
+  const effectiveStatus = projection ? resolveEffectiveRunStatus(projection) : "";
+  const runMeta = projection ? statusMeta(effectiveStatus) : null;
   const budgetHold = projection?.hitl_banner?.kind === "budget_exhausted";
   const connection = workbench.connectionText();
   const progress = projection?.progress;
-  const paused = projection?.status === "paused";
+  const paused = effectiveStatus === "paused";
   const hasTasks = Boolean(projection?.dag.nodes.length);
-  const showPause = Boolean(projection && hasTasks && (projection.status === "running" || paused));
-  const canReopen = Boolean(projection && projection.status === "completed");
+  const showPause = Boolean(projection && hasTasks && (effectiveStatus === "running" || paused));
+  const canReopen = Boolean(projection && effectiveStatus === "completed");
   const hasFailedDeliveryCriteria = (projection?.delivery_acceptance?.counts.failed ?? 0) > 0;
   const headerPipeline = resolveHeaderStagePipeline(projection);
   const stages = headerPipeline.stages;

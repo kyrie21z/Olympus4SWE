@@ -8,6 +8,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { useRunStream } from "../api/useRunStream";
 import { LocaleToggle, useT } from "../i18n";
 import { statusMeta } from "../lib/labels";
+import { resolveEffectiveRunStatus } from "../lib/verificationTrustFlow";
 import type { RunEvidence } from "../lib/runComparison";
 import type { AppRoute } from "../state/routes";
 import type { Workbench, WorkbenchState } from "../state/workbench";
@@ -105,7 +106,7 @@ export function AriadneRunDetail({
 
   const projection = state.projection?.run_id === runId ? state.projection : null;
   const eventSeq = state.eventFocus?.runId === runId ? state.eventFocus?.seq : undefined;
-  const runMeta = projection ? statusMeta(projection.status) : null;
+  const runMeta = projection ? statusMeta(resolveEffectiveRunStatus(projection)) : null;
 
   useRunStream(
     runId,

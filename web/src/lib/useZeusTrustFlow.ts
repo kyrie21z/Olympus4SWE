@@ -142,7 +142,11 @@ export function useZeusTrustFlow({
         projectSlugs.map(async (slug) => {
           try {
             const res = await listProjectVerificationReceipts(slug, { limit: 20 });
-            return [slug, res.receipts ?? []] as const;
+            const canonical =
+              res.latest_by_run && res.latest_by_run.length > 0
+                ? res.latest_by_run
+                : res.receipts ?? [];
+            return [slug, canonical] as const;
           } catch {
             return [slug, null] as const;
           }
@@ -259,11 +263,16 @@ export function useZeusTrustFlow({
               prevProj.state_revision !== proj.state_revision ||
               prevProj.latest_event_seq !== proj.latest_event_seq ||
               prevProj.status !== proj.status ||
+              prevProj.status_badge !== proj.status_badge ||
               (prevProj.hermes_workers?.length ?? 0) !== (proj.hermes_workers?.length ?? 0) ||
               JSON.stringify(prevProj.hermes_workers ?? []) !==
                 JSON.stringify(proj.hermes_workers ?? []) ||
               JSON.stringify(prevProj.post_dag ?? null) !==
-                JSON.stringify(proj.post_dag ?? null)
+                JSON.stringify(proj.post_dag ?? null) ||
+              JSON.stringify(prevProj.stage_pipeline ?? []) !==
+                JSON.stringify(proj.stage_pipeline ?? []) ||
+              JSON.stringify(prevProj.delivery_acceptance ?? null) !==
+                JSON.stringify(proj.delivery_acceptance ?? null)
             ) {
               next[runId] = proj;
               changed = true;

@@ -29,7 +29,6 @@ from olympus.providers.base import LLMResponse, MockLLMProvider
 from olympus.stages.align import AlignStage
 from olympus.stages.orchestrate import OrchestrateStage
 from olympus.stages.technology_stack import technology_stack_check
-from olympus.stages.verify_product import verify_product_delivery
 
 
 def _product() -> tuple[GoalSpec, DesignSpec, TaskPlan]:
@@ -347,42 +346,3 @@ def test_qualifiers_and_english_verbs(tmp_path: Path, summary: str, expected: st
     assert result["status"] == expected
     if expected == "failed":
         assert "vue missing" in result["detail"] and "express missing" in result["detail"]
-
-
-def test_healthy_rest_api_cannot_hide_a_missing_express_dependency(tmp_path: Path) -> None:
-    spec, design, plan = _product()
-    spec = spec.model_copy(update={"deliverable_kind": DeliverableKind.REST_API})
-    design = design.model_copy(update={
-        "spec_hash": spec.content_hash, "architecture_summary": "Use Express for the REST API.",
-    })
-    plan = plan.model_copy(update={
-        "spec_hash": spec.content_hash, "design_hash": design.content_hash, "delivery_checks": [],
-        "tasks": [plan.tasks[0].model_copy(update={"objective": "Serve the API"})],
-    })
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    overlay = tmp_path / "run" / "accepted_overlay"
-    overlay.mkdir(parents=True)
-    (overlay / "package.json").write_text("{}")
-    (overlay / "app.py").write_text("""
-import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header('Content-Type', 'application/json')
-        self.end_headers()
-        self.wfile.write(b'{"status":"ok"}')
-
-ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
-""")
-    result = verify_product_delivery(
-        spec=spec, plan=plan, design=design, workspace_root=repo, overlay_dir=overlay,
-        run_dir=overlay.parent, sandbox_root=tmp_path / "sandboxes", boot_timeout_seconds=8,
-    )
-    checks = {check["name"]: check for check in result.checks}
-    for boot in (1, 2):
-        assert checks[f"primary-surface-{boot}"]["status"] == "passed"
-    assert not result.passed and checks["technology_stack"]["status"] == "failed"
-    assert "express missing" in checks["technology_stack"]["detail"]

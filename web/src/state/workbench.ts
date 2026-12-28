@@ -706,7 +706,7 @@ export class Workbench {
     const s = this.state;
     if (s.runId === runId && s.projection?.run_id === runId) {
       this.pendingDeliveryFocusRunId = null;
-      if (s.projection.delivery_acceptance?.product_verification || s.projection.post_dag) {
+      if (s.projection.post_dag) {
         this.showProductEvidence();
       }
       this.focusDeliverySection();
@@ -964,7 +964,7 @@ export class Workbench {
     if (pendingDeliveryFocus) {
       this.pendingDeliveryFocusRunId = null;
       s.view = "topology";
-      if (projection.delivery_acceptance?.product_verification || projection.post_dag) {
+      if (projection.post_dag) {
         s.deliveryEvidence = null;
         s.workflowNode = null;
         s.productInspectionRunId = projection.run_id;
@@ -1031,8 +1031,7 @@ export class Workbench {
     }
     if (
       s.productInspectionRunId &&
-      (s.productInspectionRunId !== projection.run_id ||
-        (!projection.delivery_acceptance?.product_verification && !projection.post_dag))
+      (s.productInspectionRunId !== projection.run_id || !projection.post_dag)
     ) {
       s.productInspectionRunId = null;
     }
@@ -1197,7 +1196,7 @@ export class Workbench {
       !s.projection ||
       !s.runId ||
       s.projection.run_id !== s.runId ||
-      (!s.projection.delivery_acceptance?.product_verification && !s.projection.post_dag)
+      !s.projection.post_dag
     ) {
       return;
     }
@@ -1257,16 +1256,6 @@ export class Workbench {
     }
     if (output.kind === "plan" && output.current) {
       this.openTaskGraph(s.projection.plan?.content_hash);
-      return;
-    }
-    const latestProductSeq =
-      s.projection.delivery_acceptance?.product_verification?.event_seq ?? null;
-    if (
-      output.event_type === "product.verified" &&
-      latestProductSeq != null &&
-      output.event_seq === latestProductSeq
-    ) {
-      this.showProductEvidence();
       return;
     }
     if (output.current) {

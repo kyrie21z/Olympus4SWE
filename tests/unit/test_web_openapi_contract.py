@@ -115,7 +115,6 @@ def test_openapi_covers_every_ariadne_route() -> None:
         "/api/board/stream",
         "/api/runs/{run_id}/task-artifacts/{task_id}/{attempt}",
         "/api/runs/{run_id}/delivery-log/{event_seq}/{position}",
-        "/api/runs/{run_id}/product-artifact/{kind}",
         "/api/providers",
         "/api/workflows",
         "/api/demos",
@@ -185,7 +184,7 @@ def test_openapi_covers_filesystem_browse_and_workspace_clone_contracts() -> Non
     assert {"folder_name", "name"} <= set(clone_request["properties"])
 
 
-def test_openapi_covers_v01_projection_and_product_artifact_contracts() -> None:
+def test_openapi_covers_v01_projection_contracts() -> None:
     schema = build_openapi_schema()
     components = schema["components"]["schemas"]
 
@@ -199,21 +198,8 @@ def test_openapi_covers_v01_projection_and_product_artifact_contracts() -> None:
     )
     assert "review_deferred" not in node.get("required", [])
 
-    product = components["ProductVerificationView"]
-    assert product["additionalProperties"] is False
-    assert set(product["properties"]) == {
-        "passed",
-        "summary",
-        "failures",
-        "event_seq",
-        "verified_at",
-        "checks",
-        "has_report",
-        "has_boot_log",
-        "has_screenshot",
-        "screenshot_sha256",
-    }
-    assert product["properties"]["checks"]["items"]["$ref"].endswith("ProductCheckItem")
+    assert "ProductVerificationView" not in components
+    assert "/api/runs/{run_id}/product-artifact/{kind}" not in schema["paths"]
 
     post_dag = components["PostDagSummary"]
     assert post_dag["additionalProperties"] is False
@@ -228,20 +214,6 @@ def test_openapi_covers_v01_projection_and_product_artifact_contracts() -> None:
 
     waterfall = components["WaterfallTurn"]
     assert waterfall["properties"]["receipt"]["anyOf"][1] == {"type": "null"}
-
-    artifact = schema["paths"]["/api/runs/{run_id}/product-artifact/{kind}"]["get"]
-    assert set(artifact["responses"]) == {"200", "400", "404"}
-    assert set(artifact["responses"]["200"]["content"]) == {
-        "application/json",
-        "text/plain",
-        "image/png",
-    }
-    assert artifact["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "object"
-    kind = next(p for p in artifact["parameters"] if p["name"] == "kind")
-    assert set(kind["schema"]["enum"]) == {"report", "boot_log", "screenshot"}
-    assert artifact["responses"]["404"]["content"]["application/json"]["schema"][
-        "$ref"
-    ].endswith("ErrorResponse")
 
 
 def test_openapi_board_projection_contract_is_concrete() -> None:

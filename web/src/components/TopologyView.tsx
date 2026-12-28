@@ -3,10 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import type {
   DeliveryOutputView,
   PostDagSummary,
-  ProductVerificationView,
   RunProjection,
 } from "../api/types";
-import { productArtifactUrl } from "../api/client";
 import { tr, useI18n, useT } from "../i18n";
 import { dagGraphProps } from "../lib/graphProps";
 import { taskDispatchStates } from "../lib/taskDispatch";
@@ -27,7 +25,6 @@ import {
   WORKFLOW_LABELS,
 } from "../lib/labels";
 import type { Workbench, WorkbenchState } from "../state/workbench";
-import { BrowserEvidence, describeProblems, isBusinessCheck, VerificationBadge } from "./BrowserEvidence";
 import { RecordedArtifactCards } from "./Artifacts";
 import { DagGraphHost } from "./GraphHost";
 import { WorkflowStages } from "./WorkflowStages";
@@ -199,8 +196,7 @@ export function DeliveryOutputBanner({
     projection &&
       state.view === "topology" &&
       deliveryOutput &&
-      (projection.status === "completed" ||
-        projection.delivery_acceptance?.product_verification?.passed),
+      projection.status === "completed",
   );
   if (!showBanner || !projection || !deliveryOutput) return null;
   return (
@@ -224,16 +220,6 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
   const outputs = projection.key_outputs || [];
   const latest = outputs[0];
   const budget = projection.budget;
-  const latestProductSeq =
-    projection.delivery_acceptance?.product_verification?.event_seq ?? null;
-  const isLatestProduct = (item: (typeof outputs)[number] | undefined): boolean =>
-    Boolean(
-      item &&
-        item.event_type === "product.verified" &&
-        latestProductSeq != null &&
-        item.event_seq === latestProductSeq,
-    );
-  const latestIsProduct = isLatestProduct(latest);
   const dynamicGraph = projection.dynamic_execution_graph;
   if (dynamicGraph && !latest && outputs.length === 0) {
     const nodes = dynamicGraph.nodes ?? [];
@@ -356,11 +342,9 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
           onClick={() => void workbench.openOutput(workbench.state.projection?.key_outputs?.[0])}
         >
           {latest
-            ? latestIsProduct
-              ? t("查看实机证据")
-              : latest.current || latest.detail_available
-                ? OUTPUT_ACTIONS[latest.kind]
-                : t("查看版本记录")
+            ? latest.current || latest.detail_available
+              ? OUTPUT_ACTIONS[latest.kind]
+              : t("查看版本记录")
             : ""}
         </button>
       </div>
@@ -369,7 +353,6 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
         <ol id="run-output-versions">
           {outputs.map((output) => {
             const detail = state.attemptDetails[output.key];
-            const isProductOutput = isLatestProduct(output);
             return (
               <li key={output.key} data-output-key={output.key} tabIndex={-1}>
                 <span>{output.summary}</span>
@@ -378,14 +361,14 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
                     ? `${output.artifact_id} · ${output.content_hash}`
                     : new Date(output.created_at).toLocaleString()}
                 </code>
-                {isProductOutput || output.current || output.detail_available ? (
+                {output.current || output.detail_available ? (
                   <button
                     type="button"
                     className="btn"
                     data-history-output={output.key}
                     onClick={() => void workbench.openOutput(output)}
                   >
-                    {isProductOutput ? t("查看实机证据") : OUTPUT_ACTIONS[output.kind]}
+                    {OUTPUT_ACTIONS[output.kind]}
                   </button>
                 ) : null}
                 {detail ? (
@@ -430,133 +413,6 @@ function workflowBadge(projection: RunProjection | null): string {
   return `${label} · ${workflow.topology || "topology"} · stop=${workflow.stop_after || "-"}${
     currentText ? tr(" · 当前 {current}", { current: currentText }) : ""
   }`;
-}
-
-function ProductVerificationCard({
-  workbench,
-  runId,
-  openTemplates,
-  verification,
-  output,
-}: {
-  workbench: Workbench;
-  runId: string;
-  openTemplates?: () => void;
-  verification: ProductVerificationView;
-  output: DeliveryOutputView | null;
-}) {
-  const t = useT();
-  const checks = (verification.checks || []).filter((c) => !isBusinessCheck(c));
-  const journey = verification.checks?.some((c) => c.name.startsWith("browser_step_"));
-  const failures = describeProblems(verification);
-  const screenshotSuppressed = checks.some(
-    (check) => check.name === "screenshot" && check.status !== "passed",
-  );
-  const shotUrl =
-    verification.has_screenshot && !screenshotSuppressed
-      ? productArtifactUrl(
-          runId,
-          "screenshot",
-          verification.event_seq,
-          verification.screenshot_sha256,
-        )
-      : null;
-  const bootLogUrl = verification.has_boot_log
-    ? productArtifactUrl(runId, "boot_log", verification.event_seq)
-    : null;
-  const reportUrl = verification.has_report
-    ? productArtifactUrl(runId, "report", verification.event_seq)
-    : null;
-  return (
-    <article
-      className="card product-e2e-card"
-      id="product-verification-card"
-      data-passed={verification.passed ? "true" : "false"}
-      aria-label={t("实机端到端验收")}
-    >
-      <div className="card-head">
-        <div className="view-head-meta">
-          <h3 className="card-title">{t("Product E2E 实机验收")}</h3>
-          <VerificationBadge verification={verification} />
-        </div>
-        <span className="card-note">
-          {`#${verification.event_seq} · ${new Date(verification.verified_at).toLocaleString("zh-CN")}`}
-        </span>
-      </div>
-      <div className="product-e2e-body">
-        <div className="product-e2e-copy">
-          {verification.summary && !journey ? <p>{verification.summary}</p> : null}
-          {failures.length ? (
-            <ul className="product-e2e-failures"
-                data-unverified={verification.checks?.some((c) => c.status === "unverified")}
-                aria-label={t("实机失败项")}>
-              {failures.map((item, idx) => (
-                <li key={idx}>{item}</li>
-              ))}
-            </ul>
-          ) : null}
-          {checks.length ? (
-            <div className="product-e2e-checks" aria-label={t("实机检查项")}>
-              {checks.map((check, idx) => {
-                const ok = check.status === "passed";
-                const skipped =
-                  check.status === "skipped" || check.status.startsWith("skipped_");
-                const variant = ok ? "ok" : skipped ? "muted" :
-                  check.status === "unverified" ? "warn" : "bad";
-                const glyph = ok ? "✓" : skipped ? "—" : check.status === "unverified" ? "?" : "✕";
-                return (
-                  <Badge variant={variant} key={`${check.name}-${idx}`}>
-                    {`${glyph} ${check.name}${check.port ? `:${check.port}` : ""}`}
-                  </Badge>
-                );
-              })}
-            </div>
-          ) : null}
-          {output ? (
-            <DeliveryOutputBox
-              workbench={workbench}
-              runId={runId}
-              output={output}
-              idPrefix="product-delivery"
-            />
-          ) : null}
-          <div className="product-e2e-actions">
-            <button
-              type="button"
-              className="btn"
-              id="btn-inspect-product-e2e"
-              aria-controls="dock"
-              onClick={() => workbench.showProductEvidence()}
-            >
-              {t("在检查器查看实机证据")}
-            </button>
-            {bootLogUrl ? (
-              <a className="btn btn-quiet" href={bootLogUrl} target="_blank" rel="noopener">
-                {t("启动日志 (boot.log)")}
-              </a>
-            ) : null}
-            {reportUrl ? (
-              <a className="btn btn-quiet" href={reportUrl} target="_blank" rel="noopener">
-                {t("验证报告 (report.json)")}
-              </a>
-            ) : null}
-          </div>
-        </div>
-        {shotUrl && !journey ? (
-          <button
-            type="button"
-            className="product-e2e-thumb"
-            aria-label={t("在检查器查看实机首页截图")}
-            onClick={() => workbench.showProductEvidence()}
-          >
-            <img key={shotUrl} src={shotUrl} alt={t("实机首页截图")} loading="lazy" />
-          </button>
-        ) : null}
-      </div>
-      <BrowserEvidence key={runId + ":" + verification.event_seq} verification={verification}
-        shotUrl={shotUrl} openTemplates={openTemplates} />
-    </article>
-  );
 }
 
 function PostDagCard({ workbench, postDag }: { workbench: Workbench; postDag: PostDagSummary }) {
@@ -633,15 +489,14 @@ function PostDagCard({ workbench, postDag }: { workbench: Workbench; postDag: Po
 function DeliveryAcceptanceSection({ workbench, projection }: { workbench: Workbench; projection: RunProjection | null }) {
   const t = useT();
   const review = projection?.delivery_acceptance;
-  const productVerification = review?.product_verification ?? null;
   const deliveryOutput = review?.output ?? null;
   const postDag = projection?.post_dag ?? null;
   const hasCriteria = Boolean(review && review.criteria.length);
   const showStandaloneOutput = Boolean(
-    projection && !productVerification && deliveryOutput && projection.status === "completed",
+    projection && deliveryOutput && projection.status === "completed",
   );
   const hidden =
-    !projection || (!hasCriteria && !productVerification && !postDag && !showStandaloneOutput);
+    !projection || (!hasCriteria && !postDag && !showStandaloneOutput);
   return (
     <section className="delivery-acceptance" id="delivery-acceptance" aria-labelledby="delivery-title" hidden={hidden}>
       <header className="view-head">
@@ -663,22 +518,6 @@ function DeliveryAcceptanceSection({ workbench, projection }: { workbench: Workb
             : null}
         </div>
       </header>
-      {projection && productVerification ? (
-        <ProductVerificationCard
-          workbench={workbench}
-          runId={projection.run_id}
-          verification={productVerification}
-          openTemplates={projection.spec?.deliverable_kind === "web_app" ? () => {
-            workbench.setView("design");
-            const panel = document.querySelector<HTMLDetailsElement>("#run-spec-detail .browser-templates");
-            if (!panel) return;
-            panel.open = true;
-            panel.querySelector("summary")?.focus();
-            panel.scrollIntoView({ block: "start" });
-          } : undefined}
-          output={deliveryOutput}
-        />
-      ) : null}
       {showStandaloneOutput && projection && deliveryOutput ? (
         <article className="card delivery-output-card" id="delivery-output-card">
           <DeliveryOutputBox

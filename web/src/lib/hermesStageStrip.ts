@@ -108,7 +108,9 @@ export function resolveHeaderStagePipeline(
 
   const deliveryFailed = (projection.delivery_acceptance?.counts.failed ?? 0) > 0;
   const deliveryPassed =
-    projection.delivery_acceptance?.product_verification?.passed === true;
+    (projection.delivery_acceptance?.counts.passed ?? 0) > 0 &&
+    !deliveryFailed &&
+    (projection.delivery_acceptance?.counts.unverified ?? 0) === 0;
   const latestPostDagRound = projection.post_dag?.rounds?.length
     ? projection.post_dag.rounds[projection.post_dag.rounds.length - 1]
     : null;

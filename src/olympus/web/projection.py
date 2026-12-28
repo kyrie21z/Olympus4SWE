@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
+import stat
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import Any, TypedDict
 
 from pydantic import ValidationError
 
-import olympus.web.acceptance as delivery_review
 from olympus.core.contracts import (
     ApprovalTarget,
     BudgetLedger,
@@ -3027,11 +3030,9 @@ def _build_run_progress(
                 "summary": summary,
             }
         elif kind == "product.verified":
-            verification = delivery_review.latest_product_verification([event], run_dir)
-            if verification is None:
-                continue
-            passed = bool(verification["passed"])
-            failure_count = len(verification["failures"])
+            passed = bool(payload.get("passed", False))
+            failures = payload.get("failures")
+            failure_count = len(failures) if isinstance(failures, list) else 0
             summary = (
                 "产品端到端验证通过"
                 if passed
@@ -3323,7 +3324,7 @@ def _latest_post_dag_verdict(
     cycle = latest.payload.get("review_cycle")
     if not isinstance(cycle, int) or isinstance(cycle, bool) or cycle < 1:
         return None
-    raw = delivery_review.open_safe_artifact_bytes(
+    raw = _open_safe_artifact_bytes(
         artifacts_root, run_dir.name, "artifacts", "post_dag", f"round-{cycle}", "verdict.json"
     )
     if raw is None:
@@ -4070,17 +4071,13 @@ def build_run_projection(
     }
 
     fallback_run_dir = default_artifacts_root(store, Path(workspace_root).resolve()) / run_id
-    delivery_acceptance = delivery_review.build_delivery_acceptance(
+    delivery_acceptance = _build_delivery_acceptance(
         spec if spec_approved else None,
         plan if plan_approved else None,
         [event for event in events if event.state_revision <= snap["state_revision"]],
         run_dir,
-        artifacts_root=resolved_artifacts_root,
         workspace_root=workspace_root,
         fallback_run_dir=fallback_run_dir,
-    )
-    product_verification = delivery_review.latest_product_verification(
-        events, run_dir, artifacts_root=resolved_artifacts_root
     )
     post_dag = _build_post_dag_summary(
         events, snap["status"], run_dir, artifacts_root=resolved_artifacts_root
@@ -4564,8 +4561,9 @@ def build_run_projection(
         elif tasks and all(
             task.status in (TaskStatus.ACCEPTED, TaskStatus.CANCELLED) for task in tasks
         ):
-            product_failed = (
-                product_verification is not None and not product_verification["passed"]
+            delivery_failed = bool(
+                delivery_acceptance is not None
+                and delivery_acceptance["counts"]["failed"] > 0
             )
             post_dag_failed = bool(
                 post_dag is not None
@@ -4597,16 +4595,12 @@ def build_run_projection(
                 "review_output_invalid",
                 "turn_cancelled",
             )
-            failed = product_failed or post_dag_failed or blocking_status
+            failed = delivery_failed or post_dag_failed or blocking_status
             pieces: list[str] = []
             if status_failure:
                 pieces.append(status_failure)
             elif blocking_status and status_reason:
                 pieces.append(status_reason)
-            if product_verification is not None:
-                if not blocking_status and product_verification["summary"]:
-                    pieces.append(product_verification["summary"])
-                pieces.extend(product_verification["failures"][:2])
             if post_dag is not None and post_dag["rounds"]:
                 latest_round = post_dag["rounds"][-1]
                 if not blocking_status or latest_round["outcome"] in ("failed", "rejected"):
@@ -5238,6 +5232,275 @@ def build_workspace_counts(
         elif run["ball_holder"] == "human":
             counts[workspace_id]["pending_ruling_count"] += 1
     return counts
+
+
+_DELIVERY_VERSION_RE = re.compile(r"sha256:[a-f0-9]{64}")
+_DELIVERY_RECEIPT_ID_RE = re.compile(r"delivery-[a-f0-9]{12}")
+_DELIVERY_SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules"})
+
+
+def _valid_artifact_segment(part: str) -> bool:
+    return bool(part) and part not in (".", "..") and "/" not in part and "\\" not in part
+
+
+def _open_safe_artifact_bytes(trusted_root: Path, *parts: str) -> bytes | None:
+    """Read one regular file strictly under ``trusted_root`` without following symlinks."""
+    if not parts or not all(_valid_artifact_segment(part) for part in parts):
+        return None
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if os.open not in os.supports_dir_fd or not o_directory or not o_nofollow:
+        return None
+    dir_flags = os.O_RDONLY | o_directory | o_nofollow
+    file_flags = os.O_RDONLY | o_nofollow | getattr(os, "O_NONBLOCK", 0)
+    try:
+        root_resolved = trusted_root.resolve()
+        if not root_resolved.is_dir():
+            return None
+        cur_fd = os.open(str(root_resolved), os.O_RDONLY | o_directory)
+        try:
+            for directory in parts[:-1]:
+                nxt_fd = os.open(directory, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+            fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        finally:
+            os.close(cur_fd)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _evidence_log_path(run_dir: Path, receipt_id: str, position: int) -> Path:
+    path = run_dir.resolve() / "artifacts" / receipt_id / f"check-{position}.log"
+    if path.resolve() != path or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Delivery evidence log must be a regular file")
+    return path
+
+
+def read_delivery_log(run_dir: Path, evidence: dict[str, Any]) -> bytes | None:
+    """Read the complete log for a delivery-check evidence reference."""
+    try:
+        receipt_id = evidence.get("receipt_id")
+        position = evidence.get("check_position")
+        if (
+            not isinstance(receipt_id, str)
+            or not _DELIVERY_RECEIPT_ID_RE.fullmatch(receipt_id)
+            or type(position) is not int
+            or position < 1
+        ):
+            return None
+        path = _evidence_log_path(run_dir, receipt_id, position)
+        log = path.read_bytes()
+        return log if sha256(log).hexdigest() == evidence["log_hash"] else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _current_delivery_receipt(events: list[RunEvent], plan: TaskPlan) -> RunEvent | None:
+    for event in reversed(events):
+        if event.event_type in {"plan.saved", "task.leased", "task.retried_by_human"}:
+            return None
+        if event.event_type == "delivery.checks_completed" and event.actor == "chronos":
+            receipt = event.payload
+            if (
+                receipt.get("plan_hash") == plan.content_hash
+                and receipt.get("spec_hash") == plan.spec_hash
+            ):
+                return event
+            return None
+    return None
+
+
+def _delivery_check_evidence(
+    run_dir: Path, event: RunEvent, position: int, key: tuple[str, int]
+) -> tuple[dict[str, Any] | None, str]:
+    receipt = event.payload
+    version = receipt.get("delivery_version")
+    receipt_id = receipt.get("receipt_id")
+    results = receipt.get("results")
+    if not isinstance(results, list) or len(results) < position:
+        return None, "缺少此条件的实际执行记录"
+    result = results[position - 1]
+    if (
+        not isinstance(result, dict)
+        or type(result.get("criterion_index")) is not int
+        or (result.get("requirement_id"), result.get("criterion_index")) != key
+    ):
+        return None, "执行记录无法定位到此条件"
+    raw_reason = result.get("reason")
+    if isinstance(raw_reason, str) and raw_reason:
+        return None, raw_reason
+    if (
+        not isinstance(version, str)
+        or not _DELIVERY_VERSION_RE.fullmatch(version)
+        or result.get("delivery_version") != version
+    ):
+        return None, "无法确认执行记录对应当前交付版本"
+    exit_code = result.get("exit_code")
+    if (
+        not isinstance(receipt_id, str)
+        or not _DELIVERY_RECEIPT_ID_RE.fullmatch(receipt_id)
+        or type(exit_code) is not int
+        or not 0 <= exit_code < 126
+    ):
+        return None, "缺少可核验的验收日志或退出码"
+    try:
+        log_path = _evidence_log_path(run_dir, receipt_id, position)
+        with log_path.open("rb") as log_file:
+            if file_digest(log_file, "sha256").hexdigest() != result.get("log_hash"):
+                return None, "验收日志与记录的指纹不一致"
+            log_file.seek(0)
+            log = log_file.read(8001)
+    except (OSError, ValueError, RuntimeError):
+        return None, "验收日志缺失或不可读"
+    return {
+        "delivery_version": version,
+        "event_seq": event.event_seq,
+        "receipt_id": receipt_id,
+        "check_position": position,
+        "log_hash": result["log_hash"],
+        "exit_code": exit_code,
+        "log": log[:8000].decode("utf-8", errors="replace") + ("\n…" if len(log) > 8000 else ""),
+    }, "" if exit_code == 0 else f"验收命令退出码 {exit_code}，详见执行日志"
+
+
+def _build_lightweight_delivery_output(
+    spec: GoalSpec,
+    run_dir: Path,
+    *,
+    workspace_root: Path | str | None = None,
+    fallback_run_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    base_dir = run_dir
+    overlay = run_dir / "accepted_overlay"
+    if overlay.is_symlink():
+        return None
+    if not overlay.is_dir() and fallback_run_dir is not None:
+        alt = fallback_run_dir / "accepted_overlay"
+        if alt.is_symlink():
+            return None
+        if alt.is_dir():
+            base_dir = fallback_run_dir
+            overlay = alt
+    if not overlay.is_dir():
+        return None
+    resolved_overlay = overlay.resolve()
+    if not resolved_overlay.is_relative_to(base_dir.resolve()):
+        return None
+    resolved_ws = Path(workspace_root).resolve() if workspace_root else resolved_overlay
+    top_entries: list[str] = []
+    file_count = 0
+    try:
+        for entry in sorted(resolved_overlay.iterdir(), key=lambda p: p.name):
+            if entry.name in _DELIVERY_SKIP_DIRS or entry.is_symlink():
+                continue
+            if len(top_entries) < 12:
+                top_entries.append(f"{entry.name}/" if entry.is_dir() else entry.name)
+        for root_str, dirnames, filenames in os.walk(resolved_overlay, followlinks=False):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in _DELIVERY_SKIP_DIRS and not (Path(root_str) / d).is_symlink()
+            ]
+            file_count += sum(
+                1 for fn in filenames if not (Path(root_str) / fn).is_symlink()
+            )
+            if file_count >= 5000:
+                break
+    except OSError:
+        return None
+    return {
+        "output_dir": str(resolved_overlay),
+        "windows_output_dir": None,
+        "workspace_root": str(resolved_ws),
+        "same_as_workspace": resolved_overlay == resolved_ws,
+        "file_count": file_count,
+        "top_level_entries": top_entries,
+        "deliverable_kind": spec.deliverable_kind.value if spec.deliverable_kind else None,
+        "entrypoint": None,
+        "launch_command": None,
+        "windows_launch_command": None,
+    }
+
+
+def _build_delivery_acceptance(
+    spec: GoalSpec | None,
+    plan: TaskPlan | None,
+    events: list[RunEvent],
+    run_dir: Path,
+    *,
+    workspace_root: Path | str | None = None,
+    fallback_run_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    if spec is None:
+        return None
+    counts = {"passed": 0, "failed": 0, "unverified": 0}
+    rows = []
+    mappings: dict[tuple[str, int], list[int]] = defaultdict(list)
+    risks: dict[str, list[str]] = defaultdict(list)
+    receipt = None
+    if plan is not None and (plan.spec_id, plan.spec_hash) == (spec.spec_id, spec.content_hash):
+        receipt = _current_delivery_receipt(events, plan)
+        for position, check in enumerate(plan.delivery_checks, start=1):
+            mappings[check.requirement_id, check.criterion_index].append(position)
+        for task in plan.tasks:
+            if task.accepted_risk_reason:
+                for requirement_id in task.requirement_refs:
+                    risks[requirement_id].append(f"{task.task_id}：{task.accepted_risk_reason}")
+
+    requirement_counts = Counter(req.id for req in spec.requirements)
+    for req in spec.requirements:
+        for index, text in enumerate(req.acceptance_criteria, start=1):
+            key = (req.id, index)
+            status = "unverified"
+            evidence = None
+            positions = mappings.get(key, [])
+            risk_reasons = list(dict.fromkeys(risks[req.id]))
+            if risk_reasons:
+                reason = "人工接受风险：" + "；".join(risk_reasons)
+            elif requirement_counts[req.id] != 1 or len(positions) != 1:
+                reason = "缺少此条件与交付验收检查的可靠映射"
+            elif receipt is None:
+                reason = "缺少与当前交付版本对应的实际执行记录"
+            else:
+                evidence, reason = _delivery_check_evidence(run_dir, receipt, positions[0], key)
+                if evidence:
+                    status = "passed" if evidence["exit_code"] == 0 else "failed"
+
+            counts[status] += 1
+            rows.append(
+                {
+                    "requirement_id": req.id,
+                    "criterion_index": index,
+                    "text": text,
+                    "status": status,
+                    "reason": reason,
+                    "risk_accepted": bool(risk_reasons),
+                    "evidence": evidence,
+                }
+            )
+    output = _build_lightweight_delivery_output(
+        spec, run_dir, workspace_root=workspace_root, fallback_run_dir=fallback_run_dir
+    )
+    return {
+        "spec_id": spec.spec_id,
+        "spec_version": spec.version,
+        "spec_hash": spec.content_hash,
+        "counts": counts,
+        "criteria": rows,
+        "output": output,
+    }
 
 
 # Backward-compatible re-export: demo seeding historically lived in this module.

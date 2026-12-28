@@ -326,7 +326,7 @@ def test_goal_spec_to_acceptance_spec_determinism_and_traceability() -> None:
     assert spec_a.source_run_id == "run-abc"
     assert spec_a.frozen_by == "user"
     assert spec_a.risk_tier in ("standard", "full")
-    assert spec_a.pilot_checklist_ids
+    assert spec_a.pilot_checklist_ids == []
     assert all(c.pilot_item_id is None for c in spec_a.criteria)
 
     ids = [c.criterion_id for c in spec_a.criteria]

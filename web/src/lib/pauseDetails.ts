@@ -361,8 +361,6 @@ export function pauseKindDisplayKey(kind: string): string {
       return "基础设施异常";
     case "verification_stop_loss":
       return "验证止损";
-    case "holdout_mutation_approval":
-      return "保留集变更审批";
     case "manual_pause":
       return "人工暂停";
     case "clarify":

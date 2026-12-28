@@ -1,9 +1,8 @@
 import { ArrowUpRight, ChevronRight } from "lucide-react";
-import { VerificationBadge } from "./BrowserEvidence";
-import { useEffect, useState, type ReactNode } from "react";
+import { type ReactNode } from "react";
 
 import type { DagNode, DeliveryAcceptance, DeliveryCriterion, RunProjection } from "../api/types";
-import { deliveryLogUrl, fetchProductArtifactText, productArtifactUrl } from "../api/client";
+import { deliveryLogUrl } from "../api/client";
 import { useT } from "../i18n";
 import { localized } from "../i18n/localized";
 import { tr } from "../i18n/translate";
@@ -438,185 +437,22 @@ function deliveryDock(projection: RunProjection, review: DeliveryAcceptance, row
   };
 }
 
-function ProductArtifactPreview({
-  runId,
-  kind,
-  title,
-  linkLabel,
-  cacheKey,
-  version,
-}: {
-  runId: string;
-  kind: "boot_log" | "report";
-  title: string;
-  linkLabel: string;
-  cacheKey: string;
-  version?: number;
-}) {
-  const t = useT();
-  const [content, setContent] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let active = true;
-    setContent(null);
-    setError(null);
-    fetchProductArtifactText(runId, kind, version)
-      .then((text) => {
-        if (!active) return;
-        setContent(text.length > 16000 ? `${text.slice(0, 16000)}\n…` : text);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError((err as Error).message || t("读取产物失败"));
-      });
-    return () => {
-      active = false;
-    };
-  }, [runId, kind, cacheKey, version]);
-  const url = productArtifactUrl(runId, kind, version);
-  return (
-    <Card title={title}>
-      {error ? (
-        <Notice level="bad">{error}</Notice>
-      ) : content === null ? (
-        <p className="card-note">{t("正在读取产物…")}</p>
-      ) : (
-        <pre className="code-block scroller">{content || t("（空文件）")}</pre>
-      )}
-      <a className="btn btn-quiet" href={url} target="_blank" rel="noopener">
-        {linkLabel}
-      </a>
-    </Card>
-  );
-}
-
-function ProductScreenshotCard({ shotUrl }: { shotUrl: string }) {
-  const t = useT();
-  const [unavailable, setUnavailable] = useState(false);
-  useEffect(() => {
-    setUnavailable(false);
-  }, [shotUrl]);
-  return (
-    <Card title={t("浏览器现场截图")}>
-      {unavailable ? (
-        <Notice level="info">{t("当前轮次截图已被新一轮验证更新，等待最新验收结果同步。")}</Notice>
-      ) : (
-        <a
-          className="product-dock-shot"
-          href={shotUrl}
-          target="_blank"
-          rel="noopener"
-          title={t("在新标签页打开原图")}
-        >
-          <img
-            key={shotUrl}
-            src={shotUrl}
-            alt={t("浏览器现场截图")}
-            onError={() => setUnavailable(true)}
-          />
-        </a>
-      )}
-    </Card>
-  );
-}
-
 function productDock(projection: RunProjection): DockContent {
-  const verification = projection.delivery_acceptance?.product_verification ?? null;
-  const output = projection.delivery_acceptance?.output ?? null;
   const postDag = projection.post_dag ?? null;
   const [postDagLabel, postDagVariant] = postDag
     ? POST_DAG_STATUS[postDag.status] || POST_DAG_STATUS.idle
     : POST_DAG_STATUS.idle;
-  const screenshotSuppressed = Boolean(
-    verification?.checks?.some(
-      (check) => check.name === "screenshot" && check.status !== "passed",
-    ),
-  );
-  const shotUrl =
-    verification?.has_screenshot && !screenshotSuppressed
-      ? productArtifactUrl(
-          projection.run_id,
-          "screenshot",
-          verification.event_seq,
-          verification.screenshot_sha256,
-        )
-      : null;
-  const cacheKey = `${projection.state_revision}:${verification?.event_seq ?? 0}`;
   const verdict = postDag?.latest_argus_verdict ?? null;
   return {
-    title: tr("实机交付验收 · Product E2E"),
+    title: tr("Post-DAG 交付级复核"),
     stages: (
       <>
-        {verification ? (
-          <VerificationBadge verification={verification} />
-        ) : null}
         {postDag ? <Badge variant={postDagVariant}>{postDagLabel}</Badge> : null}
         {postDag ? <Badge>{tr("{count} 轮记录", { count: postDag.total_rounds })}</Badge> : null}
       </>
     ),
     body: (
       <>
-        {verification ? (
-          <>
-            <Card title={tr("实机验证摘要")}>
-              <KeyValues>
-                <Row label={tr("结论")}>
-                  {verification.summary || (verification.passed ? tr("通过") : tr("未通过"))}
-                </Row>
-                <Row label={tr("记录事件")} mono>
-                  {`#${verification.event_seq}`}
-                </Row>
-                <Row label={tr("检查数")} mono>
-                  {String((verification.checks || []).length)}
-                </Row>
-                {output ? (
-                  <Row label={tr("产物目录")} mono>
-                    {output.output_dir}
-                  </Row>
-                ) : null}
-                {output?.entrypoint ? (
-                  <Row label={tr("启动入口")} mono>
-                    {output.entrypoint}
-                  </Row>
-                ) : null}
-                {output?.launch_command ? (
-                  <Row label={tr("启动命令")} mono>
-                    {output.launch_command}
-                  </Row>
-                ) : null}
-                {output?.windows_launch_command ? (
-                  <Row label={tr("Windows 启动命令")} mono>
-                    {output.windows_launch_command}
-                  </Row>
-                ) : null}
-              </KeyValues>
-              {verification.failures && verification.failures.length ? (
-                <pre className="code-block scroller">{verification.failures.join("\n")}</pre>
-              ) : null}
-            </Card>
-            {shotUrl ? <ProductScreenshotCard shotUrl={shotUrl} /> : null}
-            {verification.has_boot_log ? (
-              <ProductArtifactPreview
-                runId={projection.run_id}
-                kind="boot_log"
-                title={tr("启动日志 (boot.log)")}
-                linkLabel={tr("打开完整启动日志")}
-                cacheKey={cacheKey}
-                version={verification.event_seq}
-              />
-            ) : null}
-            {verification.has_report ? (
-              <ProductArtifactPreview
-                runId={projection.run_id}
-                kind="report"
-                title={tr("验证报告 (report.json)")}
-                linkLabel={tr("打开完整验证报告")}
-                cacheKey={cacheKey}
-                version={verification.event_seq}
-              />
-            ) : null}
-          </>
-        ) : null}
         {verdict ? (
           <Card title={tr("Argus 全局交付复核")}>
             <KeyValues>
@@ -674,7 +510,7 @@ function dockContent(workbench: Workbench, state: WorkbenchState): DockContent {
   }
   if (
     state.productInspectionRunId === projection.run_id &&
-    (projection.delivery_acceptance?.product_verification || projection.post_dag)
+    projection.post_dag
   ) {
     return productDock(projection);
   }

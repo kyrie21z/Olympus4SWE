@@ -2,9 +2,8 @@
 
 This module stays inside ``olympus.core`` with zero sibling imports and zero
 subprocess/filesystem side effects:
-- Entity 1: ``AcceptanceSpec`` + built-in scenario ``PILOT_CHECKLIST_CATALOG``
-- Entity 2: ``LaunchCard``, ``HoldoutCase``, ``HoldoutManifest``,
-  ``HoldoutMutationProposal``, ``HoldoutApprovalRecord`` + hash-bound unlock checks
+- Entity 1: ``AcceptanceSpec`` + deterministic risk-tier inference
+- Entity 2: minimal ``LaunchCard``, ``HoldoutCase``, and ``HoldoutManifest``
 - Entity 3 & 4: ``LocalFastCheckReport`` + ``VerificationReceipt`` with
   deterministic anti-hallucination normalization and 2-round stop-loss bounds
 - Phase B+ read-only event payload schema and ``project_verification_summary``
@@ -27,19 +26,10 @@ MAX_VERIFICATION_ROUNDS = 2
 VerificationRiskTier = Literal["light", "standard", "full"]
 AppKind = Literal["web", "api", "cli", "library", "fullstack"]
 HoldoutKind = Literal["command", "http", "browser", "hybrid"]
-HoldoutMutationAction = Literal["add", "update", "disable"]
 IsolationLevel = Literal["os_bwrap", "policy_plus_integrity"]
 VerificationItemStatus = Literal["passed", "failed", "unverified", "skipped"]
 FindingSeverity = Literal["blocking", "advisory"]
 VerificationVerdict = Literal["pass", "fail", "partial", "unverified_only"]
-PilotCategory = Literal[
-    "money_concurrency",
-    "auth_permissions",
-    "forms_edge_inputs",
-    "data_migration",
-    "ui_navigation",
-    "external_degradation",
-]
 
 VERIFICATION_EVENT_SPEC_FROZEN = "verification.spec_frozen"
 VERIFICATION_EVENT_FAST_CHECK_COMPLETED = "verification.fast_check_completed"
@@ -47,357 +37,7 @@ VERIFICATION_EVENT_ROUND_STARTED = "verification.round_started"
 VERIFICATION_EVENT_ROUND_COMPLETED = "verification.round_completed"
 VERIFICATION_EVENT_STOP_LOSS_ESCALATED = "verification.stop_loss_escalated"
 VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED = "verification.extra_round_unlocked"
-VERIFICATION_EVENT_HOLDOUT_PROPOSED = "verification.holdout_proposed"
-VERIFICATION_EVENT_HOLDOUT_UPDATED = "verification.holdout_updated"
 
-
-class PilotChecklistItem(StrictModel):
-    """One reusable scenario pitfall check from the built-in Pilot Checklist."""
-
-    item_id: str = Field(min_length=1)
-    category: PilotCategory
-    title: str = Field(min_length=1)
-    check_prompt: str = Field(min_length=1)
-    keywords: tuple[str, ...] = ()
-    default_risk_tiers: tuple[VerificationRiskTier, ...] = ("standard", "full")
-    recommended_evidence: str = ""
-
-
-PILOT_CHECKLIST_CATALOG: tuple[PilotChecklistItem, ...] = (
-    PilotChecklistItem(
-        item_id="pilot-money-idempotency",
-        category="money_concurrency",
-        title="Double-submit & concurrent redemption guard",
-        check_prompt=(
-            "Rapid duplicate clicks or concurrent requests must not double-charge, "
-            "double-redeem coupons, or create duplicate ledger records."
-        ),
-        keywords=(
-            "coupon",
-            "discount",
-            "payment",
-            "pay",
-            "order",
-            "checkout",
-            "wallet",
-            "balance",
-            "billing",
-            "refund",
-            "concurrent",
-            "race",
-            "优惠券",
-            "支付",
-            "扣款",
-            "下单",
-            "余额",
-            "并发",
-            "退款",
-        ),
-        default_risk_tiers=("full",),
-        recommended_evidence=(
-            "Concurrent HTTP/API request log showing exactly one success "
-            "and rejected duplicates."
-        ),
-    ),
-    PilotChecklistItem(
-        item_id="pilot-money-precision",
-        category="money_concurrency",
-        title="Exact rounding, threshold & partial refund math",
-        check_prompt=(
-            "Boundary thresholds (e.g., exact minimum spend, zero/negative totals, "
-            "fractional cents, partial refunds) must stay exact without float drift."
-        ),
-        keywords=(
-            "price",
-            "amount",
-            "coupon",
-            "discount",
-            "tax",
-            "refund",
-            "currency",
-            "invoice",
-            "decimal",
-            "金额",
-            "满减",
-            "优惠券",
-            "退款",
-            "精度",
-        ),
-        default_risk_tiers=("full",),
-        recommended_evidence=(
-            "Automated test output covering exact threshold, boundary-1, "
-            "and partial refund assertions."
-        ),
-    ),
-    PilotChecklistItem(
-        item_id="pilot-auth-cross-tenant",
-        category="auth_permissions",
-        title="Cross-user / cross-tenant ownership isolation",
-        check_prompt=(
-            "User B must receive 403/404 when reading, editing, or deleting resources "
-            "owned by User A or another team/workspace."
-        ),
-        keywords=(
-            "auth",
-            "permission",
-            "role",
-            "admin",
-            "user",
-            "team",
-            "tenant",
-            "token",
-            "delete",
-            "api",
-            "login",
-            "权限",
-            "鉴权",
-            "越权",
-            "租户",
-            "登录",
-            "删除",
-        ),
-        default_risk_tiers=("standard", "full"),
-        recommended_evidence=(
-            "API/HTTP response log for cross-user access returning 403 or 404 "
-            "with target intact."
-        ),
-    ),
-    PilotChecklistItem(
-        item_id="pilot-auth-unauthenticated",
-        category="auth_permissions",
-        title="Unauthenticated & expired-session rejection",
-        check_prompt=(
-            "Protected routes, mutations, and APIs must reject missing or expired "
-            "credentials cleanly without leaking sensitive payloads."
-        ),
-        keywords=(
-            "auth",
-            "session",
-            "cookie",
-            "jwt",
-            "login",
-            "token",
-            "api",
-            "endpoint",
-            "权限",
-            "登录",
-            "会话",
-        ),
-        default_risk_tiers=("full",),
-        recommended_evidence="HTTP status 401/302 trace for unauthenticated request.",
-    ),
-    PilotChecklistItem(
-        item_id="pilot-form-empty-utf8",
-        category="forms_edge_inputs",
-        title="Empty, whitespace, extreme & non-ASCII/UTF-8 input safety",
-        check_prompt=(
-            "Empty strings, null fields, trailing slashes, special characters, and "
-            "CJK/UTF-8 payloads must not crash parsers, validators, or storage."
-        ),
-        keywords=(
-            "form",
-            "input",
-            "parse",
-            "import",
-            "email",
-            "search",
-            "filter",
-            "url",
-            "utf",
-            "unicode",
-            "csv",
-            "json",
-            "表单",
-            "输入",
-            "空值",
-            "导入",
-            "中文",
-            "搜索",
-            "筛选",
-        ),
-        default_risk_tiers=("light", "standard", "full"),
-        recommended_evidence=(
-            "Test or live request log exercising empty, malformed, "
-            "and UTF-8/CJK inputs."
-        ),
-    ),
-    PilotChecklistItem(
-        item_id="pilot-form-preserve-on-error",
-        category="forms_edge_inputs",
-        title="Validation failure preserves user input & clear feedback",
-        check_prompt=(
-            "Invalid submission must show actionable field errors without wiping "
-            "already-filled fields or silently discarding edits."
-        ),
-        keywords=(
-            "form",
-            "edit",
-            "modal",
-            "dialog",
-            "save",
-            "submit",
-            "channel",
-            "settings",
-            "表单",
-            "弹窗",
-            "编辑",
-            "校验",
-            "保存",
-        ),
-        default_risk_tiers=("standard", "full"),
-        recommended_evidence=(
-            "Browser screenshot or DOM trace after invalid submit showing "
-            "preserved values and error text."
-        ),
-    ),
-    PilotChecklistItem(
-        item_id="pilot-migration-legacy-rows",
-        category="data_migration",
-        title="Backward compatibility with pre-existing database rows",
-        check_prompt=(
-            "Running migrations on existing records created before this change must "
-            "populate safe defaults and render/query old rows with zero errors."
-        ),
-        keywords=(
-            "migration",
-            "migrate",
-            "schema",
-            "column",
-            "table",
-            "sqlite",
-            "postgres",
-            "database",
-            "db",
-            "model",
-            "field",
-            "迁移",
-            "数据库",
-            "老数据",
-            "表结构",
-            "字段",
-        ),
-        default_risk_tiers=("full",),
-        recommended_evidence="Migration log + query/page verification on seeded pre-change rows.",
-    ),
-    PilotChecklistItem(
-        item_id="pilot-migration-dedup-integrity",
-        category="data_migration",
-        title="Import/write normalization & uniqueness integrity",
-        check_prompt=(
-            "Duplicate or normalized-equivalent keys (e.g. trailing slash URLs, case "
-            "variants) must not leave corrupted or uneditable records."
-        ),
-        keywords=(
-            "import",
-            "dedup",
-            "unique",
-            "constraint",
-            "url",
-            "slug",
-            "tag",
-            "sync",
-            "去重",
-            "唯一",
-            "导入",
-        ),
-        default_risk_tiers=("standard", "full"),
-        recommended_evidence="Test log verifying duplicate import followed by clean edit/read.",
-    ),
-    PilotChecklistItem(
-        item_id="pilot-ui-state-persistence",
-        category="ui_navigation",
-        title="Reload, pagination, scroll & modal echo fidelity",
-        check_prompt=(
-            "After saving or navigating back, updated values echo accurately and "
-            "pagination/query parameters/scroll position do not unexpectedly reset."
-        ),
-        keywords=(
-            "ui",
-            "page",
-            "modal",
-            "dialog",
-            "pagination",
-            "scroll",
-            "tag",
-            "list",
-            "view",
-            "frontend",
-            "button",
-            "css",
-            "style",
-            "copy",
-            "文案",
-            "样式",
-            "弹窗",
-            "分页",
-            "滚动",
-            "页面",
-            "前端",
-        ),
-        default_risk_tiers=("light", "standard", "full"),
-        recommended_evidence="Playwright/browser screenshot before & after save/navigation.",
-    ),
-    PilotChecklistItem(
-        item_id="pilot-ui-regression-smoke",
-        category="ui_navigation",
-        title="Primary user flow renders cleanly with zero console/500 errors",
-        check_prompt=(
-            "Key landing/detail views load cleanly with no unhandled JS exceptions, "
-            "broken layouts, or HTTP 5xx responses."
-        ),
-        keywords=(
-            "ui",
-            "web",
-            "frontend",
-            "page",
-            "css",
-            "layout",
-            "theme",
-            "component",
-            "样式",
-            "文案",
-            "页面",
-            "界面",
-        ),
-        default_risk_tiers=("light", "standard", "full"),
-        recommended_evidence="Browser screenshot + zero console error / 5xx log.",
-    ),
-    PilotChecklistItem(
-        item_id="pilot-external-honest-unverified",
-        category="external_degradation",
-        title="External service failure & sandbox-unreachable honesty",
-        check_prompt=(
-            "Timeouts or 5xx responses from external APIs/webhooks degrade safely; "
-            "external flows unreachable in sandbox are explicitly marked unverified."
-        ),
-        keywords=(
-            "webhook",
-            "notify",
-            "notification",
-            "smtp",
-            "email",
-            "stripe",
-            "wechat",
-            "alipay",
-            "slack",
-            "gotify",
-            "apprise",
-            "oauth",
-            "third-party",
-            "external",
-            "通知",
-            "外部",
-            "微信",
-            "邮件",
-            "回调",
-        ),
-        default_risk_tiers=("standard", "full"),
-        recommended_evidence=(
-            "Error-handling test log + explicit unverified tag "
-            "for real external gateway."
-        ),
-    ),
-)
 
 _FULL_RISK_KEYWORDS: tuple[str, ...] = (
     "payment",
@@ -482,54 +122,13 @@ def infer_verification_risk_tier(
     return "standard"
 
 
-def select_pilot_checklist(
-    task_text: str,
-    *,
-    risk_tier: VerificationRiskTier | None = None,
-    changed_paths: Sequence[str] = (),
-    max_items: int = 5,
-) -> list[PilotChecklistItem]:
-    """Select 3-5 relevant built-in Pilot Checklist items (1-2 for light tier)."""
-    tier = risk_tier or infer_verification_risk_tier(task_text, changed_paths)
-    haystack = f"{task_text} {' '.join(changed_paths)}".lower()
-    target_count = min(max_items, 2 if tier == "light" else 5)
-    min_count = 1 if tier == "light" else min(3, target_count)
-
-    scored: list[tuple[int, int, PilotChecklistItem]] = []
-    for index, item in enumerate(PILOT_CHECKLIST_CATALOG):
-        hits = sum(1 for kw in item.keywords if kw in haystack)
-        tier_bonus = 2 if tier in item.default_risk_tiers else 0
-        score = hits * 3 + tier_bonus
-        scored.append((score, -index, item))
-
-    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
-    selected: list[PilotChecklistItem] = []
-    seen_ids: set[str] = set()
-    for score, _neg_idx, item in scored:
-        if len(selected) >= target_count:
-            break
-        if score <= 0 and len(selected) >= min_count:
-            continue
-        if item.item_id not in seen_ids:
-            selected.append(item)
-            seen_ids.add(item.item_id)
-
-    for _score, _neg_idx, item in scored:
-        if len(selected) >= min_count:
-            break
-        if item.item_id not in seen_ids:
-            selected.append(item)
-            seen_ids.add(item.item_id)
-    return selected
-
-
 class AcceptanceCriterion(StrictModel):
     """One verifiable acceptance requirement frozen into an AcceptanceSpec."""
 
     criterion_id: str = Field(default_factory=lambda: new_id("crit"), min_length=1)
     title: str = Field(min_length=1)
     description: str = Field(min_length=1)
-    category: PilotCategory | Literal["custom"] = "custom"
+    category: str = "custom"
     must_verify: bool = True
     external_dep_name: str | None = None
     pilot_item_id: str | None = None
@@ -596,7 +195,6 @@ class LaunchCard(FingerprintedModel):
     unavailable_external_deps: list[UnavailableDependency] = Field(default_factory=list)
     browser_runtime: Literal["none", "playwright", "chromium"] = "none"
     env_allowlist: list[str] = Field(default_factory=list)
-    auto_accept_new_holdout: bool = False
     require_os_holdout_isolation_for_full: bool = True
     notes: str = ""
 
@@ -614,7 +212,6 @@ class LaunchCard(FingerprintedModel):
             ],
             "browser_runtime": self.browser_runtime,
             "env_allowlist": sorted(self.env_allowlist),
-            "auto_accept_new_holdout": self.auto_accept_new_holdout,
             "require_os_holdout_isolation_for_full": self.require_os_holdout_isolation_for_full,
             "notes": self.notes,
         }
@@ -676,121 +273,6 @@ class HoldoutManifest(FingerprintedModel):
             "spec_hashes": dict(sorted(self.spec_hashes.items())),
             "launch_card_hash": self.launch_card_hash,
         }
-
-
-class HoldoutMutationProposal(FingerprintedModel):
-    """Proposal to add a new holdout case or (with human unlock) update/disable an existing one."""
-
-    proposal_id: str = Field(default_factory=lambda: new_id("hprop"), min_length=1)
-    project_slug: str = Field(min_length=1)
-    action: HoldoutMutationAction
-    case_id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
-    proposed_case: HoldoutCase | None = None
-    rationale: str = Field(min_length=1)
-    base_manifest_hash: str = Field(min_length=1)
-    before_case_hash: str | None = None
-    source_run_id: str | None = None
-    created_at: datetime = Field(default_factory=utc_now)
-
-    @model_validator(mode="after")
-    def _validate_action_fields(self) -> HoldoutMutationProposal:
-        if self.action in {"add", "update"}:
-            if self.proposed_case is None:
-                raise ValueError(f"action={self.action!r} requires proposed_case.")
-            if self.proposed_case.case_id != self.case_id:
-                raise ValueError(
-                    f"proposed_case.case_id ({self.proposed_case.case_id!r}) "
-                    f"must match proposal.case_id ({self.case_id!r})."
-                )
-        if self.action in {"update", "disable"} and not self.before_case_hash:
-            raise ValueError(f"action={self.action!r} requires before_case_hash.")
-        return self
-
-    def _hash_payload(self) -> dict[str, Any]:
-        return {
-            "proposal_id": self.proposal_id,
-            "project_slug": self.project_slug,
-            "action": self.action,
-            "case_id": self.case_id,
-            "proposed_case_hash": (
-                self.proposed_case.content_hash if self.proposed_case is not None else None
-            ),
-            "rationale": self.rationale,
-            "base_manifest_hash": self.base_manifest_hash,
-            "before_case_hash": self.before_case_hash,
-        }
-
-
-class HoldoutApprovalRecord(StrictModel):
-    """Human-only hash-bound approval unlocking a holdout proposal."""
-
-    approval_id: str = Field(default_factory=lambda: new_id("hapr"), min_length=1)
-    proposal_id: str = Field(min_length=1)
-    proposal_hash: str = Field(min_length=1)
-    base_manifest_hash: str = Field(min_length=1)
-    approval_source: Literal["user"] = "user"
-    approver: str = Field(default="user", min_length=1)
-    note: str = ""
-    escalation_id: str | None = None
-    approved_at: datetime = Field(default_factory=utc_now)
-
-
-def verify_holdout_approval(
-    proposal: HoldoutMutationProposal,
-    current_manifest: HoldoutManifest,
-    approval: HoldoutApprovalRecord | None,
-    *,
-    auto_accept_new: bool = False,
-) -> tuple[bool, str]:
-    """Deterministically enforce asymmetric holdout governance.
-
-    - ``add``: allowed automatically ONLY when ``auto_accept_new=True`` AND
-      ``proposal.base_manifest_hash == current_manifest.content_hash``; otherwise
-      requires a matching human ``HoldoutApprovalRecord``.
-    - ``update`` / ``disable``: NEVER auto-accepted; strictly requires a matching
-      human ``HoldoutApprovalRecord`` bound to both ``proposal.content_hash`` and
-      ``current_manifest.content_hash``.
-    """
-    if proposal.base_manifest_hash != current_manifest.content_hash:
-        return (
-            False,
-            "Stale holdout proposal: base_manifest_hash does not match current manifest.",
-        )
-
-    if proposal.action == "add":
-        if proposal.case_id in current_manifest.case_hashes:
-            return (
-                False,
-                f"Holdout case {proposal.case_id!r} already exists; "
-                "use action='update' with human unlock.",
-            )
-        if auto_accept_new and approval is None:
-            return True, "auto_accepted_new_case"
-    else:
-        existing_hash = current_manifest.case_hashes.get(proposal.case_id)
-        if existing_hash is None:
-            return False, f"Cannot {proposal.action} missing holdout case {proposal.case_id!r}."
-        if existing_hash != proposal.before_case_hash:
-            return (
-                False,
-                f"Stale holdout mutation: before_case_hash does not match "
-                f"current case {proposal.case_id!r}.",
-            )
-
-    if approval is None:
-        return (
-            False,
-            f"Human approval is required to {proposal.action} holdout case {proposal.case_id!r}.",
-        )
-    if approval.approval_source != "user":
-        return False, "Holdout unlock rejected: approval_source must be 'user'."
-    if approval.proposal_id != proposal.proposal_id:
-        return False, "Holdout unlock rejected: approval.proposal_id mismatch."
-    if approval.proposal_hash != proposal.content_hash:
-        return False, "Holdout unlock rejected: approval.proposal_hash mismatch."
-    if approval.base_manifest_hash != current_manifest.content_hash:
-        return False, "Holdout unlock rejected: approval.base_manifest_hash mismatch."
-    return True, "user_approved"
 
 
 class LocalFastCheckItem(StrictModel):
@@ -1224,7 +706,6 @@ class VerificationStatusProjection(StrictModel):
     latest_receipt_path: str | None = None
     latest_receipt_hash: str | None = None
     artifact_paths: list[str] = Field(default_factory=list)
-    pending_holdout_proposals: list[str] = Field(default_factory=list)
     duration_ms: int = 0
     budget_ratio: float | None = None
 
@@ -1238,9 +719,7 @@ def project_verification_summary(
         "current_phase": "idle",
         "max_rounds": MAX_VERIFICATION_ROUNDS,
         "artifact_paths": [],
-        "pending_holdout_proposals": [],
     }
-    pending_proposals: list[str] = []
 
     for event in events:
         event_type = str(event.get("event_type") or "")
@@ -1325,14 +804,5 @@ def project_verification_summary(
             artifacts = payload.get("artifact_paths")
             if isinstance(artifacts, list):
                 state["artifact_paths"] = [str(p) for p in artifacts]
-        elif event_type == VERIFICATION_EVENT_HOLDOUT_PROPOSED:
-            prop_id = str(payload.get("proposal_id") or "")
-            if prop_id and prop_id not in pending_proposals:
-                pending_proposals.append(prop_id)
-        elif event_type == VERIFICATION_EVENT_HOLDOUT_UPDATED:
-            prop_id = str(payload.get("proposal_id") or "")
-            if prop_id in pending_proposals:
-                pending_proposals.remove(prop_id)
 
-    state["pending_holdout_proposals"] = pending_proposals
     return VerificationStatusProjection.model_validate(state)

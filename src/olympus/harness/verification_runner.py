@@ -8,25 +8,19 @@ out-of-repo holdout suite.
 
 from __future__ import annotations
 
-import importlib
 import json
 import re
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
-from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal, Self
-from urllib.parse import urlsplit
-
-from pydantic import BaseModel, Field, model_validator
+from typing import Any
 
 from olympus.core.verification_contracts import (
     MAX_VERIFICATION_ROUNDS,
     AcceptanceSpec,
     FastCheckSpec,
     HoldoutCase,
-    HoldoutMutationProposal,
     IsolationLevel,
     LaunchCard,
     LocalFastCheckItem,
@@ -307,151 +301,6 @@ def run_deterministic_holdout_commands(
     return items, findings, artifact_paths
 
 
-
-class _Action(BaseModel, extra="forbid", strict=True):
-    op: Literal["click", "fill", "visible", "count", "reload", "navigation"]
-    selector: str = Field(default="", max_length=300)
-    value: str = Field(default="", max_length=1000)
-    count: int | None = Field(default=None, ge=0, le=10000)
-    response_path: str | None = Field(default=None, pattern=r"^/[^?#]*$", max_length=250)
-
-    @model_validator(mode="after")
-    def validate_target(self) -> Self:
-        if self.response_path and self.op != "click":
-            raise ValueError("Response checks require a click")
-        if self.op == "navigation":
-            if not self.value:
-                raise ValueError("Navigation needs an accessible button name")
-        elif self.op != "reload" and not self.selector.strip():
-            raise ValueError("Missing CSS selector")
-        if (self.op == "count") != (self.count is not None):
-            raise ValueError("Count requires an exact number")
-        return self
-
-
-class _BrowserStep(BaseModel, extra="forbid", strict=True):
-    expected: str = Field(min_length=1, max_length=160)
-    actions: list[_Action] = Field(min_length=1, max_length=16)
-
-    @model_validator(mode="after")
-    def require_assertion(self) -> Self:
-        if self.actions[-1].op not in {"visible", "count"}:
-            raise ValueError("End each step with an observable assertion")
-        return self
-
-
-class _BrowserSuite(BaseModel, extra="forbid", strict=True):
-    spec_hash: str
-    before_restart: list[_BrowserStep] = Field(min_length=1, max_length=24)
-    after_restart: list[_BrowserStep] = Field(default_factory=list, max_length=24)
-
-
-class BrowserJourney:
-    """Run trusted, declarative UI assertions against the two verified localhost boots."""
-
-    def __init__(self, suite_path: Path, workspace: Path, spec_hash: str):
-        path = suite_path.resolve(strict=True)
-        if path.is_relative_to(workspace.resolve()) or not path.is_file():
-            raise ValueError("Use an external browser suite")
-        if path.stat().st_size > 512_000:
-            raise ValueError("Browser suite too large")
-        data = path.read_bytes()
-        self.suite = _BrowserSuite.model_validate_json(data)
-        if self.suite.spec_hash != spec_hash:
-            raise ValueError("Browser suite does not match the approved specification")
-        self.digest = sha256(data).hexdigest()
-        self.shot_hash: str | None = None
-        self.checks: list[dict[str, Any]] = [
-            {"name": f"browser_step_{i}", "status": "skipped", "detail": step.expected}
-            for i, step in enumerate(self.suite.before_restart + self.suite.after_restart, 1)
-        ]
-        self.problem: str | None = None
-
-    def probe(self, url: str, boot: int, screenshot: Path) -> None:
-        steps = self.suite.before_restart if boot == 1 else self.suite.after_restart
-        if not steps or self.problem:
-            return
-        offset = 0 if boot == 1 else len(self.suite.before_restart)
-        current = self.checks[offset]
-        self.shot_hash = None
-        try:
-            api = importlib.import_module("playwright.sync_api")
-            with api.sync_playwright() as runtime:
-                browser = runtime.chromium.launch(timeout=15000)
-                try:
-                    context = browser.new_context(service_workers="block", accept_downloads=False)
-                    context.route(
-                        "**/*", lambda route: route.continue_()
-                        if route.request.url.startswith(url + "/") else route.abort(),
-                    )
-                    context.route_web_socket("**/*", lambda ws: ws.close())
-                    page = context.new_page()
-                    page.set_default_timeout(4000)
-                    errors: list[str] = []
-                    page.on("pageerror", lambda _: errors.append("JavaScript error"))
-                    page.on("response", lambda res: errors.append(f"HTTP {res.status}")
-                            if res.status >= 500 else None)
-                    deadline = time.monotonic() + 60
-                    try:
-                        page.goto(url, wait_until="load", timeout=10000)
-                        for i, step in enumerate(steps, offset):
-                            current = self.checks[i]
-                            for action in step.actions:
-                                if time.monotonic() > deadline:
-                                    current["status"] = "unverified"
-                                    self.problem = "Browser suite exceeded the time limit"
-                                    break
-                                self._act(api, page, action)
-                                if errors:
-                                    raise AssertionError(errors[0])
-                            if self.problem:
-                                break
-                            current["status"] = "passed"
-                    except (AssertionError, api.TimeoutError, api.Error):
-                        current["status"] = "failed"
-                        self.problem = f"{current['name']}: {current['detail']} " + (
-                            errors[0] if errors else "UI assertion or interaction failed"
-                        )
-                    image = page.screenshot(timeout=5000)
-                    screenshot.write_bytes(image)
-                    self.shot_hash = sha256(image).hexdigest()
-                    if errors and self.problem is None:
-                        current["status"] = "failed"
-                        self.problem = f"{current['name']}: {errors[0]}"
-                finally:
-                    browser.close()
-        except Exception:
-            # Optional browser binary, launch and artifact failures are not app defects.
-            if current["status"] != "failed":
-                current["status"] = "unverified"
-            self.problem = self.problem or "Browser or screenshot unavailable; re-run verification"
-
-    @staticmethod
-    def _act(api: Any, page: Any, action: _Action) -> None:
-        if action.op == "reload":
-            page.reload(wait_until="load")
-        elif action.op == "navigation":
-            page.get_by_role("navigation").get_by_role(
-                "button", name=action.value, exact=True
-            ).click()
-        else:
-            node = page.locator("css=" + action.selector)
-            if action.op == "fill":
-                node.fill(action.value)
-            elif action.op == "click":
-                if action.response_path:
-                    with page.expect_response(
-                        lambda r: urlsplit(r.url).path == action.response_path
-                    ) as capture:
-                        node.click()
-                    if not capture.value.ok:
-                        raise AssertionError("Business action returned an error")
-                else:
-                    node.click()
-            elif action.op == "count":
-                api.expect(node).to_have_count(action.count, timeout=4000)
-            else:
-                api.expect(node).to_be_visible(timeout=4000)
 
 
 def build_verifier_prompts(
@@ -810,63 +659,4 @@ def build_stop_loss_escalation_draft(
             "Promoting unverified code while blocking findings remain risks user-facing "
             "regressions or data/security defects."
         ),
-    }
-
-
-def build_holdout_mutation_escalation_draft(
-    proposal: HoldoutMutationProposal,
-) -> dict[str, Any]:
-    """Build a Zeus-compatible high-risk human approval draft for mutating an existing holdout."""
-    return {
-        "pause_kind": "holdout_mutation_approval",
-        "category": "approval",
-        "risk_tier": "high",
-        "artifact_hash": proposal.content_hash,
-        "proposal_id": proposal.proposal_id,
-        "proposal_hash": proposal.content_hash,
-        "case_id": proposal.case_id,
-        "question_summary": (
-            f"Human approval required to {proposal.action} existing out-of-repo holdout case "
-            f"'{proposal.case_id}' (proposal={proposal.proposal_id}). "
-            f"Rationale: {proposal.rationale}"
-        ),
-        "options": [
-            {
-                "option_id": "approve_holdout_mutation",
-                "label": f"Approve {proposal.action} on holdout '{proposal.case_id}'",
-                "summary": (
-                    f"Unlock and apply proposal {proposal.proposal_id} "
-                    f"(hash={proposal.content_hash}) against manifest "
-                    f"{proposal.base_manifest_hash}."
-                ),
-                "failure_cost": (
-                    "Weakening or changing an existing regression check may mask real regressions "
-                    "if the business rule did not intentionally change."
-                ),
-                "is_do_nothing_baseline": False,
-            },
-            {
-                "option_id": "reject_holdout_mutation",
-                "label": "Keep existing holdout case unchanged",
-                "summary": (
-                    f"Reject proposal {proposal.proposal_id} and require code changes to satisfy "
-                    "the existing out-of-repo holdout suite."
-                ),
-                "failure_cost": (
-                    "If the business rule intentionally changed, the holdout suite will keep "
-                    "blocking delivery until updated."
-                ),
-                "is_do_nothing_baseline": True,
-            },
-        ],
-        "hermes_evidence": [
-            f"Proposal ID: {proposal.proposal_id}",
-            f"Proposal content hash: {proposal.content_hash}",
-            f"Base manifest hash: {proposal.base_manifest_hash}",
-            f"Target holdout case: {proposal.case_id} (before_hash={proposal.before_case_hash})",
-        ],
-        "known_limitations": [
-            "Automated agents are physically forbidden from modifying existing holdout cases."
-        ],
-        "residual_risk": "Modifying holdout expectations alters the regression safety net.",
     }

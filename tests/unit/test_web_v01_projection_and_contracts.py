@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fastapi.testclient import TestClient
-
 from olympus.core.contracts import (
     AcceptanceCheck,
     ApprovalDecision,
@@ -24,7 +22,6 @@ from olympus.core.contracts import (
 from olympus.core.store import RunStore
 from olympus.web.projection import build_run_projection
 from olympus.web.schemas import RunProjection
-from olympus.web.server import AriadneApp, create_fastapi_app
 
 
 def _seed_approved_run(
@@ -135,74 +132,6 @@ def _append_product_verified(
     )
 
 
-def test_product_verification_and_post_dag_whitelists_drop_unknown_fields(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    run_id = _seed_approved_run(store)
-    verify_dir = tmp_path / ".olympus" / "runs" / run_id / "artifacts" / "verify_product"
-    verify_dir.mkdir(parents=True)
-    (verify_dir / "report.json").write_text('{"ok": true}', encoding="utf-8")
-
-    _append_product_verified(store, run_id, passed=False)
-    store.append_event(
-        run_id=run_id,
-        stage="verify",
-        event_type="post_dag.repro_rechecked",
-        actor="chronos",
-        payload={
-            "repair_round": 1,
-            "checked_count": 2,
-            "still_failing_count": 1,
-            "unexpected": "ignored",
-        },
-    )
-    store.append_event(
-        run_id=run_id,
-        stage="verify",
-        event_type="review.verdict_recorded",
-        actor="argus",
-        payload={
-            "task_id": "post-dag",
-            "attempt": 1,
-            "review_cycle": 1,
-            "passed": False,
-            "important_count": 1,
-            "nit_count": 0,
-            "unexpected": 42,
-        },
-    )
-
-    projection = build_run_projection(store, tmp_path, run_id)
-    RunProjection.model_validate(projection)
-
-    acceptance = projection["delivery_acceptance"]
-    assert acceptance is not None
-    verification = acceptance["product_verification"]
-    assert verification["passed"] is False
-    assert verification["failures"] == ["boot.log 显示启动失败"]
-    assert verification["checks"] == [
-        {"name": "http_boot", "status": "failed", "detail": "GET / 200", "port": 8123}
-    ]
-    assert verification["has_report"] is True
-    assert verification["has_boot_log"] is False
-    assert verification["has_screenshot"] is False
-    assert "/tmp/secret" not in json.dumps(verification, ensure_ascii=False)
-
-    outputs = [item for item in projection["key_outputs"] if item["artifact_id"] == "product"]
-    assert outputs and outputs[0]["kind"] == "verification"
-    assert outputs[0]["current"] is False
-    assert outputs[0]["detail_available"] is False
-    assert "未通过" in outputs[0]["summary"]
-
-    post_dag = projection["post_dag"]
-    assert post_dag is not None
-    assert post_dag["total_rounds"] == 3
-    assert [row["sequence"] for row in post_dag["rounds"]] == [1, 2, 3]
-    assert [row["phase"] for row in post_dag["rounds"]] == ["verify", "recheck", "review"]
-    assert post_dag["rounds"][1]["repro_checked"] == 2
-    assert post_dag["rounds"][1]["repro_failed"] == 1
-    assert post_dag["status"] == "awaiting_human"
 
 
 def test_post_dag_sequences_stay_monotonic_across_human_resume(tmp_path: Path) -> None:
@@ -242,20 +171,6 @@ def test_post_dag_sequences_stay_monotonic_across_human_resume(tmp_path: Path) -
     assert len({row["event_seq"] for row in rounds}) == 3
 
 
-def test_review_delivery_banner_surfaces_failed_product_verification(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    run_id = _seed_approved_run(store)
-    _append_product_verified(store, run_id, passed=False)
-
-    projection = build_run_projection(store, tmp_path, run_id)
-    banner = projection["hitl_banner"]
-    assert banner is not None
-    assert banner["kind"] == "review_delivery"
-    assert banner["tone"] == "danger"
-    assert banner["actions"] == ["retry_workflow"]
-    assert "交付验收未通过" in banner["headline"]
-    assert "boot.log 显示启动失败" in banner["detail"]
-    assert projection["post_dag"]["status"] == "awaiting_human"
 
 
 def test_review_delivery_banner_is_warn_when_delivery_is_clean(tmp_path: Path) -> None:
@@ -270,90 +185,6 @@ def test_review_delivery_banner_is_warn_when_delivery_is_clean(tmp_path: Path) -
     assert banner["actions"] == ["retry_workflow"]
 
 
-def test_product_artifact_endpoint_serves_allowlisted_files_only(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "runs.db")
-    run_id = _seed_approved_run(store)
-    app = AriadneApp(store=store, workspace_root=tmp_path)
-    verify_dir = tmp_path / ".olympus" / "runs" / run_id / "artifacts" / "verify_product"
-    verify_dir.mkdir(parents=True)
-    (verify_dir / "report.json").write_text('{"ok": true}', encoding="utf-8")
-    (verify_dir / "boot.log").write_text("ready\n", encoding="utf-8")
-    png = b"\x89PNG\r\n\x1a\nfake"
-    (verify_dir / "home.png").write_bytes(png)
-
-    with TestClient(create_fastapi_app(app)) as client:
-        proj = client.get(f"/api/runs/{run_id}").json()["projection"]
-        from hashlib import sha256
-
-        _append_product_verified(
-            store,
-            run_id,
-            passed=True,
-            extra={
-                "screenshot_path": str(verify_dir / "home.png"),
-                "screenshot_sha256": sha256(png).hexdigest(),
-            },
-        )
-        proj = client.get(f"/api/runs/{run_id}").json()["projection"]
-        assert proj["delivery_acceptance"]["product_verification"]["has_screenshot"] is True
-
-        report = client.get(f"/api/runs/{run_id}/product-artifact/report")
-        assert report.status_code == 200
-        assert report.headers["content-type"].startswith("application/json")
-        assert report.headers["cache-control"] == "no-store"
-        assert report.json() == {"ok": True}
-
-        boot = client.get(f"/api/runs/{run_id}/product-artifact/boot_log")
-        assert boot.status_code == 200
-        assert boot.headers["content-type"].startswith("text/plain")
-        assert boot.headers["cache-control"] == "no-store"
-        assert boot.text == "ready\n"
-
-        shot = client.get(f"/api/runs/{run_id}/product-artifact/screenshot")
-        assert shot.status_code == 200
-        assert shot.headers["content-type"] == "image/png"
-        assert shot.headers["cache-control"] == "no-store"
-        assert shot.content == png
-
-        assert client.get(f"/api/runs/{run_id}/product-artifact/secrets").status_code == 400
-        assert client.get("/api/runs/run-missing/product-artifact/report").status_code == 404
-
-        (verify_dir / "boot.log").unlink()
-        missing = client.get(f"/api/runs/{run_id}/product-artifact/boot_log")
-        assert missing.status_code == 404
-        assert missing.headers["cache-control"] == "no-store"
-
-        outside = tmp_path / "outside.log"
-        outside.write_text("secret\n", encoding="utf-8")
-        (verify_dir / "boot.log").symlink_to(outside)
-        symlinked = client.get(f"/api/runs/{run_id}/product-artifact/boot_log")
-        assert symlinked.status_code == 404
-        assert "secret" not in symlinked.text
-
-        real_dir = verify_dir.with_name("verify_product_real")
-        verify_dir.rename(real_dir)
-        verify_dir.symlink_to(real_dir)
-        assert client.get(f"/api/runs/{run_id}/product-artifact/report").status_code == 404
-
-        # Symlinked run_dir itself must also be rejected against artifacts_root.
-        run_root = tmp_path / ".olympus" / "runs" / run_id
-        real_run = run_root.with_name(f"{run_id}-real")
-        verify_dir.unlink()
-        real_dir.rename(verify_dir)
-        # FIFO at an artifact path must not block projection or download (404 immediately).
-        import os
-
-        if hasattr(os, "mkfifo"):
-            (verify_dir / "boot.log").unlink(missing_ok=True)
-            os.mkfifo(verify_dir / "boot.log")
-            assert client.get(f"/api/runs/{run_id}/product-artifact/boot_log").status_code == 404
-            proj_fifo = client.get(f"/api/runs/{run_id}").json()["projection"]
-            assert proj_fifo["delivery_acceptance"]["product_verification"]["has_boot_log"] is False
-            (verify_dir / "boot.log").unlink()
-
-        run_root.rename(real_run)
-        run_root.symlink_to(real_run)
-        assert client.get(f"/api/runs/{run_id}/product-artifact/report").status_code == 404
 
 
 def test_dag_node_review_deferred_and_escape_hatch_lifecycle(tmp_path: Path) -> None:
@@ -586,175 +417,10 @@ def test_waterfall_uses_latest_worker_receipt_and_clears_stale_review_deferred(
     assert t01_turn["duration_ms"] == 900
 
 
-def test_product_verification_hides_stale_screenshot_when_latest_round_skips_it(
-    tmp_path: Path,
-) -> None:
-    from hashlib import sha256
-
-    store = RunStore(tmp_path / "runs.db")
-    run_id = _seed_approved_run(store, status=RunStatus.COMPLETED)
-    art_dir = tmp_path / ".olympus" / "runs" / run_id / "artifacts" / "verify_product"
-    art_dir.mkdir(parents=True, exist_ok=True)
-    png_old = b"\x89PNG\r\n\x1a\nold"
-    (art_dir / "home.png").write_bytes(png_old)
-
-    store.append_event(
-        run_id=run_id,
-        stage="verify",
-        event_type="product.verified",
-        actor="verify_product",
-        payload={
-            "passed": False,
-            "summary": "Round 1 failed",
-            "screenshot_path": str(art_dir / "home.png"),
-            "screenshot_sha256": sha256(png_old).hexdigest(),
-            "checks": [{"name": "screenshot", "status": "passed", "detail": "ok"}],
-        },
-    )
-    first = build_run_projection(store, tmp_path, run_id)
-    assert first["delivery_acceptance"]["product_verification"]["has_screenshot"] is True
-
-    store.append_event(
-        run_id=run_id,
-        stage="verify",
-        event_type="product.verified",
-        actor="verify_product",
-        payload={
-            "passed": True,
-            "summary": "Round 2 passed without screenshot",
-            "screenshot_path": None,
-            "checks": [
-                {"name": "http_boot", "status": "skipped_non_http", "detail": "cli"},
-                {"name": "screenshot", "status": "skipped", "detail": "none"},
-            ],
-        },
-    )
-    second = build_run_projection(store, tmp_path, run_id)
-    assert second["delivery_acceptance"]["product_verification"]["has_screenshot"] is False
 
 
-def test_product_screenshot_endpoint_binds_to_event_seq_and_sha256(tmp_path: Path) -> None:
-    from hashlib import sha256
-
-    store = RunStore(tmp_path / "runs.db")
-    run_id = _seed_approved_run(store, status=RunStatus.AWAITING_HUMAN)
-    app = AriadneApp(store=store, workspace_root=tmp_path)
-    art_dir = tmp_path / ".olympus" / "runs" / run_id / "artifacts" / "verify_product"
-    art_dir.mkdir(parents=True, exist_ok=True)
-    png1 = b"\x89PNG\r\n\x1a\nround1"
-    png2 = b"\x89PNG\r\n\x1a\nround2"
-    (art_dir / "home.png").write_bytes(png1)
-
-    # Legacy/unhashed product.verified without screenshot_sha256 fails closed.
-    _append_product_verified(
-        store, run_id, passed=False, extra={"screenshot_path": str(art_dir / "home.png")}
-    )
-    with TestClient(create_fastapi_app(app)) as client:
-        unhashed = client.get(f"/api/runs/{run_id}").json()["projection"]["delivery_acceptance"][
-            "product_verification"
-        ]
-        assert unhashed["has_screenshot"] is False
-        assert unhashed["screenshot_sha256"] is None
-        assert (
-            client.get(
-                f"/api/runs/{run_id}/product-artifact/screenshot?v={unhashed['event_seq']}"
-            ).status_code
-            == 404
-        )
-
-        # Hashed product.verified binds to exact round-1 bytes.
-        _append_product_verified(
-            store,
-            run_id,
-            passed=False,
-            extra={
-                "screenshot_path": str(art_dir / "home.png"),
-                "screenshot_sha256": sha256(png1).hexdigest(),
-            },
-        )
-        pv1 = client.get(f"/api/runs/{run_id}").json()["projection"]["delivery_acceptance"][
-            "product_verification"
-        ]
-        seq1 = pv1["event_seq"]
-        sha1 = pv1["screenshot_sha256"]
-        assert pv1["has_screenshot"] is True
-        assert sha1 == sha256(png1).hexdigest()
-
-        ok1 = client.get(f"/api/runs/{run_id}/product-artifact/screenshot?v={seq1}&sha={sha1}")
-        assert ok1.status_code == 200
-        assert ok1.content == png1
-
-        # Overwriting home.png before round-2 event hides screenshot on refresh & returns 404.
-        (art_dir / "home.png").write_bytes(png2)
-        refreshed_mid = client.get(f"/api/runs/{run_id}").json()["projection"][
-            "delivery_acceptance"
-        ]["product_verification"]
-        assert refreshed_mid["event_seq"] == seq1
-        assert refreshed_mid["has_screenshot"] is False
-        assert refreshed_mid["screenshot_sha256"] is None
-        stale_mid = client.get(
-            f"/api/runs/{run_id}/product-artifact/screenshot?v={seq1}&sha={sha1}"
-        )
-        assert stale_mid.status_code == 404
-
-        # Publishing round-2 event with png2 sha restores screenshot for seq2 only.
-        _append_product_verified(
-            store,
-            run_id,
-            passed=True,
-            extra={
-                "screenshot_path": str(art_dir / "home.png"),
-                "screenshot_sha256": sha256(png2).hexdigest(),
-            },
-        )
-        pv2 = client.get(f"/api/runs/{run_id}").json()["projection"]["delivery_acceptance"][
-            "product_verification"
-        ]
-        seq2 = pv2["event_seq"]
-        sha2 = pv2["screenshot_sha256"]
-        assert seq2 > seq1
-        assert pv2["has_screenshot"] is True
-        assert sha2 == sha256(png2).hexdigest()
-        stale_after = client.get(f"/api/runs/{run_id}/product-artifact/screenshot?v={seq1}")
-        assert stale_after.status_code == 404
-        ok2 = client.get(f"/api/runs/{run_id}/product-artifact/screenshot?v={seq2}&sha={sha2}")
-        assert ok2.status_code == 200
-        assert ok2.content == png2
 
 
-def test_product_evidence_hashes_are_rechecked_on_read(tmp_path: Path) -> None:
-    from hashlib import sha256
-
-    store = RunStore(tmp_path / "runs.db")
-    rid = _seed_approved_run(store)
-    app = AriadneApp(store=store, workspace_root=tmp_path)
-    verify_dir = app.artifacts_root / rid / "artifacts" / "verify_product"
-    verify_dir.mkdir(parents=True)
-    files = {"report": "report.json", "boot_log": "boot.log", "screenshot": "home.png"}
-    for filename in files.values():
-        (verify_dir / filename).write_bytes(b"original")
-    digest = sha256(b"original").hexdigest()
-    _append_product_verified(
-        store, rid, passed=True,
-        extra={
-            "evidence_hashes": {"report": digest, "boot_log": digest},
-            "screenshot_path": "home.png", "screenshot_sha256": digest,
-        },
-    )
-    with TestClient(create_fastapi_app(app)) as client:
-        base = f"/api/runs/{rid}"
-        for kind, name in files.items():
-            target = base + "/product-artifact/" + kind
-            assert client.get(target).content == b"original"
-            (verify_dir / name).write_bytes(b"changed")
-            assert client.get(target).status_code == 404
-            view = client.get(base).json()["projection"]["delivery_acceptance"]
-            product = view["product_verification"]
-            assert not product["passed"]
-            assert not product[f"has_{kind}"]
-            assert product["checks"][-1]["status"] == "unverified"
-            assert product["checks"][-1]["name"] == f"artifact_integrity:{kind}"
-            (verify_dir / name).write_bytes(b"original")
 
 
 def test_board_payload_preserves_active_agent_runs_when_human_runs_exceed_limit(
@@ -794,128 +460,8 @@ def test_board_payload_preserves_active_agent_runs_when_human_runs_exceed_limit(
     assert sum(1 for did in done_ids if did in expanded_ids) == 1
 
 
-def test_delivery_output_projects_overlay_dir_and_verified_launch_command(
-    tmp_path: Path,
-) -> None:
-    import shlex
-
-    store = RunStore(tmp_path / "runs.db")
-    run_id = _seed_approved_run(store, status=RunStatus.COMPLETED)
-    run_dir = tmp_path / ".olympus" / "runs" / run_id
-    overlay = run_dir / "accepted_overlay"
-    (overlay / "server").mkdir(parents=True)
-    (overlay / "web").mkdir(parents=True)
-    (overlay / "node_modules" / "pkg").mkdir(parents=True)
-    (overlay / "package.json").write_text('{"name":"demo"}', encoding="utf-8")
-    (overlay / "server" / "main.ts").write_text("console.log('hi')\n", encoding="utf-8")
-    (overlay / "web" / "index.html").write_text("<h1>demo</h1>", encoding="utf-8")
-    (overlay / "node_modules" / "pkg" / "index.js").write_text("", encoding="utf-8")
-    outside = tmp_path / "outside.txt"
-    outside.write_text("secret", encoding="utf-8")
-    (overlay / "escape.txt").symlink_to(outside)
-
-    _append_product_verified(
-        store,
-        run_id,
-        passed=True,
-        extra={
-            "checks": [
-                {"name": "discovery", "status": "passed", "detail": "npm start"},
-                {"name": "boot-1", "status": "passed", "detail": "ok", "port": 3000},
-            ]
-        },
-    )
-
-    projection = build_run_projection(store, tmp_path, run_id)
-    RunProjection.model_validate(projection)
-
-    output = projection["delivery_acceptance"]["output"]
-    assert output is not None
-    expected_dir = str(overlay.resolve())
-    assert output["output_dir"] == expected_dir
-    assert output["workspace_root"] == str(tmp_path.resolve())
-    assert output["same_as_workspace"] is False
-    assert output["file_count"] == 3
-    assert output["top_level_entries"] == ["package.json", "server/", "web/"]
-    assert output["entrypoint"] == "npm start"
-    assert output["launch_command"] == f"cd {shlex.quote(expected_dir)} && npm start"
-
-    # Also verify report.json fallback when product.verified omits the discovery check.
-    verify_dir = run_dir / "artifacts" / "verify_product"
-    verify_dir.mkdir(parents=True)
-    report_bytes = json.dumps(
-        {
-            "passed": True,
-            "deliverable_kind": "web_app",
-            "entrypoint": "node --experimental-strip-types server/main.ts",
-        }
-    ).encode("utf-8")
-    (verify_dir / "report.json").write_bytes(report_bytes)
-    _append_product_verified(
-        store,
-        run_id,
-        passed=True,
-        extra={
-            "checks": [{"name": "boot-1", "status": "passed", "detail": "ok", "port": 3001}],
-        },
-    )
-    fallback_proj = build_run_projection(store, tmp_path, run_id)
-    RunProjection.model_validate(fallback_proj)
-    fallback_out = fallback_proj["delivery_acceptance"]["output"]
-    assert fallback_out["entrypoint"] == "node --experimental-strip-types server/main.ts"
-    assert fallback_out["deliverable_kind"] == "web_app"
-    assert fallback_out["launch_command"] == (
-        f"cd {shlex.quote(expected_dir)} && node --experimental-strip-types server/main.ts"
-    )
 
 
-def test_delivery_output_rejects_symlink_overlay_and_unsafe_entrypoint(
-    tmp_path: Path,
-) -> None:
-    from hashlib import sha256
-
-    store = RunStore(tmp_path / "runs.db")
-    run_id = _seed_approved_run(store, status=RunStatus.COMPLETED)
-    run_dir = tmp_path / ".olympus" / "runs" / run_id
-    run_dir.mkdir(parents=True)
-    external_dir = tmp_path / "external_secret_dir"
-    external_dir.mkdir()
-    (external_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
-    (run_dir / "accepted_overlay").symlink_to(external_dir)
-
-    proj_sym = build_run_projection(store, tmp_path, run_id)
-    RunProjection.model_validate(proj_sym)
-    assert proj_sym["delivery_acceptance"]["output"] is None
-
-    # Replace symlink with real overlay, then reject multiline discovery and tampered report.json.
-    (run_dir / "accepted_overlay").unlink()
-    real_overlay = run_dir / "accepted_overlay"
-    real_overlay.mkdir()
-    (real_overlay / "app.py").write_text("print('ok')\n", encoding="utf-8")
-    verify_dir = run_dir / "artifacts" / "verify_product"
-    verify_dir.mkdir(parents=True)
-    (verify_dir / "report.json").write_text(
-        json.dumps({"entrypoint": "python3 app.py", "deliverable_kind": "web_app"}),
-        encoding="utf-8",
-    )
-    _append_product_verified(
-        store,
-        run_id,
-        passed=True,
-        extra={
-            "checks": [
-                {"name": "discovery", "status": "passed", "detail": "npm start\nrm -rf /"},
-            ],
-            "evidence_hashes": {"report": sha256(b"different-report").hexdigest()},
-        },
-    )
-    proj_unsafe = build_run_projection(store, tmp_path, run_id)
-    RunProjection.model_validate(proj_unsafe)
-    output = proj_unsafe["delivery_acceptance"]["output"]
-    assert output is not None
-    assert output["output_dir"] == str(real_overlay.resolve())
-    assert output["entrypoint"] is None
-    assert output["launch_command"] is None
 
 
 def test_delivery_output_without_product_verification_omits_launch_command(
@@ -938,63 +484,6 @@ def test_delivery_output_without_product_verification_omits_launch_command(
     assert output["launch_command"] is None
 
 
-def test_delivery_output_wsl_windows_translation_and_quote_guard(tmp_path: Path) -> None:
-    from olympus.web.acceptance import (
-        _build_wsl_windows_launch_command,
-        _wsl_path_to_windows,
-        build_delivery_output,
-    )
-
-    assert (
-        _wsl_path_to_windows("/mnt/c/Users/demo/project/accepted_overlay")
-        == r"C:\Users\demo\project\accepted_overlay"
-    )
-    assert _wsl_path_to_windows("/mnt/d") == "D:\\"
-    assert _wsl_path_to_windows("/home/dev/project") is None
-
-    assert (
-        _build_wsl_windows_launch_command("/mnt/c/demo/app", "bash run.sh")
-        == 'wsl -e bash -lc "cd \'/mnt/c/demo/app\' && bash run.sh"'
-    )
-    for unsafe in ('bad"quote', "bad$var", "bad`tick`", "bad%TEMP%", "bad'quote", r"bad\slash"):
-        assert _build_wsl_windows_launch_command(f"/mnt/c/{unsafe}", "npm start") is None
-        assert _build_wsl_windows_launch_command("/mnt/c/ok", unsafe) is None
-
-    run_dir = tmp_path / "run-wsl-test"
-    overlay = run_dir / "accepted_overlay"
-    overlay.mkdir(parents=True)
-    (overlay / "run.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
-    product = {
-        "passed": True,
-        "checks": [{"name": "discovery", "status": "passed", "detail": "bash run.sh"}],
-        "has_report": False,
-    }
-
-    wsl_out = build_delivery_output(
-        None,
-        run_dir,
-        product=product,
-        workspace_root=tmp_path,
-        artifacts_root=tmp_path,
-        is_wsl=True,
-    )
-    assert wsl_out is not None
-    expected_dir = str(overlay.resolve())
-    assert wsl_out["windows_launch_command"] == (
-        f'wsl -e bash -lc "cd \'{expected_dir}\' && bash run.sh"'
-    )
-
-    linux_out = build_delivery_output(
-        None,
-        run_dir,
-        product=product,
-        workspace_root=tmp_path,
-        artifacts_root=tmp_path,
-        is_wsl=False,
-    )
-    assert linux_out is not None
-    assert linux_out["windows_output_dir"] is None
-    assert linux_out["windows_launch_command"] is None
 
 
 def test_pstack_hillclimb_blocked_pause_projects_reason_and_failure_summary(

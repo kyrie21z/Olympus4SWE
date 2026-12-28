@@ -24,7 +24,6 @@ from olympus.core.contracts import (
     ApprovalRecord,
     ApprovalTarget,
     CheckKind,
-    DeliverableKind,
     DesignSpec,
     ExecutionStrategy,
     GoalSpec,
@@ -95,11 +94,6 @@ from olympus.stages.repair import (
     build_manifest,
     can_stage_build,
     integration_gap,
-)
-from olympus.stages.verify_product import (
-    PRODUCT_VERIFIED_EVENT,
-    ProductVerificationResult,
-    verify_product_delivery,
 )
 from olympus.tools.aci import IGNORED_DIR_NAMES, WorkspacePolicy, WorkspaceToolkit
 
@@ -1333,28 +1327,23 @@ def _tail_lines(path: str, *, limit: int = 40) -> str:
     return "\n".join(lines[-limit:])
 
 
-def _read_product_report(run_dir: Path) -> str:
-    report_path = run_dir / "artifacts" / "verify_product" / "report.json"
-    try:
-        return report_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return "(product verification report unavailable)"
-
-
-def _product_failure_summary(
-    product: ProductVerificationResult, verdict: ReviewVerdict | None
+def _delivery_failure_summary(
+    delivery_receipt: dict[str, Any] | None, verdict: ReviewVerdict | None
 ) -> str | None:
-    """Render the exact post-DAG failure diagnostics handed to a repair turn."""
+    """Render deterministic post-DAG delivery-check and review failures for repair turns."""
     lines: list[str] = []
-    if not product.passed:
-        lines.append(f"Post-DAG product verification failed: {product.summary}")
-        lines.extend(f"- {failure}" for failure in product.failures)
-        if product.report_path is not None:
-            lines.append(f"Full report: {product.report_path}")
-        if product.boot_log_path is not None:
-            tail = _tail_lines(product.boot_log_path)
-            if tail:
-                lines.append(f"boot.log tail:\n{tail}")
+    if isinstance(delivery_receipt, dict):
+        for item in delivery_receipt.get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            reason = str(item.get("reason") or "").strip()
+            exit_code = item.get("exit_code")
+            req_id = item.get("requirement_id") or "?"
+            crit_idx = item.get("criterion_index") or "?"
+            if reason:
+                lines.append(f"- Delivery check {req_id}#{crit_idx}: {reason}")
+            elif isinstance(exit_code, int) and exit_code != 0:
+                lines.append(f"- Delivery check {req_id}#{crit_idx} exited with code {exit_code}")
     if verdict is not None and not verdict.passed:
         lines.append(_format_rejection_reason(verdict))
     return "\n".join(lines) if lines else None
@@ -3136,41 +3125,9 @@ class OrchestrateStage:
             )
         if not any(task.status == TaskStatus.ACCEPTED for task in plan.tasks):
             return RunStatus.COMPLETED, detail
-        repairable_kind = spec.deliverable_kind in (
-            DeliverableKind.WEB_APP,
-            DeliverableKind.REST_API,
-            DeliverableKind.DESKTOP,
-        )
         repair_round = 0
-        suite_digest: str | None = None
         verified_repro_commands = self._load_post_dag_repros(run_dir)
         while True:
-            product = verify_product_delivery(
-                spec=spec,
-                plan=plan,
-                design=design if plan.design_hash else None,
-                workspace_root=self.workspace_root,
-                overlay_dir=overlay_dir,
-                run_dir=run_dir,
-                sandbox_root=self.sandbox_root,
-                delivery_receipt=delivery_receipt,
-                expected_suite_digest=suite_digest,
-            )
-            suite_digest = product.browser_suite_sha256 or suite_digest
-            self.store.append_event(
-                run_id=run_id,
-                stage="verify",
-                event_type=PRODUCT_VERIFIED_EVENT,
-                actor="chronos",
-                payload=product.as_payload(),
-            )
-            if any(check.get("status") == "unverified" for check in product.checks):
-                # Missing evidence cannot be fixed by rewriting the candidate product.
-                detail.update(
-                    reason="post_dag_verification_failed", product_verified=False,
-                    failure=product.summary, repair_rounds=repair_round,
-                )
-                return RunStatus.AWAITING_HUMAN, detail
             repro_failures: list[str] = []
             if verified_repro_commands:
                 repro_failures, _still_failing = self._recheck_post_dag_repros(
@@ -3179,9 +3136,10 @@ class OrchestrateStage:
                     repro_commands=verified_repro_commands,
                     repair_round=repair_round,
                 )
+            delivery_failed = _delivery_failure_summary(delivery_receipt, None) is not None
             verdict: ReviewVerdict | None = None
             verdict_path: Path | None = None
-            if post_dag_unified and product.passed and not repro_failures:
+            if post_dag_unified and not delivery_failed and not repro_failures:
                 try:
                     verdict, verdict_path = self._review_composed_delivery(
                         run_id=run_id,
@@ -3215,7 +3173,7 @@ class OrchestrateStage:
                 if added_repro:
                     self._save_post_dag_repros(run_dir, verified_repro_commands)
             failure_parts: list[str] = []
-            base_failure = _product_failure_summary(product, verdict)
+            base_failure = _delivery_failure_summary(delivery_receipt, verdict)
             if base_failure:
                 failure_parts.append(base_failure)
             if repro_failures:
@@ -3231,9 +3189,8 @@ class OrchestrateStage:
                     )
                 detail["product_verified"] = True
                 return RunStatus.COMPLETED, detail
-            if not (post_dag_unified or repairable_kind):
-                # Non-HTTP per-task runs record the product receipt without gating.
-                detail["product_verified"] = product.passed
+            if not (post_dag_unified or plan.delivery_checks):
+                detail["product_verified"] = False
                 detail["failure"] = failure_text
                 return RunStatus.COMPLETED, detail
             repaired = False
@@ -3486,7 +3443,6 @@ class OrchestrateStage:
                 [requirement.model_dump(mode="json") for requirement in spec.requirements],
                 ensure_ascii=False,
             )
-            product_report = _read_product_report(run_dir)
             user_prompt = (
                 f"Delivery sandbox root: {sandbox.workspace_path}\n"
                 f"Accepted task scope: {task_scope_json}\n"
@@ -3494,7 +3450,6 @@ class OrchestrateStage:
                 f"{_format_spec_context(spec)}\n"
                 f"Out of scope (MUST NOT be added): "
                 f"{json.dumps(spec.out_of_scope, ensure_ascii=False)}\n"
-                f"Runtime product verification report:\n{product_report}\n\n"
                 f"Changed files (per-file summary):\n{diff_summary}\n\n"
                 f"Composed diff (inline{' truncated' if diff_truncated else ''}):\n{inline_diff}\n"
             )

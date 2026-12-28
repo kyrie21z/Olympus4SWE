@@ -431,23 +431,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/runs/{run_id}/product-artifact/{kind}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Product Artifact */
-        get: operations["get_product_artifact_api_runs__run_id__product_artifact__kind__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/runs/{run_id}/stream": {
         parameters: {
             query?: never;
@@ -1940,7 +1923,6 @@ export interface components {
             /** Criteria */
             criteria: components["schemas"]["DeliveryCriterion"][];
             output?: components["schemas"]["DeliveryOutputView"] | null;
-            product_verification?: components["schemas"]["ProductVerificationView"] | null;
             /** Spec Hash */
             spec_hash: string;
             /** Spec Id */
@@ -3735,52 +3717,6 @@ export interface components {
             status: "idle" | "verifying" | "repairing" | "passed" | "paused" | "failed" | "awaiting_human";
             /** Total Rounds */
             total_rounds: number;
-        };
-        /** ProductCheckItem */
-        ProductCheckItem: {
-            /**
-             * Detail
-             * @default
-             */
-            detail: string;
-            /** Name */
-            name: string;
-            /** Port */
-            port?: number | null;
-            /** Status */
-            status: string;
-        };
-        /** ProductVerificationView */
-        ProductVerificationView: {
-            /** Checks */
-            checks?: components["schemas"]["ProductCheckItem"][];
-            /** Event Seq */
-            event_seq: number;
-            /** Failures */
-            failures?: string[];
-            /**
-             * Has Boot Log
-             * @default false
-             */
-            has_boot_log: boolean;
-            /**
-             * Has Report
-             * @default false
-             */
-            has_report: boolean;
-            /**
-             * Has Screenshot
-             * @default false
-             */
-            has_screenshot: boolean;
-            /** Passed */
-            passed: boolean;
-            /** Screenshot Sha256 */
-            screenshot_sha256?: string | null;
-            /** Summary */
-            summary: string;
-            /** Verified At */
-            verified_at: string;
         };
         /** ProgressSummary */
         ProgressSummary: {
@@ -7236,54 +7172,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EventsResponse"];
-                };
-            };
-            /** @description Bad Request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    get_product_artifact_api_runs__run_id__product_artifact__kind__get: {
-        parameters: {
-            query?: {
-                v?: number | null;
-                sha?: string | null;
-            };
-            header?: never;
-            path: {
-                run_id: string;
-                kind: "report" | "boot_log" | "screenshot";
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Allowlisted product verification artifact */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                    "image/png": string;
-                    "text/plain": string;
                 };
             };
             /** @description Bad Request */

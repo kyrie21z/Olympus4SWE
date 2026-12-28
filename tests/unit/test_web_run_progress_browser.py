@@ -4771,62 +4771,7 @@ def test_workspace_register_unregister_and_switching_preserves_cross_project_tab
     page.close()
 
 
-def test_browser_step_failure_and_missing_evidence_in_ariadne(workbench, browser):
-    store, rid, url = workbench
-    checks = [
-        {"name": "browser_step_1", "status": "passed", "detail": "打开编辑器"},
-        {"name": "browser_step_2", "status": "failed", "detail": "保存后草稿可见"},
-        {"name": "browser_step_3", "status": "skipped", "detail": "发布后可搜索"},
-        {"name": "browser_suite", "status": "failed", "detail": "Save failed"},
-    ]
-    store.append_event(
-        run_id=rid, stage="verify", actor="chronos", event_type="product.verified",
-        payload={
-            "passed": False,
-            "checks": checks + [
-                {"name": "delivery_log:2:FR-01#2", "status": "unverified", "detail": "Log changed"},
-            ],
-            "failures": [
-                "Save failed", "Log changed", "Separate failure",
-                "Delivery check 3 (FR-02#1): missing or inconsistent log",
-            ],
-        },
-    )
-    page = browser.new_page()
-    page.goto(f"{url}/?run={rid}&lang=zh#topology")
-    panel = page.locator(".browser-proof")
-    expect = playwright.expect
-    errors = page.locator("#product-verification-card .product-e2e-failures")
-    expect(errors).to_contain_text("第 2 步未达到预期 · 保存后草稿可见")
-    expect(errors).to_contain_text("第 2 份日志缺失或与记录不符 · FR-01#2")
-    expect(errors).to_contain_text("Separate failure")
-    expect(errors).to_contain_text("第 3 份日志缺失或与记录不符 · FR-02#1")
-    expect(errors.locator("li")).to_have_count(4)
-    expect(panel).to_contain_text("1 / 3 步通过")
-    expect(panel.locator('button[aria-pressed="true"]')).to_contain_text("保存后草稿可见")
-    panel.get_by_role("button", name=re.compile("发布后可搜索")).click()
-    expect(panel).to_contain_text("前序检查中断")
-    panel.get_by_role("button", name="返回最后执行的步骤").click()
-    expect(panel.locator(".browser-proof-detail")).to_contain_text("修复后需从头复测")
-    store.append_event(
-        run_id=rid, stage="verify", actor="chronos", event_type="product.verified",
-        payload={
-            "passed": True,
-            "checks": [dict(c, status="passed") for c in checks],
-            "evidence_hashes": {"report": "1" * 64},
-        },
-    )
-    page.set_viewport_size({"width": 390, "height": 850})
-    page.reload()
-    expect(panel).to_contain_text("3 / 3 步通过")
-    expect(page.locator("#product-verification-card")).to_contain_text("证据不足，暂缓交付")
-    expect(panel).to_contain_text("验收证据待核实")
-    expect(errors).to_contain_text("证据文件缺失或已更改 · report")
-    assert panel.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
-    page.close()
-
-
-def test_delivery_output_and_launch_command_render_and_copy_in_ariadne(
+def test_delivery_output_renders_and_copies_dir_in_ariadne(
     workbench, browser, tmp_path
 ):
     store, rid, url = workbench
@@ -4837,21 +4782,6 @@ def test_delivery_output_and_launch_command_render_and_copy_in_ariadne(
     (overlay / "server" / "main.ts").write_text("console.log('ready')\n", encoding="utf-8")
     (overlay / "web" / "index.html").write_text("<h1>demo</h1>", encoding="utf-8")
 
-    store.append_event(
-        run_id=rid,
-        stage="verify",
-        actor="chronos",
-        event_type="product.verified",
-        payload={
-            "passed": True,
-            "summary": "Product verified from a clean data directory (discovery, boot-1).",
-            "checks": [
-                {"name": "discovery", "status": "passed", "detail": "npm start"},
-                {"name": "boot-1", "status": "passed", "detail": "listening", "port": 3000},
-            ],
-            "failures": [],
-        },
-    )
     store.set_run_status(rid, RunStatus.COMPLETED, actor="chronos", stage="orchestrate")
 
     expect = playwright.expect
@@ -4878,32 +4808,18 @@ def test_delivery_output_and_launch_command_render_and_copy_in_ariadne(
     assert top_rect is not None and top_rect["y"] < 420
     expected_dir = str(overlay.resolve())
     expect(top_box.locator("[data-delivery-output-dir]")).to_have_text(expected_dir)
-    expect(top_box.locator("[data-delivery-launch-cmd]")).to_contain_text("npm start")
     expect(top_box).to_contain_text("3 个文件")
     expect(top_box).to_contain_text("package.json · server/ · web/")
     expect(top_box).to_contain_text("未直接改写原工作区")
 
-    expect(page.locator("#product-delivery-output")).to_be_visible()
-
-    page.locator("#run-delivery-copy-cmd").click()
-    expect(page.locator("#run-delivery-copy-cmd")).to_have_text("已复制")
     page.locator("#run-delivery-copy-dir").click()
     expect(page.locator("#run-delivery-copy-dir")).to_have_text("已复制")
 
     copied = page.evaluate("() => window.__copiedTexts")
-    assert len(copied) == 2
-    assert copied[0].endswith("&& npm start")
-    assert expected_dir in copied[0]
-    assert copied[1] == expected_dir
-
-    page.locator("#btn-inspect-product-e2e").click()
-    dock = page.locator("#dock")
-    expect(dock).to_contain_text(expected_dir)
-    expect(dock).to_contain_text("npm start")
+    assert copied == [expected_dir]
 
     page.goto(f"{url}/?run={rid}&nosse=1&lang=en#topology")
-    expect(page.locator("#run-delivery-output")).to_contain_text("Delivered artifacts & launch")
-    expect(page.locator("#run-delivery-copy-cmd")).to_have_text("Copy command")
+    expect(page.locator("#run-delivery-output")).to_contain_text("Delivered artifacts location")
     expect(page.locator("#run-delivery-copy-dir")).to_have_text("Copy path")
 
     page.set_viewport_size({"width": 390, "height": 850})

@@ -24,7 +24,6 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-import olympus.web.acceptance as delivery_review
 from olympus import __version__
 from olympus.core.contracts import (
     ApprovalTarget,
@@ -60,6 +59,7 @@ from olympus.web.projection import (
     build_federated_workspace_index,
     build_run_projection,
     build_workspace_counts,
+    read_delivery_log,
     read_recorded_attempt,
 )
 from olympus.web.schemas import (
@@ -2068,7 +2068,7 @@ def create_fastapi_app(
                 and str(evidence["event_seq"]) == event_seq
                 and str(evidence["check_position"]) == position
             ):
-                log = delivery_review.read_delivery_log(ctx.artifacts_root / run_id, evidence)
+                log = read_delivery_log(ctx.artifacts_root / run_id, evidence)
                 if log is not None:
                     return Response(
                         content=log,
@@ -2078,72 +2078,6 @@ def create_fastapi_app(
                         },
                     )
         raise NotFoundError("No matching current delivery evidence")
-
-    @api.get(
-        "/api/runs/{run_id}/product-artifact/{kind}",
-        response_class=Response,
-        responses={
-            **read_responses,
-            200: {
-                "description": "Allowlisted product verification artifact",
-                "content": {
-                    "application/json": {
-                        "schema": {"type": "object", "additionalProperties": True}
-                    },
-                    "text/plain": {"schema": {"type": "string"}},
-                    "image/png": {"schema": {"type": "string", "format": "binary"}},
-                },
-            },
-        },
-    )
-    def get_product_artifact(
-        run_id: str,
-        kind: Literal["report", "boot_log", "screenshot"],
-        v: int | None = None,
-        sha: str | None = None,
-    ) -> Response:
-        ctx = service._resolve_run_context(run_id)
-        ctx.store.get_run(run_id)
-        expected_sha = sha.strip().lower() if isinstance(sha, str) and sha.strip() else None
-        events = ctx.store.list_events(run_id)
-        if kind in ("report", "boot_log"):
-            latest = next((e for e in reversed(events) if e.event_type == "product.verified"), None)
-            hashes = latest.payload.get("evidence_hashes") if latest is not None else None
-            if isinstance(hashes, dict):
-                digest = hashes.get(kind)
-                if not isinstance(digest, str) or (expected_sha and expected_sha != digest):
-                    raise NotFoundError("Product verification evidence does not match this round")
-                expected_sha = digest
-        if v is not None or kind == "screenshot":
-            pv = delivery_review.latest_product_verification(
-                events,
-                ctx.artifacts_root / run_id,
-                artifacts_root=ctx.artifacts_root,
-            )
-            if v is not None and (pv is None or pv["event_seq"] != v):
-                raise NotFoundError("Product verification artifact does not match requested event")
-            if kind == "screenshot" and pv is not None:
-                if not pv["has_screenshot"]:
-                    raise NotFoundError("Product verification screenshot is not available")
-                recorded_sha = pv.get("screenshot_sha256")
-                if isinstance(recorded_sha, str) and recorded_sha:
-                    if expected_sha is not None and expected_sha != recorded_sha:
-                        raise NotFoundError("Product verification screenshot has changed")
-                    expected_sha = recorded_sha
-        artifact = delivery_review.read_product_artifact(
-            ctx.artifacts_root / run_id,
-            kind,
-            artifacts_root=ctx.artifacts_root,
-            expected_sha256=expected_sha,
-        )
-        if artifact is None:
-            raise NotFoundError("Product verification artifact is not available")
-        content, media_type = artifact
-        return Response(
-            content=content,
-            media_type=media_type,
-            headers={"Cache-Control": "no-store"},
-        )
 
     @api.get("/api/workspaces", response_model=WorkspaceListResponse, responses=error_responses)
     def list_workspaces(include_archived: bool = True) -> dict[str, Any]:

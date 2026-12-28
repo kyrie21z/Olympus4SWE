@@ -30,7 +30,6 @@ from olympus.core.verification_contracts import (
     AcceptanceSpec,
     VerificationRiskTier,
     infer_verification_risk_tier,
-    select_pilot_checklist,
 )
 
 _VALID_PHASES: frozenset[str] = frozenset({"decompose", "investigate", "debate", "synthesize"})
@@ -382,16 +381,13 @@ def goal_spec_to_acceptance_spec(
             inferred = "standard"
         resolved_tier = inferred
 
-    pilot_items = select_pilot_checklist(risk_text, risk_tier=resolved_tier)
-    pilot_checklist_ids = list(dict.fromkeys(item.item_id for item in pilot_items))
-
     task_summary = goal_spec.goal.strip() or f"GoalSpec {goal_spec.spec_id}"
     return AcceptanceSpec(
         project_slug=project_slug,
         task_summary=task_summary,
         risk_tier=resolved_tier,
         criteria=criteria,
-        pilot_checklist_ids=pilot_checklist_ids,
+        pilot_checklist_ids=[],
         frozen_by=frozen_by,
         source_goal_spec_hash=_goal_spec_hash(goal_spec),
         source_run_id=source_run_id,

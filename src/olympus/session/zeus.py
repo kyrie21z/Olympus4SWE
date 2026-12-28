@@ -1316,7 +1316,7 @@ def build_default_escalation_resume_bridge(
         is_hermes_level_escalation = bool(
             packet.hermes_thread_id
             and (
-                packet.pause_kind in {"verification_stop_loss", "holdout_mutation_approval"}
+                packet.pause_kind == "verification_stop_loss"
                 or (packet.run_id and packet.run_id.startswith("orch-"))
             )
         )

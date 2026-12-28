@@ -171,8 +171,6 @@ function Details({ data, person, item, run, workbench, choose, historical }: {
     }}>{t("查看任务产物")} ↗</button>}
     {!historical && current && <button className="btn" type="button" onClick={() => void workbench.openOutput(current)}>
       {t("查看产物")} ↗</button>}
-    {!historical && item?.id === "delivery" && run.delivery_acceptance?.product_verification &&
-      <button type="button" className="btn" onClick={() => workbench.showProductEvidence()}>{t("查看实机验证")} ↗</button>}
     <dl>
       <div><dt>{t("已结算调用")}</dt><dd>{calls.length}</dd></div>
       <div><dt>Token</dt><dd>{tokens}</dd></div>

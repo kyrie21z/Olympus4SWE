@@ -988,26 +988,6 @@ class DeliveryCounts(StrictModel):
     unverified: int
 
 
-class ProductCheckItem(StrictModel):
-    name: str
-    status: str
-    detail: str = ""
-    port: int | None = None
-
-
-class ProductVerificationView(StrictModel):
-    passed: bool
-    summary: str
-    failures: list[str] = Field(default_factory=list)
-    event_seq: int
-    verified_at: str
-    checks: list[ProductCheckItem] = Field(default_factory=list)
-    has_report: bool = False
-    has_boot_log: bool = False
-    has_screenshot: bool = False
-    screenshot_sha256: str | None = None
-
-
 class DeliveryOutputView(StrictModel):
     output_dir: str
     windows_output_dir: str | None = None
@@ -1027,7 +1007,6 @@ class DeliveryAcceptance(StrictModel):
     spec_hash: str
     counts: DeliveryCounts
     criteria: list[DeliveryCriterion]
-    product_verification: ProductVerificationView | None = None
     output: DeliveryOutputView | None = None
 
 
@@ -1468,8 +1447,6 @@ __all__ = [
     "PendingAction",
     "PostDagRoundItem",
     "PostDagSummary",
-    "ProductCheckItem",
-    "ProductVerificationView",
     "PromoteToExecuteCommand",
     "ProviderConfig",
     "ProviderStatus",

@@ -5,30 +5,23 @@ from __future__ import annotations
 from olympus.core.verification_contracts import (
     MAX_VERIFICATION_ROUNDS,
     VERIFICATION_EVENT_FAST_CHECK_COMPLETED,
-    VERIFICATION_EVENT_HOLDOUT_PROPOSED,
-    VERIFICATION_EVENT_HOLDOUT_UPDATED,
     VERIFICATION_EVENT_ROUND_COMPLETED,
     VERIFICATION_EVENT_ROUND_STARTED,
     VERIFICATION_EVENT_SPEC_FROZEN,
     VERIFICATION_EVENT_STOP_LOSS_ESCALATED,
     AcceptanceCriterion,
     AcceptanceSpec,
-    HoldoutApprovalRecord,
     HoldoutCase,
-    HoldoutManifest,
-    HoldoutMutationProposal,
     VerificationFinding,
     VerificationItemResult,
     VerificationReceipt,
     infer_verification_risk_tier,
     project_verification_summary,
-    select_pilot_checklist,
     validate_and_normalize_receipt,
-    verify_holdout_approval,
 )
 
 
-def test_risk_tier_and_pilot_checklist_selection() -> None:
+def test_risk_tier_inference() -> None:
     assert infer_verification_risk_tier("Add 100-20 coupon checkout discount") == "full"
     assert infer_verification_risk_tier("Fix button typo in README") == "light"
     assert infer_verification_risk_tier("Add tag search filter dropdown") == "standard"
@@ -37,28 +30,19 @@ def test_risk_tier_and_pilot_checklist_selection() -> None:
         infer_verification_risk_tier("Update docs", ["docs/guide.md", "web/style.css"]) == "light"
     )
 
-    coupon_items = select_pilot_checklist("给在线商城加满 100 减 20 优惠券并发防重与部分退款")
-    assert 3 <= len(coupon_items) <= 5
-    categories = {item.category for item in coupon_items}
-    assert "money_concurrency" in categories
-
-    light_items = select_pilot_checklist("Fix typo in tooltip copy", risk_tier="light")
-    assert 1 <= len(light_items) <= 2
-
 
 def test_acceptance_spec_hash_is_deterministic() -> None:
     c1 = AcceptanceCriterion(
         criterion_id="crit-1",
         title="Double-click guard",
         description="Reject duplicate redemption.",
-        category="money_concurrency",
+        category="custom",
     )
     spec_a = AcceptanceSpec(
         project_slug="demo-shop",
         task_summary="Add coupon",
         risk_tier="full",
         criteria=[c1],
-        pilot_checklist_ids=["pilot-money-idempotency"],
         frozen_by="user",
     )
     spec_b = AcceptanceSpec(
@@ -66,81 +50,10 @@ def test_acceptance_spec_hash_is_deterministic() -> None:
         task_summary="Add coupon",
         risk_tier="full",
         criteria=[c1],
-        pilot_checklist_ids=["pilot-money-idempotency"],
         frozen_by="user",
     )
     assert spec_a.content_hash.startswith("sha256:")
     assert spec_a.content_hash == spec_b.content_hash
-
-
-def test_asymmetric_holdout_approval_governance() -> None:
-    case_v1 = HoldoutCase(
-        case_id="login-smoke",
-        title="Existing login works",
-        domain="auth",
-        command="pytest tests/test_login.py",
-    )
-    manifest = HoldoutManifest(
-        project_slug="demo",
-        version=1,
-        case_hashes={case_v1.case_id: case_v1.content_hash},
-    )
-
-    new_case = HoldoutCase(
-        case_id="coupon-apply",
-        title="Apply coupon cleanly",
-        domain="billing",
-        command="pytest tests/test_coupon.py",
-    )
-    add_prop = HoldoutMutationProposal(
-        project_slug="demo",
-        action="add",
-        case_id=new_case.case_id,
-        proposed_case=new_case,
-        rationale="Promote core new coupon flow into holdout suite.",
-        base_manifest_hash=manifest.content_hash,
-    )
-    ok_auto, reason_auto = verify_holdout_approval(
-        add_prop, manifest, None, auto_accept_new=True
-    )
-    assert ok_auto is True
-    assert reason_auto == "auto_accepted_new_case"
-
-    ok_no_auto, _ = verify_holdout_approval(add_prop, manifest, None, auto_accept_new=False)
-    assert ok_no_auto is False
-
-    # Updating an existing case NEVER auto-accepts, even if auto_accept_new=True.
-    case_v2 = case_v1.model_copy(update={"command": "pytest tests/test_login_v2.py"})
-    update_prop = HoldoutMutationProposal(
-        project_slug="demo",
-        action="update",
-        case_id=case_v1.case_id,
-        proposed_case=case_v2,
-        rationale="Business rule changed login endpoint.",
-        base_manifest_hash=manifest.content_hash,
-        before_case_hash=case_v1.content_hash,
-    )
-    ok_update_auto, _ = verify_holdout_approval(
-        update_prop, manifest, None, auto_accept_new=True
-    )
-    assert ok_update_auto is False
-
-    wrong_hash_approval = HoldoutApprovalRecord(
-        proposal_id=update_prop.proposal_id,
-        proposal_hash="sha256:deadbeef",
-        base_manifest_hash=manifest.content_hash,
-    )
-    ok_wrong, _ = verify_holdout_approval(update_prop, manifest, wrong_hash_approval)
-    assert ok_wrong is False
-
-    good_approval = HoldoutApprovalRecord(
-        proposal_id=update_prop.proposal_id,
-        proposal_hash=update_prop.content_hash,
-        base_manifest_hash=manifest.content_hash,
-    )
-    ok_good, reason_good = verify_holdout_approval(update_prop, manifest, good_approval)
-    assert ok_good is True
-    assert reason_good == "user_approved"
 
 
 def test_receipt_anti_hallucination_and_honest_unverified() -> None:
@@ -519,14 +432,6 @@ def test_phase_b_plus_event_projection() -> None:
                 "artifact_paths": ["/tmp/r2.png"],
             },
         },
-        {
-            "event_type": VERIFICATION_EVENT_HOLDOUT_PROPOSED,
-            "payload": {"proposal_id": "hprop-1"},
-        },
-        {
-            "event_type": VERIFICATION_EVENT_HOLDOUT_UPDATED,
-            "payload": {"proposal_id": "hprop-1"},
-        },
     ]
     proj = project_verification_summary(events)
     assert proj.current_phase == "stop_loss_escalated"
@@ -541,5 +446,4 @@ def test_phase_b_plus_event_projection() -> None:
     assert proj.isolation_level == "os_bwrap"
     assert proj.stop_loss_triggered is True
     assert proj.escalation_id == "esc-99"
-    assert proj.pending_holdout_proposals == []
     assert proj.budget_ratio == 0.45

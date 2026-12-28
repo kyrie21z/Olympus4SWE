@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -55,20 +54,12 @@ def test_federated_runs_api_resolves_project_scoped_runs_and_artifacts(tmp_path:
         workspace_root=proj_ws,
         run_id="run-0a08a2168c9c",
     )
-    report_bytes = b'{"passed": true}\n'
-    report_sha = hashlib.sha256(report_bytes).hexdigest()
-    art_dir = proj_state / "runs" / proj_run_id / "artifacts" / "verify_product"
-    art_dir.mkdir(parents=True)
-    (art_dir / "report.json").write_bytes(report_bytes)
     proj_store.append_event(
         run_id=proj_run_id,
         stage="verify",
-        event_type="product.verified",
+        event_type="run.note",
         actor="argus",
-        payload={
-            "passed": True,
-            "evidence_hashes": {"report": report_sha},
-        },
+        payload={"summary": "federated run event"},
     )
 
     root_store = RunStore(root_ws / ".olympus" / "olympus.db")
@@ -103,10 +94,6 @@ def test_federated_runs_api_resolves_project_scoped_runs_and_artifacts(tmp_path:
     r_stream = client.get(f"/api/runs/{proj_run_id}/stream?once=1")
     assert r_stream.status_code == 200
     assert proj_run_id in r_stream.text
-
-    r_art = client.get(f"/api/runs/{proj_run_id}/product-artifact/report")
-    assert r_art.status_code == 200
-    assert r_art.content == report_bytes
 
     # 2. Root workspace run keeps working normally.
     r_root = client.get(f"/api/runs/{root_run_id}")

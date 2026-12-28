@@ -179,8 +179,6 @@ export function DecisionCenter({ run, rows, workbench }: {
         {(banner || review) && banner?.kind !== "resynthesizing" &&
           <button className="btn btn-primary" type="button" onClick={focusResolution}>
           {t("定位处理入口")} ↑</button>}
-        {!banner && !review && run.delivery_acceptance?.product_verification &&
-          <button className="btn" type="button" onClick={() => workbench.showProductEvidence()}>{t("查看实机验证")} ↗</button>}
       </div>
       {trail.length > 0 && <div className="decision-trail">
         <small>{t("最近异常与后续记录")}</small>

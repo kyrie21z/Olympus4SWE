@@ -134,7 +134,6 @@ _ORCHESTRATOR_CONTROL_TOOLS: frozenset[str] = frozenset(
         "prepare_acceptance_spec",
         "run_local_fast_checks",
         "run_independent_verification",
-        "propose_holdout_case",
         "benchmark_guard_freeze",
         "benchmark_guard_evaluate",
     }
@@ -219,18 +218,16 @@ physical primitives) as the PRIMARY default execution path, paired with first-cl
      tests, checking ports) MUST use `worker_role="ops"`, `workspace_isolation="shared"`,
      `read_only=False` (NEVER `worker_role="explorer"` or `read_only=True`).
 4. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
-   `run_local_fast_checks`, `run_independent_verification`, `propose_holdout_case`):
+   `run_local_fast_checks`, `run_independent_verification`):
    - Before coding high-risk clear/localized tasks (money/concurrency, auth/permissions, DB
      migration, core flows) that did not arrive via `[ACCEPTED_SPEC_HANDOFF]`, call
-     `prepare_acceptance_spec` to select 3-5 Pilot Checklist pitfalls and freeze an
+     `prepare_acceptance_spec` to freeze task-specific acceptance criteria into a SHA-256
      `AcceptanceSpec` (read-only to builders via `spawn_worker.acceptance_spec_hash`).
    - After builders finish, run `run_local_fast_checks` first for fast remediation hints, then
      call `run_independent_verification` (fresh-context external verifier using the project's
-     out-of-repo LaunchCard + Holdout Regression Suite).
+     out-of-repo verification vault and Test-Diff audit gate).
    - Heavy independent verification is deterministically capped at 2 rounds: if Round 2 still
      reports blocking findings, stop immediately and escalate to Zeus/user with evidence.
-   - After a passing receipt, optionally call `propose_holdout_case` to grow the out-of-repo
-     holdout suite (mutating/disabling existing holdout cases always requires human approval).
 5. **Safety & Escalation**:
    - Deterministic guardrails enforce concurrency limits, recursion depth, write-scope mutual
      exclusion, holdout physical isolation, SHA-256 benchmark tamper checks, monotonic budget,
@@ -1682,8 +1679,8 @@ class HermesToolkit:
             "prepare_acceptance_spec": ToolSpec(
                 name="prepare_acceptance_spec",
                 description=(
-                    "Select 3-5 scenario pitfall checks from the built-in Pilot Checklist and "
-                    "optionally freeze a SHA-256 AcceptanceSpec (read-only to builders)."
+                    "Build task-specific acceptance criteria and optionally freeze a SHA-256 "
+                    "AcceptanceSpec (read-only to builders)."
                 ),
                 parameters={
                     "type": "object",
@@ -1691,7 +1688,8 @@ class HermesToolkit:
                         "task_summary": {
                             "type": "string",
                             "description": (
-                                "Concise task description used to infer risk and pitfalls."
+                                "Concise task description used to infer risk tier and "
+                                "default criterion."
                             ),
                         },
                         "risk_tier": {
@@ -1796,36 +1794,6 @@ class HermesToolkit:
                             "description": "Verifier wall-clock timeout in seconds.",
                         },
                     },
-                    "additionalProperties": False,
-                },
-            ),
-            "propose_holdout_case": ToolSpec(
-                name="propose_holdout_case",
-                description=(
-                    "Propose adding a new core regression case to the out-of-repo Holdout Suite "
-                    "or request human-approved unlock to update/disable an existing holdout case."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["add", "update", "disable"],
-                        },
-                        "case_id": {"type": "string"},
-                        "rationale": {"type": "string"},
-                        "title": {"type": "string"},
-                        "domain": {"type": "string"},
-                        "kind": {
-                            "type": "string",
-                            "enum": ["command", "http", "browser", "hybrid"],
-                        },
-                        "command": {"type": "string"},
-                        "steps": {"type": "array", "items": {"type": "string"}},
-                        "expected_assertions": {"type": "array", "items": {"type": "string"}},
-                        "tags": {"type": "array", "items": {"type": "string"}},
-                    },
-                    "required": ["action", "case_id", "rationale"],
                     "additionalProperties": False,
                 },
             ),
@@ -2037,8 +2005,6 @@ class HermesToolkit:
             return self._exec_run_local_fast_checks(arguments)
         if name == "run_independent_verification":
             return self._exec_run_independent_verification(arguments)
-        if name == "propose_holdout_case":
-            return self._exec_propose_holdout_case(arguments)
         if name == "benchmark_guard_freeze":
             return self._exec_benchmark_guard_freeze(arguments)
         if name == "benchmark_guard_evaluate":
@@ -3139,36 +3105,6 @@ class HermesToolkit:
                 f"round {result.get('round_index')}/{result.get('max_rounds')} "
                 f"verdict={verdict} stop_loss={result.get('stop_loss_triggered')}"
             ),
-        )
-        return json.dumps(result, indent=2, ensure_ascii=False)
-
-    def _exec_propose_holdout_case(self, arguments: dict[str, Any]) -> str:
-        orchestrator = self._require_orchestrator("propose_holdout_case")
-        if orchestrator is None or self.thread_id is None:
-            return "Error: Worker orchestrator is not enabled for propose_holdout_case."
-        try:
-            result = orchestrator.propose_holdout_case(
-                self.thread_id,
-                action=arguments["action"],
-                case_id=str(arguments["case_id"]).strip(),
-                rationale=str(arguments["rationale"]).strip(),
-                title=(str(arguments["title"]).strip() if arguments.get("title") else None),
-                domain=str(arguments.get("domain") or "core"),
-                kind=arguments.get("kind") or "command",
-                command=(str(arguments["command"]).strip() if arguments.get("command") else None),
-                steps=arguments.get("steps") or (),
-                expected_assertions=arguments.get("expected_assertions") or (),
-                tags=arguments.get("tags") or (),
-            )
-        except (WorkerGuardrailError, KeyError, ValueError, OSError) as exc:
-            err = f"Error: {exc}"
-            self._record_trace("propose_holdout_case", arguments, ok=False, summary=err)
-            return err
-        self._record_trace(
-            "propose_holdout_case",
-            arguments,
-            ok=True,
-            summary=f"{result.get('status')} holdout proposal {result.get('proposal_id')}",
         )
         return json.dumps(result, indent=2, ensure_ascii=False)
 
@@ -4818,42 +4754,16 @@ class HermesService:
                 ),
             )
 
-        if orchestrator is not None and not is_bounce:
-            if selected_option_id in {"unlock_extra_round", "grant_extra_round"}:
-                orchestrator.unlock_extra_verification_round(
-                    thread_id,
-                    extra_rounds=1,
-                    grant_key=grant_key or expected_artifact_hash or None,
-                )
-            elif selected_option_id == "approve_holdout_mutation":
-                prop_id = (
-                    str(marker.get("proposal_id") or "").strip()
-                    if isinstance(marker, Mapping)
-                    else ""
-                )
-                prop_hash = (
-                    str(marker.get("proposal_hash") or "").strip()
-                    if isinstance(marker, Mapping)
-                    else ""
-                )
-                if not prop_id or not prop_hash:
-                    return "fenced", None
-                proposal = orchestrator.holdout_vault.get_proposal(prop_id)
-                if proposal is None or proposal.content_hash != prop_hash:
-                    return "fenced", None
-                updated_manifest, _ = orchestrator.holdout_vault.approve_and_apply_proposal(
-                    prop_id,
-                    expected_proposal_hash=prop_hash,
-                    approver="user",
-                    note=ruling_message or "Approved via Zeus escalation ruling",
-                )
-                orchestrator.record_holdout_updated_event(
-                    thread_id,
-                    proposal_id=prop_id,
-                    action=proposal.action,
-                    case_id=proposal.case_id,
-                    manifest_hash=updated_manifest.content_hash,
-                )
+        if (
+            orchestrator is not None
+            and not is_bounce
+            and selected_option_id in {"unlock_extra_round", "grant_extra_round"}
+        ):
+            orchestrator.unlock_extra_verification_round(
+                thread_id,
+                extra_rounds=1,
+                grant_key=grant_key or expected_artifact_hash or None,
+            )
         if not is_bounce:
             for rid in backing_run_ids:
                 self._mark_orchestrator_run_status(
@@ -5255,7 +5165,7 @@ _ACTION_HERMES_TOOLS: frozenset[str] = frozenset(
     }
 )
 _SIDE_EFFECT_HERMES_TOOLS: frozenset[str] = _ACTION_HERMES_TOOLS | frozenset(
-    {"prepare_acceptance_spec", "propose_holdout_case"}
+    {"prepare_acceptance_spec"}
 )
 _STATUS_RECEIPT_HERMES_TOOLS: frozenset[str] = frozenset(
     {
@@ -5908,7 +5818,7 @@ def extract_hermes_escalation_draft(
         allow_with_dispatched = (
             not turn.dispatched_runs
             or all_dispatched_are_orch
-            or pause_kind in {"verification_stop_loss", "holdout_mutation_approval"}
+            or pause_kind == "verification_stop_loss"
         )
         if not allow_with_dispatched:
             return None

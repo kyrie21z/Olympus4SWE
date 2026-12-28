@@ -32,7 +32,6 @@ _PROGRESS_MUTATING_TOOLS: frozenset[str] = frozenset(
         "prepare_acceptance_spec",
         "run_local_fast_checks",
         "run_independent_verification",
-        "propose_holdout_case",
         "delegate_to_project",
         "create_project",
         "manage_project",

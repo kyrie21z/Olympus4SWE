@@ -42,8 +42,6 @@ from olympus.core.verification_contracts import (
     MAX_VERIFICATION_ROUNDS,
     VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
     VERIFICATION_EVENT_FAST_CHECK_COMPLETED,
-    VERIFICATION_EVENT_HOLDOUT_PROPOSED,
-    VERIFICATION_EVENT_HOLDOUT_UPDATED,
     VERIFICATION_EVENT_ROUND_COMPLETED,
     VERIFICATION_EVENT_ROUND_STARTED,
     VERIFICATION_EVENT_SCHEMA_VERSION,
@@ -52,15 +50,11 @@ from olympus.core.verification_contracts import (
     AcceptanceCriterion,
     AcceptanceSpec,
     FastCheckSpec,
-    HoldoutCase,
-    HoldoutKind,
-    HoldoutMutationAction,
     LocalFastCheckReport,
     VerificationFinding,
     VerificationReceipt,
     VerificationRiskTier,
     infer_verification_risk_tier,
-    select_pilot_checklist,
 )
 from olympus.harness.benchmark_guard import (
     BenchmarkDirection,
@@ -88,12 +82,10 @@ from olympus.harness.holdout_isolation import (
     collect_mask_targets,
 )
 from olympus.harness.holdout_vault import (
-    HoldoutGovernanceError,
     HoldoutIntegrityError,
     HoldoutVault,
 )
 from olympus.harness.verification_runner import (
-    build_holdout_mutation_escalation_draft,
     build_stop_loss_escalation_draft,
     build_verifier_prompts,
     parse_verifier_receipt_output,
@@ -823,7 +815,7 @@ class WorkerOrchestrator:
                     )
                 if self.config.enable_holdout_isolation and self.holdout_vault.root.is_dir():
                     try:
-                        pre_flight_vault_hash = self._snapshot_vault_hash_with_migration()
+                        pre_flight_vault_hash = self.holdout_vault.snapshot_integrity_hash()
                         active_spec = frozen_spec or self._thread_specs.get(thread_id)
                         tier: VerificationRiskTier = (
                             active_spec.risk_tier if active_spec is not None else "standard"
@@ -1530,7 +1522,7 @@ class WorkerOrchestrator:
             self._hydrate_verification_state(record.thread_id)
             if self.holdout_vault.root.is_dir():
                 with suppress(HoldoutIntegrityError):
-                    self._snapshot_vault_hash_with_migration()
+                    self.holdout_vault.snapshot_integrity_hash()
             expected_vault_hash = self._worker_vault_baselines.get(worker_id)
             if expected_vault_hash is not None:
                 intact, integrity_detail = self.holdout_vault.verify_integrity(expected_vault_hash)
@@ -1811,13 +1803,6 @@ class WorkerOrchestrator:
                 },
             )
 
-    def _snapshot_vault_hash_with_migration(self) -> str:
-        """Snapshot vault integrity hash, advancing baselines on verified legacy migration."""
-        new_hash, migrated_from_hash = self.holdout_vault.snapshot_integrity_with_migration()
-        if migrated_from_hash is not None and migrated_from_hash != new_hash:
-            self._advance_worker_vault_baselines(migrated_from_hash, new_hash)
-        return new_hash
-
     def _assert_vault_and_sandbox_clean(
         self,
         thread_id: str,
@@ -1830,7 +1815,7 @@ class WorkerOrchestrator:
         self._hydrate_verification_state(thread_id)
         if self.holdout_vault.root.is_dir():
             try:
-                self._snapshot_vault_hash_with_migration()
+                self.holdout_vault.snapshot_integrity_hash()
             except HoldoutIntegrityError as exc:
                 raise WorkerGuardrailError(str(exc)) from exc
             if worker_id is not None:
@@ -2002,33 +1987,6 @@ class WorkerOrchestrator:
             "residual_risk": "Promoting unverified changes risks regressions or defects.",
         }
 
-    def record_holdout_updated_event(
-        self,
-        thread_id: str,
-        *,
-        proposal_id: str,
-        action: str,
-        case_id: str,
-        manifest_hash: str,
-        approval_required: bool = True,
-    ) -> None:
-        """Emit the Phase B+ holdout-updated read-only event after human approval."""
-        run_id = self._ensure_backing_run(thread_id)
-        self._emit_event(
-            run_id,
-            event_type=VERIFICATION_EVENT_HOLDOUT_UPDATED,
-            actor="user",
-            payload={
-                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
-                "thread_id": thread_id,
-                "proposal_id": proposal_id,
-                "action": action,
-                "case_id": case_id,
-                "approval_required": approval_required,
-                "manifest_hash": manifest_hash,
-            },
-        )
-
     def pop_pending_escalation_draft(self, thread_id: str) -> dict[str, Any] | None:
         with self._lock:
             return self._thread_escalation_drafts.pop(thread_id, None)
@@ -2049,23 +2007,10 @@ class WorkerOrchestrator:
         freeze: bool = False,
         frozen_by: str = "hermes_low_risk_auto",
     ) -> dict[str, Any]:
-        """Select 3-5 Pilot Checklist items and optionally freeze an AcceptanceSpec."""
+        """Build and optionally freeze a SHA-256 AcceptanceSpec from task-specific criteria."""
         self.holdout_vault.ensure_layout()
         resolved_tier = risk_tier or infer_verification_risk_tier(task_summary, changed_paths)
-        pilot_items = select_pilot_checklist(
-            task_summary,
-            risk_tier=resolved_tier,
-            changed_paths=changed_paths,
-        )
-        criteria: list[AcceptanceCriterion] = [
-            AcceptanceCriterion(
-                title=item.title,
-                description=item.check_prompt,
-                category=item.category,
-                pilot_item_id=item.item_id,
-            )
-            for item in pilot_items
-        ]
+        criteria: list[AcceptanceCriterion] = []
         for raw in custom_criteria:
             title = str(raw.get("title") or "").strip()
             desc = str(raw.get("description") or title).strip()
@@ -2084,16 +2029,24 @@ class WorkerOrchestrator:
                     ),
                 )
             )
+        if not criteria:
+            clean_summary = task_summary.strip() or "Deliver requested task cleanly"
+            criteria.append(
+                AcceptanceCriterion(
+                    title=clean_summary[:120],
+                    description=clean_summary,
+                    category="custom",
+                )
+            )
 
         if not freeze:
             return {
                 "frozen": False,
                 "needs_user_confirmation": resolved_tier == "full",
                 "risk_tier": resolved_tier,
-                "pilot_checklist_items": [i.model_dump(mode="json") for i in pilot_items],
                 "proposed_criteria": [c.model_dump(mode="json") for c in criteria],
                 "note": (
-                    "Present these 3-5 pitfall checks to the user for quick confirmation before "
+                    "Confirm these task-specific acceptance criteria with the user before "
                     "freezing on high-risk tasks."
                     if resolved_tier == "full"
                     else "Call prepare_acceptance_spec with freeze=true to lock this spec."
@@ -2108,7 +2061,6 @@ class WorkerOrchestrator:
                 "frozen": False,
                 "needs_user_confirmation": True,
                 "risk_tier": resolved_tier,
-                "pilot_checklist_items": [i.model_dump(mode="json") for i in pilot_items],
                 "proposed_criteria": [c.model_dump(mode="json") for c in criteria],
                 "note": (
                     "High-risk ('full') tasks require user confirmation (frozen_by='user') "
@@ -2121,13 +2073,13 @@ class WorkerOrchestrator:
             task_summary=task_summary,
             risk_tier=resolved_tier,
             criteria=criteria,
-            pilot_checklist_ids=[i.item_id for i in pilot_items],
+            pilot_checklist_ids=[],
             frozen_by=effective_frozen_by,
         )
         prev_vault_hash = ""
         if self.holdout_vault.root.is_dir():
             try:
-                prev_vault_hash = self._snapshot_vault_hash_with_migration()
+                prev_vault_hash = self.holdout_vault.snapshot_integrity_hash()
             except HoldoutIntegrityError as exc:
                 raise WorkerGuardrailError(str(exc)) from exc
         spec_path = self.holdout_vault.save_acceptance_spec(spec)
@@ -2615,123 +2567,6 @@ class WorkerOrchestrator:
             "stop_loss_triggered": stop_loss_triggered,
             "escalation_draft": escalation_draft,
             "test_diff_audit": test_diff_audit_payload,
-        }
-
-    def propose_holdout_case(
-        self,
-        thread_id: str,
-        *,
-        action: HoldoutMutationAction,
-        case_id: str,
-        rationale: str,
-        title: str | None = None,
-        domain: str = "core",
-        kind: HoldoutKind = "command",
-        command: str | None = None,
-        steps: Sequence[str] = (),
-        expected_assertions: Sequence[str] = (),
-        tags: Sequence[str] = (),
-        auto_apply_if_allowed: bool = True,
-    ) -> dict[str, Any]:
-        """Propose adding a new holdout case or human-gated mutation of an existing one."""
-        self.holdout_vault.ensure_layout()
-        run_id = self._ensure_backing_run(thread_id)
-        proposed_case: HoldoutCase | None = None
-        if action in {"add", "update"}:
-            proposed_case = HoldoutCase(
-                case_id=case_id,
-                title=title or case_id,
-                domain=domain,
-                kind=kind,
-                command=command,
-                steps=list(steps),
-                expected_assertions=list(expected_assertions),
-                tags=list(tags),
-                added_from_run_id=run_id,
-            )
-        try:
-            proposal = self.holdout_vault.propose_mutation(
-                action=action,
-                case_id=case_id,
-                rationale=rationale,
-                proposed_case=proposed_case,
-                source_run_id=run_id,
-            )
-        except HoldoutGovernanceError as exc:
-            raise WorkerGuardrailError(str(exc)) from exc
-
-        approval_required = action in {"update", "disable"}
-        self._emit_event(
-            run_id,
-            event_type=VERIFICATION_EVENT_HOLDOUT_PROPOSED,
-            actor="hermes",
-            payload={
-                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
-                "thread_id": thread_id,
-                "proposal_id": proposal.proposal_id,
-                "proposal_hash": proposal.content_hash,
-                "action": action,
-                "case_id": case_id,
-                "approval_required": approval_required,
-                "manifest_hash": proposal.base_manifest_hash,
-            },
-        )
-
-        card = self.holdout_vault.load_launch_card()
-        if (
-            action == "add"
-            and auto_apply_if_allowed
-            and card is not None
-            and card.auto_accept_new_holdout
-        ):
-            try:
-                prev_vault_hash = self._snapshot_vault_hash_with_migration()
-            except HoldoutIntegrityError as exc:
-                raise WorkerGuardrailError(str(exc)) from exc
-            updated_manifest, reason = self.holdout_vault.apply_proposal(
-                proposal.proposal_id,
-                allow_auto_accept_new=True,
-            )
-            self._advance_worker_vault_baselines(prev_vault_hash, updated_manifest.content_hash)
-            self._emit_event(
-                run_id,
-                event_type=VERIFICATION_EVENT_HOLDOUT_UPDATED,
-                actor="hermes",
-                payload={
-                    "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
-                    "thread_id": thread_id,
-                    "proposal_id": proposal.proposal_id,
-                    "action": action,
-                    "case_id": case_id,
-                    "approval_required": False,
-                    "manifest_hash": updated_manifest.content_hash,
-                },
-            )
-            return {
-                "status": "applied",
-                "reason": reason,
-                "proposal_id": proposal.proposal_id,
-                "manifest_hash": updated_manifest.content_hash,
-            }
-
-        escalation_draft: dict[str, Any] | None = None
-        if approval_required:
-            escalation_draft = build_holdout_mutation_escalation_draft(proposal)
-            with self._lock:
-                self._thread_escalation_drafts[thread_id] = escalation_draft
-
-        return {
-            "status": "awaiting_human_approval" if approval_required else "pending_confirmation",
-            "proposal_id": proposal.proposal_id,
-            "proposal_hash": proposal.content_hash,
-            "action": action,
-            "case_id": case_id,
-            "approval_required": approval_required,
-            "escalation_draft": escalation_draft,
-            "cli_approve_command": (
-                f"olympus verify approve-holdout {proposal.proposal_id} "
-                f"--slug {self.project_slug} --hash {proposal.content_hash}"
-            ),
         }
 
     def active_worker_ids(self, *, thread_id: str | None = None) -> list[str]:

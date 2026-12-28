@@ -24,6 +24,15 @@ export interface ZeusLiveStagePanelProps {
   onOpenRun: (runId: string, view?: View) => void;
 }
 
+const DESKTOP_WIDE_QUERY = "(min-width: 1280px)";
+
+function readIsDesktopWide(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return true;
+  }
+  return window.matchMedia(DESKTOP_WIDE_QUERY).matches;
+}
+
 export function ZeusLiveStagePanel({
   selection,
   desktopCollapsed,
@@ -34,7 +43,26 @@ export function ZeusLiveStagePanel({
 }: ZeusLiveStagePanelProps) {
   const { t } = useI18n();
   const [manualTab, setManualTab] = useState<LiveStageTab | null>(null);
+  const [isDesktopWide, setIsDesktopWide] = useState<boolean>(readIsDesktopWide);
   const lastRecommendedRef = useRef<LiveStageTab | null>(selection.recommendedTab);
+  const onCloseDrawerRef = useRef(onCloseDrawer);
+  onCloseDrawerRef.current = onCloseDrawer;
+
+  // Track viewport breakpoint so only ONE stage instance mounts at a time (desktop vs drawer).
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(DESKTOP_WIDE_QUERY);
+    const apply = (matches: boolean) => {
+      setIsDesktopWide(matches);
+      if (matches) {
+        onCloseDrawerRef.current();
+      }
+    };
+    apply(mq.matches);
+    const onChange = (event: MediaQueryListEvent) => apply(event.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   // Auto-switch seamlessly whenever the active stage transitions (Align <-> Execute).
   useEffect(() => {
@@ -199,23 +227,23 @@ export function ZeusLiveStagePanel({
 
   return (
     <>
-      {/* Desktop Wide (>= 1280px): Left Docked Live Stage */}
-      {!desktopCollapsed && (
+      {/* Desktop Wide (>= 1280px): Single-instance Left Docked Live Stage */}
+      {isDesktopWide && !desktopCollapsed && (
         <aside
           id="zeus-live-stage"
           data-testid="zeus-live-stage"
           data-active-tab={effectiveTab}
-          className="zeus-live-stage hidden xl:flex"
+          className="zeus-live-stage"
           aria-label={t("左侧实时执行舞台")}
         >
           {renderStageInner("desktop")}
         </aside>
       )}
 
-      {/* Narrow Screen (< 1280px): Slide-Over Drawer */}
-      {drawerOpen && (
+      {/* Narrow Screen (< 1280px): Single-instance Slide-Over Drawer */}
+      {!isDesktopWide && drawerOpen && (
         <div
-          className="zeus-live-stage-drawer-backdrop xl:hidden"
+          className="zeus-live-stage-drawer-backdrop"
           data-testid="zeus-live-stage-drawer"
           onClick={onCloseDrawer}
         >

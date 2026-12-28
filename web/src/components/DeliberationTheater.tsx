@@ -12,7 +12,7 @@ import {
   Search,
   SkipForward,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 
 import type {
   DeliberationTheaterProjection,
@@ -172,6 +172,7 @@ export function DeliberationTheater({
   onOpenRunDetail,
 }: DeliberationTheaterProps) {
   const { t } = useI18n();
+  const svgIdPrefix = useId().replace(/:/g, "");
   const [playback, setPlayback] = useState<PlaybackState>(() =>
     createInitialPlaybackState(theater),
   );
@@ -234,7 +235,11 @@ export function DeliberationTheater({
 
   const isStaticAll = playback.mode === "completed_static";
   const hasUtterances = orderedUtterances.length > 0;
-  const canPauseToggle = !isStaticAll && (playback.activeUtteranceId !== null || playback.queue.length > 0);
+  const canPauseToggle =
+    !isStaticAll &&
+    (playback.mode === "paused" ||
+      playback.activeUtteranceId !== null ||
+      playback.queue.length > 0);
   const canAdvance = !isStaticAll && (playback.activeUtteranceId !== null || playback.queue.length > 0);
   const isAssigningRays =
     theater.phase === "assigning" ||
@@ -289,7 +294,7 @@ export function DeliberationTheater({
               type="button"
               className="dtheater-ctrl-btn"
               data-testid="theater-toggle-pause"
-              onClick={() => setPlayback((prev) => togglePausePlayback(prev))}
+              onClick={() => setPlayback((prev) => togglePausePlayback(prev, theater))}
               title={playback.mode === "paused" ? t("继续播放") : t("暂停播放")}
             >
               {playback.mode === "paused" ? (
@@ -365,7 +370,7 @@ export function DeliberationTheater({
           >
             <defs>
               <marker
-                id="dtheater-arrow-high"
+                id={`${svgIdPrefix}-arrow-high`}
                 viewBox="0 0 10 10"
                 refX="8"
                 refY="5"
@@ -376,7 +381,7 @@ export function DeliberationTheater({
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--role-contrarian)" />
               </marker>
               <marker
-                id="dtheater-arrow-medium"
+                id={`${svgIdPrefix}-arrow-medium`}
                 viewBox="0 0 10 10"
                 refX="8"
                 refY="5"
@@ -387,7 +392,7 @@ export function DeliberationTheater({
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--role-captain)" />
               </marker>
               <marker
-                id="dtheater-arrow-low"
+                id={`${svgIdPrefix}-arrow-low`}
                 viewBox="0 0 10 10"
                 refX="8"
                 refY="5"
@@ -398,7 +403,7 @@ export function DeliberationTheater({
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--role-logician)" />
               </marker>
               <marker
-                id="dtheater-arrow-info"
+                id={`${svgIdPrefix}-arrow-info`}
                 viewBox="0 0 10 10"
                 refX="8"
                 refY="5"
@@ -436,7 +441,7 @@ export function DeliberationTheater({
                   data-severity={severity}
                   data-active={highlighted ? "true" : "false"}
                   d={buildCurvedEdgePath(edge.from_agent, edge.to_agent)}
-                  markerEnd={`url(#dtheater-arrow-${severity})`}
+                  markerEnd={`url(#${svgIdPrefix}-arrow-${severity})`}
                 />
               );
             })}

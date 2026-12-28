@@ -571,6 +571,18 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
             page.click('[data-testid="live-stage-reopen-btn"]')
             page.wait_for_selector('[data-testid="zeus-live-stage"]', timeout=5000)
 
+            # Narrow viewport (< 1280px): desktop left stage unmounts, drawer mounts single instance
+            page.set_viewport_size({"width": 900, "height": 800})
+            page.wait_for_selector('[data-testid="live-stage-drawer-trigger"]', timeout=5000)
+            assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
+            page.click('[data-testid="live-stage-drawer-trigger"]')
+            page.wait_for_selector('[data-testid="zeus-live-stage-drawer"]', timeout=5000)
+            assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
+            # Expanding back to >= 1280px automatically dismisses the drawer and restores left stage
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.wait_for_selector('[data-testid="zeus-live-stage"]', timeout=5000)
+            assert page.locator('[data-testid="zeus-live-stage-drawer"]').count() == 0
+
             assert console_errors == [], f"Console/page errors: {console_errors}"
             assert bad_responses == [], f"HTTP >=400 responses: {bad_responses}"
         finally:

@@ -722,12 +722,114 @@ def build_deliberation_theater(
     round_in_flight = last_started_seq > max(last_completed_seq, last_failed_seq)
     round_failed = last_failed_seq > max(last_started_seq, last_completed_seq)
 
+    is_ruling_only_round = target_round_index > 0 and (
+        any(ev.payload.get("trigger") == "human_ruling" for ev in round_events)
+        or (
+            not any(
+                _as_phase(ev.payload.get("phase")) in ("investigate", "debate")
+                for ev in round_events
+            )
+            and target_artifact_round is not None
+            and not target_artifact_round.reports
+            and not target_artifact_round.debate_messages
+        )
+    )
+
+    base_round_index: int | None = None
+    base_artifact_round: FourAgentRound | None = None
+    if is_ruling_only_round:
+        candidate_indices = sorted(
+            (idx for idx in round_indices if idx < target_round_index),
+            reverse=True,
+        )
+        artifact_by_idx = (
+            {r.round_index: r for r in artifact.rounds} if artifact is not None else {}
+        )
+        for cand_idx in candidate_indices:
+            cand_art = artifact_by_idx.get(cand_idx)
+            has_art_specialists = bool(
+                cand_art is not None and (cand_art.reports or cand_art.debate_messages)
+            )
+            has_ev_specialists = any(
+                int(ev.payload.get("round_index", -1)) == cand_idx
+                and _as_phase(ev.payload.get("phase")) in ("investigate", "debate")
+                for ev in four_agent_events
+            )
+            if has_art_specialists or has_ev_specialists:
+                base_round_index = cand_idx
+                base_artifact_round = cand_art
+                break
+
     event_utterances: dict[tuple[FourAgentPhase, TheaterAgentRole], TheaterUtterance] = {}
     assignment_from_events: TheaterCaptainAssignment | None = None
 
     seat_started: dict[TheaterAgentRole, tuple[FourAgentPhase, str | None]] = {}
     seat_completed: dict[TheaterAgentRole, tuple[FourAgentPhase, str | None, int | None, str]] = {}
     active_turns: dict[str, tuple[TheaterAgentRole, FourAgentPhase, str | None]] = {}
+
+    if base_round_index is not None:
+        base_events = [
+            ev
+            for ev in four_agent_events
+            if int(ev.payload.get("round_index", -1)) == base_round_index
+        ]
+        for ev in base_events:
+            if ev.event_type != "deliberation.agent_completed":
+                continue
+            role = _as_role(ev.payload.get("role"))
+            phase = _as_phase(ev.payload.get("phase"))
+            if role is None or phase is None or phase == "synthesize":
+                continue
+            turn_id = str(ev.payload.get("turn_id") or f"{phase}:{role}:{ev.event_seq}")
+            completed_at = str(ev.payload.get("completed_at") or ev.created_at.isoformat())
+            raw_duration = ev.payload.get("duration_ms")
+            duration_ms = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+            status_raw = str(ev.payload.get("status") or "completed")
+            base_status_lit: Literal["completed", "failed"] = (
+                "failed" if status_raw == "failed" else "completed"
+            )
+            seat_completed[role] = (phase, completed_at, duration_ms, base_status_lit)
+            if phase == "decompose" and isinstance(ev.payload.get("plan"), Mapping):
+                parsed_assign = _extract_assignment_from_plan_dict(
+                    ev.payload["plan"],
+                    round_index=base_round_index,
+                    assigned_at=completed_at,
+                )
+                if parsed_assign is not None:
+                    assignment_from_events = parsed_assign
+            speech_summary, key_points = _extract_speech_and_points_from_payload(
+                ev.payload,
+                phase=phase,
+                role=role,
+            )
+            prefix = f"r{base_round_index}-{phase}-{role}-{ev.event_seq}"
+            critiques = (
+                _extract_critiques_from_payload(
+                    ev.payload,
+                    round_index=base_round_index,
+                    default_from=role,
+                    completed_at=completed_at,
+                    event_seq=ev.event_seq,
+                    prefix=prefix,
+                )
+                if phase == "debate"
+                else []
+            )
+            event_utterances[(phase, role)] = TheaterUtterance(
+                utterance_id=turn_id,
+                round_index=base_round_index,
+                phase=phase,
+                agent_role=role,
+                agent_label=_THEATER_ROLE_LABELS[role],
+                speech_summary=speech_summary,
+                key_points=key_points,
+                critiques=critiques,
+                completed_at=completed_at,
+                duration_ms=duration_ms,
+                event_seq=ev.event_seq,
+                order_index=len(event_utterances),
+                status=base_status_lit,
+            )
 
     for ev in round_events:
         if ev.event_type == "deliberation.agent_started":
@@ -799,13 +901,32 @@ def build_deliberation_theater(
                 status=status_lit,
             )
 
+    if not round_in_flight and (last_completed_seq >= 0 or last_failed_seq >= 0):
+        if round_failed:
+            for failed_role, failed_phase, _ in active_turns.values():
+                seat_completed[failed_role] = (failed_phase, None, None, "failed")
+        active_turns.clear()
+
     backfill_assignment: TheaterCaptainAssignment | None = None
     backfill_utterances: list[TheaterUtterance] = []
+    if base_artifact_round is not None:
+        base_assign, base_utts, _ = _backfill_round_from_artifact(
+            base_artifact_round,
+            artifact.agent_runs if artifact is not None else (),
+        )
+        backfill_assignment = base_assign
+        backfill_utterances.extend(u for u in base_utts if u.phase != "synthesize")
     if target_artifact_round is not None:
-        backfill_assignment, backfill_utterances, _ = _backfill_round_from_artifact(
+        target_assign, target_utts, _ = _backfill_round_from_artifact(
             target_artifact_round,
             artifact.agent_runs if artifact is not None else (),
         )
+        if target_assign is not None and backfill_assignment is None:
+            backfill_assignment = target_assign
+        if base_artifact_round is not None:
+            backfill_utterances.extend(u for u in target_utts if u.phase == "synthesize")
+        else:
+            backfill_utterances.extend(target_utts)
 
     has_event_utterances = bool(event_utterances)
     used_backfill = False

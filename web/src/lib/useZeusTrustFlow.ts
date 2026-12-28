@@ -11,6 +11,7 @@ import {
   findMatchingHermesOrchestratorRunIds,
   type DelegationRunMatchInput,
 } from "./verificationTrustFlow";
+import { isProjectionActivelyExecuting } from "./deliberationPlayback";
 
 export interface UseZeusTrustFlowArgs {
   enabled: boolean;
@@ -304,7 +305,9 @@ export function useZeusTrustFlow({
   const hasLiveTheaterOrRun = useMemo(
     () =>
       Object.values(projectionsByRunId).some(
-        (proj) => Boolean(proj.deliberation_theater?.is_live) || proj.status === "running",
+        (proj) =>
+          Boolean(proj.deliberation_theater?.is_live) ||
+          isProjectionActivelyExecuting(proj),
       ),
     [projectionsByRunId],
   );

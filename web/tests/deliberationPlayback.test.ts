@@ -15,6 +15,7 @@ import {
   deriveSeatVisuals,
   deriveVisibleCritiqueEdges,
   ingestTheaterUpdate,
+  isProjectionActivelyExecuting,
   restartReplay,
   selectLiveStageTarget,
   skipToAllStatic,
@@ -292,4 +293,89 @@ test("selectLiveStageTarget auto-switches between DeliberationTheater and Execut
   assert.equal(bothActive.isLiveActivity, true);
   assert.equal(bothActive.theaterRunId, "align-01");
   assert.equal(bothActive.topologyRunId, "orch-02");
+});
+
+test("completed brownfield explorer orch-* never hijacks live DeliberationTheater or triggers active polling", () => {
+  const finishedExplorerOrch = {
+    run_id: "orch-explorer-01",
+    workflow_name: "hermes_orchestrator",
+    status: "running", // shared container stays running after explorer completes
+    updated_at: "2026-12-28T08:01:00Z",
+    deliberation_theater: null,
+    dynamic_execution_graph: {
+      nodes: [
+        { node_id: "zeus", kind: "zeus", label: "Zeus", status: "completed" },
+        { node_id: "hermes", kind: "hermes", label: "Hermes", status: "running" },
+        { node_id: "wrk-exp", kind: "worker", label: "Explorer", status: "completed" },
+      ],
+      edges: [],
+    },
+    hermes_workers: [{ worker_id: "wrk-exp", status: "completed" }],
+    post_dag: null,
+  } as unknown as RunProjection;
+
+  const liveAlignProj = {
+    run_id: "align-live-02",
+    workflow_name: "product_blueprint",
+    status: "running",
+    updated_at: "2026-12-28T08:02:00Z",
+    deliberation_theater: mkLiveTheater(
+      [mkUtterance("u-live", "captain", "decompose", 0, "队长正在派题。")],
+      { run_id: "align-live-02", is_live: true, is_completed: false },
+    ),
+    dynamic_execution_graph: null,
+    hermes_workers: [],
+    post_dag: null,
+  } as unknown as RunProjection;
+
+  assert.equal(isProjectionActivelyExecuting(finishedExplorerOrch), false);
+
+  const selection = selectLiveStageTarget({
+    candidateRunIds: ["orch-explorer-01", "align-live-02"],
+    projectionsByRunId: {
+      "orch-explorer-01": finishedExplorerOrch,
+      "align-live-02": liveAlignProj,
+    },
+  });
+  assert.equal(selection.recommendedTab, "theater");
+  assert.equal(selection.hasBoth, true);
+  assert.equal(selection.isLiveActivity, true);
+});
+
+test("live pause -> next on last speaker resumes newly arrived utterances and converges cleanly on completion", () => {
+  const u1 = mkUtterance("u1", "captain", "decompose", 0, "队长派题。");
+  const live1 = mkLiveTheater([u1]);
+  let state = createInitialPlaybackState(live1);
+
+  // Pause then click Next while queue is empty -> activeUtteranceId becomes null
+  state = togglePausePlayback(state, live1);
+  assert.equal(state.mode, "paused");
+  state = advanceNextUtterance(state, live1);
+  assert.equal(state.mode, "paused");
+  assert.equal(state.activeUtteranceId, null);
+  assert.deepEqual(state.spokenIds, ["u1"]);
+
+  // Branch A: New utterance arrives while paused, then user resumes -> must pop u2 immediately
+  const u2 = mkUtterance("u2", "researcher", "investigate", 1, "调研员完成汇报。");
+  const live2 = mkLiveTheater([u1, u2]);
+  const withArrival = ingestTheaterUpdate(state, live2);
+  assert.deepEqual(withArrival.queue, ["u2"]);
+  assert.equal(withArrival.activeUtteranceId, null);
+
+  const resumed = togglePausePlayback(withArrival, live2);
+  assert.equal(resumed.mode, "live_queue");
+  assert.equal(resumed.activeUtteranceId, "u2");
+  assert.deepEqual(resumed.queue, []);
+  assert.ok(resumed.activeRemainingMs >= MIN_BUBBLE_DURATION_MS);
+
+  // Branch B: Round finishes with no new utterances while paused with empty queue -> converges to completed_static
+  const finished = mkLiveTheater([u1], {
+    phase: "completed",
+    is_live: false,
+    is_completed: true,
+    executive_summary: "已收敛。",
+  });
+  const settled = ingestTheaterUpdate(state, finished);
+  assert.equal(settled.mode, "completed_static");
+  assert.equal(settled.pausedFrom, null);
 });

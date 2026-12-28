@@ -528,3 +528,177 @@ def test_run_projection_attaches_deliberation_theater_and_defaults_none(tmp_path
     assert edge.from_agent == "contrarian"
     assert edge.to_agent == "logician"
     assert edge.severity == "high"
+
+
+def test_human_ruling_round_preserves_prior_specialist_utterances_and_edges() -> None:
+    artifact = _sample_four_agent_artifact()
+    round0 = artifact.rounds[0]
+    ruling_round = FourAgentRound(
+        round_index=1,
+        trigger="human_followup",
+        plan=round0.plan,
+        reports=[],
+        debate_messages=[],
+        executive_summary="已按人工裁决锁定 2.8-4.0s 自适应气泡时长并收口全部争议。",
+        resolved_conflicts=[
+            *round0.resolved_conflicts,
+            ResolvedConflict(
+                conflict_id="CF-2",
+                topic="确认历史记录缺失 completed_at 时的排序稳定性",
+                parties=["logician", "researcher"],
+                resolution="固定采用 phase_rank + completed_at + event_seq + role_rank 排序键",
+                rationale="人工拍板确认。",
+                overridden_by_human=True,
+            ),
+        ],
+        pending_decisions=[],
+        adopted_insights=round0.adopted_insights,
+        spec_version=2,
+    )
+    ruled_artifact = FourAgentDeliberation(
+        active_phase="ready",
+        rounds=[round0, ruling_round],
+        agent_runs=[
+            *artifact.agent_runs,
+            AgentTurnMetric(
+                turn_id="t7-ruling",
+                phase="synthesize",
+                role="captain",
+                status="completed",
+                duration_ms=900,
+                completed_at="2026-12-28T08:05:00+00:00",
+            ),
+        ],
+    )
+    events = [
+        _mk_event(
+            20,
+            "deliberation.round_started",
+            {
+                "stage": "align_deliberation",
+                "round_index": 1,
+                "mode": "four_agent",
+                "trigger": "human_ruling",
+            },
+            offset_sec=300,
+        ),
+        _mk_event(
+            21,
+            "deliberation.agent_completed",
+            {
+                "stage": "align_deliberation",
+                "round_index": 1,
+                "turn_id": "t7-ruling",
+                "phase": "synthesize",
+                "role": "captain",
+                "status": "completed",
+                "completed_at": "2026-12-28T08:05:00+00:00",
+                "speech_summary": ruling_round.executive_summary,
+                "key_points": ["人工拍板完成"],
+            },
+            offset_sec=301,
+        ),
+        _mk_event(
+            22,
+            "deliberation.round_completed",
+            {
+                "stage": "align_deliberation",
+                "round_index": 1,
+                "mode": "four_agent",
+                "trigger": "human_ruling",
+            },
+            offset_sec=302,
+        ),
+    ]
+
+    proj = build_deliberation_theater(
+        run_id="run-ruled-1",
+        events=events,
+        four_agent=ruled_artifact,
+    )
+    assert proj is not None
+    assert proj.is_live is False
+    assert proj.is_completed is True
+    assert proj.round_index == 1
+    assert len(proj.cross_critique_edges) == 2
+    assert all(e.resolved for e in proj.cross_critique_edges)
+    investigate_roles = {u.agent_role for u in proj.utterances if u.phase == "investigate"}
+    assert investigate_roles == {"researcher", "logician", "contrarian"}
+    seat_map = {s.role: s for s in proj.seats}
+    assert seat_map["researcher"].status == "done"
+    assert seat_map["logician"].status == "done"
+    assert seat_map["contrarian"].status == "done"
+    assert "人工裁决" in (proj.executive_summary or "")
+
+
+def test_round_failed_clears_stale_active_turns_and_marks_not_live() -> None:
+    events = [
+        _mk_event(
+            1,
+            "deliberation.round_started",
+            {"stage": "align_deliberation", "round_index": 0, "mode": "four_agent"},
+            offset_sec=0,
+        ),
+        _mk_event(
+            2,
+            "deliberation.agent_started",
+            {
+                "stage": "align_deliberation",
+                "round_index": 0,
+                "turn_id": "t-res",
+                "phase": "investigate",
+                "role": "researcher",
+                "started_at": "2026-12-28T08:00:01+00:00",
+            },
+            offset_sec=1,
+        ),
+        _mk_event(
+            3,
+            "deliberation.agent_started",
+            {
+                "stage": "align_deliberation",
+                "round_index": 0,
+                "turn_id": "t-log",
+                "phase": "investigate",
+                "role": "logician",
+                "started_at": "2026-12-28T08:00:01+00:00",
+            },
+            offset_sec=1,
+        ),
+        _mk_event(
+            4,
+            "deliberation.agent_completed",
+            {
+                "stage": "align_deliberation",
+                "round_index": 0,
+                "turn_id": "t-res",
+                "phase": "investigate",
+                "role": "researcher",
+                "status": "failed",
+                "completed_at": "2026-12-28T08:00:05+00:00",
+                "summary": "provider timeout",
+            },
+            offset_sec=5,
+        ),
+        _mk_event(
+            5,
+            "deliberation.round_failed",
+            {
+                "stage": "align_deliberation",
+                "round_index": 0,
+                "mode": "four_agent",
+                "error": "parallel specialist timeout",
+            },
+            offset_sec=6,
+        ),
+    ]
+
+    proj = build_deliberation_theater(run_id="run-failed-1", events=events, four_agent=None)
+    assert proj is not None
+    assert proj.is_live is False
+    assert proj.is_completed is False
+    assert proj.phase == "failed"
+    seat_map = {s.role: s for s in proj.seats}
+    assert seat_map["researcher"].status == "failed"
+    assert seat_map["logician"].status == "failed"
+

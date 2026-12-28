@@ -810,6 +810,19 @@
   line-height: 1.5;
 }
 
+/* First-paint responsive guard independent of Tailwind v4 @layer utilities */
+@media (max-width: 1279.98px) {
+  .zeus-live-stage {
+    display: none;
+  }
+}
+
+@media (min-width: 1280px) {
+  .zeus-live-stage-drawer-backdrop {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dtheater-bubble,
   .dtheater-seat,

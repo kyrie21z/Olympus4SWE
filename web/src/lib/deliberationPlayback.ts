@@ -181,7 +181,7 @@ export function ingestTheaterUpdate(
 
   if (newlyArrived.length === 0) {
     if (
-      state.mode === "live_queue" &&
+      (state.mode === "live_queue" || state.mode === "paused") &&
       theater.is_completed &&
       !theater.is_live &&
       state.activeUtteranceId === null &&
@@ -190,6 +190,7 @@ export function ingestTheaterUpdate(
       return {
         ...state,
         mode: "completed_static",
+        pausedFrom: null,
       };
     }
     return state;
@@ -326,14 +327,41 @@ export function advanceNextUtterance(
   return popNextSpeaker(state, theater);
 }
 
-export function togglePausePlayback(state: PlaybackState): PlaybackState {
+export function togglePausePlayback(
+  state: PlaybackState,
+  theater?: DeliberationTheaterProjection,
+): PlaybackState {
   if (state.mode === "completed_static") {
     return state;
   }
   if (state.mode === "paused") {
+    const resumeMode = state.pausedFrom ?? "live_queue";
+    if (state.activeUtteranceId === null) {
+      if (state.queue.length > 0) {
+        const byId = theater ? indexUtterancesById(theater) : {};
+        const nextActiveId = state.queue[0]!;
+        const duration = computeUtteranceDurationMs(byId[nextActiveId]);
+        return {
+          ...state,
+          mode: resumeMode,
+          activeUtteranceId: nextActiveId,
+          activeRemainingMs: duration,
+          activeDurationMs: duration,
+          queue: state.queue.slice(1),
+          pausedFrom: null,
+        };
+      }
+      if (theater && theater.is_completed && !theater.is_live) {
+        return {
+          ...state,
+          mode: "completed_static",
+          pausedFrom: null,
+        };
+      }
+    }
     return {
       ...state,
-      mode: state.pausedFrom ?? "live_queue",
+      mode: resumeMode,
       pausedFrom: null,
     };
   }
@@ -503,18 +531,30 @@ export function deriveVisibleCritiqueEdges(
     }));
 }
 
-function isProjectionActivelyExecuting(proj: RunProjection): boolean {
-  if (proj.status === "running") return true;
+const ACTIVE_WORKER_STATUSES = new Set(["running", "spawning", "queued", "pending"]);
+const ACTIVE_POST_DAG_STATUSES = new Set(["running", "verifying", "repairing"]);
+
+export function isProjectionActivelyExecuting(proj: RunProjection): boolean {
+  if (proj.hermes_workers?.some((w) => ACTIVE_WORKER_STATUSES.has(w.status))) {
+    return true;
+  }
+  if (proj.post_dag?.status && ACTIVE_POST_DAG_STATUSES.has(proj.post_dag.status)) {
+    return true;
+  }
   const graph = proj.dynamic_execution_graph;
-  if (graph?.nodes?.some((n) => n.status === "running")) return true;
   if (
-    proj.hermes_workers?.some((w) =>
-      ["running", "spawning", "queued", "pending"].includes(w.status),
+    graph?.nodes?.some(
+      (n) => n.status === "running" && n.kind !== "zeus" && n.kind !== "hermes",
     )
   ) {
     return true;
   }
-  return false;
+  const isHermesContainer =
+    proj.workflow_name === "hermes_orchestrator" || proj.run_id.startsWith("orch-");
+  if (isHermesContainer) {
+    return false;
+  }
+  return proj.status === "running";
 }
 
 function parseIsoMs(raw?: string | null): number {
@@ -585,7 +625,11 @@ export function selectLiveStageTarget(args: {
   const topologyLive = Boolean(bestTopology && isProjectionActivelyExecuting(bestTopology));
 
   let recommendedTab: LiveStageTab | null = null;
-  if (topologyLive && bestTopology) {
+  if (topologyLive && theaterLive && bestTopology && bestTheater) {
+    const topoTs = parseIsoMs(bestTopology.updated_at);
+    const theaterTs = parseIsoMs(bestTheater.updated_at);
+    recommendedTab = topoTs >= theaterTs ? "topology" : "theater";
+  } else if (topologyLive && bestTopology) {
     recommendedTab = "topology";
   } else if (theaterLive && bestTheater) {
     recommendedTab = "theater";

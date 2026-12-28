@@ -1269,8 +1269,17 @@ def test_zeus_native_steer_persists_user_message_and_increments_steer_count(
     assert contents[1] == ("user", "Focus on harness layer")
     assert contents[2][0] == "assistant"
     assert "Focus on harness layer" in contents[2][1]
-    marker = home / "zeus_sessions" / tid / "g0" / "pi" / ".session_ready"
-    assert marker.is_file()
+    from olympus.session.mcp_bridge import NATIVE_SESSION_META_FILE, resolve_native_session_key
+
+    session_key = resolve_native_session_key(
+        base_root=home / "zeus_sessions",
+        thread_id=tid,
+        generation=0,
+        driver_name="pi",
+        model=None,
+        pi_provider=None,
+    )
+    assert (session_key.session_dir / NATIVE_SESSION_META_FILE).is_file()
 
 
 def test_zeus_soft_steer_fallback_cancels_clears_session_ready_and_continues(
@@ -1345,14 +1354,28 @@ def test_zeus_soft_steer_fallback_cancels_clears_session_ready_and_continues(
         "thread_id"
     ]
 
-    # Seed an existing session_dir (.session_ready + native session_id.txt) to verify cancel
+    from olympus.session.mcp_bridge import (
+        NATIVE_SESSION_META_FILE,
+        resolve_native_session_key,
+        write_native_session_meta,
+    )
+
+    # Seed an existing session_dir (.session_meta.json + native session_id.txt) to verify cancel
     # wipes the stale native session directory before turn 2 reconstructs history.
-    session_dir = home / "zeus_sessions" / tid / "g0" / "opencode"
-    marker = session_dir / ".session_ready"
+    session_key = resolve_native_session_key(
+        base_root=home / "zeus_sessions",
+        thread_id=tid,
+        generation=0,
+        driver_name="opencode",
+        model=None,
+        pi_provider=None,
+    )
+    session_dir = session_key.session_dir
+    marker = session_dir / NATIVE_SESSION_META_FILE
     stale_native = session_dir / "session_id.txt"
     session_dir.mkdir(parents=True, exist_ok=True)
-    marker.write_text(f"{tid}-g0\n", encoding="utf-8")
     stale_native.write_text("ses_stale_123\n", encoding="utf-8")
+    write_native_session_meta(session_key)
 
     first = client.post(f"/api/zeus/threads/{tid}/messages", json={"message": "Analyze repo A"})
     assert first.status_code == 200

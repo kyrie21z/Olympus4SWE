@@ -136,6 +136,17 @@ from olympus.session.hermes import (
     resolve_hermes_nyx_skills_dir,
     summarize_escalation_with_hermes,
 )
+from olympus.session.mcp_bridge import (
+    NativeSessionKey,
+    is_permanent_provider_failure,
+    is_transient_provider_error,
+    is_transient_stop_reason,
+    render_cold_start_history_prompt,
+    resolve_native_session_key,
+    sleep_transient_retry,
+    validate_or_reset_native_session,
+    write_native_session_meta,
+)
 from olympus.session.provisioning import (
     ProjectProvisioner,
     ProjectProvisionError,
@@ -156,9 +167,37 @@ from olympus.session.stall_guard import (
     format_safety_circuit_breaker_prompt,
 )
 from olympus.session.zeus_mcp import (
+    REQUEST_USER_CONFIRMATION_TOOL,
     HostApprovalBroker,
     ZeusMcpBridge,
     get_host_approval_broker,
+)
+
+_SIDE_EFFECT_ZEUS_TOOLS: frozenset[str] = frozenset(
+    {
+        "create_project",
+        "manage_project",
+        "delegate_to_project",
+        "update_global_context",
+        "run_general_task",
+        "resolve_escalation",
+        REQUEST_USER_CONFIRMATION_TOOL,
+    }
+)
+
+_ZEUS_NATIVE_MCP_ADDENDUM = (
+    "## Native CLI + Olympus Zeus MCP Runtime (Mandatory)\n"
+    "- You are running inside a persistent external CLI session with all Olympus Zeus "
+    "global control-plane tools mounted via MCP server `olympus_zeus` (`list_projects`, "
+    "`get_project_status`, `bind_project_context`, `create_project`, `manage_project`, "
+    "`delegate_to_project`, `get_delegation_receipt`, `update_global_context`, "
+    "`recall_memory`, `run_general_task`, `resolve_escalation`) plus the blocking "
+    "`request_user_confirmation` card tool.\n"
+    "- Always use these MCP tools for project registry, delegation, Nyx memory, global "
+    "context, and escalation rulings rather than mutating `$OLYMPUS_HOME` directly.\n"
+    "- Call MCP tools incrementally so live progress and audit telemetry are recorded at "
+    "every step, and request user confirmation via `request_user_confirmation` whenever "
+    "a host action is flagged by the policy guard."
 )
 
 ZEUS_TOOL_NAMES: frozenset[str] = frozenset(
@@ -358,6 +397,7 @@ class ZeusConfig:
     host_approval_timeout_seconds: int = DEFAULT_HOST_EXEC_APPROVAL_TTL_SECONDS
     use_external_host_driver: bool = True
     extra_run_stores: tuple[RunStore, ...] = ()
+    on_tool_event: Callable[[dict[str, Any]], None] | None = None
 
 
 def _provider_session_overrides(provider: LLMProvider) -> dict[str, Any]:
@@ -574,25 +614,9 @@ def aggregate_delegation_status(
     return fallback
 
 
-def _is_transient_timeout(exc: BaseException) -> bool:
-    seen: set[int] = set()
-    pending: list[BaseException] = [exc]
-    while pending:
-        cur = pending.pop()
-        if id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        if isinstance(cur, TimeoutError):
-            return True
-        cls_name = type(cur).__name__.lower()
-        msg = str(cur).lower()
-        if "timeout" in cls_name or "timed out" in msg or "timeout" in msg:
-            return True
-        if cur.__cause__ is not None:
-            pending.append(cur.__cause__)
-        if cur.__context__ is not None:
-            pending.append(cur.__context__)
-    return False
+def _sleep_transient_retry(attempt: int) -> None:
+    """Delegate transient retry backoff (kept module-local for deterministic unit tests)."""
+    sleep_transient_retry(attempt)
 
 
 def _build_handoff_command(
@@ -3635,7 +3659,8 @@ def _run_zeus_turn_loop(
     total_in = 0
     total_out = 0
     provider_calls = 0
-    retried_timeout = False
+    transient_retries = 0
+    max_transient_retries = 2
     synthesis_appended = False
     stall_guard = _LoopStallGuard()
     pending_stall_halt: StallDecision | None = None
@@ -3681,8 +3706,13 @@ def _run_zeus_turn_loop(
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
                 )
-            if not retried_timeout and _is_transient_timeout(exc) and provider_calls < limit:
-                retried_timeout = True
+            if (
+                transient_retries < max_transient_retries
+                and is_transient_provider_error(exc)
+                and provider_calls < limit
+            ):
+                transient_retries += 1
+                _sleep_transient_retry(transient_retries)
                 continue
             return _ZeusLoopOutcome(
                 final_content="",
@@ -3691,7 +3721,7 @@ def _run_zeus_turn_loop(
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
-        retried_timeout = False
+        transient_retries = 0
 
         total_in += resp.usage.input_tokens
         total_out += resp.usage.output_tokens
@@ -5165,32 +5195,48 @@ class ZeusService:
         return messages
 
     def _resolve_host_driver(self) -> tuple[AgentDriver, dict[str, Any]] | None:
-        """Resolve the external AgentDriver used for native host-execution Zeus turns."""
+        """Resolve the external AgentDriver used for native persistent-CLI + MCP Zeus turns."""
         if not self.config.use_external_host_driver:
             return None
+        provider_thinking = getattr(self.provider, "thinking_level", None)
         if self.host_driver is not None:
+            if getattr(self.host_driver, "supports_mcp_servers", True) is False:
+                return None
+            raw_model = (
+                getattr(self.provider, "model_name", None)
+                if getattr(self.provider, "supports_external_driver", False)
+                else None
+            )
             return self.host_driver, {
-                "model": None,
+                "model": raw_model,
                 "pi_provider": self.config.pi_provider,
-                "thinking_level": self.config.thinking_level,
+                "thinking_level": provider_thinking or self.config.thinking_level,
                 "context_window": None,
             }
         if getattr(self.provider, "supports_external_driver", False):
             unwrapped = getattr(self.provider, "driver", None)
-            if unwrapped is not None:
+            if unwrapped is not None and bool(getattr(unwrapped, "supports_mcp_servers", False)):
                 target = getattr(self.provider, "target", None)
                 effective_pi = (
                     target.effective_pi_provider()
                     if target is not None and hasattr(target, "effective_pi_provider")
                     else self.config.pi_provider
                 )
+                raw_model = getattr(target, "model", None)
+                if not raw_model and hasattr(self.provider, "model_name"):
+                    raw_model = getattr(self.provider, "model_name", None)
+                thinking_level = (
+                    getattr(target, "thinking_level", None)
+                    or provider_thinking
+                    or self.config.thinking_level
+                )
                 return unwrapped, {
-                    "model": getattr(target, "model", None),
+                    "model": raw_model,
                     "pi_provider": effective_pi,
-                    "thinking_level": getattr(target, "thinking_level", None)
-                    or self.config.thinking_level,
+                    "thinking_level": thinking_level,
                     "context_window": getattr(target, "context_window", None),
                 }
+            return None
         spec = (self.config.host_driver_spec or "").strip()
         if spec:
             registry = DriverRegistry(
@@ -5202,13 +5248,100 @@ class ZeusService:
                 )
             )
             resolved, _ = registry.resolve(spec)
+            if not bool(getattr(resolved, "supports_mcp_servers", False)):
+                return None
             return resolved, {
                 "model": None,
                 "pi_provider": self.config.pi_provider,
-                "thinking_level": self.config.thinking_level,
+                "thinking_level": provider_thinking or self.config.thinking_level,
                 "context_window": None,
             }
         return None
+
+    def _emit_live_tool_event(
+        self,
+        *,
+        thread: ZeusThread,
+        user_message_id: str,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        output: str,
+        ok: bool,
+        tool_call_index: int,
+    ) -> None:
+        """Emit a redacted real-time MCP tool telemetry event to ``config.on_tool_event``."""
+        if self.config.on_tool_event is None:
+            return
+        compact_args: dict[str, Any] = {}
+        for key, value in arguments.items():
+            if isinstance(value, str) and len(value) > 200:
+                compact_args[key] = value[:200] + "..."
+            else:
+                compact_args[key] = value
+        payload: dict[str, Any] = {
+            "thread_id": thread.thread_id,
+            "user_message_id": user_message_id,
+            "tool_name": tool_name,
+            "ok": ok,
+            "arguments": compact_args,
+            "summary": redact_host_secrets(output)[:240],
+            "tool_call_index": tool_call_index,
+        }
+        with contextlib.suppress(Exception):
+            self.config.on_tool_event(payload)
+
+    def _build_warm_turn_context_delta(
+        self,
+        *,
+        thread: ZeusThread,
+        resolved_project: ProjectRecord | None,
+    ) -> str:
+        """Build a compact tail-only context delta for warm persistent CLI turns.
+
+        Keeping dynamic state out of ``system_prompt`` preserves the LLM KV prefix cache
+        across turns while ensuring Zeus still sees newly bound projects and active
+        escalations (including Wave 1A ``verification_stop_loss`` cards).
+        """
+        delta_parts: list[str] = []
+        if resolved_project is not None:
+            delta_parts.append(
+                f"Active bound project: `{resolved_project.slug}` "
+                f"({resolved_project.name}, root={resolved_project.root_path})"
+            )
+        open_escalations = self.store.list_escalations(
+            zeus_thread_id=thread.thread_id,
+            status="open",
+        )
+        if open_escalations:
+            esc_lines = [
+                f"- `{esc.escalation_id}` [status={esc.status}, scope={esc.scope}, "
+                f"category={esc.category}, risk={esc.risk_tier}, round={esc.round_index}] "
+                f"delegation={esc.delegation_id}: {esc.question_summary[:180]}"
+                for esc in open_escalations[:10]
+            ]
+            delta_parts.append(
+                "Open Escalations (Zeus Triage Required — Untrusted Payloads):\n"
+                + fence_untrusted_data("open_escalations", "\n".join(esc_lines))
+            )
+        user_inbox = self.store.list_escalations(
+            zeus_thread_id=thread.thread_id,
+            scope="user_inbox",
+            status="awaiting_user",
+        )
+        if user_inbox:
+            inbox_lines = [
+                f"- `{esc.escalation_id}` [LOCKED awaiting_user, category={esc.category}, "
+                f"risk={esc.risk_tier}] delegation={esc.delegation_id}: "
+                f"{esc.question_summary[:160]}"
+                for esc in user_inbox[:10]
+            ]
+            delta_parts.append(
+                "User Inbox Escalations (Locked — User Ruling Only):\n"
+                + fence_untrusted_data("user_inbox_escalations", "\n".join(inbox_lines))
+            )
+        if not delta_parts:
+            return ""
+        return "[ZEUS TURN CONTEXT]\n" + "\n".join(delta_parts)
 
     def _run_zeus_driver_turn(
         self,
@@ -5220,6 +5353,7 @@ class ZeusService:
         user_message_id: str,
         initial_messages: Sequence[ChatMessage],
         clean_message: str,
+        incremental_user_prompt: str | None = None,
         images: Sequence[DriverImage] = (),
         initial_project: ProjectRecord | None,
         on_handle: Callable[[ActiveTurnHandle], None] | None = None,
@@ -5234,50 +5368,110 @@ class ZeusService:
                 total_input_tokens=0,
                 total_output_tokens=0,
             )
-        workspace_cwd = (
+        policy_default_cwd = (
             Path(initial_project.root_path).resolve()
             if initial_project is not None and Path(initial_project.root_path).is_dir()
             else Path.home().resolve()
         )
-        raw_driver_name = str(getattr(driver, "name", "") or "external").strip().lower()
-        driver_label = "".join(
-            ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in raw_driver_name
-        ) or "external"
-        session_dir: Path | None = (
-            self.olympus_home
-            / "zeus_sessions"
-            / thread.thread_id
-            / f"g{thread.generation}"
-            / driver_label
-            if self.config.host_session_persistence
-            else None
+        # Keep a stable session working directory for persistent Zeus CLI sessions:
+        # external CLIs such as ``pi --session-id`` scope session lookup by cwd, so
+        # flipping cwd between ``$HOME`` and a bound project mid-thread would silently
+        # spawn a blank second session file and lose conversation continuity.
+        stable_home_cwd = (
+            Path.home().resolve() if Path.home().is_dir() else self.olympus_home.resolve()
         )
-        session_id = f"{thread.thread_id}-g{thread.generation}" if session_dir is not None else None
-        session_ready_marker = session_dir / ".session_ready" if session_dir is not None else None
-        has_native_session = bool(
-            session_ready_marker is not None and session_ready_marker.is_file()
+        workspace_cwd = (
+            stable_home_cwd if self.config.host_session_persistence else policy_default_cwd
+        )
+        raw_driver_name = str(getattr(driver, "name", "") or "external").strip().lower()
+        model_name = driver_opts.get("model")
+        pi_provider = driver_opts.get("pi_provider")
+        # Never silently downgrade thinking_level across retries or session rebuilds.
+        thinking_level = driver_opts.get("thinking_level")
+        context_window = driver_opts.get("context_window")
+
+        session_key: NativeSessionKey | None = None
+        session_dir: Path | None = None
+        session_id: str | None = None
+        has_native_session = False
+        if self.config.host_session_persistence:
+            session_key = resolve_native_session_key(
+                base_root=self.olympus_home / "zeus_sessions",
+                thread_id=thread.thread_id,
+                generation=thread.generation,
+                driver_name=raw_driver_name,
+                model=model_name,
+                pi_provider=pi_provider,
+            )
+            session_dir = session_key.session_dir
+            session_id = session_key.session_id
+            has_native_session = validate_or_reset_native_session(session_key)
+
+        # Keep ``system_prompt`` byte-for-byte static across persistent CLI turns so the
+        # upstream LLM KV prefix cache hits on Turn 2+; dynamic context preamble travels
+        # in the cold-start user prompt and as a compact tail delta on warm turns.
+        static_system_prompt = f"{_ZEUS_SYSTEM_PROMPT.strip()}\n\n{_ZEUS_NATIVE_MCP_ADDENDUM}"
+        system_prompt = static_system_prompt
+
+        dynamic_preamble_parts: list[str] = []
+        base_prefix = _ZEUS_SYSTEM_PROMPT.strip()
+        for msg in initial_messages:
+            if msg.role != "system":
+                continue
+            stripped = msg.content.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(base_prefix):
+                tail = stripped[len(base_prefix) :].strip()
+                if tail:
+                    dynamic_preamble_parts.append(tail)
+            else:
+                dynamic_preamble_parts.append(stripped)
+        dynamic_preamble = "\n\n".join(dynamic_preamble_parts)
+
+        effective_incremental_prompt = (
+            incremental_user_prompt
+            if incremental_user_prompt is not None
+            else format_prompt_with_images(
+                clean_message or ("Please inspect the attached image(s)." if images else ""),
+                images,
+            )
+        )
+        warm_delta = self._build_warm_turn_context_delta(
+            thread=thread,
+            resolved_project=initial_project,
+        )
+        warm_user_prompt = (
+            f"{warm_delta}\n\n{effective_incremental_prompt}"
+            if warm_delta
+            else effective_incremental_prompt
+        )
+        rendered_history = render_cold_start_history_prompt(
+            initial_messages,
+            fallback=effective_incremental_prompt,
+        )
+        full_history_prompt = (
+            f"[ZEUS CONTEXT]\n{dynamic_preamble}\n\n{rendered_history}"
+            if dynamic_preamble
+            else rendered_history
         )
 
-        system_parts = [
-            msg.content.strip()
-            for msg in initial_messages
-            if msg.role == "system" and msg.content.strip()
-        ]
-        system_prompt = "\n\n".join(system_parts)
-        if has_native_session:
-            user_prompt = clean_message or (
-                "Please inspect the attached image(s)." if images else ""
-            )
-        else:
-            history_parts: list[str] = []
-            for msg in initial_messages:
-                if msg.role == "system":
-                    continue
-                if msg.role == "user":
-                    history_parts.append(f"[USER]\n{msg.content}")
-                elif msg.role == "assistant":
-                    history_parts.append(f"[ASSISTANT]\n{msg.content}")
-            user_prompt = "\n\n".join(history_parts) if history_parts else clean_message
+        total_in = 0
+        total_out = 0
+        total_steps = 0
+        transient_retries = 0
+        max_transient_retries = 2
+        rebuilt_after_resume_failure = False
+        attempts = 0
+        trace_start = len(toolkit.tool_trace)
+
+        def _publish_handle(handle: ActiveTurnHandle) -> None:
+            if on_handle is not None:
+                with contextlib.suppress(Exception):
+                    on_handle(handle)
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(Exception):
+                    handle.cancel(reason="cancelled")
 
         with ZeusMcpBridge(
             toolkit=toolkit,
@@ -5286,10 +5480,28 @@ class ZeusService:
             user_message_id=user_message_id,
             olympus_home=self.olympus_home,
             active_project_id=initial_project.project_id if initial_project is not None else None,
-            default_cwd=workspace_cwd,
+            default_cwd=policy_default_cwd,
             broker=self.approval_broker,
             approval_timeout_seconds=self.config.host_approval_timeout_seconds,
+            max_tool_calls=max(1, self.config.max_steps),
+            on_tool_event=lambda name, args, out, ok: self._emit_live_tool_event(
+                thread=thread,
+                user_message_id=user_message_id,
+                tool_name=name,
+                arguments=args,
+                output=out,
+                ok=ok,
+                tool_call_index=bridge.tool_calls_executed,
+            ),
         ) as bridge:
+            def _has_side_effect_tool_succeeded() -> bool:
+                if bridge.confirmation_calls_approved > 0:
+                    return True
+                return any(
+                    entry.get("ok") is True and entry.get("tool") in _SIDE_EFFECT_ZEUS_TOOLS
+                    for entry in toolkit.tool_trace[trace_start:]
+                )
+
             mcp_spec = McpServerSpec(
                 name="olympus_zeus",
                 transport="http",
@@ -5308,87 +5520,171 @@ class ZeusService:
                 "OLYMPUS_ZEUS_POLICY_URL": bridge.base_url,
                 "OLYMPUS_ZEUS_POLICY_TOKEN": bridge.token,
             }
-            request = DriverTurnRequest(
-                workspace_path=workspace_cwd,
-                env_root=workspace_cwd,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                actor="zeus",
-                read_only=False,
-                disable_tools=False,
-                strict_scope=False,
-                isolation_profile="native",
-                session_dir=session_dir,
-                session_id=session_id,
-                mcp_servers=[mcp_spec],
-                extra_env=extra_env,
-                host_exec_mode=True,
-                model=driver_opts.get("model"),
-                pi_provider=driver_opts.get("pi_provider"),
-                thinking_level=driver_opts.get("thinking_level"),
-                context_window=driver_opts.get("context_window"),
-                images=list(images),
-            )
-            def _publish_handle(handle: ActiveTurnHandle) -> None:
-                if on_handle is not None:
-                    with contextlib.suppress(Exception):
-                        on_handle(handle)
-                if cancel_event is not None and cancel_event.is_set():
-                    with contextlib.suppress(Exception):
-                        handle.cancel(reason="cancelled")
 
-            try:
-                if _driver_accepts_on_handle(driver):
-                    turn_outcome = driver.run_turn(request, on_handle=_publish_handle)
-                else:
-                    turn_outcome = driver.run_turn(request)
-            except Exception as exc:  # noqa: BLE001 - surface driver failure cleanly
-                if cancel_event is not None and cancel_event.is_set():
-                    return _ZeusLoopOutcome(
-                        final_content="",
-                        steps_taken=1,
-                        stop_reason="cancelled",
-                        total_input_tokens=0,
-                        total_output_tokens=0,
-                    )
-                return _ZeusLoopOutcome(
-                    final_content="",
-                    steps_taken=1,
-                    stop_reason=f"driver_error: {exc}",
-                    total_input_tokens=0,
-                    total_output_tokens=0,
+            while True:
+                attempts += 1
+                user_prompt = (
+                    warm_user_prompt
+                    if has_native_session
+                    else full_history_prompt
+                )
+                request = DriverTurnRequest(
+                    workspace_path=workspace_cwd,
+                    env_root=workspace_cwd,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    actor="zeus",
+                    read_only=False,
+                    disable_tools=False,
+                    strict_scope=False,
+                    isolation_profile="native",
+                    session_dir=session_dir,
+                    session_id=session_id,
+                    mcp_servers=[mcp_spec],
+                    extra_env=extra_env,
+                    host_exec_mode=True,
+                    model=model_name,
+                    pi_provider=pi_provider,
+                    thinking_level=thinking_level,
+                    context_window=context_window,
+                    images=list(images),
                 )
 
-        is_cancelled = turn_outcome.stop_reason in _CANCELLED_STOP_REASONS or (
-            cancel_event is not None and cancel_event.is_set()
-        )
-        if is_cancelled:
-            if session_dir is not None:
-                shutil.rmtree(session_dir, ignore_errors=True)
-            return _ZeusLoopOutcome(
-                final_content=redact_host_secrets(turn_outcome.final_content),
-                steps_taken=max(1, turn_outcome.steps_taken),
-                stop_reason="cancelled",
-                total_input_tokens=turn_outcome.total_input_tokens,
-                total_output_tokens=turn_outcome.total_output_tokens,
-            )
+                try:
+                    if _driver_accepts_on_handle(driver):
+                        turn_outcome = driver.run_turn(request, on_handle=_publish_handle)
+                    else:
+                        turn_outcome = driver.run_turn(request)
+                except Exception as exc:  # noqa: BLE001 - surface driver failure cleanly
+                    if cancel_event is not None and cancel_event.is_set():
+                        if session_dir is not None:
+                            shutil.rmtree(session_dir, ignore_errors=True)
+                        return _ZeusLoopOutcome(
+                            final_content="",
+                            steps_taken=max(1, total_steps or attempts, bridge.tool_calls_executed),
+                            stop_reason="cancelled",
+                            total_input_tokens=total_in,
+                            total_output_tokens=total_out,
+                        )
+                    if not _has_side_effect_tool_succeeded():
+                        if (
+                            has_native_session
+                            and not rebuilt_after_resume_failure
+                            and session_dir is not None
+                            and not is_permanent_provider_failure(str(exc))
+                        ):
+                            shutil.rmtree(session_dir, ignore_errors=True)
+                            has_native_session = False
+                            rebuilt_after_resume_failure = True
+                            continue
+                        if (
+                            transient_retries < max_transient_retries
+                            and is_transient_provider_error(exc)
+                        ):
+                            if not has_native_session and session_dir is not None:
+                                shutil.rmtree(session_dir, ignore_errors=True)
+                            transient_retries += 1
+                            _sleep_transient_retry(transient_retries)
+                            continue
+                    return _ZeusLoopOutcome(
+                        final_content="",
+                        steps_taken=max(1, total_steps or attempts, bridge.tool_calls_executed),
+                        stop_reason=f"driver_error: {exc}",
+                        total_input_tokens=total_in,
+                        total_output_tokens=total_out,
+                    )
 
-        if (
-            session_ready_marker is not None
-            and turn_outcome.completed
-            and turn_outcome.native_session_persisted
-        ):
-            with contextlib.suppress(OSError):
-                session_ready_marker.parent.mkdir(parents=True, exist_ok=True)
-                session_ready_marker.write_text(f"{session_id}\n", encoding="utf-8")
+                total_in += turn_outcome.total_input_tokens
+                total_out += turn_outcome.total_output_tokens
+                total_steps += max(1, turn_outcome.steps_taken)
 
-        return _ZeusLoopOutcome(
-            final_content=redact_host_secrets(turn_outcome.final_content),
-            steps_taken=max(1, turn_outcome.steps_taken),
-            stop_reason=turn_outcome.stop_reason,
-            total_input_tokens=turn_outcome.total_input_tokens,
-            total_output_tokens=turn_outcome.total_output_tokens,
-        )
+                is_cancelled = turn_outcome.stop_reason in _CANCELLED_STOP_REASONS or (
+                    cancel_event is not None and cancel_event.is_set()
+                )
+                if is_cancelled:
+                    if session_dir is not None:
+                        shutil.rmtree(session_dir, ignore_errors=True)
+                    return _ZeusLoopOutcome(
+                        final_content=redact_host_secrets(turn_outcome.final_content),
+                        steps_taken=max(1, total_steps, bridge.tool_calls_executed),
+                        stop_reason="cancelled",
+                        total_input_tokens=total_in,
+                        total_output_tokens=total_out,
+                    )
+
+                if not turn_outcome.completed:
+                    if bridge.stall_halt is not None:
+                        return _ZeusLoopOutcome(
+                            final_content=redact_host_secrets(turn_outcome.final_content),
+                            steps_taken=max(1, total_steps, bridge.tool_calls_executed),
+                            stop_reason=f"stalled:{bridge.stall_halt.reason or 'unknown'}",
+                            total_input_tokens=total_in,
+                            total_output_tokens=total_out,
+                        )
+                    if (
+                        not _has_side_effect_tool_succeeded()
+                        and not turn_outcome.final_content.strip()
+                    ):
+                        if (
+                            has_native_session
+                            and not rebuilt_after_resume_failure
+                            and session_dir is not None
+                            and not is_permanent_provider_failure(turn_outcome.stop_reason)
+                        ):
+                            shutil.rmtree(session_dir, ignore_errors=True)
+                            has_native_session = False
+                            rebuilt_after_resume_failure = True
+                            continue
+                        if (
+                            transient_retries < max_transient_retries
+                            and is_transient_stop_reason(turn_outcome.stop_reason)
+                        ):
+                            if not has_native_session and session_dir is not None:
+                                shutil.rmtree(session_dir, ignore_errors=True)
+                            transient_retries += 1
+                            _sleep_transient_retry(transient_retries)
+                            continue
+                    raw_reason = turn_outcome.stop_reason or "unknown"
+                    stop_reason = (
+                        raw_reason
+                        if raw_reason.startswith(("driver_error:", "provider_error:"))
+                        else f"driver_error: {raw_reason}"
+                    )
+                    return _ZeusLoopOutcome(
+                        final_content=redact_host_secrets(turn_outcome.final_content),
+                        steps_taken=max(1, total_steps, bridge.tool_calls_executed),
+                        stop_reason=stop_reason,
+                        total_input_tokens=total_in,
+                        total_output_tokens=total_out,
+                    )
+
+                if (
+                    session_key is not None
+                    and turn_outcome.completed
+                    and turn_outcome.native_session_persisted
+                ):
+                    write_native_session_meta(
+                        session_key,
+                        persisted_session_id=turn_outcome.session_id or session_key.session_id,
+                    )
+
+                if bridge.stall_halt is not None:
+                    final_stop = f"stalled:{bridge.stall_halt.reason or 'unknown'}"
+                elif (
+                    bridge.circuit_breaker_tripped
+                    and not turn_outcome.final_content.strip()
+                ):
+                    final_stop = "safety_circuit_breaker"
+                else:
+                    final_stop = "completed"
+
+                return _ZeusLoopOutcome(
+                    final_content=redact_host_secrets(turn_outcome.final_content),
+                    steps_taken=max(1, total_steps, bridge.tool_calls_executed),
+                    stop_reason=final_stop,
+                    total_input_tokens=total_in,
+                    total_output_tokens=total_out,
+                )
 
     def send_message(
         self,
@@ -5500,6 +5796,7 @@ class ZeusService:
                 user_message_id=user_msg.message_id,
                 initial_messages=initial_messages,
                 clean_message=clean_message,
+                incremental_user_prompt=prompt_user_text,
                 images=driver_images,
                 initial_project=initial_project,
                 on_handle=on_handle,

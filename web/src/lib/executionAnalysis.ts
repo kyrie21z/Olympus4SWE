@@ -1,16 +1,11 @@
 import type { RunEvent, RunProjection } from "../api/types";
+import { classifyAnalysisStage } from "./analysisStage";
 import { settledTokens } from "./collaboration";
 import { publicActor, publicId } from "./evidenceId";
 import { buildExecutionTimeline, timelineEvent, type TimelineRow } from "./executionTimeline";
 import { positiveAttempt } from "./taskIncidents";
 import { summarizeTools, toolCompletion, type ToolCompletion } from "./toolUsage";
 
-const roles = new Map([
-  ["align", "需求"], ["prometheus", "需求"], ["design", "设计"], ["orchestrate", "编排"],
-  ["hephaestus", "执行"], ["argus", "审查与验收"], ["momus", "审查与验收"],
-  ["zeus", "Zeus 派单/裁决"], ["hermes", "Hermes 编排总管"], ["hermes_worker", "Hephaestus 编码工兵"],
-  ["verifier", "Argus 独立验货"], ["nyx", "Nyx 上下文"],
-]);
 const decisions = new Map([
   ["task.accepted", "任务已验收"], ["task.blocked", "任务受阻"], ["task.failed", "任务失败"],
   ["task.accepted_with_risk", "人工接受风险放行"], ["task.requeued", "已重新排队"],
@@ -30,11 +25,7 @@ export function analysisEvent(event: RunEvent) {
   const actorTask = settled && role === "hephaestus" && !extra ? suffix : undefined;
   const repair = actorTask?.startsWith("repair-");
   const task = publicId(p.task_id) ? p.task_id : p.task_id == null && !repair ? actorTask : undefined;
-  const stage = repair
-    ? "交付修复"
-    : role === "hermes_worker" && suffix === "verifier"
-      ? "Argus 独立验货"
-      : roles.get(role) ?? "未归类";
+  const stage = classifyAnalysisStage(role, suffix, Boolean(repair));
   const intervention = type === "task.reassigned_human" || type === "task.accepted_with_risk";
   return { seq: event.event_seq, time, tool, task, human, intervention, decision, stage, settled,
     tokens: settledTokens(event), attempt: positiveAttempt(p.attempt), generation: positiveAttempt(p.lease_generation) };

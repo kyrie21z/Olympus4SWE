@@ -135,7 +135,7 @@ export function parseStopLossSummary(
     if (!line) continue;
     if (/^\[BLOCKING\]/i.test(line)) {
       const body = line.replace(/^\[BLOCKING\]\s*/i, "").trim();
-      const reproSplit = body.split(/\s*[—-]{1,2}\s*repro:\s*/i);
+      const reproSplit = body.split(/\s*(?:\||[—–-]{1,2})\s*repro:\s*/i);
       const mainPart = (reproSplit[0] ?? "").trim();
       const reproRaw = (reproSplit[1] ?? "").trim();
       const sepIdx = mainPart.indexOf(": ");

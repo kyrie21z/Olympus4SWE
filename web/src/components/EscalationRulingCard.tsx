@@ -773,10 +773,12 @@ export function EscalationRulingCard({
               <button
                 type="button"
                 className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
-                onClick={() => onNavigateRun(escalation.run_id!, "design")}
+                onClick={() =>
+                  onNavigateRun(escalation.run_id!, isStopLoss ? "topology" : "design")
+                }
               >
                 <GitBranch className="size-3 text-muted-foreground" />
-                <span>{escalation.run_id}#design</span>
+                <span>{isStopLoss ? t("查看执行图") : `${escalation.run_id}#design`}</span>
                 <ArrowUpRight className="size-3 text-muted-foreground" />
               </button>
             )}
@@ -806,6 +808,9 @@ export function EscalationRulingCard({
               <div className="flex flex-wrap gap-1.5">
                 {options.map((opt) => {
                   const active = overrideOptionId === opt.option_id;
+                  const optLabel = isStopLoss
+                    ? formatStopLossOption(opt, locale).label
+                    : opt.label;
                   return (
                     <Button
                       key={opt.option_id}
@@ -818,15 +823,17 @@ export function EscalationRulingCard({
                       )}
                       data-option-id={opt.option_id}
                       data-selected={active ? "true" : "false"}
-                      title={opt.option_id}
+                      title={isStopLoss ? optLabel : opt.option_id}
                       onClick={() => {
                         setOverrideOptionId(opt.option_id);
                         if (!overrideMessage.trim()) {
-                          setOverrideMessage(`${opt.option_id}: ${opt.label}`);
+                          setOverrideMessage(
+                            isStopLoss ? optLabel : `${opt.option_id}: ${opt.label}`,
+                          );
                         }
                       }}
                     >
-                      <InlineCodeText text={opt.label} />
+                      <InlineCodeText text={optLabel} />
                     </Button>
                   );
                 })}

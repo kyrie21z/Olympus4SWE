@@ -13,6 +13,7 @@ from olympus.core.contracts import (
 )
 from olympus.core.store import RunStore
 from olympus.core.verification_contracts import (
+    VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
     VERIFICATION_EVENT_ROUND_COMPLETED,
     VERIFICATION_EVENT_ROUND_STARTED,
     VERIFICATION_EVENT_STOP_LOSS_ESCALATED,
@@ -229,3 +230,139 @@ def test_dynamic_execution_graph_stop_loss_adds_escalate_edge_and_static_run_ret
         e.kind == "escalate" and e.source == "argus:round-2" and e.target == "zeus"
         for e in proj.dynamic_execution_graph.edges
     )
+
+
+def test_stop_loss_unlock_round3_pass_and_hermes_verifier_round_tokens(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    orch_id = "orch-unlock-r3-pass"
+    store.create_run(
+        run_id=orch_id,
+        title="Unlock round 3 after 2-round stop-loss",
+        mode=RunMode.EXECUTION,
+        workflow_name="hermes_orchestrator",
+        workspace_root=str(tmp_path),
+        budget_policy=BudgetPolicy(max_llm_calls=40),
+    )
+    store.set_run_status(orch_id, RunStatus.RUNNING, actor="zeus", stage="orchestrate")
+    store.record_external_llm_usage(
+        orch_id, actor="hermes", purpose="orchestrate", input_tokens=400, output_tokens=100
+    )
+
+    for rnd, verdict, inp, out in [
+        (1, "fail", 900, 300),
+        (2, "fail", 1100, 400),
+    ]:
+        store.append_event(
+            run_id=orch_id,
+            stage="verify",
+            event_type=VERIFICATION_EVENT_ROUND_STARTED,
+            actor="hermes",
+            payload={
+                "round": rnd,
+                "max_rounds": 2,
+                "verifier_driver": "pi",
+                "verifier_model": "gemini-4-carbon",
+            },
+        )
+        store.record_external_llm_usage(
+            orch_id,
+            actor=f"hermes_verifier:round_{rnd}",
+            purpose="verify",
+            input_tokens=inp,
+            output_tokens=out,
+        )
+        store.append_event(
+            run_id=orch_id,
+            stage="verify",
+            event_type=VERIFICATION_EVENT_ROUND_COMPLETED,
+            actor="argus",
+            payload={
+                "round": rnd,
+                "max_rounds": 2,
+                "verdict": verdict,
+                "blocking_count": 1,
+                "duration_ms": 3000,
+            },
+        )
+
+    store.append_event(
+        run_id=orch_id,
+        stage="verify",
+        event_type=VERIFICATION_EVENT_STOP_LOSS_ESCALATED,
+        actor="argus",
+        payload={"round": 2, "summary": "2-round stop-loss escalated to Zeus"},
+    )
+    store.append_event(
+        run_id=orch_id,
+        stage="verify",
+        event_type=VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
+        actor="zeus",
+        payload={"reason": "User unlocked round 3"},
+    )
+    store.append_event(
+        run_id=orch_id,
+        stage="verify",
+        event_type=VERIFICATION_EVENT_ROUND_STARTED,
+        actor="hermes",
+        payload={
+            "round": 3,
+            "max_rounds": 3,
+            "verifier_driver": "pi",
+            "verifier_model": "gemini-4-carbon",
+        },
+    )
+    store.record_external_llm_usage(
+        orch_id,
+        actor="hermes_verifier:round_3",
+        purpose="verify",
+        input_tokens=1300,
+        output_tokens=500,
+    )
+    store.append_event(
+        run_id=orch_id,
+        stage="verify",
+        event_type=VERIFICATION_EVENT_ROUND_COMPLETED,
+        actor="argus",
+        payload={
+            "round": 3,
+            "max_rounds": 3,
+            "verdict": "pass",
+            "blocking_count": 0,
+            "duration_ms": 2800,
+        },
+    )
+    store.set_run_status(orch_id, RunStatus.COMPLETED, actor="hermes", stage="verify")
+
+    proj = RunProjection.model_validate(build_run_projection(store, tmp_path, orch_id))
+    graph = proj.dynamic_execution_graph
+    assert graph is not None
+    assert graph.stop_loss_triggered is False
+    assert graph.latest_verdict == "pass"
+    assert graph.latest_round == 3
+
+    zeus_node = next(n for n in graph.nodes if n.node_id == "zeus")
+    assert zeus_node.status == "completed"
+    assert zeus_node.verdict is None
+
+    # Historical escalate edge stays anchored to round 2, never round 3
+    esc_edges = [e for e in graph.edges if e.kind == "escalate"]
+    assert len(esc_edges) == 1
+    assert esc_edges[0].source == "argus:round-2"
+
+    # Per-round Argus tokens & model metadata captured from hermes_verifier:round_<N>
+    r1 = next(n for n in graph.nodes if n.node_id == "argus:round-1")
+    r2 = next(n for n in graph.nodes if n.node_id == "argus:round-2")
+    r3 = next(n for n in graph.nodes if n.node_id == "argus:round-3")
+    assert r1.total_tokens == 1200
+    assert r2.total_tokens == 1500
+    assert r3.total_tokens == 1800
+    assert r3.driver_name == "pi"
+    assert r3.model == "gemini-4-carbon"
+
+    argus_role = next(r for r in graph.role_breakdown if r.role_id == "argus")
+    hermes_role = next(r for r in graph.role_breakdown if r.role_id == "hermes")
+    assert argus_role.total_tokens == 4500
+    assert argus_role.calls == 3
+    assert hermes_role.total_tokens == 500
+    assert graph.total_tokens == proj.budget.total_tokens
+

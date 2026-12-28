@@ -295,7 +295,11 @@ def test_l2_dynamic_execution_graph_and_analysis_zero_unclassified(
             output_tokens=1500,
         )
         store.record_external_llm_usage(
-            run_id, actor="argus", purpose="verify", input_tokens=3100, output_tokens=880
+            run_id,
+            actor="hermes_verifier:round_3",
+            purpose="verify",
+            input_tokens=3100,
+            output_tokens=880,
         )
 
         for rnd, verdict, blocking, adv, dur_ms, summary in [
@@ -307,8 +311,14 @@ def test_l2_dynamic_execution_graph_and_analysis_zero_unclassified(
                 run_id=run_id,
                 stage="verify",
                 event_type=VERIFICATION_EVENT_ROUND_STARTED,
-                actor="argus",
-                payload={"round": rnd, "max_rounds": 3, "isolation_level": "os_bwrap"},
+                actor="hermes",
+                payload={
+                    "round": rnd,
+                    "max_rounds": 3,
+                    "isolation_level": "os_bwrap",
+                    "verifier_driver": "pi",
+                    "verifier_model": "gemini-4-carbon",
+                },
             )
             store.append_event(
                 run_id=run_id,
@@ -359,10 +369,13 @@ def test_l2_dynamic_execution_graph_and_analysis_zero_unclassified(
             assert inspector.get_attribute("data-selected-node-id") == "worker:wrk-api-1"
             assert "8,500" in inspector.inner_text()
 
-            # Click Argus Round 3 node -> inspector shows PASS verdict summary
+            # Click Argus Round 3 node -> inspector shows PASS verdict summary & round tokens
             graph.locator('.dg-node[data-node-id="argus:round-3"]').click()
             assert inspector.get_attribute("data-selected-node-id") == "argus:round-3"
-            assert "4/4" in inspector.inner_text()
+            inspector_text = inspector.inner_text()
+            assert "4/4" in inspector_text
+            assert "3,980" in inspector_text
+            assert "gemini-4-carbon" in inspector_text
 
             # Role breakdown contains zero Unclassified
             role_text = graph.locator('[data-testid="dynamic-role-breakdown"]').inner_text()
@@ -517,13 +530,13 @@ def test_zeus_verification_stop_loss_card_repro_and_three_options_flow(
             hermes_evidence=[
                 (
                     "[BLOCKING] 并发提交仍会生成重复订单: "
-                    "双请求同时命中 /api/checkout 返回两个 201 — repro: "
+                    "双请求同时命中 /api/checkout 返回两个 201 | Repro: "
                     "POST /api/checkout (Idempotency-Key: k1) x2 并发 -> "
                     "查询 orders 表出现 2 条重复单据"
                 ),
                 (
                     "[BLOCKING] 余额扣减未加行级锁: "
-                    "高并发下出现负余额 -40.00 — repro: "
+                    "高并发下出现负余额 -40.00 | Repro: "
                     "初始化余额 100 -> 并发发起 2 笔 70 扣款 -> 校验 balance >= 0 失败"
                 ),
                 "[UNVERIFIED] ac-4 (第三方银行回调): 沙盒内无外网回调入口",
@@ -557,6 +570,7 @@ def test_zeus_verification_stop_loss_card_repro_and_three_options_flow(
             assert panel.is_visible()
             panel_text = panel.inner_text()
             assert "2 / 2" in panel_text
+            assert "复现步骤" in panel_text
             assert "并发提交仍会生成重复订单" in panel_text
             assert "Idempotency-Key: k1" in panel_text
             assert "余额扣减未加行级锁" in panel_text

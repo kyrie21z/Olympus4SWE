@@ -1743,6 +1743,9 @@ def _settled_event_tokens(payload: Mapping[str, Any]) -> tuple[int, int, int]:
     return (inp, out, inp + out + cache_read + cache_write)
 
 
+_HERMES_VERIFIER_ROUND_RE = re.compile(r"^hermes_verifier:round_(\d+)$", re.IGNORECASE)
+
+
 def _classify_dynamic_actor_role(
     actor: str,
     payload: Mapping[str, Any],
@@ -1754,6 +1757,8 @@ def _classify_dynamic_actor_role(
         return "argus" if worker_roles[worker_id].lower() == "verifier" else "hephaestus"
     if raw.startswith("zeus"):
         return "zeus"
+    if raw.startswith("hermes_verifier"):
+        return "argus"
     if raw.startswith("hermes_worker:"):
         parts = raw.split(":")
         subrole = parts[1] if len(parts) >= 2 else ""
@@ -1865,10 +1870,13 @@ def _build_dynamic_execution_graph(
     }
 
     argus_rounds: dict[int, dict[str, Any]] = {}
-    stop_loss_triggered = bool(
+    argus_round_tokens: dict[int, tuple[int, int, int, int]] = {}
+    active_stop_loss_pause = bool(
         isinstance(active_pause, Mapping)
         and str(active_pause.get("pause_kind") or "").strip().lower() == "verification_stop_loss"
     )
+    stop_loss_triggered = active_stop_loss_pause
+    stop_loss_round: int | None = None
     latest_verdict: str | None = None
     latest_round = 0
     hermes_first_ts: str | None = None
@@ -1891,6 +1899,8 @@ def _build_dynamic_execution_graph(
                 "max_rounds": 2,
                 "status": "running",
                 "verdict": None,
+                "driver_name": None,
+                "model": None,
                 "blocking_count": 0,
                 "advisory_count": 0,
                 "unverified_count": 0,
@@ -1935,6 +1945,19 @@ def _build_dynamic_execution_graph(
                     prev_out + out,
                     prev_tot + tot,
                 )
+            else:
+                ver_match = _HERMES_VERIFIER_ROUND_RE.match((ev.actor or "").strip())
+                if ver_match is not None:
+                    vr_num = max(1, int(ver_match.group(1)))
+                    prev_calls, prev_in, prev_out, prev_tot = argus_round_tokens.get(
+                        vr_num, (0, 0, 0, 0)
+                    )
+                    argus_round_tokens[vr_num] = (
+                        prev_calls + 1,
+                        prev_in + inp,
+                        prev_out + out,
+                        prev_tot + tot,
+                    )
             continue
 
         if etype in (
@@ -1943,6 +1966,8 @@ def _build_dynamic_execution_graph(
             VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
         ):
             zeus_last_ts = ev_ts
+            if etype == VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED and not active_stop_loss_pause:
+                stop_loss_triggered = False
             detail = _scrub_worker_text(
                 str(payload.get("raw_input") or payload.get("reason") or title),
                 max_chars=180,
@@ -1969,6 +1994,7 @@ def _build_dynamic_execution_graph(
             stop_loss_triggered = True
             zeus_last_ts = ev_ts
             r_num = int(payload.get("round") or latest_round or 2)
+            stop_loss_round = max(1, r_num)
             r_entry = _ensure_argus_round(r_num, ev_ts)
             r_entry["status"] = "failed"
             r_entry["verdict"] = "stop_loss"
@@ -2100,10 +2126,18 @@ def _build_dynamic_execution_graph(
                 _add_action(hermes_actions, item)
         elif etype == VERIFICATION_EVENT_ROUND_STARTED:
             r_num = int(payload.get("round") or (latest_round + 1))
+            if not active_stop_loss_pause:
+                stop_loss_triggered = False
             r_entry = _ensure_argus_round(r_num, ev_ts)
             r_entry["started_at"] = ev_ts
             r_entry["max_rounds"] = int(payload.get("max_rounds") or r_entry["max_rounds"] or 2)
             r_entry["status"] = "running"
+            raw_driver = payload.get("verifier_driver")
+            if isinstance(raw_driver, str) and raw_driver.strip():
+                r_entry["driver_name"] = raw_driver.strip()
+            raw_model = payload.get("verifier_model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                r_entry["model"] = raw_model.strip()
             _add_action(
                 r_entry["actions"],
                 {
@@ -2122,6 +2156,8 @@ def _build_dynamic_execution_graph(
             )
         elif etype == VERIFICATION_EVENT_ROUND_COMPLETED:
             r_num = int(payload.get("round") or latest_round or 1)
+            if not active_stop_loss_pause:
+                stop_loss_triggered = False
             r_entry = _ensure_argus_round(r_num, ev_ts)
             r_entry["max_rounds"] = int(payload.get("max_rounds") or r_entry["max_rounds"] or 2)
             r_entry["finished_at"] = ev_ts
@@ -2336,9 +2372,10 @@ def _build_dynamic_execution_graph(
             ev_calls, ev_in, ev_out, ev_tot = (
                 worker_event_tokens.get(w_id, (0, 0, 0, 0)) if w_id else (0, 0, 0, 0)
             )
-            eff_in = max(w_in, ev_in)
-            eff_out = max(w_out, ev_out)
-            eff_tot = max(w_tot, ev_tot)
+            _, r_in, r_out, r_tot = argus_round_tokens.get(r_key, (0, 0, 0, 0))
+            eff_in = max(w_in, ev_in, r_in)
+            eff_out = max(w_out, ev_out, r_out)
+            eff_tot = max(w_tot, ev_tot, r_tot)
             dur = r_entry["duration_ms"]
             if dur is None and matched_vw is not None:
                 dur = _duration_ms_between(
@@ -2368,8 +2405,14 @@ def _build_dynamic_execution_graph(
                     "max_rounds": r_entry["max_rounds"],
                     "worker_id": w_id,
                     "delegation_id": matched_vw.get("delegation_id") if matched_vw else None,
-                    "driver_name": matched_vw.get("driver_name") if matched_vw else None,
-                    "model": matched_vw.get("model") if matched_vw else None,
+                    "driver_name": (
+                        (matched_vw.get("driver_name") if matched_vw else None)
+                        or r_entry.get("driver_name")
+                    ),
+                    "model": (
+                        (matched_vw.get("model") if matched_vw else None)
+                        or r_entry.get("model")
+                    ),
                     "step_count": max(0, int(matched_vw.get("step_count") or 0))
                     if matched_vw
                     else len(combined_actions),
@@ -2660,7 +2703,20 @@ def _build_dynamic_execution_graph(
                         "label": "独立验货",
                     }
                 )
-        if stop_loss_triggered:
+        if stop_loss_round is not None:
+            escalate_source = f"argus:round-{stop_loss_round}"
+            if not any(n["node_id"] == escalate_source for n in argus_nodes):
+                escalate_source = argus_nodes[-1]["node_id"]
+            edges.append(
+                {
+                    "edge_id": f"{escalate_source}->zeus",
+                    "source": escalate_source,
+                    "target": "zeus",
+                    "kind": "escalate",
+                    "label": "2 轮止损升级",
+                }
+            )
+        elif stop_loss_triggered:
             last_argus = argus_nodes[-1]["node_id"]
             edges.append(
                 {

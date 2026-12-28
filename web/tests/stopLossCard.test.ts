@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { EscalationView } from "../api/zeusClient.ts";
+import type { EscalationView } from "../src/api/zeusClient.ts";
 import { classifyAnalysisStage } from "../src/lib/analysisStage.ts";
 import {
   formatStopLossOption,

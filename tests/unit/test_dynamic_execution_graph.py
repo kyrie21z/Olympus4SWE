@@ -365,4 +365,3 @@ def test_stop_loss_unlock_round3_pass_and_hermes_verifier_round_tokens(tmp_path:
     assert argus_role.calls == 3
     assert hermes_role.total_tokens == 500
     assert graph.total_tokens == proj.budget.total_tokens
-

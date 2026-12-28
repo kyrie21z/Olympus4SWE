@@ -2079,3 +2079,290 @@ def test_run_four_agent_round_followup_drops_reconciled_zombie_from_synth_pendin
     summary = stage.load_deliberation_summary(rid)
     assert summary is not None and summary.four_agent is not None
     assert summary.four_agent.rounds[1].pending_decisions == []
+
+
+def test_single_ledger_freeform_premise_invalidation_keeps_ledgers_synced(tmp_path: Path) -> None:
+    """Freeform revision invalidating a fork premise clears it cleanly across both ledgers
+    and blocks Captain from reviving the invalidated topic in new_pending_decisions.
+    """
+    from olympus.core.four_agent_bridge import build_four_agent_spec_preview
+
+    store = RunStore(tmp_path / "runs.db")
+    rid = store.create_run(title="自由修订推翻前提单账本测试", workflow_name="spec_deliberate")
+    base = _four_agent_responder(with_pending_decision=True)
+
+    hd_collab = {
+        "decision_id": "HD-1",
+        "topic": "多用户实时协作编辑冲突解决策略",
+        "why_human_must_decide": "决定多人协同同步架构",
+        "parties": ["logician", "contrarian"],
+        "blocking": True,
+        "options": [
+            {
+                "option_id": "opt_crdt",
+                "label": "CRDT 自动合并",
+                "summary": "无锁实时协作",
+                "supported_by": ["logician"],
+                "recommended": True,
+            },
+            {
+                "option_id": "opt_lww",
+                "label": "最后写入覆盖",
+                "summary": "实现简单",
+                "supported_by": ["contrarian"],
+                "recommended": False,
+            },
+        ],
+    }
+    hd_export = {
+        "decision_id": "HD-2",
+        "topic": "默认导出文档格式",
+        "why_human_must_decide": "影响离线备份体验",
+        "parties": ["researcher", "logician"],
+        "blocking": True,
+        "options": [
+            {
+                "option_id": "opt_md",
+                "label": "Markdown 文件",
+                "summary": "通用纯文本",
+                "supported_by": ["researcher"],
+                "recommended": True,
+            },
+        ],
+    }
+
+    def premise_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "Step 4 (Final Synthesis)" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["pending_decisions"] = [hd_collab, hd_export]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        if "applying authoritative HUMAN rulings" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["resolved_decisions"] = []
+            payload["new_pending_decisions"] = [
+                {
+                    **hd_collab,
+                    "decision_id": "HD-99",
+                    "topic": "多用户实时协作编辑冲突解决策略",
+                }
+            ]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=premise_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个笔记应用")
+    r0_spec = stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个笔记应用", workspace_mode="greenfield"
+    )
+    assert r0_spec.unresolved_blockers() == ["ambiguity:HD-1", "ambiguity:HD-2"]
+
+    r1_spec = stage.apply_four_agent_ruling(
+        run_id=rid,
+        raw_goal="做一个笔记应用",
+        target_id="human_rulings",
+        message=json.dumps(
+            {"note": "改为单人纯本地笔记工具，不需要多用户实时协作编辑功能"},
+            ensure_ascii=False,
+        ),
+    )
+
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    latest = summary.four_agent.rounds[-1]
+    assert [f.decision_id for f in latest.pending_decisions] == ["HD-2"]
+    assert r1_spec.unresolved_blockers() == ["ambiguity:HD-2"]
+    assert any(
+        cf.overridden_by_human and "多用户实时协作" in cf.topic
+        for cf in latest.resolved_conflicts
+    )
+    preview = build_four_agent_spec_preview(
+        run_id=rid, goal_spec=r1_spec, deliberation_summary=summary
+    )
+    assert [f.decision_id for f in preview.decision_forks] == ["HD-2"]
+    assert [b.decision_id for b in preview.unresolved_blockers] == ["HD-2"]
+
+
+def test_single_ledger_partial_ruling_and_option_only_projection(tmp_path: Path) -> None:
+    """Partial ruling keeps remaining forks strictly aligned between pending_decisions and
+    GoalSpec.open_ambiguities; option-only rulings also project as resolved without drift.
+    """
+    from olympus.core.contracts import HumanDecisionFork, HumanDecisionOption
+    from olympus.core.four_agent_bridge import (
+        build_four_agent_spec_preview,
+        project_open_ambiguities_from_decisions,
+    )
+
+    store = RunStore(tmp_path / "runs.db")
+    rid = store.create_run(title="部分裁决单账本测试", workflow_name="spec_deliberate")
+    base = _four_agent_responder(with_pending_decision=True)
+
+    forks = [
+        {
+            "decision_id": f"HD-{i}",
+            "topic": topic,
+            "why_human_must_decide": "影响首版范围",
+            "parties": ["researcher", "contrarian"],
+            "blocking": True,
+            "options": [
+                {
+                    "option_id": f"opt_{i}",
+                    "label": f"方案 {i}",
+                    "summary": "推荐方案",
+                    "supported_by": ["researcher"],
+                    "recommended": True,
+                }
+            ],
+        }
+        for i, topic in ((1, "主题皮肤方案"), (2, "快捷键自定义方案"), (3, "离线缓存容量上限"))
+    ]
+
+    def multi_fork_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "Step 4 (Final Synthesis)" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["pending_decisions"] = forks
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=multi_fork_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个编辑器")
+    stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个编辑器", workspace_mode="greenfield"
+    )
+
+    r1_spec = stage.apply_four_agent_ruling(
+        run_id=rid,
+        raw_goal="做一个编辑器",
+        target_id="human_rulings",
+        message=json.dumps({"rulings": {"HD-1": {"option_id": "opt_1", "answer": "方案 1"}}}),
+    )
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    latest = summary.four_agent.rounds[-1]
+    assert [f.decision_id for f in latest.pending_decisions] == ["HD-2", "HD-3"]
+    assert r1_spec.unresolved_blockers() == ["ambiguity:HD-2", "ambiguity:HD-3"]
+    assert any(
+        cf.overridden_by_human and "主题皮肤方案" in cf.topic
+        for cf in latest.resolved_conflicts
+    )
+    preview = build_four_agent_spec_preview(
+        run_id=rid, goal_spec=r1_spec, deliberation_summary=summary
+    )
+    assert [f.decision_id for f in preview.decision_forks] == ["HD-2", "HD-3"]
+    assert [b.decision_id for b in preview.unresolved_blockers] == ["HD-2", "HD-3"]
+
+    opt_only = HumanDecisionFork(
+        decision_id="HD-9",
+        topic="分页模式",
+        why_human_must_decide="交互体验",
+        options=[HumanDecisionOption(option_id="cursor", label="游标分页", recommended=True)],
+        chosen_option_id="cursor",
+        chosen_answer=None,
+    )
+    projected = project_open_ambiguities_from_decisions([opt_only])
+    assert len(projected) == 1
+    assert projected[0].answer == "游标分页"
+
+
+def test_single_ledger_accept_risk_clears_both_ledgers_with_audit_trail(tmp_path: Path) -> None:
+    """accept_risk clears all pending_decisions and open_ambiguities atomically with audit trail."""
+    from olympus.core.four_agent_bridge import (
+        apply_accept_risk_to_four_agent,
+        build_four_agent_spec_preview,
+    )
+
+    store = RunStore(tmp_path / "runs.db")
+    rid = store.create_run(title="accept_risk 单账本同步测试", workflow_name="spec_deliberate")
+    base = _four_agent_responder(with_pending_decision=True)
+
+    def stubborn_responder(
+        msgs: Sequence[pb.ChatMessage], tools: Sequence[pb.ToolSpec]
+    ) -> pb.LLMResponse:
+        resp = base(msgs, tools)
+        sys_txt = msgs[0].content if msgs else ""
+        if "applying authoritative HUMAN rulings" in sys_txt:
+            payload = json.loads(resp.content)
+            payload["new_pending_decisions"] = [
+                {
+                    "decision_id": "HD-99",
+                    "topic": "额外阻断项",
+                    "why_human_must_decide": "测试防反弹",
+                    "parties": ["contrarian"],
+                    "blocking": True,
+                    "options": [],
+                }
+            ]
+            return pb.LLMResponse(content=json.dumps(payload, ensure_ascii=False))
+        return resp
+
+    stage = AlignStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=stubborn_responder),
+        workspace_root=tmp_path,
+        trace_dir=tmp_path / "runs",
+    )
+    _seed_spec(store, rid, "做一个内部报表工具")
+    r0_spec = stage.run_four_agent_deliberation(
+        run_id=rid, raw_goal="做一个内部报表工具", workspace_mode="greenfield"
+    )
+    r0_summary = stage.load_deliberation_summary(rid)
+    assert r0_summary is not None
+    assert r0_spec.unresolved_blockers() == ["ambiguity:HD-1"]
+
+    ar_spec, ar_summary = apply_accept_risk_to_four_agent(
+        goal_spec=r0_spec,
+        deliberation_summary=r0_summary,
+        reason="首版内部试用接受默认风险",
+        approver="kyrie",
+    )
+    assert ar_spec.unresolved_blockers() == []
+    assert ar_summary.four_agent is not None
+    ar_round = ar_summary.four_agent.rounds[-1]
+    assert ar_round.pending_decisions[0].chosen_option_id == "accept_risk"
+    assert "accept_risk:kyrie" in (ar_round.pending_decisions[0].chosen_answer or "")
+    assert any(
+        cf.overridden_by_human and "accept_risk" in cf.rationale
+        for cf in ar_round.resolved_conflicts
+    )
+    ar_preview = build_four_agent_spec_preview(
+        run_id=rid, goal_spec=ar_spec, deliberation_summary=ar_summary
+    )
+    assert ar_preview.decision_forks == []
+    assert ar_preview.unresolved_blockers == []
+
+    r1_spec = stage.apply_four_agent_ruling(
+        run_id=rid,
+        raw_goal="做一个内部报表工具",
+        target_id="human_rulings",
+        message=json.dumps(
+            {"accept_risk": True, "reason": "按推荐方案先行落地，接受初期边界风险"},
+            ensure_ascii=False,
+        ),
+    )
+    summary = stage.load_deliberation_summary(rid)
+    assert summary is not None and summary.four_agent is not None
+    assert summary.four_agent.rounds[0].pending_decisions[0].chosen_option_id == "accept_risk"
+    latest = summary.four_agent.rounds[-1]
+    assert latest.pending_decisions == []
+    assert r1_spec.unresolved_blockers() == []
+    assert any(
+        cf.overridden_by_human and "accept_risk" in cf.rationale
+        for cf in latest.resolved_conflicts
+    )

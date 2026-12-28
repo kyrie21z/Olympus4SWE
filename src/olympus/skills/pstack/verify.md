@@ -1,5 +1,5 @@
-# pstack: Real-Surface Verification
+# pstack: Real-Surface Verification (`independent_verify`)
 
-- Verify against the real runnable artifact (tests, CLI, API, or reproduction surface), never a proxy or "it compiles".
+- Pair this cognitive checklist with the deterministic `independent_verify` primitive so verification executes cold-start against the real runnable artifact (tests, CLI, API, or browser surface), never a proxy or "it compiles".
 - Report exact command exit codes and observed output excerpts verbatim.
-- `inconclusive` NEVER counts as a pass.
+- `inconclusive` NEVER counts as a pass; if 2 heavy verification rounds fail, stop and escalate to Zeus rather than looping.

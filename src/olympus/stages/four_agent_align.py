@@ -46,6 +46,11 @@ from olympus.core.contracts import (
 )
 from olympus.core.control import has_unfulfilled_revision, latest_revision_event_seq
 from olympus.core.dag import validate_goal_spec
+from olympus.core.four_agent_bridge import (
+    is_decision_fork_resolved,
+    project_open_ambiguities_from_decisions,
+    resolve_decision_fork_answer,
+)
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.harness.driver import AgentDriver
 from olympus.harness.structured import run_structured_turn
@@ -94,25 +99,8 @@ class _CaptainRulingOutput(StrictModel):
 
 
 def _mirror_pending_decisions(decisions: Sequence[HumanDecisionFork]) -> list[AmbiguityItem]:
-    """Mirror human decision forks into GoalSpec.open_ambiguities so approval gates stay strict."""
-    items: list[AmbiguityItem] = []
-    for fork in decisions:
-        rec = next(
-            (opt.label for opt in fork.options if opt.recommended),
-            fork.options[0].label if fork.options else None,
-        )
-        items.append(
-            AmbiguityItem(
-                id=fork.decision_id,
-                question=fork.topic,
-                impact=fork.why_human_must_decide or "影响首版产品边界与验收口径",
-                options=[opt.label for opt in fork.options],
-                default_assumption=rec,
-                blocking=fork.blocking,
-                answer=(fork.chosen_answer or "").strip() or None,
-            )
-        )
-    return items
+    """Project human decision forks into GoalSpec.open_ambiguities via the single-ledger bridge."""
+    return project_open_ambiguities_from_decisions(decisions)
 
 
 def _next_monotonic_index(used: set[str], pattern: re.Pattern[str]) -> int:
@@ -208,20 +196,17 @@ def _normalize_resolved_conflicts(
 def _merge_ambiguities(
     existing: Sequence[AmbiguityItem], decisions: Sequence[HumanDecisionFork]
 ) -> list[AmbiguityItem]:
-    """Preserve answered align decisions alongside current round HD-* decision forks."""
-    locked_align: list[AmbiguityItem] = []
-    locked_ids: set[str] = set()
-    for item in existing:
-        if (
-            (item.answer or "").strip()
-            and not item.id.upper().startswith("HD-")
-            and item.id.upper() not in locked_ids
-        ):
-            locked_align.append(item)
-            locked_ids.add(item.id.upper())
+    """Project GoalSpec.open_ambiguities from reconciled decisions and locked align items."""
+    locked_ids = {
+        item.id.strip().upper()
+        for item in existing
+        if (item.answer or "").strip() and not item.id.strip().upper().startswith("HD-")
+    }
     safe_decisions = _normalize_decision_forks(decisions, locked_ids=locked_ids)
-    mirrored = _mirror_pending_decisions(safe_decisions)
-    return [*locked_align, *mirrored]
+    return project_open_ambiguities_from_decisions(
+        safe_decisions,
+        existing_ambiguities=existing,
+    )
 
 
 def _assert_run_writable_and_fresh(
@@ -1242,22 +1227,33 @@ class PreparedFourAgentRuling:
     ruled_decision_ids: frozenset[str] = field(default_factory=frozenset)
     extra_note: str = ""
     resolve_unselected_with_note: bool = False
+    accept_risk: bool = False
+    accept_risk_reason: str = ""
 
 
 _CUSTOM_RULING_PREFIX = "custom:"
+_ACCEPT_RISK_PREFIX = "accept_risk:"
 _NOTE_STOP_CHARS = frozenset(
     "，。！？、；：（）()[]【】《》“”\"'‘’,.!?;:/\\|-_ \t\r\n的是否在时与和或中了要可以允许"
 )
 
 
 def _extract_custom_ruling(raw_val: str) -> tuple[str | None, str]:
-    """Parse an explicit custom:<text> ruling or plain-text decision answer."""
+    """Parse an explicit custom:<text>, accept_risk:<reason>, or plain-text decision answer."""
     cleaned = raw_val.strip()
-    if cleaned.lower().startswith(_CUSTOM_RULING_PREFIX):
+    lowered = cleaned.lower()
+    if lowered.startswith(_CUSTOM_RULING_PREFIX):
         custom_text = cleaned[len(_CUSTOM_RULING_PREFIX) :].strip()
         if not custom_text:
             raise ValueError("Custom fork ruling text after 'custom:' must be non-empty")
         return "custom", custom_text
+    if lowered == "accept_risk":
+        return "accept_risk", "[accept_risk] 人工带风险放行"
+    if lowered.startswith(_ACCEPT_RISK_PREFIX):
+        risk_text = cleaned[len(_ACCEPT_RISK_PREFIX) :].strip()
+        if not risk_text:
+            raise ValueError("accept_risk ruling text after 'accept_risk:' must be non-empty")
+        return "accept_risk", f"[accept_risk] {risk_text}"
     return None, cleaned
 
 
@@ -1269,6 +1265,12 @@ _LOGIN_REQUIRED_RE = re.compile(
     r"(先登录|登录后|必须登录|需要登录|仅登录|账号登录|用户登录|注册登录|注册并登录|登录用户名|登录账号|"
     r"login[\s_-]?required|must[\s_-]?log[\s_-]?in|sign[\s_-]?in[\s_-]?before|authenticated[\s_-]?users?|"
     r"require[\s_-]?auth)",
+    re.IGNORECASE,
+)
+_PREMISE_NEGATION_RE = re.compile(
+    r"(不需要|不要|无需|取消|去掉|移除|不做|砍掉|禁用|关闭|改为单人|改为纯本地|改为本地|不提供|不引入|"
+    r"no[\s_-]?need|don['’]?t[\s_-]?need|without\b|remove\b|drop\b|disable\b|skip\b|no[\s_-]?longer|"
+    r"not[\s_-]?needed|out[\s_-]?of[\s_-]?scope)",
     re.IGNORECASE,
 )
 
@@ -1359,6 +1361,11 @@ def _premise_invalidated_rationale(
                 len(topic_ascii) >= 2 and ascii_hits >= 2
             ):
                 return f"新规格已将该能力移出范围（{oos.strip()}），原分歧前提已失效"
+
+    if note_clean and _PREMISE_NEGATION_RE.search(note_clean) and _note_addresses_fork(
+        note_clean, fork
+    ):
+        return f"人工自由修订已取消或推翻原分歧前提（{fork.decision_id}）"
     return None
 
 
@@ -1424,7 +1431,7 @@ def is_four_agent_fast_ruling_payload(
         with suppress(json.JSONDecodeError):
             raw_obj = json.loads(cleaned)
             if isinstance(raw_obj, dict) and any(
-                k in raw_obj for k in ("rulings", "conflict_id", "overrides")
+                k in raw_obj for k in ("rulings", "conflict_id", "overrides", "accept_risk")
             ):
                 has_ruling_json = True
     return (
@@ -1449,14 +1456,18 @@ def _parse_ruling_payload(
     int | None,
     str | None,
     bool,
+    bool,
+    str,
 ]:
-    """Parse human decision rulings, overrides, and optional round/spec_hash bindings."""
+    """Parse human decision rulings, overrides, accept_risk, and round/spec_hash bindings."""
     fork_rulings: dict[str, tuple[str | None, str]] = {}
     conflict_overrides: dict[str, str] = {}
     extra_note = ""
     expected_round_index: int | None = None
     expected_spec_hash: str | None = None
     resolve_unselected_with_note = False
+    accept_risk = False
+    accept_risk_reason = ""
     raw = message.strip()
     parsed: Any = None
     if raw.startswith("{"):
@@ -1487,6 +1498,16 @@ def _parse_ruling_payload(
             if not isinstance(raw_flag, bool):
                 raise ValueError("Ruling 'resolve_unselected_with_note' must be a boolean")
             resolve_unselected_with_note = raw_flag
+        if "accept_risk" in parsed and parsed["accept_risk"] is not None:
+            raw_ar = parsed["accept_risk"]
+            if not isinstance(raw_ar, bool):
+                raise ValueError("Ruling 'accept_risk' must be a boolean")
+            accept_risk = raw_ar
+        if "reason" in parsed and parsed["reason"] is not None:
+            raw_reason = parsed["reason"]
+            if not isinstance(raw_reason, str):
+                raise ValueError("Ruling 'reason' must be a string")
+            accept_risk_reason = raw_reason.strip()
         if "rulings" in parsed and parsed["rulings"] is not None:
             raw_rulings = parsed["rulings"]
             if not isinstance(raw_rulings, dict):
@@ -1548,6 +1569,9 @@ def _parse_ruling_payload(
             conflict_overrides[tid] = raw
         elif tid != "human_rulings":
             fork_rulings[tid] = _extract_custom_ruling(raw)
+        elif raw.lower() == "accept_risk" or raw.lower().startswith(_ACCEPT_RISK_PREFIX):
+            accept_risk = True
+            _, accept_risk_reason = _extract_custom_ruling(raw)
         else:
             extra_note = raw
     else:
@@ -1560,6 +1584,8 @@ def _parse_ruling_payload(
         expected_round_index,
         expected_spec_hash,
         resolve_unselected_with_note,
+        accept_risk,
+        accept_risk_reason,
     )
 
 
@@ -1584,6 +1610,8 @@ def validate_four_agent_ruling_request(
         expected_round_index,
         expected_spec_hash,
         resolve_unselected_with_note,
+        accept_risk,
+        accept_risk_reason,
     ) = _parse_ruling_payload(
         target_id=target_id,
         message=message,
@@ -1607,7 +1635,7 @@ def validate_four_agent_ruling_request(
             f"Unknown or stale ruling target ID(s) for latest round {latest.round_index}: "
             f"{unknown_all}"
         )
-    if not fork_rulings and not conflict_overrides and not extra_note:
+    if not fork_rulings and not conflict_overrides and not extra_note and not accept_risk:
         raise ValueError("Human ruling payload matched no pending decision or conflict")
 
     historical_ruling_lines: list[str] = []
@@ -1618,10 +1646,10 @@ def validate_four_agent_ruling_request(
             )
     for prior_round in session.rounds[:-1]:
         for fork in prior_round.pending_decisions:
-            if (fork.chosen_answer or "").strip():
+            if resolved_ans := resolve_decision_fork_answer(fork):
                 historical_ruling_lines.append(
                     f"- [R{prior_round.round_index + 1}/{fork.decision_id}] "
-                    f"{fork.topic} => 历史轮人工拍板（必须保留）：{fork.chosen_answer}"
+                    f"{fork.topic} => 历史轮人工拍板（必须保留）：{resolved_ans}"
                 )
         for conflict in prior_round.resolved_conflicts:
             if conflict.overridden_by_human:
@@ -1630,8 +1658,10 @@ def validate_four_agent_ruling_request(
                     f"{conflict.topic} => 历史轮人工改判（必须保留）：{conflict.resolution}"
                 )
 
+    effective_risk_reason = accept_risk_reason or extra_note or "人工带风险放行（accept_risk）"
     updated_decisions: list[HumanDecisionFork] = []
     ruling_lines: list[str] = []
+    ruled_ids: set[str] = set(fork_rulings.keys())
     for fork in latest.pending_decisions:
         if fork.decision_id in fork_rulings:
             chosen_oid, chosen_ans = fork_rulings[fork.decision_id]
@@ -1640,12 +1670,24 @@ def validate_four_agent_ruling_request(
             )
             updated_decisions.append(updated_fork)
             ruling_lines.append(f"- [{fork.decision_id}] {fork.topic} => 人工拍板：{chosen_ans}")
+        elif accept_risk and not is_decision_fork_resolved(fork):
+            risk_ans = (
+                effective_risk_reason
+                if effective_risk_reason.startswith("[accept_risk]")
+                else f"[accept_risk] {effective_risk_reason}"
+            )
+            updated_fork = fork.model_copy(
+                update={"chosen_option_id": "accept_risk", "chosen_answer": risk_ans}
+            )
+            updated_decisions.append(updated_fork)
+            ruled_ids.add(fork.decision_id)
+            ruling_lines.append(f"- [{fork.decision_id}] {fork.topic} => 带风险放行：{risk_ans}")
         else:
             updated_decisions.append(fork)
-            if (fork.chosen_answer or "").strip():
+            if resolved_ans := resolve_decision_fork_answer(fork):
                 ruling_lines.append(
                     f"- [{fork.decision_id}] {fork.topic} => "
-                    f"已拍板（必须保留）：{fork.chosen_answer}"
+                    f"已拍板（必须保留）：{resolved_ans}"
                 )
 
     updated_conflicts: list[ResolvedConflict] = []
@@ -1692,9 +1734,11 @@ def validate_four_agent_ruling_request(
         historical_ruling_lines=historical_ruling_lines,
         ruling_lines=ruling_lines,
         overridden_conflict_ids=frozenset(overridden_ids),
-        ruled_decision_ids=frozenset(fork_rulings.keys()),
+        ruled_decision_ids=frozenset(ruled_ids),
         extra_note=extra_note,
         resolve_unselected_with_note=resolve_unselected_with_note,
+        accept_risk=accept_risk,
+        accept_risk_reason=effective_risk_reason if accept_risk else "",
     )
 
 
@@ -2005,17 +2049,26 @@ def apply_four_agent_human_ruling(
         newly_resolved_from_forks: list[ResolvedConflict] = []
         remaining_pending: list[HumanDecisionFork] = []
         archived_decisions: list[HumanDecisionFork] = []
+        reconciled_topic_norms: set[str] = set()
         for fork in updated_decisions:
-            explicit_ans = (fork.chosen_answer or "").strip()
+            explicit_ans = resolve_decision_fork_answer(fork) or ""
             captain_res = captain_resolved_decisions.get(fork.decision_id)
-            if fork.decision_id in plan_ruling.ruled_decision_ids or explicit_ans:
+            if (
+                fork.decision_id in plan_ruling.ruled_decision_ids
+                or is_decision_fork_resolved(fork)
+            ):
                 resolution_text = explicit_ans or (
                     captain_res.resolution.strip() if captain_res is not None else ""
                 )
+                is_risk_accepted = fork.chosen_option_id == "accept_risk"
                 rationale_text = (
-                    captain_res.rationale.strip()
-                    if captain_res is not None and captain_res.rationale.strip()
-                    else f"人工拍板（原分歧 {fork.decision_id}）"
+                    f"人工带风险放行（accept_risk，原分歧 {fork.decision_id}）"
+                    if is_risk_accepted
+                    else (
+                        captain_res.rationale.strip()
+                        if captain_res is not None and captain_res.rationale.strip()
+                        else f"人工拍板（原分歧 {fork.decision_id}）"
+                    )
                 )
                 newly_resolved_from_forks.append(
                     ResolvedConflict(
@@ -2027,7 +2080,16 @@ def apply_four_agent_human_ruling(
                         overridden_by_human=True,
                     )
                 )
-                archived_decisions.append(fork)
+                topic_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", fork.topic).lower()
+                if topic_norm:
+                    reconciled_topic_norms.add(topic_norm)
+                archived_decisions.append(
+                    fork
+                    if (fork.chosen_answer or "").strip()
+                    else fork.model_copy(
+                        update={"chosen_answer": resolution_text or "已按人工拍板落实"}
+                    )
+                )
             elif plan_ruling.extra_note and captain_res is not None:
                 res_text = (
                     captain_res.resolution.strip()
@@ -2048,6 +2110,9 @@ def apply_four_agent_human_ruling(
                         overridden_by_human=True,
                     )
                 )
+                topic_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", fork.topic).lower()
+                if topic_norm:
+                    reconciled_topic_norms.add(topic_norm)
                 archived_decisions.append(
                     fork.model_copy(
                         update={"chosen_option_id": "custom", "chosen_answer": res_text}
@@ -2070,6 +2135,9 @@ def apply_four_agent_human_ruling(
                         overridden_by_human=True,
                     )
                 )
+                topic_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", fork.topic).lower()
+                if topic_norm:
+                    reconciled_topic_norms.add(topic_norm)
                 archived_decisions.append(
                     fork.model_copy(
                         update={"chosen_option_id": "custom", "chosen_answer": res_text}
@@ -2090,6 +2158,9 @@ def apply_four_agent_human_ruling(
                         overridden_by_human=True,
                     )
                 )
+                topic_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", fork.topic).lower()
+                if topic_norm:
+                    reconciled_topic_norms.add(topic_norm)
                 archived_decisions.append(
                     fork.model_copy(
                         update={"chosen_option_id": "custom", "chosen_answer": note_text}
@@ -2106,8 +2177,21 @@ def apply_four_agent_human_ruling(
             )
             final_conflicts.extend(norm_newly_resolved)
 
+        filtered_new_forks: list[HumanDecisionFork] = []
+        clean_note = plan_ruling.extra_note.strip()
+        if not (plan_ruling.accept_risk and not clean_note):
+            for cand in ruling_out.new_pending_decisions:
+                cand_topic_norm = re.sub(r"[\s，。！？、；：,.!?;:？]+", "", cand.topic).lower()
+                if cand_topic_norm and cand_topic_norm in reconciled_topic_norms:
+                    continue
+                if clean_note and (
+                    _premise_invalidated_rationale(clean_note, cand, ruling_out.spec) is not None
+                ):
+                    continue
+                filtered_new_forks.append(cand)
+
         normalized_new_forks = _normalize_decision_forks(
-            ruling_out.new_pending_decisions,
+            filtered_new_forks,
             locked_ids=all_historical_hd_ids,
         )
         next_pending_decisions = [*remaining_pending, *normalized_new_forks]
@@ -2115,27 +2199,38 @@ def apply_four_agent_human_ruling(
         reconciled_existing_ambiguities: list[AmbiguityItem] = []
         for amb in spec.open_ambiguities:
             if (
-                plan_ruling.extra_note
-                and amb.blocking
+                amb.blocking
                 and not (amb.answer or "").strip()
                 and not amb.id.upper().startswith("HD-")
             ):
-                amb_res = captain_resolved_decisions.get(amb.id)
-                if amb_res is not None:
+                if plan_ruling.accept_risk:
+                    risk_text = (
+                        plan_ruling.accept_risk_reason
+                        if plan_ruling.accept_risk_reason.startswith("[accept_risk]")
+                        else f"[accept_risk] {plan_ruling.accept_risk_reason or '人工带风险放行'}"
+                    )
                     reconciled_existing_ambiguities.append(
-                        amb.model_copy(
-                            update={
-                                "answer": amb_res.resolution.strip()
-                                or plan_ruling.extra_note
-                                or "已由人工修订消解"
-                            }
-                        )
+                        amb.model_copy(update={"answer": risk_text})
                     )
                     continue
+                if plan_ruling.extra_note:
+                    amb_res = captain_resolved_decisions.get(amb.id)
+                    if amb_res is not None:
+                        reconciled_existing_ambiguities.append(
+                            amb.model_copy(
+                                update={
+                                    "answer": amb_res.resolution.strip()
+                                    or plan_ruling.extra_note
+                                    or "已由人工修订消解"
+                                }
+                            )
+                        )
+                        continue
             reconciled_existing_ambiguities.append(amb)
 
-        merged_ambiguities = _merge_ambiguities(
-            reconciled_existing_ambiguities, next_pending_decisions
+        merged_ambiguities = project_open_ambiguities_from_decisions(
+            next_pending_decisions,
+            existing_ambiguities=reconciled_existing_ambiguities,
         )
         next_version = spec.version + 1
         final_spec = ruling_out.spec.model_copy(

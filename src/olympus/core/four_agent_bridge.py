@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any, Literal
 
 from olympus.core.contracts import (
+    AmbiguityItem,
     DeliberationSummary,
     FourAgentDeliberation,
     FourAgentRound,
     GoalSpec,
+    HumanDecisionFork,
+    ResolvedConflict,
     RunEvent,
+    SpecStatus,
 )
 from olympus.core.fingerprint import content_hash
 from olympus.core.global_contracts import (
@@ -30,12 +35,184 @@ from olympus.core.verification_contracts import (
 
 _VALID_PHASES: frozenset[str] = frozenset({"decompose", "investigate", "debate", "synthesize"})
 _VALID_ROLES: frozenset[str] = frozenset({"captain", "researcher", "logician", "contrarian"})
+_RC_NUM_RE = re.compile(r"^(?:RC|CF)-(\d+)$", re.IGNORECASE)
 _NEXT_PHASE_MAP: dict[str, Literal["decompose", "investigate", "debate", "synthesize"]] = {
     "decompose": "investigate",
     "investigate": "debate",
     "debate": "synthesize",
     "synthesize": "synthesize",
 }
+
+
+def is_decision_fork_resolved(fork: HumanDecisionFork) -> bool:
+    """Return True when a human decision fork has either an option_id or non-empty answer."""
+    return bool((fork.chosen_answer or "").strip()) or bool((fork.chosen_option_id or "").strip())
+
+
+def resolve_decision_fork_answer(fork: HumanDecisionFork) -> str | None:
+    """Derive canonical answer text so ledgers never drift on option-only rulings."""
+    explicit = (fork.chosen_answer or "").strip()
+    if explicit:
+        return explicit
+    chosen_oid = (fork.chosen_option_id or "").strip()
+    if not chosen_oid:
+        return None
+    for opt in fork.options:
+        if opt.option_id.strip() == chosen_oid and opt.label.strip():
+            return opt.label.strip()
+    return chosen_oid
+
+
+def project_open_ambiguities_from_decisions(
+    decisions: Sequence[HumanDecisionFork],
+    *,
+    existing_ambiguities: Sequence[AmbiguityItem] = (),
+    preserve_unanswered_non_hd: bool = False,
+) -> list[AmbiguityItem]:
+    """Derive GoalSpec.open_ambiguities strictly from reconciled pending_decisions.
+
+    Eliminates dual-ledger drift between ``FourAgentRound.pending_decisions`` and
+    ``GoalSpec.open_ambiguities``:
+    - Any historical ``HD-*`` items in ``existing_ambiguities`` are discarded and replaced
+      solely by the deterministic projection of ``decisions``.
+    - Non-``HD-*`` upstream align items are preserved when answered (or also when unanswered
+      if ``preserve_unanswered_non_hd=True``).
+    """
+    preserved_non_hd: list[AmbiguityItem] = []
+    seen_ids: set[str] = set()
+    for item in existing_ambiguities:
+        uid = item.id.strip().upper()
+        if not uid or uid.startswith("HD-") or uid in seen_ids:
+            continue
+        if (item.answer or "").strip() or preserve_unanswered_non_hd:
+            preserved_non_hd.append(item)
+            seen_ids.add(uid)
+
+    projected: list[AmbiguityItem] = []
+    for fork in decisions:
+        uid = fork.decision_id.strip().upper()
+        if uid in seen_ids:
+            continue
+        seen_ids.add(uid)
+        rec = next(
+            (opt.label for opt in fork.options if opt.recommended),
+            fork.options[0].label if fork.options else None,
+        )
+        projected.append(
+            AmbiguityItem(
+                id=fork.decision_id,
+                question=fork.topic,
+                impact=fork.why_human_must_decide or "影响首版产品边界与验收口径",
+                options=[opt.label for opt in fork.options],
+                default_assumption=rec,
+                blocking=fork.blocking,
+                answer=resolve_decision_fork_answer(fork),
+            )
+        )
+    return [*preserved_non_hd, *projected]
+
+
+def apply_accept_risk_to_four_agent(
+    *,
+    goal_spec: GoalSpec,
+    deliberation_summary: DeliberationSummary,
+    reason: str,
+    approver: str = "human",
+) -> tuple[GoalSpec, DeliberationSummary]:
+    """Atomically reconcile pending_decisions and GoalSpec.open_ambiguities on accept_risk.
+
+    Marks every unresolved decision fork in the latest round as accepted with risk, appends
+    audited ``ResolvedConflict`` entries, and re-projects ``GoalSpec.open_ambiguities`` from
+    that single source of truth so both ledgers have zero remaining blockers.
+    """
+    clean_reason = reason.strip() or "人工带风险放行（accept_risk）"
+    clean_approver = approver.strip() or "human"
+    risk_answer = f"[accept_risk:{clean_approver}] {clean_reason}"
+
+    session = deliberation_summary.four_agent
+    if session is None or not session.rounds:
+        updated_ambs = [
+            (
+                amb.model_copy(update={"answer": risk_answer})
+                if amb.blocking and not (amb.answer or "").strip()
+                else amb
+            )
+            for amb in goal_spec.open_ambiguities
+        ]
+        return goal_spec.model_copy(update={"open_ambiguities": updated_ambs}), deliberation_summary
+
+    latest_idx = max(range(len(session.rounds)), key=lambda i: session.rounds[i].round_index)
+    latest = session.rounds[latest_idx]
+
+    used_rc_ids: set[str] = {
+        cf.conflict_id.strip().upper()
+        for rnd in session.rounds
+        for cf in rnd.resolved_conflicts
+    }
+    next_rc_num = 1
+    for cid in used_rc_ids:
+        if m := _RC_NUM_RE.match(cid):
+            next_rc_num = max(next_rc_num, int(m.group(1)) + 1)
+
+    updated_decisions: list[HumanDecisionFork] = []
+    added_conflicts: list[ResolvedConflict] = []
+    for fork in latest.pending_decisions:
+        if is_decision_fork_resolved(fork):
+            updated_decisions.append(fork)
+            continue
+        updated_decisions.append(
+            fork.model_copy(
+                update={
+                    "chosen_option_id": "accept_risk",
+                    "chosen_answer": risk_answer,
+                }
+            )
+        )
+        while f"RC-{next_rc_num}" in used_rc_ids:
+            next_rc_num += 1
+        rc_id = f"RC-{next_rc_num}"
+        used_rc_ids.add(rc_id)
+        next_rc_num += 1
+        added_conflicts.append(
+            ResolvedConflict(
+                conflict_id=rc_id,
+                topic=fork.topic,
+                parties=list(fork.parties),
+                resolution=risk_answer,
+                rationale=f"人工带风险放行（accept_risk，原分歧 {fork.decision_id}）",
+                overridden_by_human=True,
+            )
+        )
+
+    reconciled_non_hd = [
+        (
+            amb.model_copy(update={"answer": risk_answer})
+            if (
+                amb.blocking
+                and not (amb.answer or "").strip()
+                and not amb.id.upper().startswith("HD-")
+            )
+            else amb
+        )
+        for amb in goal_spec.open_ambiguities
+    ]
+    projected_ambiguities = project_open_ambiguities_from_decisions(
+        updated_decisions,
+        existing_ambiguities=reconciled_non_hd,
+        preserve_unanswered_non_hd=True,
+    )
+    updated_round = latest.model_copy(
+        update={
+            "pending_decisions": updated_decisions,
+            "resolved_conflicts": [*latest.resolved_conflicts, *added_conflicts],
+        }
+    )
+    updated_rounds = list(session.rounds)
+    updated_rounds[latest_idx] = updated_round
+    updated_session = session.model_copy(update={"rounds": updated_rounds})
+    updated_summary = deliberation_summary.model_copy(update={"four_agent": updated_session})
+    updated_spec = goal_spec.model_copy(update={"open_ambiguities": projected_ambiguities})
+    return updated_spec, updated_summary
 
 
 def _ariadne_four_agent_deep_link(run_id: str) -> str:
@@ -259,9 +436,7 @@ def build_four_agent_spec_preview(
             if summary:
                 resolved_conflict_summaries.append(summary)
         for fork in latest_round.pending_decisions:
-            if fork.chosen_option_id is not None or (
-                fork.chosen_answer is not None and fork.chosen_answer.strip()
-            ):
+            if is_decision_fork_resolved(fork):
                 continue
             decision_forks.append(
                 FourAgentForkPreview(
@@ -284,6 +459,21 @@ def build_four_agent_spec_preview(
                 )
             )
 
+    if goal_spec.status == SpecStatus.CONFIRMED:
+        decision_forks = []
+        unresolved_blockers = []
+    elif latest_round is not None:
+        reconciled_ambiguities = project_open_ambiguities_from_decisions(
+            latest_round.pending_decisions,
+            existing_ambiguities=goal_spec.open_ambiguities,
+            preserve_unanswered_non_hd=True,
+        )
+        unresolved_blockers = goal_spec.model_copy(
+            update={"open_ambiguities": reconciled_ambiguities}
+        ).unresolved_blocker_items()
+    else:
+        unresolved_blockers = goal_spec.unresolved_blocker_items()
+
     return FourAgentSpecPreview(
         run_id=run_id,
         round_index=round_index,
@@ -297,7 +487,7 @@ def build_four_agent_spec_preview(
         resolved_conflict_count=len(resolved_conflict_summaries),
         resolved_conflict_summaries=resolved_conflict_summaries,
         decision_forks=decision_forks,
-        unresolved_blockers=goal_spec.unresolved_blocker_items(),
+        unresolved_blockers=unresolved_blockers,
         can_handoff_to_hermes=can_handoff_to_hermes,
         handoff_blocked_reason=handoff_blocked_reason,
         ariadne_deep_link=_ariadne_four_agent_deep_link(run_id),
@@ -479,8 +669,7 @@ def project_four_agent_progress(
         pending_decision_count = sum(
             1
             for fork in latest_round.pending_decisions
-            if fork.chosen_option_id is None
-            and not (fork.chosen_answer and fork.chosen_answer.strip())
+            if not is_decision_fork_resolved(fork)
         )
         resolved_conflict_count = len(latest_round.resolved_conflicts)
     else:

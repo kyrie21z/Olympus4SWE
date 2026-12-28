@@ -548,6 +548,7 @@ export function ZeusShell({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [projectRailSlug, setProjectRailSlug] = useState<string | null>(null);
+  const projectRailSlugRef = useRef<string | null>(null);
   const [projectRailExpanded, setProjectRailExpanded] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [projectRailMeta, setProjectRailMeta] = useState<{
@@ -1111,9 +1112,17 @@ export function ZeusShell({
       slug: string,
       meta?: { source?: string | null; reason?: string | null; autoPulled?: boolean },
     ) => {
+      const sameProject = projectRailSlugRef.current === slug;
+      projectRailSlugRef.current = slug;
       setProjectRailSlug(slug);
       setProjectRailMeta(meta ?? null);
-      setProjectRailExpanded(meta?.autoPulled !== true);
+      if (meta?.autoPulled === true) {
+        if (!sameProject) {
+          setProjectRailExpanded(false);
+        }
+      } else {
+        setProjectRailExpanded(true);
+      }
       setProjectRailRefresh((n) => n + 1);
     },
     [],
@@ -1229,6 +1238,7 @@ export function ZeusShell({
         }
       }
     }
+    projectRailSlugRef.current = null;
     setProjectRailExpanded(false);
     setProjectRailSlug(null);
   }, [projectRailSlug, activeTurn?.turn_id, allChronologicalMessages]);
@@ -2514,12 +2524,14 @@ export function ZeusShell({
     const onGlobalKeyDown = (event: KeyboardEvent) => {
       if (isCommandPaletteTrigger(event)) {
         event.preventDefault();
+        setMoreMenuOpen(false);
         setShortcutsOpen(false);
         setCommandPaletteOpen((prev) => !prev);
         return;
       }
       if (!commandPaletteOpen && isShortcutsHelpTrigger(event, event.target as HTMLElement | null)) {
         event.preventDefault();
+        setMoreMenuOpen(false);
         setShortcutsOpen((prev) => !prev);
       }
     };

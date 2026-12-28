@@ -177,12 +177,22 @@ export function ProjectContextRail({
     editingAliasesRef.current = editingAliases;
   }, [editingAliases]);
 
+  useEffect(() => {
+    if (!expanded) {
+      setEditingAliases(false);
+    }
+  }, [expanded]);
+
   // Collapse floating recall panel on Escape without interfering with open modal dialogs.
   useEffect(() => {
     if (!expanded) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (document.querySelector('dialog[open], [role="dialog"]')) return;
+      if (editingAliasesRef.current) {
+        setEditingAliases(false);
+        return;
+      }
       onToggleExpandedRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -414,6 +424,11 @@ export function ProjectContextRail({
                   onChange={(e) => setAliasDraft(e.currentTarget.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") void handleSaveAliases();
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setEditingAliases(false);
+                    }
                   }}
                 />
                 <Button

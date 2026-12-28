@@ -1086,6 +1086,7 @@ def test_right_project_qa_drawer_auto_pull_digest_divider_and_routing_settings(
         expect(page.locator("#zeus-timeline")).to_contain_text(
             "Add multi-scale augmentation on top of that baseline", timeout=10_000
         )
+        expect(page.locator('[data-testid="project-rail-floating-capsule"]')).to_have_count(0)
         expect(page.locator("#zeus-project-context-rail")).to_have_count(0)
         page.close()
     finally:

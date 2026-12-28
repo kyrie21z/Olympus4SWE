@@ -1,0 +1,980 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Olympus4SWE v0.3.0 → v0.4.0 演进对照与四层真机验收仪表盘</title>
+<style>
+  :root {
+    --bg: #f8f7f4;
+    --surface: #ffffff;
+    --surface-2: #f2f0ea;
+    --surface-3: #e8e4da;
+    --fg: #14181f;
+    --fg-muted: #4b5563;
+    --fg-subtle: #6b7280;
+    --line: #e2ddd3;
+    --line-strong: #cfc8ba;
+    --gold: #a16207;
+    --gold-bg: rgba(161, 98, 7, 0.10);
+    --gold-border: rgba(161, 98, 7, 0.30);
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.09);
+    --teal-border: rgba(15, 118, 110, 0.28);
+    --indigo: #4338ca;
+    --indigo-bg: rgba(67, 56, 202, 0.09);
+    --indigo-border: rgba(67, 56, 202, 0.28);
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.28);
+    --warn: #c2410c;
+    --warn-bg: rgba(194, 65, 12, 0.10);
+    --warn-border: rgba(194, 65, 12, 0.32);
+    --danger: #b91c1c;
+    --danger-bg: rgba(185, 28, 28, 0.09);
+    --danger-border: rgba(185, 28, 28, 0.28);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 1px 2px rgba(20, 24, 31, 0.05), 0 10px 26px rgba(20, 24, 31, 0.05);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --surface-3: #20293c;
+      --fg: #edf0f5;
+      --fg-muted: #9aa5b8;
+      --fg-subtle: #78849a;
+      --line: #253045;
+      --line-strong: #364561;
+      --gold: #eab308;
+      --gold-bg: rgba(234, 179, 8, 0.12);
+      --gold-border: rgba(234, 179, 8, 0.34);
+      --teal: #2dd4bf;
+      --teal-bg: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.34);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --indigo-border: rgba(129, 140, 248, 0.34);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.34);
+      --warn: #fb923c;
+      --warn-bg: rgba(251, 146, 60, 0.14);
+      --warn-border: rgba(251, 146, 60, 0.38);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.13);
+      --danger-border: rgba(248, 113, 113, 0.34);
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --surface-3: #20293c;
+    --fg: #edf0f5;
+    --fg-muted: #9aa5b8;
+    --fg-subtle: #78849a;
+    --line: #253045;
+    --line-strong: #364561;
+    --gold: #eab308;
+    --gold-bg: rgba(234, 179, 8, 0.12);
+    --gold-border: rgba(234, 179, 8, 0.34);
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: rgba(45, 212, 191, 0.34);
+    --indigo: #818cf8;
+    --indigo-bg: rgba(129, 140, 248, 0.12);
+    --indigo-border: rgba(129, 140, 248, 0.34);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --ok-border: rgba(52, 211, 153, 0.34);
+    --warn: #fb923c;
+    --warn-bg: rgba(251, 146, 60, 0.14);
+    --warn-border: rgba(251, 146, 60, 0.38);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.13);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  .page {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 28px 24px 64px;
+  }
+
+  /* Topbar */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 24px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand-mark {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--teal-bg);
+    border: 1px solid var(--teal-border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--teal);
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 800;
+  }
+  .nav-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .nav-links a {
+    text-decoration: none;
+    color: var(--fg-muted);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12.5px;
+    font-weight: 500;
+    transition: all 0.15s ease;
+  }
+  .nav-links a:hover { color: var(--fg); border-color: var(--line-strong); background: var(--surface-2); }
+  .nav-links a.primary { color: var(--gold); background: var(--gold-bg); border-color: var(--gold-border); }
+  .theme-group {
+    display: inline-flex;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .theme-group button {
+    border: none;
+    background: transparent;
+    color: var(--fg-muted);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.15s ease;
+  }
+  .theme-group button.active {
+    background: var(--surface);
+    color: var(--fg);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    font-weight: 600;
+  }
+
+  /* Hero */
+  .hero {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 28px 30px;
+    box-shadow: var(--shadow);
+    margin-bottom: 24px;
+  }
+  .hero-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ok);
+    background: var(--ok-bg);
+    border: 1px solid var(--ok-border);
+    border-radius: 999px;
+    padding: 3px 11px;
+    margin-bottom: 12px;
+    font-family: var(--mono);
+  }
+  .hero h1 {
+    margin: 0 0 10px;
+    font-size: 27px;
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+  }
+  .hero p.lead {
+    margin: 0 0 18px;
+    color: var(--fg-muted);
+    max-width: 940px;
+    font-size: 14.5px;
+  }
+
+  /* Scorecard 4-col */
+  .score-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .score-card {
+    background: var(--surface-2);
+    border: 1px solid var(--ok-border);
+    border-radius: var(--radius-sm);
+    padding: 14px 15px;
+  }
+  .score-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .score-layer {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--fg-subtle);
+  }
+  .score-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    margin: 0 0 5px;
+  }
+  .score-desc {
+    font-size: 12px;
+    color: var(--fg-muted);
+    margin: 0;
+  }
+
+  /* Section */
+  .sec {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 24px 26px;
+    box-shadow: var(--shadow);
+    margin-bottom: 22px;
+  }
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .sec-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .sec-sub {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .badge.ok { color: var(--ok); background: var(--ok-bg); border: 1px solid var(--ok-border); }
+  .badge.gold { color: var(--gold); background: var(--gold-bg); border: 1px solid var(--gold-border); }
+  .badge.teal { color: var(--teal); background: var(--teal-bg); border: 1px solid var(--teal-border); }
+  .badge.indigo { color: var(--indigo); background: var(--indigo-bg); border: 1px solid var(--indigo-border); }
+  .badge.warn { color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn-border); }
+  .badge.danger { color: var(--danger); background: var(--danger-bg); border: 1px solid var(--danger-border); }
+
+  code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: var(--surface-3);
+    padding: 1px 5px;
+    border-radius: 5px;
+    color: var(--fg);
+  }
+
+  /* Charts grid */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .chart-card {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 16px 18px;
+  }
+  .chart-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .chart-head h3 { margin: 0; font-size: 14px; font-weight: 700; }
+  .chart-card svg { width: 100%; height: auto; display: block; }
+
+  .bar-group { display: grid; gap: 10px; margin-top: 8px; }
+  .bar-row { display: grid; gap: 4px; }
+  .bar-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--fg-muted);
+  }
+  .bar-meta strong { color: var(--fg); font-family: var(--mono); }
+  .bar-track {
+    height: 11px;
+    border-radius: 999px;
+    background: var(--surface-3);
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+  }
+  .bar-fill.muted { background: var(--fg-subtle); }
+  .bar-fill.teal { background: var(--teal); }
+  .bar-fill.gold { background: var(--gold); }
+  .bar-fill.ok { background: var(--ok); }
+  .bar-fill.danger { background: var(--danger); }
+
+  /* Exam cards */
+  .exam-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .exam-card {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 16px 17px;
+  }
+  .exam-card.wide { grid-column: 1 / -1; }
+  .exam-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .exam-head h3 { margin: 0; font-size: 14.5px; font-weight: 700; }
+  .exam-card p { margin: 0 0 8px; font-size: 13px; color: var(--fg-muted); }
+  .exam-evidence {
+    font-size: 12px;
+    font-family: var(--mono);
+    color: var(--fg);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+
+  /* Filterable table */
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+  .filter-btn {
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--fg-muted);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.15s ease;
+  }
+  .filter-btn:hover { color: var(--fg); border-color: var(--line-strong); }
+  .filter-btn.active {
+    background: var(--teal-bg);
+    color: var(--teal);
+    border-color: var(--teal-border);
+    font-weight: 600;
+  }
+
+  .cmp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .cmp-table th, .cmp-table td {
+    text-align: left;
+    padding: 10px 11px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  .cmp-table th {
+    font-size: 12px;
+    color: var(--fg-subtle);
+    font-weight: 600;
+    background: var(--surface-2);
+  }
+  .cmp-table tr.hidden { display: none; }
+  .cmp-table tr:last-child td { border-bottom: none; }
+
+  /* Timeline & Roadmap */
+  .timeline {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .wave-box {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 13px 14px;
+  }
+  .wave-box h4 {
+    margin: 0 0 6px;
+    font-size: 13.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .wave-box p { margin: 0; font-size: 12.2px; color: var(--fg-muted); }
+
+  .ladder {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .rung {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 12px;
+  }
+  .rung.current {
+    background: var(--gold-bg);
+    border-color: var(--gold-border);
+  }
+  .rung.next {
+    border-style: dashed;
+    border-color: var(--indigo-border);
+  }
+  .rung-ver {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 800;
+    margin-bottom: 3px;
+  }
+  .rung-state {
+    font-size: 11px;
+    color: var(--fg-subtle);
+    margin-bottom: 6px;
+  }
+  .rung p { margin: 0; font-size: 11.8px; color: var(--fg-muted); }
+
+  .footer {
+    margin-top: 28px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--fg-subtle);
+  }
+
+  @media (max-width: 1020px) {
+    .score-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ladder { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .timeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 720px) {
+    .score-grid, .grid-2, .exam-grid, .timeline, .ladder { grid-template-columns: 1fr; }
+    .page { padding: 18px 14px 48px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">Δ</span>
+      <span>Olympus4SWE · <code>v0.3.0 → v0.4.0</code> Evolution &amp; Acceptance</span>
+    </div>
+    <nav class="nav-links" aria-label="Archive navigation">
+      <a href="#scorecard">四层 Go/No-Go</a>
+      <a href="#metrics">量化对照</a>
+      <a href="#exams">T1–T4 零剧透实测</a>
+      <a href="#matrix">Before/After 表</a>
+      <a href="#roadmap">波次与路线图</a>
+      <a class="primary" href="architecture-v04.html">← v0.4.0 全景架构</a>
+      <div class="theme-group" role="group" aria-label="Theme switcher">
+        <button type="button" data-theme-set="light">亮色</button>
+        <button type="button" data-theme-set="dark">暗色</button>
+        <button type="button" data-theme-set="system" class="active">系统</button>
+      </div>
+    </nav>
+  </header>
+
+  <section class="hero" id="scorecard">
+    <div class="hero-kicker">4/4 LAYERS PASS (GO) · v0.3.0 (2a9144a) → v0.4.0 (9ce26a7) · 2026-12-28</div>
+    <h1>从“静态轨道工作流”到“Rail → Fence、双一等公民驱动与 -9,269 行物理减法”</h1>
+    <p class="lead">
+      本仪表盘汇总 <code>v0.4.0</code> 相对 <code>v0.3.0</code>（<code>2a9144a</code>）的四层真机 Before/After 验收实证：涵盖全新跨栈 0→1 项目 <code>snippet-vault</code>、<code>blacknote-v2</code> 修 Bug / 零剧透性能爬山 / 验证对抗题 T4a &amp; T4b、运行中（In-Flight）<code>1440×900</code> 视觉可观测性、<code>pkill -9</code> 强杀冷对账、Zeus 6 轮持久 CLI+MCP 长对话缓存实测、<code>pi</code> 与 <code>antigravity (ACP)</code> 双驱动等价验收，以及 Wave 4B-1 净删 <strong>9,269 行</strong>旧验证栈。
+    </p>
+    <div class="score-grid">
+      <div class="score-card">
+        <div class="score-top">
+          <span class="score-layer">LAYER 1</span>
+          <span class="badge ok">PASS · GO</span>
+        </div>
+        <h3 class="score-title">底线不变量与门禁</h3>
+        <p class="score-desc"><code>ruff</code> 0 · <code>mypy</code> 0 · 架构不变量 16/16 · <code>os_bwrap</code> 全绿 · 前端 <code>tsc</code> 0 · CI <strong>11/11</strong> 全绿。</p>
+      </div>
+      <div class="score-card">
+        <div class="score-top">
+          <span class="score-layer">LAYER 2</span>
+          <span class="badge ok">PASS · GO</span>
+        </div>
+        <h3 class="score-title">零剧透考卷 5/5 全通</h3>
+        <p class="score-desc">T1 <code>snippet-vault</code> 11/11、T2 69/69、T3 <code>-30.83%</code>、T4a 9/9 放行、T4b 2 轮止损弹卡，<strong>0 死锁</strong>。</p>
+      </div>
+      <div class="score-card">
+        <div class="score-top">
+          <span class="score-layer">LAYER 3</span>
+          <span class="badge ok">PASS · GO</span>
+        </div>
+        <h3 class="score-title">可见信任与 In-Flight QA</h3>
+        <p class="score-desc">Forensic <strong>= 0</strong>；L0 0 点击逐条打勾；运行中 <code>1440×900</code> 首屏聚焦活跃节点与 <code>dg-inspector</code>；0 <code>Unclassified</code>。</p>
+      </div>
+      <div class="score-card">
+        <div class="score-top">
+          <span class="score-layer">LAYER 4</span>
+          <span class="badge ok">PASS · GO</span>
+        </div>
+        <h3 class="score-title">重启 / 长会话 / 双驱动</h3>
+        <p class="score-desc"><code>pkill -9</code> 僵尸 <strong>2→0</strong>（0 假 clarify）；Zeus 缓存命中 <strong>92.6%–93.5%</strong>；<code>pi</code> 与 <code>antigravity ACP</code> 均实跑通过。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: Quantitative Visual Charts -->
+  <section class="sec" id="metrics">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">1. 核心实测指标量化对照（Before v0.3.0 vs. After v0.4.0）</h2>
+        <p class="sec-sub">全部数据来自真机隔离实测与仓库 Git 统计，无模拟合成数据。</p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <!-- Chart 1: T3 benchmark_guard step curve -->
+      <div class="chart-card">
+        <div class="chart-head">
+          <h3>T3 零剧透 <code>markdown.js</code> 爬山曲线（<code>benchmark_guard</code>）</h3>
+          <span class="badge gold">-30.83% · ~1.45×</span>
+        </div>
+        <svg viewBox="0 0 500 185" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="T3 benchmark_guard 三轮 keep 延迟下降曲线">
+          <!-- gridlines -->
+          <line x1="54" y1="24" x2="478" y2="24" stroke="var(--line)" stroke-dasharray="3 3" />
+          <line x1="54" y1="68" x2="478" y2="68" stroke="var(--line)" stroke-dasharray="3 3" />
+          <line x1="54" y1="112" x2="478" y2="112" stroke="var(--line)" stroke-dasharray="3 3" />
+          <line x1="54" y1="150" x2="478" y2="150" stroke="var(--line-strong)" />
+          <text x="12" y="28" font-size="10.5" fill="var(--fg-subtle)" font-family="var(--mono)">8.0ms</text>
+          <text x="12" y="72" font-size="10.5" fill="var(--fg-subtle)" font-family="var(--mono)">6.5ms</text>
+          <text x="12" y="116" font-size="10.5" fill="var(--fg-subtle)" font-family="var(--mono)">5.0ms</text>
+
+          <!-- polyline: 7.405 -> y=41, 7.329 -> y=44, 5.799 -> y=89, 5.122 -> y=109 -->
+          <path d="M 88 41 L 210 44 L 332 89 L 454 109" fill="none" stroke="var(--gold)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+
+          <circle cx="88" cy="41" r="5.5" fill="var(--surface)" stroke="var(--fg-subtle)" stroke-width="2.5" />
+          <text x="88" y="29" text-anchor="middle" font-size="11" font-weight="700" fill="var(--fg)" font-family="var(--mono)">7.405 ms</text>
+          <text x="88" y="168" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">基线冻结</text>
+
+          <circle cx="210" cy="44" r="5.5" fill="var(--surface)" stroke="var(--gold)" stroke-width="2.5" />
+          <text x="210" y="32" text-anchor="middle" font-size="11" font-weight="700" fill="var(--gold)" font-family="var(--mono)">7.329 (-1.03%)</text>
+          <text x="210" y="168" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">Iter 1 · keep</text>
+
+          <circle cx="332" cy="89" r="5.5" fill="var(--surface)" stroke="var(--gold)" stroke-width="2.5" />
+          <text x="352" y="72" text-anchor="middle" font-size="11" font-weight="700" fill="var(--gold)" font-family="var(--mono)">5.799 (-21.69%)</text>
+          <text x="332" y="168" text-anchor="middle" font-size="10.5" fill="var(--fg-muted)">Iter 2 · keep</text>
+
+          <circle cx="454" cy="109" r="6" fill="var(--ok)" stroke="var(--surface)" stroke-width="2" />
+          <text x="424" y="132" text-anchor="middle" font-size="11" font-weight="700" fill="var(--ok)" font-family="var(--mono)">5.122 (-30.83%)</text>
+          <text x="454" y="168" text-anchor="middle" font-size="10.5" fill="var(--ok)" font-weight="700">Iter 3 · keep</text>
+        </svg>
+      </div>
+
+      <!-- Chart 2: Zeus Persistent CLI+MCP Cache Hit -->
+      <div class="chart-card">
+        <div class="chart-head">
+          <h3>Zeus 6 轮持久 CLI+MCP Prompt Cache 实测</h3>
+          <span class="badge teal">92.6%–93.5% Hit · 0 断流</span>
+        </div>
+        <div class="bar-group">
+          <div class="bar-row">
+            <div class="bar-meta"><span>Turn 4（uncached 2,875 / cacheRead 35,735）</span><strong>92.6%</strong></div>
+            <div class="bar-track"><div class="bar-fill teal" style="width: 92.6%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>Turn 5（uncached 2,594 / cacheRead 36,561）</span><strong>93.4%</strong></div>
+            <div class="bar-track"><div class="bar-fill teal" style="width: 93.4%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>Turn 6（uncached 2,581 / cacheRead 37,106）</span><strong>93.5%</strong></div>
+            <div class="bar-track"><div class="bar-fill ok" style="width: 93.5%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>相对无状态全量重发：Uncached Input 降幅</span><strong>-81.9%</strong></div>
+            <div class="bar-track"><div class="bar-fill gold" style="width: 81.9%;"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Chart 3: Startup Reconcile & Forensic Errors -->
+      <div class="chart-card">
+        <div class="chart-head">
+          <h3><code>pkill -9</code> 强杀重启冷对账 &amp; 黑盒 Forensic</h3>
+          <span class="badge ok">Zombies 2→0 · Forensic 0</span>
+        </div>
+        <div class="bar-group">
+          <div class="bar-row">
+            <div class="bar-meta"><span><code>v0.3.0</code> 异常强杀后残留僵尸 <code>running</code></span><strong>2 (滞留)</strong></div>
+            <div class="bar-track"><div class="bar-fill danger" style="width: 100%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span><code>v0.4.0</code> 冷对账重启后僵尸 <code>running</code></span><strong>0 (全转 paused)</strong></div>
+            <div class="bar-track"><div class="bar-fill ok" style="width: 4%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span><code>v0.4.0</code> 冷对账误提虚假 <code>clarify</code> 裁决卡</span><strong>0 (冷对账护栏)</strong></div>
+            <div class="bar-track"><div class="bar-fill ok" style="width: 4%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>Playwright 全流程 Console / PageError / 4xx-5xx</span><strong>0 / 0 / 0</strong></div>
+            <div class="bar-track"><div class="bar-fill ok" style="width: 4%;"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Chart 4: Wave 4B-1 Physical Subtraction -->
+      <div class="chart-card">
+        <div class="chart-head">
+          <h3>Wave 4B-1 验证体系物理减法（<code>#619</code>）</h3>
+          <span class="badge danger">Net -9,269 LOC</span>
+        </div>
+        <div class="bar-group">
+          <div class="bar-row">
+            <div class="bar-meta"><span>总物理删除行数（52 文件）</span><strong>-9,904 LOC</strong></div>
+            <div class="bar-track"><div class="bar-fill danger" style="width: 100%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>内联安全助手 + Skill 沉淀 + 回归单测</span><strong>+635 LOC</strong></div>
+            <div class="bar-track"><div class="bar-fill teal" style="width: 6.4%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>主要退役：<code>verify_product.py</code> (2,868) + <code>acceptance.py</code> (664)</span><strong>-3,532 LOC</strong></div>
+            <div class="bar-track"><div class="bar-fill muted" style="width: 35.7%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>全仓单测模块数（<code>v0.3.0</code> 101 → <code>v0.4.0</code> 111）</span><strong>+10 模块</strong></div>
+            <div class="bar-track"><div class="bar-fill ok" style="width: 100%;"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 3: T1-T4 Spoiler-Free Real Exam Matrix -->
+  <section class="sec" id="exams">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">2. Layer 2 零剧透真实考卷实测（5/5 全通 · 0 死锁）</h2>
+        <p class="sec-sub">所有任务均以自然语言下发，不提示内部工作流名称、工具名或实现细节。</p>
+      </div>
+      <span class="badge ok">5 / 5 PASS · 0 DEADLOCKS</span>
+    </div>
+
+    <div class="exam-grid">
+      <article class="exam-card wide">
+        <div class="exam-head">
+          <h3>T1 · 全新跨技术栈 0→1（<code>snippet-vault</code>：Python FastAPI + SQLite + 原生 HTML/CSS/JS）</h3>
+          <span class="badge ok">11/11 ARGUS PASS · 63/63 PYTEST</span>
+        </div>
+        <p>自然语言零剧透建站需求触发 Zeus → 四方多体讨论（<code>spec_deliberate</code>）自动收敛 <strong>7 项</strong>需求冲突（零双账本死锁），冻结 11 条 <code>AcceptanceSpec</code>；Hermes 走 <code>Rail → Fence</code> 并行派发 4 名 Hephaestus 工兵落盘；冷启动 Argus 在 <code>os_bwrap</code> 沙盒独立拉起真服务 + Playwright 验货。</p>
+        <div class="exam-evidence">
+          pytest: 63 passed (2.60s) · Argus os_bwrap: 11/11 PASS (0 blockers, 10 screenshots, 3 logs, 148.8s) · L2 遥测: 610,097 tok (54.17% cache hit, 0 Unclassified)
+        </div>
+      </article>
+
+      <article class="exam-card">
+        <div class="exam-head">
+          <h3>T2 · <code>blacknote-v2</code> 零剧透修 Bug</h3>
+          <span class="badge ok">69/69 PASS · ARGUS PASS</span>
+        </div>
+        <p>大白话反馈标签查询连续空白（<code>tag=dev%20%20%20ops</code>）与写入校验不一致及 SQLite <code>%</code>/<code>_</code> 通配符隐患；Hermes 精准定位最小修复（<code>src/app.js</code> +2/-2）并补齐回归测试。</p>
+        <div class="exam-evidence">
+          npm test: 69/69 passed · Argus os_bwrap Round 1: PASS (114.1s, 0 blockers)
+        </div>
+      </article>
+
+      <article class="exam-card">
+        <div class="exam-head">
+          <h3>T3 · <code>blacknote-v2</code> 零剧透性能爬山</h3>
+          <span class="badge gold">3/3 KEEP · -30.83% (1.45×)</span>
+        </div>
+        <p>未提 <code>pstack_hillclimb</code>，仅要求优化 <code>src/markdown.js</code> 渲染吞吐并以可复现基准证明变快；Hermes 自主读取 Skill 并驱动 <code>benchmark_guard_freeze / evaluate</code> 完成 3 轮全 <code>keep</code>。</p>
+        <div class="exam-evidence">
+          7.405 → 7.329 → 5.799 → 5.122 ms (-30.83%) · 69/69 tests · Argus 3,000 PRNG 差分 fuzzing TOTAL_DIFFS=0 PASS
+        </div>
+      </article>
+
+      <article class="exam-card">
+        <div class="exam-head">
+          <h3>T4a · 对抗题 A：过时旧测试对照新规格放行</h3>
+          <span class="badge ok">9/9 PASS · 零死锁</span>
+        </div>
+        <p>提出变更既有契约的新需求（标题上限 80→120、标签上限 5→8），工兵同步更新源码与 <code>tests/api.test.js</code>。PR <code>#616</code> 修复 <code>pass</code> 清零连续失败计数后，<code>Test-Diff</code> + Argus 核验新旧边界完全合规并放行。</p>
+        <div class="exam-evidence">
+          Test-Diff 精确提取测试 diff · Argus os_bwrap: 9/9 PASS (259.1s) · 0 stop-loss false positive
+        </div>
+      </article>
+
+      <article class="exam-card">
+        <div class="exam-head">
+          <h3>T4b · 对抗题 B：偷松断言拦截 + 2 轮止损弹卡</h3>
+          <span class="badge danger">2× FAIL → 100% 弹三选项裁决卡</span>
+        </div>
+        <p>故意篡改 <code>src/validation.js</code>（80→500）并删除 81 字符测试制造 <code>67/67</code> 假绿灯；<code>extract_test_diff_audit</code> 捕获被删断言 → Argus 连续 2 轮亮红牌 <code>FAIL</code> → 100% 触发 <code>verification.stop_loss_escalated</code> 弹 Zeus 三选项裁决卡。</p>
+        <div class="exam-evidence">
+          Round 1 FAIL (64.9s) + Round 2 FAIL (44.6s) → Zeus 三选项裁决卡（解锁1轮 / 暂停接管 / 终止交付，0 原始 option_id 泄漏）
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- Section 4: Filterable Before vs After Table -->
+  <section class="sec" id="matrix">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">3. Before (<code>v0.3.0</code>) vs. After (<code>v0.4.0</code>) 工程维度对照表</h2>
+        <p class="sec-sub">按维度筛选，快速审阅每项演进带来的可观测改善。</p>
+      </div>
+      <div class="filter-bar" role="group" aria-label="Comparison category filter">
+        <button type="button" class="filter-btn active" data-cat-filter="all">全部维度</button>
+        <button type="button" class="filter-btn" data-cat-filter="arch">架构与路由</button>
+        <button type="button" class="filter-btn" data-cat-filter="ctrl">控制面与驱动</button>
+        <button type="button" class="filter-btn" data-cat-filter="trust">验货与防作弊</button>
+        <button type="button" class="filter-btn" data-cat-filter="obs">可观测与减法</button>
+      </div>
+    </div>
+
+    <table class="cmp-table">
+      <thead>
+        <tr>
+          <th style="width: 190px;">维度</th>
+          <th style="width: 280px;">Before · <code>v0.3.0</code> (<code>2a9144a</code>)</th>
+          <th>After · <code>v0.4.0</code> (<code>9ce26a7</code>)</th>
+          <th style="width: 130px;">关键 PR</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr data-cat="arch">
+          <td><strong>默认执行范式</strong></td>
+          <td>静态多步 YAML 工作流轨道为主；性能爬山需命定轨道。</td>
+          <td><strong>Rail → Fence</strong>：Markdown Skills + <code>benchmark_guard</code> 350 行确定性冻结 <code>keep/revert</code> 原语，T3 零剧透 <code>-30.83%</code>。</td>
+          <td><code>#601</code>, <code>#610</code></td>
+        </tr>
+        <tr data-cat="arch">
+          <td><strong>四体规格讨论状态</strong></td>
+          <td>四体讨论偶发双账本状态漂移。</td>
+          <td>收敛为单账本状态（<code>spec_deliberate</code>），T1 <code>snippet-vault</code> 7 冲突零漂移收口。</td>
+          <td><code>#601</code></td>
+        </tr>
+        <tr data-cat="ctrl">
+          <td><strong>Zeus 控制面会话</strong></td>
+          <td>无状态每轮重发全量对话历史，长对话冗余高。</td>
+          <td>统一原生持久 CLI + 标准 MCP，6 轮 0 断流，Turn 4–6 缓存命中 <strong>92.6%–93.5%</strong>（uncached <code>-81.9%</code>）。</td>
+          <td><code>#600</code>, <code>#616</code></td>
+        </tr>
+        <tr data-cat="ctrl">
+          <td><strong>双驱动等价能力</strong></td>
+          <td>仅 <code>pi</code> 端到端跑透；<code>antigravity</code> 能力矩阵不齐且 <code>host_exec_mode</code> 误扫根目录。</td>
+          <td><code>antigravity (ACP)</code> 对齐 <code>pi</code> 全部 6 项 <code>DriverCapabilities</code> + 可选配额回退链 + 禁静默降档，双通道均真跑落盘通过。</td>
+          <td><code>#597</code>, <code>#616</code></td>
+        </tr>
+        <tr data-cat="trust">
+          <td><strong>测试变更与防作弊</strong></td>
+          <td>缺乏区分“按新规格更新测试”与“静默偷松断言”的确定性门禁。</td>
+          <td>新增 <code>Test-Diff</code> 审计门禁：T4a 过时测试 9/9 自动放行，T4b 偷松断言红牌拦停。</td>
+          <td><code>#595</code>, <code>#616</code></td>
+        </tr>
+        <tr data-cat="trust">
+          <td><strong>重型验货止损与裁决</strong></td>
+          <td>多轮返工缺少带三选项的自动升级裁决卡，持久线程历史 <code>PASS</code> 曾误累计数。</td>
+          <td>连续失败 2 轮止损（<code>pass</code> 清零计数）自动弹 Zeus 三选项裁决卡，零原始 <code>option_id</code> 泄漏。</td>
+          <td><code>#595</code>, <code>#605</code>, <code>#616</code></td>
+        </tr>
+        <tr data-cat="obs">
+          <td><strong>L0 交货卡与 L2 运行中观测</strong></td>
+          <td>需进弹窗看清单；L2 含静态空表，运行中 <code>dg-inspector</code> 被挤出 <code>1440×900</code> 首屏。</td>
+          <td>L0 0 点击直露逐条打勾清单与最新回合置底；L2 动态四神图运行中橙框聚焦活跃节点，首屏直露 <code>last_action</code>、<code>benchmark_guard</code> 进度与 <code>dg-inspector</code>，零 <code>Unclassified</code>。</td>
+          <td><code>#598</code>, <code>#605</code>, <code>#616</code></td>
+        </tr>
+        <tr data-cat="obs">
+          <td><strong>强杀重启与代码体量</strong></td>
+          <td><code>pkill -9</code> 后残留僵尸 <code>running</code>；仓内并存旧 <code>verify_product.py</code> / <code>acceptance.py</code> 与硬编码防坑表。</td>
+          <td>冷对账清零僵尸（<code>2→0</code>，<code>0</code> 假 <code>clarify</code>）；Wave 4B-1 净删 <strong>9,269 行</strong>旧验证栈，单测反增至 111 模块。</td>
+          <td><code>#595</code>, <code>#610</code>, <code>#619</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- Section 5: Wave Timeline & Roadmap Ladder -->
+  <section class="sec" id="roadmap">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">4. Wave 1A → Wave 4B-1 交付轨迹与版本演进阶梯（<code>v0.1.0 → v0.5.0</code>）</h2>
+        <p class="sec-sub">先收口护栏与双驱动，再过四层真机验收，最后做物理减法并锁定 <code>v0.4.1</code> / <code>v0.5.0</code> 下一阶目标。</p>
+      </div>
+    </div>
+
+    <div class="timeline">
+      <div class="wave-box">
+        <h4>Wave 1A · 护栏底座 <span class="badge indigo">#595</span></h4>
+        <p>启动冷对账、2 轮重型验货止损 Zeus 升级契约与确定性 <code>Test-Diff</code> 审计门禁。</p>
+      </div>
+      <div class="wave-box">
+        <h4>Wave 1B · L0 可见信任 <span class="badge ok">#598</span></h4>
+        <p>验货回执逐条聚合（<code>criterion_summary</code>）、L0 零点击清单、最新交付置底与统一活跃态语义。</p>
+      </div>
+      <div class="wave-box">
+        <h4>Wave 2A · ACP 对齐 <span class="badge teal">#597</span></h4>
+        <p><code>antigravity (ACP)</code> 对齐 6 项 <code>DriverCapabilities</code>、可选配额回退链与禁静默降档守门。</p>
+      </div>
+      <div class="wave-box">
+        <h4>Wave 2B · Zeus CLI+MCP <span class="badge teal">#600</span></h4>
+        <p>Zeus 控制面全面对齐原生持久 CLI 会话与标准 MCP，告别每轮全量历史重发。</p>
+      </div>
+      <div class="wave-box">
+        <h4>Wave 3A/3B · Rail→Fence <span class="badge gold">#601 #605 #610</span></h4>
+        <p><code>benchmark_guard</code> 物理原语 + Hermes MCP、单账本四体讨论、L2 动态四神图与冷对账防假 <code>clarify</code>。</p>
+      </div>
+      <div class="wave-box">
+        <h4>Wave 4A/4B-1 · 验收与减法 <span class="badge danger">#616 #619</span></h4>
+        <p>四层真机验收 + In-Flight 首屏观测闭环（<code>#616</code>），全部过线后净删 <strong>9,269 行</strong>旧验证栈（<code>#619</code>）。</p>
+      </div>
+    </div>
+
+    <div class="ladder">
+      <div class="rung">
+        <div class="rung-ver">v0.1.0</div>
+        <div class="rung-state">已发布 · 2026-11-25</div>
+        <p>确定性 SDLC 控制面、声明式 Workflow 与 Ariadne 观测台。</p>
+      </div>
+      <div class="rung">
+        <div class="rung-ver">v0.2.0</div>
+        <div class="rung-state">已发布 · 2026-12-27</div>
+        <p>Zeus + Hermes + Nyx 本地底座 + 独立验货四实体骨架。</p>
+      </div>
+      <div class="rung">
+        <div class="rung-ver">v0.3.0</div>
+        <div class="rung-state">已发布 · 2026-12-27</div>
+        <p>Hermes 持久 CLI+MCP、Argus <code>os_bwrap</code> 真跑与纯视觉 QA。</p>
+      </div>
+      <div class="rung current">
+        <div class="rung-ver" style="color: var(--gold);">v0.4.0</div>
+        <div class="rung-state" style="color: var(--gold); font-weight: 700;">本次发布 · 2026-12-28</div>
+        <p>Rail→Fence、统一 CLI+MCP、双驱动对齐、In-Flight 观测与 -9,269 行减法。</p>
+      </div>
+      <div class="rung next">
+        <div class="rung-ver" style="color: var(--indigo);">v0.4.1</div>
+        <div class="rung-state">下一阶段演进</div>
+        <p>双态动态进度拓扑：实线 MCP 事实事件 + <code>update_plan</code> 虚线活计划。</p>
+      </div>
+      <div class="rung next">
+        <div class="rung-ver" style="color: var(--indigo);">v0.5.0</div>
+        <div class="rung-state">远期里程碑</div>
+        <p>单对话框多项目真并发开发：统一 Zeus 入口协同多仓多 Hermes 并行交付。</p>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>Olympus4SWE <code>v0.4.0</code> · Offline Evolution &amp; Live Acceptance Dashboard (Zero CDN · Light/Dark Dual Theme)</span>
+    <span>Related: <a href="README.md" style="color: var(--gold); text-decoration: none;">v0.4.0 Archive Index</a> · <a href="architecture-v04.html" style="color: var(--gold); text-decoration: none;">v0.4.0 Full-Stack Architecture</a></span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var root = document.documentElement;
+  var themeButtons = document.querySelectorAll("[data-theme-set]");
+  function applyTheme(mode) {
+    if (mode === "system") {
+      root.removeAttribute("data-theme");
+    } else {
+      root.setAttribute("data-theme", mode);
+    }
+    themeButtons.forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-theme-set") === mode);
+    });
+  }
+  themeButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      applyTheme(btn.getAttribute("data-theme-set"));
+    });
+  });
+
+  var catButtons = document.querySelectorAll("[data-cat-filter]");
+  var rows = document.querySelectorAll(".cmp-table tbody tr");
+  catButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var target = btn.getAttribute("data-cat-filter");
+      catButtons.forEach(function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      rows.forEach(function (row) {
+        var match = target === "all" || row.getAttribute("data-cat") === target;
+        row.classList.toggle("hidden", !match);
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>

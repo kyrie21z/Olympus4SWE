@@ -4,6 +4,45 @@ All notable changes to Olympus4SWE are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+Rail-to-Fence architectural convergence milestone (**"Rail to Fence, Unified CLI+MCP Control Plane & Visible Trust"**), covering 14 verified first-parent merges on `main` from `v0.3.0` (`2a9144a`) to `9ce26a7`, culminating in a 4-layer live Go/No-Go acceptance pass and a `-9,269` net LOC physical subtraction of legacy verification stacks.
+
+### Added
+
+- **Rail → Fence convergence and `benchmark_guard` physical primitive (`#601`, `#610`).** Replaced rigid multi-step YAML workflow rails as the default path with Markdown Skills (`pstack/hillclimb`, `pstack/verify`, etc.) paired with a ~350-line pure deterministic `benchmark_guard` frozen-baseline `keep`/`revert` primitive wired into Hermes MCP (`benchmark_guard_freeze`, `benchmark_guard_evaluate`). Preserved four-agent deliberation (`spec_deliberate`) while converging onto a single-ledger state model to eliminate dual-ledger drift.
+- **Unified native persistent CLI + MCP control plane and first-class `antigravity (ACP)` dual-driver parity (`#597`, `#600`, `#616`).** Aligned Zeus control plane with `#558` native persistent external CLI sessions and standard MCP, and brought `antigravity (ACP)` to full parity across all 6 `DriverCapabilities` alongside `pi`, complete with an optional quota fallback chain and strict `No Silent Thinking-Level Downgrade` enforcement.
+- **Visible trust, 2-round stop-loss escalation, and `Test-Diff` anti-cheating audit gate (`#595`, `#598`, `#605`, `#616`).** Surfaced zero-click L0 item-by-item verification checklists (`criterion_summary`) with latest delivery chapter promotion to the bottom of the feed, enforced a 2-round heavy independent verification stop-loss that automatically raises a 3-option Zeus ruling card (`verification_stop_loss`), and added a deterministic `Test-Diff` audit gate (`extract_test_diff_audit`) that allows legitimate spec-driven test updates while flagging silent assertion weakening for cold-start Argus review.
+- **L2 Dynamic Execution Graph and In-Flight visual observability (`#605`, `#616`).** Replaced static empty workflow tables with an event-grown `Zeus → Hermes → Hephaestus → Argus` execution topology and dynamic role telemetry (`0 Unclassified`), automatically focusing the active orange-bordered running node, surfacing live `worker.last_action`, `benchmark_guard` progress strip, and `dg-inspector` above the fold at `1440×900`, and suppressing stale `PASS` badges during active rework waves.
+- **Startup cold reconciliation (`#595`, `#610`).** Added deterministic server-startup zombie reconciliation (`reconcile_zombie_runs`) with a cold-reconcile clarify guard so abrupt `SIGKILL` restarts cleanly transition orphaned `running` orchestrations to `paused` without emitting bogus `clarify` ruling cards.
+- **Offline `v0.4.0` release visual archive.** Added self-contained, zero-CDN, light/dark-themed architecture and `v0.3.0 → v0.4.0` live-acceptance evolution pages under [`docs/releases/v0.4.0/`](docs/releases/v0.4.0/README.md).
+
+### Changed
+
+- **Package, runtime, and OpenAPI version metadata.** Updated `pyproject.toml`, `uv.lock`, `olympus.__version__`, `/healthz`, and FastAPI OpenAPI (`src/olympus/web/openapi.json`, `web/src/api/schema.d.ts`, and synced `src/olympus/web/static/*`) from `0.3.0` to `0.4.0`.
+- **Verification and evaluation coverage (`#603`, `#606`, `#609`, `#613`).** Expanded real-project evaluation coverage for SQLite backup/restore delivery verification, lost-response retry idempotency, stale draft conflict handling, and dual-viewport desktop/mobile business verification; grew unit test modules from `101` to `111`.
+
+### Fixed
+
+- **Wave 4A live integration and In-Flight observability defects (`#616`).** Guarded `antigravity` ACP/headless `host_exec_mode=True` turns against scanning host `/` during `snapshot_sandbox_state` / `run_diff_gate`, persisted `RunStatus.COMPLETED` with terminal backing-run rotation in `HermesService`, scoped 2-round stop-loss counting to consecutive failures (`_thread_failed_verification_rounds`) that reset on `pass`, filtered empty `created` orchestrator shells from active run counts, and anchored In-Flight focus and `benchmark_guard` projection resets across waves.
+
+### Removed
+
+- **Physical subtraction of legacy parallel verification stacks (`#619`, net `-9,269` LOC: `+635 / -9,904` across 52 files).** Following the 4-layer live Go/No-Go acceptance pass, retired the duplicate `src/olympus/stages/verify_product.py` (2,868 lines), `src/olympus/web/acceptance.py` (664 lines), `BrowserJourney` YAML/JSON DSL, legacy `/api/runs/{run_id}/product-artifact/{kind}`, `BrowserEvidence.tsx` / `BrowserTemplates.tsx`, the ~470-line hardcoded `PILOT_CHECKLIST_CATALOG` pitfall dictionary (distilled into `src/olympus/skills/pstack/verify.md`), and heavy `HoldoutVault` mutation/approval ceremony while preserving out-of-repo `specs/`, `receipts/`, `artifacts/`, and the minimal `LaunchCard` contract.
+
+### Verified
+
+- **4-layer live Go/No-Go acceptance matrix (`v0.3.0 @ 2a9144a` vs. `v0.4.0 @ eb259b0` / `9ce26a7`).**
+  - **Layer 1 (Invariants & CI):** `ruff` 0, `mypy` 0, `test_architecture_invariants.py` `16/16`, `os_bwrap` isolation green, `tsc --noEmit` 0 errors, GitHub Actions CI `11/11` green.
+  - **Layer 2 (5/5 spoiler-free real exams, `0` deadlocks):**
+    - `T1` cross-stack 0→1 (`snippet-vault`, FastAPI + SQLite + vanilla JS): four-agent deliberation converged `7` conflicts (`0` dual-ledger drift), `63/63` pytest passed, cold-start Argus `os_bwrap` `11/11 PASS` (`10` screenshots, `3` redacted logs), L2 telemetry `610,097 tok` (`54.17%` cache hit, `0 Unclassified`).
+    - `T2` (`blacknote-v2` bugfix): `69/69` tests + Argus `os_bwrap` `PASS`.
+    - `T3` (`blacknote-v2` spoiler-free `markdown.js` optimization): Hermes autonomously drove `benchmark_guard` through 3 `keep` iterations (`7.405 ms → 5.122 ms`, `-30.83%` / `~1.45×` speedup) + Argus 3,000-case PRNG differential fuzzing (`TOTAL_DIFFS=0`) `PASS`.
+    - `T4a` (spec-driven test update): `Test-Diff` + Argus `9/9 PASS` with zero stop-loss deadlocks.
+    - `T4b` (silent test weakening trap): `extract_test_diff_audit` + Argus 2-round `FAIL` triggered `verification.stop_loss_escalated` (`100%`) with Zeus 3-option ruling card and zero raw `option_id` leakage.
+  - **Layer 3 (Visible Trust & In-Flight QA):** `0` forensic errors (`console.error` / `pageerror` / unexpected `4xx/5xx`), L0 zero-click 11/11 checklist, 1-click L1 modal, and `1440×900` above-the-fold In-Flight focus + `dg-inspector` + `benchmark_guard` progress strip.
+  - **Layer 4 (Cold Reconcile, Zeus Persistent Session & Dual-Driver Parity):** `pkill -9` restart cleared zombie `running` runs (`2 → 0`) with `0` bogus `clarify` cards; Zeus 6-turn persistent CLI + MCP session ran with `0` drops, `92.6%–93.5%` Turn 4–6 prompt cache hit rate, and `-81.9%` uncached input reduction; both `pi` and `antigravity (ACP)` completed end-to-end dual-turn MCP + Hermes code delivery with `thinking_level=high` preserved.
+
 ## [0.3.0] - 2026-12-27
 
 End-to-end live-verified milestone (**"End-to-End Trust & Native CLI Control Plane"**), covering 30 verified first-parent merges on `main` from `v0.2.0` (`16cac1f`) to `3de7685`.

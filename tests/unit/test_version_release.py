@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def test_package_version_matches_pyproject_and_changelog() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project_version = pyproject["project"]["version"]
-    assert project_version == "0.3.0"
+    assert project_version == "0.4.0"
     assert olympus.__version__ == project_version
 
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -49,6 +49,10 @@ def test_release_archives_are_present_and_offline_self_contained() -> None:
         (
             REPO_ROOT / "docs" / "releases" / "v0.3.0",
             ["architecture-v03.html", "v02-to-v03-evolution.html"],
+        ),
+        (
+            REPO_ROOT / "docs" / "releases" / "v0.4.0",
+            ["architecture-v04.html", "v03-to-v04-evolution.html"],
         ),
     ]
 

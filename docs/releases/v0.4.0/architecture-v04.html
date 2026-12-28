@@ -1,0 +1,973 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Olympus4SWE v0.4.0 全景架构 — Rail → Fence、统一 CLI+MCP 与可见信任</title>
+<style>
+  :root {
+    --bg: #f8f7f4;
+    --surface: #ffffff;
+    --surface-2: #f2f0ea;
+    --surface-3: #e8e4da;
+    --fg: #14181f;
+    --fg-muted: #4b5563;
+    --fg-subtle: #6b7280;
+    --line: #e2ddd3;
+    --line-strong: #cfc8ba;
+    --gold: #a16207;
+    --gold-bg: rgba(161, 98, 7, 0.10);
+    --gold-border: rgba(161, 98, 7, 0.30);
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.09);
+    --teal-border: rgba(15, 118, 110, 0.28);
+    --indigo: #4338ca;
+    --indigo-bg: rgba(67, 56, 202, 0.09);
+    --indigo-border: rgba(67, 56, 202, 0.28);
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.28);
+    --warn: #c2410c;
+    --warn-bg: rgba(194, 65, 12, 0.10);
+    --warn-border: rgba(194, 65, 12, 0.32);
+    --danger: #b91c1c;
+    --danger-bg: rgba(185, 28, 28, 0.09);
+    --danger-border: rgba(185, 28, 28, 0.28);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 1px 2px rgba(20, 24, 31, 0.05), 0 10px 26px rgba(20, 24, 31, 0.05);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --surface-3: #20293c;
+      --fg: #edf0f5;
+      --fg-muted: #9aa5b8;
+      --fg-subtle: #78849a;
+      --line: #253045;
+      --line-strong: #364561;
+      --gold: #eab308;
+      --gold-bg: rgba(234, 179, 8, 0.12);
+      --gold-border: rgba(234, 179, 8, 0.34);
+      --teal: #2dd4bf;
+      --teal-bg: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.34);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --indigo-border: rgba(129, 140, 248, 0.34);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.34);
+      --warn: #fb923c;
+      --warn-bg: rgba(251, 146, 60, 0.14);
+      --warn-border: rgba(251, 146, 60, 0.38);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.13);
+      --danger-border: rgba(248, 113, 113, 0.34);
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --surface-3: #20293c;
+    --fg: #edf0f5;
+    --fg-muted: #9aa5b8;
+    --fg-subtle: #78849a;
+    --line: #253045;
+    --line-strong: #364561;
+    --gold: #eab308;
+    --gold-bg: rgba(234, 179, 8, 0.12);
+    --gold-border: rgba(234, 179, 8, 0.34);
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: rgba(45, 212, 191, 0.34);
+    --indigo: #818cf8;
+    --indigo-bg: rgba(129, 140, 248, 0.12);
+    --indigo-border: rgba(129, 140, 248, 0.34);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --ok-border: rgba(52, 211, 153, 0.34);
+    --warn: #fb923c;
+    --warn-bg: rgba(251, 146, 60, 0.14);
+    --warn-border: rgba(251, 146, 60, 0.38);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.13);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  .page {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 28px 24px 64px;
+  }
+
+  /* Top bar */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--line);
+    margin-bottom: 24px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand-mark {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--gold-bg);
+    border: 1px solid var(--gold-border);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--gold);
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 800;
+  }
+  .nav-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .nav-links a, .theme-btn {
+    text-decoration: none;
+    color: var(--fg-muted);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    font-family: inherit;
+  }
+  .nav-links a:hover, .theme-btn:hover {
+    color: var(--fg);
+    border-color: var(--line-strong);
+    background: var(--surface-2);
+  }
+  .nav-links a.primary {
+    color: var(--gold);
+    background: var(--gold-bg);
+    border-color: var(--gold-border);
+  }
+  .theme-group {
+    display: inline-flex;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .theme-group button {
+    border: none;
+    background: transparent;
+    color: var(--fg-muted);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.15s ease;
+  }
+  .theme-group button.active {
+    background: var(--surface);
+    color: var(--fg);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    font-weight: 600;
+  }
+
+  /* Hero */
+  .hero {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 28px 30px;
+    box-shadow: var(--shadow);
+    margin-bottom: 24px;
+  }
+  .hero-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--gold);
+    background: var(--gold-bg);
+    border: 1px solid var(--gold-border);
+    border-radius: 999px;
+    padding: 3px 11px;
+    margin-bottom: 12px;
+    font-family: var(--mono);
+  }
+  .hero h1 {
+    margin: 0 0 10px;
+    font-size: 27px;
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+  }
+  .hero p.lead {
+    margin: 0 0 18px;
+    color: var(--fg-muted);
+    max-width: 920px;
+    font-size: 14.5px;
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 13px 15px;
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    font-family: var(--mono);
+    color: var(--fg);
+  }
+  .kpi-val.gold { color: var(--gold); }
+  .kpi-val.teal { color: var(--teal); }
+  .kpi-val.ok { color: var(--ok); }
+  .kpi-val.indigo { color: var(--indigo); }
+  .kpi-label {
+    font-size: 12px;
+    color: var(--fg-muted);
+    margin-top: 3px;
+  }
+
+  /* Section */
+  .sec {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 24px 26px;
+    box-shadow: var(--shadow);
+    margin-bottom: 22px;
+  }
+  .sec-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .sec-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .sec-sub {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+
+  /* Filter tabs */
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .filter-btn {
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--fg-muted);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.15s ease;
+  }
+  .filter-btn:hover { color: var(--fg); border-color: var(--line-strong); }
+  .filter-btn.active {
+    background: var(--gold-bg);
+    color: var(--gold);
+    border-color: var(--gold-border);
+    font-weight: 600;
+  }
+
+  /* SVG frame */
+  .svg-frame {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 12px;
+    overflow: hidden;
+  }
+  .svg-frame svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .arch-layer {
+    transition: opacity 0.2s ease;
+  }
+  .arch-layer.dimmed {
+    opacity: 0.18;
+  }
+
+  /* Grids & Cards */
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .card {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 16px 17px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .card h3 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+  }
+  .card p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .badge.gold { color: var(--gold); background: var(--gold-bg); border: 1px solid var(--gold-border); }
+  .badge.teal { color: var(--teal); background: var(--teal-bg); border: 1px solid var(--teal-border); }
+  .badge.ok { color: var(--ok); background: var(--ok-bg); border: 1px solid var(--ok-border); }
+  .badge.indigo { color: var(--indigo); background: var(--indigo-bg); border: 1px solid var(--indigo-border); }
+  .badge.warn { color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn-border); }
+  .badge.danger { color: var(--danger); background: var(--danger-bg); border: 1px solid var(--danger-border); }
+
+  code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: var(--surface-3);
+    padding: 1px 5px;
+    border-radius: 5px;
+    color: var(--fg);
+  }
+
+  .metric-line {
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px dashed var(--line-strong);
+    font-size: 12px;
+    color: var(--fg);
+    font-family: var(--mono);
+  }
+
+  /* Subtraction comparison */
+  .sub-list {
+    list-style: none;
+    margin: 10px 0 0;
+    padding: 0;
+    display: grid;
+    gap: 7px;
+  }
+  .sub-list li {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--fg-muted);
+  }
+  .sub-dot {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 800;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+  .sub-dot.rem { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }
+  .sub-dot.keep { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-border); }
+
+  /* Invariants table */
+  .inv-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .inv-table th, .inv-table td {
+    text-align: left;
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  .inv-table th {
+    font-size: 12px;
+    color: var(--fg-subtle);
+    font-weight: 600;
+    background: var(--surface-2);
+  }
+  .inv-table tr:last-child td { border-bottom: none; }
+
+  .footer {
+    margin-top: 28px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--fg-subtle);
+  }
+
+  @media (max-width: 960px) {
+    .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 680px) {
+    .kpi-row, .grid-3, .grid-2 { grid-template-columns: 1fr; }
+    .page { padding: 18px 14px 48px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">O4</span>
+      <span>Olympus4SWE · <code>v0.4.0</code> Architecture Archive</span>
+    </div>
+    <nav class="nav-links" aria-label="Archive navigation">
+      <a href="#panorama">全景架构</a>
+      <a href="#pillars">六大主线</a>
+      <a href="#flows">关键数据流</a>
+      <a href="#subtraction">物理减法</a>
+      <a href="#invariants">诸神殿与不变量</a>
+      <a class="primary" href="v03-to-v04-evolution.html">v0.3.0 → v0.4.0 演进对照 →</a>
+      <div class="theme-group" role="group" aria-label="Theme switcher">
+        <button type="button" data-theme-set="light">亮色</button>
+        <button type="button" data-theme-set="dark">暗色</button>
+        <button type="button" data-theme-set="system" class="active">系统</button>
+      </div>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <div class="hero-kicker">RELEASE v0.4.0 · 2026-12-28 · 14 FIRST-PARENT MERGES · OFFLINE SELF-CONTAINED</div>
+    <h1>Olympus4SWE v0.4.0 全景架构：Rail → Fence、统一 CLI+MCP 控制面与可见信任</h1>
+    <p class="lead">
+      <strong>核心转变：</strong>用 <strong>Markdown Skills（软认知引导）+ 确定性物理护栏（<code>worktree</code>/<code>DiffGate</code>、<code>benchmark_guard</code>、<code>Test-Diff</code> 审计、<code>os_bwrap</code> 冷启动 Argus 与 2 轮止损）</strong>替代静态串联轨道作为默认路径；将 <strong>Zeus</strong> 与 <strong>Hermes</strong> 全部统一到原生外部 CLI 持久会话 + 标准 MCP；将 <strong><code>antigravity (ACP)</code></strong> 升级为与 <code>pi</code> 全维度对齐的一等公民；在四层真机考卷全绿后净删 <strong>9,269 行</strong>旧平行验证栈。
+    </p>
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="kpi-val gold">-30.83%</div>
+        <div class="kpi-label">T3 零剧透 <code>benchmark_guard</code>（7.405 → 5.122 ms / 1.45×）</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val teal">92.6%–93.5%</div>
+        <div class="kpi-label">Zeus 持久 CLI+MCP 缓存命中（uncached -81.9%，0 断流）</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val indigo">6 / 6 Parity</div>
+        <div class="kpi-label"><code>pi</code> 与 <code>antigravity (ACP)</code> 能力对齐 + 零静默降档</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val ok">-9,269 LOC</div>
+        <div class="kpi-label">Wave 4B-1 物理减法（+635 / -9,904，52 文件）</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 1: 5-Layer Panorama SVG -->
+  <section class="sec" id="panorama">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">1. v0.4.0 五层解耦全景架构（Rail → Fence 收敛态）</h2>
+        <p class="sec-sub">点击右侧筛选标签高亮对应架构层级，清晰区分「确定性控制面」与「概率性外部 Agent 平面」。</p>
+      </div>
+      <div class="filter-bar" role="group" aria-label="Architecture layer filter">
+        <button type="button" class="filter-btn active" data-layer-filter="all">全部层级</button>
+        <button type="button" class="filter-btn" data-layer-filter="l1">L0/L1/L2 可见信任</button>
+        <button type="button" class="filter-btn" data-layer-filter="l2">统一 CLI+MCP 控制面</button>
+        <button type="button" class="filter-btn" data-layer-filter="l3">Rail→Fence 物理护栏</button>
+        <button type="button" class="filter-btn" data-layer-filter="l4">双一等公民驱动</button>
+        <button type="button" class="filter-btn" data-layer-filter="l5">精简本地底座</button>
+      </div>
+    </div>
+
+    <div class="svg-frame">
+      <svg viewBox="0 0 1120 695" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Olympus4SWE v0.4.0 五层解耦架构全景图">
+        <defs>
+          <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--fg-subtle)" />
+          </marker>
+          <marker id="arrow-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--gold)" />
+          </marker>
+          <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--teal)" />
+          </marker>
+        </defs>
+
+        <!-- Layer 1: Progressive Trust Workbench -->
+        <g class="arch-layer" data-layer="l1">
+          <rect x="16" y="14" width="1088" height="114" rx="12" fill="var(--surface)" stroke="var(--gold-border)" stroke-width="1.5" />
+          <rect x="28" y="25" width="168" height="22" rx="6" fill="var(--gold-bg)" />
+          <text x="38" y="40" font-size="11.5" font-weight="700" fill="var(--gold)" font-family="var(--mono)">LAYER 1 · VISIBLE TRUST UI</text>
+          <text x="208" y="40" font-size="12" fill="var(--fg-muted)">渐进式白盒工作台（Web React 19 + TS / OpenAPI 0.4.0 · Forensic = 0）</text>
+
+          <rect x="28" y="56" width="338" height="58" rx="8" fill="var(--surface-2)" stroke="var(--line)" />
+          <text x="42" y="76" font-size="13" font-weight="700" fill="var(--fg)">L0 首屏零点击交货卡 (#598)</text>
+          <text x="42" y="96" font-size="11.5" fill="var(--fg-muted)">逐条验货清单直露 · 最新交付置底 · 2 轮止损三选项裁决卡</text>
+
+          <rect x="382" y="56" width="320" height="58" rx="8" fill="var(--surface-2)" stroke="var(--line)" />
+          <text x="396" y="76" font-size="13" font-weight="700" fill="var(--fg)">L1 证据宽窗与冻结规格</text>
+          <text x="396" y="96" font-size="11.5" fill="var(--fg-muted)">实机截图 + 脱敏日志一键检视 · 四体讨论单账本预览</text>
+
+          <rect x="718" y="56" width="372" height="58" rx="8" fill="var(--warn-bg)" stroke="var(--warn-border)" />
+          <text x="730" y="76" font-size="12.5" font-weight="700" fill="var(--fg)">L2 动态四神执行图 + In-Flight 聚焦 (#605, #616)</text>
+          <text x="730" y="96" font-size="11.2" fill="var(--fg-muted)">活跃节点橙框聚焦 · 1440×900 首屏直露 dg-inspector</text>
+        </g>
+
+        <!-- Down arrows L1 -> L2 -->
+        <line x1="250" y1="128" x2="250" y2="148" stroke="var(--gold)" stroke-width="1.6" marker-end="url(#arrow-gold)" />
+        <line x1="870" y1="148" x2="870" y2="128" stroke="var(--fg-subtle)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-muted)" />
+        <text x="880" y="142" font-size="10.5" fill="var(--fg-subtle)" font-family="var(--mono)">SSE / Read-Only Projection</text>
+
+        <!-- Layer 2: Unified Native CLI + MCP Control Plane -->
+        <g class="arch-layer" data-layer="l2">
+          <rect x="16" y="150" width="1088" height="126" rx="12" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.5" />
+          <rect x="28" y="161" width="230" height="22" rx="6" fill="var(--teal-bg)" />
+          <text x="38" y="176" font-size="11.5" font-weight="700" fill="var(--teal)" font-family="var(--mono)">LAYER 2 · UNIFIED CLI+MCP PLANE</text>
+          <text x="270" y="176" font-size="12" fill="var(--fg-muted)">双层编排全部统一至原生持久外部 CLI 会话 + 标准 MCP（Deterministic Control Plane）</text>
+
+          <rect x="28" y="192" width="340" height="70" rx="8" fill="var(--surface-2)" stroke="var(--teal-border)" />
+          <text x="42" y="212" font-size="13" font-weight="700" fill="var(--fg)">Zeus 跨项目总入口 (#600)</text>
+          <text x="42" y="231" font-size="11.5" fill="var(--fg-muted)">持久 CLI + LocalMcpBridge · host_exec_mode 保护 (#616)</text>
+          <text x="42" y="249" font-size="11" fill="var(--teal)" font-family="var(--mono)">6 轮 0 断流 · Turn 4–6 缓存命中 92.6%–93.5% (-81.9%)</text>
+
+          <rect x="384" y="192" width="388" height="70" rx="8" fill="var(--surface-2)" stroke="var(--teal-border)" />
+          <text x="398" y="212" font-size="13" font-weight="700" fill="var(--fg)">Hermes 单项目编排器 (#558, #601, #610)</text>
+          <text x="398" y="231" font-size="11.5" fill="var(--fg-muted)">HermesMcpBridge · benchmark_guard MCP · 单账本四体讨论</text>
+          <text x="398" y="249" font-size="11" fill="var(--teal)" font-family="var(--mono)">永不改业务源码 · RunStatus.COMPLETED 终态轮转 (#616)</text>
+
+          <rect x="788" y="192" width="302" height="70" rx="8" fill="var(--surface-2)" stroke="var(--line)" />
+          <text x="802" y="212" font-size="13" font-weight="700" fill="var(--fg)">启动冷对账 Startup Reconcile</text>
+          <text x="802" y="231" font-size="11.5" fill="var(--fg-muted)">reconcile_zombie_runs + 假 clarify 抑制</text>
+          <text x="802" y="249" font-size="11" fill="var(--ok)" font-family="var(--mono)">pkill -9 重启: running 2→0, clarify 0</text>
+        </g>
+
+        <line x1="560" y1="276" x2="560" y2="298" stroke="var(--teal)" stroke-width="1.6" marker-end="url(#arrow-teal)" />
+
+        <!-- Layer 3: Rail -> Fence Skills & Physical Guardrails -->
+        <g class="arch-layer" data-layer="l3">
+          <rect x="16" y="300" width="1088" height="142" rx="12" fill="var(--surface)" stroke="var(--indigo-border)" stroke-width="1.5" />
+          <rect x="28" y="311" width="248" height="22" rx="6" fill="var(--indigo-bg)" />
+          <text x="38" y="326" font-size="11.5" font-weight="700" fill="var(--indigo)" font-family="var(--mono)">LAYER 3 · RAIL → FENCE GUARDRAILS</text>
+          <text x="288" y="326" font-size="12" fill="var(--fg-muted)">软认知 Markdown Skills（执行自由）+ 确定性 Python 物理原语（信任刚性）</text>
+
+          <rect x="28" y="343" width="248" height="84" rx="8" fill="var(--surface-2)" stroke="var(--line)" />
+          <text x="40" y="363" font-size="12.5" font-weight="700" fill="var(--fg)">Markdown Skills 软引导</text>
+          <text x="40" y="382" font-size="11.2" fill="var(--fg-muted)">pstack/hillclimb · pstack/verify</text>
+          <text x="40" y="399" font-size="11.2" fill="var(--fg-muted)">自然语言默认走自由编排路径</text>
+          <text x="40" y="416" font-size="10.8" fill="var(--indigo)" font-family="var(--mono)">静默工作流降格为按需外骨骼</text>
+
+          <rect x="290" y="343" width="256" height="84" rx="8" fill="var(--surface-2)" stroke="var(--gold-border)" />
+          <text x="302" y="363" font-size="12.5" font-weight="700" fill="var(--fg)">benchmark_guard 物理原语</text>
+          <text x="302" y="382" font-size="11.2" fill="var(--fg-muted)">~350 行纯确定性冻结基准评估</text>
+          <text x="302" y="399" font-size="11.2" fill="var(--fg-muted)">SHA-256 语料锁 + 自动 keep/revert</text>
+          <text x="302" y="416" font-size="10.8" fill="var(--gold)" font-family="var(--mono)">T3: 7.405 → 5.122 ms (-30.83%)</text>
+
+          <rect x="560" y="343" width="256" height="84" rx="8" fill="var(--surface-2)" stroke="var(--warn-border)" />
+          <text x="572" y="363" font-size="12.5" font-weight="700" fill="var(--fg)">Test-Diff 审计门禁 (#595)</text>
+          <text x="572" y="382" font-size="11.2" fill="var(--fg-muted)">允许改测试 · 严禁静默偷松断言</text>
+          <text x="572" y="399" font-size="11.2" fill="var(--fg-muted)">extract_test_diff_audit 注入 Argus</text>
+          <text x="572" y="416" font-size="10.8" fill="var(--warn)" font-family="var(--mono)">T4a 9/9 放行 · T4b 红牌拦停</text>
+
+          <rect x="830" y="343" width="260" height="84" rx="8" fill="var(--surface-2)" stroke="var(--ok-border)" />
+          <text x="842" y="363" font-size="12.5" font-weight="700" fill="var(--fg)">Argus os_bwrap + 2 轮止损</text>
+          <text x="842" y="382" font-size="11.2" fill="var(--fg-muted)">冷启动零历史独立真跑 + 截图/日志</text>
+          <text x="842" y="399" font-size="11.2" fill="var(--fg-muted)">连续失败 2 轮自动升级 Zeus 裁决卡</text>
+          <text x="842" y="416" font-size="10.8" fill="var(--ok)" font-family="var(--mono)">PASS 清零失败计数 · 零死锁</text>
+        </g>
+
+        <line x1="560" y1="442" x2="560" y2="462" stroke="var(--fg-subtle)" stroke-width="1.6" marker-end="url(#arrow-muted)" />
+
+        <!-- Layer 4: Dual First-Class External Drivers -->
+        <g class="arch-layer" data-layer="l4">
+          <rect x="16" y="464" width="1088" height="106" rx="12" fill="var(--surface)" stroke="var(--ok-border)" stroke-width="1.5" />
+          <rect x="28" y="475" width="262" height="22" rx="6" fill="var(--ok-bg)" />
+          <text x="38" y="490" font-size="11.5" font-weight="700" fill="var(--ok)" font-family="var(--mono)">LAYER 4 · EXTERNAL-DRIVER-ONLY</text>
+          <text x="302" y="490" font-size="12" fill="var(--fg-muted)">零自研 Coding Agent · 双一等公民外部驱动全能力对齐（auto 缺失即 fail-closed）</text>
+
+          <rect x="28" y="505" width="338" height="52" rx="8" fill="var(--surface-2)" stroke="var(--ok-border)" />
+          <text x="42" y="525" font-size="12.5" font-weight="700" fill="var(--fg)">pi (一等公民通道 A)</text>
+          <text x="42" y="544" font-size="11.2" fill="var(--fg-muted)">6/6 DriverCapabilities · 持久会话 / MCP / Steer / Worktree</text>
+
+          <rect x="382" y="505" width="370" height="52" rx="8" fill="var(--surface-2)" stroke="var(--ok-border)" />
+          <text x="396" y="525" font-size="12.5" font-weight="700" fill="var(--fg)">antigravity ACP (一等公民通道 B · #597, #616)</text>
+          <text x="396" y="544" font-size="11.2" fill="var(--fg-muted)">对齐全部 6 项能力 · 可选配额回退链 · 禁静默降档 thinking_level</text>
+
+          <rect x="768" y="505" width="322" height="52" rx="8" fill="var(--surface-2)" stroke="var(--line)" />
+          <text x="782" y="525" font-size="12.5" font-weight="700" fill="var(--fg)">可扩展生态驱动 + DiffGate / Worktree</text>
+          <text x="782" y="544" font-size="11.2" fill="var(--fg-muted)">codex · opencode · claude_code · codebuddy · zcode</text>
+        </g>
+
+        <line x1="560" y1="570" x2="560" y2="590" stroke="var(--fg-subtle)" stroke-width="1.6" marker-end="url(#arrow-muted)" />
+
+        <!-- Layer 5: Lean Local Substrate & Subtraction -->
+        <g class="arch-layer" data-layer="l5">
+          <rect x="16" y="592" width="1088" height="90" rx="12" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.5" />
+          <rect x="28" y="603" width="246" height="22" rx="6" fill="var(--surface-3)" />
+          <text x="38" y="618" font-size="11.5" font-weight="700" fill="var(--fg)" font-family="var(--mono)">LAYER 5 · LEAN LOCAL SUBSTRATE</text>
+          <text x="286" y="618" font-size="12" fill="var(--fg-muted)">纯本地零云端强绑底座（$OLYMPUS_HOME）与 Wave 4B-1 旧栈物理退场</text>
+
+          <rect x="28" y="633" width="340" height="37" rx="7" fill="var(--surface-2)" stroke="var(--line)" />
+          <text x="40" y="656" font-size="11.3" fill="var(--fg)">Nyx 本地 Markdown 资产 + FTS5/三路混合召回 + Dream</text>
+
+          <rect x="380" y="633" width="352" height="37" rx="7" fill="var(--surface-2)" stroke="var(--line)" />
+          <text x="392" y="656" font-size="11.3" fill="var(--fg)">仓外验证底座：specs/ · receipts/ · artifacts/ · LaunchCard</text>
+
+          <rect x="744" y="633" width="346" height="37" rx="7" fill="var(--danger-bg)" stroke="var(--danger-border)" />
+          <text x="756" y="656" font-size="11.1" font-weight="600" fill="var(--danger)">已清退 (-9,269 LOC): verify_product · acceptance · DSL</text>
+        </g>
+      </svg>
+    </div>
+  </section>
+
+  <!-- Section 2: Six Pillars -->
+  <section class="sec" id="pillars">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">2. v0.4.0 六大工程主线（14 次已验证一父合入）</h2>
+        <p class="sec-sub">覆盖 Wave 1A–4B-1（<code>#595</code> 至 <code>#619</code>），每项能力均经真机四层 Go/No-Go 验收闭环。</p>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <article class="card">
+        <div class="card-head">
+          <h3>① Rail → Fence 与 <code>benchmark_guard</code></h3>
+          <span class="badge gold">#601 · #610</span>
+        </div>
+        <p>自然语言默认转向 Markdown Skills（<code>pstack/hillclimb</code>、<code>pstack/verify</code>）与 350 行纯确定性冻结基准 <code>keep/revert</code> 物理原语，接入 Hermes MCP；保留四体讨论并收敛为单账本状态，根治双账本漂移。</p>
+        <div class="metric-line">T3 零剧透实测: 7.405 → 5.122 ms (-30.83%) · 0 死锁</div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h3>② 统一 CLI+MCP 与双一等公民驱动</h3>
+          <span class="badge teal">#597 · #600 · #616</span>
+        </div>
+        <p>Zeus 对齐 <code>#558</code> 原生持久 CLI 会话与标准 MCP；<code>antigravity (ACP)</code> 对齐 <code>pi</code> 全部 6 项 <code>DriverCapabilities</code>，补齐可选配额回退链与 <code>No Silent Thinking-Level Downgrade</code> 硬约束。</p>
+        <div class="metric-line">Zeus 6 轮 0 断流 · 缓存命中 92.6%–93.5% · 双驱动实跑 PASS</div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h3>③ 可见信任与防作弊护栏闭环</h3>
+          <span class="badge ok">#595 · #598 · #605 · #616</span>
+        </div>
+        <p>L0 首屏 0 点击直露逐条验货清单与最新交付回合置底；2 轮重型独立验货止损自动弹 Zeus 三选项裁决卡；<code>Test-Diff</code> 审计门禁允许按新规格改测试，同时拦截静默偷松断言。</p>
+        <div class="metric-line">T4a 9/9 放行 · T4b 红牌拦停 100% 弹裁决卡</div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h3>④ L2 动态事件图与 In-Flight 可观测性</h3>
+          <span class="badge warn">#605 · #616</span>
+        </div>
+        <p>由真实运行事件生长出 <code>Zeus → Hermes → Hephaestus → Argus</code> 四神拓扑与角色遥测，零 <code>Unclassified</code> 空面板；运行中自动橙框聚焦活跃叶子节点，<code>1440×900</code> 首屏直露当前工具动作与 <code>dg-inspector</code>。</p>
+        <div class="metric-line">Forensic = 0 · 抑制陈旧 PASS 回弹 · 0 空静态表</div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h3>⑤ 服务启动冷对账 Startup Reconcile</h3>
+          <span class="badge indigo">#595 · #610</span>
+        </div>
+        <p>服务端冷启动时执行确定性 <code>reconcile_zombie_runs</code>，将意外崩溃遗留的孤儿 <code>running</code> 编排统一收敛为可恢复的 <code>paused</code>，并以冷对账护栏抑制虚假 <code>clarify</code> 裁决卡弹出。</p>
+        <div class="metric-line">pkill -9 实测: running 2→0 · 虚假 clarify 0→0</div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h3>⑥ 验证体系物理减法（Wave 4B-1）</h3>
+          <span class="badge danger">#619</span>
+        </div>
+        <p>在全部四层真机考卷过线后，果断清退历史平行 <code>verify_product.py</code>、<code>web/acceptance.py</code>、<code>BrowserJourney</code> DSL、470 行硬编码防坑字典与重型 <code>HoldoutVault</code> 提案仪式。</p>
+        <div class="metric-line">净删 9,269 行 (+635 / -9,904) · 单测增至 111 模块</div>
+      </article>
+    </div>
+  </section>
+
+  <!-- Section 3: Core Runtime Data Flows -->
+  <section class="sec" id="flows">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">3. 两大核心数据流：Rail → Fence 爬山闭环与 Test-Diff 防作弊止损</h2>
+        <p class="sec-sub">所有不可变指标裁决（<code>keep/revert</code>、<code>Test-Diff</code> 摘要、<code>max_rounds=2</code> 止损）均由确定性 Python 控制面把关。</p>
+      </div>
+    </div>
+
+    <div class="svg-frame">
+      <svg viewBox="0 0 1120 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="benchmark_guard 物理原语与 Test-Diff 2 轮止损数据流图">
+        <!-- Left panel: Rail->Fence + benchmark_guard -->
+        <rect x="14" y="14" width="538" height="327" rx="12" fill="var(--surface)" stroke="var(--gold-border)" stroke-width="1.4" />
+        <text x="30" y="40" font-size="13.5" font-weight="700" fill="var(--gold)">Flow A · Rail → Fence + benchmark_guard 物理原语闭环</text>
+
+        <rect x="30" y="58" width="232" height="52" rx="8" fill="var(--surface-2)" stroke="var(--teal-border)" />
+        <text x="44" y="80" font-size="12" font-weight="700" fill="var(--fg)">1. Zeus 持久 CLI + MCP</text>
+        <text x="44" y="98" font-size="11" fill="var(--fg-muted)">零剧透自然语言 → 委派 Hermes</text>
+
+        <rect x="304" y="58" width="232" height="52" rx="8" fill="var(--surface-2)" stroke="var(--teal-border)" />
+        <text x="318" y="80" font-size="12" font-weight="700" fill="var(--fg)">2. Hermes 读取 Markdown Skill</text>
+        <text x="318" y="98" font-size="11" fill="var(--fg-muted)">加载 pstack/hillclimb + verify 策略</text>
+
+        <line x1="262" y1="84" x2="300" y2="84" stroke="var(--teal)" stroke-width="1.6" marker-end="url(#arrow-teal)" />
+
+        <rect x="30" y="138" width="506" height="62" rx="8" fill="var(--gold-bg)" stroke="var(--gold-border)" />
+        <text x="44" y="160" font-size="12.5" font-weight="700" fill="var(--fg)">3. MCP: benchmark_guard_freeze（确定性冻结基线）</text>
+        <text x="44" y="180" font-size="11.2" fill="var(--fg-muted)">锁定基线 commit + 语料 SHA-256 哈希，禁止工兵篡改基准脚本与评测数据集</text>
+        <line x1="420" y1="110" x2="420" y2="134" stroke="var(--gold)" stroke-width="1.6" marker-end="url(#arrow-gold)" />
+
+        <rect x="30" y="226" width="232" height="64" rx="8" fill="var(--surface-2)" stroke="var(--line)" />
+        <text x="44" y="247" font-size="12" font-weight="700" fill="var(--fg)">4. Hephaestus 隔离优化</text>
+        <text x="44" y="265" font-size="11" fill="var(--fg-muted)">git worktree 提交候选优化</text>
+        <text x="44" y="280" font-size="10.5" fill="var(--indigo)" font-family="var(--mono)">pi / antigravity ACP</text>
+
+        <rect x="304" y="226" width="232" height="64" rx="8" fill="var(--ok-bg)" stroke="var(--ok-border)" />
+        <text x="318" y="247" font-size="12" font-weight="700" fill="var(--ok)">5. benchmark_guard_evaluate</text>
+        <text x="318" y="265" font-size="11" fill="var(--fg-muted)">达标自动 keep · 退化自动 revert</text>
+        <text x="318" y="280" font-size="10.5" fill="var(--ok)" font-family="var(--mono)">7.405 → 5.122 ms (-30.83%)</text>
+
+        <line x1="146" y1="200" x2="146" y2="222" stroke="var(--gold)" stroke-width="1.6" marker-end="url(#arrow-gold)" />
+        <line x1="262" y1="258" x2="300" y2="258" stroke="var(--gold)" stroke-width="1.6" marker-end="url(#arrow-gold)" />
+        <path d="M 420 290 L 420 322 L 146 322 L 146 294" fill="none" stroke="var(--fg-subtle)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-muted)" />
+        <text x="206" y="316" font-size="10.5" fill="var(--fg-subtle)" font-family="var(--mono)">Iter 1 → Iter 2 → Iter 3 实时投影进度条</text>
+
+        <!-- Right panel: Test-Diff + Argus + 2-Round Stop-Loss -->
+        <rect x="568" y="14" width="538" height="327" rx="12" fill="var(--surface)" stroke="var(--warn-border)" stroke-width="1.4" />
+        <text x="584" y="40" font-size="13.5" font-weight="700" fill="var(--warn)">Flow B · Test-Diff 审计 + Argus os_bwrap + 2 轮止损升级</text>
+
+        <rect x="584" y="58" width="236" height="52" rx="8" fill="var(--surface-2)" stroke="var(--line)" />
+        <text x="598" y="80" font-size="12" font-weight="700" fill="var(--fg)">1. 工兵交付 Diff（含测试变更）</text>
+        <text x="598" y="98" font-size="11" fill="var(--fg-muted)">允许更新过时测试 · 禁止静默删断言</text>
+
+        <rect x="854" y="58" width="236" height="52" rx="8" fill="var(--warn-bg)" stroke="var(--warn-border)" />
+        <text x="868" y="80" font-size="12" font-weight="700" fill="var(--fg)">2. extract_test_diff_audit</text>
+        <text x="868" y="98" font-size="11" fill="var(--fg-muted)">确定性提取测试文件删改清单</text>
+
+        <line x1="820" y1="84" x2="850" y2="84" stroke="var(--fg-subtle)" stroke-width="1.6" marker-end="url(#arrow-muted)" />
+
+        <rect x="584" y="138" width="506" height="62" rx="8" fill="var(--surface-2)" stroke="var(--indigo-border)" />
+        <text x="598" y="160" font-size="12.5" font-weight="700" fill="var(--fg)">3. 冷启动 Argus（os_bwrap 沙盒 · 零共享历史 · 独立真跑）</text>
+        <text x="598" y="180" font-size="11.2" fill="var(--fg-muted)">对照冻结 AcceptanceSpec 核验源码、Test-Diff、真跑服务与 Playwright 实机截图</text>
+        <line x1="972" y1="110" x2="972" y2="134" stroke="var(--fg-subtle)" stroke-width="1.6" marker-end="url(#arrow-muted)" />
+
+        <rect x="584" y="228" width="236" height="92" rx="8" fill="var(--ok-bg)" stroke="var(--ok-border)" />
+        <text x="598" y="249" font-size="12" font-weight="700" fill="var(--ok)">分支 PASS（如 T4a 合法改测试）</text>
+        <text x="598" y="268" font-size="11" fill="var(--fg-muted)">清零连续失败轮次计数</text>
+        <text x="598" y="285" font-size="11" fill="var(--fg-muted)">L0 首屏 0 点击展示逐条打勾</text>
+        <text x="598" y="305" font-size="10.5" fill="var(--ok)" font-family="var(--mono)">9/9 PASS · 零死锁放行</text>
+
+        <rect x="854" y="228" width="236" height="92" rx="8" fill="var(--danger-bg)" stroke="var(--danger-border)" />
+        <text x="868" y="249" font-size="12" font-weight="700" fill="var(--danger)">分支 FAIL × 2（如 T4b 偷松断言）</text>
+        <text x="868" y="268" font-size="11" fill="var(--fg-muted)">触发 verification.stop_loss_escalated</text>
+        <text x="868" y="285" font-size="11" fill="var(--fg-muted)">Zeus 自动弹三选项裁决卡</text>
+        <text x="868" y="305" font-size="10.5" fill="var(--danger)" font-family="var(--mono)">解锁1轮 / 暂停接管 / 终止交付</text>
+
+        <line x1="702" y1="200" x2="702" y2="224" stroke="var(--fg-subtle)" stroke-width="1.5" marker-end="url(#arrow-muted)" />
+        <line x1="972" y1="200" x2="972" y2="224" stroke="var(--fg-subtle)" stroke-width="1.5" marker-end="url(#arrow-muted)" />
+      </svg>
+    </div>
+  </section>
+
+  <!-- Section 4: Physical Subtraction -->
+  <section class="sec" id="subtraction">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">4. Wave 4B-1 物理减法：先证新架构全通，再净删 9,269 行旧栈（<code>#619</code>）</h2>
+        <p class="sec-sub">严格遵守“先四层真机验收全 GO，后物理删旧栈”纪律，消除平行双轨维护债。</p>
+      </div>
+      <span class="badge danger">52 files · +635 / -9,904 · net -9,269 LOC</span>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h3>已物理退场的历史重型/平行栈</h3>
+          <span class="badge danger">REMOVED</span>
+        </div>
+        <ul class="sub-list">
+          <li><span class="sub-dot rem">−</span><span><strong><code>stages/verify_product.py</code>（2,868 行）与 <code>web/acceptance.py</code>（664 行）</strong>：旧平行产品验收与页面回放引擎，已完全由冷启动 Argus + <code>os_bwrap</code> 真跑替代。</span></li>
+          <li><span class="sub-dot rem">−</span><span><strong><code>BrowserJourney</code> YAML/JSON DSL 与遗留产物端点</strong>：清理 <code>/api/runs/{run_id}/product-artifact/{kind}</code>、<code>BrowserEvidence.tsx</code>、<code>BrowserTemplates.tsx</code>，收口至统一 L1 证据宽窗。</span></li>
+          <li><span class="sub-dot rem">−</span><span><strong><code>PILOT_CHECKLIST_CATALOG</code>（~470 行硬编码防坑字典）</strong>：提炼通用原则沉淀入 <code>src/olympus/skills/pstack/verify.md</code>，告别代码硬编码关键词。</span></li>
+          <li><span class="sub-dot rem">−</span><span><strong>重型 <code>HoldoutVault</code> 提案/审批仪式与 <code>HASH_V0</code> 迁移胶水</strong>：移除 <code>HoldoutMutationProposal</code>、<code>propose_holdout_case</code> 与冗余 CLI 子命令。</span></li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>保留并加固的最小确定性底座</h3>
+          <span class="badge ok">RETAINED</span>
+        </div>
+        <ul class="sub-list">
+          <li><span class="sub-dot keep">✓</span><span><strong>仓外只读证据与规格根目录</strong>：完整保留 <code>$OLYMPUS_HOME</code> 下的 <code>specs/</code>、<code>receipts/</code>、<code>artifacts/</code>、完整性校验与极简 <code>LaunchCard</code> 契约。</span></li>
+          <li><span class="sub-dot keep">✓</span><span><strong>安全产物读取与轻量交付汇总</strong>：<code>projection.py</code> 内联 <code>dir_fd + O_NOFOLLOW</code> 安全遍历（5,000 项上限），杜绝符号链接越界读取。</span></li>
+          <li><span class="sub-dot keep">✓</span><span><strong>单账本四体讨论与统一事件投影</strong>：保留 <code>spec_deliberate</code> 多视角辩论与动态四神图，所有状态统一由单一真实事件流派生。</span></li>
+          <li><span class="sub-dot keep">✓</span><span><strong>全量单测与 7 条架构红线</strong>：减法后单测反而增至 <strong>111 个模块</strong>，后端 Python 文件从 113 精简至 112，全部 11/11 CI 检查保持全绿。</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 5: Pantheon & 7 Invariants -->
+  <section class="sec" id="invariants">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">5. 诸神殿职责边界与 CI 机械守护的 7 条架构不变量</h2>
+        <p class="sec-sub">由 <code>tests/unit/test_architecture_invariants.py</code>（16/16 PASS）在每次 PR CI 中机械强制执行。</p>
+      </div>
+      <span class="badge ok">16/16 INVARIANTS ENFORCED</span>
+    </div>
+
+    <div class="grid-2" style="margin-bottom: 16px;">
+      <div class="card">
+        <div class="card-head"><h3>诸神殿四角色 + 资产底座</h3><span class="badge gold">BOUNDARY</span></div>
+        <p style="margin-bottom: 6px;"><strong>Zeus</strong>：跨项目唯一主入口（持久 CLI+MCP），承接意图沟通、三选项裁决卡与项目委派。</p>
+        <p style="margin-bottom: 6px;"><strong>Hermes</strong>：单项目编排者（持久 CLI+MCP），读 Skill、控 <code>benchmark_guard</code>、派工与合并，<strong>绝不改业务源码</strong>。</p>
+        <p style="margin-bottom: 6px;"><strong>Hephaestus</strong>：隔离 <code>git worktree</code> 外部工兵（<code>pi</code> / <code>antigravity ACP</code>），受 <code>write_scope</code> 与 <code>DiffGate</code> 约束。</p>
+        <p><strong>Argus</strong>：冷启动零历史独立验货员，在 <code>os_bwrap</code> 沙盒真跑业务并产出带图 <code>VerificationReceipt</code>；<strong>Nyx</strong> 沉淀纯本地 Markdown 上下文。</p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>后续两阶路线图（已锁定）</h3><span class="badge indigo">v0.4.1 → v0.5.0</span></div>
+        <p style="margin-bottom: 10px;"><strong><code>v0.4.1</code> · 双态动态进度拓扑：</strong>在 L2 动态执行图中叠加「实线 MCP 事实事件」与「<code>update_plan</code> 虚线活计划」，实时对照编排意图与真实执行轨迹。</p>
+        <p><strong><code>v0.5.0</code> · 单对话框多项目真并发开发：</strong>在单一 Zeus 对话入口下并行协调多仓库、多 Hermes 编排与跨项目依赖交付，进一步放大人类注意力杠杆。</p>
+      </div>
+    </div>
+
+    <table class="inv-table">
+      <thead>
+        <tr>
+          <th style="width: 54px;">#</th>
+          <th style="width: 240px;">架构不变量</th>
+          <th>v0.4.0 机械边界与落实点</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>1</strong></td><td>确定性控制面 vs 概率性 LLM 平面</td><td>状态迁移、DAG/<code>write_scope</code>、<code>DiffGate</code>、<code>benchmark_guard</code> 裁决、<code>Test-Diff</code> 摘要、2 轮止损与冷对账均由纯确定性 Python 执行。</td></tr>
+        <tr><td><strong>2</strong></td><td>纯地基 <code>core/</code> 零上行依赖</td><td><code>src/olympus/core/</code> 不导入任何同级 <code>olympus.*</code>、LLM SDK、FastAPI/Typer 或 <code>tests</code>。</td></tr>
+        <tr><td><strong>3</strong></td><td>Vendor SDK 严格隔离</td><td>仅 <code>src/olympus/providers/</code> 允许导入 <code>openai</code> / <code>anthropic</code>，所有上层依赖抽象协议。</td></tr>
+        <tr><td><strong>4</strong></td><td>展示层隔离</td><td><code>core/</code>、<code>providers/</code>、<code>tools/</code>、<code>harness/</code>、<code>stages/</code>、<code>graph/</code>、<code>session/</code> 不反向依赖 <code>web/</code> 或 <code>cli/</code>。</td></tr>
+        <tr><td><strong>5</strong></td><td>评测单向独立</td><td>严格单向 <code>tests/evals/ → src/olympus/</code>，生产代码零引用测试与评测契约。</td></tr>
+        <tr><td><strong>6</strong></td><td>前端契约强同步</td><td><code>web/src/</code> 零未类型化 <code>.js/.jsx</code>；后端 OpenAPI 变更必同步 <code>schema.d.ts</code> 与 <code>src/olympus/web/static/*</code>（已同步至 <code>0.4.0</code>）。</td></tr>
+        <tr><td><strong>7</strong></td><td>纯外部驱动（零自研 Coding Agent）</td><td>生产代码严禁内置 <code>NativeDriver</code> / <code>AgentLoop</code>；<code>pi</code> 与 <code>antigravity (ACP)</code> 等均经外部 <code>AgentDriver</code> 执行，<code>auto</code> 无可用驱动即 fail-closed。</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <footer class="footer">
+    <span>Olympus4SWE <code>v0.4.0</code> · Offline Release Architecture Archive (Zero CDN · Light/Dark Dual Theme)</span>
+    <span>Related: <a href="README.md" style="color: var(--gold); text-decoration: none;">v0.4.0 Archive Index</a> · <a href="v03-to-v04-evolution.html" style="color: var(--gold); text-decoration: none;">v0.3.0 → v0.4.0 Evolution Dashboard</a></span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var root = document.documentElement;
+  var themeButtons = document.querySelectorAll("[data-theme-set]");
+  function applyTheme(mode) {
+    if (mode === "system") {
+      root.removeAttribute("data-theme");
+    } else {
+      root.setAttribute("data-theme", mode);
+    }
+    themeButtons.forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-theme-set") === mode);
+    });
+  }
+  themeButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      applyTheme(btn.getAttribute("data-theme-set"));
+    });
+  });
+
+  var filterButtons = document.querySelectorAll("[data-layer-filter]");
+  var layers = document.querySelectorAll(".arch-layer");
+  filterButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var target = btn.getAttribute("data-layer-filter");
+      filterButtons.forEach(function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      layers.forEach(function (layer) {
+        var match = target === "all" || layer.getAttribute("data-layer") === target;
+        layer.classList.toggle("dimmed", !match);
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>

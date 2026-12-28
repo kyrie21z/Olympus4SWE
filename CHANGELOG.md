@@ -4,6 +4,34 @@ All notable changes to Olympus4SWE are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-28
+
+Single-dialog multi-project concurrent development & live stage convergence milestone (**"True Multi-Project Concurrency, Live Deliberation Theater & Dual-Layer Dynamic Topology"**), spanning `v0.4.1` (`#628`), `v0.4.2` (`#629`), `v0.5.0` Wave 1 (`#631`), and `v0.5.0` Wave 2 (`#633`) on `main` (`fe3500c` → `10429ed`), backed by spoiler-free live end-to-end acceptance runs (`4/4 PASS` on `v0.4.1 + v0.4.2` and `5/5 PASS` on `v0.5.0`).
+
+### Added
+
+- **True single-dialog multi-project concurrent development (`#631`, `#633`).**
+  - **Non-blocking cross-project dispatch (`#631`)**: Narrowed `ZeusService._exec_lock` to metadata synchronization and introduced a per-home `ProjectHermesBridgeRunner` with per-project asynchronous execution lanes, enabling one Zeus thread to dispatch multiple projects concurrently without blocking subsequent turns while earlier projects execute.
+  - **Per-DB SQLite sharded write locks & retry hardening (`#631`)**: Replaced coarse global store serialization with per-`db_path` locks and exponential backoff retries in `RunStore` and `GlobalStore` (verified with `0` `database is locked` errors under 8-thread concurrent write stress tests and live dual-project execution).
+  - **12-worker supervisor pool & unified multi-project startup reconciliation (`#631`)**: Raised default `RunSupervisor` concurrency pool to `12` (`OLYMPUS_MAX_CONCURRENT_RUNS`) and unified server cold-start reconciliation across `global.db` and all project databases with deterministic orphan cleanup and explicit `failed_dbs` alerting.
+  - **Fine-grained `zeus_service` sync locks & multi-project UX (`#633`)**: Replaced coarse locks in `zeus_service.py` with fine-grained per-scope locking, added project-grouped filter pills (`All`, per-project counts, stage badges) to `ComposerEscalationDock` so rulings stay isolated per project, and added a top-bar project switcher in the Left Live Stage without interrupting central composer drafts.
+- **Orca-style non-interrupting multi-agent deliberation theater & dual-zone main layout (`#629`, `v0.4.2`).**
+  - Enriched `four_agent_align` runtime events and added deterministic projection (`src/olympus/web/deliberation_theater.py`) powering a FIFO turn-taking speech queue, playback controls, and directed Round 2 cross-critique SVG arcs—strictly non-blocking so central ruling cards remain immediately actionable.
+  - Introduced the dual-zone Zeus layout: collapsible Left Live Stage (expanded by default on wide screens, auto-switching between **Deliberation Theater** during Align and **Dynamic Execution Topology** during Execute) paired with the central Zeus conversation and ruling feed.
+- **Dual-layer dynamic progress topology (`#628`, `v0.4.1`).**
+  - Added Hermes declarative `update_plan` MCP tool and `spawn_worker(plan_step_id=...)` in-place materialization so solid-line MCP runtime facts (`Zeus → Hermes → Hephaestus → Argus`) seamlessly fuse with dashed-line planned trajectories and deterministic terminal verification fences (`Test-Diff Audit & Argus Cold-Start Verify → L0 Delivery`), synchronized directly to Zeus main-screen handoff progress cards.
+- **Offline `v0.5.0` release visual archive.** Added self-contained, zero-CDN, light/dark-themed architecture and `v0.4.0 → v0.5.0` evolution pages under [`docs/releases/v0.5.0/`](docs/releases/v0.5.0/README.md).
+
+### Changed
+
+- **Package, frontend, runtime, and OpenAPI version metadata.** Updated `pyproject.toml`, `uv.lock`, `olympus.__version__`, `web/package.json`, `/healthz`, FastAPI OpenAPI (`src/olympus/web/openapi.json`), `web/src/api/schema.d.ts`, and `src/olympus/web/static/*` from `0.4.0` to `0.5.0`.
+- **Expanded verification & browser E2E suite.** Grew unit and Playwright browser test modules from `111` to `117` (`test_web_v041_dual_layer_topology_browser.py`, `test_deliberation_theater.py`, `test_web_v042_deliberation_theater_browser.py`, `test_v050_wave1_concurrency_and_reconcile.py`, `test_v050_wave2_zeus_service_locks.py`, `test_web_v050_w2_multiproject_ux_browser.py`) plus `111` frontend TypeScript tests.
+
+### Verified Live Acceptance Highlights
+
+- **`v0.4.1 + v0.4.2` Live Acceptance (BlackNote F2 — Nested Comments & Two-Column Detail View, `4/4 PASS`):** Live `spec_deliberate` rendered queued 4-agent bubbles and 9 Round 2 cross-critique arcs without occluding the ruling card; Hermes autonomously invoked `update_plan` (4 plan updates) and materialized `plan_step_id` nodes in place while auto-switching the Left Live Stage from Theater to Topology; Argus (`os_bwrap`) caught a narrow-viewport (`<=899px`) CSS grid overlap in Round 1 and passed Round 2 with `85/85` tests and `0` browser forensic errors.
+- **`v0.5.0` Live Acceptance (Single-Dialog Dual-Project Concurrent Development, `5/5 PASS`):** One Zeus thread dispatched two flagship feature projects (`F3` Bookmarks & `F5` Edit/Drafts) non-blockingly (`19.57s` and `12.05s` dispatch returns), achieving **`484.36s`** wall-clock project execution overlap, **`103.5s`** 4-worker parallel Hephaestus overlap, and **`~129s`** dual `os_bwrap` Argus verification overlap; Dock project filtering ruled Project A while leaving Project B completely untouched; `database is locked = 0`, cross-project bleed = `0`, browser Forensic = `0`; `F3` reached `103/103` tests (Argus R1 caught HTTP 500 default-folder race → auto R2 `PASS`) and `F5` reached `99/99` tests (Argus R1 `PASS`); dual-project `pkill -9` crash cold reconciliation zeroed all orphaned `running_runs`, `running_workers`, and `running_delegations` with `clarify = 0` and `failed_dbs = []`.
+
 ## [0.4.0] - 2026-12-28
 
 Rail-to-Fence architectural convergence milestone (**"Rail to Fence, Unified CLI+MCP Control Plane & Visible Trust"**), covering 14 verified first-parent merges on `main` from `v0.3.0` (`2a9144a`) to `9ce26a7`, culminating in a 4-layer live Go/No-Go acceptance pass and a `-9,269` net LOC physical subtraction of legacy verification stacks.

@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Olympus4SWE v0.4.0 → v0.5.0 演进对照与真机实测计分卡</title>
+<style>
+  :root {
+    --bg: #f8f7f4;
+    --surface: #ffffff;
+    --surface-2: #f2f0ea;
+    --surface-3: #e8e4da;
+    --fg: #14181f;
+    --fg-muted: #4b5563;
+    --fg-subtle: #6b7280;
+    --line: #e2ddd3;
+    --line-strong: #cfc8ba;
+    --gold: #a16207;
+    --gold-bg: rgba(161, 98, 7, 0.10);
+    --gold-border: rgba(161, 98, 7, 0.30);
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.09);
+    --teal-border: rgba(15, 118, 110, 0.28);
+    --indigo: #4338ca;
+    --indigo-bg: rgba(67, 56, 202, 0.09);
+    --indigo-border: rgba(67, 56, 202, 0.28);
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.28);
+    --warn: #c2410c;
+    --warn-bg: rgba(194, 65, 12, 0.10);
+    --warn-border: rgba(194, 65, 12, 0.32);
+    --danger: #b91c1c;
+    --danger-bg: rgba(185, 28, 28, 0.09);
+    --danger-border: rgba(185, 28, 28, 0.28);
+    --radius: 14px;
+    --shadow: 0 1px 2px rgba(20, 24, 31, 0.05), 0 10px 26px rgba(20, 24, 31, 0.05);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --surface-3: #20293c;
+      --fg: #edf0f5;
+      --fg-muted: #9aa5b8;
+      --fg-subtle: #78849a;
+      --line: #253045;
+      --line-strong: #364561;
+      --gold: #eab308;
+      --gold-bg: rgba(234, 179, 8, 0.12);
+      --gold-border: rgba(234, 179, 8, 0.34);
+      --teal: #2dd4bf;
+      --teal-bg: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.34);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --indigo-border: rgba(129, 140, 248, 0.34);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.34);
+      --warn: #fb923c;
+      --warn-bg: rgba(251, 146, 60, 0.14);
+      --warn-border: rgba(251, 146, 60, 0.38);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.13);
+      --danger-border: rgba(248, 113, 113, 0.34);
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --surface-3: #20293c;
+    --fg: #edf0f5;
+    --fg-muted: #9aa5b8;
+    --fg-subtle: #78849a;
+    --line: #253045;
+    --line-strong: #364561;
+    --gold: #eab308;
+    --gold-bg: rgba(234, 179, 8, 0.12);
+    --gold-border: rgba(234, 179, 8, 0.34);
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: rgba(45, 212, 191, 0.34);
+    --indigo: #818cf8;
+    --indigo-bg: rgba(129, 140, 248, 0.12);
+    --indigo-border: rgba(129, 140, 248, 0.34);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --ok-border: rgba(52, 211, 153, 0.34);
+    --warn: #fb923c;
+    --warn-bg: rgba(251, 146, 60, 0.14);
+    --warn-border: rgba(251, 146, 60, 0.38);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.13);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font-family: var(--sans); font-size: 14px; line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap { max-width: 1260px; margin: 0 auto; padding: 24px 28px 64px; }
+
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    background: color-mix(in srgb, var(--bg) 90%, transparent);
+    backdrop-filter: blur(10px); border-bottom: 1px solid var(--line);
+  }
+  .topbar-inner {
+    max-width: 1260px; margin: 0 auto; padding: 12px 28px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .brand-mark {
+    width: 28px; height: 28px; border-radius: 8px;
+    background: linear-gradient(135deg, var(--indigo), var(--teal));
+    color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 13px;
+  }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--fg-muted);
+    font-family: var(--mono);
+  }
+  .badge.gold { background: var(--gold-bg); border-color: var(--gold-border); color: var(--gold); }
+  .badge.teal { background: var(--teal-bg); border-color: var(--teal-border); color: var(--teal); }
+  .badge.indigo { background: var(--indigo-bg); border-color: var(--indigo-border); color: var(--indigo); }
+  .badge.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+  .badge.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+
+  .nav-links { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .nav-links a {
+    color: var(--fg-muted); text-decoration: none; font-size: 12.5px; font-weight: 500;
+    padding: 4px 8px; border-radius: 7px;
+  }
+  .nav-links a:hover { background: var(--surface-2); color: var(--fg); }
+
+  .theme-switch {
+    display: inline-flex; background: var(--surface-2); border: 1px solid var(--line);
+    border-radius: 9px; padding: 2px; gap: 2px;
+  }
+  .theme-switch button {
+    border: 0; background: transparent; color: var(--fg-muted);
+    font-size: 11.5px; font-weight: 600; padding: 4px 9px; border-radius: 7px; cursor: pointer;
+    font-family: var(--sans);
+  }
+  .theme-switch button.active { background: var(--surface); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+
+  .hero {
+    margin-top: 22px; padding: 30px 32px; border-radius: 18px;
+    background: linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
+    border: 1px solid var(--line); box-shadow: var(--shadow);
+  }
+  .hero-eyebrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .hero h1 { margin: 0 0 10px; font-size: 27px; line-height: 1.28; letter-spacing: -0.02em; font-weight: 800; }
+  .hero p { margin: 0 0 22px; color: var(--fg-muted); max-width: 960px; font-size: 14.5px; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 980px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .kpi-val { font-size: 22px; font-weight: 800; font-family: var(--mono); letter-spacing: -0.02em; }
+  .kpi-val.ok { color: var(--ok); }
+  .kpi-val.gold { color: var(--gold); }
+  .kpi-val.teal { color: var(--teal); }
+  .kpi-val.indigo { color: var(--indigo); }
+  .kpi-label { font-size: 12px; font-weight: 600; color: var(--fg); }
+  .kpi-sub { font-size: 11px; color: var(--fg-subtle); }
+
+  .sec { margin-top: 34px; }
+  .sec-head {
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 16px; flex-wrap: wrap; margin-bottom: 16px;
+  }
+  .sec-title { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -0.015em; }
+  .sec-sub { margin: 4px 0 0; color: var(--fg-muted); font-size: 13px; }
+
+  .filter-bar { display: flex; gap: 6px; flex-wrap: wrap; }
+  .filter-btn {
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg-muted);
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+    font-family: var(--sans);
+  }
+  .filter-btn.active { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px 22px; box-shadow: var(--shadow);
+  }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
+
+  .diagram-card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px; box-shadow: var(--shadow); overflow-x: auto;
+  }
+  .diagram-card svg { display: block; width: 100%; height: auto; min-width: 900px; }
+
+  .score-card h3 {
+    margin: 0 0 8px; font-size: 16px; font-weight: 800;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .score-meta { font-size: 12px; color: var(--fg-subtle); margin-bottom: 12px; font-family: var(--mono); }
+  .check-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .check-list li {
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 12px; font-size: 12.5px; color: var(--fg-muted);
+  }
+  .check-list li strong { color: var(--fg); }
+  .pass-tag {
+    display: inline-block; font-family: var(--mono); font-size: 10.5px; font-weight: 800;
+    padding: 1px 6px; border-radius: 5px; margin-right: 6px;
+    background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-border);
+  }
+
+  /* Matrix table */
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 700; color: var(--fg-muted); background: var(--surface-2); font-size: 11.5px; }
+  tr.hidden { display: none; }
+  td code { font-family: var(--mono); font-size: 11.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 5px; }
+
+  /* Timeline / Roadmap */
+  .ladder { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 980px) { .ladder { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .step-box {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 15px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .step-box.current {
+    border-color: var(--teal-border);
+    background: linear-gradient(180deg, var(--teal-bg), var(--surface));
+  }
+  .step-ver { font-family: var(--mono); font-size: 13px; font-weight: 800; }
+  .step-box h4 { margin: 0; font-size: 13px; font-weight: 700; }
+  .step-box p { margin: 0; font-size: 12px; color: var(--fg-muted); }
+
+  footer {
+    margin-top: 44px; padding-top: 18px; border-top: 1px solid var(--line);
+    display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    color: var(--fg-subtle); font-size: 12px;
+  }
+  footer a { color: var(--teal); text-decoration: none; font-weight: 600; }
+  footer a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark">Δ</div>
+      <span>Olympus4SWE</span>
+      <span class="badge indigo">v0.4.0 → v0.5.0</span>
+      <span class="badge ok">Live Verified</span>
+    </div>
+    <nav class="nav-links" aria-label="页面导航">
+      <a href="#timeline">真机并发时间轴</a>
+      <a href="#scorecards">两轮实机计分卡</a>
+      <a href="#matrix">演进对照表</a>
+      <a href="#ladder">版本演进阶梯</a>
+      <a href="architecture-v05.html">← 全景架构图</a>
+    </nav>
+    <div class="theme-switch" role="group" aria-label="主题切换">
+      <button type="button" data-theme-set="light">亮色</button>
+      <button type="button" data-theme-set="dark">暗色</button>
+      <button type="button" data-theme-set="system" class="active">系统</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero" id="scorecard">
+    <div class="hero-eyebrow">
+      <span class="badge indigo">v0.4.0 → v0.4.1 → v0.4.2 → v0.5.0</span>
+      <span class="badge ok">BlackNote F2 (4/4) + F3/F5 Dual-Project (5/5)</span>
+      <span class="badge teal">pi / gemini-helium (thinking_level=high)</span>
+    </div>
+    <h1>从“单项目 Rail → Fence”到“单 Zeus 对话框多项目真并发 + 实时舞台剧场”</h1>
+    <p>
+      本页记录 <code>v0.4.0</code> 至 <code>v0.5.0</code> 四个合并里程碑（<code>#628</code>、<code>#629</code>、<code>#631</code>、<code>#633</code>）的演进路径与零剧透真机实测数据：涵盖单 Zeus 框双项目真并发 <strong>484.36s</strong> 墙钟重叠、4 路 Hephaestus 与双 <code>os_bwrap</code> Argus 并发、Dock 分组拍板零串台、以及双项目运行中 <code>pkill -9</code> 强杀冷对账验证。
+    </p>
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-val ok">9 / 9 PASS</div>
+        <div class="kpi-label">两轮真机 Go/No-Go</div>
+        <div class="kpi-sub">v0.4.1+0.4.2 (4/4) + v0.5.0 (5/5)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val teal">484.36s</div>
+        <div class="kpi-label">双项目并发执行重叠</div>
+        <div class="kpi-sub">4 工兵重叠 103.5s · 双 Argus ~129s</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val gold">103 + 99</div>
+        <div class="kpi-label">双项目交付实跑通过数</div>
+        <div class="kpi-sub">均从 85 基线增长，零回退</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val ok">0 Locked</div>
+        <div class="kpi-label">SQLite 锁冲突 &amp; Forensic</div>
+        <div class="kpi-sub">console.error / pageerror / >=400 = 0</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val indigo">117 + 111</div>
+        <div class="kpi-label">后端模块 + 前端单测</div>
+        <div class="kpi-sub">较 v0.4.0 新增 6 个后端/E2E 模块</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 1: Real Concurrency Overlap Timeline SVG -->
+  <section class="sec" id="timeline">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">1. v0.5.0 真机双项目并发重叠时间轴（UTC 09:58:33 — 10:14:43）</h2>
+        <p class="sec-sub">实测自同一 Zeus 线程连续派发 Project A（F3 收藏夹）与 Project B（F5 编辑与草稿箱），全程锁定 <code>pi / gemini-helium (high)</code> 零降档。</p>
+      </div>
+    </div>
+    <div class="diagram-card">
+      <svg viewBox="0 0 1120 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="v0.5.0 单 Zeus 双项目真并发执行与重叠窗口甘特图">
+        <!-- Grid lines: 09:58:30 (x=210) to 10:15:00 (x=1080), span = 990s -> 0.8788 px/s -->
+        <rect x="210" y="34" width="870" height="270" rx="8" fill="var(--surface-2)" stroke="var(--line)" />
+
+        <!-- Highlight Overlap Window: 09:59:05 (35s -> x=241) to 10:07:09 (519s -> x=666), width=425 -->
+        <rect x="241" y="34" width="425" height="270" fill="var(--teal-bg)" />
+        <line x1="241" y1="34" x2="241" y2="304" stroke="var(--teal)" stroke-width="1.4" stroke-dasharray="4 3" />
+        <line x1="666" y1="34" x2="666" y2="304" stroke="var(--teal)" stroke-width="1.4" stroke-dasharray="4 3" />
+        <rect x="336" y="10" width="236" height="22" rx="11" fill="var(--teal)" />
+        <text x="454" y="25" text-anchor="middle" font-size="11" font-weight="800" fill="#ffffff">双项目真实墙钟重叠 484.36s (8m 04s)</text>
+
+        <!-- Vertical Time Ticks -->
+        <g font-size="10.5" font-family="var(--mono)" fill="var(--fg-subtle)">
+          <text x="210" y="324" text-anchor="middle">09:58:30</text>
+          <line x1="368" y1="34" x2="368" y2="304" stroke="var(--line)" stroke-dasharray="2 3" />
+          <text x="368" y="324" text-anchor="middle">10:01:30</text>
+          <line x1="526" y1="34" x2="526" y2="304" stroke="var(--line)" stroke-dasharray="2 3" />
+          <text x="526" y="324" text-anchor="middle">10:04:30</text>
+          <line x1="684" y1="34" x2="684" y2="304" stroke="var(--line)" stroke-dasharray="2 3" />
+          <text x="684" y="324" text-anchor="middle">10:07:30</text>
+          <line x1="842" y1="34" x2="842" y2="304" stroke="var(--line)" stroke-dasharray="2 3" />
+          <text x="842" y="324" text-anchor="middle">10:10:30</text>
+          <line x1="1000" y1="34" x2="1000" y2="304" stroke="var(--line)" stroke-dasharray="2 3" />
+          <text x="1000" y="324" text-anchor="middle">10:13:30</text>
+          <text x="1080" y="324" text-anchor="middle">10:15:00</text>
+        </g>
+
+        <!-- Row Labels -->
+        <g font-size="11.5" font-weight="700" fill="var(--fg)">
+          <text x="14" y="64">Zeus 非阻塞派工</text>
+          <text x="14" y="110">Project A (F3 收藏夹)</text>
+          <text x="14" y="156">F3 Hephaestus 工兵</text>
+          <text x="14" y="202">Project B (F5 编辑草稿)</text>
+          <text x="14" y="248">F5 Hephaestus 工兵</text>
+          <text x="14" y="290">双 Argus os_bwrap</text>
+        </g>
+
+        <!-- Row 1: Zeus Turns (A: 3s..23s -> 213..230; B: 23s..35s -> 230..241) -->
+        <rect x="213" y="48" width="17" height="22" rx="4" fill="var(--indigo)" />
+        <rect x="232" y="48" width="12" height="22" rx="4" fill="var(--teal)" />
+        <text x="252" y="63" font-size="11" fill="var(--fg-muted)">Turn A (19.57s) + Turn B (12.05s) 秒级非阻塞返回</text>
+
+        <!-- Row 2: Project A Run (22s..973s -> 229..1065) -->
+        <rect x="229" y="94" width="836" height="24" rx="6" fill="var(--gold-bg)" stroke="var(--gold)" stroke-width="1.5" />
+        <text x="240" y="110" font-size="11" font-weight="700" fill="var(--gold)">Delegation A · 950.7s (R1 抓 HTTP 500 默认收藏夹竞态 → 自动 R2 修复 → 103/103 PASS)</text>
+
+        <!-- Row 3: F3 Builders (R1: 114s..360s -> 310..526; R2: 586s..700s -> 725..825) -->
+        <rect x="310" y="140" width="216" height="22" rx="5" fill="var(--gold)" opacity="0.88" />
+        <text x="320" y="155" font-size="10.5" font-weight="700" fill="#ffffff">F3 R1 Builders ×2</text>
+        <rect x="725" y="140" width="100" height="22" rx="5" fill="var(--gold)" opacity="0.88" />
+        <text x="733" y="155" font-size="10.5" font-weight="700" fill="#ffffff">F3 R2 Fix ×2</text>
+
+        <!-- Row 4: Project B Run (35s..519s -> 241..666) -->
+        <rect x="241" y="186" width="425" height="24" rx="6" fill="var(--indigo-bg)" stroke="var(--indigo)" stroke-width="1.5" />
+        <text x="252" y="202" font-size="11" font-weight="700" fill="var(--indigo)">Delegation B · 484.4s (R1 一次实机 PASS · 99/99 测试)</text>
+
+        <!-- Row 5: F5 Builders (114s..310s -> 310..482) -->
+        <rect x="310" y="232" width="172" height="22" rx="5" fill="var(--indigo)" opacity="0.88" />
+        <text x="320" y="247" font-size="10.5" font-weight="700" fill="#ffffff">F5 R1 Builders ×2</text>
+        <text x="490" y="247" font-size="10.5" font-weight="700" fill="var(--teal)">← 4 工兵并行重叠 103.5s</text>
+
+        <!-- Row 6: Dual Argus os_bwrap (~360s..560s & 482s..650s overlap ~129s) -->
+        <rect x="492" y="274" width="174" height="19" rx="5" fill="var(--ok)" opacity="0.86" />
+        <text x="500" y="287" font-size="10" font-weight="700" fill="#ffffff">F5 Argus R1 PASS</text>
+        <rect x="536" y="294" width="142" height="8" rx="4" fill="var(--warn)" />
+        <rect x="832" y="274" width="222" height="19" rx="5" fill="var(--ok)" opacity="0.86" />
+        <text x="842" y="287" font-size="10" font-weight="700" fill="#ffffff">F3 Argus R2 os_bwrap PASS</text>
+        <text x="682" y="288" font-size="10.5" font-weight="700" fill="var(--ok)">双 Argus 重叠 ~129s</text>
+
+        <text x="210" y="346" font-size="11" fill="var(--fg-subtle)">全程零 database is locked · 跨项目串台 = 0 · 随后双项目运行中 pkill -9 冷对账全部归零 (clarify=0, failed_dbs=[])</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- Section 2: Two Live Acceptance Scorecards -->
+  <section class="sec" id="scorecards">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">2. 两轮零剧透真机端到端验收计分卡（9/9 全绿）</h2>
+        <p class="sec-sub">均在完全隔离的环境与旗舰演练副本上实跑完成，全程锁定 <code>pi / gemini-helium (thinking_level=high)</code>，零缺陷补丁一次通过。</p>
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="card score-card">
+        <h3><span>v0.4.1 + v0.4.2 联合真机验收（BlackNote F2）</span><span class="badge ok">4 / 4 PASS</span></h3>
+        <div class="score-meta">场景：评论楼中楼 + 双栏详情页 · Playwright 1440×900 · Forensic = 0</div>
+        <ul class="check-list">
+          <li><span class="pass-tag">PASS</span><strong>1. Orca 风格多体讨论剧场</strong>：左侧实时舞台渲染队长 + 3 专员 FIFO 不抢话气泡与 9 条 Round 2 交叉挑刺有向虚线 SVG；中央待裁决卡完全无遮挡。</li>
+          <li><span class="pass-tag">PASS</span><strong>2. 双态动态进度拓扑</strong>：真实 Hermes 零剧透自主调用 <code>update_plan</code>（4 次计划更新），<code>plan_step_id</code> 原地充血兑现节点；规格冻结交棒后左舞台自动从「讨论剧场」无缝切换至「执行进度」。</li>
+          <li><span class="pass-tag">PASS</span><strong>3. L0 逐条验货清单与防缺陷漏网</strong>：Argus 在 <code>os_bwrap</code> 沙盒 Round 1 实机抓出窄屏（<code>&lt;=899px</code>）CSS Grid 重叠缺陷 → 自动派工修复 → Round 2 桌面+移动端全过 <strong>PASS</strong>。</li>
+          <li><span class="pass-tag">PASS</span><strong>4. 旗舰产物回归质量</strong>：BlackNote F2 <code>npm test</code> <strong>85/85 PASS</strong>（+16 新测、0 回退），双栏布局、楼中楼回复与 XSS 防注入全绿。</li>
+        </ul>
+      </div>
+      <div class="card score-card">
+        <h3><span>v0.5.0 单 Zeus 多项目真并发压测（BlackNote F3 + F5）</span><span class="badge ok">5 / 5 PASS</span></h3>
+        <div class="score-meta">场景：F3 收藏夹 + F5 编辑/草稿箱并行交付 · SIGKILL 崩溃冷对账</div>
+        <ul class="check-list">
+          <li><span class="pass-tag">PASS</span><strong>1. 非阻塞并发双项目派发</strong>：同一 Zeus 线程先后 <code>19.57s</code> / <code>12.05s</code> 非阻塞派发 F3 与 F5，墙钟重叠 <strong>484.36s</strong>，4 名工兵重叠 <strong>103.5s</strong>，双路 <code>os_bwrap</code> Argus 重叠 <strong>~129s</strong>。</li>
+          <li><span class="pass-tag">PASS</span><strong>2. 多项目 Dock 分组拍板零串台</strong>：<code>All (2)</code> / 单项目胶囊 + 阶段徽标；拍板 Project A 后 Project B 状态与 <code>updated_at</code> 零变动；左舞台切项目完整保留中央草稿。</li>
+          <li><span class="pass-tag">PASS</span><strong>3. 零锁零串台双仓交付</strong>：<code>database is locked = 0</code>、跨项目串台 = <code>0</code>、浏览器 Forensic = <code>0</code>；F3 经 Argus R1 捕 HTTP 500 竞态 → R2 <strong>103/103 PASS</strong>；F5 R1 <strong>99/99 PASS</strong>。</li>
+          <li><span class="pass-tag">PASS</span><strong>4. 双项目运行中 <code>pkill -9</code> 崩溃冷对账</strong>：双项目并行运行中发送 <code>SIGKILL</code>，冷重启后孤儿 <code>running_runs</code> / <code>running_workers</code> / <code>running_delegations</code> 全部归零，<code>clarify = 0</code>，<code>failed_dbs = []</code>。</li>
+          <li><span class="pass-tag">PASS</span><strong>5. 全量实机截图与报告核验</strong>：5 张 <code>1440×900</code> 真机截图逐张目视确认通过。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 3: Filterable Before vs After Matrix -->
+  <section class="sec" id="matrix">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">3. Before (<code>v0.4.0</code>) vs. After (<code>v0.5.0</code>) 工程维度对照表</h2>
+        <p class="sec-sub">按子系统筛选对照 <code>v0.4.0</code> 到 <code>v0.5.0</code> 的架构与体验跃迁。</p>
+      </div>
+      <div class="filter-bar" role="group" aria-label="维度筛选">
+        <button type="button" class="filter-btn active" data-cat-filter="all">全部维度</button>
+        <button type="button" class="filter-btn" data-cat-filter="conc">并发与派工</button>
+        <button type="button" class="filter-btn" data-cat-filter="store">存储与冷对账</button>
+        <button type="button" class="filter-btn" data-cat-filter="stage">实时舞台与拓扑</button>
+        <button type="button" class="filter-btn" data-cat-filter="ux">多项目裁决 UX</button>
+      </div>
+    </div>
+    <div class="card">
+      <table>
+        <thead>
+          <tr>
+            <th>演进维度</th>
+            <th>v0.4.0 基线</th>
+            <th>v0.5.0 现状</th>
+            <th>实测/PR 证据</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr data-cat="conc">
+            <td><strong>单框跨项目派工</strong></td>
+            <td><code>_exec_lock</code> 串行阻塞后续对话回合</td>
+            <td><code>_exec_lock</code> 缩容 + <code>ProjectHermesBridgeRunner</code> per-project 异步车道</td>
+            <td><code>#631</code> · 双项目重叠 <strong>484.36s</strong></td>
+          </tr>
+          <tr data-cat="conc">
+            <td><strong>并发执行池规模</strong></td>
+            <td>较低默认并发限制，偏单项目波次</td>
+            <td><code>RunSupervisor</code> 默认 <strong>12</strong> 并发池，支持 4+ 工兵与双 Argus 并发</td>
+            <td><code>#631</code> · 4 工兵重叠 103.5s</td>
+          </tr>
+          <tr data-cat="store">
+            <td><strong>SQLite 并发写保护</strong></td>
+            <td>粗粒度锁在高并发下易争抢</td>
+            <td><code>RunStore</code> / <code>GlobalStore</code> 按 <code>db_path</code> 分片锁 + 指数退避重试</td>
+            <td><code>#631</code> · 8 线程压测 &amp; 实机 <strong>0 locked</strong></td>
+          </tr>
+          <tr data-cat="store">
+            <td><strong>崩溃后启动冷对账</strong></td>
+            <td>单库视角清理孤儿运行</td>
+            <td>统一遍历 <code>global.db</code> 与全部项目库，输出 <code>failed_dbs</code> 告警</td>
+            <td><code>#631</code> · 双项目 <code>pkill -9</code> 孤儿全归零</td>
+          </tr>
+          <tr data-cat="stage">
+            <td><strong>动态执行进度拓扑</strong></td>
+            <td>仅呈现已执行的实线 MCP 事实节点</td>
+            <td>实线 MCP 事实 + 虚线 <code>update_plan</code> + <code>plan_step_id</code> 原地充血 + 尾端护栏</td>
+            <td><code>#628</code> · 4 次自主 <code>update_plan</code></td>
+          </tr>
+          <tr data-cat="stage">
+            <td><strong>四方讨论实时可视</strong></td>
+            <td>折叠文本汇总，讨论过程黑盒</td>
+            <td>Orca 风格 FIFO 不抢话气泡剧场 + Round 2 有向交叉挑刺 SVG 连线</td>
+            <td><code>#629</code> · 9 条挑刺连线，零遮挡</td>
+          </tr>
+          <tr data-cat="stage">
+            <td><strong>主屏舞台布局</strong></td>
+            <td>单一中央流 + 需点进 L2 详情页</td>
+            <td>左侧实时舞台（默认展开/一键折叠，Align↔Execute 自动切屏）| 中央对话区</td>
+            <td><code>#629</code> · 交棒自动切屏实测 PASS</td>
+          </tr>
+          <tr data-cat="ux">
+            <td><strong>多项目裁决与服务锁</strong></td>
+            <td>扁平待裁决流 + <code>zeus_service</code> 粗锁</td>
+            <td>细粒度锁 + Dock 项目分组筛选胶囊（<code>All</code>/单项目/阶段徽标）+ 左舞台项目切换</td>
+            <td><code>#633</code> · 拍板零串台、切屏保草稿</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Section 4: Version Roadmap Ladder -->
+  <section class="sec" id="ladder">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title">4. Olympus4SWE 版本演进阶梯（<code>v0.1.0 → v0.5.0</code>）</h2>
+        <p class="sec-sub">每一代版本均以可复现真机实测与 CI 架构不变量收敛收口。</p>
+      </div>
+    </div>
+    <div class="ladder">
+      <div class="step-box">
+        <span class="step-ver">v0.1.0</span>
+        <h4>确定性控制底座</h4>
+        <p>单项目 SDLC 契约、SHA-256 指纹、写域校验与 SQLite 状态库落地。</p>
+      </div>
+      <div class="step-box">
+        <span class="step-ver">v0.2.0</span>
+        <h4>纯外部驱动与双层工作台</h4>
+        <p>确立 Zeus + Hermes 联邦编排、Nyx 本地 Markdown 底座与 L0/L2 工作台。</p>
+      </div>
+      <div class="step-box">
+        <span class="step-ver">v0.3.0</span>
+        <h4>Hermes 持久 CLI + MCP</h4>
+        <p>端到端真机验证闭环与 Hermes 原生持久会话落地。</p>
+      </div>
+      <div class="step-box">
+        <span class="step-ver">v0.4.0</span>
+        <h4>Rail → Fence &amp; 物理减法</h4>
+        <p>统一 Zeus/Hermes CLI+MCP、双一等公民驱动、Test-Diff/止损与净删 -9,269 行。</p>
+      </div>
+      <div class="step-box current">
+        <span class="step-ver" style="color: var(--teal);">v0.5.0 · 当前正式版</span>
+        <h4>单框多项目真并发 &amp; 实时舞台</h4>
+        <p>融合 v0.4.1 双态拓扑 + v0.4.2 讨论剧场 + v0.5.0 非阻塞多项目并发、分片写锁、统一冷对账与零串台 Dock。</p>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div>Olympus4SWE <strong>v0.5.0</strong> · 离线零 CDN 演进与实测归档 · <code>docs/releases/v0.5.0/v04-to-v05-evolution.html</code></div>
+    <div><a href="architecture-v05.html">← 返回 v0.5.0 全景架构图</a></div>
+  </footer>
+</main>
+
+<script>
+(function () {
+  const root = document.documentElement;
+  const themeButtons = document.querySelectorAll('[data-theme-set]');
+  function applyTheme(mode) {
+    if (mode === 'system') {
+      root.removeAttribute('data-theme');
+    } else {
+      root.setAttribute('data-theme', mode);
+    }
+    themeButtons.forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-theme-set') === mode);
+    });
+    try { localStorage.setItem('olympus-v05-theme', mode); } catch (_) {}
+  }
+  const saved = (() => { try { return localStorage.getItem('olympus-v05-theme'); } catch (_) { return null; } })();
+  applyTheme(saved || 'system');
+  themeButtons.forEach((btn) => {
+    btn.addEventListener('click', () => applyTheme(btn.getAttribute('data-theme-set')));
+  });
+
+  const catButtons = document.querySelectorAll('[data-cat-filter]');
+  const rows = document.querySelectorAll('tbody tr[data-cat]');
+  catButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cat = btn.getAttribute('data-cat-filter');
+      catButtons.forEach((b) => b.classList.toggle('active', b === btn));
+      rows.forEach((row) => {
+        const match = cat === 'all' || row.getAttribute('data-cat') === cat;
+        row.classList.toggle('hidden', !match);
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>

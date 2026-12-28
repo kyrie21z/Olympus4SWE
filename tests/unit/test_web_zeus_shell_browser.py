@@ -902,7 +902,8 @@ def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
             "Design Olympus continuous workspace"
         )
 
-        # Trigger Handoff: stays on continuous stream with 2 stitched chapter sections!
+        # Trigger Handoff from the topbar overflow menu (keeps 2 stitched chapters).
+        page.locator('[data-testid="zeus-more-menu-trigger"]').click()
         page.locator("#zeus-handoff-btn").click()
         expect(page.locator("#zeus-timeline [data-chapter-id]")).to_have_count(2, timeout=10_000)
         assert (ctx["olympus_home"] / "context" / "handoff.md").is_file()
@@ -1015,7 +1016,14 @@ def test_right_project_qa_drawer_auto_pull_digest_divider_and_routing_settings(
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.goto(f"{url}/")
 
-        # 1. Right Project Q&A Drawer automatically pulls open for buried ShipReID!
+        # 1. Right Session Recall stays collapsed on auto-pull; click expands floating panel.
+        capsule = page.locator('[data-testid="project-rail-floating-capsule"]')
+        expect(capsule).to_be_visible(timeout=10_000)
+        expect(capsule).to_have_attribute("data-project-slug", "shipreid")
+        expect(capsule).to_have_attribute("data-auto-pulled", "true")
+        expect(page.locator("#zeus-project-context-rail")).to_have_count(0)
+        page.locator('[data-testid="project-rail-floating-trigger"]').click()
+
         rail = page.locator("#zeus-project-context-rail")
         expect(rail).to_be_visible(timeout=10_000)
         expect(rail).to_have_attribute("data-project-slug", "shipreid")
@@ -3245,7 +3253,8 @@ def test_tool_call_disclosure_copy_and_chapter_markdown_export(
         assert copied_payload["ok"] is True
         assert copied_payload["arguments"] == {"query": "composer focus #414", "limit": 3}
 
-        # Export current chapter to Markdown file via topbar button.
+        # Export current chapter to Markdown file via topbar overflow menu.
+        page.locator('[data-testid="zeus-more-menu-trigger"]').click()
         export_btn = page.locator("#zeus-export-markdown-btn")
         expect(export_btn).to_be_visible()
         with page.expect_download(timeout=10_000) as download_info:

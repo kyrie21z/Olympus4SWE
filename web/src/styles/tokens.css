@@ -114,6 +114,7 @@
   --shadow-composer: var(--composer-shadow);
   --shadow-popover: var(--popover-shadow);
   --shadow-sheet: var(--sheet-shadow);
+  --shadow-edge: var(--edge-shadow-subtle);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   --animate-status-pulse: status-pulse 2s infinite;
@@ -236,6 +237,15 @@
   --composer-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 6px 20px -12px rgb(0 0 0 / 12%);
   --popover-shadow: 0 10px 30px -10px rgb(0 0 0 / 16%), 0 2px 8px -2px rgb(0 0 0 / 8%);
   --sheet-shadow: -16px 0 40px -16px rgb(0 0 0 / 18%);
+  --edge-inset-top: 16px;
+  --edge-inset-x: 16px;
+  --edge-inset-bottom: 16px;
+  --edge-surface: color-mix(in srgb, var(--card) 84%, var(--background));
+  --edge-surface-hover: color-mix(in srgb, var(--card) 96%, var(--background));
+  --edge-panel-surface: color-mix(in srgb, var(--card) 95%, var(--background));
+  --edge-border: color-mix(in srgb, var(--border) 74%, transparent);
+  --edge-border-hover: color-mix(in srgb, var(--primary) 34%, var(--border));
+  --edge-shadow-subtle: 0 6px 22px -12px rgb(24 24 27 / 12%), 0 1px 3px rgb(24 24 27 / 4%);
   --control-highlight: inset 0 1px 0 rgb(255 255 255 / 16%);
   --control-pressed: inset 0 1px 0 rgb(0 0 0 / 8%);
   --backdrop-scrim: rgba(9, 9, 11, 0.42);
@@ -393,6 +403,12 @@
   --composer-shadow: 0 14px 32px -18px rgb(0 0 0 / 85%), inset 0 1px 0 rgb(255 255 255 / 4%);
   --popover-shadow: 0 20px 48px -16px rgb(0 0 0 / 85%), inset 0 1px 0 rgb(255 255 255 / 5%);
   --sheet-shadow: -20px 0 48px -16px rgb(0 0 0 / 85%);
+  --edge-surface: color-mix(in srgb, var(--card) 82%, var(--background));
+  --edge-surface-hover: color-mix(in srgb, var(--card) 94%, var(--background));
+  --edge-panel-surface: color-mix(in srgb, var(--card) 95%, var(--background));
+  --edge-border: rgba(255, 255, 255, 0.08);
+  --edge-border-hover: color-mix(in srgb, var(--primary) 40%, rgba(255, 255, 255, 0.14));
+  --edge-shadow-subtle: 0 12px 32px -16px rgb(0 0 0 / 60%), inset 0 1px 0 rgb(255 255 255 / 4%);
   --backdrop-scrim: rgba(0, 0, 0, 0.65);
 
   /* ── Harmonized Ariadne L2 Dark Tokens ── */

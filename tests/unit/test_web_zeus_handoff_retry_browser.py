@@ -436,6 +436,11 @@ def test_project_context_rail_renders_inline_bold_and_code_without_raw_asterisks
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.goto(f"{ctx['url']}/")
 
+        capsule = page.locator('[data-testid="project-rail-floating-capsule"]')
+        expect(capsule).to_be_visible(timeout=10_000)
+        expect(capsule).to_have_attribute("data-project-slug", "beta")
+        page.locator('[data-testid="project-rail-floating-trigger"]').click()
+
         rail = page.locator("#zeus-project-context-rail")
         expect(rail).to_be_visible(timeout=10_000)
         expect(rail).to_have_attribute("data-project-slug", "beta")

@@ -28,6 +28,7 @@ import {
   Loader2,
   MessageSquare,
   Moon,
+  MoreHorizontal,
   PanelLeft,
   Pencil,
   RefreshCw,
@@ -174,6 +175,7 @@ import { ToolCallDisclosure } from "./ToolCallDisclosure";
 import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
+import { Popover, PopoverPopup, PopoverTrigger } from "./ui/popover";
 import { ScrollArea } from "./ui/scroll-area";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
@@ -546,6 +548,8 @@ export function ZeusShell({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [projectRailSlug, setProjectRailSlug] = useState<string | null>(null);
+  const [projectRailExpanded, setProjectRailExpanded] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [projectRailMeta, setProjectRailMeta] = useState<{
     source?: string | null;
     reason?: string | null;
@@ -1109,6 +1113,7 @@ export function ZeusShell({
     ) => {
       setProjectRailSlug(slug);
       setProjectRailMeta(meta ?? null);
+      setProjectRailExpanded(meta?.autoPulled !== true);
       setProjectRailRefresh((n) => n + 1);
     },
     [],
@@ -1224,6 +1229,7 @@ export function ZeusShell({
         }
       }
     }
+    setProjectRailExpanded(false);
     setProjectRailSlug(null);
   }, [projectRailSlug, activeTurn?.turn_id, allChronologicalMessages]);
 
@@ -3646,35 +3652,30 @@ export function ZeusShell({
 
       {/* ── Main Surface Column ── */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Quiet 52px Topbar (Zero Nyx pill, zero mystery engine pill) */}
+        {/* Quiet 52px Topbar — L0 restraint: brand anchor, title, active decision signal, search + single overflow menu */}
         <header
           className={cn(
-            "flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border bg-background/95 pr-3 backdrop-blur-xs sm:pr-4",
-            sidebarPinned ? "pl-4" : "pl-12",
+            "flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-background/90 pr-4 backdrop-blur-xs sm:pr-5",
+            sidebarPinned ? "pl-5" : "pl-12",
           )}
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
 
             {activeMode === "zeus" && (
               <>
                 <div className="flex min-w-0 items-center gap-2">
-                  <StatusDot
-                    tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "ok"}
-                    pulse={runningCount > 0}
-                  />
+                  {!sidebarPinned && <OlympusMark size={18} className="shrink-0" />}
                   <h1 className="zeus-title truncate font-display text-sm font-medium tracking-tight text-foreground">
                     {t("Zeus · 主控对话")}
                   </h1>
                   {showChapterSubtitle && (
-                    <span className="hidden max-w-[220px] truncate text-xs text-muted-foreground md:inline">
+                    <span className="hidden max-w-[200px] truncate text-xs text-muted-foreground/65 md:inline">
                       · {activeChapterTitle}
                     </span>
                   )}
                 </div>
 
-                <Separator orientation="vertical" className="mx-1 hidden sm:block" />
-
-                {/* Live Attention Capsule — minimalist status badge focusing Composer Dock */}
+                {/* Live Attention Indicator — quiet metadata at rest; sole amber emphasis when decisions await */}
                 <Button
                   type="button"
                   id="zeus-live-capsule"
@@ -3696,22 +3697,18 @@ export function ZeusShell({
                     }
                   }}
                   className={cn(
-                    "gap-1.5 text-xs font-medium tabular-nums",
+                    "tabular-nums",
                     effectivePendingCount > 0
-                      ? "border-warning/40 bg-warning-surface text-warning-foreground hover:bg-warning-surface"
-                      : "text-muted-foreground hover:text-foreground",
+                      ? "gap-1.5 border-warning/40 bg-warning-surface text-xs font-medium text-warning-foreground hover:bg-warning-surface"
+                      : "gap-1.5 px-1.5 text-2xs font-normal text-muted-foreground/70 hover:bg-transparent hover:text-muted-foreground",
                   )}
                 >
-                  <StatusDot
-                    tone={
-                      effectivePendingCount > 0
-                        ? "warn"
-                        : runningCount > 0
-                          ? "live"
-                          : "muted"
-                    }
-                    pulse={runningCount > 0}
-                  />
+                  {(effectivePendingCount > 0 || runningCount > 0) && (
+                    <StatusDot
+                      tone={effectivePendingCount > 0 ? "warn" : "live"}
+                      pulse={runningCount > 0}
+                    />
+                  )}
                   <span className="truncate">
                     {t("{running} 项推进中 · {pending} 项待裁决", {
                       running: runningCount,
@@ -3725,11 +3722,11 @@ export function ZeusShell({
                     type="button"
                     id="zeus-live-stage-drawer-trigger"
                     data-testid="live-stage-drawer-trigger"
-                    variant="outline"
+                    variant="ghost"
                     size="compact"
                     aria-expanded={liveStageExpanded}
                     onClick={() => setLiveStageExpanded((prev) => !prev)}
-                    className="inline-flex gap-1.5 border-primary/35 bg-primary/[0.06] text-xs font-medium text-foreground hover:bg-primary/10 xl:hidden"
+                    className="inline-flex gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground xl:hidden"
                     title={t("展开实时执行舞台悬浮窗")}
                   >
                     <StatusDot
@@ -3748,7 +3745,8 @@ export function ZeusShell({
 
             {activeMode === "context" && (
               <div className="flex items-center gap-2">
-                <StickyNote className="size-4 text-primary" />
+                {!sidebarPinned && <OlympusMark size={18} className="shrink-0" />}
+                <StickyNote className="size-3.5 text-muted-foreground" />
                 <h1 className="font-display text-sm font-medium tracking-tight text-foreground">
                   {t("Nyx 记忆便签")}
                 </h1>
@@ -3757,7 +3755,8 @@ export function ZeusShell({
 
             {activeMode === "settings" && (
               <div className="flex items-center gap-2">
-                <Settings className="size-4 text-primary" />
+                {!sidebarPinned && <OlympusMark size={18} className="shrink-0" />}
+                <Settings className="size-3.5 text-muted-foreground" />
                 <h1 className="font-display text-sm font-medium tracking-tight text-foreground">
                   {t("工作台设置")}
                 </h1>
@@ -3766,90 +3765,188 @@ export function ZeusShell({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {canExportMarkdown && (
-              <Button
-                type="button"
-                id="zeus-export-markdown-btn"
-                variant="ghost"
-                size="compact"
-                onClick={handleExportMarkdown}
-                className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
-                aria-label={t("导出 Markdown")}
-                title={t("导出当前章节为 Markdown 文件")}
-              >
-                <Download className="size-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">{t("导出 Markdown")}</span>
-              </Button>
-            )}
-
-            {canHandoff && (
-              <Button
-                type="button"
-                id="zeus-handoff-btn"
-                variant="ghost"
-                size="compact"
-                disabled={handingOff || isThreadBusyForHandoff}
-                onClick={() => void handleHandoffChapter()}
-                className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
-                title={t("整理当前阶段写入 handoff.md，并在连续流中轻装继续")}
-              >
-                <Sparkles className="size-3.5 text-primary" />
-                <span className="hidden sm:inline">
-                  {handingOff ? t("交接中…") : t("阶段交接")}
-                </span>
-              </Button>
-            )}
-
             <Button
               type="button"
               id="zeus-command-palette-trigger"
-              variant="outline"
+              variant="ghost"
               size="compact"
               aria-label={t("打开全局命令面板")}
               title={t("打开全局命令面板 ({mod}+K)", { mod: modKeyLabel })}
               onClick={() => {
                 setShortcutsOpen(false);
+                setMoreMenuOpen(false);
                 setCommandPaletteOpen(true);
               }}
-              className="gap-1.5 border-border/80 bg-card/70 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+              className="gap-1.5 text-xs text-muted-foreground/80 hover:text-foreground"
             >
-              <Search className="size-3.5 text-primary/85" />
-              <span className="hidden md:inline">{t("命令面板")}</span>
-              <Kbd>{isMac ? "⌘K" : "Ctrl+K"}</Kbd>
+              <Search className="size-3.5" aria-hidden="true" />
+              <Kbd className="hidden sm:inline-flex">{isMac ? "⌘K" : "Ctrl+K"}</Kbd>
             </Button>
 
-            <Button
-              type="button"
-              id="zeus-shortcuts-trigger"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={t("打开快捷键速查表")}
-              title={t("快捷键速查表 (?)")}
-              onClick={() => {
-                setCommandPaletteOpen(false);
-                setShortcutsOpen(true);
-              }}
-            >
-              <Keyboard className="size-3.5 text-muted-foreground" />
-            </Button>
+            <Popover open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
+              <PopoverTrigger
+                id="zeus-more-menu-trigger"
+                data-testid="zeus-more-menu-trigger"
+                aria-label={t("更多操作与偏好设置")}
+                title={t("更多操作与偏好设置")}
+                className={cn(
+                  "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                  moreMenuOpen && "bg-accent text-foreground",
+                )}
+              >
+                <MoreHorizontal className="size-4" aria-hidden="true" />
+              </PopoverTrigger>
+              <PopoverPopup
+                align="end"
+                sideOffset={8}
+                data-testid="zeus-more-menu-popover"
+                className="w-[260px] border-border/80 p-2"
+              >
+                {(canHandoff || canExportMarkdown) && (
+                  <>
+                    <div className="px-2.5 pt-1 pb-1.5 text-3xs font-medium tracking-wider text-muted-foreground/75">
+                      {t("当前会话")}
+                    </div>
+                    <div className="flex flex-col gap-0.5">
+                      {canHandoff && (
+                        <button
+                          type="button"
+                          id="zeus-handoff-btn"
+                          disabled={handingOff || isThreadBusyForHandoff}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void handleHandoffChapter();
+                          }}
+                          title={t("整理当前阶段写入 handoff.md，并在连续流中轻装继续")}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent active:scale-[0.99] disabled:pointer-events-none disabled:opacity-45"
+                        >
+                          <span className="inline-flex items-center gap-2.5">
+                            <Sparkles className="size-3.5 text-primary/85" aria-hidden="true" />
+                            <span>{handingOff ? t("交接中…") : t("阶段交接")}</span>
+                          </span>
+                        </button>
+                      )}
+                      {canExportMarkdown && (
+                        <button
+                          type="button"
+                          id="zeus-export-markdown-btn"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            handleExportMarkdown();
+                          }}
+                          aria-label={t("导出 Markdown")}
+                          title={t("导出当前章节为 Markdown 文件")}
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent active:scale-[0.99]"
+                        >
+                          <span className="inline-flex items-center gap-2.5">
+                            <Download className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                            <span>{t("导出 Markdown")}</span>
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                    <Separator className="my-2 opacity-60" />
+                  </>
+                )}
 
-            <Button
-              type="button"
-              id="theme-toggle"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={theme === "dark" ? t("切换到浅色") : t("切换到深色")}
-              title={theme === "dark" ? t("切换到浅色") : t("切换到深色")}
-              onClick={onToggleTheme}
-            >
-              {theme === "dark" ? (
-                <Sun className="size-3.5 text-primary/85" />
-              ) : (
-                <Moon className="size-3.5 text-primary/85" />
-              )}
-            </Button>
+                <div className="px-2.5 pt-1 pb-1.5 text-3xs font-medium tracking-wider text-muted-foreground/75">
+                  {t("外观与语言")}
+                </div>
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5">
+                    <span className="inline-flex items-center gap-2.5 text-xs text-foreground">
+                      {theme === "dark" ? (
+                        <Moon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      ) : (
+                        <Sun className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      )}
+                      <span>{t("主题外观")}</span>
+                    </span>
+                    <div className="inline-flex items-center rounded-md border border-border/70 bg-secondary/70 p-0.5">
+                      <button
+                        type="button"
+                        id={theme === "dark" ? "theme-toggle" : undefined}
+                        aria-label={t("切换到浅色")}
+                        aria-pressed={theme === "light"}
+                        onClick={() => onSetTheme("light")}
+                        className={cn(
+                          "cursor-pointer rounded px-2 py-0.5 text-3xs font-medium transition-colors",
+                          theme === "light"
+                            ? "bg-card text-foreground shadow-2xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {t("浅色")}
+                      </button>
+                      <button
+                        type="button"
+                        id={theme === "light" ? "theme-toggle" : undefined}
+                        aria-label={t("切换到深色")}
+                        aria-pressed={theme === "dark"}
+                        onClick={() => onSetTheme("dark")}
+                        className={cn(
+                          "cursor-pointer rounded px-2 py-0.5 text-3xs font-medium transition-colors",
+                          theme === "dark"
+                            ? "bg-card text-foreground shadow-2xs"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {t("深色")}
+                      </button>
+                    </div>
+                  </div>
 
-            <LocaleToggle />
+                  <div className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5">
+                    <span className="inline-flex items-center gap-2.5 text-xs text-foreground">
+                      <Languages className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      <span>{t("界面语言")}</span>
+                    </span>
+                    <LocaleToggle className="h-6 rounded-md border border-border/70 bg-secondary/70 px-2.5 text-3xs hover:bg-card" />
+                  </div>
+                </div>
+
+                <Separator className="my-2 opacity-60" />
+
+                <div className="px-2.5 pt-1 pb-1.5 text-3xs font-medium tracking-wider text-muted-foreground/75">
+                  {t("工作台")}
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    id="zeus-shortcuts-trigger"
+                    aria-label={t("打开快捷键速查表")}
+                    title={t("快捷键速查表 (?)")}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setCommandPaletteOpen(false);
+                      setShortcutsOpen(true);
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent active:scale-[0.99]"
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <Keyboard className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      <span>{t("快捷键速查表")}</span>
+                    </span>
+                    <Kbd>?</Kbd>
+                  </button>
+                  <button
+                    type="button"
+                    id="zeus-menu-settings-btn"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      onNavigate({ kind: "settings" });
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent active:scale-[0.99]"
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <Settings className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      <span>{t("工作台设置")}</span>
+                    </span>
+                    <ArrowUpRight className="size-3 text-muted-foreground/70" aria-hidden="true" />
+                  </button>
+                </div>
+              </PopoverPopup>
+            </Popover>
           </div>
         </header>
 
@@ -4063,17 +4160,16 @@ export function ZeusShell({
                                       onClick={() =>
                                         openProjectRail(msg.project_slug!, { autoPulled: false })
                                       }
-                                      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2 py-0.5 font-mono text-3xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-secondary/70 px-2 py-0.5 font-mono text-3xs text-muted-foreground/85 transition-colors hover:bg-primary/10 hover:text-primary"
                                       title={t("在右侧查看该项目历史问答")}
                                     >
-                                      <FolderGit2 className="size-2.5 text-primary/80" />
                                       <span>#{msg.project_slug}</span>
                                     </button>
                                   )}
                                 </div>
                                 <div
                                   className={cn(
-                                    "max-w-[82%] rounded-2xl border border-border/60 bg-message px-4 py-2.5 text-sm leading-relaxed text-message-foreground transition-all",
+                                    "max-w-[80%] rounded-2xl border border-border/45 bg-message px-4 py-2.5 text-sm leading-[1.7] text-message-foreground transition-all",
                                     isHighlighted && "bg-primary/[0.08] ring-2 ring-primary/65",
                                   )}
                                 >
@@ -4160,10 +4256,9 @@ export function ZeusShell({
                                     onClick={() =>
                                       openProjectRail(msg.project_slug!, { autoPulled: false })
                                     }
-                                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-border/80 bg-card px-2 py-0.5 font-mono text-3xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-secondary/70 px-2 py-0.5 font-mono text-3xs text-muted-foreground/85 transition-colors hover:bg-primary/10 hover:text-primary"
                                     title={t("在右侧查看该项目历史问答")}
                                   >
-                                    <FolderGit2 className="size-2.5 text-primary/80" />
                                     <span>#{msg.project_slug}</span>
                                   </button>
                                 )}
@@ -4182,7 +4277,7 @@ export function ZeusShell({
                                 )}
                               </div>
 
-                              <div className="zeus-assistant-text min-w-0 pl-6 text-sm leading-relaxed break-words text-foreground">
+                              <div className="zeus-assistant-text min-w-0 pl-6 text-sm leading-[1.7] break-words text-foreground">
                                 <MarkdownContent content={renderedAssistantMarkdown} />
                               </div>
 
@@ -4238,19 +4333,19 @@ export function ZeusShell({
                             <div
                               key={dig.digest_id}
                               data-digest-id={dig.digest_id}
-                              className="my-1 rounded-xl border border-dashed border-primary/35 bg-primary/[0.04] px-3.5 py-2.5 text-xs"
+                              className="my-2 border-y border-border/55 py-2.5 text-xs"
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-2 text-foreground">
-                                  <Clock className="size-3.5 shrink-0 text-primary" />
-                                  <span className="font-medium">{triggerLabel}</span>
-                                  <span className="font-mono text-3xs text-muted-foreground">
+                                <div className="flex items-center gap-2 text-muted-foreground">
+                                  <Clock className="size-3.5 shrink-0 text-muted-foreground/75" />
+                                  <span className="font-medium text-foreground/85">{triggerLabel}</span>
+                                  <span className="font-mono text-3xs text-muted-foreground/75">
                                     gen#{dig.generation} · {dig.message_count} {t("条对话")}
                                   </span>
                                 </div>
                                 <button
                                   type="button"
-                                  className="inline-flex cursor-pointer items-center gap-1 text-2xs font-medium text-primary hover:underline"
+                                  className="inline-flex cursor-pointer items-center gap-1 text-2xs font-medium text-muted-foreground transition-colors hover:text-primary"
                                   onClick={() =>
                                     setExpandedDigests((prev) => ({
                                       ...prev,
@@ -4395,7 +4490,7 @@ export function ZeusShell({
                               className="ml-6 flex flex-col gap-2"
                             >
                             <div
-                              className="zeus-delegation-capsule flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5 shadow-2xs"
+                              className="zeus-delegation-capsule flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/65 bg-card/75 px-3.5 py-2.5"
                               data-delegation-id={del.delegation_id}
                               data-status={del.status}
                             >
@@ -5126,6 +5221,8 @@ export function ZeusShell({
           {projectRailSlug && (
             <ProjectContextRail
               projectSlug={projectRailSlug}
+              expanded={projectRailExpanded}
+              onToggleExpanded={() => setProjectRailExpanded((prev) => !prev)}
               routingSource={projectRailMeta?.source}
               routingReason={projectRailMeta?.reason}
               autoPulled={projectRailMeta?.autoPulled}

@@ -797,6 +797,16 @@ export const EN: Record<string, string> = {
   "议事席播放控制": "Council playback controls",
   "Olympus Council · 议事席": "Olympus Council · Chamber",
   "进入详情": "Details",
+  "更多操作与偏好设置": "More actions & preferences",
+  "当前会话": "Session",
+  "外观与语言": "Appearance & Language",
+  "工作台": "Workspace",
+  "主题外观": "Theme",
+  "会话召回": "Session Recall",
+  "自动召回": "Auto-recalled",
+  "展开会话召回": "Expand session recall",
+  "收起会话召回": "Collapse session recall",
+  "关闭会话召回": "Dismiss session recall",
 };
 
 export const ZH: Record<string, string> = {};

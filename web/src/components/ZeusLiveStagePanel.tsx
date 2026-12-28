@@ -373,7 +373,7 @@ export function ZeusLiveStagePanel({
                 return (
                   <div
                     key={entry.projectKey}
-                    className="zeus-live-stage-capsule shadow-popover"
+                    className="zeus-live-stage-capsule shadow-edge"
                     data-testid={`live-stage-liveness-row-${slugOrKey}`}
                     data-liveness={liveness.state}
                     data-heartbeat-label={liveness.heartbeatLabel}
@@ -452,7 +452,7 @@ export function ZeusLiveStagePanel({
                 <button
                   type="button"
                   data-testid="live-stage-overflow-trigger"
-                  className="zeus-live-stage-overflow-pill shadow-popover"
+                  className="zeus-live-stage-overflow-pill shadow-edge"
                   onClick={onToggleExpanded}
                 >
                   <span>
@@ -464,7 +464,7 @@ export function ZeusLiveStagePanel({
             </div>
           ) : (
             <div
-              className="zeus-live-stage-capsule shadow-popover"
+              className="zeus-live-stage-capsule shadow-edge"
               data-testid="live-stage-floating-capsule"
               data-expanded={expanded ? "true" : "false"}
             >
@@ -527,7 +527,7 @@ export function ZeusLiveStagePanel({
               data-active-project={
                 activeProjectEntry?.projectSlug ?? activeProjectEntry?.projectKey ?? ""
               }
-              className="zeus-live-stage-floating shadow-popover"
+              className="zeus-live-stage-floating shadow-edge"
               aria-label={t("左侧实时执行舞台悬浮窗")}
             >
               {renderStageInner("floating")}

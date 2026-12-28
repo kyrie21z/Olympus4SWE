@@ -407,6 +407,7 @@ class WorkerOrchestrator:
         self._thread_runs: dict[str, str] = {}
         self._thread_specs: dict[str, AcceptanceSpec] = {}
         self._thread_verification_rounds: dict[str, int] = {}
+        self._thread_failed_verification_rounds: dict[str, int] = {}
         self._thread_extra_rounds: dict[str, int] = {}
         self._thread_unlock_keys: dict[str, set[str]] = {}
         self._thread_last_verdicts: dict[str, str] = {}
@@ -1706,6 +1707,7 @@ class WorkerOrchestrator:
                 self._hydrated_threads.add(thread_id)
                 return
             max_round = self._thread_verification_rounds.get(thread_id, 0)
+            consecutive_non_pass = self._thread_failed_verification_rounds.get(thread_id, 0)
             extra_total = 0
             latest_spec_hash: str | None = None
             for run_id in run_ids:
@@ -1736,6 +1738,13 @@ class WorkerOrchestrator:
                                 "unverified_only",
                             }:
                                 self._thread_last_verdicts[thread_id] = raw_verdict
+                            if raw_verdict == "pass":
+                                consecutive_non_pass = 0
+                                extra_total = 0
+                            elif raw_verdict is None and rnd > 0:
+                                consecutive_non_pass = max(consecutive_non_pass + 1, rnd)
+                            else:
+                                consecutive_non_pass += 1
                     elif ev_type == VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED:
                         extra_total += int(payload.get("extra_rounds", 0) or 0)
                         gkey = payload.get("grant_key")
@@ -1751,6 +1760,7 @@ class WorkerOrchestrator:
 
             if max_round > 0:
                 self._thread_verification_rounds[thread_id] = max_round
+            self._thread_failed_verification_rounds[thread_id] = consecutive_non_pass
             if extra_total > 0:
                 self._thread_extra_rounds[thread_id] = max(
                     self._thread_extra_rounds.get(thread_id, 0),
@@ -1883,14 +1893,26 @@ class WorkerOrchestrator:
         with self._lock:
             existing_keys = self._thread_unlock_keys.setdefault(thread_id, set())
             if clean_key is not None and clean_key in existing_keys:
-                return MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
+                passed_offset = max(
+                    0,
+                    self._thread_verification_rounds.get(thread_id, 0)
+                    - self._thread_failed_verification_rounds.get(thread_id, 0),
+                )
+                return passed_offset + MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(
+                    thread_id, 0
+                )
             self._thread_extra_rounds[thread_id] = (
                 self._thread_extra_rounds.get(thread_id, 0) + grant
             )
             if clean_key is not None:
                 existing_keys.add(clean_key)
             self._thread_escalation_drafts.pop(thread_id, None)
-            new_cap = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds[thread_id]
+            passed_offset = max(
+                0,
+                self._thread_verification_rounds.get(thread_id, 0)
+                - self._thread_failed_verification_rounds.get(thread_id, 0),
+            )
+            new_cap = passed_offset + MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds[thread_id]
         run_id = self._ensure_backing_run(thread_id)
         payload: dict[str, Any] = {
             "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
@@ -2247,8 +2269,11 @@ class WorkerOrchestrator:
 
         with self._lock:
             used_rounds = self._thread_verification_rounds.get(thread_id, 0)
-            max_allowed = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
-            if used_rounds >= max_allowed:
+            failed_rounds = self._thread_failed_verification_rounds.get(thread_id, 0)
+            stop_loss_cap = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
+            passed_offset = max(0, used_rounds - failed_rounds)
+            max_allowed = passed_offset + stop_loss_cap
+            if failed_rounds >= stop_loss_cap:
                 last_verdict = self._thread_last_verdicts.get(thread_id, "fail")
                 blocked_verdict = last_verdict if last_verdict != "pass" else "fail"
                 existing_draft = self._thread_escalation_drafts.get(thread_id)
@@ -2269,13 +2294,16 @@ class WorkerOrchestrator:
                     "verdict": blocked_verdict,
                     "error": (
                         f"Independent verification stop-loss cap reached "
-                        f"({used_rounds}/{max_allowed} rounds, last_verdict={blocked_verdict}). "
+                        f"({failed_rounds}/{stop_loss_cap} consecutive non-pass rounds, "
+                        f"last_verdict={blocked_verdict}). "
                         "Escalate to Zeus/user before spending more verification budget."
                     ),
                     "escalation_draft": existing_draft,
                 }
             next_round = used_rounds + 1
+            next_failed_rounds = failed_rounds + 1
             self._thread_verification_rounds[thread_id] = next_round
+            self._thread_failed_verification_rounds[thread_id] = next_failed_rounds
 
         resolved_tier: VerificationRiskTier = (
             risk_tier or (spec.risk_tier if spec is not None else "standard")
@@ -2502,6 +2530,10 @@ class WorkerOrchestrator:
         receipt_path = self.holdout_vault.save_receipt(receipt)
         with self._lock:
             self._thread_last_verdicts[thread_id] = receipt.verdict
+            if receipt.verdict == "pass":
+                self._thread_failed_verification_rounds[thread_id] = 0
+                self._thread_extra_rounds[thread_id] = 0
+                self._thread_escalation_drafts.pop(thread_id, None)
 
         self._emit_event(
             run_id,
@@ -2536,7 +2568,7 @@ class WorkerOrchestrator:
 
         stop_loss_triggered = False
         escalation_draft: dict[str, Any] | None = None
-        if receipt.verdict != "pass" and next_round >= max_allowed:
+        if receipt.verdict != "pass" and next_failed_rounds >= stop_loss_cap:
             stop_loss_triggered = True
             if self.active_worker_ids(thread_id=thread_id):
                 self.cancel_all_active(

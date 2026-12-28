@@ -6,6 +6,8 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from olympus.core.contracts import BudgetPolicy, ProjectRecord, RunMode, RunStatus, WorkerRecord
 from olympus.core.store import RunStore
 from olympus.harness.antigravity import AntigravityDriver, _Turn
@@ -208,3 +210,168 @@ def test_zeus_active_run_count_excludes_idle_created_orch_shell(tmp_path: Path) 
         context_path=str(home / "context.md"),
     )
     assert bridge._count_active_runs_for_project(proj) == 1
+
+
+def test_stop_loss_resets_after_pass_verdicts_across_tasks_and_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prior PASS rounds on a persistent thread must not trigger stop-loss on later tasks."""
+    import json
+    import subprocess
+
+    from olympus.harness.driver import DriverRegistry
+    from olympus.session.worker_orchestrator import WorkerOrchestrator, WorkerOrchestratorConfig
+
+    home = tmp_path / "olympus-home"
+    monkeypatch.setenv("OLYMPUS_HOME", str(home))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    verdict_mode = {"fail": False}
+    criteria_ids: list[str] = []
+
+    class _StubVerifierDriver:
+        name = "pi"
+
+        def is_available(self) -> bool:
+            return True
+
+        def run_turn(self, req: DriverTurnRequest) -> TurnOutcome:
+            artifacts_dir = Path(req.write_scope[0])
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+            shot = artifacts_dir / "shot.png"
+            shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+            if verdict_mode["fail"]:
+                payload = {
+                    "summary": "Failed criterion",
+                    "items": [
+                        {
+                            "source": "acceptance_spec",
+                            "item_id": cid,
+                            "title": f"Check {cid}",
+                            "status": "failed",
+                            "evidence_ref": str(shot.resolve()),
+                            "observed": "broken",
+                        }
+                        for cid in criteria_ids
+                    ],
+                    "findings": [
+                        {
+                            "severity": "blocking",
+                            "title": "Regression detected",
+                            "description": "Assertion failed",
+                        }
+                    ],
+                    "artifact_paths": [str(shot)],
+                    "unverified_dependencies": [],
+                }
+            else:
+                payload = {
+                    "summary": "All criteria passed",
+                    "items": [
+                        {
+                            "source": "acceptance_spec",
+                            "item_id": cid,
+                            "title": f"Check {cid}",
+                            "status": "passed",
+                            "evidence_ref": str(shot.resolve()),
+                            "observed": "ok",
+                        }
+                        for cid in criteria_ids
+                    ],
+                    "findings": [],
+                    "artifact_paths": [str(shot)],
+                    "unverified_dependencies": [],
+                }
+            return TurnOutcome(
+                completed=True,
+                stop_reason="final_response",
+                final_content=json.dumps(payload),
+                steps_taken=1,
+                driver_name="pi",
+            )
+
+    store = RunStore(tmp_path / "state.db")
+    tid = "hermes-multi-task"
+    stub_driver = _StubVerifierDriver()
+    registry = DriverRegistry(factories={"pi": lambda: stub_driver})  # type: ignore[dict-item]
+
+    orch1 = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        project_slug="demo",
+        olympus_home=home,
+        driver_registry=registry,
+        config=WorkerOrchestratorConfig(),
+    )
+    try:
+        prep = orch1.prepare_acceptance_spec(
+            tid,
+            task_summary="Multi-task check",
+            risk_tier="light",
+            freeze=True,
+        )
+        criteria_ids.extend(c["criterion_id"] for c in prep["acceptance_spec"]["criteria"])
+        r1 = orch1.run_independent_verification(tid, driver="pi")
+        assert r1["verdict"] == "pass"
+        assert r1["round_index"] == 1
+        r2 = orch1.run_independent_verification(tid, driver="pi")
+        assert r2["verdict"] == "pass"
+        assert r2["round_index"] == 2
+        assert r2.get("blocked_by_stop_loss") is not True
+    finally:
+        orch1.shutdown()
+
+    # Fresh orchestrator hydrates 2 historical PASS rounds -> Task 3 must NOT hit stop-loss!
+    orch2 = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        project_slug="demo",
+        olympus_home=home,
+        driver_registry=registry,
+        config=WorkerOrchestratorConfig(),
+    )
+    try:
+        r3 = orch2.run_independent_verification(tid, driver="pi")
+        assert r3.get("blocked_by_stop_loss") is not True
+        assert r3["verdict"] == "pass"
+        assert r3["round_index"] == 3
+        assert r3["max_rounds"] == 4
+
+        # Now two consecutive failures MUST still trigger 2-round stop-loss!
+        verdict_mode["fail"] = True
+        r4 = orch2.run_independent_verification(tid, driver="pi")
+        assert r4["verdict"] == "fail"
+        assert r4["stop_loss_triggered"] is False
+        assert r4["round_index"] == 4
+        assert r4["max_rounds"] == 5
+
+        r5 = orch2.run_independent_verification(tid, driver="pi")
+        assert r5["verdict"] == "fail"
+        assert r5["stop_loss_triggered"] is True
+        assert r5["round_index"] == 5
+        assert r5["max_rounds"] == 5
+
+        r6 = orch2.run_independent_verification(tid, driver="pi")
+        assert r6["blocked_by_stop_loss"] is True
+        assert r6["stop_loss_triggered"] is True
+    finally:
+        orch2.shutdown()

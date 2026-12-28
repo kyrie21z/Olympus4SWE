@@ -258,16 +258,18 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
         style={{ padding: "8px 12px" }}
       >
         <div className="card-head" style={{ marginBottom: 0, gap: "10px", flexWrap: "wrap" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: "1 1 auto" }}>
+          <div
+            id="run-current-stage"
+            role="status"
+            style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: "1 1 auto" }}
+          >
             <h2 className="card-title" id="run-progress-title" style={{ whiteSpace: "nowrap" }}>
               {t("当前阶段 · {stage}", { stage: stage.label })}
             </h2>
             {activeNode ? (
               <span
-                id="run-current-stage"
-                role="status"
                 style={{
-                  fontSize: "12px",
+                  fontSize: "var(--text-xs)",
                   color: "var(--muted-foreground)",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
@@ -277,7 +279,7 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
                 {activeNode.god}: {activeNode.title} · {liveStepText}
               </span>
             ) : (
-              <span id="run-current-stage" role="status" className="run-progress-note">
+              <span className="run-progress-note">
                 {progressText(recent)}
               </span>
             )}

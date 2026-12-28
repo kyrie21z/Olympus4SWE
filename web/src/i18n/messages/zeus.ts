@@ -789,6 +789,14 @@ export const EN: Record<string, string> = {
   "复现步骤": "Reproduction steps",
   "查看执行图": "View Execution Graph",
   "确认裁决：{label}": "Confirm: {label}",
+  "继续": "Resume",
+  "暂停": "Pause",
+  "下一句": "Next",
+  "重播议事": "Replay",
+  "议事席": "Council",
+  "议事席播放控制": "Council playback controls",
+  "Olympus Council · 议事席": "Olympus Council · Chamber",
+  "进入详情": "Details",
 };
 
 export const ZH: Record<string, string> = {};

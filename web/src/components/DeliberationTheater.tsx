@@ -2,14 +2,10 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
-  Compass,
-  Cpu,
   FastForward,
-  Flame,
   Pause,
   Play,
   RotateCcw,
-  Search,
   SkipForward,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
@@ -19,6 +15,10 @@ import type {
   TheaterCritiqueEdge,
   TheaterUtterance,
 } from "../api/types";
+import captainAvatar from "../assets/council/captain.png";
+import criticAvatar from "../assets/council/critic.png";
+import logicianAvatar from "../assets/council/logician.png";
+import researcherAvatar from "../assets/council/researcher.png";
 import { useI18n } from "../i18n";
 import {
   THEATER_ROLES,
@@ -44,126 +44,162 @@ export interface DeliberationTheaterProps {
   onOpenRunDetail?: () => void;
 }
 
-const SEAT_COORDS: Record<TheaterRole, { x: number; y: number }> = {
-  captain: { x: 180, y: 34 },
-  researcher: { x: 68, y: 150 },
-  logician: { x: 180, y: 162 },
-  contrarian: { x: 292, y: 150 },
-};
-
-const ROLE_SHORT_MARK: Record<TheaterRole, string> = {
-  captain: "队",
-  researcher: "研",
-  logician: "逻",
-  contrarian: "反",
-};
-
-const ROLE_COLORS: Record<TheaterRole, { fg: string; bg: string }> = {
-  captain: { fg: "var(--role-captain)", bg: "var(--role-captain-soft)" },
-  researcher: { fg: "var(--role-researcher)", bg: "var(--role-researcher-soft)" },
-  logician: { fg: "var(--role-logician)", bg: "var(--role-logician-soft)" },
-  contrarian: { fg: "var(--role-contrarian)", bg: "var(--role-contrarian-soft)" },
-};
-
-function RoleGlyph({ role, className }: { role: TheaterRole; className?: string }) {
-  switch (role) {
-    case "captain":
-      return <Compass className={className} aria-hidden="true" />;
-    case "researcher":
-      return <Search className={className} aria-hidden="true" />;
-    case "logician":
-      return <Cpu className={className} aria-hidden="true" />;
-    case "contrarian":
-      return <Flame className={className} aria-hidden="true" />;
-  }
+interface CouncilSeatMeta {
+  name: string;
+  subtitleKey: string;
+  avatar: string;
+  coord: { x: number; y: number };
+  tail: "left" | "center" | "right";
 }
 
-function roleLabelText(role: TheaterTargetRole, t: (k: string) => string): string {
-  switch (role) {
-    case "captain":
-      return t("总控队长");
-    case "researcher":
-      return t("事实调研");
-    case "logician":
-      return t("逻辑推演");
-    case "contrarian":
-      return t("反共识审视");
-    case "all":
-      return t("全体成员");
-  }
+const COUNCIL_STAGE_CENTER = { x: 180, y: 124 };
+
+const COUNCIL_SEATS: Record<TheaterRole, CouncilSeatMeta> = {
+  captain: {
+    name: "Captain",
+    subtitleKey: "主持收口",
+    avatar: captainAvatar,
+    coord: { x: 180, y: 36 },
+    tail: "center",
+  },
+  researcher: {
+    name: "Researcher",
+    subtitleKey: "梳理场景",
+    avatar: researcherAvatar,
+    coord: { x: 64, y: 164 },
+    tail: "left",
+  },
+  logician: {
+    name: "Logician",
+    subtitleKey: "核查边界",
+    avatar: logicianAvatar,
+    coord: { x: 180, y: 178 },
+    tail: "center",
+  },
+  contrarian: {
+    name: "Critic",
+    subtitleKey: "反方挑刺",
+    avatar: criticAvatar,
+    coord: { x: 296, y: 164 },
+    tail: "right",
+  },
+};
+
+function roleDisplayName(role: TheaterTargetRole, t: (k: string) => string): string {
+  if (role === "all") return t("全体席位");
+  return COUNCIL_SEATS[role].name;
+}
+
+function roleSubtitle(role: TheaterRole, t: (k: string) => string): string {
+  return t(COUNCIL_SEATS[role].subtitleKey);
+}
+
+function roleFullLabel(role: TheaterTargetRole, t: (k: string) => string): string {
+  if (role === "all") return t("全体席位");
+  return `${COUNCIL_SEATS[role].name} · ${t(COUNCIL_SEATS[role].subtitleKey)}`;
 }
 
 function phaseLabelText(phase: DeliberationTheaterProjection["phase"], t: (k: string) => string): string {
   switch (phase) {
     case "assigning":
-      return t("阶段 1 · 任务分配");
+      return t("阶段 1 · 议题派发");
     case "investigating":
-      return t("阶段 2 · 并行调研");
+      return t("阶段 2 · 并行研判");
     case "cross_critiquing":
       return t("阶段 3 · 交叉挑刺");
     case "synthesizing":
-      return t("阶段 4 · 收敛定稿");
+      return t("阶段 4 · 主持收口");
     case "completed":
-      return t("讨论已收敛");
+      return t("议事已收敛");
     case "failed":
-      return t("讨论中断");
+      return t("议事中断");
     default:
-      return t("准备就绪");
+      return t("议事就绪");
   }
 }
 
 function utterancePhaseLabel(phase: TheaterUtterance["phase"], t: (k: string) => string): string {
   switch (phase) {
     case "decompose":
-      return t("任务派发");
+      return t("议题派发");
     case "investigate":
-      return t("调研发言");
+      return t("场景研判");
     case "debate":
       return t("交叉挑刺");
     case "synthesize":
-      return t("队长收敛");
+      return t("主持收口");
   }
 }
 
 function severityLabel(severity: TheaterCritiqueEdge["severity"], t: (k: string) => string): string {
   switch (severity) {
     case "high":
-      return t("高优先挑刺");
+      return t("反方挑刺");
     case "medium":
       return t("核实质疑");
     case "low":
-      return t("补充完善");
+      return t("补充边界");
     default:
       return t("共识确认");
   }
 }
 
-function bubbleTailForRole(role: TheaterRole): "left" | "center" | "right" {
-  if (role === "researcher") return "left";
-  if (role === "contrarian") return "right";
-  return "center";
+function targetStanceLabel(severity: TheaterCritiqueEdge["severity"], t: (k: string) => string): string {
+  switch (severity) {
+    case "high":
+    case "medium":
+      return t("被质询");
+    case "low":
+      return t("补充边界");
+    default:
+      return t("回应共识");
+  }
+}
+
+function sourceStanceLabel(severity: TheaterCritiqueEdge["severity"], t: (k: string) => string): string {
+  switch (severity) {
+    case "high":
+      return t("反方挑刺");
+    case "medium":
+      return t("交叉质询");
+    case "low":
+      return t("补充边界");
+    default:
+      return t("共识确认");
+  }
 }
 
 function buildCurvedEdgePath(from: TheaterRole, to: TheaterTargetRole): string {
-  const start = SEAT_COORDS[from];
-  const end = to === "all" ? SEAT_COORDS.captain : SEAT_COORDS[to];
+  const start = COUNCIL_SEATS[from].coord;
+  const targetRole: TheaterRole = to === "all" ? "captain" : to;
+  const end = COUNCIL_SEATS[targetRole].coord;
   const dx = end.x - start.x;
   const dy = end.y - start.y;
   const dist = Math.hypot(dx, dy) || 1;
-  // Pull endpoints back slightly so arrows stop cleanly outside the 44px medallion ring.
-  const pad = 26;
-  const sx = start.x + (dx / dist) * pad;
-  const sy = start.y + (dy / dist) * pad;
-  const ex = end.x - (dx / dist) * (pad + 4);
-  const ey = end.y - (dy / dist) * (pad + 4);
+  // Pull endpoints cleanly outside the 52-54px circular medallion double-ring.
+  const startPad = 31;
+  const endPad = 35;
+  const sx = start.x + (dx / dist) * startPad;
+  const sy = start.y + (dy / dist) * startPad;
+  const ex = end.x - (dx / dist) * endPad;
+  const ey = end.y - (dy / dist) * endPad;
   const mx = (sx + ex) / 2;
   const my = (sy + ey) / 2;
-  // Arc gently upward/inward so bidirectional edges between two peers do not overlap.
-  const nx = -dy / dist;
-  const ny = dx / dist;
-  const curve = from === "researcher" && to === "contrarian" ? -34 : 24;
-  const cx = mx + nx * curve;
-  const cy = my + ny * curve;
+
+  // Bow every arc inward toward the open council-table center so arrows never
+  // cross over faces or nameplates, offsetting reverse directions cleanly.
+  const reverseBias = from > targetRole ? 10 : -4;
+  if (Math.abs(dx) < 8) {
+    const bowX = from === "captain" ? 36 : -36;
+    return `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${(mx + bowX).toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+  }
+
+  const tx = COUNCIL_STAGE_CENTER.x - mx;
+  const ty = COUNCIL_STAGE_CENTER.y - my;
+  const tDist = Math.hypot(tx, ty) || 1;
+  const pull = Math.min(56, Math.max(26, dist * 0.25)) + reverseBias;
+  const cx = mx + (tx / tDist) * pull;
+  const cy = my + (ty / tDist) * pull;
   return `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
 }
 
@@ -240,7 +276,8 @@ export function DeliberationTheater({
     (playback.mode === "paused" ||
       playback.activeUtteranceId !== null ||
       playback.queue.length > 0);
-  const canAdvance = !isStaticAll && (playback.activeUtteranceId !== null || playback.queue.length > 0);
+  const canAdvance =
+    !isStaticAll && (playback.activeUtteranceId !== null || playback.queue.length > 0);
   const isAssigningRays =
     theater.phase === "assigning" ||
     activeUtterance?.phase === "decompose" ||
@@ -254,13 +291,15 @@ export function DeliberationTheater({
     .map((id) => utterancesById[id])
     .filter((u): u is TheaterUtterance => Boolean(u));
 
+  const hasActiveSpeaker = !isStaticAll && activeUtterance !== null;
+
   return (
     <section
       className="dtheater"
       data-testid="deliberation-theater"
       data-playback-mode={playback.mode}
       data-phase={theater.phase}
-      aria-label={t("多体讨论漫画剧场")}
+      aria-label={t("Olympus Council · 议事席")}
     >
       {/* ── Top Playback & Status Toolbar ── */}
       <div className="dtheater-toolbar">
@@ -270,25 +309,27 @@ export function DeliberationTheater({
               <span
                 key={role}
                 className="dtheater-face-dot"
+                data-role={role}
                 data-visual={seatVisuals[role].visual}
-                style={{
-                  color: ROLE_COLORS[role].fg,
-                  background: ROLE_COLORS[role].bg,
-                }}
               >
-                {ROLE_SHORT_MARK[role]}
+                <img
+                  src={COUNCIL_SEATS[role].avatar}
+                  alt=""
+                  className="dtheater-face-dot-img"
+                  decoding="async"
+                />
               </span>
             ))}
           </span>
           <span className="dtheater-phase-badge" data-live={theater.is_live ? "true" : "false"}>
             {phaseLabelText(theater.phase, t)}
           </span>
-          <span className="text-[11px] text-muted-foreground tabular-nums">
+          <span className="dtheater-round-tag">
             R{theater.round_index + 1}/{Math.max(1, theater.total_rounds)}
           </span>
         </div>
 
-        <div className="dtheater-controls" role="toolbar" aria-label={t("剧场播放控制")}>
+        <div className="dtheater-controls" role="toolbar" aria-label={t("议事席播放控制")}>
           {canPauseToggle && (
             <button
               type="button"
@@ -350,21 +391,21 @@ export function DeliberationTheater({
                 setSelectedEdgeId(null);
                 setPlayback(restartReplay(theater));
               }}
-              title={t("按真实完成顺序重播多体讨论剧场")}
+              title={t("按真实完成顺序重播议事过程")}
             >
               <RotateCcw className="size-3" />
-              <span>{t("重播剧场")}</span>
+              <span>{t("重播议事")}</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* ── Stage Arena: Captain Hub + 3 Specialists + SVG Flow Lines ── */}
+      {/* ── Round-Table Council Arena: Captain Presiding + Lower Trio Arc + SVG Flow ── */}
       <div className="dtheater-arena">
         <div className="dtheater-stage-canvas">
           <svg
             className="dtheater-flow-svg"
-            viewBox="0 0 360 222"
+            viewBox="0 0 360 258"
             preserveAspectRatio="xMidYMid meet"
             aria-hidden="true"
           >
@@ -372,97 +413,144 @@ export function DeliberationTheater({
               <marker
                 id={`${svgIdPrefix}-arrow-high`}
                 viewBox="0 0 10 10"
-                refX="8"
+                refX="8.5"
                 refY="5"
-                markerWidth="5.5"
-                markerHeight="5.5"
+                markerWidth="6"
+                markerHeight="6"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--role-contrarian)" />
+                <path d="M 0 1.2 L 9.5 5 L 0 8.8 L 2.2 5 z" fill="var(--role-contrarian)" />
               </marker>
               <marker
                 id={`${svgIdPrefix}-arrow-medium`}
                 viewBox="0 0 10 10"
-                refX="8"
+                refX="8.5"
                 refY="5"
-                markerWidth="5.5"
-                markerHeight="5.5"
+                markerWidth="6"
+                markerHeight="6"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--role-captain)" />
+                <path d="M 0 1.2 L 9.5 5 L 0 8.8 L 2.2 5 z" fill="var(--role-captain)" />
               </marker>
               <marker
                 id={`${svgIdPrefix}-arrow-low`}
                 viewBox="0 0 10 10"
-                refX="8"
+                refX="8.5"
                 refY="5"
-                markerWidth="5.5"
-                markerHeight="5.5"
+                markerWidth="6"
+                markerHeight="6"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--role-logician)" />
+                <path d="M 0 1.2 L 9.5 5 L 0 8.8 L 2.2 5 z" fill="var(--role-logician)" />
               </marker>
               <marker
                 id={`${svgIdPrefix}-arrow-info`}
                 viewBox="0 0 10 10"
-                refX="8"
+                refX="8.5"
                 refY="5"
-                markerWidth="5.5"
-                markerHeight="5.5"
+                markerWidth="6"
+                markerHeight="6"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--role-researcher)" />
+                <path d="M 0 1.2 L 9.5 5 L 0 8.8 L 2.2 5 z" fill="var(--role-researcher)" />
               </marker>
             </defs>
 
-            {/* Stage 1 Dispatch Rays: Captain -> 3 Specialists */}
-            {(["researcher", "logician", "contrarian"] as const).map((target) => (
-              <line
-                key={`ray-${target}`}
-                className="dtheater-dispatch-ray"
-                data-active={isAssigningRays ? "true" : "false"}
-                x1={SEAT_COORDS.captain.x}
-                y1={88}
-                x2={SEAT_COORDS[target].x}
-                y2={SEAT_COORDS[target].y - 26}
-              />
-            ))}
+            {/* Classical Dashed Council Round Table Arc */}
+            <ellipse
+              className="dtheater-council-table-outer"
+              cx={COUNCIL_STAGE_CENTER.x}
+              cy={COUNCIL_STAGE_CENTER.y}
+              rx={122}
+              ry={68}
+            />
+            <ellipse
+              className="dtheater-council-table-inner"
+              cx={COUNCIL_STAGE_CENTER.x}
+              cy={COUNCIL_STAGE_CENTER.y}
+              rx={78}
+              ry={40}
+            />
 
-            {/* Stage 3 Cross-Critique Directed Arrows (from_agent -> to_agent) */}
+            {/* Stage 1 Dispatch Rays: Captain -> 3 Specialists */}
+            {(["researcher", "logician", "contrarian"] as const).map((target) => {
+              const targetCoord = COUNCIL_SEATS[target].coord;
+              return (
+                <line
+                  key={`ray-${target}`}
+                  className="dtheater-dispatch-ray"
+                  data-active={isAssigningRays ? "true" : "false"}
+                  x1={COUNCIL_SEATS.captain.coord.x}
+                  y1={110}
+                  x2={targetCoord.x}
+                  y2={targetCoord.y - 31}
+                />
+              );
+            })}
+
+            {/* Stage 3 Cross-Critique Flowing Arcs + Luminous Pulse (from_agent -> to_agent) */}
             {visibleEdges.map(({ edge, isActive }) => {
               const highlighted =
                 isActive || (selectedEdgeId !== null && selectedEdgeId === edge.edge_id);
               const severity = edge.severity ?? "medium";
+              const d = buildCurvedEdgePath(edge.from_agent, edge.to_agent);
               return (
-                <path
-                  key={edge.edge_id}
-                  data-testid={`critique-edge-${edge.from_agent}-${edge.to_agent}`}
-                  className="dtheater-critique-path"
-                  data-severity={severity}
-                  data-active={highlighted ? "true" : "false"}
-                  d={buildCurvedEdgePath(edge.from_agent, edge.to_agent)}
-                  markerEnd={`url(#${svgIdPrefix}-arrow-${severity})`}
-                />
+                <g key={edge.edge_id}>
+                  <path
+                    data-testid={`critique-edge-${edge.from_agent}-${edge.to_agent}`}
+                    className="dtheater-critique-path"
+                    data-severity={severity}
+                    data-active={highlighted ? "true" : "false"}
+                    d={d}
+                    markerEnd={`url(#${svgIdPrefix}-arrow-${severity})`}
+                  />
+                  {highlighted && (
+                    <path
+                      className="dtheater-critique-pulse"
+                      data-severity={severity}
+                      d={d}
+                    />
+                  )}
+                </g>
               );
             })}
           </svg>
 
           {THEATER_ROLES.map((role) => {
+            const seat = COUNCIL_SEATS[role];
             const info = seatVisuals[role];
             const isCritiqueSource = activeCritiqueEdge?.from_agent === role;
             const isCritiqueTarget =
               activeCritiqueEdge?.to_agent === role ||
               (activeCritiqueEdge?.to_agent === "all" && role !== activeCritiqueEdge.from_agent);
-            const dimmed =
-              Boolean(activeCritiqueEdge) && !isCritiqueSource && !isCritiqueTarget && info.visual !== "speaking";
+            const critiqueDimmed =
+              Boolean(activeCritiqueEdge) &&
+              !isCritiqueSource &&
+              !isCritiqueTarget &&
+              info.visual !== "speaking";
+            const listenerDimmed =
+              hasActiveSpeaker &&
+              !activeCritiqueEdge &&
+              info.visual !== "speaking";
 
             let pillLabel = t("待命");
             if (info.visual === "speaking") pillLabel = t("发言中");
             else if (info.visual === "queued") {
-              pillLabel = t("已就绪 · 排队 #{pos}", { pos: info.queuePosition ?? 1 });
+              pillLabel = t("待发言 · #{pos}", { pos: info.queuePosition ?? 1 });
             } else if (info.visual === "thinking") pillLabel = t("思考中…");
-            else if (info.visual === "done") pillLabel = t("已完成");
+            else if (info.visual === "done") pillLabel = t("已发言");
             else if (info.visual === "failed") pillLabel = t("执行失败");
+
+            const showTargetCallout = Boolean(activeCritiqueEdge && isCritiqueTarget);
+            const showSourceCallout = Boolean(
+              activeCritiqueEdge && isCritiqueSource && info.visual === "speaking",
+            );
+            const showQueuedBadge = !showTargetCallout && !showSourceCallout && info.visual === "queued";
+            const showThinkingDots =
+              !showTargetCallout &&
+              !showSourceCallout &&
+              !critiqueDimmed &&
+              info.visual === "thinking";
 
             return (
               <div
@@ -471,15 +559,74 @@ export function DeliberationTheater({
                 data-testid={`theater-seat-${role}`}
                 data-role={role}
                 data-visual={info.visual}
-                data-dimmed={dimmed ? "true" : "false"}
+                data-dimmed={critiqueDimmed ? "true" : "false"}
+                data-listener-dim={listenerDimmed ? "true" : "false"}
                 data-critique-role={
                   isCritiqueSource ? "source" : isCritiqueTarget ? "target" : undefined
                 }
+                aria-label={`${roleFullLabel(role, t)} (${pillLabel})`}
               >
-                <div className="dtheater-avatar-ring">
-                  <RoleGlyph role={role} className="size-4.5" />
+                <div className="dtheater-avatar-stage">
+                  <div className="dtheater-avatar-ring">
+                    <img
+                      src={seat.avatar}
+                      alt={roleFullLabel(role, t)}
+                      className="dtheater-avatar-img"
+                      data-testid={`theater-avatar-${role}`}
+                      decoding="async"
+                    />
+                  </div>
+
+                  {showTargetCallout && activeCritiqueEdge && (
+                    <span
+                      className="dtheater-seat-callout"
+                      data-tone="target"
+                      data-severity={activeCritiqueEdge.severity ?? "medium"}
+                      data-testid={`theater-seat-callout-${role}`}
+                    >
+                      {targetStanceLabel(activeCritiqueEdge.severity, t)}
+                    </span>
+                  )}
+
+                  {showSourceCallout && activeCritiqueEdge && (
+                    <span
+                      className="dtheater-seat-callout"
+                      data-tone="source"
+                      data-severity={activeCritiqueEdge.severity ?? "medium"}
+                      data-testid={`theater-seat-callout-${role}`}
+                    >
+                      {sourceStanceLabel(activeCritiqueEdge.severity, t)}
+                    </span>
+                  )}
+
+                  {showQueuedBadge && (
+                    <span
+                      className="dtheater-seat-callout"
+                      data-tone="queued"
+                      data-testid={`theater-seat-queued-badge-${role}`}
+                    >
+                      {t("待发言")}
+                    </span>
+                  )}
+
+                  {showThinkingDots && (
+                    <span
+                      className="dtheater-thought-bubble"
+                      data-testid={`theater-seat-thinking-dots-${role}`}
+                      aria-hidden="true"
+                    >
+                      <span className="dtheater-thought-dot" />
+                      <span className="dtheater-thought-dot" />
+                      <span className="dtheater-thought-dot" />
+                    </span>
+                  )}
                 </div>
-                <span className="dtheater-seat-name">{roleLabelText(role, t)}</span>
+
+                <div className="dtheater-seat-plate">
+                  <span className="dtheater-seat-name">{seat.name}</span>
+                  <span className="dtheater-seat-subtitle">{roleSubtitle(role, t)}</span>
+                </div>
+
                 <span className="dtheater-seat-pill" data-visual={info.visual}>
                   {info.visual === "done" && <Check className="size-2.5" />}
                   {pillLabel}
@@ -497,11 +644,20 @@ export function DeliberationTheater({
             activeUtterance.critiques &&
             activeUtterance.critiques.length > 0 && (
               <div className="dtheater-peer-line" data-testid="theater-peer-handoff-line">
-                <span className="dtheater-peer-chip">
-                  <span>{roleLabelText(activeUtterance.critiques[0]!.from_agent, t)}</span>
+                <span
+                  className="dtheater-peer-chip"
+                  data-severity={activeUtterance.critiques[0]!.severity ?? "medium"}
+                >
+                  <span className="dtheater-peer-name">
+                    {roleDisplayName(activeUtterance.critiques[0]!.from_agent, t)}
+                  </span>
                   <ArrowRight className="size-3 text-muted-foreground" />
-                  <span>{roleLabelText(activeUtterance.critiques[0]!.to_agent, t)}</span>
-                  <span className="text-muted-foreground">· {t("交叉挑刺")}</span>
+                  <span className="dtheater-peer-name">
+                    {roleDisplayName(activeUtterance.critiques[0]!.to_agent, t)}
+                  </span>
+                  <span className="text-muted-foreground">
+                    · {severityLabel(activeUtterance.critiques[0]!.severity, t)}
+                  </span>
                 </span>
               </div>
             )}
@@ -512,66 +668,75 @@ export function DeliberationTheater({
               className="dtheater-bubble"
               data-testid="theater-active-bubble"
               data-speaker={activeUtterance.agent_role}
-              data-tail={bubbleTailForRole(activeUtterance.agent_role)}
+              data-tail={COUNCIL_SEATS[activeUtterance.agent_role].tail}
             >
-            <div className="dtheater-bubble-head">
-              <span className="dtheater-speaker-tag">
-                <RoleGlyph role={activeUtterance.agent_role} className="size-3.5" />
-                <span>{roleLabelText(activeUtterance.agent_role, t)}</span>
-              </span>
-              <span className="dtheater-phase-tag">
-                {utterancePhaseLabel(activeUtterance.phase, t)}
-              </span>
-            </div>
-
-            <p className="dtheater-bubble-text">{activeUtterance.speech_summary}</p>
-
-            {activeUtterance.key_points && activeUtterance.key_points.length > 0 && (
-              <ul className="dtheater-points">
-                {activeUtterance.key_points.slice(0, 3).map((pt, idx) => (
-                  <li key={`${activeUtterance.utterance_id}-pt-${idx}`}>{pt}</li>
-                ))}
-              </ul>
-            )}
-
-            {activeUtterance.critiques && activeUtterance.critiques.length > 0 && (
-              <div className="dtheater-critique-list">
-                {activeUtterance.critiques.map((edge) => (
-                  <div
-                    key={edge.edge_id}
-                    className="dtheater-critique-item"
-                    data-severity={edge.severity ?? "medium"}
-                  >
-                    <div className="dtheater-critique-route">
-                      <span>
-                        {t("向 {target} 指出：", {
-                          target: roleLabelText(edge.to_agent, t),
-                        })}
-                        {edge.topic}
-                      </span>
-                      {edge.resolved ? (
-                        <span className="dtheater-resolved-tag">
-                          <CheckCircle2 className="size-3" />
-                          {t("已收敛")}
-                        </span>
-                      ) : (
-                        <span className="text-[10px] text-muted-foreground">
-                          {severityLabel(edge.severity, t)}
-                        </span>
-                      )}
-                    </div>
-                    <p className="m-0 text-muted-foreground">{edge.summary}</p>
-                  </div>
-                ))}
+              <div className="dtheater-bubble-head">
+                <span className="dtheater-speaker-tag">
+                  <img
+                    src={COUNCIL_SEATS[activeUtterance.agent_role].avatar}
+                    alt=""
+                    className="dtheater-speaker-mini-avatar"
+                    decoding="async"
+                  />
+                  <span className="dtheater-speaker-name">
+                    {roleDisplayName(activeUtterance.agent_role, t)}
+                  </span>
+                  <span className="dtheater-speaker-sub">
+                    · {roleSubtitle(activeUtterance.agent_role, t)}
+                  </span>
+                </span>
+                <span className="dtheater-phase-tag">
+                  {utterancePhaseLabel(activeUtterance.phase, t)}
+                </span>
               </div>
-            )}
 
-            <div className="dtheater-progress-track" aria-hidden="true">
-              <div
-                className="dtheater-progress-fill"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
+              <p className="dtheater-bubble-text">{activeUtterance.speech_summary}</p>
+
+              {activeUtterance.key_points && activeUtterance.key_points.length > 0 && (
+                <ul className="dtheater-points">
+                  {activeUtterance.key_points.slice(0, 3).map((pt, idx) => (
+                    <li key={`${activeUtterance.utterance_id}-pt-${idx}`}>{pt}</li>
+                  ))}
+                </ul>
+              )}
+
+              {activeUtterance.critiques && activeUtterance.critiques.length > 0 && (
+                <div className="dtheater-critique-list">
+                  {activeUtterance.critiques.map((edge) => (
+                    <div
+                      key={edge.edge_id}
+                      className="dtheater-critique-item"
+                      data-severity={edge.severity ?? "medium"}
+                    >
+                      <div className="dtheater-critique-route">
+                        <span>
+                          {roleDisplayName(edge.from_agent, t)} → {roleDisplayName(edge.to_agent, t)}
+                          {" · "}
+                          {edge.topic}
+                        </span>
+                        {edge.resolved ? (
+                          <span className="dtheater-resolved-tag">
+                            <CheckCircle2 className="size-3" />
+                            {t("已收敛")}
+                          </span>
+                        ) : (
+                          <span className="dtheater-severity-tag">
+                            {severityLabel(edge.severity, t)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="m-0 text-muted-foreground">{edge.summary}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="dtheater-progress-track" aria-hidden="true">
+                <div
+                  className="dtheater-progress-fill"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
             </article>
           </div>
         </>
@@ -582,8 +747,12 @@ export function DeliberationTheater({
         <div className="dtheater-queue-strip" data-testid="theater-queue-strip">
           <span>{t("排队待发言（不抢话）：")}</span>
           {queuedUtterances.map((utt, idx) => (
-            <span key={utt.utterance_id} className="dtheater-queue-chip">
-              #{idx + 1} {roleLabelText(utt.agent_role, t)}
+            <span
+              key={utt.utterance_id}
+              className="dtheater-queue-chip"
+              data-role={utt.agent_role}
+            >
+              #{idx + 1} {roleDisplayName(utt.agent_role, t)}
             </span>
           ))}
         </div>
@@ -593,11 +762,11 @@ export function DeliberationTheater({
       {!isStaticAll && !activeUtterance && queuedUtterances.length === 0 && (
         <div className="dtheater-assignment-card">
           <div className="dtheater-section-label">
-            <span>{t("多体讨论进行中")}</span>
+            <span>{t("Olympus Council 议事进行中")}</span>
           </div>
           <p className="m-0 text-muted-foreground">
             {theater.captain_assignment?.problem_framing ??
-              t("总控队长正在分解议题并向三位专职专家派发调研任务…")}
+              t("Captain 正在拆解议题并向三位席位派发调研任务…")}
           </p>
         </div>
       )}
@@ -606,7 +775,7 @@ export function DeliberationTheater({
       {isStaticAll && theater.captain_assignment && (
         <div className="dtheater-assignment-card">
           <div className="dtheater-section-label">
-            <span>{t("队长派题与核心张力")}</span>
+            <span>{t("Captain 派题与核心张力")}</span>
             <span>{t("Round {n}", { n: theater.round_index + 1 })}</span>
           </div>
           <p className="m-0 text-foreground">{theater.captain_assignment.problem_framing}</p>
@@ -653,8 +822,18 @@ export function DeliberationTheater({
               >
                 <div className="dtheater-bubble-head">
                   <span className="dtheater-speaker-tag">
-                    <RoleGlyph role={utt.agent_role} className="size-3.5" />
-                    <span>{roleLabelText(utt.agent_role, t)}</span>
+                    <img
+                      src={COUNCIL_SEATS[utt.agent_role].avatar}
+                      alt=""
+                      className="dtheater-speaker-mini-avatar"
+                      decoding="async"
+                    />
+                    <span className="dtheater-speaker-name">
+                      {roleDisplayName(utt.agent_role, t)}
+                    </span>
+                    <span className="dtheater-speaker-sub">
+                      · {roleSubtitle(utt.agent_role, t)}
+                    </span>
                   </span>
                   <span className="dtheater-phase-tag">
                     {utterancePhaseLabel(utt.phase, t)}
@@ -671,7 +850,7 @@ export function DeliberationTheater({
                       >
                         <div className="dtheater-critique-route">
                           <span>
-                            {roleLabelText(edge.from_agent, t)} → {roleLabelText(edge.to_agent, t)}
+                            {roleDisplayName(edge.from_agent, t)} → {roleDisplayName(edge.to_agent, t)}
                             {" · "}
                             {edge.topic}
                           </span>
@@ -697,7 +876,7 @@ export function DeliberationTheater({
       {isStaticAll && theater.executive_summary && (
         <div className="dtheater-summary-footer">
           <div className="dtheater-section-label">
-            <span>{t("队长收敛结论")}</span>
+            <span>{t("Captain 主持收口结论")}</span>
             <span>
               {t("已收敛 {resolved} · 待裁决 {pending}", {
                 resolved: theater.resolved_conflict_count ?? 0,

@@ -534,12 +534,26 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
                 f"Floating overlay must not squeeze central chat: {before_box} -> {after_box}"
             )
 
-            # Pause right away and advance once so Contrarian speaks while Researcher waits queued
+            # Pause right away and advance once so Critic speaks while Researcher waits queued
             page.click('[data-testid="theater-toggle-pause"]')
             page.click('[data-testid="theater-next-btn"]')
 
+            stage_title = page.locator(".zeus-live-stage-title").text_content() or ""
+            assert "Olympus Council" in stage_title
+
+            # All 4 neoclassical medallion PNG avatars load cleanly at 256x256
+            for role in ("captain", "researcher", "logician", "contrarian"):
+                img_dims = page.locator(f'[data-testid="theater-avatar-{role}"]').evaluate(
+                    "el => ({ complete: el.complete, w: el.naturalWidth, h: el.naturalHeight })"
+                )
+                assert img_dims == {"complete": True, "w": 256, "h": 256}, (
+                    f"Medallion avatar for {role} failed to load: {img_dims}"
+                )
+
             bubble = page.locator('[data-testid="theater-active-bubble"]')
             assert bubble.get_attribute("data-speaker") == "contrarian"
+            assert "Critic" in (bubble.text_content() or "")
+            assert "反方挑刺" in (bubble.text_content() or "")
             assert (
                 page.locator('[data-testid="theater-seat-contrarian"]').get_attribute("data-visual")
                 == "speaking"
@@ -548,11 +562,20 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
                 page.locator('[data-testid="theater-seat-researcher"]').get_attribute("data-visual")
                 == "queued"
             )
+            assert page.locator('[data-testid="theater-seat-queued-badge-researcher"]').is_visible()
             assert (
                 page.locator('[data-testid="theater-seat-logician"]').get_attribute("data-visual")
                 == "thinking"
             )
+            assert page.locator('[data-testid="theater-seat-thinking-dots-logician"]').is_visible()
             assert page.locator('[data-testid="theater-queue-strip"]').is_visible()
+
+            # Legacy role names must never leak into the Council seat chrome
+            arena_text = page.locator(".dtheater-arena").text_content() or ""
+            for legacy in ("反共识审视", "总控队长", "事实调研", "逻辑推演"):
+                assert legacy not in arena_text, f"Legacy role label leaked in arena: {legacy}"
+            for expected in ("Captain", "Researcher", "Logician", "Critic"):
+                assert expected in arena_text, f"Missing Council seat label: {expected}"
 
             if out_dir:
                 page.wait_for_timeout(220)
@@ -572,9 +595,14 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
             _set_theme(page, "light")
             page.wait_for_timeout(120)
             page.click('[data-testid="theater-next-btn"]')  # researcher
-            page.click('[data-testid="theater-next-btn"]')  # contrarian debate cross-critique
+            page.click('[data-testid="theater-next-btn"]')  # critic debate cross-critique
             page.wait_for_selector('[data-testid="theater-peer-handoff-line"]', timeout=5000)
+            handoff_text = (
+                page.locator('[data-testid="theater-peer-handoff-line"]').text_content() or ""
+            )
+            assert "Critic" in handoff_text and "Logician" in handoff_text
             assert page.locator('[data-testid="critique-edge-contrarian-logician"]').count() == 1
+            assert page.locator('[data-testid="theater-seat-callout-logician"]').is_visible()
 
             # Dismiss via Esc, reopen via trigger, then toggle closed via trigger click
             page.keyboard.press("Escape")

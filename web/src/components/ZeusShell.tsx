@@ -3738,7 +3738,7 @@ export function ZeusShell({
                     />
                     <span>
                       {liveStageSelection.recommendedTab === "theater"
-                        ? t("实时舞台 · 讨论剧场")
+                        ? t("Olympus Council · 议事席")
                         : t("实时舞台 · 执行进度")}
                     </span>
                   </Button>

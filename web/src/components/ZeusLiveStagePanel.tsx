@@ -171,7 +171,7 @@ export function ZeusLiveStagePanel({
             pulse={selection.isLiveActivity}
           />
           <h2 className="zeus-live-stage-title">
-            {effectiveTab === "theater" ? t("多体讨论剧场") : t("实时执行拓扑")}
+            {effectiveTab === "theater" ? t("Olympus Council · 议事席") : t("实时执行拓扑")}
           </h2>
         </div>
 
@@ -222,7 +222,7 @@ export function ZeusLiveStagePanel({
               className="zeus-live-stage-tab"
               onClick={() => setManualTab("theater")}
             >
-              {t("讨论剧场")}
+              {t("议事席")}
             </button>
             <button
               type="button"

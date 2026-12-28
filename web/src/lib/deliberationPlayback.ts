@@ -495,10 +495,10 @@ export function deriveSeatVisuals(
   }
 
   const defaultLabels: Record<TheaterRole, string> = {
-    captain: "总控队长",
-    researcher: "事实调研",
-    logician: "逻辑推演",
-    contrarian: "反共识审视",
+    captain: "Captain · 主持收口",
+    researcher: "Researcher · 梳理场景",
+    logician: "Logician · 核查边界",
+    contrarian: "Critic · 反方挑刺",
   };
 
   const result = {} as Record<TheaterRole, SeatVisualInfo>;

@@ -524,19 +524,33 @@ def test_web_providers_and_model_defaults_roundtrip_and_run_inheritance(
             )
             assert bad_worker.status_code == 422
 
-            # Reject antigravity/agy in primary slot with 422, while allowing it in worker slot.
-            for bad_driver in ("antigravity", "agy"):
-                bad_primary = client.patch(
+            # Allow antigravity/agy in primary slot (ACP first-class) as well as worker slot.
+            for agy_driver in ("antigravity", "agy"):
+                agy_primary = client.patch(
                     "/api/model-defaults",
                     json={
                         "primary": {
                             "kind": "driver",
-                            "provider": bad_driver,
+                            "provider": agy_driver,
                             "model": "gemini-4-neon-high",
                         }
                     },
                 )
-                assert bad_primary.status_code == 422
+                assert agy_primary.status_code == 200
+                assert agy_primary.json()["defaults"]["primary"]["provider"] == agy_driver
+            # Restore primary slot to pi before testing worker slot and ZeusWebBridge forwarding.
+            restore_primary = client.patch(
+                "/api/model-defaults",
+                json={
+                    "primary": {
+                        "kind": "driver",
+                        "provider": "pi",
+                        "model": "google-ai-ultra/gemini-helium",
+                        "thinking_level": "high",
+                    }
+                },
+            )
+            assert restore_primary.status_code == 200
 
             good_agy_worker = client.patch(
                 "/api/model-defaults",
@@ -578,22 +592,22 @@ def test_web_providers_and_model_defaults_roundtrip_and_run_inheritance(
         sup.shutdown()
 
 
-def test_role_model_defaults_rejects_primary_antigravity_and_degrades_on_load(
+def test_role_model_defaults_allows_primary_antigravity_and_persists_roundtrip(
     tmp_path: Path,
 ) -> None:
     import json
 
-    for bad_driver in ("antigravity", "agy"):
-        with pytest.raises(ValidationError, match="primary slot cannot use driver 'antigravity'"):
-            RoleModelDefaults(
-                primary=ModelSlotConfig(
-                    kind="driver",
-                    provider=bad_driver,
-                    model="gemini-4-neon-high",
-                )
+    for driver_name in ("antigravity", "agy"):
+        cfg = RoleModelDefaults(
+            primary=ModelSlotConfig(
+                kind="driver",
+                provider=driver_name,
+                model="gemini-4-neon-high",
+                thinking_level="high",
             )
+        )
+        assert cfg.primary.provider == driver_name
 
-    # Corrupted / legacy persisted file with primary=antigravity degrades cleanly to auto.
     home = tmp_path / "olympus-home"
     defaults_file = model_defaults_path(home)
     defaults_file.parent.mkdir(parents=True, exist_ok=True)
@@ -615,5 +629,7 @@ def test_role_model_defaults_rejects_primary_antigravity_and_degrades_on_load(
         encoding="utf-8",
     )
     loaded = load_role_model_defaults(home)
-    assert loaded.primary.kind == "auto"
-    assert loaded.worker.kind == "auto"
+    assert loaded.primary.kind == "driver"
+    assert loaded.primary.provider == "antigravity"
+    assert loaded.worker.kind == "driver"
+    assert loaded.worker.provider == "antigravity"

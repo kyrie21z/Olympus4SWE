@@ -8,6 +8,7 @@ import os
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
 from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from olympus.core.contracts import StrictModel
+from olympus.harness.cli_env import resolve_fallback_driver_env
 from olympus.providers.base import LLMProvider, MockLLMProvider
 
 if TYPE_CHECKING:
@@ -102,6 +104,144 @@ _VALID_THINKING_LEVELS = VALID_THINKING_LEVELS
 
 
 IsolationProfile = Literal["hermetic", "native"]
+
+
+class DriverCapabilities(StrictModel):
+    """Deterministic capability manifest declared by an external AgentDriver."""
+
+    persistent_session: bool = False
+    native_mcp: bool = False
+    thinking_level: bool = False
+    os_bwrap: bool = False
+    read_only_enforcement: bool = False
+    acp_protocol: bool = False
+
+
+DriverErrorKind = Literal[
+    "none",
+    "quota_exceeded",
+    "rate_limit",
+    "usage_limit",
+    "transient_stream",
+    "auth_error",
+    "timeout",
+    "cancelled",
+    "budget_exhausted",
+    "max_steps_exceeded",
+    "unsupported_isolation",
+    "driver_error",
+]
+
+QUOTA_FALLBACK_ERROR_KINDS: frozenset[str] = frozenset(
+    {"quota_exceeded", "rate_limit", "usage_limit"}
+)
+
+_QUOTA_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bquota[_\s-]?exceeded\b", re.I),
+    re.compile(r"\bresource[_\s-]?exhausted\b", re.I),
+    re.compile(r"\binsufficient[_\s-]?quota\b", re.I),
+    re.compile(r"\bexceeded\s+your\s+current\s+quota\b", re.I),
+    re.compile(r"\bquota\s+limit\b", re.I),
+    re.compile(r"\bout\s+of\s+(?:quota|credits?)\b", re.I),
+    re.compile(r"\bcredit\s+balance\b", re.I),
+)
+_USAGE_LIMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\busage[_\s-]?limit\b", re.I),
+    re.compile(r"\b(?:daily|hourly|weekly|monthly|plan)\s+limit\b", re.I),
+    re.compile(r"\bhit\s+your\s+limit\b", re.I),
+)
+_RATE_LIMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\brate[_\s-]?limit(?:ed)?\b", re.I),
+    re.compile(r"\btoo\s+many\s+requests\b", re.I),
+    re.compile(r"\b(?:http|status|error|code)\s*[:=]?\s*429\b", re.I),
+    re.compile(r"\bretry-after\b", re.I),
+    re.compile(r"\bcapacity\s+(?:exhausted|limit)\b", re.I),
+)
+_TRANSIENT_STREAM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\btransient[_\s-]?stream\b", re.I),
+    re.compile(r"\bconnection\s+reset\b", re.I),
+    re.compile(r"\beconnreset\b", re.I),
+    re.compile(r"\bbroken\s+pipe\b", re.I),
+    re.compile(r"\bunexpected\s+eof\b", re.I),
+    re.compile(r"\bstream\s+(?:closed|disconnected|interrupted)\b", re.I),
+    re.compile(r"\betimedout\b", re.I),
+    re.compile(r"\bservice\s+unavailable\b", re.I),
+    re.compile(r"\bbad\s+gateway\b", re.I),
+    re.compile(r"\bgateway\s+timeout\b", re.I),
+    re.compile(r"\b(?:http|status|error)\s*[:=]?\s*(?:502|503|504)\b", re.I),
+    re.compile(r"\btemporarily\s+unavailable\b", re.I),
+)
+_AUTH_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bunauthorized\b", re.I),
+    re.compile(r"\b(?:http|status|error)\s*[:=]?\s*401\b", re.I),
+    re.compile(r"\binvalid\s+api\s+key\b", re.I),
+    re.compile(r"\bauthentication\s+failed\b", re.I),
+    re.compile(r"\bnot\s+logged\s+in\b", re.I),
+    re.compile(r"\blogin\s+required\b", re.I),
+)
+
+
+def classify_driver_error(stop_reason: str, *, diagnostic: str = "") -> DriverErrorKind:
+    """Deterministically classify a driver stop reason / diagnostic string."""
+    cleaned = (stop_reason or "").strip()
+    if not cleaned or cleaned == "final_response":
+        return "none"
+    prefix = cleaned.partition(":")[0].strip().lower()
+    if prefix == "quota_exceeded":
+        return "quota_exceeded"
+    if prefix == "rate_limit":
+        return "rate_limit"
+    if prefix == "usage_limit":
+        return "usage_limit"
+    if prefix == "transient_stream":
+        return "transient_stream"
+    if prefix == "timeout":
+        return "timeout"
+    if prefix == "cancelled":
+        return "cancelled"
+    if prefix == "budget_exhausted":
+        return "budget_exhausted"
+    if prefix == "max_steps_exceeded":
+        return "max_steps_exceeded"
+    if prefix == "unsupported_isolation":
+        return "unsupported_isolation"
+    combined = f"{cleaned} {diagnostic}".strip()
+    if any(p.search(combined) for p in _QUOTA_ERROR_PATTERNS):
+        return "quota_exceeded"
+    if any(p.search(combined) for p in _USAGE_LIMIT_PATTERNS):
+        return "usage_limit"
+    if any(p.search(combined) for p in _RATE_LIMIT_PATTERNS):
+        return "rate_limit"
+    if any(p.search(combined) for p in _TRANSIENT_STREAM_PATTERNS):
+        return "transient_stream"
+    if any(p.search(combined) for p in _AUTH_ERROR_PATTERNS):
+        return "auth_error"
+    return "driver_error"
+
+
+def is_quota_or_rate_limit_error(stop_reason: str, *, diagnostic: str = "") -> bool:
+    """Return True only when ``stop_reason``/``diagnostic`` indicates quota or rate limiting."""
+    return classify_driver_error(stop_reason, diagnostic=diagnostic) in QUOTA_FALLBACK_ERROR_KINDS
+
+
+def is_transient_stream_error(stop_reason: str, *, diagnostic: str = "") -> bool:
+    """Return True when ``stop_reason``/``diagnostic`` indicates a transient stream drop."""
+    return classify_driver_error(stop_reason, diagnostic=diagnostic) == "transient_stream"
+
+
+def get_driver_capabilities(driver: AgentDriver) -> DriverCapabilities:
+    """Return an explicit :class:`DriverCapabilities` manifest for ``driver``."""
+    declared = getattr(driver, "capabilities", None)
+    if isinstance(declared, DriverCapabilities):
+        return declared
+    return DriverCapabilities(
+        persistent_session=bool(getattr(driver, "supports_persistent_session", False)),
+        native_mcp=bool(getattr(driver, "supports_mcp_servers", False)),
+        thinking_level=bool(getattr(driver, "supports_thinking_level", False)),
+        os_bwrap=bool(getattr(driver, "supports_os_bwrap", False)),
+        read_only_enforcement=bool(getattr(driver, "supports_read_only", True)),
+        acp_protocol=bool(getattr(driver, "supports_acp_protocol", False)),
+    )
 
 
 class McpServerSpec(StrictModel):
@@ -297,6 +437,8 @@ class DriverTarget(StrictModel):
     pi_provider: NonEmptySetting | None = None
     thinking_level: NonEmptySetting | None = None
     context_window: int | None = Field(default=None, ge=1024)
+    fallback_driver: NonEmptySetting | None = Field(default=None, exclude_if=lambda v: v is None)
+    fallback_model: NonEmptySetting | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("driver", mode="before")
     @classmethod
@@ -308,6 +450,33 @@ class DriverTarget(StrictModel):
                     f"DriverTarget.driver must be a bare driver name, got {value!r}"
                 )
             return cleaned.lower()
+        return value
+
+    @field_validator("fallback_driver", mode="before")
+    @classmethod
+    def _validate_fallback_driver(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            cleaned = _reject_native_spec(stripped)
+            if "@" in cleaned:
+                raise ValueError(
+                    f"DriverTarget.fallback_driver must be a bare driver name, got {value!r}"
+                )
+            return cleaned.lower()
+        return value
+
+    @field_validator("fallback_model", mode="before")
+    @classmethod
+    def _clean_fallback_model(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
         return value
 
     @field_validator("thinking_level", mode="before")
@@ -333,7 +502,20 @@ class DriverTarget(StrictModel):
             prefix, sep, rest = self.model.partition("/")
             if sep and prefix.strip() and rest.strip():
                 self.pi_provider = prefix.strip()
+        if self.fallback_model is not None and self.fallback_driver is None:
+            raise ValueError("DriverTarget.fallback_model requires fallback_driver")
         return self
+
+    def to_fallback_target(self) -> DriverTarget | None:
+        """Build the optional quota-fallback target, strictly preserving ``thinking_level``."""
+        if self.fallback_driver is None:
+            return None
+        return DriverTarget(
+            driver=self.fallback_driver,
+            model=self.fallback_model,
+            thinking_level=self.thinking_level,
+            context_window=self.context_window,
+        )
 
     def to_driver_spec(self) -> str:
         """Render as a legacy ``driver[@model]`` spec string."""
@@ -361,6 +543,8 @@ class DriverTarget(StrictModel):
         pi_provider: str | None = None,
         thinking_level: str | None = None,
         context_window: int | None = None,
+        fallback_driver: str | None = None,
+        fallback_model: str | None = None,
     ) -> DriverTarget:
         cleaned = _reject_native_spec(spec)
         driver_name, sep, raw_model = cleaned.partition("@")
@@ -383,6 +567,8 @@ class DriverTarget(StrictModel):
             pi_provider=eff_pi_provider,
             thinking_level=thinking_level,
             context_window=context_window,
+            fallback_driver=fallback_driver,
+            fallback_model=fallback_model,
         )
 
 
@@ -405,12 +591,37 @@ class ExecutionDriversConfig(StrictModel):
     pi_provider: NonEmptySetting | None = None
     thinking_level: NonEmptySetting | None = None
     context_window: int | None = Field(default=None, ge=1024)
+    fallback_driver: NonEmptySetting | None = Field(default=None, exclude_if=lambda v: v is None)
+    fallback_model: NonEmptySetting | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("stage_driver", "worker_driver", "reviewer_driver", mode="before")
     @classmethod
     def _reject_removed_native(cls, value: object) -> object:
         if isinstance(value, str) and value.strip():
             return _reject_native_spec(value)
+        return value
+
+    @field_validator("fallback_driver", mode="before")
+    @classmethod
+    def _normalize_fallback_driver(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            cleaned = _reject_native_spec(stripped)
+            return cleaned
+        return value
+
+    @field_validator("fallback_model", mode="before")
+    @classmethod
+    def _normalize_fallback_model(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
         return value
 
     @field_validator("role_drivers", mode="before")
@@ -472,7 +683,41 @@ class ExecutionDriversConfig(StrictModel):
             existing = self.role_targets.get(role_key)
             if existing is not None and existing.to_driver_spec() != spec:
                 self.role_targets.pop(role_key, None)
+        if self.fallback_driver is not None:
+            driver_part, sep, inline_model = self.fallback_driver.partition("@")
+            cleaned_driver = driver_part.strip().lower()
+            if not cleaned_driver:
+                raise ValueError(f"Invalid fallback_driver {self.fallback_driver!r}")
+            inline_cleaned = inline_model.strip()
+            if sep and not inline_cleaned:
+                raise ValueError(
+                    f"Missing model override in fallback_driver {self.fallback_driver!r}"
+                )
+            self.fallback_driver = cleaned_driver
+            if self.fallback_model is None and inline_cleaned:
+                self.fallback_model = inline_cleaned
+        elif self.fallback_model is not None:
+            raise ValueError("ExecutionDriversConfig.fallback_model requires fallback_driver")
         return self
+
+    def resolve_fallback_target_for_role(self, role: str | None) -> DriverTarget | None:
+        """Resolve optional quota-fallback target for ``role``, preserving ``thinking_level``."""
+        primary = self.resolve_target_for_role(role)
+        candidate = primary.to_fallback_target()
+        if candidate is None and self.fallback_driver is not None:
+            candidate = DriverTarget(
+                driver=self.fallback_driver,
+                model=self.fallback_model,
+                thinking_level=primary.thinking_level,
+                context_window=primary.context_window,
+            )
+        if candidate is None:
+            return None
+        if _canonical_driver_name(candidate.driver) == _canonical_driver_name(primary.driver) and (
+            candidate.model == primary.model
+        ):
+            return None
+        return candidate
 
     def resolve_driver_for_role(self, role: str | None) -> str:
         """Return the driver spec for ``role``, falling back cleanly to coarse slots."""
@@ -643,6 +888,8 @@ class ExecutionDriversConfig(StrictModel):
         pi_provider: str | None = None,
         thinking_level: str | None = None,
         context_window: int | None = None,
+        fallback_driver: str | None = None,
+        fallback_model: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecutionDriversConfig:
         environ = os.environ if env is None else env
@@ -663,6 +910,23 @@ class ExecutionDriversConfig(StrictModel):
                 values[field_name] = value
             elif setting := environ.get(f"OLYMPUS_{field_name.upper()}", "").strip():
                 values[field_name] = setting
+        eff_fb_driver = (fallback_driver or "").strip() or None
+        eff_fb_model = (fallback_model or "").strip() or None
+        if eff_fb_driver is None and eff_fb_model is None:
+            env_fb_driver, env_fb_model = resolve_fallback_driver_env(environ)
+            eff_fb_driver = env_fb_driver
+            eff_fb_model = env_fb_model
+        elif eff_fb_driver is None:
+            env_fb_driver, _ = resolve_fallback_driver_env(environ)
+            eff_fb_driver = env_fb_driver
+        elif eff_fb_model is None and "@" not in eff_fb_driver:
+            env_fb_driver, env_fb_model = resolve_fallback_driver_env(environ)
+            if env_fb_driver == eff_fb_driver.lower():
+                eff_fb_model = env_fb_model
+        if eff_fb_driver is not None:
+            values["fallback_driver"] = eff_fb_driver
+        if eff_fb_model is not None:
+            values["fallback_model"] = eff_fb_model
         if stage_target is not None:
             values["stage_target"] = stage_target
         if worker_target is not None:
@@ -751,7 +1015,10 @@ def resolve_driver_spec(
             return f"{extra_name}@{model}" if model else extra_name
 
     if _is_external_driver_eligible(provider):
-        from olympus.harness.antigravity import antigravity_available
+        from olympus.harness.antigravity import (
+            antigravity_acp_available,
+            antigravity_available,
+        )
         from olympus.harness.codebuddy import codebuddy_available
         from olympus.harness.opencode import opencode_available
         from olympus.harness.pi import pi_available
@@ -765,14 +1032,10 @@ def resolve_driver_spec(
             return f"codebuddy@{model}" if model else "codebuddy"
         if zcode_available():
             return f"zcode@{model}" if model else "zcode"
-        if not require_read_only and antigravity_available():
+        if antigravity_available() and (not require_read_only or antigravity_acp_available()):
             return f"antigravity@{explicit_model}" if explicit_model else "antigravity"
 
-    checked = (
-        "pi, opencode, codebuddy, zcode"
-        if require_read_only
-        else "pi, opencode, codebuddy, zcode, antigravity"
-    )
+    checked = "pi, opencode, codebuddy, zcode, antigravity"
     raise ExternalDriverUnavailableError(
         f"No external coding agent driver is available (checked: {checked}). "
         "Install Pi (https://github.com/badlogic/pi-mono), OpenCode (https://opencode.ai), "
@@ -842,6 +1105,152 @@ class DriverRegistry:
         return self.resolve(spec)
 
 
+def _canonical_driver_name(name: str) -> str:
+    cleaned = name.strip().lower()
+    return "antigravity" if cleaned == "agy" else cleaned
+
+
+class QuotaFallbackDriver:
+    """Opt-in quota/rate-limit fallback wrapper that strictly preserves ``thinking_level``.
+
+    Triggered only when the primary driver fails with an explicit quota/rate-limit/usage-limit
+    error (``quota_exceeded``, ``rate_limit``, ``usage_limit``). Non-quota errors return the
+    primary outcome unchanged.
+    """
+
+    def __init__(
+        self,
+        primary: AgentDriver,
+        *,
+        fallback_factory: DriverFactory,
+        fallback_driver_name: str,
+        fallback_model: str | None = None,
+        store: RunStore | None = None,
+        run_id: str | None = None,
+        default_thinking_level: str | None = None,
+    ) -> None:
+        self._primary = primary
+        self._fallback_factory = fallback_factory
+        self._fallback_driver_name = _canonical_driver_name(fallback_driver_name)
+        self._fallback_model = (fallback_model or "").strip() or None
+        self._store = store
+        self._run_id = run_id
+        self._default_thinking_level = default_thinking_level
+        self.name = primary.name
+
+    @property
+    def capabilities(self) -> DriverCapabilities:
+        return get_driver_capabilities(self._primary)
+
+    @property
+    def supports_read_only(self) -> bool:
+        return bool(getattr(self._primary, "supports_read_only", True))
+
+    @property
+    def supports_disable_tools(self) -> bool:
+        return bool(getattr(self._primary, "supports_disable_tools", True))
+
+    @property
+    def supports_mcp_servers(self) -> bool:
+        return bool(getattr(self._primary, "supports_mcp_servers", False))
+
+    @property
+    def records_usage_internally(self) -> bool:
+        return bool(getattr(self._primary, "records_usage_internally", False))
+
+    def run_turn(
+        self,
+        request: DriverTurnRequest,
+        *,
+        on_event: DriverEvent | None = None,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+    ) -> TurnOutcome:
+        primary_outcome = self._primary.run_turn(
+            request, on_event=on_event, on_handle=on_handle
+        )
+        if primary_outcome.completed:
+            return primary_outcome
+        error_kind = classify_driver_error(primary_outcome.stop_reason)
+        if error_kind not in QUOTA_FALLBACK_ERROR_KINDS:
+            return primary_outcome
+
+        effective_thinking = request.thinking_level or self._default_thinking_level
+        fb_model = self._fallback_model
+        fb_pi_provider: str | None = None
+        if self._fallback_driver_name == "pi" and fb_model and "/" in fb_model:
+            prefix, _, rest = fb_model.partition("/")
+            if prefix.strip() and rest.strip():
+                fb_pi_provider = prefix.strip()
+        fb_session_dir = (
+            request.session_dir / f"fallback-{self._fallback_driver_name}"
+            if request.session_dir is not None
+            else None
+        )
+        fallback_request = request.model_copy(
+            update={
+                "model": fb_model,
+                "pi_provider": fb_pi_provider,
+                "thinking_level": effective_thinking,
+                "session_id": None,
+                "session_dir": fb_session_dir,
+            }
+        )
+        event_payload: dict[str, Any] = {
+            "primary_driver": primary_outcome.driver_name or self._primary.name,
+            "primary_model": request.model,
+            "fallback_driver": self._fallback_driver_name,
+            "fallback_model": fb_model,
+            "error_kind": error_kind,
+            "primary_stop_reason": primary_outcome.stop_reason[:300],
+            "thinking_level": effective_thinking,
+        }
+        if on_event is not None:
+            with suppress(Exception):
+                on_event("driver.quota_fallback", dict(event_payload))
+        if self._store is not None and self._run_id:
+            with suppress(Exception):
+                self._store.append_event(
+                    run_id=self._run_id,
+                    stage="orchestrate",
+                    actor=request.actor,
+                    event_type="driver.quota_fallback",
+                    payload=event_payload,
+                )
+
+        fallback_driver = self._fallback_factory()
+        fallback_outcome = fallback_driver.run_turn(
+            fallback_request, on_event=on_event, on_handle=on_handle
+        )
+        merged_receipt = dict(fallback_outcome.receipt)
+        merged_receipt["quota_fallback"] = event_payload
+        return TurnOutcome(
+            completed=fallback_outcome.completed,
+            stop_reason=fallback_outcome.stop_reason,
+            final_content=fallback_outcome.final_content,
+            steps_taken=fallback_outcome.steps_taken,
+            total_input_tokens=(
+                primary_outcome.total_input_tokens + fallback_outcome.total_input_tokens
+            ),
+            total_output_tokens=(
+                primary_outcome.total_output_tokens + fallback_outcome.total_output_tokens
+            ),
+            total_cache_read_tokens=(
+                primary_outcome.total_cache_read_tokens + fallback_outcome.total_cache_read_tokens
+            ),
+            total_cache_write_tokens=(
+                primary_outcome.total_cache_write_tokens
+                + fallback_outcome.total_cache_write_tokens
+            ),
+            total_reasoning_tokens=(
+                primary_outcome.total_reasoning_tokens + fallback_outcome.total_reasoning_tokens
+            ),
+            receipt=merged_receipt,
+            driver_name=fallback_outcome.driver_name or self._fallback_driver_name,
+            session_id=fallback_outcome.session_id,
+            native_session_persisted=fallback_outcome.native_session_persisted,
+        )
+
+
 def default_driver_factories(
     *,
     store: RunStore | None,
@@ -866,10 +1275,22 @@ def default_driver_factories(
     pi_model_providers = settings.model_pi_provider_map()
     codebuddy_thinking = settings.default_thinking_for_driver("codebuddy")
     codebuddy_model_thinking = settings.model_thinking_map_for_driver("codebuddy")
+    antigravity_thinking = settings.default_thinking_for_driver("antigravity")
+    antigravity_model_thinking = settings.model_thinking_map_for_driver("antigravity")
     context_window = settings.context_window
-    factories: dict[str, DriverFactory] = {
-        "antigravity": lambda: AntigravityDriver(store=store, run_id=run_id),
-        "agy": lambda: AntigravityDriver(store=store, run_id=run_id),
+    raw_factories: dict[str, DriverFactory] = {
+        "antigravity": lambda: AntigravityDriver(
+            store=store,
+            run_id=run_id,
+            thinking_level=antigravity_thinking,
+            model_thinking_levels=antigravity_model_thinking or None,
+        ),
+        "agy": lambda: AntigravityDriver(
+            store=store,
+            run_id=run_id,
+            thinking_level=antigravity_thinking,
+            model_thinking_levels=antigravity_model_thinking or None,
+        ),
         "claude_code": lambda: ClaudeCodeDriver(store=store, run_id=run_id),
         "codex": lambda: CodexDriver(store=store, run_id=run_id),
         "pi": lambda: PiDriver(
@@ -916,5 +1337,34 @@ def default_driver_factories(
     with _EXTRA_DRIVERS_LOCK:
         extra_entries = list(_EXTRA_EXTERNAL_DRIVERS.items())
     for extra_name, (extra_factory, _probe) in extra_entries:
-        factories[extra_name] = _bind_extra(extra_factory)
-    return factories
+        raw_factories[extra_name] = _bind_extra(extra_factory)
+
+    fallback_name = settings.fallback_driver
+    if not fallback_name or fallback_name not in raw_factories:
+        return raw_factories
+
+    canonical_fallback = _canonical_driver_name(fallback_name)
+    fallback_factory = raw_factories[fallback_name]
+    fallback_model = settings.fallback_model
+
+    def _wrap_with_fallback(driver_key: str, primary_factory: DriverFactory) -> DriverFactory:
+        default_thinking = (
+            settings.default_thinking_for_driver(driver_key) or settings.thinking_level
+        )
+        return lambda: QuotaFallbackDriver(
+            primary_factory(),
+            fallback_factory=fallback_factory,
+            fallback_driver_name=canonical_fallback,
+            fallback_model=fallback_model,
+            store=store,
+            run_id=run_id,
+            default_thinking_level=default_thinking,
+        )
+
+    wrapped: dict[str, DriverFactory] = {}
+    for driver_key, factory in raw_factories.items():
+        if _canonical_driver_name(driver_key) == canonical_fallback:
+            wrapped[driver_key] = factory
+        else:
+            wrapped[driver_key] = _wrap_with_fallback(driver_key, factory)
+    return wrapped

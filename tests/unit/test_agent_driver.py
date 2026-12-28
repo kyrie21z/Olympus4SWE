@@ -192,11 +192,18 @@ def test_auto_falls_back_to_antigravity_when_other_drivers_unavailable(
         resolve_driver_spec("auto@gemini-4-neon-high", provider=_StubExternalProvider())
         == "antigravity@gemini-4-neon-high"
     )
-    # Read-only control-plane / stage / reviewer resolution must skip antigravity.
+    # Legacy non-ACP antigravity cannot satisfy read-only control-plane resolution.
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: False)
     with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
         resolve_driver_spec(
             "auto", provider=_StubExternalProvider(), require_read_only=True
         )
+    # ACP-capable antigravity IS first-class and satisfies read-only resolution.
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: True)
+    assert (
+        resolve_driver_spec("auto", provider=_StubExternalProvider(), require_read_only=True)
+        == "antigravity"
+    )
 
 
 @pytest.mark.real_driver_resolution
@@ -268,6 +275,7 @@ def test_craft_and_arena_structured_resolution_skips_antigravity_while_runners_a
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: False)
 
     store = RunStore(tmp_path / "state.db")
     provider = _StubExternalProvider()
@@ -283,9 +291,14 @@ def test_craft_and_arena_structured_resolution_skips_antigravity_while_runners_a
     # Writable runner resolution allows antigravity.
     _, runner_spec = arena._resolve_role_driver_spec("arena_runner_1")
     assert runner_spec == "antigravity"
-    # Read-only structured resolution skips antigravity.
+    # Legacy non-ACP read-only structured resolution skips antigravity.
     with pytest.raises(ExternalDriverUnavailableError):
         arena._resolve_role_driver_spec("judge", require_read_only=True)
+    # ACP-capable antigravity is accepted for read-only judge resolution.
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: True)
+    _, judge_spec = arena._resolve_role_driver_spec("judge", require_read_only=True)
+    assert judge_spec == "antigravity"
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: False)
 
     craft = CraftStage(
         store=store,

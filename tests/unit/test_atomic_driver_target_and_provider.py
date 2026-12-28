@@ -616,6 +616,7 @@ def test_driver_llm_provider_fails_closed_for_antigravity_control_plane(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import olympus.harness.antigravity as agy_mod
+    from olympus.harness.driver import DriverCapabilities
 
     monkeypatch.setattr(agy_mod, "antigravity_available", lambda: False)
     with pytest.raises(ExternalDriverUnavailableError, match="not available on PATH"):
@@ -624,7 +625,20 @@ def test_driver_llm_provider_fails_closed_for_antigravity_control_plane(
             workspace_root=tmp_path,
         )
 
+    # Legacy non-ACP agy binary still fails closed for control-plane execution.
     monkeypatch.setattr(agy_mod, "antigravity_available", lambda: True)
+    monkeypatch.setattr(
+        agy_mod,
+        "antigravity_capabilities",
+        lambda **_kw: DriverCapabilities(
+            persistent_session=True,
+            native_mcp=False,
+            thinking_level=True,
+            os_bwrap=False,
+            read_only_enforcement=False,
+            acp_protocol=False,
+        ),
+    )
     with pytest.raises(
         ExternalDriverUnavailableError, match="does not support enforced read-only"
     ):
@@ -640,3 +654,24 @@ def test_driver_llm_provider_fails_closed_for_antigravity_control_plane(
             target=DriverTarget(driver="agy", model="gemini-4-neon-high"),
             workspace_root=tmp_path,
         )
+
+    # ACP-capable agy binary is admitted for first-class control-plane execution.
+    monkeypatch.setattr(
+        agy_mod,
+        "antigravity_capabilities",
+        lambda **_kw: DriverCapabilities(
+            persistent_session=True,
+            native_mcp=True,
+            thinking_level=True,
+            os_bwrap=True,
+            read_only_enforcement=True,
+            acp_protocol=True,
+        ),
+    )
+    provider = DriverLLMProvider(
+        target=DriverTarget(driver="antigravity", model="gemini-4-neon-high"),
+        workspace_root=tmp_path,
+    )
+    assert provider.driver.name == "antigravity"
+    assert provider.driver.supports_read_only is True
+    assert provider.driver.supports_mcp_servers is True

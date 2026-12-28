@@ -953,6 +953,35 @@ def resolve_cli_binary(
     return resolved
 
 
+def resolve_fallback_driver_env(
+    env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Read optional ``OLYMPUS_FALLBACK_DRIVER`` / ``OLYMPUS_FALLBACK_MODEL`` settings.
+
+    Returns ``(None, None)`` when unconfigured so general users incur zero side effects.
+    Accepts ``driver@model`` shorthand in ``OLYMPUS_FALLBACK_DRIVER`` when
+    ``OLYMPUS_FALLBACK_MODEL`` is unset.
+    """
+    effective_env = os.environ if env is None else env
+    raw_driver = str(effective_env.get("OLYMPUS_FALLBACK_DRIVER", "") or "").strip()
+    raw_model = str(effective_env.get("OLYMPUS_FALLBACK_MODEL", "") or "").strip()
+    if not raw_driver:
+        if raw_model:
+            raise ValueError(
+                "OLYMPUS_FALLBACK_MODEL requires OLYMPUS_FALLBACK_DRIVER to be set"
+            )
+        return None, None
+    driver_part, sep, inline_model = raw_driver.partition("@")
+    cleaned_driver = driver_part.strip().lower()
+    if not cleaned_driver:
+        raise ValueError(f"Invalid OLYMPUS_FALLBACK_DRIVER value: {raw_driver!r}")
+    inline_cleaned = inline_model.strip()
+    if sep and not inline_cleaned:
+        raise ValueError(f"Missing model override in OLYMPUS_FALLBACK_DRIVER: {raw_driver!r}")
+    effective_model = raw_model or inline_cleaned or None
+    return cleaned_driver, effective_model
+
+
 __all__ = [
     "CLI_CACHE_MAX_ENTRIES",
     "CLI_CACHE_TTL_SECONDS",
@@ -971,5 +1000,6 @@ __all__ = [
     "parse_shell_env_markers",
     "reset_fix_path_state",
     "resolve_cli_binary",
+    "resolve_fallback_driver_env",
     "run_probe_command",
 ]

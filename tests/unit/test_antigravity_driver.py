@@ -240,9 +240,14 @@ def test_delta_and_failed_tools(agy: Path) -> None:
 def test_direct_gate_and_masked_paths(agy: Path) -> None:
     req = request_for(agy.parent, "scope")
     driver = AntigravityDriver()
-    masked = req.model_copy(update={"masked_host_paths": ["private"]})
-    assert driver.run_turn(masked).stop_reason == "unsupported_isolation"
-    assert not (agy.parent / "command.json").exists()
+    masked_dir = agy.parent / "private"
+    masked_dir.mkdir(exist_ok=True)
+    masked = req.model_copy(
+        update={"masked_host_paths": [str(masked_dir)], "write_scope": ["allowed.txt"]}
+    )
+    masked_result = driver.run_turn(masked)
+    assert not masked_result.completed and "forbidden.txt" in masked_result.stop_reason
+    (req.workspace_path / "forbidden.txt").unlink(missing_ok=True)
     result = driver.run_turn(req.model_copy(update={"write_scope": ["allowed.txt"]}))
     assert not result.completed and "forbidden.txt" in result.stop_reason
 

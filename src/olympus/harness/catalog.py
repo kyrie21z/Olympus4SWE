@@ -27,13 +27,16 @@ from olympus.core.global_store import resolve_olympus_home
 from olympus.harness.cli_env import (
     clear_cli_binary_cache,
     resolve_cli_binary,
+    resolve_fallback_driver_env,
     run_probe_command,
 )
 from olympus.harness.driver import (
     VALID_THINKING_LEVELS,
+    DriverCapabilities,
     DriverTarget,
     ExecutionDriversConfig,
 )
+from olympus.harness.holdout_isolation import probe_bwrap_tmpfs
 
 _PI_THINKING_VALUES: tuple[str, ...] = (
     "off",
@@ -122,7 +125,7 @@ class ModelCatalogItem(StrictModel):
 
 
 class DriverCatalogEntry(StrictModel):
-    """Availability and discovered models for one external coding agent driver."""
+    """Availability, deterministic capabilities, and discovered models for one external driver."""
 
     id: str
     label: str
@@ -130,6 +133,120 @@ class DriverCatalogEntry(StrictModel):
     models: list[ModelCatalogItem] = Field(default_factory=list)
     error: str | None = None
     supports_control_plane: bool = True
+    capabilities: DriverCapabilities = Field(default_factory=DriverCapabilities)
+
+
+def probe_driver_capabilities(
+    driver_name: str,
+    *,
+    available: bool | None = None,
+    acp_available: bool | None = None,
+    bwrap_available: bool | None = None,
+) -> DriverCapabilities:
+    """Return the deterministic executable :class:`DriverCapabilities` for ``driver_name``.
+
+    Unavailable drivers always report all-``False`` capabilities so callers never treat an
+    uninstalled or half-configured driver as full-capability.
+    """
+    normalized = driver_name.strip().lower()
+    if normalized == "agy":
+        normalized = "antigravity"
+    if available is False:
+        return DriverCapabilities()
+
+    if normalized == "antigravity":
+        from olympus.harness.antigravity import (
+            antigravity_acp_available,
+            antigravity_available,
+        )
+
+        is_avail = antigravity_available() if available is None else available
+        if not is_avail:
+            return DriverCapabilities()
+        has_acp = antigravity_acp_available() if acp_available is None else acp_available
+        has_bwrap = (
+            (probe_bwrap_tmpfs() is not None) if bwrap_available is None else bwrap_available
+        )
+        return DriverCapabilities(
+            persistent_session=True,
+            native_mcp=bool(has_acp),
+            thinking_level=True,
+            os_bwrap=bool(has_bwrap),
+            read_only_enforcement=bool(has_acp),
+            acp_protocol=bool(has_acp),
+        )
+
+    probe_lookup = dict(builtin_driver_availability_probes())
+    if available is None:
+        if normalized == "claude_code":
+            from olympus.harness.claude_code import claude_code_available
+
+            is_avail = bool(claude_code_available())
+        elif normalized in probe_lookup:
+            is_avail = bool(probe_lookup[normalized]())
+        else:
+            is_avail = False
+    else:
+        is_avail = available
+    if not is_avail:
+        return DriverCapabilities()
+
+    has_bwrap = (probe_bwrap_tmpfs() is not None) if bwrap_available is None else bwrap_available
+    if normalized == "pi":
+        return DriverCapabilities(
+            persistent_session=True,
+            native_mcp=True,
+            thinking_level=True,
+            os_bwrap=bool(has_bwrap),
+            read_only_enforcement=True,
+            acp_protocol=False,
+        )
+    if normalized == "opencode":
+        return DriverCapabilities(
+            persistent_session=True,
+            native_mcp=True,
+            thinking_level=False,
+            os_bwrap=bool(has_bwrap),
+            read_only_enforcement=True,
+            acp_protocol=False,
+        )
+    if normalized == "codebuddy":
+        return DriverCapabilities(
+            persistent_session=True,
+            native_mcp=True,
+            thinking_level=True,
+            os_bwrap=bool(has_bwrap),
+            read_only_enforcement=True,
+            acp_protocol=False,
+        )
+    if normalized == "codex":
+        return DriverCapabilities(
+            persistent_session=False,
+            native_mcp=True,
+            thinking_level=False,
+            os_bwrap=bool(has_bwrap),
+            read_only_enforcement=True,
+            acp_protocol=False,
+        )
+    if normalized == "zcode":
+        return DriverCapabilities(
+            persistent_session=True,
+            native_mcp=False,
+            thinking_level=False,
+            os_bwrap=bool(has_bwrap),
+            read_only_enforcement=True,
+            acp_protocol=False,
+        )
+    if normalized == "claude_code":
+        return DriverCapabilities(
+            persistent_session=True,
+            native_mcp=True,
+            thinking_level=False,
+            os_bwrap=bool(has_bwrap),
+            read_only_enforcement=True,
+            acp_protocol=False,
+        )
+    return DriverCapabilities()
 
 
 class ModelSlotConfig(StrictModel):
@@ -235,15 +352,6 @@ class RoleModelDefaults(StrictModel):
 
     @model_validator(mode="after")
     def _validate_worker_slot(self) -> RoleModelDefaults:
-        if (
-            self.primary.kind == "driver"
-            and (self.primary.provider or "").strip().lower() in {"antigravity", "agy"}
-        ):
-            raise ValueError(
-                "primary slot cannot use driver 'antigravity' because it does not support "
-                "enforced read-only / no-tools control-plane isolation; "
-                "configure it in the worker slot instead"
-            )
         if self.worker.kind == "api":
             raise ValueError(
                 "worker slot must use 'auto' or an external 'driver' "
@@ -259,6 +367,8 @@ class RoleModelDefaults(StrictModel):
         reviewer_driver: str | None = None,
         thinking_level: str | None = None,
         pi_provider: str | None = None,
+        fallback_driver: str | None = None,
+        fallback_model: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> dict[str, str | None]:
         """Fill unset driver args from saved defaults without overriding explicit inputs or env."""
@@ -319,12 +429,19 @@ class RoleModelDefaults(StrictModel):
             if len(pi_prefixes) == 1:
                 eff_pi_provider = next(iter(pi_prefixes))
 
+        eff_fb_driver = (fallback_driver or "").strip() or None
+        eff_fb_model = (fallback_model or "").strip() or None
+        if eff_fb_driver is None and eff_fb_model is None:
+            eff_fb_driver, eff_fb_model = resolve_fallback_driver_env(environ)
+
         return {
             "stage_driver": eff_stage,
             "worker_driver": eff_worker,
             "reviewer_driver": eff_reviewer,
             "thinking_level": eff_thinking,
             "pi_provider": eff_pi_provider,
+            "fallback_driver": eff_fb_driver,
+            "fallback_model": eff_fb_model,
         }
 
     def resolve_execution_drivers(
@@ -337,6 +454,8 @@ class RoleModelDefaults(StrictModel):
         thinking_level: str | None = None,
         pi_provider: str | None = None,
         context_window: int | None = None,
+        fallback_driver: str | None = None,
+        fallback_model: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecutionDriversConfig:
         """Build an :class:`ExecutionDriversConfig` preserving atomic per-slot targets."""
@@ -347,6 +466,8 @@ class RoleModelDefaults(StrictModel):
             reviewer_driver=reviewer_driver,
             thinking_level=thinking_level,
             pi_provider=pi_provider,
+            fallback_driver=fallback_driver,
+            fallback_model=fallback_model,
             env=environ,
         )
         primary_spec = self.primary.to_driver_spec()
@@ -415,6 +536,8 @@ class RoleModelDefaults(StrictModel):
             thinking_level=overrides["thinking_level"],
             pi_provider=overrides["pi_provider"],
             context_window=context_window,
+            fallback_driver=overrides["fallback_driver"],
+            fallback_model=overrides["fallback_model"],
             env=environ,
         )
 
@@ -729,19 +852,28 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
         binary = _resolve_cli_binary("OLYMPUS_PI_BIN", "pi")
         if not binary or not pi_available():
             return DriverCatalogEntry(
-                id=name, label=label, available=False, models=[], error="not found on PATH"
+                id=name,
+                label=label,
+                available=False,
+                models=[],
+                error="not found on PATH",
+                capabilities=DriverCapabilities(),
             )
+        caps = probe_driver_capabilities(name, available=True)
         stdout, err = _run_readonly_probe(
             [binary, "--list-models"], timeout_seconds=timeout_seconds
         )
         if err is not None or stdout is None:
-            return DriverCatalogEntry(id=name, label=label, available=True, models=[], error=err)
+            return DriverCatalogEntry(
+                id=name, label=label, available=True, models=[], error=err, capabilities=caps
+            )
         return DriverCatalogEntry(
             id=name,
             label=label,
             available=True,
             models=parse_pi_models_output(stdout),
             error=None,
+            capabilities=caps,
         )
 
     if name == "opencode":
@@ -750,17 +882,26 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
         binary = _resolve_cli_binary("OLYMPUS_OPENCODE_BIN", "opencode")
         if not binary or not opencode_available():
             return DriverCatalogEntry(
-                id=name, label=label, available=False, models=[], error="not found on PATH"
+                id=name,
+                label=label,
+                available=False,
+                models=[],
+                error="not found on PATH",
+                capabilities=DriverCapabilities(),
             )
+        caps = probe_driver_capabilities(name, available=True)
         stdout, err = _run_readonly_probe([binary, "models"], timeout_seconds=timeout_seconds)
         if err is not None or stdout is None:
-            return DriverCatalogEntry(id=name, label=label, available=True, models=[], error=err)
+            return DriverCatalogEntry(
+                id=name, label=label, available=True, models=[], error=err, capabilities=caps
+            )
         return DriverCatalogEntry(
             id=name,
             label=label,
             available=True,
             models=parse_opencode_models_output(stdout),
             error=None,
+            capabilities=caps,
         )
 
     if name == "codebuddy":
@@ -769,17 +910,26 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
         binary = _resolve_cli_binary("OLYMPUS_CODEBUDDY_BIN", "codebuddy")
         if not binary or not codebuddy_available():
             return DriverCatalogEntry(
-                id=name, label=label, available=False, models=[], error="not found on PATH"
+                id=name,
+                label=label,
+                available=False,
+                models=[],
+                error="not found on PATH",
+                capabilities=DriverCapabilities(),
             )
+        caps = probe_driver_capabilities(name, available=True)
         stdout, err = _run_readonly_probe([binary, "--help"], timeout_seconds=timeout_seconds)
         if err is not None or stdout is None:
-            return DriverCatalogEntry(id=name, label=label, available=True, models=[], error=err)
+            return DriverCatalogEntry(
+                id=name, label=label, available=True, models=[], error=err, capabilities=caps
+            )
         return DriverCatalogEntry(
             id=name,
             label=label,
             available=True,
             models=parse_codebuddy_help_output(stdout),
             error=None,
+            capabilities=caps,
         )
 
     if name == "codex":
@@ -792,6 +942,7 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
             available=avail,
             models=[],
             error=None if avail else "not found on PATH",
+            capabilities=probe_driver_capabilities(name, available=avail),
         )
 
     if name == "zcode":
@@ -804,10 +955,14 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
             available=avail,
             models=[],
             error=None if avail else "not found on PATH",
+            capabilities=probe_driver_capabilities(name, available=avail),
         )
 
     if name == "antigravity":
-        from olympus.harness.antigravity import antigravity_available
+        from olympus.harness.antigravity import (
+            antigravity_acp_available,
+            antigravity_available,
+        )
 
         binary = _resolve_cli_binary("OLYMPUS_AGY_BIN", "agy")
         if not binary or not antigravity_available():
@@ -818,7 +973,10 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
                 models=[],
                 error="not found on PATH",
                 supports_control_plane=False,
+                capabilities=DriverCapabilities(),
             )
+        has_acp = bool(antigravity_acp_available())
+        caps = probe_driver_capabilities(name, available=True, acp_available=has_acp)
         stdout, err = _run_readonly_probe([binary, "models"], timeout_seconds=timeout_seconds)
         if err is not None or stdout is None:
             return DriverCatalogEntry(
@@ -827,7 +985,8 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
                 available=True,
                 models=[],
                 error=err,
-                supports_control_plane=False,
+                supports_control_plane=caps.read_only_enforcement,
+                capabilities=caps,
             )
         return DriverCatalogEntry(
             id=name,
@@ -835,11 +994,17 @@ def _probe_single_driver(name: str, *, timeout_seconds: float) -> DriverCatalogE
             available=True,
             models=parse_antigravity_models_output(stdout),
             error=None,
-            supports_control_plane=False,
+            supports_control_plane=caps.read_only_enforcement,
+            capabilities=caps,
         )
 
     return DriverCatalogEntry(
-        id=name, label=label, available=False, models=[], error="unknown driver"
+        id=name,
+        label=label,
+        available=False,
+        models=[],
+        error="unknown driver",
+        capabilities=DriverCapabilities(),
     )
 
 
@@ -904,7 +1069,8 @@ def probe_driver_catalog(
                         available=False,
                         models=[],
                         error=sanitize_probe_error(str(exc)) or "probe failed",
-                        supports_control_plane=name != "antigravity",
+                        supports_control_plane=False,
+                        capabilities=DriverCapabilities(),
                     )
 
         ordered = [results_by_name[name] for name in driver_names]
@@ -924,6 +1090,7 @@ def probe_driver_catalog(
 
 __all__ = [
     "BUILTIN_DRIVER_IDS",
+    "DriverCapabilities",
     "DriverCatalogEntry",
     "ModelCatalogItem",
     "ModelOptionSpec",
@@ -936,6 +1103,7 @@ __all__ = [
     "parse_codebuddy_help_output",
     "parse_opencode_models_output",
     "parse_pi_models_output",
+    "probe_driver_capabilities",
     "probe_driver_catalog",
     "reset_driver_catalog_cache",
     "sanitize_probe_error",

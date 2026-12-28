@@ -649,9 +649,55 @@ def test_driver_read_only_mcp_permissions_across_pi_opencode_claude_and_antigrav
         == "Bearer secret-token"
     )
 
-    # 4. Antigravity stays fail-closed for read-only MCP control plane
-    assert AntigravityDriver.supports_read_only is False
-    assert AntigravityDriver.supports_mcp_servers is False
+    # 4. Antigravity (ACP) is a first-class read-only MCP control-plane driver,
+    # while an instance pointing to an unavailable / non-ACP binary fails closed.
+    from olympus.harness.antigravity import (
+        _build_acp_mcp_servers,
+        _select_permission_option,
+    )
+
+    assert AntigravityDriver.supports_read_only is True
+    assert AntigravityDriver.supports_mcp_servers is True
+    missing_agy = AntigravityDriver(binary=str(tmp_path / "missing-agy"))
+    assert missing_agy.supports_read_only is False
+    assert missing_agy.supports_mcp_servers is False
+
+    acp_mcp = _build_acp_mcp_servers(
+        oc_req.mcp_servers, {"OLYMPUS_HERMES_MCP_TOKEN": "secret-token"}
+    )
+    assert acp_mcp == [
+        {
+            "type": "http",
+            "name": "olympus_hermes",
+            "url": oc_req.mcp_servers[0].url,
+            "headers": [{"name": "Authorization", "value": "Bearer secret-token"}],
+        }
+    ]
+    perm_opts = [
+        {"optionId": "allow_opt", "kind": "allow_once"},
+        {"optionId": "reject_opt", "kind": "reject_once"},
+    ]
+    write_decision = _select_permission_option(
+        {"toolCall": {"name": "write_file", "kind": "edit"}, "options": perm_opts},
+        read_only=True,
+        disable_tools=False,
+        declared_mcp_names=frozenset({"olympus_hermes"}),
+    )
+    mcp_decision = _select_permission_option(
+        {
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "args": {"ServerName": "olympus_hermes", "ToolName": "list_runs"},
+            },
+            "options": perm_opts,
+        },
+        read_only=True,
+        disable_tools=True,
+        declared_mcp_names=frozenset({"olympus_hermes"}),
+    )
+    assert write_decision["outcome"]["optionId"] == "reject_opt"
+    assert mcp_decision["outcome"]["optionId"] == "allow_opt"
 
 
 def test_hermes_existing_orch_run_receives_live_mcp_tool_event_in_standalone_mode(

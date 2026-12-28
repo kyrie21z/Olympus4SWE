@@ -1319,14 +1319,6 @@ class _RunInactive(Exception):
         super().__init__(status.value)
 
 
-def _tail_lines(path: str, *, limit: int = 40) -> str:
-    try:
-        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
-    return "\n".join(lines[-limit:])
-
-
 def _delivery_failure_summary(
     delivery_receipt: dict[str, Any] | None, verdict: ReviewVerdict | None
 ) -> str | None:
@@ -1342,7 +1334,7 @@ def _delivery_failure_summary(
             crit_idx = item.get("criterion_index") or "?"
             if reason:
                 lines.append(f"- Delivery check {req_id}#{crit_idx}: {reason}")
-            elif isinstance(exit_code, int) and exit_code != 0:
+            elif type(exit_code) is not int or exit_code != 0:
                 lines.append(f"- Delivery check {req_id}#{crit_idx} exited with code {exit_code}")
     if verdict is not None and not verdict.passed:
         lines.append(_format_rejection_reason(verdict))

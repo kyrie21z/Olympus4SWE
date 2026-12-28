@@ -150,7 +150,9 @@ class HoldoutVault:
     def load_launch_card(self) -> LaunchCard | None:
         if not self.launch_card_path.is_file():
             return None
-        return LaunchCard.model_validate(_load_yaml(self.launch_card_path))
+        raw = _load_yaml(self.launch_card_path)
+        raw.pop("auto_accept_new_holdout", None)
+        return LaunchCard.model_validate(raw)
 
     def save_launch_card(self, card: LaunchCard) -> LaunchCard:
         if card.project_slug != self.project_slug:

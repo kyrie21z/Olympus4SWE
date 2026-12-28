@@ -10,6 +10,7 @@ import sqlite3
 import stat
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import file_digest, sha256
@@ -3949,7 +3950,7 @@ def _build_post_dag_summary(
     elif (
         latest.event_type == "review.verdict_recorded"
         and verdict_passed is True
-        and product_passed is True
+        and product_passed is not False
         and not repro_failed
     ):
         status = "passed"
@@ -4076,6 +4077,7 @@ def build_run_projection(
         plan if plan_approved else None,
         [event for event in events if event.state_revision <= snap["state_revision"]],
         run_dir,
+        artifacts_root=resolved_artifacts_root,
         workspace_root=workspace_root,
         fallback_run_dir=fallback_run_dir,
     )
@@ -4601,6 +4603,9 @@ def build_run_projection(
                 pieces.append(status_failure)
             elif blocking_status and status_reason:
                 pieces.append(status_reason)
+            if delivery_failed and delivery_acceptance is not None:
+                failed_cnt = delivery_acceptance["counts"]["failed"]
+                pieces.append(f"交付验收检查存在 {failed_cnt} 项失败")
             if post_dag is not None and post_dag["rounds"]:
                 latest_round = post_dag["rounds"][-1]
                 if not blocking_status or latest_round["outcome"] in ("failed", "rejected"):
@@ -5376,50 +5381,115 @@ def _delivery_check_evidence(
     }, "" if exit_code == 0 else f"验收命令退出码 {exit_code}，详见执行日志"
 
 
+def _open_safe_dir_fd(trusted_root: Path, *parts: str) -> int | None:
+    """Walk ``trusted_root / *parts`` as directories via dirfd + ``O_NOFOLLOW``."""
+    if not parts or not all(_valid_artifact_segment(part) for part in parts):
+        return None
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if os.open not in os.supports_dir_fd or not o_directory or not o_nofollow:
+        return None
+    dir_flags = os.O_RDONLY | o_directory | o_nofollow
+    try:
+        root_resolved = trusted_root.resolve()
+        if not root_resolved.is_dir():
+            return None
+        cur_fd = os.open(str(root_resolved), os.O_RDONLY | o_directory)
+        try:
+            for directory in parts:
+                nxt_fd = os.open(directory, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+        except OSError:
+            os.close(cur_fd)
+            return None
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            os.close(cur_fd)
+            return None
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        return None
+
+
+def _inspect_safe_overlay_dir(
+    trusted_root: Path, run_name: str
+) -> tuple[Path, int, list[str]] | None:
+    """Inspect ``trusted_root / run_name / 'accepted_overlay'`` via open dirfds only."""
+    if os.scandir not in os.supports_fd:
+        return None
+    fd = _open_safe_dir_fd(trusted_root, run_name, "accepted_overlay")
+    if fd is None:
+        return None
+    overlay_path = trusted_root.resolve() / run_name / "accepted_overlay"
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    top_entries: list[str] = []
+    file_count = 0
+    visited = 0
+    stack: list[tuple[int, bool]] = [(fd, True)]
+    try:
+        while stack and visited < 5000:
+            cur_fd, is_top = stack.pop()
+            try:
+                with os.scandir(cur_fd) as entries:
+                    batch = sorted(entries, key=lambda item: item.name)
+                for entry in batch:
+                    visited += 1
+                    if visited > 5000:
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        is_file = entry.is_file(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if entry.name in _DELIVERY_SKIP_DIRS:
+                            continue
+                        if is_top and len(top_entries) < 12:
+                            top_entries.append(f"{entry.name}/")
+                        try:
+                            child_fd = os.open(entry.name, dir_flags, dir_fd=cur_fd)
+                        except OSError:
+                            continue
+                        stack.append((child_fd, False))
+                    elif is_file:
+                        file_count += 1
+                        if is_top and len(top_entries) < 12:
+                            top_entries.append(entry.name)
+            finally:
+                os.close(cur_fd)
+    except OSError:
+        return None
+    finally:
+        for leftover_fd, _ in stack:
+            with suppress(OSError):
+                os.close(leftover_fd)
+    if file_count == 0:
+        return None
+    return overlay_path, file_count, top_entries
+
+
 def _build_lightweight_delivery_output(
     spec: GoalSpec,
     run_dir: Path,
     *,
+    artifacts_root: Path | None = None,
     workspace_root: Path | str | None = None,
     fallback_run_dir: Path | None = None,
 ) -> dict[str, Any] | None:
-    base_dir = run_dir
-    overlay = run_dir / "accepted_overlay"
-    if overlay.is_symlink():
+    primary_root = artifacts_root if artifacts_root is not None else run_dir.parent
+    inspected = _inspect_safe_overlay_dir(primary_root, run_dir.name)
+    if inspected is None and fallback_run_dir is not None:
+        inspected = _inspect_safe_overlay_dir(fallback_run_dir.parent, fallback_run_dir.name)
+    if inspected is None:
         return None
-    if not overlay.is_dir() and fallback_run_dir is not None:
-        alt = fallback_run_dir / "accepted_overlay"
-        if alt.is_symlink():
-            return None
-        if alt.is_dir():
-            base_dir = fallback_run_dir
-            overlay = alt
-    if not overlay.is_dir():
-        return None
-    resolved_overlay = overlay.resolve()
-    if not resolved_overlay.is_relative_to(base_dir.resolve()):
-        return None
+    resolved_overlay, file_count, top_entries = inspected
     resolved_ws = Path(workspace_root).resolve() if workspace_root else resolved_overlay
-    top_entries: list[str] = []
-    file_count = 0
-    try:
-        for entry in sorted(resolved_overlay.iterdir(), key=lambda p: p.name):
-            if entry.name in _DELIVERY_SKIP_DIRS or entry.is_symlink():
-                continue
-            if len(top_entries) < 12:
-                top_entries.append(f"{entry.name}/" if entry.is_dir() else entry.name)
-        for root_str, dirnames, filenames in os.walk(resolved_overlay, followlinks=False):
-            dirnames[:] = [
-                d for d in dirnames
-                if d not in _DELIVERY_SKIP_DIRS and not (Path(root_str) / d).is_symlink()
-            ]
-            file_count += sum(
-                1 for fn in filenames if not (Path(root_str) / fn).is_symlink()
-            )
-            if file_count >= 5000:
-                break
-    except OSError:
-        return None
     return {
         "output_dir": str(resolved_overlay),
         "windows_output_dir": None,
@@ -5440,6 +5510,7 @@ def _build_delivery_acceptance(
     events: list[RunEvent],
     run_dir: Path,
     *,
+    artifacts_root: Path | None = None,
     workspace_root: Path | str | None = None,
     fallback_run_dir: Path | None = None,
 ) -> dict[str, Any] | None:
@@ -5491,7 +5562,11 @@ def _build_delivery_acceptance(
                 }
             )
     output = _build_lightweight_delivery_output(
-        spec, run_dir, workspace_root=workspace_root, fallback_run_dir=fallback_run_dir
+        spec,
+        run_dir,
+        artifacts_root=artifacts_root,
+        workspace_root=workspace_root,
+        fallback_run_dir=fallback_run_dir,
     )
     return {
         "spec_id": spec.spec_id,

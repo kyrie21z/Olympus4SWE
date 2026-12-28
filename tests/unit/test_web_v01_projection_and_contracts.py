@@ -484,6 +484,57 @@ def test_delivery_output_without_product_verification_omits_launch_command(
     assert output["launch_command"] is None
 
 
+def test_delivery_output_rejects_parent_symlink_and_empty_overlay_with_fallback(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    run_id = _seed_approved_run(store, status=RunStatus.COMPLETED)
+    runs_dir = tmp_path / ".olympus" / "runs"
+    runs_dir.mkdir(parents=True)
+
+    # 1. Parent run_dir symlink pointing outside artifacts_root must be rejected.
+    outside = tmp_path / "outside_secret"
+    (outside / "accepted_overlay").mkdir(parents=True)
+    (outside / "accepted_overlay" / "secret.txt").write_text("secret", encoding="utf-8")
+    (runs_dir / run_id).symlink_to(outside)
+
+    proj_sym = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(proj_sym)
+    assert proj_sym["delivery_acceptance"]["output"] is None
+
+    # 2. Empty accepted_overlay returns None (no misleading 0-file delivery banner).
+    (runs_dir / run_id).unlink()
+    (runs_dir / run_id / "accepted_overlay").mkdir(parents=True)
+    proj_empty = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(proj_empty)
+    assert proj_empty["delivery_acceptance"]["output"] is None
+
+
+def test_post_dag_passes_on_verdict_without_legacy_product_verified_event(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "runs.db")
+    run_id = _seed_approved_run(store, status=RunStatus.RUNNING)
+    store.append_event(
+        run_id=run_id,
+        stage="verify",
+        event_type="review.verdict_recorded",
+        actor="argus",
+        payload={
+            "task_id": "post-dag",
+            "attempt": 1,
+            "review_cycle": 1,
+            "passed": True,
+            "important_count": 0,
+            "nit_count": 0,
+        },
+    )
+    proj = build_run_projection(store, tmp_path, run_id)
+    RunProjection.model_validate(proj)
+    assert proj["post_dag"] is not None
+    assert proj["post_dag"]["status"] == "passed"
+
+
 
 
 def test_pstack_hillclimb_blocked_pause_projects_reason_and_failure_summary(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -282,6 +282,8 @@ class RunStore:
         additions: dict[str, str] = {
             "generation": "generation INTEGER NOT NULL DEFAULT 0",
             "pending_session_context_json": "pending_session_context_json TEXT",
+            "status": "status TEXT NOT NULL DEFAULT 'idle'",
+            "reconcile_reason": "reconcile_reason TEXT",
         }
         for column, ddl in additions.items():
             if column in existing:
@@ -298,6 +300,7 @@ class RunStore:
             "task_prompt": "task_prompt TEXT NOT NULL DEFAULT ''",
             "last_action": "last_action TEXT NOT NULL DEFAULT ''",
             "last_activity_at": "last_activity_at TEXT",
+            "reconcile_reason": "reconcile_reason TEXT",
         }
         for column, ddl in additions.items():
             if column in existing:
@@ -320,6 +323,7 @@ class RunStore:
             "task_type": "task_type TEXT NOT NULL DEFAULT 'feature'",
             "base_ref": "base_ref TEXT",
             "scope_paths_json": "scope_paths_json TEXT",
+            "reconcile_reason": "reconcile_reason TEXT",
         }
         for column, ddl in additions.items():
             if column in existing:
@@ -620,14 +624,24 @@ class RunStore:
     ) -> int:
         """Set runs.status and append the status event inside an active transaction."""
         new_rev = cur_rev + 1
-        conn.execute(
-            """
-            UPDATE runs
-            SET status = ?, state_revision = ?, updated_at = ?
-            WHERE run_id = ?
-            """,
-            (status.value, new_rev, utc_now().isoformat(), run_id),
-        )
+        if status != RunStatus.PAUSED:
+            conn.execute(
+                """
+                UPDATE runs
+                SET status = ?, reconcile_reason = NULL, state_revision = ?, updated_at = ?
+                WHERE run_id = ?
+                """,
+                (status.value, new_rev, utc_now().isoformat(), run_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE runs
+                SET status = ?, state_revision = ?, updated_at = ?
+                WHERE run_id = ?
+                """,
+                (status.value, new_rev, utc_now().isoformat(), run_id),
+            )
         self._insert_event(
             conn,
             run_id=run_id,
@@ -820,10 +834,18 @@ class RunStore:
         if column in _ARTIFACT_TARGETS:
             self._preserve_legacy_approval(conn, run_id, _ARTIFACT_TARGETS[column])
         new_rev = cur_rev + 1
-        conn.execute(
-            f"UPDATE runs SET {column} = ?, state_revision = ?, updated_at = ? WHERE run_id = ?",
-            (value, new_rev, utc_now().isoformat(), run_id),
-        )
+        if column == "status" and value != RunStatus.PAUSED.value:
+            conn.execute(
+                "UPDATE runs SET status = ?, reconcile_reason = NULL, state_revision = ?, "
+                "updated_at = ? WHERE run_id = ?",
+                (value, new_rev, utc_now().isoformat(), run_id),
+            )
+        else:
+            conn.execute(
+                f"UPDATE runs SET {column} = ?, state_revision = ?, updated_at = ? "
+                "WHERE run_id = ?",
+                (value, new_rev, utc_now().isoformat(), run_id),
+            )
         return new_rev
 
     @staticmethod
@@ -2105,7 +2127,11 @@ class RunStore:
                 ),
             )
             conn.execute(
-                "UPDATE hermes_threads SET updated_at = ? WHERE thread_id = ?",
+                """
+                UPDATE hermes_threads
+                SET updated_at = ?, status = 'idle', reconcile_reason = NULL
+                WHERE thread_id = ?
+                """,
                 (now, thread_id),
             )
             created = conn.execute(
@@ -2476,3 +2502,235 @@ class RunStore:
             return [self._worker_from_row(row) for row in rows]
         finally:
             conn.close()
+
+    def get_run_reconcile_reason(self, run_id: str) -> str | None:
+        """Return the cold-start reconcile reason recorded on a run, if any."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT reconcile_reason FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None or not row["reconcile_reason"]:
+                return None
+            return str(row["reconcile_reason"])
+        finally:
+            conn.close()
+
+    def get_hermes_thread_runtime_state(self, thread_id: str) -> dict[str, Any] | None:
+        """Return runtime status and reconcile_reason for a Hermes thread."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT thread_id, status, reconcile_reason "
+                "FROM hermes_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "thread_id": str(row["thread_id"]),
+                "status": str(row["status"] or "idle"),
+                "reconcile_reason": (
+                    str(row["reconcile_reason"]) if row["reconcile_reason"] else None
+                ),
+            }
+        finally:
+            conn.close()
+
+    def get_hermes_worker_reconcile_reason(self, worker_id: str) -> str | None:
+        """Return the cold-start reconcile reason recorded on a Hermes worker, if any."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT reconcile_reason FROM hermes_workers WHERE worker_id = ?",
+                (worker_id,),
+            ).fetchone()
+            if row is None or not row["reconcile_reason"]:
+                return None
+            return str(row["reconcile_reason"])
+        finally:
+            conn.close()
+
+    def reconcile_stale_state(
+        self,
+        *,
+        active_run_ids: Collection[str] = (),
+        active_worker_ids: Collection[str] = (),
+        active_thread_ids: Collection[str] = (),
+        reason: str = "service_restarted_without_live_executor",
+    ) -> dict[str, Any]:
+        """Idempotently reconcile orphaned in-flight runs, Hermes threads, and workers.
+
+        Called on server cold start to eliminate zombie ``running``/``active``/``in_progress``
+        records that have no surviving in-process handle or subprocess. Reconciled records
+        converge to recoverable interrupted states (``paused`` for runs/threads, ``cancelled``
+        for workers) and are never mis-marked ``completed``.
+        """
+        active_runs = {str(rid).strip() for rid in active_run_ids if str(rid).strip()}
+        active_workers = {str(wid).strip() for wid in active_worker_ids if str(wid).strip()}
+        active_threads = {str(tid).strip() for tid in active_thread_ids if str(tid).strip()}
+        stale_run_statuses = (
+            "running",
+            "active",
+            "in_progress",
+            "aligning",
+            "designing",
+            "planning",
+        )
+        stale_worker_statuses = ("running", "active", "in_progress", "queued")
+        stale_thread_statuses = ("running", "active", "in_progress")
+        now = utc_now().isoformat()
+
+        reconciled_runs: list[dict[str, Any]] = []
+        reconciled_workers: list[dict[str, Any]] = []
+        reconciled_threads: list[dict[str, Any]] = []
+        affected_thread_ids: set[str] = set()
+
+        with self._tx() as conn:
+            run_placeholders = ",".join("?" for _ in stale_run_statuses)
+            run_rows = conn.execute(
+                f"""
+                SELECT run_id, status, state_revision
+                FROM runs
+                WHERE LOWER(status) IN ({run_placeholders})
+                ORDER BY created_at ASC, run_id ASC
+                """,
+                stale_run_statuses,
+            ).fetchall()
+            for row in run_rows:
+                rid = str(row["run_id"])
+                if rid in active_runs:
+                    continue
+                prev_status = str(row["status"])
+                new_rev = int(row["state_revision"]) + 1
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = ?, reconcile_reason = ?, state_revision = ?, updated_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (RunStatus.PAUSED.value, reason, new_rev, now, rid),
+                )
+                self._insert_event(
+                    conn,
+                    run_id=rid,
+                    stage="system",
+                    event_type="run.reconciled",
+                    actor="supervisor",
+                    payload={
+                        "previous_status": prev_status,
+                        "new_status": RunStatus.PAUSED.value,
+                        "reconcile_reason": reason,
+                    },
+                    state_revision=new_rev,
+                )
+                reconciled_runs.append(
+                    {
+                        "run_id": rid,
+                        "previous_status": prev_status,
+                        "new_status": RunStatus.PAUSED.value,
+                        "reconcile_reason": reason,
+                    }
+                )
+
+            worker_placeholders = ",".join("?" for _ in stale_worker_statuses)
+            worker_rows = conn.execute(
+                f"""
+                SELECT worker_id, thread_id, run_id, status, error_message
+                FROM hermes_workers
+                WHERE LOWER(status) IN ({worker_placeholders})
+                ORDER BY created_at ASC, worker_id ASC
+                """,
+                stale_worker_statuses,
+            ).fetchall()
+            for row in worker_rows:
+                wid = str(row["worker_id"])
+                if wid in active_workers:
+                    continue
+                prev_status = str(row["status"])
+                tid = str(row["thread_id"])
+                existing_err = str(row["error_message"] or "").strip()
+                err_msg = existing_err or f"Interrupted on startup ({reason})"
+                last_action = f"Reconciled on startup ({reason})"
+                conn.execute(
+                    """
+                    UPDATE hermes_workers
+                    SET status = 'cancelled',
+                        reconcile_reason = ?,
+                        error_message = ?,
+                        last_action = ?,
+                        finished_at = COALESCE(finished_at, ?),
+                        updated_at = ?
+                    WHERE worker_id = ?
+                    """,
+                    (reason, err_msg, last_action, now, now, wid),
+                )
+                affected_thread_ids.add(tid)
+                reconciled_workers.append(
+                    {
+                        "worker_id": wid,
+                        "thread_id": tid,
+                        "run_id": str(row["run_id"]),
+                        "previous_status": prev_status,
+                        "new_status": "cancelled",
+                        "reconcile_reason": reason,
+                    }
+                )
+
+            thread_placeholders = ",".join("?" for _ in stale_thread_statuses)
+            thread_rows = conn.execute(
+                f"""
+                SELECT thread_id, status, reconcile_reason
+                FROM hermes_threads
+                WHERE LOWER(status) IN ({thread_placeholders})
+                ORDER BY created_at ASC, thread_id ASC
+                """,
+                stale_thread_statuses,
+            ).fetchall()
+            candidate_threads: dict[str, str] = {
+                str(r["thread_id"]): str(r["status"]) for r in thread_rows
+            }
+            if affected_thread_ids:
+                aff_placeholders = ",".join("?" for _ in affected_thread_ids)
+                aff_rows = conn.execute(
+                    f"""
+                    SELECT thread_id, status, reconcile_reason
+                    FROM hermes_threads
+                    WHERE thread_id IN ({aff_placeholders})
+                    """,
+                    tuple(sorted(affected_thread_ids)),
+                ).fetchall()
+                for r in aff_rows:
+                    tid = str(r["thread_id"])
+                    if tid not in candidate_threads and (
+                        str(r["status"]) != "paused" or not r["reconcile_reason"]
+                    ):
+                        candidate_threads[tid] = str(r["status"])
+
+            for tid, prev_status in sorted(candidate_threads.items()):
+                if tid in active_threads:
+                    continue
+                conn.execute(
+                    """
+                    UPDATE hermes_threads
+                    SET status = 'paused', reconcile_reason = ?, updated_at = ?
+                    WHERE thread_id = ?
+                    """,
+                    (reason, now, tid),
+                )
+                reconciled_threads.append(
+                    {
+                        "thread_id": tid,
+                        "previous_status": prev_status,
+                        "new_status": "paused",
+                        "reconcile_reason": reason,
+                    }
+                )
+
+        return {
+            "reconciled_runs": reconciled_runs,
+            "reconciled_workers": reconciled_workers,
+            "reconciled_threads": reconciled_threads,
+            "reconcile_reason": reason,
+        }

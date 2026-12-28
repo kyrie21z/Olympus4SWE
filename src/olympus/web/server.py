@@ -1832,6 +1832,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
 
     @contextlib.asynccontextmanager
     async def _lifespan(_api: FastAPI) -> AsyncIterator[None]:
+        service.supervisor.reconcile_startup_state()
         service.zeus_bridge.start_idle_sweeper()
         try:
             yield

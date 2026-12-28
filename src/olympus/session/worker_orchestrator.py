@@ -57,11 +57,16 @@ from olympus.core.verification_contracts import (
     HoldoutMutationAction,
     LocalFastCheckReport,
     VerificationFinding,
+    VerificationReceipt,
     VerificationRiskTier,
     infer_verification_risk_tier,
     select_pilot_checklist,
 )
-from olympus.harness.diff_gate import detect_escaping_symlinks, run_diff_gate
+from olympus.harness.diff_gate import (
+    detect_escaping_symlinks,
+    extract_test_diff_audit,
+    run_diff_gate,
+)
 from olympus.harness.driver import (
     ActiveTurnHandle,
     AgentDriver,
@@ -388,6 +393,7 @@ class WorkerOrchestrator:
         self._thread_specs: dict[str, AcceptanceSpec] = {}
         self._thread_verification_rounds: dict[str, int] = {}
         self._thread_extra_rounds: dict[str, int] = {}
+        self._thread_unlock_keys: dict[str, set[str]] = {}
         self._thread_last_verdicts: dict[str, str] = {}
         self._thread_escalation_drafts: dict[str, dict[str, Any]] = {}
         self._worker_vault_baselines: dict[str, str] = {}
@@ -1701,6 +1707,11 @@ class WorkerOrchestrator:
                                 self._thread_last_verdicts[thread_id] = raw_verdict
                     elif ev_type == VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED:
                         extra_total += int(payload.get("extra_rounds", 0) or 0)
+                        gkey = payload.get("grant_key")
+                        if isinstance(gkey, str) and gkey.strip():
+                            self._thread_unlock_keys.setdefault(thread_id, set()).add(
+                                gkey.strip()
+                            )
                     elif ev_type == "hermes.worker_vault_baseline":
                         wid = payload.get("worker_id")
                         vhash = payload.get("vault_manifest_hash")
@@ -1827,29 +1838,119 @@ class WorkerOrchestrator:
         )
         return round(min(1.0, max(0.0, used_calls / max_calls)), 4)
 
-    def unlock_extra_verification_round(self, thread_id: str, *, extra_rounds: int = 1) -> int:
-        """Grant explicit human-approved extra verification round(s) after 2-round stop-loss."""
+    def unlock_extra_verification_round(
+        self,
+        thread_id: str,
+        *,
+        extra_rounds: int = 1,
+        grant_key: str | None = None,
+    ) -> int:
+        """Idempotently grant human-approved extra verification round(s) after stop-loss."""
         self._hydrate_verification_state(thread_id)
         grant = max(1, extra_rounds)
+        clean_key = (grant_key or "").strip() or None
         with self._lock:
+            existing_keys = self._thread_unlock_keys.setdefault(thread_id, set())
+            if clean_key is not None and clean_key in existing_keys:
+                return MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
             self._thread_extra_rounds[thread_id] = (
                 self._thread_extra_rounds.get(thread_id, 0) + grant
             )
+            if clean_key is not None:
+                existing_keys.add(clean_key)
             self._thread_escalation_drafts.pop(thread_id, None)
             new_cap = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds[thread_id]
         run_id = self._ensure_backing_run(thread_id)
+        payload: dict[str, Any] = {
+            "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
+            "thread_id": thread_id,
+            "extra_rounds": grant,
+            "new_max_rounds": new_cap,
+        }
+        if clean_key is not None:
+            payload["grant_key"] = clean_key
         self._emit_event(
             run_id,
             event_type=VERIFICATION_EVENT_EXTRA_ROUND_UNLOCKED,
             actor="user",
-            payload={
-                "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,
-                "thread_id": thread_id,
-                "extra_rounds": grant,
-                "new_max_rounds": new_cap,
-            },
+            payload=payload,
         )
         return new_cap
+
+    def _build_fallback_stop_loss_draft(
+        self,
+        *,
+        run_id: str,
+        used_rounds: int,
+        max_allowed: int,
+        verdict: str,
+    ) -> dict[str, Any]:
+        """Rebuild a deterministic stop-loss escalation draft if none is cached in memory."""
+        run_dir = self.holdout_vault.run_receipts_dir(run_id)
+        if run_dir.is_dir():
+            receipt_files = sorted(
+                run_dir.glob("round_*.json"),
+                key=lambda p: (
+                    int(p.stem.split("_", 1)[1]) if p.stem.split("_", 1)[1].isdigit() else -1,
+                    p.name,
+                ),
+            )
+            for candidate in reversed(receipt_files):
+                try:
+                    latest = VerificationReceipt.model_validate_json(
+                        candidate.read_text(encoding="utf-8")
+                    )
+                    return build_stop_loss_escalation_draft(
+                        latest,
+                        receipt_path=candidate,
+                        acceptance_spec_hash=latest.acceptance_spec_hash,
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+        return {
+            "pause_kind": "verification_stop_loss",
+            "category": "blocked",
+            "risk_tier": "high",
+            "consumed_rounds": used_rounds,
+            "max_rounds": max_allowed,
+            "verdict": verdict,
+            "question_summary": (
+                f"Independent verification hit the {max_allowed}-round stop-loss cap "
+                f"(consumed {used_rounds}/{max_allowed} rounds, verdict={verdict})."
+            ),
+            "recommended_option_id": "unlock_extra_round",
+            "options": [
+                {
+                    "option_id": "unlock_extra_round",
+                    "label": "解锁再修 1 轮 (Unlock 1 extra remediation round)",
+                    "summary": (
+                        "Unlock one additional builder fix + independent verification round."
+                    ),
+                    "failure_cost": "Consumes additional token/time budget and may still fail.",
+                    "is_do_nothing_baseline": False,
+                },
+                {
+                    "option_id": "takeover_or_pause",
+                    "label": "暂停保留现场人工接管 (Pause & preserve workspace for human takeover)",
+                    "summary": "Freeze the current workspace and artifacts for manual inspection.",
+                    "failure_cost": "Requires manual engineering time.",
+                    "is_do_nothing_baseline": False,
+                },
+                {
+                    "option_id": "abort_delivery",
+                    "label": "终止本次交付 (Abort delivery & keep workspace unpromoted)",
+                    "summary": "Halt retries and keep changes unpromoted.",
+                    "failure_cost": "Task remains incomplete until manually redesigned.",
+                    "is_do_nothing_baseline": True,
+                },
+            ],
+            "hermes_evidence": [
+                f"Consumed rounds: {used_rounds}/{max_allowed} (verdict={verdict})",
+                f"Backing run: {run_id}",
+            ],
+            "known_limitations": [],
+            "residual_risk": "Promoting unverified changes risks regressions or defects.",
+        }
 
     def record_holdout_updated_event(
         self,
@@ -2085,6 +2186,7 @@ class WorkerOrchestrator:
         changed_files: list[str] = []
         sandbox: SandboxHandle | None = None
         baseline: SandboxBaseline | None = None
+        audit_base_ref: str = "HEAD"
         if worker_id:
             record = self.store.get_hermes_worker(worker_id)
             if record is None or record.thread_id != thread_id:
@@ -2092,6 +2194,10 @@ class WorkerOrchestrator:
             sandbox, baseline = self._resolve_sandbox_and_baseline(record)
             target_ws = sandbox.workspace_path
             changed_files = list(record.changed_files)
+            if record.base_commit:
+                audit_base_ref = record.base_commit
+            elif baseline is not None and getattr(baseline, "base_commit", None):
+                audit_base_ref = str(baseline.base_commit)
 
         # Pre-verification vault integrity & escaping-symlink gate (blocks tampered vault or
         # symlink exfiltration BEFORE consuming a round or spawning an unmasked verifier).
@@ -2112,9 +2218,17 @@ class WorkerOrchestrator:
             used_rounds = self._thread_verification_rounds.get(thread_id, 0)
             max_allowed = MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(thread_id, 0)
             if used_rounds >= max_allowed:
-                existing_draft = self._thread_escalation_drafts.get(thread_id)
                 last_verdict = self._thread_last_verdicts.get(thread_id, "fail")
                 blocked_verdict = last_verdict if last_verdict != "pass" else "fail"
+                existing_draft = self._thread_escalation_drafts.get(thread_id)
+                if existing_draft is None:
+                    existing_draft = self._build_fallback_stop_loss_draft(
+                        run_id=run_id,
+                        used_rounds=used_rounds,
+                        max_allowed=max_allowed,
+                        verdict=blocked_verdict,
+                    )
+                    self._thread_escalation_drafts[thread_id] = existing_draft
                 return {
                     "blocked_by_stop_loss": True,
                     "stop_loss_triggered": True,
@@ -2176,6 +2290,9 @@ class WorkerOrchestrator:
             verifier_spec, run_id=run_id
         )
 
+        test_diff_audit = extract_test_diff_audit(target_ws, audit_base_ref)
+        test_diff_audit_payload = test_diff_audit.to_payload()
+
         self._emit_event(
             run_id,
             event_type=VERIFICATION_EVENT_ROUND_STARTED,
@@ -2191,6 +2308,8 @@ class WorkerOrchestrator:
                 "verifier_model": resolved_model,
                 "holdout_count": len(selected_holdout),
                 "isolation_level": iso_plan.isolation_level,
+                "test_diff_audit_files_count": test_diff_audit.total_modified_test_files,
+                "has_existing_test_mutations": test_diff_audit.has_existing_test_mutations,
             },
         )
 
@@ -2222,6 +2341,7 @@ class WorkerOrchestrator:
             artifacts_dir=turn_artifacts_dir,
             changed_files=changed_files,
             deterministic_holdout_items=det_items,
+            test_diff_audit=test_diff_audit_payload,
         )
 
         verifier_actor = f"hermes_verifier:round_{next_round}"
@@ -2434,6 +2554,7 @@ class WorkerOrchestrator:
             "warnings": warnings,
             "stop_loss_triggered": stop_loss_triggered,
             "escalation_draft": escalation_draft,
+            "test_diff_audit": test_diff_audit_payload,
         }
 
     def propose_holdout_case(

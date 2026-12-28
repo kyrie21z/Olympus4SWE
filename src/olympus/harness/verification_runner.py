@@ -13,7 +13,7 @@ import json
 import re
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -466,6 +466,7 @@ def build_verifier_prompts(
     artifacts_dir: Path,
     changed_files: Sequence[str] = (),
     deterministic_holdout_items: Sequence[VerificationItemResult] = (),
+    test_diff_audit: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Build fresh-context system and user prompts for the external Independent Verifier."""
     system_prompt = (
@@ -484,7 +485,18 @@ def build_verifier_prompts(
         "behavior, regressions, security/permission/data bugs) or 'advisory' (yellow card: "
         "minor polish/suggestions that should not block delivery). Include concrete repro_steps "
         "and remediation_hint for every blocking finding.\n"
-        "5. OUTPUT FORMAT: End your turn with a single ```json ... ``` block matching the "
+        "5. EXISTING TEST-DIFF AUDIT (ALLOW SPEC-ALIGNED UPDATES, BLOCK SILENT TEST WEAKENING): "
+        "When `test_diff_audit.entries` is non-empty, audit every modified or deleted existing "
+        "test file against the latest frozen GoalSpec / `acceptance_spec`: "
+        "(a) If the old test genuinely became outdated because the frozen GoalSpec contract "
+        "evolved, ALLOW it and explicitly note in your receipt `summary` how many existing "
+        "tests were updated to match the new specification (e.g. 'Updated N existing test(s) "
+        "to match the evolved GoalSpec / 随新规格更新了 N 处既有测试'). "
+        "(b) If there is NO contract basis in the frozen GoalSpec — e.g., assertions were "
+        "loosened, `skip`/`xfail` markers were added, or existing tests were deleted to force "
+        "a green build — REJECT with a `blocking` (red card) finding citing the exact file, "
+        "removed/altered assertions, and concrete `repro_steps`.\n"
+        "6. OUTPUT FORMAT: End your turn with a single ```json ... ``` block matching the "
         "requested VerificationReceipt schema."
     )
 
@@ -505,6 +517,8 @@ def build_verifier_prompts(
             i.model_dump(mode="json") for i in deterministic_holdout_items
         ],
     }
+    if test_diff_audit is not None:
+        payload["test_diff_audit"] = dict(test_diff_audit)
 
     output_schema_hint = {
         "summary": "One-paragraph factual verification summary.",
@@ -700,27 +714,32 @@ def build_stop_loss_escalation_draft(
         f"{item.item_id} ({item.title})" for item in receipt.unverified_items[:5]
     ]
     evidence: list[str] = [
-        f"Verification receipt (round {receipt.round_index}/{receipt.max_rounds}): {receipt_path}",
-        f"Verdict: {receipt.verdict}",
-        f"Receipt content hash: {receipt.content_hash}",
+        f"Consumed rounds: {receipt.round_index}/{receipt.max_rounds} (verdict={receipt.verdict})",
+        f"Verification receipt: {receipt_path} (hash={receipt.content_hash})",
         (
             f"Acceptance coverage: {receipt.acceptance_passed}/{receipt.acceptance_total} passed, "
-            f"{receipt.acceptance_failed} failed, {receipt.acceptance_unverified} unverified"
-        ),
-        (
-            f"Holdout regression score: {receipt.holdout_passed}/{receipt.holdout_total} "
+            f"{receipt.acceptance_failed} failed, {receipt.acceptance_unverified} unverified; "
+            f"holdout: {receipt.holdout_passed}/{receipt.holdout_total} passed "
             f"({receipt.holdout_failed} failed)"
         ),
     ]
     if acceptance_spec_hash:
         evidence.append(f"Frozen acceptance_spec_hash: {acceptance_spec_hash}")
-    for path in receipt.artifact_paths[:5]:
-        evidence.append(f"Evidence artifact: {path}")
+    repro_steps_flat: list[str] = []
     for finding in receipt.blocking_findings[:3]:
-        evidence.append(f"[BLOCKING] {finding.title}: {finding.description}")
-    for item in receipt.unverified_items[:5]:
+        repro_str = " -> ".join(step.strip() for step in finding.repro_steps[:3] if step.strip())
+        if repro_str:
+            repro_steps_flat.append(f"{finding.title}: {repro_str}")
+            evidence.append(
+                f"[BLOCKING] {finding.title}: {finding.description} | Repro: {repro_str}"
+            )
+        else:
+            evidence.append(f"[BLOCKING] {finding.title}: {finding.description}")
+    for item in receipt.unverified_items[:3]:
         reason = item.unverified_reason or item.observed or "not verified"
         evidence.append(f"[UNVERIFIED] {item.item_id} ({item.title}): {reason}")
+    for path in receipt.artifact_paths[:3]:
+        evidence.append(f"Evidence artifact: {path}")
 
     limitations = [
         f"Unverified external dependency in sandbox: {dep}"
@@ -737,7 +756,8 @@ def build_stop_loss_escalation_draft(
     detail_str = " | ".join(detail_parts) if detail_parts else receipt.summary
     summary = (
         f"Independent verification hit the {receipt.max_rounds}-round stop-loss cap "
-        f"(verdict={receipt.verdict}, {len(receipt.blocking_findings)} blocking, "
+        f"(consumed {receipt.round_index}/{receipt.max_rounds} rounds, verdict={receipt.verdict}, "
+        f"{len(receipt.blocking_findings)} blocking, "
         f"{len(receipt.unverified_items)} unverified): {detail_str}"
     )
     return {
@@ -745,11 +765,17 @@ def build_stop_loss_escalation_draft(
         "category": "blocked",
         "risk_tier": "high",
         "artifact_hash": receipt.content_hash,
+        "consumed_rounds": receipt.round_index,
+        "max_rounds": receipt.max_rounds,
+        "verdict": receipt.verdict,
+        "failure_summary": receipt.summary,
+        "repro_steps": repro_steps_flat,
         "question_summary": summary,
+        "recommended_option_id": "unlock_extra_round",
         "options": [
             {
-                "option_id": "grant_extra_round",
-                "label": "Authorize 1 targeted remediation round",
+                "option_id": "unlock_extra_round",
+                "label": "解锁再修 1 轮 (Unlock 1 extra remediation round)",
                 "summary": (
                     "Unlock one additional builder fix + independent verification round "
                     "focused strictly on the remaining blocking defects."
@@ -758,24 +784,24 @@ def build_stop_loss_escalation_draft(
                 "is_do_nothing_baseline": False,
             },
             {
-                "option_id": "abort_and_rollback",
-                "label": "Stop work and keep workspace unpromoted",
+                "option_id": "takeover_or_pause",
+                "label": "暂停保留现场人工接管 (Pause & preserve workspace for human takeover)",
+                "summary": (
+                    "Freeze the current worktree and evidence bundle so a human engineer "
+                    "can inspect artifacts and finish or override manually."
+                ),
+                "failure_cost": "Requires manual engineering time to inspect and resume.",
+                "is_do_nothing_baseline": False,
+            },
+            {
+                "option_id": "abort_delivery",
+                "label": "终止本次交付 (Abort delivery & keep workspace unpromoted)",
                 "summary": (
                     "Halt automated retries and discard/hold unverified changes without "
                     "promoting them into the main checkout."
                 ),
                 "failure_cost": "Task remains incomplete until manually redesigned.",
                 "is_do_nothing_baseline": True,
-            },
-            {
-                "option_id": "human_takeover",
-                "label": "Pause for human takeover & manual inspection",
-                "summary": (
-                    "Freeze the current worktree and evidence bundle so a human engineer "
-                    "can inspect artifacts and finish or override manually."
-                ),
-                "failure_cost": "Requires immediate manual engineering time.",
-                "is_do_nothing_baseline": False,
             },
         ],
         "hermes_evidence": evidence,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
@@ -20,6 +20,7 @@ from olympus.core.contracts import (
     new_id,
 )
 from olympus.core.control import RunControl, has_unfulfilled_revision, latest_revision_event_seq
+from olympus.core.global_store import GlobalStore
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.graph import (
     GraphPaused,
@@ -344,6 +345,87 @@ class RunSupervisor:
         """Return True when a background workflow advance turn is active for this run."""
         with self._guard:
             return run_id in self._active_tokens
+
+    def active_run_ids(self) -> list[str]:
+        """Return run IDs currently supervised by live in-process execution tokens."""
+        with self._guard:
+            return sorted(self._active_tokens.keys())
+
+    def reconcile_startup_state(
+        self,
+        *,
+        active_delegation_ids: Collection[str] = (),
+        active_worker_ids: Collection[str] = (),
+        active_thread_ids: Collection[str] = (),
+        reason: str = "service_restarted_without_live_executor",
+    ) -> dict[str, Any]:
+        """Idempotently reconcile stale running state across GlobalStore and all RunStores.
+
+        Scans the default workspace ``RunStore``, ``<olympus_home>/global.db`` delegations,
+        all registered project ``olympus.db`` stores, and scratch delegation stores, moving
+        orphaned in-flight records into recoverable paused/cancelled states so no zombie
+        ``running`` badges survive a server restart.
+        """
+        live_runs = set(self.active_run_ids())
+        reconciled_delegations: list[dict[str, Any]] = []
+        reconciled_runs: list[dict[str, Any]] = []
+        reconciled_workers: list[dict[str, Any]] = []
+        reconciled_threads: list[dict[str, Any]] = []
+        scanned_dbs: set[Path] = set()
+
+        def _reconcile_run_store(run_store: RunStore) -> None:
+            try:
+                resolved = Path(run_store.db_path).expanduser().resolve()
+            except OSError:
+                resolved = Path(run_store.db_path)
+            if resolved in scanned_dbs:
+                return
+            scanned_dbs.add(resolved)
+            summary = run_store.reconcile_stale_state(
+                active_run_ids=live_runs,
+                active_worker_ids=active_worker_ids,
+                active_thread_ids=active_thread_ids,
+                reason=reason,
+            )
+            reconciled_runs.extend(summary["reconciled_runs"])
+            reconciled_workers.extend(summary["reconciled_workers"])
+            reconciled_threads.extend(summary["reconciled_threads"])
+
+        with suppress(Exception):
+            _reconcile_run_store(self.store)
+
+        if self.olympus_home is not None:
+            global_db = self.olympus_home / "global.db"
+            if global_db.is_file():
+                with suppress(Exception):
+                    gstore = GlobalStore(global_db)
+                    reconciled_delegations.extend(
+                        gstore.reconcile_stale_delegations(
+                            active_delegation_ids=active_delegation_ids,
+                            reason=reason,
+                        )
+                    )
+                    for project in gstore.list_projects(include_archived=True):
+                        proj_db = Path(project.state_dir) / "olympus.db"
+                        if proj_db.is_file():
+                            with suppress(Exception):
+                                _reconcile_run_store(RunStore(proj_db))
+
+            scratch_root = self.olympus_home / "scratch"
+            if scratch_root.is_dir():
+                with suppress(OSError):
+                    for scratch_db in sorted(scratch_root.glob("*/state/olympus.db")):
+                        if scratch_db.is_file():
+                            with suppress(Exception):
+                                _reconcile_run_store(RunStore(scratch_db))
+
+        return {
+            "reconciled_delegations": reconciled_delegations,
+            "reconciled_runs": reconciled_runs,
+            "reconciled_workers": reconciled_workers,
+            "reconciled_threads": reconciled_threads,
+            "reconcile_reason": reason,
+        }
 
     def is_supervised(self, run_id: str) -> bool:
         with self._guard:

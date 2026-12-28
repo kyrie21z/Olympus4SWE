@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Literal
 
 from olympus.harness.worktree import (
     SandboxBaseline,
@@ -214,4 +217,291 @@ def run_diff_gate(
         forbidden_globs=result.forbidden_globs,
         advisory_out_of_scope=result.advisory_out_of_scope,
         strict_scope=result.strict_scope,
+    )
+
+
+_TEST_DIR_SEGMENTS: frozenset[str] = frozenset({"tests", "test", "__tests__"})
+_TEST_SKIP_PATTERN = re.compile(
+    r"(?:@pytest\.mark\.(?:skip|skipif|xfail)\b|@unittest\.skip\w*\b|"
+    r"\bpytest\.(?:skip|xfail)\s*\(|\b(?:it|test|describe)\.skip\s*\(|"
+    r"\bx(?:it|test|describe)\s*\(|\bt\.Skip(?:f|Now)?\s*\()",
+    re.IGNORECASE,
+)
+_TEST_ASSERTION_PATTERN = re.compile(
+    r"(?:\bassert\b|\bassert\w+\s*\(|\bexpect\s*\(|\btoBe\w*\s*\(|\btoEqual\s*\(|"
+    r"\btoMatch\w*\s*\(|\btoThrow\w*\s*\(|\bpytest\.raises\s*\(|\bshould\b|"
+    r"\brequire\.\w+\s*\()",
+)
+_TEST_CASE_DEF_PATTERN = re.compile(
+    r"(?:^\s*(?:async\s+)?def\s+test_\w+|\b(?:it|test|describe)\s*\(\s*['\"`])"
+)
+
+
+@dataclass(frozen=True)
+class TestDiffAuditEntry:
+    """Compact deterministic summary of mutations to an existing test file."""
+
+    file: str
+    change_kind: Literal["modified", "deleted", "renamed"]
+    removed_lines: tuple[str, ...]
+    added_lines: tuple[str, ...]
+    suspicious_signals: tuple[str, ...] = ()
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "file": self.file,
+            "change_kind": self.change_kind,
+            "removed_lines": list(self.removed_lines),
+            "added_lines": list(self.added_lines),
+            "suspicious_signals": list(self.suspicious_signals),
+        }
+
+
+@dataclass(frozen=True)
+class TestDiffAuditResult:
+    """Deterministic audit of existing test mutations relative to ``base_ref``."""
+
+    base_ref: str
+    entries: tuple[TestDiffAuditEntry, ...]
+    total_modified_test_files: int
+    total_removed_lines: int
+    total_added_lines: int
+    truncated: bool = False
+
+    @property
+    def has_existing_test_mutations(self) -> bool:
+        return bool(self.entries)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "base_ref": self.base_ref,
+            "has_existing_test_mutations": self.has_existing_test_mutations,
+            "total_modified_test_files": self.total_modified_test_files,
+            "total_removed_lines": self.total_removed_lines,
+            "total_added_lines": self.total_added_lines,
+            "truncated": self.truncated,
+            "entries": [entry.to_payload() for entry in self.entries],
+        }
+
+
+def is_test_file_path(rel_path: str) -> bool:
+    """Return True when ``rel_path`` points to a repository test file."""
+    normalized = rel_path.replace("\\", "/").lstrip("./")
+    if not normalized:
+        return False
+    parts = [part for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    lower_dirs = {segment.lower() for segment in parts[:-1]}
+    if lower_dirs & _TEST_DIR_SEGMENTS:
+        return True
+    name = parts[-1].lower()
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name.endswith(("_test.py", "_test.go", "_test.rs")):
+        return True
+    return ".test." in name or ".spec." in name
+
+
+def _parse_existing_test_diff_hunks(
+    diff_text: str,
+    *,
+    change_kind: Literal["modified", "deleted", "renamed"],
+    max_lines: int,
+    max_line_chars: int,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]:
+    """Extract removed/added lines from hunks that mutate or skip existing tests.
+
+    Purely additive hunks (0 non-blank removed lines and no skip-marker additions)
+    are ignored so adding new test cases never triggers a false alarm.
+    """
+    hunks: list[tuple[list[str], list[str]]] = []
+    cur_removed: list[str] = []
+    cur_added: list[str] = []
+    in_hunk = False
+
+    def _flush() -> None:
+        if cur_removed or cur_added:
+            hunks.append((list(cur_removed), list(cur_added)))
+            cur_removed.clear()
+            cur_added.clear()
+
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("@@"):
+            _flush()
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if raw_line.startswith("--- ") or raw_line.startswith("+++ "):
+            continue
+        if raw_line.startswith("-"):
+            cur_removed.append(raw_line[1:])
+        elif raw_line.startswith("+"):
+            cur_added.append(raw_line[1:])
+    _flush()
+
+    kept_removed: list[str] = []
+    kept_added: list[str] = []
+    signals: list[str] = []
+    if change_kind == "deleted":
+        signals.append("test_file_deleted")
+
+    for h_rem, h_add in hunks:
+        non_blank_rem = [line.strip() for line in h_rem if line.strip()]
+        non_blank_add = [line.strip() for line in h_add if line.strip()]
+        has_skip_added = any(_TEST_SKIP_PATTERN.search(line) for line in non_blank_add)
+        if not non_blank_rem and not has_skip_added:
+            continue
+        if has_skip_added and "skip_marker_added" not in signals:
+            signals.append("skip_marker_added")
+        if (
+            any(_TEST_ASSERTION_PATTERN.search(line) for line in non_blank_rem)
+            and "assertion_removed_or_modified" not in signals
+        ):
+            signals.append("assertion_removed_or_modified")
+        if (
+            any(_TEST_CASE_DEF_PATTERN.search(line) for line in non_blank_rem)
+            and "test_case_removed" not in signals
+        ):
+            signals.append("test_case_removed")
+        kept_removed.extend(non_blank_rem)
+        kept_added.extend(non_blank_add)
+
+    truncated = len(kept_removed) > max_lines or len(kept_added) > max_lines
+    removed_slice = tuple(line[:max_line_chars] for line in kept_removed[:max_lines])
+    added_slice = tuple(line[:max_line_chars] for line in kept_added[:max_lines])
+    return removed_slice, added_slice, tuple(signals), truncated
+
+
+def extract_test_diff_audit(
+    workspace_path: Path | str,
+    base_ref: str | None = "HEAD",
+    *,
+    max_files: int = 20,
+    max_lines_per_file: int = 25,
+    max_line_chars: int = 200,
+) -> TestDiffAuditResult:
+    """Deterministically audit modified or deleted existing test files since ``base_ref``.
+
+    Purely newly added test files (``A``) and purely additive hunks (new test cases with
+    no removed lines and no skip markers) are excluded. Only mutations/deletions of
+    existing test logic/assertions or skip-marker injections are reported for Independent
+    Verifier (Argus) review against the latest frozen ``GoalSpec``.
+    """
+    ws = Path(workspace_path).expanduser().resolve()
+    ref = (base_ref or "HEAD").strip() or "HEAD"
+    empty = TestDiffAuditResult(
+        base_ref=ref,
+        entries=(),
+        total_modified_test_files=0,
+        total_removed_lines=0,
+        total_added_lines=0,
+        truncated=False,
+    )
+    if not ws.is_dir():
+        return empty
+
+    try:
+        name_status_proc = subprocess.run(
+            ["git", "-C", str(ws), "diff", "--name-status", "--find-renames", ref],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return empty
+    if name_status_proc.returncode != 0:
+        return empty
+
+    candidates: list[tuple[Literal["modified", "deleted", "renamed"], str, str | None]] = []
+    for raw_line in name_status_proc.stdout.splitlines():
+        if not raw_line.strip():
+            continue
+        parts = raw_line.split("\t")
+        if len(parts) < 2:
+            continue
+        status_code = parts[0].strip()
+        if status_code.startswith("A"):
+            # Purely newly added test files never alarm.
+            continue
+        if status_code.startswith("D"):
+            path = parts[1].strip()
+            if is_test_file_path(path):
+                candidates.append(("deleted", path, None))
+        elif status_code.startswith("R") and len(parts) >= 3:
+            old_path = parts[1].strip()
+            new_path = parts[2].strip()
+            if is_test_file_path(old_path) or is_test_file_path(new_path):
+                candidates.append(("renamed", new_path, old_path))
+        elif status_code[:1] in {"M", "T", "U"}:
+            path = parts[1].strip()
+            if is_test_file_path(path):
+                candidates.append(("modified", path, None))
+
+    if not candidates:
+        return empty
+
+    entries: list[TestDiffAuditEntry] = []
+    truncated = False
+    total_removed = 0
+    total_added = 0
+
+    for change_kind, rel_path, prev_path in candidates:
+        if len(entries) >= max_files:
+            truncated = True
+            break
+        diff_paths = [prev_path, rel_path] if prev_path else [rel_path]
+        try:
+            diff_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(ws),
+                    "diff",
+                    "--no-color",
+                    "-U0",
+                    ref,
+                    "--",
+                    *diff_paths,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if diff_proc.returncode != 0:
+            continue
+        removed, added, signals, entry_truncated = _parse_existing_test_diff_hunks(
+            diff_proc.stdout,
+            change_kind=change_kind,
+            max_lines=max_lines_per_file,
+            max_line_chars=max_line_chars,
+        )
+        if change_kind != "deleted" and not removed and not signals:
+            continue
+        if entry_truncated:
+            truncated = True
+        total_removed += len(removed)
+        total_added += len(added)
+        entries.append(
+            TestDiffAuditEntry(
+                file=rel_path,
+                change_kind=change_kind,
+                removed_lines=removed,
+                added_lines=added,
+                suspicious_signals=signals,
+            )
+        )
+
+    return TestDiffAuditResult(
+        base_ref=ref,
+        entries=tuple(entries),
+        total_modified_test_files=len(entries),
+        total_removed_lines=total_removed,
+        total_added_lines=total_added,
+        truncated=truncated,
     )

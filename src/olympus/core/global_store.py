@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS delegations (
     dispatched_run_ids_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'dispatched',
     summary TEXT NOT NULL DEFAULT '',
+    reconcile_reason TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -261,6 +262,7 @@ class GlobalStore:
             conn.executescript(_GLOBAL_SCHEMA_SQL)
             self._migrate_zeus_messages_columns(conn)
             self._migrate_projects_columns(conn)
+            self._migrate_delegations_columns(conn)
             self._migrate_escalations_columns(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_zeus_messages_generation "
@@ -276,6 +278,15 @@ class GlobalStore:
             )
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate_delegations_columns(conn: sqlite3.Connection) -> None:
+        existing = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(delegations)").fetchall()
+        }
+        if "reconcile_reason" not in existing:
+            conn.execute("ALTER TABLE delegations ADD COLUMN reconcile_reason TEXT")
 
     @staticmethod
     def _normalize_legacy_delegation_dict(raw: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -1612,21 +1623,128 @@ class GlobalStore:
                 else str(existing["dispatched_run_ids_json"])
             )
             new_summary = summary if summary is not None else str(existing["summary"] or "")
-            conn.execute(
-                """
-                UPDATE delegations
-                SET status = ?, target_hermes_thread_id = ?, dispatched_run_ids_json = ?,
-                    summary = ?, updated_at = ?
-                WHERE delegation_id = ?
-                """,
-                (new_status, new_hermes, new_runs_json, new_summary, now, delegation_id),
-            )
+            clear_reconcile = status is not None and status != "paused"
+            if clear_reconcile:
+                conn.execute(
+                    """
+                    UPDATE delegations
+                    SET status = ?, target_hermes_thread_id = ?, dispatched_run_ids_json = ?,
+                        summary = ?, reconcile_reason = NULL, updated_at = ?
+                    WHERE delegation_id = ?
+                    """,
+                    (new_status, new_hermes, new_runs_json, new_summary, now, delegation_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE delegations
+                    SET status = ?, target_hermes_thread_id = ?, dispatched_run_ids_json = ?,
+                        summary = ?, updated_at = ?
+                    WHERE delegation_id = ?
+                    """,
+                    (new_status, new_hermes, new_runs_json, new_summary, now, delegation_id),
+                )
             updated = conn.execute(
                 "SELECT * FROM delegations WHERE delegation_id = ?",
                 (delegation_id,),
             ).fetchone()
             assert updated is not None
             return self._delegation_from_row(updated)
+
+    def get_delegation_reconcile_reason(self, delegation_id: str) -> str | None:
+        """Return the cold-start reconcile reason recorded on a delegation, if any."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT reconcile_reason FROM delegations WHERE delegation_id = ?",
+                (delegation_id,),
+            ).fetchone()
+            if row is None or not row["reconcile_reason"]:
+                return None
+            return str(row["reconcile_reason"])
+        finally:
+            conn.close()
+
+    def reconcile_stale_delegations(
+        self,
+        *,
+        active_delegation_ids: Collection[str] = (),
+        reason: str = "service_restarted_without_live_executor",
+    ) -> list[dict[str, Any]]:
+        """Idempotently reconcile orphaned in-flight delegations after a cold restart.
+
+        Delegations left in ``running``/``active``/``in_progress``/``dispatched`` without a
+        live in-process execution handle are transitioned to ``paused`` (or ``awaiting_human``
+        when an open ``awaiting_user`` escalation already exists) and tagged with a readable
+        ``reconcile_reason``. Completed, failed, cancelled, paused, and awaiting_human records
+        are left untouched so the operation is strictly idempotent.
+        """
+        if self.read_only or not self.db_path.is_file():
+            return []
+        active_set = {str(did).strip() for did in active_delegation_ids if str(did).strip()}
+        stale_statuses = ("running", "active", "in_progress", "dispatched")
+        now = utc_now().isoformat()
+        reconciled: list[dict[str, Any]] = []
+        with self._tx() as conn:
+            placeholders = ",".join("?" for _ in stale_statuses)
+            rows = conn.execute(
+                f"""
+                SELECT delegation_id, project_id, status, summary
+                FROM delegations
+                WHERE LOWER(status) IN ({placeholders})
+                ORDER BY created_at ASC, delegation_id ASC
+                """,
+                stale_statuses,
+            ).fetchall()
+            for row in rows:
+                did = str(row["delegation_id"])
+                if did in active_set:
+                    continue
+                prev_status = str(row["status"])
+                has_waiting_esc = (
+                    conn.execute(
+                        """
+                        SELECT 1 FROM escalations
+                        WHERE delegation_id = ?
+                          AND scope = 'user_inbox'
+                          AND status = 'awaiting_user'
+                        LIMIT 1
+                        """,
+                        (did,),
+                    ).fetchone()
+                    is not None
+                )
+                new_status = "awaiting_human" if has_waiting_esc else "paused"
+                existing_summary = str(row["summary"] or "").strip()
+                marker = f"[interrupted: {reason}]"
+                if existing_summary:
+                    new_summary = (
+                        existing_summary
+                        if marker in existing_summary
+                        else f"{existing_summary} {marker}"
+                    )
+                else:
+                    new_summary = (
+                        f"Interrupted on startup ({reason}); paused and ready to resume."
+                    )
+                conn.execute(
+                    """
+                    UPDATE delegations
+                    SET status = ?, reconcile_reason = ?, summary = ?, updated_at = ?
+                    WHERE delegation_id = ?
+                    """,
+                    (new_status, reason, new_summary[:800], now, did),
+                )
+                reconciled.append(
+                    {
+                        "delegation_id": did,
+                        "project_id": str(row["project_id"]) if row["project_id"] else None,
+                        "previous_status": prev_status,
+                        "new_status": new_status,
+                        "reconcile_reason": reason,
+                    }
+                )
+        return reconciled
 
     @staticmethod
     def _escalation_from_row(row: sqlite3.Row) -> EscalationPacket:

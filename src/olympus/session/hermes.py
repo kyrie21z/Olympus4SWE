@@ -2907,28 +2907,34 @@ class HermesService:
             self._worker_orchestrator = None
             self._owns_worker_orchestrator = False
 
-    def _mark_orchestrator_run_paused(self, run_id: str, *, reason: str) -> None:
-        """Persist PAUSED status on a backing ``hermes_orchestrator`` run after a provider error.
-
-        Uses ``PAUSED`` (matching ``WorkerOrchestrator.shutdown``) rather than terminal
-        ``FAILED`` so the run leaves ``RUNNING`` cleanly while remaining resumable on
-        a subsequent ``handoff_hermes`` retry or follow-up turn on the same thread.
-        """
-        summary = re.sub(r"\s+", " ", reason).strip()[:300] or "provider_error"
+    def _mark_orchestrator_run_status(
+        self,
+        run_id: str,
+        target_status: RunStatus,
+        *,
+        reason: str,
+        allowed_from: tuple[RunStatus, ...] = (
+            RunStatus.CREATED,
+            RunStatus.RUNNING,
+            RunStatus.PAUSED,
+            RunStatus.AWAITING_HUMAN,
+        ),
+    ) -> None:
+        """Persist a deterministic control-plane status transition on a backing orchestrator run."""
+        summary = re.sub(r"\s+", " ", reason).strip()[:300] or target_status.value
         for _ in range(2):
             try:
                 snap = self.store.get_run(run_id)
             except NotFoundError:
                 return
-            if snap["status"] not in (
-                RunStatus.CREATED,
-                RunStatus.RUNNING,
-            ):
+            if snap["status"] not in allowed_from:
+                return
+            if snap["status"] == target_status:
                 return
             try:
                 self.store.set_run_status(
                     run_id,
-                    RunStatus.PAUSED,
+                    target_status,
                     expected_revision=int(snap["state_revision"]),
                     actor="hermes",
                     stage="hermes_orchestrator",
@@ -2939,6 +2945,20 @@ class HermesService:
                 continue
             except Exception:  # noqa: BLE001 - never fail turn completion on status persistence
                 return
+
+    def _mark_orchestrator_run_paused(self, run_id: str, *, reason: str) -> None:
+        """Persist PAUSED status on a backing ``hermes_orchestrator`` run after a provider error.
+
+        Uses ``PAUSED`` (matching ``WorkerOrchestrator.shutdown``) rather than terminal
+        ``FAILED`` so the run leaves ``RUNNING`` cleanly while remaining resumable on
+        a subsequent ``handoff_hermes`` retry or follow-up turn on the same thread.
+        """
+        self._mark_orchestrator_run_status(
+            run_id,
+            RunStatus.PAUSED,
+            reason=reason or "provider_error",
+            allowed_from=(RunStatus.CREATED, RunStatus.RUNNING),
+        )
 
     def build_workflow_catalog(self) -> list[dict[str, Any]]:
         catalog = load_workflow_catalog(self.config.custom_workflows)
@@ -3974,9 +3994,11 @@ class HermesService:
             else:
                 reply_text = retry_text
                 stop_reason = retry_result.stop_reason
+        has_pending_escalation = False
         if orchestrator is not None:
             pending_escalation = orchestrator.pop_pending_escalation_draft(thread.thread_id)
             if pending_escalation is not None:
+                has_pending_escalation = True
                 # Deterministic escalations (2-round stop-loss, holdout mutation approval)
                 # always supersede any LLM-authored [ESCALATION] block (Invariant #1).
                 stripped = re.sub(
@@ -4028,7 +4050,9 @@ class HermesService:
             active_worker_ids = set(
                 orchestrator.active_worker_ids(thread_id=thread.thread_id)
             )
-            if active_worker_ids:
+            if has_pending_escalation:
+                orch_status = "awaiting_human"
+            elif active_worker_ids:
                 orch_status = "running"
             elif stop_reason.startswith("provider_error"):
                 orch_status = "paused"
@@ -4040,6 +4064,15 @@ class HermesService:
                         self._mark_orchestrator_run_paused(
                             card.run_id,
                             reason=stop_reason,
+                        )
+            elif orch_status == "awaiting_human":
+                for card in toolkit.dispatched_runs:
+                    if card.workflow_name == "hermes_orchestrator" and card.run_id:
+                        self._mark_orchestrator_run_status(
+                            card.run_id,
+                            RunStatus.AWAITING_HUMAN,
+                            reason="awaiting_user_escalation",
+                            allowed_from=(RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED),
                         )
             toolkit.dispatched_runs = [
                 (
@@ -4089,6 +4122,8 @@ class HermesService:
         delegation_id: str | None = None,
         constraints: Sequence[str] = (),
         run_dispatcher: HermesRunDispatcher | None = None,
+        grant_key: str | None = None,
+        backing_run_id: str | None = None,
     ) -> tuple[Literal["applied", "fenced"], HermesTurnResult | None]:
         """Resume a paused Hermes thread with a Zeus/User ruling after artifact-hash fencing."""
         import hashlib
@@ -4100,11 +4135,21 @@ class HermesService:
         last_assistant = next((msg for msg in reversed(history) if msg.role == "assistant"), None)
         if last_assistant is None and expected_artifact_hash:
             return "fenced", None
+        marker = (
+            _parse_structured_escalation_marker(last_assistant.content)
+            if last_assistant is not None
+            else None
+        )
         if expected_artifact_hash and last_assistant is not None:
             current_hash = hashlib.sha256(
                 f"{thread_id}:{last_assistant.message_id}".encode()
             ).hexdigest()[:16]
-            if expected_artifact_hash != current_hash:
+            marker_hash = (
+                str(marker.get("artifact_hash") or "").strip()
+                if isinstance(marker, Mapping)
+                else ""
+            )
+            if expected_artifact_hash not in {current_hash, marker_hash}:
                 return "fenced", None
         parts: list[str] = []
         if selected_option_id:
@@ -4118,15 +4163,89 @@ class HermesService:
             return "fenced", None
         ws_root = Path(existing.workspace_root).resolve() if existing.workspace_root else None
         orchestrator = self._resolve_worker_orchestrator(ws_root)
-        if orchestrator is not None and not is_bounce:
-            if selected_option_id == "grant_extra_round":
-                orchestrator.unlock_extra_verification_round(thread_id, extra_rounds=1)
-            elif selected_option_id == "approve_holdout_mutation":
-                marker = (
-                    _parse_structured_escalation_marker(last_assistant.content)
-                    if last_assistant is not None
-                    else None
+        backing_run_ids: list[str] = []
+        if last_assistant is not None:
+            backing_run_ids = [
+                card.run_id
+                for card in last_assistant.dispatched_runs
+                if card.workflow_name == "hermes_orchestrator" and card.run_id
+            ]
+        if not backing_run_ids and orchestrator is not None:
+            persisted_rid = orchestrator._find_persisted_run_id(thread_id)
+            if persisted_rid:
+                backing_run_ids = [persisted_rid]
+        if backing_run_id and backing_run_id not in backing_run_ids:
+            backing_run_ids.append(backing_run_id)
+
+        if not is_bounce and selected_option_id in {
+            "takeover_or_pause",
+            "human_takeover",
+            "abort_delivery",
+            "abort_and_rollback",
+        }:
+            is_abort = selected_option_id in {"abort_delivery", "abort_and_rollback"}
+            if orchestrator is not None:
+                orchestrator.pop_pending_escalation_draft(thread_id)
+                if orchestrator.active_worker_ids(thread_id=thread_id):
+                    orchestrator.cancel_all_active(
+                        thread_id=thread_id,
+                        reason=(
+                            "User aborted delivery after verification stop-loss"
+                            if is_abort
+                            else "User paused for manual takeover after verification stop-loss"
+                        ),
+                    )
+            target_run_status = RunStatus.CANCELLED if is_abort else RunStatus.PAUSED
+            for rid in backing_run_ids:
+                self._mark_orchestrator_run_status(
+                    rid,
+                    target_run_status,
+                    reason=(
+                        "user_selected_abort_delivery"
+                        if is_abort
+                        else "user_selected_takeover_or_pause"
+                    ),
                 )
+            user_msg = self.store.append_hermes_message(
+                thread_id,
+                role="user",
+                content=f"[Zeus Ruling] {clean_ruling}",
+            )
+            ack_text = (
+                "Delivery aborted per user ruling. Active workers stopped and unverified "
+                "changes were kept unpromoted."
+                if is_abort
+                else "Orchestration paused per user ruling. Worktree and verification evidence "
+                "have been preserved for manual takeover."
+            )
+            assistant_msg = self.store.append_hermes_message(
+                thread_id,
+                role="assistant",
+                content=ack_text,
+            )
+            updated_thread = self.store.get_hermes_thread(thread_id) or existing
+            return (
+                "applied",
+                HermesTurnResult(
+                    thread=updated_thread,
+                    user_message=user_msg,
+                    assistant_message=assistant_msg,
+                    dispatched_runs=[],
+                    steps_taken=0,
+                    stop_reason="aborted_by_user" if is_abort else "paused_for_human_takeover",
+                    input_tokens=0,
+                    output_tokens=0,
+                ),
+            )
+
+        if orchestrator is not None and not is_bounce:
+            if selected_option_id in {"unlock_extra_round", "grant_extra_round"}:
+                orchestrator.unlock_extra_verification_round(
+                    thread_id,
+                    extra_rounds=1,
+                    grant_key=grant_key or expected_artifact_hash or None,
+                )
+            elif selected_option_id == "approve_holdout_mutation":
                 prop_id = (
                     str(marker.get("proposal_id") or "").strip()
                     if isinstance(marker, Mapping)
@@ -5176,18 +5295,32 @@ def extract_hermes_escalation_draft(
 
     if caller_mode != "zeus_supervised":
         return None
-    if turn.dispatched_runs or turn.stop_reason.startswith("provider_error"):
+    if turn.stop_reason.startswith("provider_error"):
         return None
-
     if not reply_text:
         return None
 
     marker = _parse_structured_escalation_marker(reply_text)
     if marker is not None:
+        pause_kind = str(marker.get("pause_kind") or "clarify")
+        orch_run_ids = [
+            run.run_id
+            for run in turn.dispatched_runs
+            if run.workflow_name == "hermes_orchestrator" and run.run_id
+        ]
+        all_dispatched_are_orch = bool(turn.dispatched_runs) and all(
+            run.workflow_name == "hermes_orchestrator" for run in turn.dispatched_runs
+        )
+        allow_with_dispatched = (
+            not turn.dispatched_runs
+            or all_dispatched_are_orch
+            or pause_kind in {"verification_stop_loss", "holdout_mutation_approval"}
+        )
+        if not allow_with_dispatched:
+            return None
         question = str(
             marker.get("question") or marker.get("question_summary") or reply_text
         ).strip()
-        pause_kind = str(marker.get("pause_kind") or "clarify")
         gate = str(marker["gate"]) if marker.get("gate") else None
         raw_marker_options = (
             list(marker.get("options") or [])
@@ -5233,6 +5366,7 @@ def extract_hermes_escalation_draft(
             f"{turn.thread.thread_id}:{turn.assistant_message.message_id}".encode()
         ).hexdigest()[:16]
         raw_evidence = marker.get("evidence") or marker.get("hermes_evidence") or []
+        evidence_limit = 8 if pause_kind == "verification_stop_loss" else 5
         merged_evidence = list(
             dict.fromkeys(
                 [
@@ -5241,10 +5375,10 @@ def extract_hermes_escalation_draft(
                     *evidence,
                 ]
             )
-        )[:5]
+        )[:evidence_limit]
         return {
             "hermes_thread_id": turn.thread.thread_id,
-            "run_id": None,
+            "run_id": orch_run_ids[-1] if orch_run_ids else None,
             "gate": gate,
             "artifact_hash": artifact_hash,
             "pause_kind": pause_kind,
@@ -5262,6 +5396,9 @@ def extract_hermes_escalation_draft(
             ),
             "residual_risk": str(marker.get("residual_risk") or ""),
         }
+
+    if turn.dispatched_runs:
+        return None
 
     if _looks_like_decision_question(reply_text):
         sanitized = sanitize_escalation_summary_and_options(

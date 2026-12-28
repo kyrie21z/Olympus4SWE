@@ -173,7 +173,7 @@ def test_parse_verifier_receipt_fails_closed_on_malformed_json_and_builds_stop_l
     assert draft["risk_tier"] == "high"
     assert draft["artifact_hash"] == receipt.content_hash
     option_ids = {opt["option_id"] for opt in draft["options"]}
-    assert {"grant_extra_round", "abort_and_rollback", "human_takeover"} == option_ids
+    assert {"unlock_extra_round", "takeover_or_pause", "abort_delivery"} == option_ids
 
 
 def test_parse_verifier_receipt_accepts_valid_evidence_and_marks_unavail_dep(

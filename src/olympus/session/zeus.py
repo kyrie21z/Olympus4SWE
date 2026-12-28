@@ -1279,7 +1279,14 @@ def build_default_escalation_resume_bridge(
 
         effective_ruling_text = build_effective_ruling_message(packet, ruling)
 
-        if packet.run_id and ruling.action != "bounce_hermes":
+        is_hermes_level_escalation = bool(
+            packet.hermes_thread_id
+            and (
+                packet.pause_kind in {"verification_stop_loss", "holdout_mutation_approval"}
+                or (packet.run_id and packet.run_id.startswith("orch-"))
+            )
+        )
+        if packet.run_id and ruling.action != "bounce_hermes" and not is_hermes_level_escalation:
             is_four_agent_ruling = packet.pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND
             effective_post_action: PostApproveAction | None = None
             if is_four_agent_ruling:
@@ -1511,6 +1518,8 @@ def build_default_escalation_resume_bridge(
                         approve_gate=ruling.approve_gate,
                         selected_option_id=ruling.selected_option_id,
                         is_bounce=(ruling.action == "bounce_hermes"),
+                        grant_key=ruling.ruling_request_id or packet.escalation_id,
+                        backing_run_id=packet.run_id,
                     )
             finally:
                 hermes.close()
@@ -1548,6 +1557,10 @@ def build_default_escalation_resume_bridge(
             resumed_status: DelegationStatus
             if next_esc is not None:
                 resumed_status = "awaiting_human"
+            elif turn.stop_reason == "paused_for_human_takeover":
+                resumed_status = "paused"
+            elif turn.stop_reason == "aborted_by_user":
+                resumed_status = "cancelled"
             elif turn.stop_reason == "unverified_claim_blocked" or turn.stop_reason.startswith(
                 "provider_error"
             ):
@@ -4257,7 +4270,10 @@ class ZeusService:
             with contextlib.suppress(ValueError):
                 spec_preview = FourAgentSpecPreview.model_validate(raw_spec_preview)
 
-        force_user = pause_kind == FOUR_AGENT_SPEC_RULING_PAUSE_KIND or (
+        force_user = pause_kind in {
+            FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+            "verification_stop_loss",
+        } or (
             category != "infra_error"
             and (
                 category == "emergency"
@@ -4265,6 +4281,7 @@ class ZeusService:
                 or round_index >= MAX_ESCALATION_ROUNDS
             )
         )
+        evidence_limit = 8 if pause_kind == "verification_stop_loss" else 5
         merged_evidence = list(
             dict.fromkeys(
                 [
@@ -4276,7 +4293,7 @@ class ZeusService:
                     *sanitized.evidence_highlights,
                 ]
             )
-        )[:5]
+        )[:evidence_limit]
         packet = EscalationPacket(
             delegation_id=delegation.delegation_id,
             zeus_thread_id=zeus_thread_id,
@@ -5616,6 +5633,13 @@ class ZeusService:
                     and promoted.question_summary not in reply_text
                 ):
                     cards_to_append.append(format_user_escalation_notice(promoted))
+            elif (
+                pkt.pause_kind == "verification_stop_loss"
+                and pkt.status == "awaiting_user"
+                and pkt.scope == "user_inbox"
+                and not raw_reply_text
+            ):
+                cards_to_append.append(format_user_escalation_notice(pkt))
         if cards_to_append:
             cards_block = "\n\n".join(cards_to_append)
             reply_text = f"{reply_text}\n\n{cards_block}" if reply_text else cards_block

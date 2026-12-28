@@ -143,7 +143,7 @@ from olympus.web.zeus_schemas import (
 )
 
 _ACTIVE_DELEGATION_STATUSES: frozenset[str] = frozenset(
-    {"dispatched", "running", "awaiting_human", "paused"}
+    {"dispatched", "running", "awaiting_human"}
 )
 _FOUR_AGENT_PROBE_DELEGATION_STATUSES: frozenset[str] = frozenset(
     {"dispatched", "running", "awaiting_human", "paused", "pending", "queued"}
@@ -195,7 +195,6 @@ _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
         RunStatus.PLANNING.value,
         RunStatus.AWAITING_HUMAN.value,
         RunStatus.RUNNING.value,
-        RunStatus.PAUSED.value,
     }
 )
 

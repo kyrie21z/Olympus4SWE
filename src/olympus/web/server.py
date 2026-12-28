@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -1837,7 +1838,14 @@ def create_fastapi_app(
     @contextlib.asynccontextmanager
     async def _lifespan(_api: FastAPI) -> AsyncIterator[None]:
         if reconcile_on_startup:
-            service.supervisor.reconcile_startup_state()
+            summary = service.supervisor.reconcile_startup_state()
+            failed_dbs = summary.get("failed_dbs") or []
+            if failed_dbs:
+                logging.getLogger(__name__).warning(
+                    "Startup cold reconciliation completed with %d failed DB(s): %s",
+                    len(failed_dbs),
+                    failed_dbs,
+                )
         service.zeus_bridge.start_idle_sweeper()
         try:
             yield
@@ -2939,8 +2947,6 @@ def serve_ariadne(
         workspace_root=ws,
         olympus_home=resolve_olympus_home(olympus_home),
     )
-    app.supervisor.recover_orphaned_runs()
-    app.supervisor.reconcile_startup_state()
     uvicorn.run(
         create_fastapi_app(app, reconcile_on_startup=True),
         host=host,

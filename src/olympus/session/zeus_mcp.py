@@ -278,6 +278,7 @@ class ZeusMcpBridge(LocalMcpBridge):
         self._lock = threading.Lock()
         self._exec_lock = threading.RLock()
         self._tool_calls_executed = 0
+        self._in_flight_tool_calls = 0
         self._confirmation_calls_approved = 0
         self._stall_halt: StallDecision | None = None
         self._circuit_breaker_tripped = False
@@ -400,7 +401,7 @@ class ZeusMcpBridge(LocalMcpBridge):
                 f"({self._stall_halt.reason or 'stalled'}). Stop calling tools and "
                 "immediately return your concise summary of verified progress and blockers."
             ), True
-        if self._tool_calls_executed >= self._max_tool_calls:
+        if self._tool_calls_executed + self._in_flight_tool_calls >= self._max_tool_calls:
             self._circuit_breaker_tripped = True
             return (
                 f"[SAFETY CIRCUIT BREAKER] Reached maximum tool call budget "
@@ -408,6 +409,18 @@ class ZeusMcpBridge(LocalMcpBridge):
                 "synthesize your final summary from the evidence already collected."
             ), True
         return None
+
+    @staticmethod
+    def _parse_tool_ok(raw_output: str) -> bool:
+        try:
+            parsed = json.loads(raw_output)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, Mapping) and "ok" in parsed:
+            return bool(parsed["ok"])
+        return not (
+            raw_output.startswith("Error:") or _infer_tool_output_error(raw_output)
+        )
 
     def _record_stall_step_locked(
         self,
@@ -439,28 +452,39 @@ class ZeusMcpBridge(LocalMcpBridge):
         return output, halt_to_notify
 
     def _execute_mcp_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
-        with self._exec_lock:
-            blocked = self._check_budget_and_halt_locked()
-        if blocked is not None:
-            output, is_err = blocked
-            self._emit_callbacks(tool_name, arguments, output, not is_err)
-            return output, is_err
-
         if tool_name == REQUEST_USER_CONFIRMATION_TOOL:
+            with self._exec_lock:
+                blocked = self._check_budget_and_halt_locked()
+                if blocked is None:
+                    self._in_flight_tool_calls += 1
+            if blocked is not None:
+                output, is_err = blocked
+                self._emit_callbacks(tool_name, arguments, output, not is_err)
+                return output, is_err
+
             # Never hold _exec_lock while blocking on broker.wait(...), so turn
             # cancellation and concurrent /policy/check requests stay responsive.
-            result = self._exec_request_user_confirmation(arguments)
-            text = redact_secrets(json.dumps(result, ensure_ascii=False))
-            is_err = not bool(result.get("ok", True))
-            with self._exec_lock:
-                if bool(result.get("approved")):
-                    self._confirmation_calls_approved += 1
-                text, halt_to_notify = self._record_stall_step_locked(
-                    tool_name=tool_name,
-                    arguments=arguments,
-                    output=text,
-                    ok=not is_err,
-                )
+            in_flight_released = False
+            halt_to_notify: StallDecision | None = None
+            try:
+                result = self._exec_request_user_confirmation(arguments)
+                text = redact_secrets(json.dumps(result, ensure_ascii=False))
+                is_err = not bool(result.get("ok", True))
+                with self._exec_lock:
+                    self._in_flight_tool_calls = max(0, self._in_flight_tool_calls - 1)
+                    in_flight_released = True
+                    if bool(result.get("approved")):
+                        self._confirmation_calls_approved += 1
+                    text, halt_to_notify = self._record_stall_step_locked(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        output=text,
+                        ok=not is_err,
+                    )
+            finally:
+                if not in_flight_released:
+                    with self._exec_lock:
+                        self._in_flight_tool_calls = max(0, self._in_flight_tool_calls - 1)
             self._emit_callbacks(tool_name, arguments, text, not is_err)
             if halt_to_notify is not None and self._on_stall_halt is not None:
                 with suppress(Exception):
@@ -468,6 +492,12 @@ class ZeusMcpBridge(LocalMcpBridge):
             return text, is_err
 
         if tool_name not in self._zeus_tool_names:
+            with self._exec_lock:
+                blocked = self._check_budget_and_halt_locked()
+            if blocked is not None:
+                output, is_err = blocked
+                self._emit_callbacks(tool_name, arguments, output, not is_err)
+                return output, is_err
             unknown_msg = json.dumps(
                 {"ok": False, "error": f"Unknown Zeus MCP tool '{tool_name}'."},
                 ensure_ascii=False,
@@ -475,38 +505,45 @@ class ZeusMcpBridge(LocalMcpBridge):
             self._emit_callbacks(tool_name, arguments, unknown_msg, False)
             return unknown_msg, True
 
-        halt_to_notify = None
         with self._exec_lock:
             blocked = self._check_budget_and_halt_locked()
-            if blocked is not None:
-                output, is_err = blocked
+            if blocked is None:
+                self._in_flight_tool_calls += 1
+        if blocked is not None:
+            output, is_err = blocked
+            self._emit_callbacks(tool_name, arguments, output, not is_err)
+            return output, is_err
+
+        # Execute toolkit I/O outside _exec_lock so concurrent cross-project
+        # delegations and status queries run without global serialization.
+        halt_to_notify = None
+        in_flight_released = False
+        try:
+            try:
+                raw_output = self._toolkit.execute(tool_name, arguments)
+            except Exception as exc:  # noqa: BLE001 - surface error cleanly over MCP
+                raw_output = json.dumps(
+                    {"ok": False, "error": f"{tool_name} failed: {exc}"},
+                    ensure_ascii=False,
+                )
+                tool_ok: bool | None = False
             else:
-                raw_trace = getattr(self._toolkit, "tool_trace", None)
-                trace_len_before = len(raw_trace) if isinstance(raw_trace, list) else -1
-                try:
-                    raw_output = self._toolkit.execute(tool_name, arguments)
-                except Exception as exc:  # noqa: BLE001 - surface error cleanly over MCP
-                    raw_output = json.dumps(
-                        {"ok": False, "error": f"{tool_name} failed: {exc}"},
-                        ensure_ascii=False,
-                    )
-                    tool_ok: bool | None = False
-                else:
-                    if isinstance(raw_trace, list) and len(raw_trace) > trace_len_before >= 0:
-                        tool_ok = bool(raw_trace[-1].get("ok"))
-                    else:
-                        tool_ok = not (
-                            raw_output.startswith("Error:")
-                            or _infer_tool_output_error(raw_output)
-                        )
-                output = redact_secrets(raw_output)
-                is_err = tool_ok is False or _infer_tool_output_error(output)
+                tool_ok = self._parse_tool_ok(raw_output)
+            output = redact_secrets(raw_output)
+            is_err = tool_ok is False or _infer_tool_output_error(output)
+            with self._exec_lock:
+                self._in_flight_tool_calls = max(0, self._in_flight_tool_calls - 1)
+                in_flight_released = True
                 output, halt_to_notify = self._record_stall_step_locked(
                     tool_name=tool_name,
                     arguments=arguments,
                     output=output,
                     ok=tool_ok,
                 )
+        finally:
+            if not in_flight_released:
+                with self._exec_lock:
+                    self._in_flight_tool_calls = max(0, self._in_flight_tool_calls - 1)
 
         self._emit_callbacks(tool_name, arguments, output, not is_err)
         if halt_to_notify is not None and self._on_stall_halt is not None:

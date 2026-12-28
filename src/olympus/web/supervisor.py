@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import threading
 from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -71,6 +73,40 @@ _ENGINE_EVENT_TO_STORE: dict[str, str] = {
 _PROVIDER_KWARGS: tuple[str, ...] = ("provider", "model", "base_url", "api_key")
 
 
+logger = logging.getLogger(__name__)
+
+DEFAULT_SUPERVISOR_MAX_WORKERS = 12
+MAX_SUPERVISOR_WORKERS_CAP = 64
+SUPERVISOR_MAX_WORKERS_ENV = "OLYMPUS_SUPERVISOR_MAX_WORKERS"
+
+
+def _resolve_supervisor_max_workers(max_workers: int | None) -> int:
+    """Resolve effective RunSupervisor thread-pool quota from arg or env."""
+    if max_workers is not None:
+        return max(1, min(int(max_workers), MAX_SUPERVISOR_WORKERS_CAP))
+    raw_env = os.environ.get(SUPERVISOR_MAX_WORKERS_ENV, "").strip()
+    if raw_env:
+        try:
+            parsed = int(raw_env)
+        except ValueError:
+            logger.warning(
+                "Invalid %s=%r; falling back to default %d.",
+                SUPERVISOR_MAX_WORKERS_ENV,
+                raw_env,
+                DEFAULT_SUPERVISOR_MAX_WORKERS,
+            )
+        else:
+            if parsed >= 1:
+                return min(parsed, MAX_SUPERVISOR_WORKERS_CAP)
+            logger.warning(
+                "Non-positive %s=%r; falling back to default %d.",
+                SUPERVISOR_MAX_WORKERS_ENV,
+                raw_env,
+                DEFAULT_SUPERVISOR_MAX_WORKERS,
+            )
+    return DEFAULT_SUPERVISOR_MAX_WORKERS
+
+
 class RunSupervisor:
     """Owns the thread pool, per-run locks, and the workflow <-> stage bridge."""
 
@@ -83,7 +119,7 @@ class RunSupervisor:
         olympus_home: Path | str | None = None,
         provider_builder: ProviderBuilder | None = None,
         driver_registry: DriverRegistry | None = None,
-        max_workers: int = 4,
+        max_workers: int | None = None,
     ) -> None:
         self.store = store
         self.workspace_root = Path(workspace_root).resolve()
@@ -98,7 +134,11 @@ class RunSupervisor:
         self.provider_builder = provider_builder
         self.driver_registry = driver_registry or DriverRegistry()
         self.live_activity = activity.LiveActivity()
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        self.max_workers = _resolve_supervisor_max_workers(max_workers)
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="olympus-supervisor",
+        )
         self._future_by_run: dict[str, Future[dict[str, Any]]] = {}
         self._run_locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
@@ -371,7 +411,33 @@ class RunSupervisor:
         reconciled_runs: list[dict[str, Any]] = []
         reconciled_workers: list[dict[str, Any]] = []
         reconciled_threads: list[dict[str, Any]] = []
+        failed_dbs: list[dict[str, str]] = []
         scanned_dbs: set[Path] = set()
+
+        def _record_db_failure(
+            db_path: Path | str,
+            scope: str,
+            exc: Exception,
+            *,
+            project_id: str | None = None,
+            project_slug: str | None = None,
+        ) -> None:
+            entry: dict[str, str] = {
+                "db_path": str(db_path),
+                "scope": scope,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            if project_id:
+                entry["project_id"] = project_id
+            if project_slug:
+                entry["project_slug"] = project_slug
+            failed_dbs.append(entry)
+            logger.warning(
+                "Cold-start reconciliation failed for %s (%s): %s",
+                scope,
+                db_path,
+                entry["error"],
+            )
 
         def _reconcile_run_store(run_store: RunStore) -> None:
             try:
@@ -391,13 +457,16 @@ class RunSupervisor:
             reconciled_workers.extend(summary["reconciled_workers"])
             reconciled_threads.extend(summary["reconciled_threads"])
 
-        with suppress(Exception):
+        try:
             _reconcile_run_store(self.store)
+        except Exception as exc:  # noqa: BLE001 - report per-DB failure without halting others
+            _record_db_failure(self.store.db_path, "default_store", exc)
 
         if self.olympus_home is not None:
             global_db = self.olympus_home / "global.db"
             if global_db.is_file():
-                with suppress(Exception):
+                projects = []
+                try:
                     gstore = GlobalStore(global_db)
                     reconciled_delegations.extend(
                         gstore.reconcile_stale_delegations(
@@ -405,25 +474,44 @@ class RunSupervisor:
                             reason=reason,
                         )
                     )
-                    for project in gstore.list_projects(include_archived=True):
-                        proj_db = Path(project.state_dir) / "olympus.db"
-                        if proj_db.is_file():
-                            with suppress(Exception):
-                                _reconcile_run_store(RunStore(proj_db))
+                    projects = gstore.list_projects(include_archived=True)
+                except Exception as exc:  # noqa: BLE001 - surface global.db failure cleanly
+                    _record_db_failure(global_db, "global_store", exc)
+
+                for project in projects:
+                    proj_db = Path(project.state_dir) / "olympus.db"
+                    if proj_db.is_file():
+                        try:
+                            _reconcile_run_store(RunStore(proj_db))
+                        except Exception as exc:  # noqa: BLE001 - isolate corrupted project DB
+                            _record_db_failure(
+                                proj_db,
+                                "project_store",
+                                exc,
+                                project_id=project.project_id,
+                                project_slug=project.slug,
+                            )
 
             scratch_root = self.olympus_home / "scratch"
             if scratch_root.is_dir():
-                with suppress(OSError):
-                    for scratch_db in sorted(scratch_root.glob("*/state/olympus.db")):
-                        if scratch_db.is_file():
-                            with suppress(Exception):
-                                _reconcile_run_store(RunStore(scratch_db))
+                try:
+                    scratch_dbs = sorted(scratch_root.glob("*/state/olympus.db"))
+                except OSError as exc:
+                    _record_db_failure(scratch_root, "scratch_root", exc)
+                    scratch_dbs = []
+                for scratch_db in scratch_dbs:
+                    if scratch_db.is_file():
+                        try:
+                            _reconcile_run_store(RunStore(scratch_db))
+                        except Exception as exc:  # noqa: BLE001 - isolate corrupted scratch DB
+                            _record_db_failure(scratch_db, "scratch_store", exc)
 
         return {
             "reconciled_delegations": reconciled_delegations,
             "reconciled_runs": reconciled_runs,
             "reconciled_workers": reconciled_workers,
             "reconciled_threads": reconciled_threads,
+            "failed_dbs": failed_dbs,
             "reconcile_reason": reason,
         }
 
@@ -1864,10 +1952,10 @@ class RunSupervisor:
         return future.result(timeout=timeout)
 
     def recover_orphaned_runs(self) -> list[str]:
-        """Mark interrupted supervised runs as FAILED on startup so UI can retry cleanly."""
+        """Legacy helper marking interrupted supervised runs as FAILED in default store."""
         recovered: list[str] = []
         active_statuses = ("created", "aligning", "designing", "planning", "running")
-        for row in self.store.list_runs(limit=100):
+        for row in self.store.list_runs(limit=10_000):
             if row.get("status") not in active_statuses:
                 continue
             run_id = str(row["run_id"])

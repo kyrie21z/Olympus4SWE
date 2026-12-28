@@ -36,6 +36,7 @@ from olympus.core.global_contracts import (
     SymmetricOption,
     sanitize_reframed_question_summary,
 )
+from olympus.core.store import _get_db_path_lock, _run_sqlite_retry
 
 
 class GlobalStoreError(Exception):
@@ -243,41 +244,56 @@ class GlobalStore:
     def __init__(self, db_path: Path | str, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
         self.read_only = read_only
+        self._write_lock_ref = _get_db_path_lock(self.db_path)
+        self._write_lock = self._write_lock_ref.lock
         if not read_only:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+    def _connect(self, *, configure_wal: bool = False) -> sqlite3.Connection:
+        def _open() -> sqlite3.Connection:
+            conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=15000;")
+                if configure_wal:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+                return conn
+            except Exception:
+                conn.close()
+                raise
+
+        return _run_sqlite_retry(_open)
 
     def _init_schema(self) -> None:
-        conn = self._connect()
-        try:
-            self._migrate_legacy_tables(conn)
-            conn.executescript(_GLOBAL_SCHEMA_SQL)
-            self._migrate_zeus_messages_columns(conn)
-            self._migrate_projects_columns(conn)
-            self._migrate_delegations_columns(conn)
-            self._migrate_escalations_columns(conn)
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_zeus_messages_generation "
-                "ON zeus_messages (thread_id, generation, seq)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_zeus_messages_project "
-                "ON zeus_messages (project_id, created_at)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_zeus_messages_project_slug "
-                "ON zeus_messages (project_slug, created_at)"
-            )
-        finally:
-            conn.close()
+        def _init_once() -> None:
+            conn = self._connect(configure_wal=True)
+            try:
+                self._migrate_legacy_tables(conn)
+                conn.executescript(_GLOBAL_SCHEMA_SQL)
+                self._migrate_zeus_messages_columns(conn)
+                self._migrate_projects_columns(conn)
+                self._migrate_delegations_columns(conn)
+                self._migrate_escalations_columns(conn)
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_zeus_messages_generation "
+                    "ON zeus_messages (thread_id, generation, seq)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_zeus_messages_project "
+                    "ON zeus_messages (project_id, created_at)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_zeus_messages_project_slug "
+                    "ON zeus_messages (project_slug, created_at)"
+                )
+            finally:
+                conn.close()
+
+        with self._write_lock:
+            _run_sqlite_retry(_init_once)
 
     @staticmethod
     def _migrate_delegations_columns(conn: sqlite3.Connection) -> None:
@@ -472,16 +488,26 @@ class GlobalStore:
     def _tx(self) -> Iterator[sqlite3.Connection]:
         if self.read_only:
             raise GlobalStoreError("Cannot mutate GlobalStore opened in read_only mode.")
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            yield conn
-            conn.execute("COMMIT;")
-        except Exception:
-            conn.execute("ROLLBACK;")
-            raise
-        finally:
-            conn.close()
+        with self._write_lock:
+            def _begin() -> sqlite3.Connection:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    return conn
+                except Exception:
+                    conn.close()
+                    raise
+
+            conn = _run_sqlite_retry(_begin)
+            try:
+                yield conn
+                _run_sqlite_retry(lambda: conn.execute("COMMIT;"))
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
 
     @staticmethod
     def canonical_path(path: Path | str) -> str:
@@ -1682,7 +1708,7 @@ class GlobalStore:
         if self.read_only or not self.db_path.is_file():
             return []
         active_set = {str(did).strip() for did in active_delegation_ids if str(did).strip()}
-        stale_statuses = ("running", "active", "in_progress", "dispatched")
+        stale_statuses = ("running", "active", "in_progress", "dispatched", "queued", "pending")
         now = utc_now().isoformat()
         reconciled: list[dict[str, Any]] = []
         with self._tx() as conn:

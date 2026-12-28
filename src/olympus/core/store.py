@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
+import threading
+import time
+import weakref
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
@@ -221,32 +225,115 @@ ON hermes_workers (run_id, created_at DESC);
 """
 
 
+_SQLITE_BUSY_MAX_RETRIES = 5
+_SQLITE_BUSY_BASE_DELAY_SECONDS = 0.02
+_SQLITE_BUSY_MAX_DELAY_SECONDS = 0.32
+
+
+class _PathLock:
+    """Weak-referenceable RLock wrapper sharded by canonical SQLite DB path."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+
+
+_DB_WRITE_LOCKS_GUARD = threading.Lock()
+_DB_WRITE_LOCKS: weakref.WeakValueDictionary[str, _PathLock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _canonical_db_key(db_path: Path | str) -> str:
+    raw = Path(db_path)
+    try:
+        return str(raw.expanduser().resolve())
+    except OSError:
+        return str(raw)
+
+
+def _get_db_path_lock(db_path: Path | str) -> _PathLock:
+    key = _canonical_db_key(db_path)
+    with _DB_WRITE_LOCKS_GUARD:
+        entry = _DB_WRITE_LOCKS.get(key)
+        if entry is None:
+            entry = _PathLock()
+            _DB_WRITE_LOCKS[key] = entry
+        return entry
+
+
+def _is_sqlite_busy_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _sqlite_retry_delay(attempt: int) -> float:
+    base = min(
+        _SQLITE_BUSY_BASE_DELAY_SECONDS * (2**attempt),
+        _SQLITE_BUSY_MAX_DELAY_SECONDS,
+    )
+    return float(base + random.uniform(0.0, _SQLITE_BUSY_BASE_DELAY_SECONDS))
+
+
+def _run_sqlite_retry[T](
+    fn: Callable[[], T],
+    *,
+    max_retries: int = _SQLITE_BUSY_MAX_RETRIES,
+) -> T:
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_error(exc) or attempt >= max_retries:
+                raise
+            time.sleep(_sqlite_retry_delay(attempt))
+    raise AssertionError("unreachable")
+
+
 class RunStore:
     """Durable SQLite persistence for Olympus4SWE runs, events, approvals, and leases."""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
+        self._write_lock_ref = _get_db_path_lock(self.db_path)
+        self._write_lock = self._write_lock_ref.lock
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+    def _connect(self, *, configure_wal: bool = False) -> sqlite3.Connection:
+        def _open() -> sqlite3.Connection:
+            conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=15000;")
+                if configure_wal:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+                return conn
+            except Exception:
+                conn.close()
+                raise
+
+        return _run_sqlite_retry(_open)
 
     def _init_schema(self) -> None:
-        conn = self._connect()
-        try:
-            self._migrate_legacy_zeus_tables(conn)
-            conn.executescript(_SCHEMA_SQL)
-            self._migrate_runs_columns(conn)
-            self._migrate_hermes_threads_columns(conn)
-            self._migrate_hermes_workers_columns(conn)
-        finally:
-            conn.close()
+        def _init_once() -> None:
+            conn = self._connect(configure_wal=True)
+            try:
+                self._migrate_legacy_zeus_tables(conn)
+                conn.executescript(_SCHEMA_SQL)
+                self._migrate_runs_columns(conn)
+                self._migrate_hermes_threads_columns(conn)
+                self._migrate_hermes_workers_columns(conn)
+            finally:
+                conn.close()
+
+        with self._write_lock:
+            _run_sqlite_retry(_init_once)
 
     @staticmethod
     def _migrate_legacy_zeus_tables(conn: sqlite3.Connection) -> None:
@@ -488,16 +575,26 @@ class RunStore:
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            yield conn
-            conn.execute("COMMIT;")
-        except Exception:
-            conn.execute("ROLLBACK;")
-            raise
-        finally:
-            conn.close()
+        with self._write_lock:
+            def _begin() -> sqlite3.Connection:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    return conn
+                except Exception:
+                    conn.close()
+                    raise
+
+            conn = _run_sqlite_retry(_begin)
+            try:
+                yield conn
+                _run_sqlite_retry(lambda: conn.execute("COMMIT;"))
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
 
     def _next_event_seq(self, conn: sqlite3.Connection, run_id: str) -> int:
         row = conn.execute(
@@ -2577,9 +2674,11 @@ class RunStore:
             "aligning",
             "designing",
             "planning",
+            "queued",
+            "pending",
         )
-        stale_worker_statuses = ("running", "active", "in_progress", "queued")
-        stale_thread_statuses = ("running", "active", "in_progress")
+        stale_worker_statuses = ("running", "active", "in_progress", "queued", "pending")
+        stale_thread_statuses = ("running", "active", "in_progress", "queued", "pending")
         now = utc_now().isoformat()
 
         reconciled_runs: list[dict[str, Any]] = []
@@ -2594,6 +2693,20 @@ class RunStore:
                 SELECT run_id, status, state_revision
                 FROM runs
                 WHERE LOWER(status) IN ({run_placeholders})
+                   OR (
+                       LOWER(status) = 'created'
+                       AND (
+                           EXISTS (
+                               SELECT 1 FROM events e
+                               WHERE e.run_id = runs.run_id
+                                 AND e.event_type != 'run.created'
+                           )
+                           OR EXISTS (
+                               SELECT 1 FROM hermes_workers w
+                               WHERE w.run_id = runs.run_id
+                           )
+                       )
+                   )
                 ORDER BY created_at ASC, run_id ASC
                 """,
                 stale_run_statuses,

@@ -577,6 +577,14 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
             for expected in ("Captain", "Researcher", "Logician", "Critic"):
                 assert expected in arena_text, f"Missing Council seat label: {expected}"
 
+            # Captain seat has >=22px top clearance inside .dtheater-arena for top callouts
+            arena_box = page.locator(".dtheater-arena").bounding_box()
+            captain_box = page.locator('[data-testid="theater-seat-captain"]').bounding_box()
+            assert arena_box is not None and captain_box is not None
+            assert captain_box["y"] - arena_box["y"] >= 22.0, (
+                f"Captain top callout would clip: arena={arena_box}, captain={captain_box}"
+            )
+
             if out_dir:
                 page.wait_for_timeout(220)
                 page.screenshot(

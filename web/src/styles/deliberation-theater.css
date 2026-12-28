@@ -638,7 +638,7 @@
   border-radius: var(--radius-lg);
   background: var(--theater-surface);
   border: 1px solid var(--theater-border);
-  padding: 8px 8px 10px;
+  padding: 16px 8px 10px;
   overflow: hidden;
 }
 

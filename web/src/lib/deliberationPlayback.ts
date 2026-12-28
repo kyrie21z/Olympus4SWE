@@ -538,6 +538,16 @@ export function deriveSeatVisuals(
   return result;
 }
 
+export function resolveCritiqueTargets(
+  from: TheaterRole,
+  to: TheaterTargetRole,
+): TheaterRole[] {
+  if (to === "all") {
+    return THEATER_ROLES.filter((role) => role !== from);
+  }
+  return to === from ? [] : [to];
+}
+
 export function deriveVisibleCritiqueEdges(
   state: PlaybackState,
   theater: DeliberationTheaterProjection,

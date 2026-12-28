@@ -29,6 +29,7 @@ import {
   indexUtterancesById,
   ingestTheaterUpdate,
   orderedTheaterUtterances,
+  resolveCritiqueTargets,
   restartReplay,
   skipToAllStatic,
   tickPlayback,
@@ -169,9 +170,9 @@ function sourceStanceLabel(severity: TheaterCritiqueEdge["severity"], t: (k: str
   }
 }
 
-function buildCurvedEdgePath(from: TheaterRole, to: TheaterTargetRole): string {
+function buildCurvedEdgePath(from: TheaterRole, targetRole: TheaterRole): string {
+  if (from === targetRole) return "";
   const start = COUNCIL_SEATS[from].coord;
-  const targetRole: TheaterRole = to === "all" ? "captain" : to;
   const end = COUNCIL_SEATS[targetRole].coord;
   const dx = end.x - start.x;
   const dy = end.y - start.y;
@@ -493,24 +494,41 @@ export function DeliberationTheater({
               const highlighted =
                 isActive || (selectedEdgeId !== null && selectedEdgeId === edge.edge_id);
               const severity = edge.severity ?? "medium";
-              const d = buildCurvedEdgePath(edge.from_agent, edge.to_agent);
+              const targets = resolveCritiqueTargets(edge.from_agent, edge.to_agent);
+              if (targets.length === 0) return null;
+              const isBroadcast = edge.to_agent === "all";
               return (
-                <g key={edge.edge_id}>
-                  <path
-                    data-testid={`critique-edge-${edge.from_agent}-${edge.to_agent}`}
-                    className="dtheater-critique-path"
-                    data-severity={severity}
-                    data-active={highlighted ? "true" : "false"}
-                    d={d}
-                    markerEnd={`url(#${svgIdPrefix}-arrow-${severity})`}
-                  />
-                  {highlighted && (
-                    <path
-                      className="dtheater-critique-pulse"
-                      data-severity={severity}
-                      d={d}
-                    />
-                  )}
+                <g
+                  key={edge.edge_id}
+                  data-testid={isBroadcast ? `critique-edge-${edge.from_agent}-all` : undefined}
+                >
+                  {targets.map((targetRole) => {
+                    const d = buildCurvedEdgePath(edge.from_agent, targetRole);
+                    if (!d) return null;
+                    return (
+                      <g key={`${edge.edge_id}-${targetRole}`}>
+                        <path
+                          data-testid={
+                            isBroadcast
+                              ? `critique-edge-${edge.from_agent}-all-${targetRole}`
+                              : `critique-edge-${edge.from_agent}-${targetRole}`
+                          }
+                          className="dtheater-critique-path"
+                          data-severity={severity}
+                          data-active={highlighted ? "true" : "false"}
+                          d={d}
+                          markerEnd={`url(#${svgIdPrefix}-arrow-${severity})`}
+                        />
+                        {highlighted && (
+                          <path
+                            className="dtheater-critique-pulse"
+                            data-severity={severity}
+                            d={d}
+                          />
+                        )}
+                      </g>
+                    );
+                  })}
                 </g>
               );
             })}
@@ -555,6 +573,7 @@ export function DeliberationTheater({
             return (
               <div
                 key={role}
+                role="group"
                 className="dtheater-seat"
                 data-testid={`theater-seat-${role}`}
                 data-role={role}

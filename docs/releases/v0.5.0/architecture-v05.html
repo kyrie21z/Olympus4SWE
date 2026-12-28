@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Olympus4SWE v0.5.0 全景架构 — 单框多项目真并发、多体讨论剧场与双态动态拓扑</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%3E%3Cstyle%3E.frame%7Bfill%3A%23f2e2c8%3Bfill-opacity%3A.78%3Bstroke%3A%23a8621b%7D.peak%7Bstroke%3A%238a4d12%7D.base%7Bstroke%3A%23a8621b%3Bopacity%3A.9%7D.core%7Bfill%3A%238a4d12%7D%40media(prefers-color-scheme%3Adark)%7B.frame%7Bfill%3A%23372a18%3Bfill-opacity%3A.9%3Bstroke%3A%23d99a4c%7D.peak%7Bstroke%3A%23eebc7b%7D.base%7Bstroke%3A%23d99a4c%7D.core%7Bfill%3A%23eebc7b%7D%7D%3C%2Fstyle%3E%3Cpath%20class%3D%22frame%22%20d%3D%22M12%202L22%2012L12%2022L2%2012Z%22%20stroke-width%3D%221.65%22%20stroke-linejoin%3D%22miter%22%2F%3E%3Cpath%20class%3D%22peak%22%20d%3D%22M7.5%2014.25L12%207.75L16.5%2014.25%22%20stroke-width%3D%221.75%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20class%3D%22base%22%20d%3D%22M9%2016.5H15%22%20stroke-width%3D%221.5%22%20stroke-linecap%3D%22round%22%2F%3E%3Cpath%20class%3D%22core%22%20d%3D%22M12%2011.2L13.45%2012.65L12%2014.1L10.55%2012.65Z%22%2F%3E%3C%2Fsvg%3E" />
 <style>
   :root {
     --bg: #f8f7f4;
@@ -18,6 +19,11 @@
     --gold: #a16207;
     --gold-bg: rgba(161, 98, 7, 0.10);
     --gold-border: rgba(161, 98, 7, 0.30);
+    --brand-frame-fill: #f2e2c8;
+    --brand-frame-stroke: #a8621b;
+    --brand-peak-stroke: #8a4d12;
+    --brand-base-stroke: #a8621b;
+    --brand-core-fill: #8a4d12;
     --teal: #0f766e;
     --teal-bg: rgba(15, 118, 110, 0.09);
     --teal-border: rgba(15, 118, 110, 0.28);
@@ -54,6 +60,11 @@
       --gold: #eab308;
       --gold-bg: rgba(234, 179, 8, 0.12);
       --gold-border: rgba(234, 179, 8, 0.34);
+      --brand-frame-fill: #372a18;
+      --brand-frame-stroke: #d99a4c;
+      --brand-peak-stroke: #eebc7b;
+      --brand-base-stroke: #d99a4c;
+      --brand-core-fill: #eebc7b;
       --teal: #2dd4bf;
       --teal-bg: rgba(45, 212, 191, 0.12);
       --teal-border: rgba(45, 212, 191, 0.34);
@@ -86,6 +97,11 @@
     --gold: #eab308;
     --gold-bg: rgba(234, 179, 8, 0.12);
     --gold-border: rgba(234, 179, 8, 0.34);
+    --brand-frame-fill: #372a18;
+    --brand-frame-stroke: #d99a4c;
+    --brand-peak-stroke: #eebc7b;
+    --brand-base-stroke: #d99a4c;
+    --brand-core-fill: #eebc7b;
     --teal: #2dd4bf;
     --teal-bg: rgba(45, 212, 191, 0.12);
     --teal-border: rgba(45, 212, 191, 0.34);
@@ -130,10 +146,10 @@
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
   .brand-mark {
-    width: 28px; height: 28px; border-radius: 8px;
-    background: linear-gradient(135deg, var(--gold), var(--teal));
-    color: #fff; display: grid; place-items: center; font-weight: 800; font-size: 13px;
+    width: 26px; height: 26px;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
+  .brand-mark svg { display: block; width: 26px; height: 26px; }
   .badge {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
@@ -301,7 +317,14 @@
 <header class="topbar">
   <div class="topbar-inner">
     <div class="brand">
-      <div class="brand-mark">Ω</div>
+      <div class="brand-mark" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="26" height="26" fill="none" data-slot="olympus-mark">
+          <path d="M12 2L22 12L12 22L2 12Z" fill="var(--brand-frame-fill)" fill-opacity="0.86" stroke="var(--brand-frame-stroke)" stroke-width="1.65" stroke-linejoin="miter" />
+          <path d="M7.5 14.25L12 7.75L16.5 14.25" stroke="var(--brand-peak-stroke)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M9 16.5H15" stroke="var(--brand-base-stroke)" stroke-opacity="0.9" stroke-width="1.5" stroke-linecap="round" />
+          <path d="M12 11.2L13.45 12.65L12 14.1L10.55 12.65Z" fill="var(--brand-core-fill)" />
+        </svg>
+      </div>
       <span>Olympus4SWE</span>
       <span class="badge gold">v0.5.0</span>
       <span class="badge teal">Offline · Zero-CDN</span>

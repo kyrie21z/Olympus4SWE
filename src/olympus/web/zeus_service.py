@@ -16,6 +16,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -313,6 +314,106 @@ def _safe_read_preview(path: Path, *, max_chars: int = 240) -> str:
     return ""
 
 
+_MAX_SYNC_CACHE_ENTRIES = 512
+
+
+class _WeakLock:
+    """Weak-referenceable mutex wrapper for zero-leak per-entity lock pools."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if timeout < 0:
+            return self._lock.acquire(blocking=blocking)
+        return self._lock.acquire(blocking=blocking, timeout=timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> _WeakLock:
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._lock.release()
+
+
+def _derive_escalation_stage_label(packet: EscalationPacket) -> str:
+    pause_kind = (packet.pause_kind or "").strip().lower()
+    gate = (packet.gate or "").strip().lower()
+    category = (packet.category or "").strip().lower()
+    if pause_kind == "verification_stop_loss":
+        return "Stop-Loss"
+    if gate == "spec" or packet.spec_preview is not None or pause_kind == "spec_approval":
+        return "Align"
+    if gate == "design" or pause_kind == "design_approval":
+        return "Design"
+    if gate in ("verify", "verification", "delivery") or pause_kind in (
+        "verify",
+        "verification",
+        "delivery",
+    ):
+        return "Verify"
+    if pause_kind in ("clarify", "clarification") or category in ("clarify", "clarification"):
+        return "Clarify"
+    if category == "failed" and bool(packet.raw_error.strip()):
+        return "Retry"
+    if pause_kind == "blocked" or category == "blocked":
+        return "Blocked"
+    return "Execute"
+
+
+def _derive_delegation_stage_label(
+    record: DelegationRecord,
+    progress: FourAgentProgressSnapshot | None,
+) -> str:
+    if progress is not None:
+        phase = (progress.active_phase or "").strip().lower()
+        if phase in {
+            "decompose",
+            "investigate",
+            "debate",
+            "synthesize",
+            "ready",
+            "research",
+            "propose",
+            "critique",
+            "align",
+            "spec",
+        }:
+            return "Align"
+        if phase in {"verify", "verification", "delivery"}:
+            return "Verify"
+        if phase in {"stop_loss", "verification_stop_loss"}:
+            return "Stop-Loss"
+    status = (record.status or "").strip().lower()
+    if status == "awaiting_human":
+        return "Awaiting Human"
+    if status in {"running", "dispatched"}:
+        return "Execute"
+    if status in {"queued", "pending"}:
+        return "Queued"
+    if status == "completed":
+        return "Completed"
+    if status == "failed":
+        return "Failed"
+    return "Execute"
+
+
+def _set_bounded_cache(cache: dict[str, Any], key: str, value: Any) -> None:
+    if key in cache:
+        cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > _MAX_SYNC_CACHE_ENTRIES:
+        cache.pop(next(iter(cache)), None)
+
+
 class ZeusWebBridge:
     """Thread-safe service adapter bridging Zeus, Escalations, and Nyx Vault to HTTP/SSE."""
 
@@ -332,13 +433,17 @@ class ZeusWebBridge:
         self._zeus_service_factory = zeus_service_factory
         self._lock = threading.Lock()
         self._runtime_config_lock = threading.Lock()
-        self._delegation_sync_lock = threading.Lock()
+        self._delegation_sync_locks: weakref.WeakValueDictionary[str, _WeakLock] = (
+            weakref.WeakValueDictionary()
+        )
         self._delegation_sync_last: dict[str, float] = {}
         self._delegation_db_sig: dict[
             str, tuple[tuple[int, int] | None, tuple[int, int] | None]
         ] = {}
         self._resolving_delegations: set[str] = set()
-        self._escalation_locks: dict[str, threading.Lock] = {}
+        self._escalation_locks: weakref.WeakValueDictionary[str, _WeakLock] = (
+            weakref.WeakValueDictionary()
+        )
         self._turns: dict[str, ZeusTurnStatus] = {}
         self._active_turn_by_thread: dict[str, str] = {}
         self._active_handle_by_thread: dict[str, tuple[str, ActiveTurnHandle]] = {}
@@ -479,18 +584,16 @@ class ZeusWebBridge:
     ) -> int:
         """Reconcile active background delegations against project RunStores and escalations.
 
-        Strictly no-op when ``global.db`` does not exist or when no active delegation has
-        dispatched runs with an existing backing ``olympus.db``. Non-forced HTTP read paths
-        acquire the sync lock non-blockingly and skip LLM summarization to stay sub-5ms.
+        Uses per-``delegation_id`` fine-grained weak-referenced locks so syncing Project A
+        never blocks Project B from syncing or resolving escalations concurrently. Non-forced
+        HTTP read paths acquire each delegation lock non-blockingly and skip LLM summarization
+        to stay sub-5ms.
         """
         if not self.global_db_path.is_file():
             return 0
         scope_key = f"thread:{thread_id or '*'}|project:{project_id or '*'}"
-        if not self._delegation_sync_lock.acquire(blocking=force):
-            return 0
-        changed = 0
-        try:
-            now_mono = time.monotonic()
+        now_mono = time.monotonic()
+        with self._lock:
             last_ts = self._delegation_sync_last.get(scope_key, 0.0)
             if (
                 not force
@@ -498,116 +601,132 @@ class ZeusWebBridge:
                 and (now_mono - last_ts) < min_interval_seconds
             ):
                 return 0
-            self._delegation_sync_last[scope_key] = now_mono
 
-            try:
-                ro_store = self._readonly_store()
-                all_delegations = ro_store.list_delegations(
-                    zeus_thread_id=thread_id,
-                    project_id=project_id,
-                )
-            except Exception:  # noqa: BLE001 - defensive read-only probe
-                return 0
+        try:
+            ro_store = self._readonly_store()
+            all_delegations = ro_store.list_delegations(
+                zeus_thread_id=thread_id,
+                project_id=project_id,
+            )
+        except Exception:  # noqa: BLE001 - defensive read-only probe
+            return 0
 
+        with self._lock:
+            resolving_ids = set(self._resolving_delegations)
+
+        active_statuses = {
+            "queued",
+            "pending",
+            "dispatched",
+            "running",
+            "awaiting_human",
+            "paused",
+        }
+        candidates = [
+            d
+            for d in all_delegations
+            if d.status in active_statuses
+            and (d.dispatched_run_ids or d.target_hermes_thread_id)
+            and d.delegation_id not in resolving_ids
+        ]
+        if not candidates:
             with self._lock:
-                resolving_ids = set(self._resolving_delegations)
+                _set_bounded_cache(self._delegation_sync_last, scope_key, now_mono)
+            return 0
 
-            active_statuses = {
-                "queued",
-                "pending",
-                "dispatched",
-                "running",
-                "awaiting_human",
-                "paused",
-            }
-            candidates = [
-                d
-                for d in all_delegations
-                if d.status in active_statuses
-                and (d.dispatched_run_ids or d.target_hermes_thread_id)
-                and d.delegation_id not in resolving_ids
-            ]
-            if not candidates:
-                return 0
+        state_dir_map = self._project_state_dir_map(ro_store)
+        runnable: list[
+            tuple[DelegationRecord, tuple[tuple[int, int] | None, tuple[int, int] | None]]
+        ] = []
+        for d in candidates:
+            if d.project_id:
+                sdir = state_dir_map.get(d.project_id)
+            elif d.kind == "general_scratch":
+                sdir = self.olympus_home / "scratch" / d.delegation_id / "state"
+            else:
+                sdir = None
+            if sdir is None:
+                continue
+            db_path = sdir / "olympus.db"
+            if not db_path.is_file():
+                continue
+            sig = self._db_file_sig(db_path)
+            with self._lock:
+                cached_sig = self._delegation_db_sig.get(d.delegation_id)
+            if cached_sig == sig:
+                continue
+            runnable.append((d, sig))
+        if not runnable:
+            with self._lock:
+                _set_bounded_cache(self._delegation_sync_last, scope_key, now_mono)
+            return 0
 
-            state_dir_map = self._project_state_dir_map(ro_store)
-            runnable: list[
-                tuple[DelegationRecord, tuple[tuple[int, int] | None, tuple[int, int] | None]]
-            ] = []
-            for d in candidates:
-                if d.project_id:
-                    sdir = state_dir_map.get(d.project_id)
-                elif d.kind == "general_scratch":
-                    sdir = self.olympus_home / "scratch" / d.delegation_id / "state"
-                else:
-                    sdir = None
-                if sdir is None:
-                    continue
-                db_path = sdir / "olympus.db"
-                if not db_path.is_file():
-                    continue
-                sig = self._db_file_sig(db_path)
+        try:
+            if allow_llm_summary or self._zeus_service_factory is not None:
+                zeus = self._build_zeus_service(control_plane=True)
+            else:
+                zeus = ZeusService(
+                    provider=MockLLMProvider(),
+                    config=ZeusConfig(
+                        olympus_home=self.olympus_home,
+                        record_only=True,
+                    ),
+                )
+        except Exception:  # noqa: BLE001 - offline/unconfigured fallback
+            return 0
+
+        changed = 0
+        skipped_locked = False
+        for d, sig in runnable:
+            del_lock = self._delegation_sync_lock_for(d.delegation_id)
+            if not del_lock.acquire(blocking=force):
+                skipped_locked = True
+                continue
+            try:
                 with self._lock:
-                    cached_sig = self._delegation_db_sig.get(d.delegation_id)
-                if cached_sig == sig:
-                    continue
-                runnable.append((d, sig))
-            if not runnable:
-                return 0
-
-            pre_state: dict[
-                str, tuple[str, int, str, tuple[int, str] | None, tuple[str, ...]]
-            ] = {}
-            for d, _sig in runnable:
-                esc_count = len(ro_store.list_escalations(delegation_id=d.delegation_id))
-                pre_prog = self._probe_delegation_four_agent_progress(d, state_dir_map)
+                    if d.delegation_id in self._resolving_delegations:
+                        continue
+                    if self._delegation_db_sig.get(d.delegation_id) == sig:
+                        continue
+                pre_store = self._readonly_store()
+                pre_del = pre_store.find_delegation(d.delegation_id) or d
+                pre_esc_count = len(
+                    pre_store.list_escalations(delegation_id=d.delegation_id)
+                )
+                pre_prog = self._probe_delegation_four_agent_progress(
+                    pre_del, state_dir_map
+                )
                 pre_prog_key = (
                     (pre_prog.round_index, pre_prog.active_phase)
                     if pre_prog is not None
                     else None
                 )
-                pre_state[d.delegation_id] = (
-                    d.status,
-                    esc_count,
-                    d.summary,
+                pre_state = (
+                    pre_del.status,
+                    pre_esc_count,
+                    pre_del.summary,
                     pre_prog_key,
-                    tuple(d.dispatched_run_ids),
+                    tuple(pre_del.dispatched_run_ids),
                 )
 
-            try:
-                if allow_llm_summary or self._zeus_service_factory is not None:
-                    zeus = self._build_zeus_service(control_plane=True)
-                else:
-                    zeus = ZeusService(
-                        provider=MockLLMProvider(),
-                        config=ZeusConfig(
-                            olympus_home=self.olympus_home,
-                            record_only=True,
-                        ),
-                    )
-            except Exception:  # noqa: BLE001 - offline/unconfigured fallback
-                return 0
-
-            for d, sig in runnable:
-                with self._lock:
-                    if d.delegation_id in self._resolving_delegations:
-                        continue
                 with contextlib.suppress(Exception):
                     res = zeus.refresh_delegation(
                         d.delegation_id,
                         allow_llm_summary=allow_llm_summary,
                     )
                     with self._lock:
-                        self._delegation_db_sig[d.delegation_id] = sig
-                    new_status = str(res.get("status") or d.status)
+                        _set_bounded_cache(self._delegation_db_sig, d.delegation_id, sig)
+                    new_status = str(res.get("status") or pre_del.status)
                     post_store = self._readonly_store()
                     post_esc_count = len(
                         post_store.list_escalations(delegation_id=d.delegation_id)
                     )
                     post_del = post_store.find_delegation(d.delegation_id)
-                    post_summary = post_del.summary if post_del is not None else d.summary
+                    post_summary = (
+                        post_del.summary if post_del is not None else pre_del.summary
+                    )
                     post_prog = self._probe_delegation_four_agent_progress(
-                        post_del or d, state_dir_map
+                        post_del or pre_del, state_dir_map
                     )
                     post_prog_key = (
                         (post_prog.round_index, post_prog.active_phase)
@@ -617,7 +736,7 @@ class ZeusWebBridge:
                     post_run_ids = tuple(
                         post_del.dispatched_run_ids
                         if post_del is not None
-                        else d.dispatched_run_ids
+                        else pre_del.dispatched_run_ids
                     )
                     if (
                         new_status,
@@ -625,10 +744,14 @@ class ZeusWebBridge:
                         post_summary,
                         post_prog_key,
                         post_run_ids,
-                    ) != pre_state[d.delegation_id]:
+                    ) != pre_state:
                         changed += 1
-        finally:
-            self._delegation_sync_lock.release()
+            finally:
+                del_lock.release()
+
+        if not skipped_locked:
+            with self._lock:
+                _set_bounded_cache(self._delegation_sync_last, scope_key, time.monotonic())
 
         if changed > 0:
             self._bump_version()
@@ -704,9 +827,21 @@ class ZeusWebBridge:
             self._bump_version()
         return created
 
-    def _escalation_lock_for(self, escalation_id: str) -> threading.Lock:
+    def _delegation_sync_lock_for(self, delegation_id: str) -> _WeakLock:
         with self._lock:
-            return self._escalation_locks.setdefault(escalation_id, threading.Lock())
+            lock = self._delegation_sync_locks.get(delegation_id)
+            if lock is None:
+                lock = _WeakLock()
+                self._delegation_sync_locks[delegation_id] = lock
+            return lock
+
+    def _escalation_lock_for(self, escalation_id: str) -> _WeakLock:
+        with self._lock:
+            lock = self._escalation_locks.get(escalation_id)
+            if lock is None:
+                lock = _WeakLock()
+                self._escalation_locks[escalation_id] = lock
+            return lock
 
     # ---- Store / Vault / Factory helpers ------------------------------------
 
@@ -1027,6 +1162,7 @@ class ZeusWebBridge:
             zeus_thread_id=packet.zeus_thread_id,
             project_id=packet.project_id,
             project_slug=slug_map.get(packet.project_id) if packet.project_id else None,
+            stage_label=_derive_escalation_stage_label(packet),
             hermes_thread_id=packet.hermes_thread_id,
             run_id=packet.run_id,
             gate=packet.gate,
@@ -1103,11 +1239,13 @@ class ZeusWebBridge:
         slug_map: dict[str, str],
         state_dir_map: dict[str, Path] | None = None,
     ) -> ZeusDelegationView:
+        progress = self._probe_delegation_four_agent_progress(record, state_dir_map)
         return ZeusDelegationView(
             delegation_id=record.delegation_id,
             zeus_thread_id=record.zeus_thread_id,
             project_id=record.project_id,
             project_slug=slug_map.get(record.project_id) if record.project_id else None,
+            stage_label=_derive_delegation_stage_label(record, progress),
             kind=record.kind,
             objective=record.objective,
             status=record.status,
@@ -1115,9 +1253,7 @@ class ZeusWebBridge:
             dispatched_run_ids=self._resolve_delegation_dispatched_run_ids(
                 record, state_dir_map
             ),
-            four_agent_progress=self._probe_delegation_four_agent_progress(
-                record, state_dir_map
-            ),
+            four_agent_progress=progress,
             summary=record.summary or None,
             created_at=_iso(record.created_at) or "",
             updated_at=_iso(record.updated_at) or "",
@@ -2513,11 +2649,20 @@ class ZeusWebBridge:
                         f"(scope={current.scope}, status={current.status})"
                     )
 
-            target_delegation_id = (
-                existing_by_req.delegation_id
-                if existing_by_req is not None
-                else (current.delegation_id if current is not None else "")
-            )
+            target_record = existing_by_req if existing_by_req is not None else current
+            expected_project_id = (req.expected_project_id or "").strip() or None
+            if (
+                expected_project_id is not None
+                and target_record is not None
+                and target_record.project_id
+                and target_record.project_id != expected_project_id
+            ):
+                raise ConcurrencyConflictError(
+                    f"Escalation '{escalation_id}' belongs to project "
+                    f"'{target_record.project_id}', not '{expected_project_id}'"
+                )
+
+            target_delegation_id = target_record.delegation_id if target_record is not None else ""
             if target_delegation_id:
                 with self._lock:
                     self._resolving_delegations.add(target_delegation_id)

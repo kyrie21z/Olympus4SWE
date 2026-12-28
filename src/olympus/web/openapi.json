@@ -4781,6 +4781,17 @@
               }
             ]
           },
+          "stage_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage Label"
+          },
           "stale_after_seconds": {
             "title": "Stale After Seconds",
             "type": "integer"
@@ -8327,6 +8338,17 @@
               }
             ],
             "title": "Approve Gate"
+          },
+          "expected_project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Project Id"
           },
           "fork_rulings": {
             "additionalProperties": {
@@ -13134,6 +13156,17 @@
               }
             ],
             "title": "Project Slug"
+          },
+          "stage_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage Label"
           },
           "status": {
             "enum": [

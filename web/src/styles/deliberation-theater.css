@@ -95,6 +95,65 @@
   border: 1px solid var(--theater-border);
 }
 
+.zeus-live-stage-projects {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--theater-border);
+  background: var(--theater-surface-muted);
+  flex-shrink: 0;
+}
+
+.zeus-live-stage-project-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--shape-pill);
+  border: 1px solid var(--theater-border);
+  background: var(--theater-surface);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
+}
+
+.zeus-live-stage-project-pill:hover {
+  color: var(--text-ink);
+  border-color: var(--line-strong);
+}
+
+.zeus-live-stage-project-pill[data-active="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-ink);
+}
+
+.zeus-live-stage-project-name {
+  font-family: var(--face-mono);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.zeus-live-stage-project-sep {
+  color: var(--text-muted);
+}
+
+.zeus-live-stage-project-status {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+
+.zeus-live-stage-project-pill[data-active="true"] .zeus-live-stage-project-status {
+  color: var(--text-ink);
+}
+
 .zeus-live-stage-body {
   flex: 1 1 auto;
   min-height: 0;

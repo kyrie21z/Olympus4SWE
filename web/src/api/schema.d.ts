@@ -2745,6 +2745,8 @@ export interface components {
              */
             scope: "zeus_internal" | "user_inbox";
             spec_preview?: components["schemas"]["FourAgentSpecPreview"] | null;
+            /** Stage Label */
+            stage_label?: string | null;
             /** Stale After Seconds */
             stale_after_seconds: number;
             /**
@@ -4180,6 +4182,8 @@ export interface components {
             accept_risk: boolean;
             /** Approve Gate */
             approve_gate?: boolean | null;
+            /** Expected Project Id */
+            expected_project_id?: string | null;
             /** Fork Rulings */
             fork_rulings?: {
                 [key: string]: string;
@@ -5906,6 +5910,8 @@ export interface components {
             project_id?: string | null;
             /** Project Slug */
             project_slug?: string | null;
+            /** Stage Label */
+            stage_label?: string | null;
             /**
              * Status
              * @enum {string}

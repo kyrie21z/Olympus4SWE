@@ -25,6 +25,12 @@ import {
   resolveEscalationDisplay,
   resolveFourAgentHeadline,
 } from "../lib/escalationDisplay";
+import {
+  groupEscalationsByProject,
+  resolveEntityProjectKey,
+  resolveEntityProjectLabel,
+  resolveEscalationStageBadge,
+} from "../lib/multiprojectUx";
 import { isStopLossEscalation, parseStopLossSummary } from "../lib/stopLossCard";
 import type { View } from "../lib/labels";
 import {
@@ -71,16 +77,70 @@ export function ComposerEscalationDock({
   const t = useT();
   const [zoomOpen, setZoomOpen] = useState(false);
   const [draftsById, setDraftsById] = useState<Record<string, EscalationRulingDraft>>({});
+  const [selectedProjectKey, setSelectedProjectKey] = useState<string>("all");
   const zoomBtnRef = useRef<HTMLButtonElement | null>(null);
   const modalCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const prevActiveEscalationIdRef = useRef<string | null>(activeEscalationId);
+
+  const { groups: projectGroups, isMultiProject } = useMemo(
+    () => groupEscalationsByProject(escalations, t("全局任务")),
+    [escalations, t],
+  );
+
+  // If the parent externally selected an escalation outside the active project filter
+  // (for example via clicking a timeline card), reset filter to "all" so selection is respected.
+  useEffect(() => {
+    if (prevActiveEscalationIdRef.current === activeEscalationId) return;
+    prevActiveEscalationIdRef.current = activeEscalationId;
+    if (!activeEscalationId || selectedProjectKey === "all") return;
+    const matched = escalations.find((item) => item.escalation_id === activeEscalationId);
+    if (matched && resolveEntityProjectKey(matched) !== selectedProjectKey) {
+      setSelectedProjectKey("all");
+    }
+  }, [activeEscalationId, escalations, selectedProjectKey]);
+
+  // Collapse filter back to "all" whenever <= 1 project remains or the filtered project empties.
+  const effectiveProjectKey = useMemo(() => {
+    if (!isMultiProject || selectedProjectKey === "all") return "all";
+    return projectGroups.some((group) => group.projectKey === selectedProjectKey)
+      ? selectedProjectKey
+      : "all";
+  }, [isMultiProject, projectGroups, selectedProjectKey]);
+
+  useEffect(() => {
+    if (selectedProjectKey !== effectiveProjectKey) {
+      setSelectedProjectKey(effectiveProjectKey);
+    }
+  }, [effectiveProjectKey, selectedProjectKey]);
+
+  const filteredEscalations = useMemo(() => {
+    if (effectiveProjectKey === "all") return escalations;
+    const group = projectGroups.find((item) => item.projectKey === effectiveProjectKey);
+    return group ? group.escalations : escalations;
+  }, [effectiveProjectKey, escalations, projectGroups]);
 
   const activeIndexRaw = activeEscalationId
-    ? escalations.findIndex((item) => item.escalation_id === activeEscalationId)
+    ? filteredEscalations.findIndex((item) => item.escalation_id === activeEscalationId)
     : 0;
   const activeIndex = activeIndexRaw >= 0 ? activeIndexRaw : 0;
-  const active = escalations[activeIndex] ?? escalations[0] ?? null;
+  const active = filteredEscalations[activeIndex] ?? filteredEscalations[0] ?? null;
   const total = escalations.length;
+  const filteredTotal = filteredEscalations.length;
+
+  const handleSelectProjectFilter = useCallback(
+    (nextKey: string) => {
+      setSelectedProjectKey(nextKey);
+      if (nextKey === "all") return;
+      const group = projectGroups.find((item) => item.projectKey === nextKey);
+      const first = group?.escalations[0];
+      if (first && first.escalation_id !== activeEscalationId) {
+        prevActiveEscalationIdRef.current = first.escalation_id;
+        onSelectEscalationId(first.escalation_id);
+      }
+    },
+    [activeEscalationId, onSelectEscalationId, projectGroups],
+  );
 
   const closeZoomModal = useCallback(() => {
     const prev = previousFocusRef.current;
@@ -167,6 +227,8 @@ export function ComposerEscalationDock({
   const display = resolveEscalationDisplay(active.question_summary, active.raw_error);
   const isStopLoss = isStopLossEscalation(active);
   const stopLossInfo = isStopLoss ? parseStopLossSummary(active) : null;
+  const stageBadge = resolveEscalationStageBadge(active);
+  const activeProjectLabel = resolveEntityProjectLabel(active, t("全局任务"));
   const conciseHeadline =
     active.pause_kind === "four_agent_spec_ruling" && active.spec_preview
       ? resolveFourAgentHeadline(
@@ -192,13 +254,92 @@ export function ComposerEscalationDock({
         : display.headline;
 
   const stepPrev = () => {
-    const prevIdx = (activeIndex - 1 + total) % total;
-    onSelectEscalationId(escalations[prevIdx].escalation_id);
+    if (filteredTotal === 0) return;
+    const prevIdx = (activeIndex - 1 + filteredTotal) % filteredTotal;
+    const target = filteredEscalations[prevIdx];
+    if (target) {
+      prevActiveEscalationIdRef.current = target.escalation_id;
+      onSelectEscalationId(target.escalation_id);
+    }
   };
 
   const stepNext = () => {
-    const nextIdx = (activeIndex + 1) % total;
-    onSelectEscalationId(escalations[nextIdx].escalation_id);
+    if (filteredTotal === 0) return;
+    const nextIdx = (activeIndex + 1) % filteredTotal;
+    const target = filteredEscalations[nextIdx];
+    if (target) {
+      prevActiveEscalationIdRef.current = target.escalation_id;
+      onSelectEscalationId(target.escalation_id);
+    }
+  };
+
+  const renderProjectFilterBar = (variant: "dock" | "zoom") => {
+    if (!isMultiProject) return null;
+    return (
+      <div
+        role="tablist"
+        aria-label={t("按项目筛选待裁决")}
+        data-testid={variant === "dock" ? "dock-project-filter-bar" : "zoom-project-filter-bar"}
+        data-project-count={projectGroups.length}
+        className={cn(
+          "flex items-center gap-1.5 overflow-x-auto border-b border-border/75 bg-muted/35",
+          variant === "dock" ? "px-3.5 py-1.5" : "px-5 py-2",
+        )}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveProjectKey === "all"}
+          data-active={effectiveProjectKey === "all" ? "true" : "false"}
+          data-testid={variant === "dock" ? "dock-project-filter-all" : "zoom-project-filter-all"}
+          onClick={() => handleSelectProjectFilter("all")}
+          className={cn(
+            "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap transition-colors",
+            effectiveProjectKey === "all"
+              ? "border-primary bg-primary/10 text-foreground"
+              : "border-border/80 bg-card text-muted-foreground hover:border-border hover:text-foreground",
+          )}
+        >
+          <span>{t("全部")}</span>
+          <span className="font-mono text-2xs tabular-nums opacity-80">({total})</span>
+        </button>
+
+        {projectGroups.map((group) => {
+          const isSelected = effectiveProjectKey === group.projectKey;
+          const slugOrKey = group.projectSlug ?? group.projectKey;
+          return (
+            <button
+              key={group.projectKey}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              data-active={isSelected ? "true" : "false"}
+              data-project-key={group.projectKey}
+              data-project-id={group.projectId ?? ""}
+              data-project-slug={group.projectSlug ?? ""}
+              data-testid={
+                variant === "dock"
+                  ? `dock-project-filter-${slugOrKey}`
+                  : `zoom-project-filter-${slugOrKey}`
+              }
+              onClick={() => handleSelectProjectFilter(group.projectKey)}
+              className={cn(
+                "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap transition-colors",
+                isSelected
+                  ? group.hasStopLoss
+                    ? "border-error bg-error-surface text-error-foreground"
+                    : "border-primary bg-primary/10 text-foreground"
+                  : "border-border/80 bg-card text-muted-foreground hover:border-border hover:text-foreground",
+              )}
+            >
+              {group.hasStopLoss && <StatusDot tone="bad" pulse />}
+              <span className="font-mono">{group.label}</span>
+              <span className="font-mono text-2xs tabular-nums opacity-80">({group.count})</span>
+            </button>
+          );
+        })}
+      </div>
+    );
   };
 
   if (!expanded) {
@@ -210,7 +351,9 @@ export function ComposerEscalationDock({
         data-dock-state="collapsed"
         data-dock-scope={isCurrentThread ? "current" : "other"}
         data-pending-count={total}
+        data-project-count={projectGroups.length}
         data-active-escalation-id={active.escalation_id}
+        data-active-project-id={active.project_id ?? ""}
         data-pause-kind={active.pause_kind}
         className={cn(
           "flex min-w-0 items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2 text-xs shadow-2xs transition-[border-color,box-shadow,background-color] duration-150",
@@ -237,25 +380,39 @@ export function ComposerEscalationDock({
               <Scale className="size-3" aria-hidden="true" />
               <span>
                 {!isCurrentThread
-                  ? total > 1
-                    ? `${t("其他对话待裁决")} ${activeIndex + 1}/${total}`
+                  ? filteredTotal > 1
+                    ? `${t("其他对话待裁决")} ${activeIndex + 1}/${filteredTotal}`
                     : t("其他对话待裁决")
                   : stopLossInfo
                     ? t("验证止损 · 已耗 {used}/{max} 轮", {
                         used: stopLossInfo.consumedRounds,
                         max: stopLossInfo.maxRounds,
                       })
-                    : total > 1
-                      ? t("待裁决 {index}/{total}", { index: activeIndex + 1, total })
+                    : filteredTotal > 1
+                      ? t("待裁决 {index}/{total}", { index: activeIndex + 1, total: filteredTotal })
                       : t("待裁决 {count}", { count: total })}
               </span>
             </UiBadge>
           )}
-          {active.project_slug && (
-            <UiBadge variant="secondary" size="sm" className="hidden shrink-0 font-mono sm:inline-flex">
-              {active.project_slug}
+          {(active.project_slug || isMultiProject) && (
+            <UiBadge
+              variant="secondary"
+              size="sm"
+              className="hidden shrink-0 font-mono sm:inline-flex"
+              data-project-id={active.project_id ?? ""}
+              data-project-slug={active.project_slug ?? ""}
+            >
+              {activeProjectLabel}
             </UiBadge>
           )}
+          <UiBadge
+            variant={stageBadge.tone}
+            size="sm"
+            className="hidden shrink-0 sm:inline-flex"
+            data-stage-code={stageBadge.code}
+          >
+            {t(stageBadge.label)}
+          </UiBadge>
           <button
             type="button"
             onClick={() => onToggleExpanded(true)}
@@ -267,7 +424,7 @@ export function ComposerEscalationDock({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {total > 1 && (
+          {filteredTotal > 1 && (
             <div className="hidden items-center gap-0.5 sm:inline-flex">
               <Button
                 type="button"
@@ -327,7 +484,10 @@ export function ComposerEscalationDock({
       data-dock-state="expanded"
       data-dock-scope={isCurrentThread ? "current" : "other"}
       data-pending-count={total}
+      data-project-count={projectGroups.length}
       data-active-escalation-id={active.escalation_id}
+      data-active-project-id={active.project_id ?? ""}
+      data-active-project-slug={active.project_slug ?? ""}
       data-pause-kind={active.pause_kind}
       className={cn(
         "flex min-w-0 flex-col overflow-hidden rounded-2xl border bg-card shadow-composer transition-[border-color,box-shadow] duration-150",
@@ -335,6 +495,7 @@ export function ComposerEscalationDock({
         highlighted && (isStopLoss ? "ring-2 ring-error/60" : "ring-2 ring-warning/60"),
       )}
     >
+      {renderProjectFilterBar("dock")}
       <header
         className={cn(
           "flex flex-wrap items-center justify-between gap-2 border-b border-border/75 px-3.5 py-2",
@@ -355,18 +516,34 @@ export function ComposerEscalationDock({
                   : t("待裁决")}
             </span>
           </UiBadge>
-          {active.project_slug && (
-            <UiBadge variant="secondary" size="default" className="shrink-0 font-mono">
-              {active.project_slug}
+          {(active.project_slug || isMultiProject) && (
+            <UiBadge
+              variant="secondary"
+              size="default"
+              className="shrink-0 font-mono"
+              data-testid="dock-active-project-badge"
+              data-project-id={active.project_id ?? ""}
+              data-project-slug={active.project_slug ?? ""}
+            >
+              {activeProjectLabel}
             </UiBadge>
           )}
+          <UiBadge
+            variant={stageBadge.tone}
+            size="default"
+            className="shrink-0"
+            data-testid="dock-active-stage-badge"
+            data-stage-code={stageBadge.code}
+          >
+            {t(stageBadge.label)}
+          </UiBadge>
           <span className="hidden font-mono text-2xs text-muted-foreground tabular-nums sm:inline">
             {active.escalation_id} · {active.risk_tier}
           </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {total > 1 && (
+          {filteredTotal > 1 && (
             <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/75 bg-background/80 px-1 py-0.5">
               <Button
                 type="button"
@@ -379,7 +556,7 @@ export function ComposerEscalationDock({
                 <ChevronLeft className="size-3.5" />
               </Button>
               <span className="esc-dock-counter px-1 font-mono text-2xs font-medium tabular-nums text-foreground">
-                {activeIndex + 1} / {total}
+                {activeIndex + 1} / {filteredTotal}
               </span>
               <Button
                 type="button"
@@ -455,7 +632,7 @@ export function ComposerEscalationDock({
       ) : (
         <div className="max-h-[min(56dvh,540px)] overflow-y-auto">
           <EscalationRulingCard
-            key={active.escalation_id}
+            key={`${active.escalation_id}:${active.project_id ?? "unscoped"}`}
             escalation={active}
             embedded
             draft={activeDraft}
@@ -487,21 +664,26 @@ export function ComposerEscalationDock({
               aria-modal="true"
               aria-labelledby="zeus-escalation-zoom-title"
               data-escalation-id={active.escalation_id}
+              data-project-id={active.project_id ?? ""}
               className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-warning/45 bg-card text-card-foreground shadow-lg"
             >
+              {renderProjectFilterBar("zoom")}
               <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-warning-surface/50 px-5 py-3">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <UiBadge variant="warning" size="default" className="shrink-0">
+                  <UiBadge variant={isStopLoss ? "error" : "warning"} size="default" className="shrink-0">
                     <Scale className="size-3" aria-hidden="true" />
                     <span>
                       {isCurrentThread ? t("待裁决") : t("其他对话待裁决")}
                     </span>
                   </UiBadge>
-                  {active.project_slug && (
+                  {(active.project_slug || isMultiProject) && (
                     <UiBadge variant="secondary" size="default" className="shrink-0 font-mono">
-                      {active.project_slug}
+                      {activeProjectLabel}
                     </UiBadge>
                   )}
+                  <UiBadge variant={stageBadge.tone} size="default" className="shrink-0">
+                    {t(stageBadge.label)}
+                  </UiBadge>
                   <span
                     id="zeus-escalation-zoom-title"
                     className="font-mono text-2xs text-muted-foreground tabular-nums"
@@ -511,7 +693,7 @@ export function ComposerEscalationDock({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {total > 1 && (
+                  {filteredTotal > 1 && (
                     <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/75 bg-background/80 px-1 py-0.5">
                       <Button
                         type="button"
@@ -524,7 +706,7 @@ export function ComposerEscalationDock({
                         <ChevronLeft className="size-3.5" />
                       </Button>
                       <span className="px-1 font-mono text-2xs font-medium tabular-nums text-foreground">
-                        {activeIndex + 1} / {total}
+                        {activeIndex + 1} / {filteredTotal}
                       </span>
                       <Button
                         type="button"
@@ -574,7 +756,7 @@ export function ComposerEscalationDock({
 
               <div className="min-h-0 flex-1 overflow-y-auto">
                 <EscalationRulingCard
-                  key={active.escalation_id}
+                  key={`${active.escalation_id}:${active.project_id ?? "unscoped"}`}
                   escalation={active}
                   embedded
                   readingMode

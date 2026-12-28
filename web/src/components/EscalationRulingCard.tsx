@@ -614,6 +614,7 @@ export function EscalationRulingCard({
     try {
       const result = await resolveEscalation(escalation.escalation_id, {
         ruling_request_id: rulingRequestId,
+        expected_project_id: escalation.project_id ?? null,
         selected_option_id: effectiveOptionId,
         ruling_message: effectiveMessage,
         ...(isFourAgentSpecRuling

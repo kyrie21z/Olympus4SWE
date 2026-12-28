@@ -1084,12 +1084,13 @@ def test_sync_active_delegations_nonblocking_skips_resolving_and_supersedes_comp
     )
     bridge = ariadne.zeus_bridge
 
-    # 1. Non-blocking read sync returns immediately when sync lock is held by sweeper
-    assert bridge._delegation_sync_lock.acquire(blocking=False)
+    # 1. Non-blocking read sync skips a busy delegation immediately without blocking
+    del_lock = bridge._delegation_sync_lock_for(delegation.delegation_id)
+    assert del_lock.acquire(blocking=False)
     try:
         assert bridge.sync_active_delegations(thread_id=thread.thread_id, force=False) == 0
     finally:
-        bridge._delegation_sync_lock.release()
+        del_lock.release()
 
     # 2. In-flight resolve_escalation prevents background sync from materializing ghost card
     with bridge._lock:

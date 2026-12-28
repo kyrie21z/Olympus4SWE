@@ -55,6 +55,26 @@ export interface LiveStageSelection {
   isLiveActivity: boolean;
 }
 
+export interface LiveStageProjectEntry {
+  projectKey: string;
+  projectId: string | null;
+  projectSlug: string | null;
+  label: string;
+  statusLabel: "讨论中" | "执行中" | "讨论回放" | "执行拓扑";
+  selection: LiveStageSelection;
+  latestUpdatedAtMs: number;
+}
+
+export const EMPTY_LIVE_STAGE_SELECTION: LiveStageSelection = {
+  theaterRunId: null,
+  theaterProjection: null,
+  topologyRunId: null,
+  topologyProjection: null,
+  recommendedTab: null,
+  hasBoth: false,
+  isLiveActivity: false,
+};
+
 export const THEATER_ROLES: readonly TheaterRole[] = [
   "captain",
   "researcher",
@@ -652,4 +672,160 @@ export function selectLiveStageTarget(args: {
     hasBoth: Boolean(bestTheater && bestTopology),
     isLiveActivity: theaterLive || topologyLive,
   };
+}
+
+interface StageProjectDelegationLike {
+  delegation_id: string;
+  project_id?: string | null;
+  project_slug?: string | null;
+  dispatched_run_ids?: readonly string[] | null;
+}
+
+interface StageProjectEscalationLike {
+  project_id?: string | null;
+  project_slug?: string | null;
+  run_id?: string | null;
+}
+
+interface StageProjectBucket {
+  projectKey: string;
+  projectId: string | null;
+  projectSlug: string | null;
+  label: string;
+  runIds: string[];
+  seenRunIds: Set<string>;
+}
+
+function stageProjectKey(entity: {
+  project_id?: string | null;
+  project_slug?: string | null;
+}): string {
+  const pid = (entity.project_id ?? "").trim();
+  if (pid) return pid;
+  const slug = (entity.project_slug ?? "").trim();
+  if (slug) return `slug:${slug}`;
+  return "__unscoped__";
+}
+
+function stageProjectLabel(
+  entity: { project_id?: string | null; project_slug?: string | null },
+  fallbackLabel: string,
+): string {
+  const slug = (entity.project_slug ?? "").trim();
+  if (slug) return slug;
+  const pid = (entity.project_id ?? "").trim();
+  if (pid) return pid;
+  return fallbackLabel;
+}
+
+function appendStageRun(
+  buckets: Map<string, StageProjectBucket>,
+  entity: { project_id?: string | null; project_slug?: string | null },
+  runIdRaw: string | null | undefined,
+  fallbackLabel: string,
+): void {
+  const runId = (runIdRaw ?? "").trim();
+  if (!runId) return;
+  const key = stageProjectKey(entity);
+  let bucket = buckets.get(key);
+  if (!bucket) {
+    bucket = {
+      projectKey: key,
+      projectId: (entity.project_id ?? "").trim() || null,
+      projectSlug: (entity.project_slug ?? "").trim() || null,
+      label: stageProjectLabel(entity, fallbackLabel),
+      runIds: [],
+      seenRunIds: new Set<string>(),
+    };
+    buckets.set(key, bucket);
+  } else if (!bucket.projectSlug && entity.project_slug?.trim()) {
+    bucket.projectSlug = entity.project_slug.trim();
+    bucket.label = bucket.projectSlug;
+  }
+  if (!bucket.seenRunIds.has(runId)) {
+    bucket.seenRunIds.add(runId);
+    bucket.runIds.push(runId);
+  }
+}
+
+/**
+ * Partition candidate runs per project before selecting theater vs topology so
+ * concurrent projects in one Zeus dialog never bleed into each other's stage view.
+ */
+export function buildLiveStageProjectEntries(args: {
+  orderedChapters: readonly {
+    delegations?: readonly StageProjectDelegationLike[] | null;
+    escalations?: readonly StageProjectEscalationLike[] | null;
+  }[];
+  matchedRunIdsByDelegation: Readonly<Record<string, readonly string[]>>;
+  projectionsByRunId: Record<string, RunProjection>;
+  fallbackLabel?: string;
+}): LiveStageProjectEntry[] {
+  const fallbackLabel = args.fallbackLabel ?? "全局任务";
+  const buckets = new Map<string, StageProjectBucket>();
+
+  for (const detail of args.orderedChapters) {
+    const delegations = detail.delegations ?? [];
+    for (let i = delegations.length - 1; i >= 0; i -= 1) {
+      const del = delegations[i];
+      if (!del) continue;
+      const matched = args.matchedRunIdsByDelegation[del.delegation_id] ?? [];
+      for (let j = matched.length - 1; j >= 0; j -= 1) {
+        appendStageRun(buckets, del, matched[j], fallbackLabel);
+      }
+      const dispatched = del.dispatched_run_ids ?? [];
+      for (let j = dispatched.length - 1; j >= 0; j -= 1) {
+        appendStageRun(buckets, del, dispatched[j], fallbackLabel);
+      }
+    }
+    const escalations = detail.escalations ?? [];
+    for (let i = escalations.length - 1; i >= 0; i -= 1) {
+      const esc = escalations[i];
+      if (!esc) continue;
+      appendStageRun(buckets, esc, esc.run_id, fallbackLabel);
+    }
+  }
+
+  const entries: LiveStageProjectEntry[] = [];
+  for (const bucket of buckets.values()) {
+    const selection = selectLiveStageTarget({
+      candidateRunIds: bucket.runIds,
+      projectionsByRunId: args.projectionsByRunId,
+    });
+    if (selection.recommendedTab === null) continue;
+
+    const theaterMs = parseIsoMs(selection.theaterProjection?.updated_at);
+    const topologyMs = parseIsoMs(selection.topologyProjection?.updated_at);
+    const latestUpdatedAtMs = Math.max(theaterMs, topologyMs);
+
+    const theaterLive = Boolean(selection.theaterProjection?.deliberation_theater?.is_live);
+    let statusLabel: LiveStageProjectEntry["statusLabel"];
+    if (selection.recommendedTab === "theater") {
+      statusLabel = theaterLive ? "讨论中" : "讨论回放";
+    } else {
+      statusLabel = selection.isLiveActivity ? "执行中" : "执行拓扑";
+    }
+
+    entries.push({
+      projectKey: bucket.projectKey,
+      projectId: bucket.projectId,
+      projectSlug: bucket.projectSlug,
+      label: bucket.label,
+      statusLabel,
+      selection,
+      latestUpdatedAtMs,
+    });
+  }
+
+  entries.sort((a, b) => {
+    if (a.selection.isLiveActivity !== b.selection.isLiveActivity) {
+      return a.selection.isLiveActivity ? -1 : 1;
+    }
+    if (a.latestUpdatedAtMs !== b.latestUpdatedAtMs) {
+      return b.latestUpdatedAtMs - a.latestUpdatedAtMs;
+    }
+    return a.label.localeCompare(b.label);
+  });
+
+  return entries;
 }

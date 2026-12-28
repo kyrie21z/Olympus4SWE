@@ -8,7 +8,11 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
-import type { LiveStageSelection, LiveStageTab } from "../lib/deliberationPlayback";
+import type {
+  LiveStageProjectEntry,
+  LiveStageSelection,
+  LiveStageTab,
+} from "../lib/deliberationPlayback";
 import type { View } from "../lib/labels";
 import { DeliberationTheater } from "./DeliberationTheater";
 import { DynamicExecutionGraph } from "./DynamicExecutionGraph";
@@ -17,6 +21,9 @@ import "../styles/deliberation-theater.css";
 
 export interface ZeusLiveStagePanelProps {
   selection: LiveStageSelection;
+  projectEntries?: readonly LiveStageProjectEntry[];
+  activeProjectKey?: string | null;
+  onSelectProjectKey?: (projectKey: string) => void;
   desktopCollapsed: boolean;
   onToggleDesktopCollapsed: () => void;
   drawerOpen: boolean;
@@ -35,6 +42,9 @@ function readIsDesktopWide(): boolean {
 
 export function ZeusLiveStagePanel({
   selection,
+  projectEntries = [],
+  activeProjectKey = null,
+  onSelectProjectKey,
   desktopCollapsed,
   onToggleDesktopCollapsed,
   drawerOpen,
@@ -45,6 +55,7 @@ export function ZeusLiveStagePanel({
   const [manualTab, setManualTab] = useState<LiveStageTab | null>(null);
   const [isDesktopWide, setIsDesktopWide] = useState<boolean>(readIsDesktopWide);
   const lastRecommendedRef = useRef<LiveStageTab | null>(selection.recommendedTab);
+  const lastProjectKeyRef = useRef<string | null>(activeProjectKey);
   const onCloseDrawerRef = useRef(onCloseDrawer);
   onCloseDrawerRef.current = onCloseDrawer;
 
@@ -64,13 +75,17 @@ export function ZeusLiveStagePanel({
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  // Auto-switch seamlessly whenever the active stage transitions (Align <-> Execute).
+  // Auto-switch seamlessly whenever the active stage transitions (Align <-> Execute) or project changes.
   useEffect(() => {
-    if (selection.recommendedTab !== lastRecommendedRef.current) {
+    if (
+      selection.recommendedTab !== lastRecommendedRef.current ||
+      activeProjectKey !== lastProjectKeyRef.current
+    ) {
       lastRecommendedRef.current = selection.recommendedTab;
+      lastProjectKeyRef.current = activeProjectKey;
       setManualTab(null);
     }
-  }, [selection.recommendedTab]);
+  }, [activeProjectKey, selection.recommendedTab]);
 
   // Close narrow-screen drawer on Escape.
   useEffect(() => {
@@ -99,6 +114,11 @@ export function ZeusLiveStagePanel({
   const theaterRunId = selection.theaterRunId;
   const topologyGraph = selection.topologyProjection?.dynamic_execution_graph ?? null;
   const topologyProjection = selection.topologyProjection;
+  const showProjectSwitcher = projectEntries.length >= 2 && Boolean(onSelectProjectKey);
+  const activeProjectEntry =
+    projectEntries.find((entry) => entry.projectKey === activeProjectKey) ??
+    projectEntries[0] ??
+    null;
 
   const renderStageInner = (mode: "desktop" | "drawer") => (
     <>
@@ -172,9 +192,50 @@ export function ZeusLiveStagePanel({
         </div>
       </header>
 
+      {showProjectSwitcher && (
+        <div
+          className="zeus-live-stage-projects"
+          role="tablist"
+          aria-label={t("切换活跃项目舞台")}
+          data-testid="live-stage-project-switcher"
+          data-project-count={projectEntries.length}
+        >
+          {projectEntries.map((entry) => {
+            const isSelected = entry.projectKey === activeProjectEntry?.projectKey;
+            return (
+              <button
+                key={entry.projectKey}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                data-active={isSelected ? "true" : "false"}
+                data-project-key={entry.projectKey}
+                data-project-slug={entry.projectSlug ?? ""}
+                data-testid={`live-stage-project-${entry.projectSlug ?? entry.projectKey}`}
+                className="zeus-live-stage-project-pill"
+                onClick={() => onSelectProjectKey?.(entry.projectKey)}
+              >
+                <StatusDot
+                  tone={entry.selection.isLiveActivity ? "live" : "ok"}
+                  pulse={entry.selection.isLiveActivity}
+                />
+                <span className="zeus-live-stage-project-name">{entry.label}</span>
+                <span className="zeus-live-stage-project-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="zeus-live-stage-project-status">
+                  {t(entry.statusLabel)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <div className="zeus-live-stage-body">
         {effectiveTab === "theater" && theater && theaterRunId ? (
           <DeliberationTheater
+            key={theaterRunId}
             theater={theater}
             onOpenRunDetail={() => {
               onCloseDrawer();
@@ -207,6 +268,7 @@ export function ZeusLiveStagePanel({
 
             <div className="live-stage-topology-scroll">
               <DynamicExecutionGraph
+                key={topologyProjection.run_id}
                 graph={topologyGraph}
                 onJumpEvent={() => {
                   onCloseDrawer();
@@ -233,6 +295,7 @@ export function ZeusLiveStagePanel({
           id="zeus-live-stage"
           data-testid="zeus-live-stage"
           data-active-tab={effectiveTab}
+          data-active-project={activeProjectEntry?.projectSlug ?? activeProjectEntry?.projectKey ?? ""}
           className="zeus-live-stage"
           aria-label={t("左侧实时执行舞台")}
         >

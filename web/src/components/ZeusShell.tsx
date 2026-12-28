@@ -132,7 +132,10 @@ import {
   resolveFourAgentHeadline,
 } from "../lib/escalationDisplay";
 import { downloadChapterMarkdown } from "../lib/exportTranscript";
-import { selectLiveStageTarget } from "../lib/deliberationPlayback";
+import {
+  buildLiveStageProjectEntries,
+  EMPTY_LIVE_STAGE_SELECTION,
+} from "../lib/deliberationPlayback";
 import type { View } from "../lib/labels";
 import { extractToolName } from "../lib/toolCallFormat";
 import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
@@ -451,6 +454,7 @@ export function ZeusShell({
   const [sidebarHovered, setSidebarHovered] = useState(false);
   const [liveStageCollapsed, setLiveStageCollapsed] = useState(false);
   const [liveStageDrawerOpen, setLiveStageDrawerOpen] = useState(false);
+  const [selectedStageProjectKey, setSelectedStageProjectKey] = useState<string | null>(null);
   const suppressHoverRef = useRef(false);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const projectInteractionActiveRef = useRef(false);
@@ -999,8 +1003,7 @@ export function ZeusShell({
 
   const activeDetail = targetThreadId ? chaptersById[targetThreadId] ?? null : null;
 
-  const liveStageSelection = useMemo(() => {
-    const candidateRunIds: string[] = [];
+  const liveStageProjects = useMemo(() => {
     const orderedChapters: ZeusThreadDetailResponse[] = [];
     if (activeDetail) orderedChapters.push(activeDetail);
     for (let i = visibleChapterIds.length - 1; i >= 0; i -= 1) {
@@ -1010,43 +1013,34 @@ export function ZeusShell({
       if (detail) orderedChapters.push(detail);
     }
 
-    for (const detail of orderedChapters) {
-      const delegations = detail.delegations ?? [];
-      for (let i = delegations.length - 1; i >= 0; i -= 1) {
-        const del = delegations[i];
-        if (!del) continue;
-        const matched = trustFlow.matchedRunIdsByDelegation[del.delegation_id] ?? [];
-        for (let j = matched.length - 1; j >= 0; j -= 1) {
-          const rid = matched[j]?.trim();
-          if (rid) candidateRunIds.push(rid);
-        }
-        const dispatched = del.dispatched_run_ids ?? [];
-        for (let j = dispatched.length - 1; j >= 0; j -= 1) {
-          const rid = dispatched[j]?.trim();
-          if (rid) candidateRunIds.push(rid);
-        }
-      }
-      const escalations = detail.escalations ?? [];
-      for (let i = escalations.length - 1; i >= 0; i -= 1) {
-        const esc = escalations[i];
-        if (esc?.run_id && esc.run_id.trim()) {
-          candidateRunIds.push(esc.run_id.trim());
-        }
-      }
-    }
-
-    return selectLiveStageTarget({
-      candidateRunIds,
+    return buildLiveStageProjectEntries({
+      orderedChapters,
+      matchedRunIdsByDelegation: trustFlow.matchedRunIdsByDelegation,
       projectionsByRunId: trustFlow.projectionsByRunId,
+      fallbackLabel: t("全局任务"),
     });
   }, [
     activeDetail,
     chaptersById,
+    t,
     targetThreadId,
     trustFlow.matchedRunIdsByDelegation,
     trustFlow.projectionsByRunId,
     visibleChapterIds,
   ]);
+
+  const activeLiveStageProject = useMemo(() => {
+    if (liveStageProjects.length === 0) return null;
+    if (selectedStageProjectKey) {
+      const matched = liveStageProjects.find(
+        (entry) => entry.projectKey === selectedStageProjectKey,
+      );
+      if (matched) return matched;
+    }
+    return liveStageProjects[0] ?? null;
+  }, [liveStageProjects, selectedStageProjectKey]);
+
+  const liveStageSelection = activeLiveStageProject?.selection ?? EMPTY_LIVE_STAGE_SELECTION;
 
   const activeTurn: ZeusTurnStatus | null = useMemo(() => {
     const candidates: ZeusTurnStatus[] = [];
@@ -3905,6 +3899,9 @@ export function ZeusShell({
           <div className="flex min-h-0 flex-1 overflow-hidden">
           <ZeusLiveStagePanel
             selection={liveStageSelection}
+            projectEntries={liveStageProjects}
+            activeProjectKey={activeLiveStageProject?.projectKey ?? null}
+            onSelectProjectKey={setSelectedStageProjectKey}
             desktopCollapsed={liveStageCollapsed}
             onToggleDesktopCollapsed={() => setLiveStageCollapsed((prev) => !prev)}
             drawerOpen={liveStageDrawerOpen}

@@ -60,6 +60,7 @@ class EscalationView(StrictModel):
     zeus_thread_id: str
     project_id: str | None = None
     project_slug: str | None = None
+    stage_label: str | None = None
     hermes_thread_id: str | None = None
     run_id: str | None = None
     gate: str | None = None
@@ -104,6 +105,7 @@ class EscalationResponse(StrictModel):
 
 class ResolveEscalationRequest(StrictModel):
     ruling_request_id: str = Field(..., min_length=1)
+    expected_project_id: str | None = None
     selected_option_id: str | None = None
     ruling_message: str = ""
     approve_gate: bool | None = None
@@ -206,6 +208,7 @@ class ZeusDelegationView(StrictModel):
     zeus_thread_id: str
     project_id: str | None = None
     project_slug: str | None = None
+    stage_label: str | None = None
     kind: DelegationKind
     objective: str
     status: DelegationStatus

@@ -409,7 +409,7 @@ class WorkerOrchestrator:
         self._thread_verification_rounds: dict[str, int] = {}
         self._thread_failed_verification_rounds: dict[str, int] = {}
         self._thread_extra_rounds: dict[str, int] = {}
-        self._thread_unlock_keys: dict[str, set[str]] = {}
+        self._thread_unlock_keys: dict[str, dict[str, int]] = {}
         self._thread_last_verdicts: dict[str, str] = {}
         self._thread_escalation_drafts: dict[str, dict[str, Any]] = {}
         self._worker_vault_baselines: dict[str, str] = {}
@@ -1749,9 +1749,13 @@ class WorkerOrchestrator:
                         extra_total += int(payload.get("extra_rounds", 0) or 0)
                         gkey = payload.get("grant_key")
                         if isinstance(gkey, str) and gkey.strip():
-                            self._thread_unlock_keys.setdefault(thread_id, set()).add(
-                                gkey.strip()
+                            recorded_cap = int(
+                                payload.get("new_max_rounds")
+                                or (MAX_VERIFICATION_ROUNDS + extra_total)
                             )
+                            self._thread_unlock_keys.setdefault(thread_id, {})[
+                                gkey.strip()
+                            ] = recorded_cap
                     elif ev_type == "hermes.worker_vault_baseline":
                         wid = payload.get("worker_id")
                         vhash = payload.get("vault_manifest_hash")
@@ -1891,21 +1895,12 @@ class WorkerOrchestrator:
         grant = max(1, extra_rounds)
         clean_key = (grant_key or "").strip() or None
         with self._lock:
-            existing_keys = self._thread_unlock_keys.setdefault(thread_id, set())
+            existing_keys = self._thread_unlock_keys.setdefault(thread_id, {})
             if clean_key is not None and clean_key in existing_keys:
-                passed_offset = max(
-                    0,
-                    self._thread_verification_rounds.get(thread_id, 0)
-                    - self._thread_failed_verification_rounds.get(thread_id, 0),
-                )
-                return passed_offset + MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds.get(
-                    thread_id, 0
-                )
+                return existing_keys[clean_key]
             self._thread_extra_rounds[thread_id] = (
                 self._thread_extra_rounds.get(thread_id, 0) + grant
             )
-            if clean_key is not None:
-                existing_keys.add(clean_key)
             self._thread_escalation_drafts.pop(thread_id, None)
             passed_offset = max(
                 0,
@@ -1913,6 +1908,8 @@ class WorkerOrchestrator:
                 - self._thread_failed_verification_rounds.get(thread_id, 0),
             )
             new_cap = passed_offset + MAX_VERIFICATION_ROUNDS + self._thread_extra_rounds[thread_id]
+            if clean_key is not None:
+                existing_keys[clean_key] = new_cap
         run_id = self._ensure_backing_run(thread_id)
         payload: dict[str, Any] = {
             "schema_version": VERIFICATION_EVENT_SCHEMA_VERSION,

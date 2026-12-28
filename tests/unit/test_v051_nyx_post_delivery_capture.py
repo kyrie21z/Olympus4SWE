@@ -753,3 +753,180 @@ def test_concurrent_multi_project_delivery_captures_zero_corruption(tmp_path: Pa
             status="active", project_slug=slug, include_global=False
         )
         assert len(active_proj_lessons) >= 5
+
+
+def test_distill_rollback_preserves_concurrent_deliveries_and_lessons(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 regression: failed distillation must not clobber concurrent deliveries or lessons."""
+    vault = NyxVault(tmp_path / "home")
+    vault.record_ruling_override(
+        escalation_id="esc-a",
+        project_slug="proj-a",
+        user_reason="Always run migration dry-run.",
+        preferred_rule="Run migration dry-run before apply.",
+    )
+    vault.record_ruling_override(
+        escalation_id="esc-b",
+        project_slug="proj-b",
+        user_reason="Second override triggers failure.",
+        preferred_rule="Enforce strict timeout.",
+    )
+
+    orig_upsert = vault.upsert_lesson
+    calls = {"count": 0}
+
+    def _inject_concurrent_delivery_then_fail(*args: Any, **kwargs: Any) -> Any:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return orig_upsert(*args, **kwargs)
+        # Simulate concurrent delivery + Argus red-to-green lesson on another project
+        # before the second override raises.
+        fail_r = _make_receipt(
+            project_slug="proj-concurrent",
+            run_id="run-conc",
+            receipt_id="vrcpt-conc-r1",
+            round_index=1,
+            verdict="fail",
+            findings=[
+                VerificationFinding(
+                    finding_id="vfind-conc-1",
+                    severity="blocking",
+                    title="Missing auth header check",
+                    description="Endpoint skipped Authorization header.",
+                    remediation_hint="Require Bearer token validation.",
+                )
+            ],
+        )
+        pass_r = _make_receipt(
+            project_slug="proj-concurrent",
+            run_id="run-conc",
+            receipt_id="vrcpt-conc-r2",
+            round_index=2,
+            verdict="pass",
+        )
+        monkeypatch.setattr(vault, "upsert_lesson", orig_upsert)
+        capture_verified_delivery(
+            vault,
+            receipt=pass_r,
+            goal_summary="Fix auth header check",
+            changed_files=["src/auth.py"],
+            prior_receipts=[fail_r, pass_r],
+            consume_pending_overrides=False,
+            date_str="2026-12-28",
+        )
+        raise OSError("simulated failure mid-distillation")
+
+    monkeypatch.setattr(vault, "upsert_lesson", _inject_concurrent_delivery_then_fail)
+    with pytest.raises(OSError, match="simulated failure mid-distillation"):
+        distill_pending_overrides(vault, date_str="2026-12-28")
+
+    # Concurrent project delivery and Argus red-to-green lesson must remain completely intact!
+    assert "vrcpt-conc-r2" in vault.read_project("proj-concurrent")
+    conc_lessons = vault.list_lessons(
+        status="active", project_slug="proj-concurrent", include_global=False
+    )
+    assert len(conc_lessons) == 1
+    assert conc_lessons[0].source == "argus_red_to_green"
+
+    # Failed override mutations were rolled back cleanly and overrides remain pending.
+    assert vault.list_lessons(status="active", project_slug="proj-a", include_global=False) == []
+    assert "Run migration dry-run before apply." not in vault.read_project("proj-a")
+    assert len(vault.list_ruling_overrides(status="pending")) == 2
+    assert verify_vault(vault).passed is True
+
+
+def test_ledger_not_poisoned_on_project_write_failure_and_handoff_converges_on_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 regression: failed project write does not poison ledger; replay repairs stale handoff."""
+    vault = NyxVault(tmp_path / "home")
+
+    # Path A: project write raises OSError -> ledger must NOT record dedup_key; retry succeeds.
+    r_fail_once = _make_receipt(
+        project_slug="retry-app",
+        run_id="run-r1",
+        receipt_id="vrcpt-r1",
+        verdict="pass",
+    )
+    orig_write = vault.context_store._write_file_unlocked
+    failed_once = {"done": False}
+
+    def _flaky_project_write(path: Path, *args: Any, **kwargs: Any) -> Path:
+        if path == vault.project_path("retry-app") and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("transient project write error")
+        return orig_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(vault.context_store, "_write_file_unlocked", _flaky_project_write)
+    with pytest.raises(OSError, match="transient project write error"):
+        capture_verified_delivery(
+            vault,
+            receipt=r_fail_once,
+            goal_summary="First delivery after transient write error",
+            date_str="2026-12-28",
+        )
+
+    # Retry succeeds and writes projects/retry-app.md + handoff.md cleanly.
+    res1 = capture_verified_delivery(
+        vault,
+        receipt=r_fail_once,
+        goal_summary="First delivery after transient write error",
+        date_str="2026-12-28",
+    )
+    assert res1.project_updated is True
+    assert res1.deduplicated is False
+    assert "vrcpt-r1" in vault.read_project("retry-app")
+    assert "vrcpt-r1" in vault.read_handoff()
+
+    # Path B: run-r2 succeeds on projects/retry-app.md, then fails transiently on handoff.md.
+    r2 = _make_receipt(
+        project_slug="retry-app",
+        run_id="run-r2",
+        receipt_id="vrcpt-r2",
+        verdict="pass",
+    )
+    handoff_failed = {"done": False}
+
+    def _flaky_handoff_write(path: Path, *args: Any, **kwargs: Any) -> Path:
+        if path == vault.handoff_path and not handoff_failed["done"]:
+            handoff_failed["done"] = True
+            raise OSError("transient handoff write error")
+        return orig_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(vault.context_store, "_write_file_unlocked", _flaky_handoff_write)
+    with pytest.raises(OSError, match="transient handoff write error"):
+        capture_verified_delivery(
+            vault,
+            receipt=r2,
+            goal_summary="Second delivery with transient handoff failure",
+            date_str="2026-12-28",
+        )
+    assert "vrcpt-r2" in vault.read_project("retry-app")
+    assert "vrcpt-r1" in vault.read_handoff()
+
+    # Replaying latest delivery (run-r2, vrcpt-r2) converges handoff.md to vrcpt-r2!
+    replay_r2 = capture_verified_delivery(
+        vault,
+        receipt=r2,
+        goal_summary="Second delivery with transient handoff failure",
+        date_str="2026-12-28",
+    )
+    assert replay_r2.deduplicated is True
+    assert replay_r2.project_updated is False
+    assert replay_r2.handoff_updated is True
+    assert "vrcpt-r2" in vault.read_handoff()
+
+    # Replaying older delivery (run-r1, vrcpt-r1) must NOT overwrite vrcpt-r2 in handoff.md!
+    replay_r1 = capture_verified_delivery(
+        vault,
+        receipt=r_fail_once,
+        goal_summary="First delivery after transient write error",
+        date_str="2026-12-28",
+    )
+    assert replay_r1.deduplicated is True
+    assert replay_r1.handoff_updated is False
+    assert "vrcpt-r2" in vault.read_handoff()
+    assert verify_vault(vault).passed is True

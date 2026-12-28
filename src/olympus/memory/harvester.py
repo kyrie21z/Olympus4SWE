@@ -529,6 +529,39 @@ def _set_h2_section_body(text: str, heading: str, body_lines: list[str]) -> str:
     return "\n".join(merged_lines).rstrip() + "\n"
 
 
+def _remove_h2_bullets_matching(text: str, heading: str, markers: set[str]) -> str | None:
+    """Remove bullets containing any marker from ``## <heading>``; drops section if emptied."""
+    if not markers or not text.strip():
+        return None
+    existing = _extract_h2_bullets(text, heading)
+    if not existing:
+        return None
+    remaining = [item for item in existing if not any(marker in item for marker in markers)]
+    if len(remaining) == len(existing):
+        return None
+    if remaining:
+        return _set_h2_section_body(text, heading, remaining)
+    lines = text.splitlines()
+    bounds = _find_h2_section_bounds(lines, heading)
+    if bounds is None:
+        return None
+    start_idx, end_idx = bounds
+    before = lines[:start_idx]
+    after = lines[end_idx:]
+    while before and not before[-1].strip():
+        before.pop()
+    while after and not after[0].strip():
+        after.pop(0)
+    merged: list[str] = []
+    if before:
+        merged.extend(before)
+    if before and after:
+        merged.append("")
+    if after:
+        merged.extend(after)
+    return ("\n".join(merged).rstrip() + "\n") if merged else ""
+
+
 def _render_minimal_project_seed(
     vault: NyxVault,
     slug: str,
@@ -860,18 +893,29 @@ def capture_verified_delivery(
 
     summary_backfilled = False
     deduplicated = False
+    is_older_replay = False
+    pending_ledger: list[str] | None = None
+    pending_backfilled = False
 
     def _transform_project(existing: str) -> str | None:
-        nonlocal summary_backfilled, deduplicated
+        nonlocal deduplicated, is_older_replay, pending_ledger, pending_backfilled
         ledger = _load_delivery_ledger(vault, slug)
         existing_bullets = _extract_h2_bullets(existing, "Recent Verified Deliveries")
         already_in_doc = any(
             run_token in item and receipt.receipt_id in item for item in existing_bullets
         )
-        if dedup_key in ledger or already_in_doc:
+        in_ledger = dedup_key in ledger
+        if in_ledger or already_in_doc:
             deduplicated = True
+            if in_ledger:
+                is_older_replay = bool(ledger) and ledger[-1] != dedup_key
+            elif existing_bullets:
+                is_older_replay = not (
+                    run_token in existing_bullets[0] and receipt.receipt_id in existing_bullets[0]
+                )
             return None
 
+        local_backfilled = False
         if not existing.strip():
             doc = _render_minimal_project_seed(
                 vault,
@@ -881,7 +925,7 @@ def capture_verified_delivery(
                 summary=clean_goal,
             )
             if clean_goal:
-                summary_backfilled = True
+                local_backfilled = True
         else:
             doc = existing
             lines = doc.splitlines()
@@ -891,7 +935,7 @@ def capture_verified_delivery(
                 body_text = "\n".join(lines[s_start + 1 : s_end]).strip()
                 if body_text.lower() == _SUMMARY_PLACEHOLDER_LOWER:
                     doc = _set_h2_section_body(doc, "Summary", [clean_goal])
-                    summary_backfilled = True
+                    local_backfilled = True
 
         merged_entries = [delivery_bullet, *existing_bullets][:MAX_RECENT_VERIFIED_DELIVERIES]
         updated_doc = _fit_section_budget(
@@ -900,11 +944,23 @@ def capture_verified_delivery(
             entries=merged_entries,
             max_chars=vault.context_store.project_max_chars,
         )
-        ledger.append(dedup_key)
-        _save_delivery_ledger(vault, slug, ledger)
+        if updated_doc == existing:
+            return None
+        pending_ledger = [*ledger, dedup_key]
+        pending_backfilled = local_backfilled
         return updated_doc
 
-    project_updated, _ = vault.update_project_atomic(slug, _transform_project)
+    def _commit_project_ledger() -> None:
+        nonlocal summary_backfilled
+        if pending_ledger is not None:
+            _save_delivery_ledger(vault, slug, pending_ledger)
+        summary_backfilled = pending_backfilled
+
+    project_updated, _ = vault.update_project_atomic(
+        slug,
+        _transform_project,
+        on_committed=_commit_project_ledger,
+    )
 
     handoff_bullet = (
         f"- **{slug}** (`{today}` | {verdict_badge}): {clean_goal} — "
@@ -916,7 +972,7 @@ def capture_verified_delivery(
         existing_bullets = _extract_h2_bullets(existing, "Latest Verified Project Deliveries")
         project_prefix = f"- **{slug}** ("
         has_project_entry = any(item.startswith(project_prefix) for item in existing_bullets)
-        if deduplicated and has_project_entry:
+        if is_older_replay and has_project_entry:
             return None
         if any(
             item.startswith(project_prefix)

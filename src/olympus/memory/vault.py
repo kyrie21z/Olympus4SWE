@@ -385,6 +385,7 @@ class NyxVault:
         context_label: str,
         max_chars: int,
         backup_prev: bool,
+        on_committed: Callable[[], None] | None = None,
     ) -> tuple[bool, Path]:
         """Atomically read-modify-write a context Markdown document under its single lock."""
         try:
@@ -401,6 +402,8 @@ class NyxVault:
                     max_chars=max_chars,
                     backup_prev=backup_prev,
                 )
+                if on_committed is not None:
+                    on_committed()
                 return True, path
         except GlobalContextError as exc:
             raise NyxMemoryError(str(exc)) from exc
@@ -410,6 +413,7 @@ class NyxVault:
         transform: Callable[[str], str | None],
         *,
         max_chars: int | None = None,
+        on_committed: Callable[[], None] | None = None,
     ) -> tuple[bool, Path]:
         limit = self.context_store.profile_max_chars if max_chars is None else max_chars
         return self._update_context_doc_atomic(
@@ -418,6 +422,7 @@ class NyxVault:
             context_label="profile.md",
             max_chars=limit,
             backup_prev=True,
+            on_committed=on_committed,
         )
 
     def update_handoff_atomic(
@@ -425,6 +430,7 @@ class NyxVault:
         transform: Callable[[str], str | None],
         *,
         max_chars: int | None = None,
+        on_committed: Callable[[], None] | None = None,
     ) -> tuple[bool, Path]:
         limit = self.context_store.handoff_max_chars if max_chars is None else max_chars
         return self._update_context_doc_atomic(
@@ -433,6 +439,7 @@ class NyxVault:
             context_label="handoff.md",
             max_chars=limit,
             backup_prev=True,
+            on_committed=on_committed,
         )
 
     def update_project_atomic(
@@ -441,6 +448,7 @@ class NyxVault:
         transform: Callable[[str], str | None],
         *,
         max_chars: int | None = None,
+        on_committed: Callable[[], None] | None = None,
     ) -> tuple[bool, Path]:
         path = self.project_path(slug)
         limit = self.context_store.project_max_chars if max_chars is None else max_chars
@@ -450,6 +458,7 @@ class NyxVault:
             context_label=f"projects/{slug}.md",
             max_chars=limit,
             backup_prev=False,
+            on_committed=on_committed,
         )
 
     def list_project_slugs(self) -> list[str]:
@@ -572,69 +581,72 @@ class NyxVault:
                     )
 
         path = self.lesson_path(resolved_id)
-        with self._document_lock(path):
-            self._assert_no_symlinks(path)
-            self.lessons_dir.mkdir(parents=True, exist_ok=True)
-            self._assert_no_symlinks(path)
+        with self._document_lock(self.lessons_index_path):
+            with self._document_lock(path):
+                self._assert_no_symlinks(path)
+                self.lessons_dir.mkdir(parents=True, exist_ok=True)
+                self._assert_no_symlinks(path)
 
-            existing_record: LessonRecord | None = None
-            existing_raw = ""
-            if path.exists():
-                if not path.is_file():
-                    raise NyxMemoryError(f"Lesson target {path} is not a regular file.")
-                existing_raw = path.read_text(encoding="utf-8")
-                existing_record = parse_lesson_markdown(existing_raw, expected_id=resolved_id)
+                existing_record: LessonRecord | None = None
+                existing_raw = ""
+                if path.exists():
+                    if not path.is_file():
+                        raise NyxMemoryError(f"Lesson target {path} is not a regular file.")
+                    existing_raw = path.read_text(encoding="utf-8")
+                    existing_record = parse_lesson_markdown(existing_raw, expected_id=resolved_id)
 
-            merged_refs = list(grounding_refs or [])
-            if existing_record is not None:
-                for ref in existing_record.grounding_refs:
-                    if ref not in merged_refs:
-                        merged_refs.append(ref)
+                merged_refs = list(grounding_refs or [])
+                if existing_record is not None:
+                    for ref in existing_record.grounding_refs:
+                        if ref not in merged_refs:
+                            merged_refs.append(ref)
 
-            try:
-                record = LessonRecord(
-                    lesson_id=resolved_id,
-                    title=title,
-                    status="active",
-                    scope=scope,
-                    project_slug=resolved_slug,
-                    trigger=trigger,
-                    rule=rule,
-                    tags=list(tags or (existing_record.tags if existing_record else [])),
-                    source=source,
-                    grounding_refs=merged_refs,
-                    created_at=existing_record.created_at if existing_record else today,
-                    updated_at=today,
-                    retired_at=None,
-                    retired_reason=None,
-                    superseded_by=None,
-                    body=(
-                        body.strip()
-                        if body
-                        else (existing_record.body if existing_record else "")
-                    ),
-                )
-            except Exception as exc:
-                raise NyxMemoryError(f"Invalid lesson fields: {exc}") from exc
+                try:
+                    record = LessonRecord(
+                        lesson_id=resolved_id,
+                        title=title,
+                        status="active",
+                        scope=scope,
+                        project_slug=resolved_slug,
+                        trigger=trigger,
+                        rule=rule,
+                        tags=list(tags or (existing_record.tags if existing_record else [])),
+                        source=source,
+                        grounding_refs=merged_refs,
+                        created_at=existing_record.created_at if existing_record else today,
+                        updated_at=today,
+                        retired_at=None,
+                        retired_reason=None,
+                        superseded_by=None,
+                        body=(
+                            body.strip()
+                            if body
+                            else (existing_record.body if existing_record else "")
+                        ),
+                    )
+                except Exception as exc:
+                    raise NyxMemoryError(f"Invalid lesson fields: {exc}") from exc
 
-            rendered = render_lesson_markdown(record)
-            assert_no_secrets(rendered, context_label=f"lessons/{resolved_id}.md")
-            if len(rendered) > self.lesson_max_chars:
-                raise NyxMemoryError(
-                    f"Lesson content length ({len(rendered)} chars) exceeds limit "
-                    f"({self.lesson_max_chars} chars) for {resolved_id}."
-                )
-            parse_lesson_markdown(rendered, expected_id=resolved_id)
+                rendered = render_lesson_markdown(record)
+                assert_no_secrets(rendered, context_label=f"lessons/{resolved_id}.md")
+                if len(rendered) > self.lesson_max_chars:
+                    raise NyxMemoryError(
+                        f"Lesson content length ({len(rendered)} chars) exceeds limit "
+                        f"({self.lesson_max_chars} chars) for {resolved_id}."
+                    )
+                parse_lesson_markdown(rendered, expected_id=resolved_id)
 
-            if existing_raw:
-                prev_path = path.with_name(f"{path.name}.prev")
-                if prev_path.is_symlink():
-                    raise NyxMemoryError(f"Backup file {prev_path} must not be a symbolic link.")
-                self._atomic_write_text(prev_path, existing_raw)
+                if existing_raw:
+                    prev_path = path.with_name(f"{path.name}.prev")
+                    if prev_path.is_symlink():
+                        raise NyxMemoryError(
+                            f"Backup file {prev_path} must not be a symbolic link."
+                        )
+                    self._atomic_write_text(prev_path, existing_raw)
 
-            self._atomic_write_text(path, rendered)
+                self._atomic_write_text(path, rendered)
 
-        self.refresh_lessons_index()
+            self._refresh_lessons_index_unlocked()
         return record, path
 
     def retire_lesson(
@@ -655,78 +667,80 @@ class NyxVault:
         today = date_str or today_iso_date()
         path = self.lesson_path(resolved_id)
 
-        with self._document_lock(path):
-            self._assert_no_symlinks(path)
-            if not path.exists():
-                raise NyxMemoryError(f"Lesson {resolved_id!r} not found.")
-            if not path.is_file():
-                raise NyxMemoryError(f"Lesson target {path} is not a regular file.")
-            existing_raw = path.read_text(encoding="utf-8")
-            existing = parse_lesson_markdown(existing_raw, expected_id=resolved_id)
+        with self._document_lock(self.lessons_index_path):
+            with self._document_lock(path):
+                self._assert_no_symlinks(path)
+                if not path.exists():
+                    raise NyxMemoryError(f"Lesson {resolved_id!r} not found.")
+                if not path.is_file():
+                    raise NyxMemoryError(f"Lesson target {path} is not a regular file.")
+                existing_raw = path.read_text(encoding="utf-8")
+                existing = parse_lesson_markdown(existing_raw, expected_id=resolved_id)
 
-            try:
-                retired = existing.model_copy(
-                    update={
-                        "status": "retired",
-                        "updated_at": today,
-                        "retired_at": today,
-                        "retired_reason": cleaned_reason,
-                        "superseded_by": (
-                            validate_lesson_id(superseded_by)
-                            if superseded_by and superseded_by.strip()
-                            else None
-                        ),
-                    }
-                )
-                # Re-validate cross-field constraints (e.g. superseded_by != lesson_id).
-                retired = LessonRecord.model_validate(retired.model_dump())
-            except Exception as exc:
-                raise NyxMemoryError(f"Cannot retire lesson {resolved_id!r}: {exc}") from exc
+                try:
+                    retired = existing.model_copy(
+                        update={
+                            "status": "retired",
+                            "updated_at": today,
+                            "retired_at": today,
+                            "retired_reason": cleaned_reason,
+                            "superseded_by": (
+                                validate_lesson_id(superseded_by)
+                                if superseded_by and superseded_by.strip()
+                                else None
+                            ),
+                        }
+                    )
+                    # Re-validate cross-field constraints (e.g. superseded_by != lesson_id).
+                    retired = LessonRecord.model_validate(retired.model_dump())
+                except Exception as exc:
+                    raise NyxMemoryError(f"Cannot retire lesson {resolved_id!r}: {exc}") from exc
 
-            rendered = render_lesson_markdown(retired)
-            parse_lesson_markdown(rendered, expected_id=resolved_id)
-            prev_path = path.with_name(f"{path.name}.prev")
-            if prev_path.is_symlink():
-                raise NyxMemoryError(f"Backup file {prev_path} must not be a symbolic link.")
-            self._atomic_write_text(prev_path, existing_raw)
-            self._atomic_write_text(path, rendered)
+                rendered = render_lesson_markdown(retired)
+                parse_lesson_markdown(rendered, expected_id=resolved_id)
+                prev_path = path.with_name(f"{path.name}.prev")
+                if prev_path.is_symlink():
+                    raise NyxMemoryError(f"Backup file {prev_path} must not be a symbolic link.")
+                self._atomic_write_text(prev_path, existing_raw)
+                self._atomic_write_text(path, rendered)
 
-        self.refresh_lessons_index()
+            self._refresh_lessons_index_unlocked()
         return retired, path
+
+    def _refresh_lessons_index_unlocked(self) -> Path:
+        self._assert_no_symlinks(self.lessons_index_path)
+        self.lessons_dir.mkdir(parents=True, exist_ok=True)
+        all_lessons = self.list_lessons(status=None)
+        active = [item for item in all_lessons if item.status == "active"]
+        retired = [item for item in all_lessons if item.status == "retired"]
+
+        lines = [
+            "# Nyx Lessons Index",
+            "",
+            f"- Active: {len(active)} | Retired: {len(retired)} "
+            f"(retired lessons are retained for audit, never deleted)",
+            "",
+            "## Active Lessons",
+            "",
+        ]
+        if not active:
+            lines.append("(none recorded yet)")
+        else:
+            for item in active:
+                scope_tag = f"project:{item.project_slug}" if item.project_slug else "global"
+                tag_str = f" [{', '.join(item.tags)}]" if item.tags else ""
+                lines.append(
+                    f"- [`{item.lesson_id}`]({item.lesson_id}.md) "
+                    f"({scope_tag}){tag_str} **{item.title}** — When: {item.trigger}"
+                )
+        lines.append("")
+        self._atomic_write_text(self.lessons_index_path, "\n".join(lines))
+        return self.lessons_index_path
 
     def refresh_lessons_index(self) -> Path:
         """Deterministically regenerate lessons/INDEX.md from on-disk lesson cards."""
         with self._document_lock(self.lessons_index_path):
-            self._assert_no_symlinks(self.lessons_index_path)
-            self.lessons_dir.mkdir(parents=True, exist_ok=True)
-            all_lessons = self.list_lessons(status=None)
-            active = [item for item in all_lessons if item.status == "active"]
-            retired = [item for item in all_lessons if item.status == "retired"]
-
-            lines = [
-                "# Nyx Lessons Index",
-                "",
-                f"- Active: {len(active)} | Retired: {len(retired)} "
-                f"(retired lessons are retained for audit, never deleted)",
-                "",
-                "## Active Lessons",
-                "",
-            ]
-            if not active:
-                lines.append("(none recorded yet)")
-            else:
-                for item in active:
-                    scope_tag = (
-                        f"project:{item.project_slug}" if item.project_slug else "global"
-                    )
-                    tag_str = f" [{', '.join(item.tags)}]" if item.tags else ""
-                    lines.append(
-                        f"- [`{item.lesson_id}`]({item.lesson_id}.md) "
-                        f"({scope_tag}){tag_str} **{item.title}** — When: {item.trigger}"
-                    )
-            lines.append("")
-            self._atomic_write_text(self.lessons_index_path, "\n".join(lines))
-            return self.lessons_index_path
+            return self._refresh_lessons_index_unlocked()
 
     def profile_over_recommended_budget(self) -> bool:
         """Return True when profile.md exceeds the recommended hot-path budget (2,000 chars)."""

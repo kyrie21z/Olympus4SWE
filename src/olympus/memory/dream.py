@@ -29,6 +29,7 @@ from olympus.memory.harvester import (
     _clean_single_line,
     _extract_h2_bullets,
     _fit_section_budget,
+    _remove_h2_bullets_matching,
     _render_minimal_project_seed,
     harvest_dream_signals,
     load_dream_state,
@@ -766,6 +767,64 @@ class NyxDreamer:
 _MAX_RULING_PREFERENCE_BULLETS = 20
 
 
+def _capture_lesson_backup(
+    vault: NyxVault,
+    lesson_id: str,
+    backups: dict[str, tuple[bytes | None, bytes | None]],
+) -> None:
+    if lesson_id in backups:
+        return
+    path = vault.lesson_path(lesson_id)
+    prev_path = path.with_name(f"{path.name}.prev")
+    raw = path.read_bytes() if path.is_file() else None
+    prev_raw = prev_path.read_bytes() if prev_path.is_file() else None
+    backups[lesson_id] = (raw, prev_raw)
+
+
+def _rollback_distill_mutations(
+    vault: NyxVault,
+    *,
+    lesson_backups: dict[str, tuple[bytes | None, bytes | None]],
+    inserted_project_markers: dict[str, set[str]],
+    inserted_profile_markers: set[str],
+) -> None:
+    """Roll back only files touched by this distillation run without affecting concurrent writes."""
+    if lesson_backups:
+        with vault._document_lock(vault.lessons_index_path):
+            for lesson_id, (orig_bytes, orig_prev_bytes) in lesson_backups.items():
+                path = vault.lesson_path(lesson_id)
+                prev_path = path.with_name(f"{path.name}.prev")
+                with vault._document_lock(path):
+                    if orig_bytes is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        vault._atomic_write_text(path, orig_bytes.decode("utf-8"))
+                    if orig_prev_bytes is None:
+                        prev_path.unlink(missing_ok=True)
+                    else:
+                        vault._atomic_write_text(prev_path, orig_prev_bytes.decode("utf-8"))
+            if vault.lessons_dir.exists():
+                vault._refresh_lessons_index_unlocked()
+
+    for slug, markers in inserted_project_markers.items():
+        if not markers:
+            continue
+
+        def _strip_project_bullets(existing: str, *, _markers: set[str] = markers) -> str | None:
+            return _remove_h2_bullets_matching(existing, "Ruling Preferences", _markers)
+
+        vault.update_project_atomic(slug, _strip_project_bullets)
+
+    if inserted_profile_markers:
+
+        def _strip_profile_bullets(
+            existing: str, *, _markers: set[str] = inserted_profile_markers
+        ) -> str | None:
+            return _remove_h2_bullets_matching(existing, "Ruling Preferences", _markers)
+
+        vault.update_profile_atomic(_strip_profile_bullets)
+
+
 def distill_pending_overrides(
     vault: NyxVault,
     *,
@@ -778,7 +837,8 @@ def distill_pending_overrides(
     Idempotent, re-entrant, and mutex-serialized on the same lock as ``NyxDreamer.run()``.
     Distills each pending user ruling override into scoped Nyx rules (lessons + project
     context or budget-guarded ``profile.md``) with ``override_id`` / ``escalation_id``
-    traceability, verifies the vault snapshot, and atomically marks rows ``processed``.
+    traceability, performs targeted rollback on error without touching concurrent writers,
+    and atomically marks consumed rows ``processed``.
     """
     vault._assert_no_symlinks(vault.overrides_path)
     if not vault.overrides_path.exists():
@@ -792,7 +852,6 @@ def distill_pending_overrides(
 
         dream_id = f"dream-ovr-{uuid4().hex[:10]}"
         today = date_str or today_iso_date()
-        snapshot = capture_vault_snapshot(vault)
 
         active_lessons = {item.lesson_id: item for item in vault.list_lessons(status="active")}
         all_lessons = vault.list_lessons(status=None)
@@ -803,6 +862,10 @@ def distill_pending_overrides(
         retired_ids: list[str] = []
         updated_projects: list[str] = []
         profile_updated = False
+
+        lesson_backups: dict[str, tuple[bytes | None, bytes | None]] = {}
+        inserted_project_markers: dict[str, set[str]] = {}
+        inserted_profile_markers: set[str] = set()
 
         try:
             for ovr in pending:
@@ -836,6 +899,7 @@ def distill_pending_overrides(
                                 f"override-{ovr.override_id}-{old_id[-8:]}",
                                 date_str=today,
                             )
+                            _capture_lesson_backup(vault, superseded_id, lesson_backups)
                             rec, _ = vault.upsert_lesson(
                                 lesson_id=superseded_id,
                                 title=new_title,
@@ -855,6 +919,7 @@ def distill_pending_overrides(
                             upserted_ids.append(rec.lesson_id)
                             all_lessons.append(rec)
 
+                        _capture_lesson_backup(vault, old_id, lesson_backups)
                         retired_rec, _ = vault.retire_lesson(
                             old_id,
                             reason=(
@@ -883,6 +948,7 @@ def distill_pending_overrides(
                             ovr.original_ruling or ovr.user_reason,
                             max_chars=160,
                         )
+                        _capture_lesson_backup(vault, lesson_id, lesson_backups)
                         rec, _ = vault.upsert_lesson(
                             lesson_id=lesson_id,
                             title=f"User ruling preference ({ovr.override_id})"[:140],
@@ -935,8 +1001,10 @@ def distill_pending_overrides(
                         )
 
                     changed, _ = vault.update_project_atomic(slug, _transform_project)
-                    if changed and slug not in updated_projects:
-                        updated_projects.append(slug)
+                    if changed:
+                        inserted_project_markers.setdefault(slug, set()).add(override_ref)
+                        if slug not in updated_projects:
+                            updated_projects.append(slug)
                 else:
 
                     def _transform_profile(
@@ -965,27 +1033,29 @@ def distill_pending_overrides(
                         max_chars=PROFILE_RECOMMENDED_MAX_CHARS,
                     )
                     if changed:
+                        inserted_profile_markers.add(override_ref)
                         profile_updated = True
 
                 processed_ids.append(ovr.override_id)
 
-            if vault.lessons_dir.exists() and (upserted_ids or retired_ids):
-                vault.refresh_lessons_index()
-
-            verification = verify_vault(
-                vault,
-                baseline_lesson_ids=snapshot.lesson_ids,
-                strict_profile_budget=profile_updated,
-            )
-            if not verification.passed:
-                reason = "; ".join(
-                    f"{err.code}: {err.message}" for err in verification.errors[:5]
-                )
-                raise NyxMemoryError(
-                    f"Deterministic override distillation verification failed: {reason}"
-                )
+            # Verify every lesson touched by this distillation run (strictly scoped, never
+            # clobbering concurrent projects or lessons).
+            for touched_lid in dict.fromkeys([*upserted_ids, *retired_ids]):
+                parsed = vault.get_lesson(touched_lid)
+                if parsed is None:
+                    raise NyxMemoryError(f"Distilled lesson {touched_lid!r} missing after write.")
+                if parsed.superseded_by and vault.get_lesson(parsed.superseded_by) is None:
+                    raise NyxMemoryError(
+                        f"Retired lesson {touched_lid!r} points to missing superseded_by "
+                        f"{parsed.superseded_by!r}."
+                    )
         except Exception:
-            restore_vault_snapshot(vault, snapshot)
+            _rollback_distill_mutations(
+                vault,
+                lesson_backups=lesson_backups,
+                inserted_project_markers=inserted_project_markers,
+                inserted_profile_markers=inserted_profile_markers,
+            )
             if vault.index_db_path.is_file():
                 (index or NyxIndex(vault)).rebuild()
             raise

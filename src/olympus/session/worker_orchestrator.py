@@ -2710,19 +2710,28 @@ class WorkerOrchestrator:
     ) -> tuple[Path, Path | None]:
         """Resolve a containment-checked workspace (and optional host_root) for benchmark_guard."""
         if not worker_id:
+            with self._lock:
+                for live in self._active.values():
+                    if (
+                        not live.read_only
+                        and live.sandbox is not None
+                        and live.sandbox.workspace_path.resolve() == self.workspace_root
+                    ):
+                        raise WorkerGuardrailError(
+                            f"Cannot run benchmark_guard on workspace_root while mutable "
+                            f"shared worker '{live.worker_id}' is active; "
+                            "wait for completion first."
+                        )
             return self.workspace_root, None
         cleaned_wid = worker_id.strip()
         worktree_path: Path | None = None
         with self._lock:
-            live = self._active.get(cleaned_wid)
-            if live is not None:
-                if live.thread_id != thread_id:
-                    raise WorkerGuardrailError(
-                        f"Worker '{cleaned_wid}' does not belong to thread '{thread_id}'."
-                    )
-                if live.sandbox is not None:
-                    worktree_path = live.sandbox.workspace_path.resolve()
-            elif cleaned_wid in self._retained:
+            if cleaned_wid in self._active:
+                raise WorkerGuardrailError(
+                    f"Worker '{cleaned_wid}' is still running; wait for completion before "
+                    "running benchmark_guard."
+                )
+            if cleaned_wid in self._retained:
                 handle, _baseline = self._retained[cleaned_wid]
                 worktree_path = handle.workspace_path.resolve()
         record = self.store.get_hermes_worker(cleaned_wid)
@@ -2784,39 +2793,40 @@ class WorkerOrchestrator:
         if not cleaned_paths:
             raise ValueError("frozen_paths must be a non-empty list of repo-relative paths.")
         clamped_timeout = max(1, min(int(timeout_s), 600))
-        target_ws, host_root = self._resolve_benchmark_guard_workspace(
-            thread_id, worker_id=worker_id
-        )
-        run_id = self._ensure_backing_run(thread_id)
-        session = BenchmarkGuardSession(
-            require_fs_isolation=require_fs_isolation,
-            timeout_s=clamped_timeout,
-        )
-        try:
-            receipt = session.freeze_baseline(
-                target_ws,
-                frozen_paths=cleaned_paths,
-                command=command,
-                direction=direction,
-                metric_regex=metric_regex,
-                host_root=host_root,
-                equivalence_cmd=equivalence_cmd,
+        with self._promotion_lock:
+            target_ws, host_root = self._resolve_benchmark_guard_workspace(
+                thread_id, worker_id=worker_id
             )
-        except (BenchmarkGuardError, ValueError, OSError) as exc:
-            raise WorkerGuardrailError(f"benchmark_guard_freeze failed: {exc}") from exc
+            run_id = self._ensure_backing_run(thread_id)
+            session = BenchmarkGuardSession(
+                require_fs_isolation=require_fs_isolation,
+                timeout_s=clamped_timeout,
+            )
+            try:
+                receipt = session.freeze_baseline(
+                    target_ws,
+                    frozen_paths=cleaned_paths,
+                    command=command,
+                    direction=direction,
+                    metric_regex=metric_regex,
+                    host_root=host_root,
+                    equivalence_cmd=equivalence_cmd,
+                )
+            except (BenchmarkGuardError, ValueError, OSError) as exc:
+                raise WorkerGuardrailError(f"benchmark_guard_freeze failed: {exc}") from exc
 
-        guard_id = new_id("bguard")
-        entry = _ThreadBenchmarkGuard(
-            guard_id=guard_id,
-            thread_id=thread_id,
-            workspace=target_ws,
-            direction=direction,
-            session=session,
-            worker_id=worker_id.strip() if worker_id and worker_id.strip() else None,
-        )
-        with self._lock:
-            self._benchmark_guards[guard_id] = entry
-            self._thread_latest_guard_id[thread_id] = guard_id
+            guard_id = new_id("bguard")
+            entry = _ThreadBenchmarkGuard(
+                guard_id=guard_id,
+                thread_id=thread_id,
+                workspace=target_ws,
+                direction=direction,
+                session=session,
+                worker_id=worker_id.strip() if worker_id and worker_id.strip() else None,
+            )
+            with self._lock:
+                self._benchmark_guards[guard_id] = entry
+                self._thread_latest_guard_id[thread_id] = guard_id
 
         payload: dict[str, Any] = {
             "ok": True,
@@ -2868,14 +2878,36 @@ class WorkerOrchestrator:
             raise WorkerGuardrailError(
                 f"Benchmark guard '{entry.guard_id}' does not belong to thread '{thread_id}'."
             )
-        run_id = self._ensure_backing_run(thread_id)
-        try:
-            receipt = entry.session.evaluate_and_decide(
-                equivalence_cmd=equivalence_cmd,
-                hypothesis=hypothesis,
-            )
-        except (BenchmarkGuardError, ValueError, OSError) as exc:
-            raise WorkerGuardrailError(f"benchmark_guard_evaluate failed: {exc}") from exc
+        with self._promotion_lock:
+            if not entry.workspace.is_dir():
+                raise WorkerGuardrailError(
+                    f"Benchmark guard workspace '{entry.workspace}' no longer exists "
+                    "(it may have been cleaned up after worker promotion)."
+                )
+            with self._lock:
+                if entry.worker_id and entry.worker_id in self._active:
+                    raise WorkerGuardrailError(
+                        f"Worker '{entry.worker_id}' is still running; wait for completion "
+                        "before calling benchmark_guard_evaluate."
+                    )
+                for live in self._active.values():
+                    if (
+                        not live.read_only
+                        and live.sandbox is not None
+                        and live.sandbox.workspace_path.resolve() == entry.workspace
+                    ):
+                        raise WorkerGuardrailError(
+                            f"Cannot evaluate benchmark_guard while mutable worker "
+                            f"'{live.worker_id}' is active in '{entry.workspace}'."
+                        )
+            run_id = self._ensure_backing_run(thread_id)
+            try:
+                receipt = entry.session.evaluate_and_decide(
+                    equivalence_cmd=equivalence_cmd,
+                    hypothesis=hypothesis,
+                )
+            except (BenchmarkGuardError, ValueError, OSError) as exc:
+                raise WorkerGuardrailError(f"benchmark_guard_evaluate failed: {exc}") from exc
 
         speedup_pct = self._compute_speedup_pct(
             entry.direction,

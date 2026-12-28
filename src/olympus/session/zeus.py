@@ -134,6 +134,7 @@ from olympus.session.hermes import (
     resolve_hermes_context_snippets,
     resolve_hermes_memory_lessons,
     resolve_hermes_nyx_skills_dir,
+    run_driver_turn_with_quota_history_guard,
     summarize_escalation_with_hermes,
     wrap_driver_with_optional_quota_fallback,
 )
@@ -764,6 +765,8 @@ def build_default_project_hermes_bridge(
                 "cancel_worker",
                 "run_local_fast_checks",
                 "run_independent_verification",
+                "benchmark_guard_freeze",
+                "benchmark_guard_evaluate",
             }
         ]
         ground_truth: dict[str, Any] = {
@@ -5603,10 +5606,13 @@ class ZeusService:
                 )
 
                 try:
-                    if _driver_accepts_on_handle(driver):
-                        turn_outcome = driver.run_turn(request, on_handle=_publish_handle)
-                    else:
-                        turn_outcome = driver.run_turn(request)
+                    turn_outcome = run_driver_turn_with_quota_history_guard(
+                        driver,
+                        request,
+                        has_native_session=has_native_session,
+                        full_history_prompt=full_history_prompt,
+                        on_handle=_publish_handle,
+                    )
                 except Exception as exc:  # noqa: BLE001 - surface driver failure cleanly
                     if cancel_event is not None and cancel_event.is_set():
                         if session_dir is not None:
@@ -5681,6 +5687,7 @@ class ZeusService:
                             has_native_session
                             and not rebuilt_after_resume_failure
                             and session_dir is not None
+                            and "quota_fallback" not in turn_outcome.receipt
                             and not is_permanent_provider_failure(turn_outcome.stop_reason)
                         ):
                             shutil.rmtree(session_dir, ignore_errors=True)
@@ -5710,7 +5717,10 @@ class ZeusService:
                         total_output_tokens=total_out,
                     )
 
-                if (
+                if "quota_fallback" in turn_outcome.receipt:
+                    if session_dir is not None:
+                        shutil.rmtree(session_dir, ignore_errors=True)
+                elif (
                     session_key is not None
                     and turn_outcome.completed
                     and turn_outcome.native_session_persisted
@@ -6259,11 +6269,6 @@ class ZeusService:
                     if str(run_entry.get("reconcile_reason") or "").strip()
                     == _COLD_RECONCILE_REASON
                 }
-                delegation_reconcile_reason: str | None = None
-                with contextlib.suppress(Exception):
-                    delegation_reconcile_reason = self.store.get_delegation_reconcile_reason(
-                        delegation.delegation_id
-                    )
                 tracked_keys = {(esc.run_id, esc.artifact_hash) for esc in existing_tracked}
                 max_tracked_round = max(
                     (esc.round_index for esc in existing_tracked),
@@ -6274,12 +6279,6 @@ class ZeusService:
                         continue
                     snap = extract_run_pause_snapshot_readonly(db_path, run_id)
                     if snap is None:
-                        continue
-                    if (
-                        delegation.status == "paused"
-                        and delegation_reconcile_reason == _COLD_RECONCILE_REASON
-                        and str(snap.get("pause_kind") or "clarify") == "clarify"
-                    ):
                         continue
                     key = (run_id, str(snap.get("artifact_hash") or ""))
                     if key not in tracked_keys:

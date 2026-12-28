@@ -520,23 +520,13 @@ class ZeusWebBridge:
                 "awaiting_human",
                 "paused",
             }
-            candidates = []
-            for d in all_delegations:
-                if d.status not in active_statuses:
-                    continue
-                if not (d.dispatched_run_ids or d.target_hermes_thread_id):
-                    continue
-                if d.delegation_id in resolving_ids:
-                    continue
-                if d.status == "paused":
-                    reconcile_reason = None
-                    with contextlib.suppress(Exception):
-                        reconcile_reason = ro_store.get_delegation_reconcile_reason(
-                            d.delegation_id
-                        )
-                    if reconcile_reason == "service_restarted_without_live_executor":
-                        continue
-                candidates.append(d)
+            candidates = [
+                d
+                for d in all_delegations
+                if d.status in active_statuses
+                and (d.dispatched_run_ids or d.target_hermes_thread_id)
+                and d.delegation_id not in resolving_ids
+            ]
             if not candidates:
                 return 0
 

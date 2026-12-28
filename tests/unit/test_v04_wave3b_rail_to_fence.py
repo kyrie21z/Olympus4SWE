@@ -393,6 +393,25 @@ def test_hermes_mcp_benchmark_guard_freeze_keep_revert_and_tamper_rejected(
         "tamper_rejected",
     ]
     assert extract_benchmark_guard_telemetry("read_file", "{}") is None
+    # P2-1: trailing stall-guard note must not break structured telemetry extraction
+    stall_annotated = (
+        '{"guard_id":"bguard-1","decision":"keep","speedup_pct":25.0}\n\n'
+        "[STALL GUARD PIVOT]\nExplore a distinct lever."
+    )
+    parsed_with_note = extract_benchmark_guard_telemetry(
+        "benchmark_guard_evaluate", stall_annotated
+    )
+    assert parsed_with_note == {
+        "guard_id": "bguard-1",
+        "decision": "keep",
+        "speedup_pct": 25.0,
+    }
+    # P1-3: benchmark_guard_* registers orch-* in dispatched_runs & avoids unverified_claim_blocked
+    assert any(
+        r.run_id == orch_run_id and r.workflow_name == "hermes_orchestrator"
+        for r in turn.dispatched_runs
+    )
+    assert turn.stop_reason == "completed"
 
 
 def test_pstack_hillclimb_skill_matches_mcp_tool_names_and_loads_safely(
@@ -438,6 +457,7 @@ def test_rail_to_fence_default_routing_opt_in_legacy_and_spec_deliberate(
     assert perf_route["task_kind"] == "optimization"
     assert "pstack/hillclimb" in perf_route["recommended_skills"]
     assert "benchmark_guard_freeze" in perf_route["recommended_primitives"]
+    assert "promote_worker_changes" in perf_route["recommended_primitives"]
     assert "benchmark_guard_evaluate" in perf_route["recommended_primitives"]
 
     explicit_route = classify_rail_to_fence_route("请显式跑 pstack_hillclimb 工作流")
@@ -904,3 +924,268 @@ def test_optional_quota_fallback_driver_transparent_in_hermes_and_zeus(
         assert fallback_requests[-1].thinking_level == "high"
     finally:
         unregister_external_driver("mock_fb_drv")
+
+
+def test_quota_fallback_preserves_full_history_and_isolates_persistent_session_meta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: Turn-2 quota fallback passes full history & cleans primary session_dir."""
+    monkeypatch.delenv("OLYMPUS_FALLBACK_DRIVER", raising=False)
+    monkeypatch.delenv("OLYMPUS_FALLBACK_MODEL", raising=False)
+    repo = _init_bench_repo(tmp_path / "repo")
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "state" / "olympus.db")
+
+    primary_calls: list[DriverTurnRequest] = []
+    fallback_calls: list[DriverTurnRequest] = []
+
+    def _primary_handler(req: DriverTurnRequest) -> TurnOutcome:
+        primary_calls.append(req)
+        if len(primary_calls) == 2:
+            return TurnOutcome(
+                completed=False,
+                stop_reason="quota_exceeded: 429 primary exhausted",
+                final_content="",
+                steps_taken=1,
+                total_input_tokens=5,
+                total_output_tokens=0,
+                driver_name="pi",
+            )
+        if req.session_dir is not None:
+            req.session_dir.mkdir(parents=True, exist_ok=True)
+            (req.session_dir / "primary.jsonl").write_text("ok\n", encoding="utf-8")
+        return TurnOutcome(
+            completed=True,
+            stop_reason="completed",
+            final_content=f"Primary reply #{len(primary_calls)}",
+            steps_taken=1,
+            total_input_tokens=10,
+            total_output_tokens=10,
+            driver_name="pi",
+            session_id=f"primary-sess-{len(primary_calls)}",
+            native_session_persisted=True,
+        )
+
+    def _fallback_handler(req: DriverTurnRequest) -> TurnOutcome:
+        fallback_calls.append(req)
+        return TurnOutcome(
+            completed=True,
+            stop_reason="completed",
+            final_content="Fallback reply on Turn 2",
+            steps_taken=1,
+            total_input_tokens=15,
+            total_output_tokens=10,
+            driver_name="mock_hist_fb",
+            session_id="fallback-sess-2",
+            native_session_persisted=True,
+        )
+
+    register_external_driver(
+        "mock_hist_fb",
+        lambda _ctx: _FakeMcpDriver(_fallback_handler, name="mock_hist_fb"),
+        is_available=lambda: True,
+    )
+    try:
+        primary_drv = _FakeMcpDriver(_primary_handler, name="pi")
+        provider = DriverLLMProvider(
+            target=DriverTarget(driver="pi", model="primary-model", thinking_level="high"),
+            workspace_root=repo,
+            driver=primary_drv,
+        )
+        hermes = HermesService(
+            store=store,
+            provider=provider,
+            config=HermesConfig(
+                workspace_root=repo,
+                state_dir=tmp_path / "state",
+                olympus_home=olympus_home,
+                native_session_persistence=True,
+                fallback_driver="mock_hist_fb",
+                fallback_model="fb-high-model",
+            ),
+        )
+        t1, _ = hermes.send_message("Turn 1 secret token ALPHA_99")
+        assert "Primary reply #1" in t1.assistant_message.content
+
+        t2, _ = hermes.send_message("Turn 2 follow-up", thread_id=t1.thread.thread_id)
+        assert "Fallback reply on Turn 2" in t2.assistant_message.content
+        assert len(fallback_calls) == 1
+        assert "ALPHA_99" in fallback_calls[0].user_prompt
+        assert fallback_calls[0].session_id is None
+
+        # Primary session_dir was cleared so Turn 3 rehydrates Turn 1 + Turn 2 cleanly
+        t3, _ = hermes.send_message("Turn 3 recovered", thread_id=t1.thread.thread_id)
+        assert "Primary reply #3" in t3.assistant_message.content
+        assert len(primary_calls) == 3
+        assert primary_calls[2].session_id != "fallback-sess-2"
+        assert "ALPHA_99" in primary_calls[2].user_prompt
+        assert "Fallback reply on Turn 2" in primary_calls[2].user_prompt
+
+        # Verify Zeus persistent host session also preserves history & isolates session_dir
+        primary_calls.clear()
+        fallback_calls.clear()
+        zeus = ZeusService(
+            provider=provider,
+            config=ZeusConfig(
+                olympus_home=olympus_home,
+                record_only=True,
+                host_session_persistence=True,
+                fallback_driver="mock_hist_fb",
+                fallback_model="fb-zeus-model",
+            ),
+        )
+        zt1 = zeus.send_message("Zeus Turn 1 token ZETA_77")
+        assert "Primary reply #1" in zt1.assistant_message.content
+        zt2 = zeus.send_message("Zeus Turn 2", thread_id=zt1.thread.thread_id)
+        assert "Fallback reply on Turn 2" in zt2.assistant_message.content
+        assert len(fallback_calls) == 1
+        assert "ZETA_77" in fallback_calls[0].user_prompt
+        assert fallback_calls[0].session_id is None
+        zt3 = zeus.send_message("Zeus Turn 3", thread_id=zt1.thread.thread_id)
+        assert "Primary reply #3" in zt3.assistant_message.content
+        assert primary_calls[2].session_id != "fallback-sess-2"
+        assert "ZETA_77" in primary_calls[2].user_prompt
+        assert "Fallback reply on Turn 2" in primary_calls[2].user_prompt
+    finally:
+        unregister_external_driver("mock_hist_fb")
+
+
+def test_benchmark_guard_rejects_active_worker_and_missing_worktree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: benchmark_guard rejects concurrent active workers & deleted worktrees."""
+    from olympus.harness.worktree import SandboxHandle, snapshot_sandbox_state
+    from olympus.session.worker_orchestrator import WorkerGuardrailError, _LiveWorker
+
+    monkeypatch.setenv("OLYMPUS_ALLOW_UNSANDBOXED_REPRO", "1")
+    repo = _init_bench_repo(tmp_path / "repo")
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+    )
+    try:
+        # Simulate an active mutable shared worker on workspace_root
+        shared_sb = SandboxHandle(
+            repo_root=repo,
+            workspace_path=repo,
+            base_commit=None,
+            is_git_worktree=True,
+            reused=True,
+        )
+        orch._active["wrk-shared"] = _LiveWorker(
+            worker_id="wrk-shared",
+            thread_id="hthread-1",
+            run_id="orch-test",
+            read_only=False,
+            write_scope=["algo.py"],
+            sandbox=shared_sb,
+            baseline=snapshot_sandbox_state(shared_sb),
+        )
+        with pytest.raises(WorkerGuardrailError, match="mutable shared worker"):
+            orch.benchmark_guard_freeze(
+                "hthread-1",
+                frozen_paths=["bench.py"],
+                command=f"{sys.executable} bench.py",
+                metric_regex=r"METRIC_MS=([0-9.]+)",
+            )
+        with pytest.raises(WorkerGuardrailError, match="still running"):
+            orch.benchmark_guard_freeze(
+                "hthread-1",
+                frozen_paths=["bench.py"],
+                command=f"{sys.executable} bench.py",
+                metric_regex=r"METRIC_MS=([0-9.]+)",
+                worker_id="wrk-shared",
+            )
+        orch._active.clear()
+
+        # Freeze succeeds once no active worker conflicts, and deleted workspace is caught
+        frozen = orch.benchmark_guard_freeze(
+            "hthread-1",
+            frozen_paths=["bench.py"],
+            command=f"{sys.executable} bench.py",
+            metric_regex=r"METRIC_MS=([0-9.]+)",
+        )
+        guard_id = frozen["guard_id"]
+        orch._benchmark_guards[guard_id].workspace = tmp_path / "deleted-worktree"
+        with pytest.raises(WorkerGuardrailError, match="no longer exists"):
+            orch.benchmark_guard_evaluate("hthread-1", guard_id=guard_id)
+    finally:
+        orch.shutdown()
+
+
+def test_cold_reconciled_delegation_still_syncs_legitimate_paused_and_resumed_runs(
+    tmp_path: Path,
+) -> None:
+    """P1-4: Cold-reconciled delegation still syncs pre-restart legitimate pause & resumed runs."""
+    olympus_home = tmp_path / "olympus_home"
+    proj_root = _init_bench_repo(tmp_path / "proj")
+    state_dir = olympus_home / "projects" / "demo2" / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    run_store = RunStore(state_dir / "olympus.db")
+    # Run 1 was legitimately paused BEFORE restart (reconcile_reason stays NULL)
+    legit_run_id = "run-legit-pre-restart"
+    run_store.create_run(
+        run_id=legit_run_id,
+        title="Spec align",
+        mode=RunMode.EXECUTION,
+        budget_policy=BudgetPolicy(max_llm_calls=20),
+        workflow_name="spec_deliberate",
+        workspace_root=str(proj_root),
+    )
+    run_store.set_run_status(legit_run_id, RunStatus.PAUSED)
+    run_store.append_event(
+        run_id=legit_run_id,
+        stage="align",
+        event_type="session.paused",
+        actor="session",
+        payload={"pause_kind": "clarify", "question": "Choose database backend?"},
+    )
+
+    global_store = GlobalStore(olympus_home / "global.db")
+    project = global_store.create_project(
+        ProjectRecord(
+            slug="demo2",
+            name="Demo2",
+            root_path=str(proj_root),
+            state_dir=str(state_dir),
+            context_path=str(olympus_home / "projects" / "demo2" / "context.md"),
+        )
+    )
+    zthread = global_store.get_or_create_zeus_thread(title="Sync legit pause")
+    delegation = global_store.create_delegation(
+        DelegationRecord(
+            zeus_thread_id=zthread.thread_id,
+            kind="project_hermes",
+            project_id=project.project_id,
+            objective="Build service",
+            status="running",
+            dispatched_run_ids=[legit_run_id],
+        )
+    )
+
+    # Simulate restart: global.db delegation gets cold-reconciled while legit_run_id stays untouched
+    run_store.reconcile_stale_state()
+    global_store.reconcile_stale_delegations()
+    assert run_store.get_run_reconcile_reason(legit_run_id) is None
+    assert (
+        global_store.get_delegation_reconcile_reason(delegation.delegation_id)
+        == "service_restarted_without_live_executor"
+    )
+
+    # ZeusWebBridge.sync_active_delegations must STILL surface the legitimate pre-restart pause!
+    web_svc = ZeusWebBridge(
+        olympus_home=olympus_home,
+        workspace_root=proj_root,
+        store=run_store,
+        supervisor=RunSupervisor(store=run_store, workspace_root=proj_root),
+    )
+    web_svc.sync_active_delegations(force=True, allow_llm_summary=False)
+    escs = global_store.list_escalations(delegation_id=delegation.delegation_id)
+    assert len(escs) == 1
+    assert escs[0].run_id == legit_run_id
+    assert escs[0].pause_kind == "clarify"

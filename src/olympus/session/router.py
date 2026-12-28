@@ -1107,6 +1107,7 @@ def classify_rail_to_fence_route(
             "recommended_primitives": [
                 "benchmark_guard_freeze",
                 "spawn_worker",
+                "promote_worker_changes",
                 "benchmark_guard_evaluate",
                 "run_independent_verification",
             ],

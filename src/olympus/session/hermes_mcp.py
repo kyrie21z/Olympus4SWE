@@ -208,7 +208,7 @@ def extract_benchmark_guard_telemetry(
     if not stripped.startswith("{"):
         return None
     try:
-        parsed = json.loads(stripped)
+        parsed, _ = json.JSONDecoder().raw_decode(stripped)
     except json.JSONDecodeError:
         return None
     if not isinstance(parsed, dict):

@@ -65,6 +65,8 @@ from olympus.harness.driver import (
     ExecutionDriversConfig,
     McpServerSpec,
     QuotaFallbackDriver,
+    TurnOutcome,
+    classify_driver_error,
     default_driver_factories,
 )
 from olympus.harness.holdout_isolation import collect_mask_targets
@@ -156,8 +158,8 @@ physical primitives) as the PRIMARY default execution path, paired with first-cl
        `Test-Diff` audit gate).
      - **Scalar Performance Optimization**: `pstack/hillclimb` + `benchmark_guard_freeze`
        (SHA-256 frozen harness + baseline checkpoint) -> iterative `spawn_worker` hypotheses ->
-       `benchmark_guard_evaluate` (deterministic `keep`/`revert`/`tamper_rejected`) ->
-       `run_independent_verification`.
+       `promote_worker_changes` -> `benchmark_guard_evaluate` (deterministic
+       `keep`/`revert`/`tamper_rejected`) -> `run_independent_verification`.
      - **Dual-Approach Bake-Off / Arena**: `pstack/arena` + parallel disjoint `spawn_worker`
        candidates in isolated worktrees -> cold-start blind review (`pstack/interrogate`) ->
        `promote_worker_changes` -> `run_independent_verification`.
@@ -583,6 +585,74 @@ def wrap_driver_with_optional_quota_fallback(
         run_id=run_id,
         default_thinking_level=thinking_level,
     )
+
+
+class _PreFailedPrimaryDriver:
+    """Replay stub returning an already-observed primary quota failure without re-running it."""
+
+    def __init__(self, primary: AgentDriver, outcome: TurnOutcome) -> None:
+        self.name = primary.name
+        self._outcome = outcome
+        self.capabilities = getattr(primary, "capabilities", None)
+        self.supports_read_only = bool(getattr(primary, "supports_read_only", True))
+        self.supports_disable_tools = bool(getattr(primary, "supports_disable_tools", True))
+        self.supports_mcp_servers = bool(getattr(primary, "supports_mcp_servers", False))
+        self.records_usage_internally = bool(getattr(primary, "records_usage_internally", False))
+
+    def run_turn(
+        self,
+        request: DriverTurnRequest,
+        *,
+        on_event: Any | None = None,
+        on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+    ) -> TurnOutcome:
+        del request, on_event, on_handle
+        return self._outcome
+
+
+def run_driver_turn_with_quota_history_guard(
+    driver: AgentDriver,
+    request: DriverTurnRequest,
+    *,
+    has_native_session: bool,
+    full_history_prompt: str,
+    on_handle: Callable[[ActiveTurnHandle], None] | None = None,
+) -> TurnOutcome:
+    """Run ``driver.run_turn`` preserving full history if a warm session falls back on quota."""
+
+    def _invoke(target_driver: AgentDriver, req: DriverTurnRequest) -> TurnOutcome:
+        if on_handle is not None and _driver_accepts_on_handle(target_driver):
+            return target_driver.run_turn(req, on_handle=on_handle)
+        return target_driver.run_turn(req)
+
+    if not (has_native_session and isinstance(driver, QuotaFallbackDriver)):
+        return _invoke(driver, request)
+
+    primary_outcome = _invoke(driver._primary, request)
+    if primary_outcome.completed:
+        return primary_outcome
+    error_kind = classify_driver_error(primary_outcome.stop_reason)
+    if error_kind not in ("quota_exceeded", "rate_limit", "usage_limit"):
+        return primary_outcome
+
+    cold_request = request.model_copy(
+        update={
+            "user_prompt": full_history_prompt,
+            "session_id": None,
+        }
+    )
+    replay_fallback = QuotaFallbackDriver(
+        _PreFailedPrimaryDriver(driver._primary, primary_outcome),
+        fallback_factory=driver._fallback_factory,
+        fallback_driver_name=driver._fallback_driver_name,
+        fallback_model=driver._fallback_model,
+        fallback_routes=driver._fallback_routes,
+        store=driver._store,
+        run_id=driver._run_id,
+        default_thinking_level=driver._default_thinking_level,
+        model_thinking_levels=driver._model_thinking_levels,
+    )
+    return _invoke(replay_fallback, cold_request)
 
 
 def resolve_hermes_context_snippets(
@@ -2145,7 +2215,8 @@ class HermesToolkit:
             skill_hint = {
                 "pstack_hillclimb": (
                     "pstack/hillclimb + benchmark_guard_freeze / spawn_worker / "
-                    "benchmark_guard_evaluate / run_independent_verification"
+                    "promote_worker_changes / benchmark_guard_evaluate / "
+                    "run_independent_verification"
                 ),
                 "pstack_bugfix": (
                     "pstack/bugfix + spawn_worker / promote_worker_changes / "
@@ -3137,6 +3208,20 @@ class HermesToolkit:
             err = f"Error: {exc}"
             self._record_trace("benchmark_guard_freeze", arguments, ok=False, summary=err)
             return err
+        run_id = str(result.get("run_id") or "").strip()
+        if run_id and not any(r.run_id == run_id for r in self.dispatched_runs):
+            self.dispatched_runs.append(
+                HermesDispatchedRun(
+                    run_id=run_id,
+                    title=f"Hermes orchestration ({self.thread_id})",
+                    workflow_name="hermes_orchestrator",
+                    workflow_family="orchestrator",
+                    dispatch_mode="autonomous",
+                    status="running",
+                    scope_paths=[],
+                    rationale=f"benchmark_guard_freeze ({result.get('guard_id')})",
+                )
+            )
         self._record_trace(
             "benchmark_guard_freeze",
             arguments,
@@ -3177,6 +3262,20 @@ class HermesToolkit:
             self._record_trace("benchmark_guard_evaluate", arguments, ok=False, summary=err)
             return err
         decision = str(result.get("decision") or "revert")
+        run_id = str(result.get("run_id") or "").strip()
+        if run_id and not any(r.run_id == run_id for r in self.dispatched_runs):
+            self.dispatched_runs.append(
+                HermesDispatchedRun(
+                    run_id=run_id,
+                    title=f"Hermes orchestration ({self.thread_id})",
+                    workflow_name="hermes_orchestrator",
+                    workflow_family="orchestrator",
+                    dispatch_mode="autonomous",
+                    status="running",
+                    scope_paths=[],
+                    rationale=f"benchmark_guard_evaluate ({decision})",
+                )
+            )
         self._record_trace(
             "benchmark_guard_evaluate",
             arguments,
@@ -4106,10 +4205,13 @@ class HermesService:
                         context_window=context_window,
                     )
                     try:
-                        if _driver_accepts_on_handle(driver):
-                            turn_outcome = driver.run_turn(request, on_handle=_publish_handle)
-                        else:
-                            turn_outcome = driver.run_turn(request)
+                        turn_outcome = run_driver_turn_with_quota_history_guard(
+                            driver,
+                            request,
+                            has_native_session=has_native_session,
+                            full_history_prompt=full_history_prompt,
+                            on_handle=_publish_handle,
+                        )
                     except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and telemetry
                         if cancel_event is not None and cancel_event.is_set():
                             if session_dir is not None:
@@ -4184,6 +4286,7 @@ class HermesService:
                                 has_native_session
                                 and not rebuilt_after_resume_failure
                                 and session_dir is not None
+                                and "quota_fallback" not in turn_outcome.receipt
                                 and not _is_permanent_provider_failure(turn_outcome.stop_reason)
                             ):
                                 shutil.rmtree(session_dir, ignore_errors=True)
@@ -4207,7 +4310,10 @@ class HermesService:
                             total_output_tokens=total_out,
                         )
 
-                    if (
+                    if "quota_fallback" in turn_outcome.receipt:
+                        if session_dir is not None:
+                            shutil.rmtree(session_dir, ignore_errors=True)
+                    elif (
                         session_dir is not None
                         and turn_outcome.completed
                         and turn_outcome.native_session_persisted
@@ -5131,6 +5237,8 @@ _ACTION_HERMES_TOOLS: frozenset[str] = frozenset(
         "cancel_worker",
         "run_local_fast_checks",
         "run_independent_verification",
+        "benchmark_guard_freeze",
+        "benchmark_guard_evaluate",
     }
 )
 _SIDE_EFFECT_HERMES_TOOLS: frozenset[str] = _ACTION_HERMES_TOOLS | frozenset(
@@ -5920,6 +6028,7 @@ __all__ = [
     "load_workflow_catalog",
     "resolve_hermes_context_snippets",
     "resolve_hermes_memory_lessons",
+    "run_driver_turn_with_quota_history_guard",
     "summarize_workflow_catalog",
     "wrap_driver_with_optional_quota_fallback",
 ]

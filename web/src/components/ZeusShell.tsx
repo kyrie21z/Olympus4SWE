@@ -1002,45 +1002,6 @@ export function ZeusShell({
 
   const activeDetail = targetThreadId ? chaptersById[targetThreadId] ?? null : null;
 
-  const liveStageProjects = useMemo(() => {
-    const orderedChapters: ZeusThreadDetailResponse[] = [];
-    if (activeDetail) orderedChapters.push(activeDetail);
-    for (let i = visibleChapterIds.length - 1; i >= 0; i -= 1) {
-      const id = visibleChapterIds[i];
-      if (!id || id === targetThreadId) continue;
-      const detail = chaptersById[id];
-      if (detail) orderedChapters.push(detail);
-    }
-
-    return buildLiveStageProjectEntries({
-      orderedChapters,
-      matchedRunIdsByDelegation: trustFlow.matchedRunIdsByDelegation,
-      projectionsByRunId: trustFlow.projectionsByRunId,
-      fallbackLabel: t("全局任务"),
-    });
-  }, [
-    activeDetail,
-    chaptersById,
-    t,
-    targetThreadId,
-    trustFlow.matchedRunIdsByDelegation,
-    trustFlow.projectionsByRunId,
-    visibleChapterIds,
-  ]);
-
-  const activeLiveStageProject = useMemo(() => {
-    if (liveStageProjects.length === 0) return null;
-    if (selectedStageProjectKey) {
-      const matched = liveStageProjects.find(
-        (entry) => entry.projectKey === selectedStageProjectKey,
-      );
-      if (matched) return matched;
-    }
-    return liveStageProjects[0] ?? null;
-  }, [liveStageProjects, selectedStageProjectKey]);
-
-  const liveStageSelection = activeLiveStageProject?.selection ?? EMPTY_LIVE_STAGE_SELECTION;
-
   const activeTurn: ZeusTurnStatus | null = useMemo(() => {
     const candidates: ZeusTurnStatus[] = [];
     if (activeDetail?.active_turn) candidates.push(activeDetail.active_turn);
@@ -2374,6 +2335,47 @@ export function ZeusShell({
   const dockExpanded =
     dockExpandedOverride !== null ? dockExpandedOverride : currentThreadPendingCount > 0;
   const hasVisibleDock = dockPendingEscalations.length > 0;
+
+  const liveStageProjects = useMemo(() => {
+    const orderedChapters: ZeusThreadDetailResponse[] = [];
+    if (activeDetail) orderedChapters.push(activeDetail);
+    for (let i = visibleChapterIds.length - 1; i >= 0; i -= 1) {
+      const id = visibleChapterIds[i];
+      if (!id || id === targetThreadId) continue;
+      const detail = chaptersById[id];
+      if (detail) orderedChapters.push(detail);
+    }
+
+    return buildLiveStageProjectEntries({
+      orderedChapters,
+      matchedRunIdsByDelegation: trustFlow.matchedRunIdsByDelegation,
+      projectionsByRunId: trustFlow.projectionsByRunId,
+      pendingEscalations: dockPendingEscalations,
+      fallbackLabel: t("全局任务"),
+    });
+  }, [
+    activeDetail,
+    chaptersById,
+    dockPendingEscalations,
+    t,
+    targetThreadId,
+    trustFlow.matchedRunIdsByDelegation,
+    trustFlow.projectionsByRunId,
+    visibleChapterIds,
+  ]);
+
+  const activeLiveStageProject = useMemo(() => {
+    if (liveStageProjects.length === 0) return null;
+    if (selectedStageProjectKey) {
+      const matched = liveStageProjects.find(
+        (entry) => entry.projectKey === selectedStageProjectKey,
+      );
+      if (matched) return matched;
+    }
+    return liveStageProjects[0] ?? null;
+  }, [liveStageProjects, selectedStageProjectKey]);
+
+  const liveStageSelection = activeLiveStageProject?.selection ?? EMPTY_LIVE_STAGE_SELECTION;
 
   // Keep timeline anchored to bottom when Composer Dock toggles/expands while already near bottom.
   useLayoutEffect(() => {

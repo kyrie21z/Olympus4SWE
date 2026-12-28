@@ -63,6 +63,8 @@ export interface LiveStageProjectEntry {
   statusLabel: "讨论中" | "执行中" | "讨论回放" | "执行拓扑";
   selection: LiveStageSelection;
   latestUpdatedAtMs: number;
+  hasAwaitingUser?: boolean;
+  hasFailedDelegation?: boolean;
 }
 
 export interface LiveStageTriggerSummary {
@@ -700,13 +702,18 @@ interface StageProjectDelegationLike {
   delegation_id: string;
   project_id?: string | null;
   project_slug?: string | null;
+  status?: string | null;
   dispatched_run_ids?: readonly string[] | null;
 }
 
 interface StageProjectEscalationLike {
+  escalation_id?: string | null;
+  delegation_id?: string | null;
   project_id?: string | null;
   project_slug?: string | null;
   run_id?: string | null;
+  status?: string | null;
+  scope?: string | null;
 }
 
 interface StageProjectBucket {
@@ -716,6 +723,8 @@ interface StageProjectBucket {
   label: string;
   runIds: string[];
   seenRunIds: Set<string>;
+  hasAwaitingUser: boolean;
+  latestDelegationStatus: string | null;
 }
 
 function stageProjectKey(entity: {
@@ -740,14 +749,11 @@ function stageProjectLabel(
   return fallbackLabel;
 }
 
-function appendStageRun(
+function ensureStageBucket(
   buckets: Map<string, StageProjectBucket>,
   entity: { project_id?: string | null; project_slug?: string | null },
-  runIdRaw: string | null | undefined,
   fallbackLabel: string,
-): void {
-  const runId = (runIdRaw ?? "").trim();
-  if (!runId) return;
+): StageProjectBucket {
   const key = stageProjectKey(entity);
   let bucket = buckets.get(key);
   if (!bucket) {
@@ -758,16 +764,37 @@ function appendStageRun(
       label: stageProjectLabel(entity, fallbackLabel),
       runIds: [],
       seenRunIds: new Set<string>(),
+      hasAwaitingUser: false,
+      latestDelegationStatus: null,
     };
     buckets.set(key, bucket);
   } else if (!bucket.projectSlug && entity.project_slug?.trim()) {
     bucket.projectSlug = entity.project_slug.trim();
     bucket.label = bucket.projectSlug;
   }
+  return bucket;
+}
+
+function appendStageRun(
+  buckets: Map<string, StageProjectBucket>,
+  entity: { project_id?: string | null; project_slug?: string | null },
+  runIdRaw: string | null | undefined,
+  fallbackLabel: string,
+): StageProjectBucket | null {
+  const runId = (runIdRaw ?? "").trim();
+  if (!runId) return null;
+  const bucket = ensureStageBucket(buckets, entity, fallbackLabel);
   if (!bucket.seenRunIds.has(runId)) {
     bucket.seenRunIds.add(runId);
     bucket.runIds.push(runId);
   }
+  return bucket;
+}
+
+function isPendingUserInboxEscalation(esc: StageProjectEscalationLike): boolean {
+  const status = (esc.status ?? "").trim().toLowerCase();
+  const scope = (esc.scope ?? "user_inbox").trim().toLowerCase();
+  return status === "awaiting_user" && scope === "user_inbox";
 }
 
 /**
@@ -781,30 +808,79 @@ export function buildLiveStageProjectEntries(args: {
   }[];
   matchedRunIdsByDelegation: Readonly<Record<string, readonly string[]>>;
   projectionsByRunId: Record<string, RunProjection>;
+  pendingEscalations?: readonly StageProjectEscalationLike[];
   fallbackLabel?: string;
 }): LiveStageProjectEntry[] {
   const fallbackLabel = args.fallbackLabel ?? "全局任务";
   const buckets = new Map<string, StageProjectBucket>();
+
+  // Track delegations whose escalations are already resolved vs still awaiting user ruling
+  // so resolving a Dock card immediately clears stale delegation.status === "awaiting_human".
+  const pendingDelegationIds = new Set<string>();
+  const resolvedDelegationIds = new Set<string>();
+  const hasAuthoritativePendingList = args.pendingEscalations !== undefined;
+
+  if (hasAuthoritativePendingList) {
+    for (const esc of args.pendingEscalations ?? []) {
+      if (!esc || !isPendingUserInboxEscalation(esc)) continue;
+      if (esc.delegation_id) pendingDelegationIds.add(esc.delegation_id);
+      const bucket = ensureStageBucket(buckets, esc, fallbackLabel);
+      bucket.hasAwaitingUser = true;
+      const runId = (esc.run_id ?? "").trim();
+      if (runId && !bucket.seenRunIds.has(runId)) {
+        bucket.seenRunIds.add(runId);
+        bucket.runIds.push(runId);
+      }
+    }
+  }
+
+  for (const detail of args.orderedChapters) {
+    for (const esc of detail.escalations ?? []) {
+      if (!esc) continue;
+      appendStageRun(buckets, esc, esc.run_id, fallbackLabel);
+      if (isPendingUserInboxEscalation(esc)) {
+        if (!hasAuthoritativePendingList) {
+          if (esc.delegation_id) pendingDelegationIds.add(esc.delegation_id);
+          const bucket = ensureStageBucket(buckets, esc, fallbackLabel);
+          bucket.hasAwaitingUser = true;
+        }
+      } else if (esc.delegation_id && (esc.status ?? "").trim() !== "") {
+        resolvedDelegationIds.add(esc.delegation_id);
+      }
+    }
+  }
 
   for (const detail of args.orderedChapters) {
     const delegations = detail.delegations ?? [];
     for (let i = delegations.length - 1; i >= 0; i -= 1) {
       const del = delegations[i];
       if (!del) continue;
+      let bucket: StageProjectBucket | null = null;
       const matched = args.matchedRunIdsByDelegation[del.delegation_id] ?? [];
       for (let j = matched.length - 1; j >= 0; j -= 1) {
-        appendStageRun(buckets, del, matched[j], fallbackLabel);
+        bucket = appendStageRun(buckets, del, matched[j], fallbackLabel) ?? bucket;
       }
       const dispatched = del.dispatched_run_ids ?? [];
       for (let j = dispatched.length - 1; j >= 0; j -= 1) {
-        appendStageRun(buckets, del, dispatched[j], fallbackLabel);
+        bucket = appendStageRun(buckets, del, dispatched[j], fallbackLabel) ?? bucket;
       }
-    }
-    const escalations = detail.escalations ?? [];
-    for (let i = escalations.length - 1; i >= 0; i -= 1) {
-      const esc = escalations[i];
-      if (!esc) continue;
-      appendStageRun(buckets, esc, esc.run_id, fallbackLabel);
+      if (!bucket) {
+        bucket = buckets.get(stageProjectKey(del)) ?? null;
+      }
+      if (!bucket) continue;
+
+      const delStatus = (del.status ?? "").trim().toLowerCase();
+      if (bucket.latestDelegationStatus === null && delStatus) {
+        bucket.latestDelegationStatus = delStatus;
+      }
+      if (AWAITING_RUN_STATUSES.has(delStatus)) {
+        const escalationCleared =
+          !pendingDelegationIds.has(del.delegation_id) &&
+          resolvedDelegationIds.has(del.delegation_id);
+        if (!escalationCleared) {
+          bucket.hasAwaitingUser = true;
+        }
+      }
     }
   }
 
@@ -816,8 +892,8 @@ export function buildLiveStageProjectEntries(args: {
     });
     if (selection.recommendedTab === null) continue;
 
-    const theaterMs = parseIsoMs(selection.theaterProjection?.updated_at);
-    const topologyMs = parseIsoMs(selection.topologyProjection?.updated_at);
+    const theaterMs = latestHeartbeatTimestampMs(selection.theaterProjection);
+    const topologyMs = latestHeartbeatTimestampMs(selection.topologyProjection);
     const latestUpdatedAtMs = Math.max(theaterMs, topologyMs);
 
     const theaterLive = Boolean(selection.theaterProjection?.deliberation_theater?.is_live);
@@ -828,6 +904,10 @@ export function buildLiveStageProjectEntries(args: {
       statusLabel = selection.isLiveActivity ? "执行中" : "执行拓扑";
     }
 
+    const hasFailedDelegation =
+      bucket.latestDelegationStatus !== null &&
+      FAILED_RUN_STATUSES.has(bucket.latestDelegationStatus);
+
     entries.push({
       projectKey: bucket.projectKey,
       projectId: bucket.projectId,
@@ -836,6 +916,8 @@ export function buildLiveStageProjectEntries(args: {
       statusLabel,
       selection,
       latestUpdatedAtMs,
+      hasAwaitingUser: bucket.hasAwaitingUser,
+      hasFailedDelegation,
     });
   }
 
@@ -917,21 +999,31 @@ const AWAITING_RUN_STATUSES = new Set([
   "needs_input",
 ]);
 
-function latestHeartbeatTimestampMs(
-  entry: Pick<LiveStageProjectEntry, "selection" | "latestUpdatedAtMs">,
-  primaryProj: RunProjection | null,
-): number {
-  let latest = entry.latestUpdatedAtMs > 0 ? entry.latestUpdatedAtMs : 0;
+function latestHeartbeatTimestampMs(primaryProj: RunProjection | null): number {
+  if (!primaryProj) return 0;
+  let latest = 0;
   const consider = (iso: string | null | undefined) => {
     const parsed = parseIsoMs(iso);
     if (parsed > latest) latest = parsed;
   };
-  consider(primaryProj?.updated_at);
-  consider(entry.selection.theaterProjection?.updated_at);
-  consider(entry.selection.topologyProjection?.updated_at);
-  const events = primaryProj?.events;
+  consider(primaryProj.updated_at);
+  const events = primaryProj.events;
   if (events && events.length > 0) {
-    consider(events[events.length - 1]?.created_at);
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const parsed = parseIsoMs(events[i]?.created_at);
+      if (parsed > 0) {
+        if (parsed > latest) latest = parsed;
+        break;
+      }
+    }
+  }
+  const workers = primaryProj.hermes_workers;
+  if (workers && workers.length > 0) {
+    for (const worker of workers) {
+      consider(worker.last_activity_at);
+      consider(worker.updated_at);
+      consider(worker.started_at);
+    }
   }
   return latest;
 }
@@ -949,13 +1041,17 @@ export function resolveProjectEntryTargetRunId(
 
 /**
  * Compute calm macro-stage + 3-state external liveness signal for collapsed left-margin rows:
- * - healthy (< 90s heartbeat while running) -> pulsing live dot + "活跃 Xs 前"
- * - stalled (>= 90s without heartbeat while running) -> amber dot + "停滞 Xm"
- * - awaiting / failed -> clear amber ("待拍板") or red ("已中断") alert
- * - idle -> calm ok dot + "可回放"
+ * - awaiting (pending user ruling / pause) -> amber dot + "待拍板"
+ * - failed (terminated failed / failed delegation) -> red dot + "已中断"
+ * - healthy (< 90s heartbeat while actively executing) -> pulsing live dot + "活跃 Xs 前"
+ * - stalled (>= 90s without heartbeat while actively executing) -> amber dot + "停滞 Xm"
+ * - idle (completed or idle shared orch-* container) -> calm ok dot + "可回放"
  */
 export function deriveLiveStageProjectLiveness(
-  entry: Pick<LiveStageProjectEntry, "selection" | "statusLabel" | "latestUpdatedAtMs">,
+  entry: Pick<
+    LiveStageProjectEntry,
+    "selection" | "statusLabel" | "latestUpdatedAtMs" | "hasAwaitingUser" | "hasFailedDelegation"
+  >,
   nowMs: number = Date.now(),
   stallThresholdMs: number = LIVE_STAGE_STALL_THRESHOLD_MS,
 ): LiveStageProjectLiveness {
@@ -966,26 +1062,12 @@ export function deriveLiveStageProjectLiveness(
       : (selection.topologyProjection ?? selection.theaterProjection);
 
   const rawStatus = (primaryProj?.status ?? "").trim().toLowerCase();
-  const heartbeatMs = latestHeartbeatTimestampMs(entry, primaryProj);
+  const heartbeatMs = latestHeartbeatTimestampMs(primaryProj);
   const ageMs = heartbeatMs > 0 ? Math.max(0, nowMs - heartbeatMs) : null;
   const ageSeconds = ageMs !== null ? Math.floor(ageMs / 1000) : null;
 
   if (
-    FAILED_RUN_STATUSES.has(rawStatus) ||
-    primaryProj?.deliberation_theater?.phase === "failed" ||
-    (!selection.isLiveActivity && Boolean(primaryProj?.failure_summary))
-  ) {
-    return {
-      state: "failed",
-      dotTone: "bad",
-      pulse: false,
-      stageLabel: statusLabel,
-      heartbeatLabel: "已中断",
-      ageSeconds,
-    };
-  }
-
-  if (
+    Boolean(entry.hasAwaitingUser) ||
     AWAITING_RUN_STATUSES.has(rawStatus) ||
     Boolean(primaryProj?.active_pause) ||
     Boolean(primaryProj?.hitl_banner)
@@ -1000,7 +1082,23 @@ export function deriveLiveStageProjectLiveness(
     };
   }
 
-  if (selection.isLiveActivity || rawStatus === "running") {
+  if (
+    FAILED_RUN_STATUSES.has(rawStatus) ||
+    primaryProj?.deliberation_theater?.phase === "failed" ||
+    (!selection.isLiveActivity &&
+      (Boolean(primaryProj?.failure_summary) || Boolean(entry.hasFailedDelegation)))
+  ) {
+    return {
+      state: "failed",
+      dotTone: "bad",
+      pulse: false,
+      stageLabel: statusLabel,
+      heartbeatLabel: "已中断",
+      ageSeconds,
+    };
+  }
+
+  if (selection.isLiveActivity) {
     if (ageMs !== null && ageMs >= stallThresholdMs) {
       const secs = ageSeconds ?? Math.floor(stallThresholdMs / 1000);
       const stallText =

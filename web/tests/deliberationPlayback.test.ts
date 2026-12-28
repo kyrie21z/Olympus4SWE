@@ -11,6 +11,7 @@ import {
   MAX_BUBBLE_DURATION_MS,
   MIN_BUBBLE_DURATION_MS,
   advanceNextUtterance,
+  buildLiveStageProjectEntries,
   computeUtteranceDurationMs,
   createInitialPlaybackState,
   deriveLiveStageProjectLiveness,
@@ -521,4 +522,239 @@ test("deriveLiveStageProjectLiveness distinguishes healthy (<90s), stalled (>=90
   assert.equal(singleSummary.primaryLabel, "多体讨论");
   assert.equal(singleSummary.secondaryLabel, "进行中");
   assert.equal(singleSummary.targetRunId, "align-bn-1");
+});
+
+test("liveness handles idle shared orch-*, hermes_workers last_activity_at, sibling isolation, and pending escalations", () => {
+  const nowMs = Date.parse("2026-12-28T10:05:00Z");
+
+  // 1. Completed shared hermes_orchestrator (status stays "running" in DB, all workers completed)
+  //    MUST stay "idle" ("可回放") at both 10s and 300s, never healthy or stalled.
+  const finishedOrch = {
+    run_id: "orch-finished-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    updated_at: "2026-12-28T10:04:50Z",
+    events: [],
+    dynamic_execution_graph: {
+      nodes: [
+        { id: "zeus", kind: "zeus", status: "running", label: "Zeus" },
+        { id: "wrk-1", kind: "worker", status: "completed", label: "Done" },
+      ],
+      edges: [],
+    },
+    hermes_workers: [{ worker_id: "wrk-1", status: "completed", updated_at: "2026-12-28T10:04:50Z" }],
+    post_dag: null,
+  } as unknown as RunProjection;
+
+  const finishedEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-fin",
+            project_id: "proj-fin",
+            project_slug: "fin-app",
+            status: "completed",
+            dispatched_run_ids: ["orch-finished-1"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: { "orch-finished-1": finishedOrch },
+    pendingEscalations: [],
+  });
+  assert.equal(finishedEntries.length, 1);
+  assert.equal(finishedEntries[0]?.selection.isLiveActivity, false);
+  const idle10s = deriveLiveStageProjectLiveness(finishedEntries[0]!, nowMs);
+  assert.equal(idle10s.state, "idle");
+  assert.equal(idle10s.heartbeatLabel, "可回放");
+  const idle300s = deriveLiveStageProjectLiveness(finishedEntries[0]!, nowMs + 300_000);
+  assert.equal(idle300s.state, "idle");
+  assert.equal(idle300s.heartbeatLabel, "可回放");
+
+  // 2. Active Hermes worker with stale runs.updated_at (100s old) but fresh last_activity_at (5s old)
+  //    MUST report healthy ("活跃 5s 前"), never false-stalled.
+  const activeWorkerOrch = {
+    run_id: "orch-active-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    updated_at: "2026-12-28T10:03:20Z", // 100s ago
+    events: [],
+    dynamic_execution_graph: {
+      nodes: [{ id: "wrk-2", kind: "worker", status: "running", label: "Coding" }],
+      edges: [],
+    },
+    hermes_workers: [
+      {
+        worker_id: "wrk-2",
+        status: "running",
+        started_at: "2026-12-28T10:03:20Z",
+        updated_at: "2026-12-28T10:04:55Z",
+        last_activity_at: "2026-12-28T10:04:55Z", // 5s ago
+      },
+    ],
+    post_dag: null,
+  } as unknown as RunProjection;
+
+  const activeWorkerEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-run",
+            project_id: "proj-run",
+            project_slug: "run-app",
+            status: "running",
+            dispatched_run_ids: ["orch-active-1"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: { "orch-active-1": activeWorkerOrch },
+    pendingEscalations: [],
+  });
+  const workerHealthy = deriveLiveStageProjectLiveness(activeWorkerEntries[0]!, nowMs);
+  assert.equal(workerHealthy.state, "healthy");
+  assert.equal(workerHealthy.heartbeatLabel, "活跃 5s 前");
+
+  // 3. Sibling projection isolation: fresh completed theater must NOT mask a truly stalled topology
+  const staleOrch = {
+    run_id: "orch-stale-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    updated_at: "2026-12-28T10:03:00Z", // 120s ago
+    events: [],
+    dynamic_execution_graph: {
+      nodes: [{ id: "wrk-3", kind: "worker", status: "running", label: "Stuck" }],
+      edges: [],
+    },
+    hermes_workers: [
+      {
+        worker_id: "wrk-3",
+        status: "running",
+        started_at: "2026-12-28T10:03:00Z",
+        updated_at: "2026-12-28T10:03:00Z",
+        last_activity_at: "2026-12-28T10:03:00Z",
+      },
+    ],
+    post_dag: null,
+  } as unknown as RunProjection;
+  const freshSiblingTheater = {
+    run_id: "align-sibling-1",
+    workflow_name: "product_blueprint",
+    status: "completed",
+    updated_at: "2026-12-28T10:04:58Z", // 2s ago, inactive sibling
+    deliberation_theater: mkLiveTheater(
+      [mkUtterance("u-sib", "captain", "decompose", 0, "done")],
+      { run_id: "align-sibling-1", is_live: false, is_completed: true },
+    ),
+    dynamic_execution_graph: null,
+  } as unknown as RunProjection;
+
+  const siblingEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-sib",
+            project_id: "proj-sib",
+            project_slug: "sib-app",
+            status: "running",
+            dispatched_run_ids: ["align-sibling-1", "orch-stale-1"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: {
+      "align-sibling-1": freshSiblingTheater,
+      "orch-stale-1": staleOrch,
+    },
+    pendingEscalations: [],
+  });
+  const stalledDespiteSibling = deriveLiveStageProjectLiveness(siblingEntries[0]!, nowMs);
+  assert.equal(stalledDespiteSibling.state, "stalled");
+  assert.equal(stalledDespiteSibling.heartbeatLabel, "停滞 2m");
+
+  // 4. Pending user_inbox escalation marks project "awaiting" ("待拍板"), and resolving it clears "awaiting"
+  const pendingEscEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-esc",
+            project_id: "proj-esc",
+            project_slug: "esc-app",
+            status: "awaiting_human",
+            dispatched_run_ids: ["orch-active-1"],
+          },
+        ],
+        escalations: [
+          {
+            escalation_id: "esc-1",
+            delegation_id: "del-esc",
+            project_id: "proj-esc",
+            project_slug: "esc-app",
+            run_id: "orch-active-1",
+            status: "awaiting_user",
+            scope: "user_inbox",
+          },
+        ],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: { "orch-active-1": activeWorkerOrch },
+    pendingEscalations: [
+      {
+        escalation_id: "esc-1",
+        delegation_id: "del-esc",
+        project_id: "proj-esc",
+        project_slug: "esc-app",
+        run_id: "orch-active-1",
+        status: "awaiting_user",
+        scope: "user_inbox",
+      },
+    ],
+  });
+  const awaitingEsc = deriveLiveStageProjectLiveness(pendingEscEntries[0]!, nowMs);
+  assert.equal(awaitingEsc.state, "awaiting");
+  assert.equal(awaitingEsc.heartbeatLabel, "待拍板");
+
+  const resolvedEscEntries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-esc",
+            project_id: "proj-esc",
+            project_slug: "esc-app",
+            status: "awaiting_human",
+            dispatched_run_ids: ["orch-active-1"],
+          },
+        ],
+        escalations: [
+          {
+            escalation_id: "esc-1",
+            delegation_id: "del-esc",
+            project_id: "proj-esc",
+            project_slug: "esc-app",
+            run_id: "orch-active-1",
+            status: "resolved",
+            scope: "user_inbox",
+          },
+        ],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: { "orch-active-1": activeWorkerOrch },
+    pendingEscalations: [],
+  });
+  const clearedEsc = deriveLiveStageProjectLiveness(resolvedEscEntries[0]!, nowMs);
+  assert.equal(clearedEsc.state, "healthy");
+  assert.equal(clearedEsc.heartbeatLabel, "活跃 5s 前");
 });

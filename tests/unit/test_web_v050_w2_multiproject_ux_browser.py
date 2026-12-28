@@ -556,8 +556,10 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
             api_row = page.locator('[data-testid="live-stage-liveness-row-api-service"]')
             assert bn_row.is_visible()
             assert api_row.is_visible()
-            assert bn_row.get_attribute("data-liveness") in ("healthy", "stalled", "awaiting")
-            assert api_row.get_attribute("data-liveness") in ("healthy", "stalled", "awaiting")
+            assert bn_row.get_attribute("data-liveness") == "awaiting"
+            assert bn_row.get_attribute("data-heartbeat-label") == "待拍板"
+            assert api_row.get_attribute("data-liveness") == "awaiting"
+            assert api_row.get_attribute("data-heartbeat-label") == "待拍板"
 
             # 1. Verify multi-project Dock filter pills & stage badges (Light mode)
             filter_bar = page.locator('[data-testid="dock-project-filter-bar"]')
@@ -712,6 +714,20 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
             assert page.locator('[data-testid="dock-project-filter-bar"]').count() == 0
             assert dock.get_attribute("data-active-escalation-id") == esc_api.escalation_id
             assert dock.get_attribute("data-active-project-id") == proj_api.project_id
+
+            # Resolved blacknote-v2 must clear "awaiting" while api-service stays "awaiting"
+            assert (
+                page.locator('[data-testid="live-stage-liveness-row-blacknote-v2"]').get_attribute(
+                    "data-liveness"
+                )
+                != "awaiting"
+            )
+            assert (
+                page.locator('[data-testid="live-stage-liveness-row-api-service"]').get_attribute(
+                    "data-liveness"
+                )
+                == "awaiting"
+            )
 
             assert len(captured_resolve_bodies) == 1
             assert captured_resolve_bodies[0].get("expected_project_id") == proj_bn.project_id

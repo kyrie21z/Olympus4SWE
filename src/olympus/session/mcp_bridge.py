@@ -14,19 +14,26 @@ control-plane MCP bridges without importing web/CLI frameworks (Invariant 4):
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
+import re
 import secrets
+import shutil
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Protocol, Self
 
-from olympus.providers.types import ToolSpec
+from olympus.providers.types import ChatMessage, ToolSpec
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_STDIO_PROXY_TIMEOUT_SECONDS = 330
@@ -379,14 +386,316 @@ def run_stdio_mcp_proxy(
     return 0
 
 
+# ---- Native CLI session persistence & transient-error primitives ------------
+
+NATIVE_SESSION_META_FILE = ".session_meta.json"
+
+TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504, 529})
+
+PERMANENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
+    "api key",
+    "invalid_api_key",
+    "unauthorized",
+    "forbidden",
+    "authentication",
+    "invalid tool-call payload",
+    "invalid_request_error",
+    "invalid argument",
+)
+_PERMANENT_HTTP_CODE_RE = re.compile(r"(?<!:)\b(?:401|403)\b")
+
+TRANSIENT_PROVIDER_ERROR_MARKERS: tuple[str, ...] = (
+    "interaction ended with status failed",
+    "overloaded",
+    "rate limit",
+    "temporarily unavailable",
+    "connection reset",
+    "connection closed",
+    "unexpected eof",
+    "bad gateway",
+    "service unavailable",
+)
+_TRANSIENT_HTTP_CODE_RE = re.compile(r"(?<!:)\b(?:429|502|503|504|529)\b")
+_TRANSIENT_EOF_RE = re.compile(r"\beof\b")
+
+
+def is_permanent_provider_failure(reason_text: str) -> bool:
+    """Return True for permanent failures (auth/budget/scope) that must not wipe session cache."""
+    lowered = (reason_text or "").strip().lower()
+    if not lowered:
+        return False
+    return (
+        any(marker in lowered for marker in PERMANENT_PROVIDER_ERROR_MARKERS)
+        or bool(_PERMANENT_HTTP_CODE_RE.search(lowered))
+        or "budget_exhausted" in lowered
+        or "write_scope_violation" in lowered
+        or "unsupported_isolation" in lowered
+    )
+
+
+def is_transient_provider_error(exc: BaseException) -> bool:
+    """Detect transient upstream transport/provider failures across __cause__ and __context__."""
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    messages: list[str] = []
+    status_codes: list[int] = []
+    has_typed_transient = False
+    while pending:
+        cur = pending.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        cls_name = type(cur).__name__.lower()
+        if isinstance(cur, (TimeoutError, EOFError)) or "timeout" in cls_name:
+            has_typed_transient = True
+        status_code = getattr(cur, "status_code", None)
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            status_codes.append(status_code)
+        messages.append(str(cur).lower())
+        if cur.__context__ is not None:
+            pending.append(cur.__context__)
+        if cur.__cause__ is not None:
+            pending.append(cur.__cause__)
+
+    if has_typed_transient:
+        return True
+
+    for status_code in status_codes:
+        if status_code in TRANSIENT_HTTP_STATUS_CODES:
+            return True
+        if 400 <= status_code < 500:
+            return False
+
+    if any(
+        any(marker in msg for marker in PERMANENT_PROVIDER_ERROR_MARKERS)
+        or bool(_PERMANENT_HTTP_CODE_RE.search(msg))
+        for msg in messages
+    ):
+        return False
+
+    return any(
+        any(marker in msg for marker in TRANSIENT_PROVIDER_ERROR_MARKERS)
+        or bool(_TRANSIENT_HTTP_CODE_RE.search(msg))
+        or bool(_TRANSIENT_EOF_RE.search(msg))
+        or "timed out" in msg
+        or "timeout" in msg
+        for msg in messages
+    )
+
+
+def is_transient_stop_reason(stop_reason: str) -> bool:
+    """Return True when a non-completed driver ``stop_reason`` indicates a transient failure."""
+    lowered = (stop_reason or "").strip().lower()
+    if not lowered or is_permanent_provider_failure(lowered):
+        return False
+    return (
+        any(marker in lowered for marker in TRANSIENT_PROVIDER_ERROR_MARKERS)
+        or bool(_TRANSIENT_HTTP_CODE_RE.search(lowered))
+        or bool(_TRANSIENT_EOF_RE.search(lowered))
+        or "timed out" in lowered
+        or "timeout" in lowered
+    )
+
+
+def sleep_transient_retry(attempt: int) -> None:
+    """Sleep briefly with bounded linear backoff before a transient provider retry."""
+    time.sleep(min(2.0 * max(1, attempt), 4.0))
+
+
+@dataclass(frozen=True)
+class NativeSessionKey:
+    """Deterministic identity & filesystem layout for a persistent native CLI session."""
+
+    thread_id: str
+    generation: int
+    driver_name: str
+    model: str
+    pi_provider: str
+    session_dir: Path
+    session_id: str
+
+
+def sanitize_session_segment(raw: str | None, *, default: str, max_len: int = 64) -> str:
+    cleaned = "".join(
+        ch if ch.isalnum() or ch in ("_", "-") else "_"
+        for ch in str(raw or "").strip().lower()
+    ).strip("_-")
+    return cleaned[:max_len] or default
+
+
+def resolve_native_session_key(
+    *,
+    base_root: Path,
+    thread_id: str,
+    generation: int,
+    driver_name: str,
+    model: str | None,
+    pi_provider: str | None,
+) -> NativeSessionKey:
+    """Build a deterministic session directory and ID scoped by thread/gen/driver/model/provider."""
+    thread_seg = sanitize_session_segment(thread_id, default="thread", max_len=64)
+    driver_seg = sanitize_session_segment(driver_name, default="external", max_len=32)
+    model_raw = str(model or "default").strip() or "default"
+    model_seg = sanitize_session_segment(model_raw, default="default", max_len=40)
+    pi_prov_raw = str(pi_provider or "").strip()
+    key_digest = hashlib.sha256(
+        json.dumps(
+            [thread_id, int(generation), driver_name, pi_prov_raw, model_raw],
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    session_dir = (
+        base_root
+        / thread_seg
+        / f"g{int(generation)}"
+        / driver_seg
+        / f"{model_seg}-{key_digest}"
+    )
+    session_id = f"{thread_seg}-g{int(generation)}-{driver_seg}-{key_digest}"
+    return NativeSessionKey(
+        thread_id=thread_id,
+        generation=int(generation),
+        driver_name=driver_name,
+        model=model_raw,
+        pi_provider=pi_prov_raw,
+        session_dir=session_dir,
+        session_id=session_id,
+    )
+
+
+def session_artifacts_healthy(session_dir: Path, *, driver_name: str) -> bool:
+    """Detect obvious corruption in cached native CLI session files."""
+    if not session_dir.is_dir():
+        return False
+    jsonl_files = sorted(session_dir.rglob("*.jsonl"))
+    for jf in jsonl_files:
+        try:
+            raw = jf.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        non_empty_lines = [line for line in raw.splitlines() if line.strip()]
+        if not non_empty_lines:
+            return False
+        for line in non_empty_lines:
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                return False
+            if not isinstance(parsed, dict):
+                return False
+    if driver_name == "pi" and not jsonl_files:
+        return False
+    sid_file = session_dir / "session_id.txt"
+    if sid_file.exists():
+        try:
+            if not sid_file.read_text(encoding="utf-8").strip():
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def validate_or_reset_native_session(
+    key: NativeSessionKey,
+    *,
+    meta_filename: str = NATIVE_SESSION_META_FILE,
+) -> bool:
+    """Return True if ``key.session_dir`` is a valid warm cache; wipe and return False otherwise."""
+    session_dir = key.session_dir
+    meta_file = session_dir / meta_filename
+    if not meta_file.is_file():
+        if session_dir.exists():
+            shutil.rmtree(session_dir, ignore_errors=True)
+        return False
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        shutil.rmtree(session_dir, ignore_errors=True)
+        return False
+    expected = {
+        "thread_id": key.thread_id,
+        "generation": key.generation,
+        "driver_name": key.driver_name,
+        "model": key.model,
+        "pi_provider": key.pi_provider,
+    }
+    if (
+        not isinstance(meta, dict)
+        or meta.get("ready") is not True
+        or any(meta.get(k) != v for k, v in expected.items())
+        or not session_artifacts_healthy(session_dir, driver_name=key.driver_name)
+    ):
+        shutil.rmtree(session_dir, ignore_errors=True)
+        return False
+    return True
+
+
+def write_native_session_meta(
+    key: NativeSessionKey,
+    *,
+    persisted_session_id: str | None = None,
+    meta_filename: str = NATIVE_SESSION_META_FILE,
+) -> None:
+    """Atomically write ``.session_meta.json`` marking a native CLI session directory warm."""
+    meta = {
+        "ready": True,
+        "thread_id": key.thread_id,
+        "generation": key.generation,
+        "driver_name": key.driver_name,
+        "model": key.model,
+        "pi_provider": key.pi_provider,
+        "session_id": persisted_session_id or key.session_id,
+    }
+    with contextlib.suppress(OSError):
+        key.session_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = key.session_dir / f"{meta_filename}.tmp"
+        tmp_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        tmp_path.replace(key.session_dir / meta_filename)
+
+
+def render_cold_start_history_prompt(
+    initial_messages: Sequence[ChatMessage],
+    *,
+    fallback: str,
+) -> str:
+    """Render SQLite-backed conversation history for cold-start or rebuilt CLI sessions."""
+    parts: list[str] = []
+    for msg in initial_messages:
+        if msg.role == "system":
+            continue
+        if msg.role == "user":
+            parts.append(f"[USER]\n{msg.content}")
+        elif msg.role == "assistant":
+            parts.append(f"[ASSISTANT]\n{msg.content}")
+    return "\n\n".join(parts) if parts else fallback
+
+
 __all__ = [
     "DEFAULT_STDIO_PROXY_TIMEOUT_SECONDS",
     "LocalMcpBridge",
     "MCP_PROTOCOL_VERSION",
+    "NATIVE_SESSION_META_FILE",
+    "NativeSessionKey",
+    "PERMANENT_PROVIDER_ERROR_MARKERS",
+    "TRANSIENT_HTTP_STATUS_CODES",
+    "TRANSIENT_PROVIDER_ERROR_MARKERS",
     "ToolkitLike",
     "_infer_tool_output_error",
+    "is_permanent_provider_failure",
+    "is_transient_provider_error",
+    "is_transient_stop_reason",
+    "render_cold_start_history_prompt",
+    "resolve_native_session_key",
     "run_stdio_mcp_proxy",
+    "sanitize_session_segment",
+    "session_artifacts_healthy",
+    "sleep_transient_retry",
     "spec_to_mcp_tool",
+    "validate_or_reset_native_session",
+    "write_native_session_meta",
 ]
 
 

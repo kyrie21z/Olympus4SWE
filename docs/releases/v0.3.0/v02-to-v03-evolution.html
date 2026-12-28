@@ -1,0 +1,964 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Olympus4SWE v0.2.0 → v0.3.0 演进对比与实机 Vision QA 报告 — Release Archive</title>
+<style>
+  :root {
+    --bg: #f8f7f4;
+    --surface: #ffffff;
+    --surface-2: #f2f0ea;
+    --surface-3: #e8e4da;
+    --fg: #14181f;
+    --fg-muted: #4b5563;
+    --fg-subtle: #6b7280;
+    --line: #e2ddd3;
+    --line-strong: #cfc8ba;
+    --gold: #a16207;
+    --gold-bg: rgba(161, 98, 7, 0.10);
+    --gold-border: rgba(161, 98, 7, 0.30);
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.09);
+    --teal-border: rgba(15, 118, 110, 0.28);
+    --indigo: #4338ca;
+    --indigo-bg: rgba(67, 56, 202, 0.09);
+    --indigo-border: rgba(67, 56, 202, 0.28);
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.28);
+    --warn: #b45309;
+    --warn-bg: rgba(180, 83, 9, 0.10);
+    --warn-border: rgba(180, 83, 9, 0.30);
+    --danger: #b91c1c;
+    --danger-bg: rgba(185, 28, 28, 0.09);
+    --danger-border: rgba(185, 28, 28, 0.28);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 1px 2px rgba(20, 24, 31, 0.05), 0 10px 26px rgba(20, 24, 31, 0.05);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --surface-3: #20293c;
+      --fg: #edf0f5;
+      --fg-muted: #9aa5b8;
+      --fg-subtle: #78849a;
+      --line: #253045;
+      --line-strong: #364561;
+      --gold: #eab308;
+      --gold-bg: rgba(234, 179, 8, 0.12);
+      --gold-border: rgba(234, 179, 8, 0.34);
+      --teal: #2dd4bf;
+      --teal-bg: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.34);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --indigo-border: rgba(129, 140, 248, 0.34);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.34);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-border: rgba(245, 158, 11, 0.34);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.13);
+      --danger-border: rgba(248, 113, 113, 0.34);
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --surface-3: #20293c;
+    --fg: #edf0f5;
+    --fg-muted: #9aa5b8;
+    --fg-subtle: #78849a;
+    --line: #253045;
+    --line-strong: #364561;
+    --gold: #eab308;
+    --gold-bg: rgba(234, 179, 8, 0.12);
+    --gold-border: rgba(234, 179, 8, 0.34);
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: rgba(45, 212, 191, 0.34);
+    --indigo: #818cf8;
+    --indigo-bg: rgba(129, 140, 248, 0.12);
+    --indigo-border: rgba(129, 140, 248, 0.34);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --ok-border: rgba(52, 211, 153, 0.34);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-border: rgba(245, 158, 11, 0.34);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.13);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 24px 24px 72px;
+  }
+
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 20px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .kicker {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--gold);
+  }
+
+  .nav-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pill-link, .theme-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--fg-muted);
+    text-decoration: none;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s, color 0.15s, background 0.15s;
+  }
+
+  .pill-link:hover, .theme-btn:hover {
+    border-color: var(--gold-border);
+    color: var(--fg);
+  }
+
+  .pill-link.active {
+    background: var(--gold-bg);
+    border-color: var(--gold-border);
+    color: var(--gold);
+  }
+
+  .hero {
+    background: linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 28px 30px;
+    box-shadow: var(--shadow);
+    margin-bottom: 26px;
+  }
+
+  .hero h1 {
+    margin: 0 0 10px;
+    font-size: 27px;
+    line-height: 1.24;
+    letter-spacing: -0.02em;
+  }
+
+  .hero-sub {
+    margin: 0;
+    color: var(--fg-muted);
+    font-size: 14.5px;
+    max-width: 860px;
+  }
+
+  .pair-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 20px;
+  }
+
+  .ver-box {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 15px 18px;
+  }
+
+  .ver-box.after {
+    border-color: var(--ok-border);
+    background: linear-gradient(180deg, var(--ok-bg) 0%, var(--surface) 100%);
+  }
+
+  .ver-box h3 {
+    margin: 0 0 6px;
+    font-size: 15px;
+  }
+
+  .ver-box p {
+    margin: 0;
+    font-size: 12.8px;
+    color: var(--fg-muted);
+  }
+
+  .sec {
+    margin-top: 30px;
+  }
+
+  .sec-head {
+    margin-bottom: 14px;
+  }
+
+  .sec-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -0.015em;
+  }
+
+  .sec-desc {
+    margin: 4px 0 0;
+    color: var(--fg-muted);
+    font-size: 13px;
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px;
+    box-shadow: var(--shadow);
+  }
+
+  .metric-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .metric-card {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .metric-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .metric-title {
+    font-size: 13px;
+    font-weight: 700;
+  }
+
+  .delta {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 800;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+
+  .delta.ok { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-border); }
+  .delta.teal { background: var(--teal-bg); color: var(--teal); border: 1px solid var(--teal-border); }
+  .delta.gold { background: var(--gold-bg); color: var(--gold); border: 1px solid var(--gold-border); }
+  .delta.indigo { background: var(--indigo-bg); color: var(--indigo); border: 1px solid var(--indigo-border); }
+
+  .bar-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .bar-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    font-family: var(--mono);
+  }
+
+  .bar-track {
+    height: 9px;
+    border-radius: 999px;
+    background: var(--surface-3);
+    overflow: hidden;
+  }
+
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+  }
+
+  .bar-fill.before { background: var(--fg-subtle); }
+  .bar-fill.after-ok { background: var(--ok); }
+  .bar-fill.after-teal { background: var(--teal); }
+  .bar-fill.after-gold { background: var(--gold); }
+  .bar-fill.after-indigo { background: var(--indigo); }
+
+  .metric-foot {
+    font-size: 11.8px;
+    color: var(--fg-subtle);
+    line-height: 1.45;
+  }
+
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+
+  .filter-btn {
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-2);
+    color: var(--fg-muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .filter-btn.active {
+    background: var(--gold-bg);
+    border-color: var(--gold-border);
+    color: var(--gold);
+  }
+
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.8px;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+
+  th {
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--fg-subtle);
+    background: var(--surface-2);
+    white-space: nowrap;
+  }
+
+  tr:last-child td { border-bottom: none; }
+
+  tr.hidden { display: none; }
+
+  .nowrap { white-space: nowrap; }
+
+  .pill-ok {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--ok-bg);
+    color: var(--ok);
+    border: 1px solid var(--ok-border);
+    white-space: nowrap;
+  }
+
+  .pill-tag {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--surface-2);
+    color: var(--fg-muted);
+    border: 1px solid var(--line-strong);
+    white-space: nowrap;
+  }
+
+  .timeline {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .tl-card {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .tl-step {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--gold);
+  }
+
+  .tl-card h3 {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.3;
+  }
+
+  .tl-card p {
+    margin: 0;
+    font-size: 12.2px;
+    color: var(--fg-muted);
+    line-height: 1.48;
+  }
+
+  .tl-prs {
+    margin-top: auto;
+    padding-top: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--teal);
+    word-break: break-word;
+  }
+
+  .ladder {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .lad-item {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 16px;
+  }
+
+  .lad-item.current {
+    border-color: var(--ok-border);
+    background: linear-gradient(180deg, var(--ok-bg) 0%, var(--surface-2) 100%);
+  }
+
+  .lad-item.next {
+    border-color: var(--gold-border);
+    border-style: dashed;
+  }
+
+  .lad-ver {
+    font-family: var(--mono);
+    font-size: 15px;
+    font-weight: 800;
+    margin-bottom: 4px;
+  }
+
+  .lad-status {
+    font-size: 11.5px;
+    font-weight: 700;
+    margin-bottom: 8px;
+    color: var(--fg-subtle);
+  }
+
+  .lad-item.current .lad-status { color: var(--ok); }
+  .lad-item.next .lad-status { color: var(--gold); }
+
+  .lad-desc {
+    font-size: 12.4px;
+    color: var(--fg-muted);
+    line-height: 1.5;
+  }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.88em;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    padding: 1px 5px;
+    border-radius: 5px;
+    color: var(--fg);
+  }
+
+  footer {
+    margin-top: 38px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--fg-subtle);
+  }
+
+  @media (max-width: 980px) {
+    .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .timeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ladder { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @media (max-width: 640px) {
+    .pair-grid, .metric-grid, .timeline, .ladder { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="topbar">
+    <div class="kicker">Olympus4SWE · Release Evolution v0.2.0 → v0.3.0</div>
+    <div class="nav-pills">
+      <a class="pill-link" href="architecture-v03.html">v0.3.0 架构全景</a>
+      <a class="pill-link active" href="v02-to-v03-evolution.html">v0.2.0 → v0.3.0 演进对比</a>
+      <a class="pill-link" href="../v0.2.0/v01-to-v02-evolution.html">v0.1.0 → v0.2.0 演进</a>
+      <a class="pill-link" href="../v0.1.0/architecture.html">v0.1.0 归档</a>
+      <button id="theme-toggle" class="theme-btn" type="button">主题：自动</button>
+    </div>
+  </div>
+
+  <!-- Hero -->
+  <header class="hero">
+    <h1>从“架构成型”到“端到端真机实证与原生 CLI 控制面”</h1>
+    <p class="hero-sub">
+      本页记录 <code>v0.2.0</code>（<code>16cac1f</code>）到 <code>v0.3.0</code>（<code>3de7685</code>）之间的 <strong>30 次已验证主线合并</strong>、核心量化对比以及在真实目标应用 <code>blacknote-v2</code> 上执行的纯视觉、零接口黑盒 QA 验收数据。
+    </p>
+
+    <div class="pair-grid">
+      <div class="ver-box">
+        <h3>Before · <code>v0.2.0</code>（<code>16cac1f</code> / Before 基线 <code>c0ee4e3</code>）</h3>
+        <p>六层架构与四实体骨架已建立，但 Hermes 仍使用无状态 <code>--no-session --no-tools</code> 重放、独立验货员缺少运行态 <code>bash</code> 与独立取证目录、5 类工作流存在阶段交接 P0/P1 阻断。</p>
+      </div>
+      <div class="ver-box after">
+        <h3>After · <code>v0.3.0</code>（<code>3de7685</code> · 2026-12-27）</h3>
+        <p>Hermes 升级为原生外部 CLI 持久会话 + 标准 MCP（二轮 Token <code>-84.5%</code>）；Argus 独立验货 <code>11/11 PASS</code>（<code>27</code> 实机截图 + <code>6</code> 日志）；<code>blacknote-v2</code> 重启持久化 <code>7/7 PASS</code>；5 套工作流矩阵全通且零 Forensic 错误。</p>
+      </div>
+    </div>
+  </header>
+
+  <!-- Section 1: Quantitative Metrics Comparison -->
+  <section class="sec">
+    <div class="sec-head">
+      <h2 class="sec-title">1. 核心实测指标量化对比（真机与 Git 实证）</h2>
+      <p class="sec-desc">所有数字来自 2026-12-27 实机 Vision QA 终审报告、<code>pi 1.12.0</code> 实测与主线 Git 历史。</p>
+    </div>
+
+    <div class="panel">
+      <div class="metric-grid">
+        <div class="metric-card">
+          <div class="metric-head">
+            <span class="metric-title">Hermes 二轮 Input Tokens</span>
+            <span class="delta teal">-84.5%</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>Before (无状态重放)</span><span>14,974</span></div>
+            <div class="bar-track"><div class="bar-fill before" style="width: 100%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>After (持久 CLI+MCP)</span><span>2,324</span></div>
+            <div class="bar-track"><div class="bar-fill after-teal" style="width: 15.5%;"></div></div>
+          </div>
+          <div class="metric-foot">PR <code>#558</code>：live <code>pi 1.12.0</code> 实测，物理只读零越权写仓。</div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-head">
+            <span class="metric-title">Argus 独立验货通过项（J3）</span>
+            <span class="delta ok">11 / 11 PASS</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>Before (无 os_bwrap)</span><span>0 / 11 (0 图)</span></div>
+            <div class="bar-track"><div class="bar-fill before" style="width: 4%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>After (#561/#565)</span><span>11 / 11 (27 图)</span></div>
+            <div class="bar-track"><div class="bar-fill after-ok" style="width: 100%;"></div></div>
+          </div>
+          <div class="metric-foot">零未验证项，产出 27 张实机截图 + 6 份脱敏日志，零 console/4xx-5xx 错。</div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-head">
+            <span class="metric-title">blacknote-v2 单测与重启 E2E</span>
+            <span class="delta ok">+81.1% 单测</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>初版交付单测</span><span>37 / 37</span></div>
+            <div class="bar-track"><div class="bar-fill before" style="width: 55.2%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>5 套工作流迭代后</span><span>67 / 67</span></div>
+            <div class="bar-track"><div class="bar-fill after-ok" style="width: 100%;"></div></div>
+          </div>
+          <div class="metric-foot">J4 实机 <code>7/7</code> 旅程全通（含 <code>systemctl --user restart</code> 重启留存），<code>forensics = 0</code>。</div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-head">
+            <span class="metric-title">pstack_hillclimb 500 笔记基准</span>
+            <span class="delta gold">1.72x / 1.63x</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>基线中位耗时 (沙盒)</span><span>12.187 ms</span></div>
+            <div class="bar-track"><div class="bar-fill before" style="width: 100%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>5 轮优化后 (沙盒)</span><span>7.070 ms</span></div>
+            <div class="bar-track"><div class="bar-fill after-gold" style="width: 58.0%;"></div></div>
+          </div>
+          <div class="metric-foot">宿主复测 <code>12.778 → 7.853 ms</code>（<code>1.63x</code>），Iter 1 退步自动回退，<code>EQUIVALENCE=PASS</code>。</div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-head">
+            <span class="metric-title">零剧透自然语言检索优化</span>
+            <span class="delta indigo">2.19x / 1.73x</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>中文检索提速</span><span>2.19x</span></div>
+            <div class="bar-track"><div class="bar-fill after-indigo" style="width: 100%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>英文检索提速</span><span>1.73x</span></div>
+            <div class="bar-track"><div class="bar-fill after-teal" style="width: 79%;"></div></div>
+          </div>
+          <div class="metric-foot">仅凭自然语言性能需求、零实现提示，由工作流自动完成基准定位与等价提速。</div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-head">
+            <span class="metric-title">仓库资产稳健演进（Git 实测）</span>
+            <span class="delta ok">+30 PRs</span>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>单测文件 (v0.2.0 → v0.3.0)</span><span>95 → 101</span></div>
+            <div class="bar-track"><div class="bar-fill after-ok" style="width: 100%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label"><span>后端 Py / 前端 TS 模块</span><span>113 / 170</span></div>
+            <div class="bar-track"><div class="bar-fill after-teal" style="width: 94%;"></div></div>
+          </div>
+          <div class="metric-foot">后端 <code>110 → 113</code>、单测 <code>95 → 101</code>、前端 TS <code>168 → 170</code>，CI 11/11 全绿。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: Filterable Before vs After Table -->
+  <section class="sec">
+    <div class="sec-head">
+      <h2 class="sec-title">2. Before vs. After 核心维度对照表</h2>
+      <p class="sec-desc">按领域筛选，对比 <code>v0.2.0</code> 基线与 <code>v0.3.0</code> 终态的真实工程变化。</p>
+    </div>
+
+    <div class="panel">
+      <div class="filter-bar" role="group" aria-label="对照维度筛选">
+        <button class="filter-btn active" type="button" data-cat="all">全部维度</button>
+        <button class="filter-btn" type="button" data-cat="control">控制面与护栏</button>
+        <button class="filter-btn" type="button" data-cat="verify">独立验货</button>
+        <button class="filter-btn" type="button" data-cat="ui">Trust-2 前端</button>
+        <button class="filter-btn" type="button" data-cat="workflow">工作流与沙盒</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 18%;">维度</th>
+              <th style="width: 31%;">Before（v0.2.0 / c0ee4e3）</th>
+              <th style="width: 37%;">After（v0.3.0 / 3de7685）</th>
+              <th style="width: 14%;">状态与 PR</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr data-cat="control">
+              <td><strong>Hermes 控制面</strong></td>
+              <td>无状态 <code>--no-session --no-tools</code> 单次长上下文重放，二轮输入 <code>14,974</code> tokens</td>
+              <td>原生外部 CLI 持久会话 + <code>LocalMcpBridge</code>/<code>HermesMcpBridge</code>，二轮降至 <code>2,324</code> tokens，物理只读零越权</td>
+              <td><span class="pill-ok">已实测</span><br /><code>#558</code></td>
+            </tr>
+            <tr data-cat="control">
+              <td><strong>Stage 1 意图护栏</strong></td>
+              <td>自由修订后陈旧阻断项残留反锁确认按钮；验收漏项在编码后才暴露</td>
+              <td>重综合自动核销陈旧阻断项 + <code>accept_risk</code> 一等逃生通道 + 执行前拦截验收漏项与技术栈核验</td>
+              <td><span class="pill-ok">已闭环</span><br /><code>#523 #538</code></td>
+            </tr>
+            <tr data-cat="control">
+              <td><strong>上游容错与计步</strong></td>
+              <td>Pi 错误消息消耗 <code>max_steps</code>；瞬态断流直接中断或形成僵尸 <code>orch</code></td>
+              <td>错误消息不计步；保留 <code>provider_error</code> 并置为可恢复 <code>PAUSED</code>；结构化 <code>status_code</code> + 正则原档位退避重试</td>
+              <td><span class="pill-ok">已闭环</span><br /><code>#544 #546 #548 #553</code></td>
+            </tr>
+            <tr data-cat="verify">
+              <td><strong>Argus 独立真跑</strong></td>
+              <td>无运行态 <code>bash</code> 与独立取证目录，<code>0/11</code> 通过（6 未验证、0 截图）</td>
+              <td><code>os_bwrap</code> 隔离 <code>bash</code> + 独立 <code>artifacts_dir</code> + 未跟踪/暂存/无 HEAD 工作区守卫，<code>11/11 PASS</code>（27 图 + 6 日志）</td>
+              <td><span class="pill-ok">11/11 PASS</span><br /><code>#561 #565</code></td>
+            </tr>
+            <tr data-cat="verify">
+              <td><strong>纯视觉黑盒 QA</strong></td>
+              <td>单测全绿但前端真机交互与重启留存缺乏端到端黑盒盲测</td>
+              <td>建立零 API <code>1440×900</code> 截图驱动 QA 框架 + <code>systemd-run --user</code> 守护隔离，<code>blacknote-v2</code> J4 <code>7/7 PASS</code></td>
+              <td><span class="pill-ok">7/7 PASS</span><br /><code>#536 #542</code></td>
+            </tr>
+            <tr data-cat="ui">
+              <td><strong>Trust-2 交付与证据窗</strong></td>
+              <td>交棒重试卡被旧分支覆盖、worker 计数混入历史波次、L0 露 raw <code>option_id</code>、L1 滚动残留</td>
+              <td>按 delegation 隔离 worker、解耦直接派工与交棒文案、去 raw <code>option_id</code>、L1 滚动复位 + 行内 Markdown + <code>active_pause</code> 横幅</td>
+              <td><span class="pill-ok">已收敛</span><br /><code>#531–#588</code></td>
+            </tr>
+            <tr data-cat="workflow">
+              <td><strong>沙盒与 5 套工作流</strong></td>
+              <td><code>CraftStage</code> 丢 scope、<code>bwrap</code> 缺 Node、<code>hillclimb</code> 缺未提交基线、<code>_spec_forbidden_paths</code> 误禁写范围</td>
+              <td>Node 工具链只读挂载 + 拦截 21 项危险标志；自动物化未提交冻结基线；中英文例外子句消歧；5 套工作流全通</td>
+              <td><span class="pill-ok">5/5 PASS</span><br /><code>#569–#584</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 3: Step 5 Five-Workflow Matrix -->
+  <section class="sec">
+    <div class="sec-head">
+      <h2 class="sec-title">3. Step 5 五套工作流真机验收矩阵（<code>blacknote-v2</code>）</h2>
+      <p class="sec-desc">在纯视觉零接口黑盒协议下，真实驱动 <code>pi / google-ai-ultra/gemini-helium (high)</code> 逐一打通的端到端验收记录。</p>
+    </div>
+
+    <div class="panel">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>序号</th>
+              <th>工作流</th>
+              <th>端到端耗时</th>
+              <th>关键交付与量化实证</th>
+              <th>单测变化</th>
+              <th>Forensic</th>
+              <th>结果</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>5.1</code></td>
+              <td><strong><code>pstack_bugfix</code></strong></td>
+              <td><code>3m 39s</code></td>
+              <td>修复 <code>extractPlainSummary</code> 保留 <code>C#</code>/<code>F#</code> 与 <code>snake_case</code>；STAGE 04/05/06 全 <code>1/1</code>（修复 <code>#569</code>/<code>#570</code>/<code>#572</code>）</td>
+              <td class="nowrap"><code>42 → 46</code></td>
+              <td><code>0</code></td>
+              <td><span class="pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td><code>5.2</code></td>
+              <td><strong><code>pstack_craft</code></strong></td>
+              <td><code>5m 01s</code></td>
+              <td>6 阶段全亮（含 Momus 冷启动盲审 <code>pass</code> + <code>verify_surface</code>）；交付阅读时长估算 + 全局快捷键 <code>/</code> 与 <code>Escape</code></td>
+              <td class="nowrap"><code>46 → 57</code></td>
+              <td><code>0</code></td>
+              <td><span class="pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td><code>5.3</code></td>
+              <td><strong><code>pstack_arena</code></strong></td>
+              <td><code>6m 37s</code></td>
+              <td>双 worktree 盲审竞速 <code>winner_plus_graft</code>：<code>cand_2</code>（<code>9.35</code>）胜 <code>cand_1</code>（<code>8.71</code>）并嫁接显式 <code>mrr === 1</code> 断言，交付 516 行 <code>src/search.js</code></td>
+              <td class="nowrap"><code>57 → 66</code></td>
+              <td><code>0</code></td>
+              <td><span class="pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td><code>5.4</code></td>
+              <td><strong><code>pstack_hillclimb</code></strong></td>
+              <td><code>8m 06s</code></td>
+              <td><code>bwrap</code> 内 5 轮 500 笔记基准迭代（Iter 1 退步自动回退，Iter 2–5 保留）：沙盒 <strong><code>12.187 → 7.070 ms</code>（<code>1.72x</code>）</strong>，宿主 <strong><code>1.63x</code></strong>，<code>EQUIVALENCE=PASS</code>（闭环 <code>#574</code>/<code>#576</code>/<code>#579</code>/<code>#580</code>）</td>
+              <td class="nowrap"><code>66 / 66</code></td>
+              <td><code>0</code></td>
+              <td><span class="pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td><code>5.5a</code></td>
+              <td><strong><code>investigate</code></strong></td>
+              <td><code>98s</code></td>
+              <td>严格只读零改仓，精准定位 <code>HEAD /api/health</code>（404）与 <code>HEAD /</code>（405）及 <code>sendJson</code>/<code>serveStaticFile</code> 需空体</td>
+              <td class="nowrap"><code>66 / 66</code></td>
+              <td><code>0*</code></td>
+              <td><span class="pill-ok">PASS</span></td>
+            </tr>
+            <tr>
+              <td><code>5.5b</code></td>
+              <td><strong><code>repo_fast_patch</code></strong></td>
+              <td><code>2m 58s</code></td>
+              <td>闭环 <code>#582</code>/<code>#584</code> 后 <strong>Attempt 1/3 一次通过</strong>，<code>+49/-2</code> 严格限 <code>src/app.js</code> 与 <code>tests/api.test.js</code>，Argus 冷启动复核通过</td>
+              <td class="nowrap"><code>66 → 67</code></td>
+              <td><code>0</code></td>
+              <td><span class="pill-ok">PASS</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="margin: 10px 0 0; font-size: 11.8px; color: var(--fg-subtle);">*注：<code>5.5a</code> 期间出现 1 次 WSL 瞬态网络抖动 <code>ERR_NETWORK_CHANGED</code>，应用层 console / HTTP 错误均为 <code>0</code>。</p>
+    </div>
+  </section>
+
+  <!-- Section 4: 5-Track Timeline -->
+  <section class="sec">
+    <div class="sec-head">
+      <h2 class="sec-title">4. v0.2.0 → v0.3.0 五条演进主线时间轴</h2>
+      <p class="sec-desc">30 次主线合并按工程演进脉络归类，每条主线均有明确问题源头与合入闭环。</p>
+    </div>
+
+    <div class="panel">
+      <div class="timeline">
+        <div class="tl-card">
+          <div class="tl-step">TRACK 01</div>
+          <h3>Trust-2 交棒连续流与证据抽屉</h3>
+          <p>打通 <code>orch-*</code> 绑定、详情下钻、按 delegation 隔离 worker、L1 证据窗滚动/Markdown 与去 raw <code>option_id</code>。</p>
+          <div class="tl-prs">#528 · #531 · #534 · #540 · #562 · #566 · #588</div>
+        </div>
+        <div class="tl-card">
+          <div class="tl-step">TRACK 02</div>
+          <h3>Stage 1 意图护栏与验收前置门禁</h3>
+          <p>重综合核销陈旧阻断、<code>accept_risk</code> 一等逃生通道、执行前拦截验收漏项与设计技术栈核验。</p>
+          <div class="tl-prs">#523 · #538</div>
+        </div>
+        <div class="tl-card">
+          <div class="tl-step">TRACK 03</div>
+          <h3>Hermes 原生 CLI 会话 + MCP</h3>
+          <p>废弃无状态重载，落地 <code>LocalMcpBridge</code>/<code>HermesMcpBridge</code>、物理只读与实时工具流，二轮 Token 降 84.5%。</p>
+          <div class="tl-prs">#558</div>
+        </div>
+        <div class="tl-card">
+          <div class="tl-step">TRACK 04</div>
+          <h3>Argus 真跑沙盒与 Vision QA 排雷</h3>
+          <p>开启 <code>os_bwrap</code> + <code>artifacts_dir</code>、错误不计步、瞬态退避重试、Node 沙盒与 5 套工作流 P0/P1 全清零。</p>
+          <div class="tl-prs">#536 · #541–#553 · #561–#584</div>
+        </div>
+        <div class="tl-card">
+          <div class="tl-step">TRACK 05</div>
+          <h3>主页焕新与课程送审归档</h3>
+          <p>重构 <code>README.md</code>/<code>GUIDE.md</code>，归档 <code>送审/</code> 4 篇亲历工程笔记、12 分钟答辩大纲与 8 支实录索引。</p>
+          <div class="tl-prs">#551 · #554 · #586</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 5: 4-Stage Roadmap Ladder -->
+  <section class="sec">
+    <div class="sec-head">
+      <h2 class="sec-title">5. 四阶段版本演进阶梯（v0.1.0 → v0.4.0）</h2>
+      <p class="sec-desc">每一代版本均配有可离线复核的架构与演进可视化归档。</p>
+    </div>
+
+    <div class="panel">
+      <div class="ladder">
+        <div class="lad-item">
+          <div class="lad-ver">v0.1.0</div>
+          <div class="lad-status">已发布 · 2026-11-25</div>
+          <div class="lad-desc">确定性 SDLC 控制面、声明式 Workflow 引擎、Meta-Harness 外部驱动隔离与 Ariadne 观测台。</div>
+        </div>
+        <div class="lad-item">
+          <div class="lad-ver">v0.2.0</div>
+          <div class="lad-status">已发布 · 2026-12-27</div>
+          <div class="lad-desc">六层完整架构成型：零自研 Coding Agent、12 条工作流、Zeus+Hermes、Nyx 本地资产与 Trust-1 四实体骨架。</div>
+        </div>
+        <div class="lad-item current">
+          <div class="lad-ver">v0.3.0</div>
+          <div class="lad-status">当前版本 · 2026-12-27</div>
+          <div class="lad-desc">端到端真机实证与原生 CLI 控制面：Hermes CLI+MCP、Trust-2 连续流、Argus <code>11/11</code>、<code>blacknote-v2</code> <code>7/7</code> 与 5 套工作流全通。</div>
+        </div>
+        <div class="lad-item next">
+          <div class="lad-ver">v0.4.0</div>
+          <div class="lad-status">下一里程碑 · Rail → Fence</div>
+          <div class="lad-desc">Markdown Skills 软约束 + 确定性物理原语（隔离沙盒/冻结基准/冷启动盲审/真跑验货）+ 动态事件驱动拓扑与内置视觉验货。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>Olympus4SWE <code>v0.3.0</code> · Self-Contained Offline Evolution Archive（零外部 CDN 依赖）</span>
+    <span>Evidence Grounded in <code>v0.2.0 (16cac1f)</code> .. <code>3de7685</code> &amp; 2026-12-27 Vision QA</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  const root = document.documentElement;
+  const btn = document.getElementById("theme-toggle");
+  const modes = ["auto", "light", "dark"];
+  const labels = { auto: "主题：自动", light: "主题：浅色", dark: "主题：深色" };
+  let idx = 0;
+
+  function applyTheme(mode) {
+    if (mode === "auto") {
+      root.removeAttribute("data-theme");
+    } else {
+      root.setAttribute("data-theme", mode);
+    }
+    btn.textContent = labels[mode];
+  }
+
+  btn.addEventListener("click", function () {
+    idx = (idx + 1) % modes.length;
+    applyTheme(modes[idx]);
+  });
+
+  const filterBtns = document.querySelectorAll(".filter-btn");
+  const rows = document.querySelectorAll("tbody tr[data-cat]");
+  filterBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      const cat = b.getAttribute("data-cat");
+      filterBtns.forEach(function (x) { x.classList.toggle("active", x === b); });
+      rows.forEach(function (r) {
+        const show = cat === "all" || r.getAttribute("data-cat") === cat;
+        r.classList.toggle("hidden", !show);
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>

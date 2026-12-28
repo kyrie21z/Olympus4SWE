@@ -93,17 +93,18 @@ uv run olympus memory search "退款分摊"           # 检索 Nyx 本地 Markdo
 
 ### 仓内可溯源实测基线
 - **端到端对照（`BlackNote Dev`，同基于 `qwen3.8-flash`）**：单兵 `Pure Pi 1.5.2` 5 分钟快速产出 1,450 行单体原型（约 ¥0.23）；`Olympus4SWE v0.1.0` 承接更重的 5 能力规格，4 波次 7 切片并行交付 33 文件 / 6,804 行工程，0-token 逃生舱拦截自愈 1 次裸 `# noqa`，达成 **`27/27` 交付验收 + `9/9` Playwright 重启 E2E 全绿**（约 ¥4.65）——详见 [实拍对照页](docs/releases/v0.1.0/blacknote-pure-pi-vs-o4e.html) 与 [完整对比说明](docs/GUIDE.md#工程验证与实测对照)。
+- **`v0.3.0` 全链路纯视觉黑盒实测（`blacknote-v2`）**：Hermes 迁移原生外部 CLI 持久会话 + MCP 后二轮输入 Token 由 `14,974` 降至 `2,324`（`-84.5%`）；Argus `os_bwrap` 独立验货 **`11/11 PASS`**（`27` 张实机截图 + `6` 份脱敏日志，零 `console`/4xx-5xx 错误）；交付物重启持久化 E2E **`7/7 PASS`**；5 套工作流矩阵 **`5/5 PASS`**（含 `pstack_hillclimb` `1.72x` 沙盒 / `1.63x` 宿主提速）；零剧透自然语言检索优化达 **`2.19x` 中文 / `1.73x` 英文**提速——详见 [v0.3.0 演进对比](docs/releases/v0.3.0/v02-to-v03-evolution.html)。
 - **路由与决策评测**：Zeus Routing v2 54 例无剧透实测 Strict Top-1 **`93.6%`**、Deliberative Overkill **`0.0%`**（[报告](tests/evals/reports/zeus_routing_v2_live_v1/summary.md)）；多视角审议较常规蓝图 Tradeoff 权衡覆盖提升 **`+43.3%`**（[报告](tests/evals/reports/deliberative_blueprint_baseline_v1/summary.md)）。
-- **机械质量门禁**：全仓 **`94` 个**单测 / 契约 / 架构不变量 / Playwright 浏览器测试文件，CI 机械强制 **7 条架构红线**（[test_architecture_invariants.py](tests/unit/test_architecture_invariants.py)）。
+- **机械质量门禁**：全仓 **`101` 个**单测 / 契约 / 架构不变量 / Playwright 浏览器测试文件，CI 机械强制 **7 条架构红线**（[test_architecture_invariants.py](tests/unit/test_architecture_invariants.py)）。
 
 ### 四阶段版本演进（`v0.1.0` → `v0.4.0`）
 
 | 版本 | 状态 | 核心交付 |
 | :--- | :---: | :--- |
-| **`v0.1.0`** | 已发布 | 确定性 SDLC 控制面底座、声明式 Workflow 引擎、Meta-Harness 外部驱动隔离与 Ariadne 观测台。 |
-| **`v0.2.0`** | 架构已成型 *(归档中)* | 完整多层架构立起来：Zeus + Hermes + Nyx 本地资产 + 独立验证四实体骨架 + 双层前端工作台。 |
-| **`v0.3.0`** | **2026-12-30 送审目标** | 端到端真机跑通与 Trust 证据闭环：堵死假绿灯、打通裁决交棒连续信任流（Trust-2）、`blacknote-v2` 端到端实跑过关。 |
-| **`v0.4.0`** | 下一阶段演进 | **Rail → Fence（轨道改护栏）**：执行全面松绑为 Tool-First 按需调用，仅死守隔离沙盒、仓外隐藏保底集、冷启动真跑验货 3 条硬护栏，并集成视觉驱动的模拟点击验货。 |
+| **`v0.1.0`** | 已发布 (`2026-11-25`) | 确定性 SDLC 控制面底座、声明式 Workflow 引擎、Meta-Harness 外部驱动隔离与 Ariadne 观测台（[归档](docs/releases/v0.1.0/README.md)）。 |
+| **`v0.2.0`** | 已发布 (`2026-12-27`) | 完整多层架构立起来：Zeus + Hermes + Nyx 本地资产 + 独立验证四实体骨架 + 双层前端工作台（[归档](docs/releases/v0.2.0/README.md)）。 |
+| **`v0.3.0`** | **已发布 (`2026-12-27`)** | 端到端真机实证与原生 CLI 控制面：Hermes 持久 CLI+MCP、Trust-2 裁决交棒与 L0/L1 证据抽屉、Stage 1 意图护栏、Argus `os_bwrap` 独立验货 `11/11` 与 5 套工作流矩阵全通（[归档](docs/releases/v0.3.0/README.md)）。 |
+| **`v0.4.0`** | 下一阶段演进 | **`Rail → Fence`（轨道改护栏）**：以 **Markdown Skills（软认知约束）+ 确定性物理原语（隔离 worktree/`bwrap`、冻结 benchmark keep/revert、冷启动盲审、独立真跑验货）+ 动态事件驱动拓扑**替代静态串联多步 YAML 轨道，并内化视觉驱动的模拟点击验货。 |
 
 ---
 
@@ -111,7 +112,7 @@ uv run olympus memory search "退款分摊"           # 检索 Nyx 本地 Markdo
 
 - [产品架构与设计主文档（`docs/ARCHITECTURE.md`）](docs/ARCHITECTURE.md) · [本地交互式全景图（`docs/architecture-v2.html`）](docs/architecture-v2.html)
 - [深度技术手册（产品定位对比 · CLI 速查 · 7 条 CI 不变量 · 仓库结构）](docs/GUIDE.md)
-- [版本历史（`CHANGELOG.md`）](CHANGELOG.md) · [v0.1.0 可视化归档](docs/releases/v0.1.0/README.md) · [BlackNote 纵向基准](benchmarks/blacknote/HISTORY.md)
+- [版本历史（`CHANGELOG.md`）](CHANGELOG.md) · [v0.3.0 可视化归档](docs/releases/v0.3.0/README.md) · [v0.2.0 可视化归档](docs/releases/v0.2.0/README.md) · [v0.1.0 可视化归档](docs/releases/v0.1.0/README.md) · [BlackNote 纵向基准](benchmarks/blacknote/HISTORY.md)
 - [仓库工程契约（`AGENTS.md`）](AGENTS.md) · [贡献指南（`CONTRIBUTING.md`）](CONTRIBUTING.md) · [领域术语表（`GLOSSARY.md`）](GLOSSARY.md)
 
 MIT License — 详见 [LICENSE](LICENSE)。

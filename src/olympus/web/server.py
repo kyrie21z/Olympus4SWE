@@ -1841,7 +1841,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
 
     api = _AriadneFastAPI(
         title="Olympus4SWE Ariadne API",
-        version="0.1.0",
+        version=__version__,
         default_response_class=_NoStoreJSONResponse,
         redirect_slashes=False,
         lifespan=_lifespan,

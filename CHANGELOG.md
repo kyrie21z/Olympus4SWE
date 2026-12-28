@@ -4,6 +4,37 @@ All notable changes to Olympus4SWE are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-27
+
+End-to-end live-verified milestone (**"End-to-End Trust & Native CLI Control Plane"**), covering 30 verified first-parent merges on `main` from `v0.2.0` (`16cac1f`) to `3de7685`.
+
+### Added
+
+- **Hermes native external CLI persistent sessions and standard MCP control plane (`#558`).** Replaced stateless `--no-session --no-tools` per-turn prompt replay with persistent external CLI sessions backed by `LocalMcpBridge` / `HermesMcpBridge`, physical read-only workspace boundaries, and live `hermes.tool_called` event projection. Live `pi 1.12.0` verification reduced Turn 2 input tokens from `14,974` to `2,324` (`-84.5%`) while keeping zero unauthorized repository writes.
+- **Stage 1 Intent Guardrail and pre-execution acceptance gates (`#523`, `#538`).** Added resynthesis blocker reconciliation so superseded blockers clear automatically after natural-language revisions, promoted `accept_risk` to a first-class L0 decision control with direct blocker jump links, enforced pre-execution interception of uncovered acceptance clauses, and added delivery-time verification against the approved design tech stack.
+- **Trust-2 post-ruling delivery flow and L0/L1 evidence drawer (`#528`, `#531`, `#534`, `#540`, `#562`, `#566`, `#588`).** Bound live `orch-*` runs to Zeus delegations with one-click Ariadne orchestration detail jumps, enforced zero false-green delivery receipts backed by real screenshots and redacted logs in the L1 evidence modal, isolated Hermes handoff worker progress per delegation, decoupled direct dispatch copy from spec handoff copy, and removed raw `option_id` noise from L0 ruling cards.
+- **Independent Verifier runtime execution and pure-vision black-box QA harness (`#536`, `#542`, `#561`, `#565`).** Enabled `os_bwrap`-isolated runtime `bash` execution and dedicated `artifacts_dir` staging for Argus Independent Verifier with pre/post workspace mutation guards (`??`, staged `A `, unborn `HEAD`, cross-driver staging), and introduced the pure-vision, zero-API black-box frontend QA harness (`tests/evals/vision_qa/`) with `systemd-run --user` daemon isolation.
+- **Course submission archive and refreshed project documentation (`#551`, `#554`, `#586`).** Revamped the GitHub homepage `README.md`, `docs/GUIDE.md`, and unified `v0.3.0` visuals (`#551`), added the `送审/` pre-defense and submission archive (4 first-hand engineering notes, 12-minute pre-defense PPT outline, demo recording guide, and 4-column `贡献分配表.csv`, `#554`, `#586`), and archived offline-readable `v0.3.0` architecture and `v0.2.0 → v0.3.0` evolution HTML visuals under [`docs/releases/v0.3.0/`](docs/releases/v0.3.0/README.md).
+
+### Changed
+
+- **Package, runtime, and OpenAPI version metadata.** Updated `pyproject.toml`, `uv.lock`, `olympus.__version__`, `/healthz`, and FastAPI OpenAPI (`src/olympus/web/openapi.json` + synced web static bundle) from `0.2.0` (and legacy OpenAPI `0.1.0`) to `0.3.0`.
+- **Node/JS toolchain support and narrow `bwrap` sandboxing (`#574`, `#576`).** Added Node/JS toolchain managers to `trusted_system_bin_dirs` and read-only `bwrap` mounts while blocking 21 dangerous Node CLI flags, `node exit=9`, symlink bypasses in `is_exact_sys_exe`, and root-symlink leakage in `toolchain_env_overrides`.
+- **Session graph projection and Run Detail pause surfacing (`#570`, `#572`, `#580`).** Persisted `graph.node_*` lifecycle events in `SessionRunner` to project `pstack` `stage_pipeline` views, hardened `RunSupervisor` ownership boundaries (`actor="session"`), surfaced non-clarification pause reasons (`pause_kind`) in Run Detail, and aligned credential redaction across backend and frontend.
+
+### Fixed
+
+- **Hermes resilience, error accounting, and retry recovery (`#541`, `#544`, `#546`, `#548`, `#553`).** Prevented Pi error messages from consuming `max_steps` budget (`#544`), unblocked Hermes handoff retry cards from stale Stage 1 branches and rendered rail Markdown (`#541`), preserved `provider_error` while moving zombie `orch` runs to recoverable `PAUSED` (`#546`), and added same-tier backoff retries for transient upstream drops using structured `status_code` and regex boundaries (`#548`, `#553`).
+- **Workflow scope, hillclimb frozen baselines, and L0/L1 UI convergence (`#562`, `#566`, `#569`, `#579`, `#582`, `#584`).** Preserved `state`/persisted `write_scope` in `CraftStage` when `sketch is None` (`#569`), materialized untracked or dirty host `frozen_paths` into isolated `HillclimbStage` worktree baselines (`#579`), fixed `_spec_forbidden_paths` false-positive scope locks across exception clauses, line-pinned references, requirement targets, and Chinese/English punctuation boundaries (`#582`, `#584`), and fixed Zeus handoff queue counts, L1 modal scroll reset and inline Markdown, and step-2 wave convergence (`#562`, `#566`).
+
+### Verified
+
+- **End-to-end unattended pure-vision black-box QA (`blacknote-v2`, `ad9c3ce` / `3de7685`).**
+  - **Independent verification (`J3`):** `11/11 PASS` (`0` unverified) with `27` real runtime screenshots and `6` redacted logs; `0` browser `console.error`, `pageerror`, or HTTP 4xx/5xx forensic errors.
+  - **Delivered product persistence E2E (`J4`):** `7/7` user journeys passed against live `blacknote-v2`, including data persistence across `systemctl --user restart`, with `0` forensic errors.
+  - **5-workflow real-machine acceptance matrix (`J5.1–J5.5`):** `5/5 PASS` (`pstack_bugfix`, `pstack_craft`, `pstack_arena` `winner_plus_graft` `9.35` vs `8.71`, `pstack_hillclimb` `1.72x` sandbox / `1.63x` host median speedup `12.187 ms → 7.070 ms` with `EQUIVALENCE=PASS`, and `investigate` + `repo_fast_patch`); `blacknote-v2` unit tests grew from `37` to `67/67`.
+  - **Spoiler-free natural-language optimization:** Achieved `2.19x` Chinese and `1.73x` English retrieval speedup on real natural-language performance requests without implementation hints.
+
 ## [0.2.0] - 2026-12-27
 
 Multi-layer architecture milestone (**"Establishing the Full Multi-Layer Architecture"**), covering 167 first-parent merges on `main` from `v0.1.0` (`8d99eed`; `CHANGELOG [0.1.0]` cutoff `1b4fc18`, with release-tail polish in `#168`, `#170`, `#172`, `#174`, `#176`, `#179`) to `5aba8ae`.

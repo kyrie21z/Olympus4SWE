@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -10,6 +11,7 @@ from uuid import uuid4
 from olympus.core.global_contracts import fence_untrusted_data
 from olympus.memory.contracts import (
     DREAM_ID_RE,
+    MAX_RULING_PREFERENCES,
     PROFILE_RECOMMENDED_MAX_CHARS,
     DreamPlan,
     DreamReport,
@@ -764,7 +766,51 @@ class NyxDreamer:
         return report.model_copy(update={"report_path": str(saved)})
 
 
-_MAX_RULING_PREFERENCE_BULLETS = 20
+_MAX_RULING_PREFERENCE_BULLETS = MAX_RULING_PREFERENCES
+_MAX_RULING_PREF_LEDGER_KEYS = 500
+_RULING_BULLET_PREFIX_RE = re.compile(r"^-\s+\*\*\d{4}-\d{2}-\d{2}\*\*\s*\|\s*")
+_LEGACY_OVERRIDE_SUFFIX_RE = re.compile(
+    r"\s*\(\s*`override:[^`]+`\s*(?:,\s*`escalation:[^`]+`\s*)?\)\s*$"
+)
+
+
+def _ruling_pref_ledger_path(vault: NyxVault, target_key: str) -> Path:
+    return vault.dream_dir / f"ruling_prefs_{target_key}.json"
+
+
+def _load_ruling_pref_ledger(vault: NyxVault, target_key: str) -> list[str]:
+    path = _ruling_pref_ledger_path(vault, target_key)
+    vault._assert_no_symlinks(path)
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if isinstance(item, str) and item]
+
+
+def _save_ruling_pref_ledger(vault: NyxVault, target_key: str, keys: list[str]) -> None:
+    path = _ruling_pref_ledger_path(vault, target_key)
+    vault.dream_dir.mkdir(parents=True, exist_ok=True)
+    vault._assert_no_symlinks(path)
+    bounded = list(dict.fromkeys(keys))[-_MAX_RULING_PREF_LEDGER_KEYS:]
+    vault._atomic_write_text(path, json.dumps(bounded, ensure_ascii=False, indent=2) + "\n")
+
+
+def _normalize_ruling_pref_text(bullet_or_rule: str) -> str:
+    """Normalize a Ruling Preferences bullet (legacy or denoised) or rule text for dedup."""
+    text = bullet_or_rule.strip()
+    text = _RULING_BULLET_PREFIX_RE.sub("", text)
+    text = _LEGACY_OVERRIDE_SUFFIX_RE.sub("", text)
+    return " ".join(text.split()).lower()
+
+
+def _ruling_pref_content_hash(rule_text: str) -> str:
+    norm = _normalize_ruling_pref_text(rule_text)
+    return f"hash:{hashlib.sha256(norm.encode('utf-8')).hexdigest()[:16]}"
 
 
 def _capture_lesson_backup(
@@ -866,6 +912,13 @@ def distill_pending_overrides(
         lesson_backups: dict[str, tuple[bytes | None, bytes | None]] = {}
         inserted_project_markers: dict[str, set[str]] = {}
         inserted_profile_markers: set[str] = set()
+        pending_pref_ledgers: dict[str, list[str]] = {}
+        dirty_pref_ledgers: set[str] = set()
+
+        def _get_pref_ledger(target_key: str) -> list[str]:
+            if target_key not in pending_pref_ledgers:
+                pending_pref_ledgers[target_key] = _load_ruling_pref_ledger(vault, target_key)
+            return pending_pref_ledgers[target_key]
 
         try:
             for ovr in pending:
@@ -970,12 +1023,12 @@ def distill_pending_overrides(
                         upserted_ids.append(rec.lesson_id)
                         all_lessons.append(rec)
 
-                pref_bullet = (
-                    f"- **{today}** | {rule_text} "
-                    f"(`{override_ref}`, `{escalation_ref}`)"
-                )
+                pref_bullet = f"- **{today}** | {rule_text}"
+                norm_rule = _normalize_ruling_pref_text(rule_text)
+                rule_hash = _ruling_pref_content_hash(rule_text)
                 if ovr.project_slug:
                     slug = ovr.project_slug
+                    ledger = _get_pref_ledger(slug)
 
                     def _transform_project(
                         existing: str,
@@ -983,9 +1036,18 @@ def distill_pending_overrides(
                         _slug: str = slug,
                         _bullet: str = pref_bullet,
                         _marker: str = override_ref,
+                        _override_id: str = ovr.override_id,
+                        _norm_rule: str = norm_rule,
+                        _rule_hash: str = rule_hash,
+                        _ledger: list[str] = ledger,
                     ) -> str | None:
+                        if _override_id in _ledger or _rule_hash in _ledger:
+                            return None
                         existing_bullets = _extract_h2_bullets(existing, "Ruling Preferences")
-                        if any(_marker in item for item in existing_bullets):
+                        if any(
+                            _marker in item or _normalize_ruling_pref_text(item) == _norm_rule
+                            for item in existing_bullets
+                        ):
                             return None
                         base_doc = (
                             existing
@@ -1002,19 +1064,32 @@ def distill_pending_overrides(
 
                     changed, _ = vault.update_project_atomic(slug, _transform_project)
                     if changed:
-                        inserted_project_markers.setdefault(slug, set()).add(override_ref)
+                        inserted_project_markers.setdefault(slug, set()).add(pref_bullet)
+                        ledger.extend([ovr.override_id, rule_hash])
+                        dirty_pref_ledgers.add(slug)
                         if slug not in updated_projects:
                             updated_projects.append(slug)
                 else:
+                    profile_ledger_key = "_profile"
+                    ledger = _get_pref_ledger(profile_ledger_key)
 
                     def _transform_profile(
                         existing: str,
                         *,
                         _bullet: str = pref_bullet,
                         _marker: str = override_ref,
+                        _override_id: str = ovr.override_id,
+                        _norm_rule: str = norm_rule,
+                        _rule_hash: str = rule_hash,
+                        _ledger: list[str] = ledger,
                     ) -> str | None:
+                        if _override_id in _ledger or _rule_hash in _ledger:
+                            return None
                         existing_bullets = _extract_h2_bullets(existing, "Ruling Preferences")
-                        if any(_marker in item for item in existing_bullets):
+                        if any(
+                            _marker in item or _normalize_ruling_pref_text(item) == _norm_rule
+                            for item in existing_bullets
+                        ):
                             return None
                         base_doc = existing if existing.strip() else "# User Profile\n"
                         merged = [_bullet, *existing_bullets][:_MAX_RULING_PREFERENCE_BULLETS]
@@ -1033,7 +1108,9 @@ def distill_pending_overrides(
                         max_chars=PROFILE_RECOMMENDED_MAX_CHARS,
                     )
                     if changed:
-                        inserted_profile_markers.add(override_ref)
+                        inserted_profile_markers.add(pref_bullet)
+                        ledger.extend([ovr.override_id, rule_hash])
+                        dirty_pref_ledgers.add(profile_ledger_key)
                         profile_updated = True
 
                 processed_ids.append(ovr.override_id)
@@ -1059,6 +1136,9 @@ def distill_pending_overrides(
             if vault.index_db_path.is_file():
                 (index or NyxIndex(vault)).rebuild()
             raise
+
+        for target_key in dirty_pref_ledgers:
+            _save_ruling_pref_ledger(vault, target_key, pending_pref_ledgers[target_key])
 
         vault.mark_overrides_processed(processed_ids, dream_id=dream_id)
         index_rebuilt = False

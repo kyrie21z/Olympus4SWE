@@ -358,6 +358,12 @@ class NyxVault:
         except GlobalContextError as exc:
             raise NyxMemoryError(str(exc)) from exc
 
+    def read_project_fresh(self, slug: str, *, max_chars: int = 2_000) -> str:
+        try:
+            return self.context_store.read_project_context_fresh(slug, max_chars=max_chars)
+        except GlobalContextError as exc:
+            raise NyxMemoryError(str(exc)) from exc
+
     def write_project(
         self,
         slug: str,

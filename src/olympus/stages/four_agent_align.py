@@ -38,6 +38,7 @@ from olympus.core.contracts import (
     HumanDecisionFork,
     PeerDebateMessage,
     ResolvedConflict,
+    RunEvent,
     RunStatus,
     SpecialistReport,
     SpecStatus,
@@ -280,6 +281,33 @@ def target_language_directive(raw_goal: str, extra: str = "") -> str:
     )
 
 
+_NYX_ALIGN_BRIEF_MAX_CHARS = 2_000
+
+
+def _extract_run_nyx_align_context(
+    events: Sequence[RunEvent],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read optional read-only Nyx alignment context persisted in ``session.started`` metadata."""
+    for ev in reversed(events):
+        if ev.event_type != "session.started":
+            continue
+        payload = ev.payload
+        if not isinstance(payload, dict):
+            continue
+        metadata = payload.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        raw_ctx = metadata.get("nyx_align_context")
+        if not isinstance(raw_ctx, dict):
+            continue
+        raw_brief = raw_ctx.get("brief")
+        brief = str(raw_brief).strip() if isinstance(raw_brief, str) and raw_brief.strip() else None
+        raw_meta = raw_ctx.get("meta")
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else None
+        return brief, meta
+    return None, None
+
+
 def _build_shared_prefix(
     *,
     raw_goal: str,
@@ -290,6 +318,7 @@ def _build_shared_prefix(
     follow_up: str,
     previous_round: FourAgentRound | None,
     prev_rounds: Sequence[FourAgentRound] = (),
+    nyx_context_brief: str | None = None,
 ) -> str:
     """Construct a byte-identical R0 prefix shared across parallel specialists for KV cache hits."""
     mode = (workspace_mode or "").strip().lower() or "auto"
@@ -303,6 +332,14 @@ def _build_shared_prefix(
         f"Explicit constraints:\n{constraint_block}",
         f"Observed workspace inventory:\n{inventory.strip() or '(empty / greenfield)'}",
     ]
+    cleaned_nyx_brief = (nyx_context_brief or "").strip()
+    if cleaned_nyx_brief:
+        sections.append(
+            "=== READ-ONLY NYX REQUIREMENTS CONTEXT ===\n"
+            "注意：以下 Nyx 只读背景仅用于了解项目现状、用户既有偏好与历史业务边界坑，"
+            "严禁借此在需求期提前设计底层实现架构。\n"
+            f"{cleaned_nyx_brief}"
+        )
     is_seed = (
         spec.status == SpecStatus.DRAFT
         and len(spec.requirements) == 1
@@ -741,6 +778,8 @@ def run_four_agent_round(
     existing_summary: DeliberationSummary | None = None,
     strict_canonical: bool = True,
     max_steps: int = 6,
+    nyx_context_brief: str | None = None,
+    nyx_context_meta: dict[str, Any] | None = None,
 ) -> tuple[GoalSpec, DeliberationSummary]:
     """Execute one complete Grok 4.20-style 4-step / 4-agent Stage 1 round."""
     prev_session = existing_summary.four_agent if existing_summary is not None else None
@@ -761,6 +800,29 @@ def run_four_agent_round(
         action="four_agent_deliberation",
     )
 
+    resolved_nyx_brief = nyx_context_brief
+    resolved_nyx_meta = dict(nyx_context_meta) if nyx_context_meta is not None else None
+    if resolved_nyx_brief is None:
+        persisted_brief, persisted_meta = _extract_run_nyx_align_context(initial_events)
+        resolved_nyx_brief = persisted_brief
+        if resolved_nyx_meta is None:
+            resolved_nyx_meta = persisted_meta
+    effective_nyx_brief = (resolved_nyx_brief or "").strip()
+    if len(effective_nyx_brief) > _NYX_ALIGN_BRIEF_MAX_CHARS:
+        effective_nyx_brief = effective_nyx_brief[:_NYX_ALIGN_BRIEF_MAX_CHARS].rstrip()
+    nyx_context_injected = bool(effective_nyx_brief)
+    nyx_context_chars = len(effective_nyx_brief)
+    raw_lesson_ids = (
+        (resolved_nyx_meta or {}).get("nyx_lesson_ids")
+        if nyx_context_injected
+        else []
+    )
+    nyx_lesson_ids: list[str] = (
+        [str(item).strip() for item in raw_lesson_ids if str(item).strip()]
+        if isinstance(raw_lesson_ids, list)
+        else []
+    )
+
     toolkit = WorkspaceToolkit(workspace_root, read_only=True)
     inventory = format_workspace_inventory(toolkit)
     is_brownfield = (workspace_mode or "").strip().lower() == "brownfield"
@@ -774,6 +836,7 @@ def run_four_agent_round(
         follow_up=follow_up,
         previous_round=previous_round,
         prev_rounds=prev_rounds,
+        nyx_context_brief=effective_nyx_brief or None,
     )
 
     store.append_event(
@@ -788,6 +851,9 @@ def run_four_agent_round(
             "mode": "four_agent",
             "shared_prefix_chars": len(shared_prefix),
             "user_followup": follow_up.strip(),
+            "nyx_context_injected": nyx_context_injected,
+            "nyx_context_chars": nyx_context_chars,
+            "nyx_lesson_ids": nyx_lesson_ids,
         },
     )
 
@@ -1301,6 +1367,9 @@ def run_four_agent_round(
                         "spec_version": final_spec.version,
                         "debate_message_count": len(debate_messages),
                         "resolved_conflict_count": len(norm_conflicts),
+                        "nyx_context_injected": nyx_context_injected,
+                        "nyx_context_chars": nyx_context_chars,
+                        "nyx_lesson_ids": nyx_lesson_ids,
                     },
                 ),
             ],

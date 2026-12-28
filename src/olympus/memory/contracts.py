@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import Field, field_validator, model_validator
@@ -58,7 +58,11 @@ PROFILE_RECOMMENDED_MAX_CHARS = 2_000
 LESSON_MAX_CHARS = 4_000
 RECALL_DEFAULT_MAX_CHARS = 1_800
 INDEX_MAX_LESSONS = 500
-MAX_RECENT_VERIFIED_DELIVERIES = 10
+MAX_RECENT_VERIFIED_DELIVERIES = 5
+MAX_RULING_PREFERENCES = 5
+ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS = 2_000
+ALIGN_NYX_PROFILE_DEFAULT_MAX_CHARS = 600
+ALIGN_NYX_DEFAULT_MAX_LESSONS = 3
 
 LESSON_ID_RE = re.compile(r"^L-\d{8}-[a-z0-9][a-z0-9-]{1,62}$")
 DREAM_ID_RE = re.compile(r"^dream-[a-z0-9][a-z0-9-]{1,62}$")
@@ -376,6 +380,37 @@ class RecallBundle(StrictModel):
             lines.append(entry)
             used += sep + len(entry)
         return "\n".join(lines)
+
+
+class AlignNyxContextBundle(StrictModel):
+    """Read-only, requirements-layer Nyx context bundle for Four-Agent Align.
+
+    Strictly capped at ``<= 2,000`` chars by default and contains ONLY:
+    1. Current project profile (freshness-preserving read of ``projects/<slug>.md``)
+    2. Global user preferences excerpt (``profile.md``, <= 600 chars)
+    3. Current-project-only Top-N active lessons (title + single-sentence core rule)
+    """
+
+    project_slug: str
+    project_context: str = ""
+    profile_excerpt: str = ""
+    lesson_ids: list[str] = Field(default_factory=list)
+    lesson_lines: list[str] = Field(default_factory=list)
+    rendered_brief: str = ""
+    total_chars: int = Field(default=0, ge=0)
+    truncated: bool = False
+
+    def to_meta(self) -> dict[str, Any]:
+        """Return observable audit metadata for deliberation events and telemetry."""
+        return {
+            "project_slug": self.project_slug,
+            "nyx_context_injected": bool(self.rendered_brief),
+            "nyx_context_chars": len(self.rendered_brief),
+            "nyx_lesson_ids": list(self.lesson_ids),
+            "has_project_context": bool(self.project_context),
+            "has_profile_excerpt": bool(self.profile_excerpt),
+            "truncated": self.truncated,
+        }
 
 
 class VaultStatus(StrictModel):

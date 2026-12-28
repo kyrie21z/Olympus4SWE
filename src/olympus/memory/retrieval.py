@@ -12,7 +12,7 @@ import sqlite3
 import struct
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,13 +20,19 @@ from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
+from olympus.core.global_context import extract_fresh_project_context
 from olympus.core.global_store import open_sqlite_readonly
 from olympus.core.provisioning_rules import (
     ProvisioningValidationError,
     validate_project_slug,
 )
 from olympus.memory.contracts import (
+    ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS,
+    ALIGN_NYX_DEFAULT_MAX_LESSONS,
+    ALIGN_NYX_PROFILE_DEFAULT_MAX_CHARS,
     RECALL_DEFAULT_MAX_CHARS,
+    AlignNyxContextBundle,
+    LessonRecord,
     MemoryDocumentKind,
     MemorySearchHit,
     NyxMemoryError,
@@ -42,6 +48,7 @@ from olympus.memory.index import (
     _collect_vault_documents,
     _IndexedDoc,
     _lexical_search,
+    _normalize_excluded_project_slugs,
     _passes_filters,
     _unique_query_tokens,
     tokenize_for_index,
@@ -228,6 +235,7 @@ def _collect_memory_searchable_docs(
     include_global: bool,
     global_only: bool,
     include_retired: bool,
+    excluded_project_slugs: frozenset[str] = frozenset(),
 ) -> list[_SearchableDoc]:
     raw_docs, _ = _collect_vault_documents(vault)
     out: list[_SearchableDoc] = []
@@ -241,6 +249,7 @@ def _collect_memory_searchable_docs(
             include_global=include_global,
             include_retired=include_retired,
             global_only=global_only,
+            excluded_project_slugs=excluded_project_slugs,
         ):
             continue
         bounded_body = doc.body[:_MAX_SCAN_TEXT_CHARS]
@@ -271,6 +280,7 @@ def collect_transcript_documents(
     include_global: bool = True,
     global_only: bool = False,
     max_records: int = 300,
+    excluded_project_slugs: Iterable[str] | None = None,
 ) -> list[_SearchableDoc]:
     """Read raw conversation & decision records from Olympus SQLite DBs strictly read-only."""
     vault._assert_no_symlinks(vault.context_dir)
@@ -280,6 +290,10 @@ def collect_transcript_documents(
             normalized_slug = validate_project_slug(project_slug)
         except ProvisioningValidationError as exc:
             raise NyxMemoryError(str(exc)) from exc
+    normalized_excluded = _normalize_excluded_project_slugs(
+        excluded_project_slugs,
+        target_project_slug=normalized_slug,
+    )
 
     global_db = vault.olympus_home / "global.db"
     if global_db.is_symlink() or not global_db.is_file():
@@ -618,10 +632,13 @@ def collect_transcript_documents(
                 if pconn is not None:
                     pconn.close()
 
+    if normalized_excluded:
+        docs = [
+            d
+            for d in docs
+            if d.project_slug is None or d.project_slug not in normalized_excluded
+        ]
     return docs
-
-
-# ---- Path B: Direct Grep / Regex Search -----------------------------------
 
 
 def _assert_safe_regex_ast(
@@ -1033,6 +1050,7 @@ def _bm25_search_transcripts(
     include_global: bool,
     global_only: bool,
     limit: int,
+    excluded_project_slugs: frozenset[str] = frozenset(),
 ) -> list[MemorySearchHit]:
     if not transcript_docs or not query.strip():
         return []
@@ -1062,6 +1080,7 @@ def _bm25_search_transcripts(
         include_retired=False,
         limit=limit,
         global_only=global_only,
+        excluded_project_slugs=excluded_project_slugs,
     )
     return [
         h.model_copy(update={"source": "transcripts", "matched_by": ["fts5"]}) for h in hits
@@ -1124,17 +1143,37 @@ def _transcript_scope_where(
     project_slug: str | None,
     include_global: bool,
     global_only: bool,
+    excluded_project_slugs: frozenset[str] = frozenset(),
 ) -> tuple[str, list[object]] | None:
-    """Return SQL (clause, params) for transcript project_slug/global isolation."""
+    """Return SQL (clause, params) for transcript project_slug/global/archived isolation."""
     if global_only:
         return "d.project_slug IS NULL", []
+    clauses: list[str] = []
+    params: list[object] = []
     if project_slug is not None:
         if include_global:
-            return "(d.project_slug = ? OR d.project_slug IS NULL)", [project_slug]
-        return "d.project_slug = ?", [project_slug]
-    if not include_global:
-        return "d.project_slug IS NOT NULL", []
-    return "1 = 1", []
+            clauses.append("(d.project_slug = ? OR d.project_slug IS NULL)")
+        else:
+            clauses.append("d.project_slug = ?")
+        params.append(project_slug)
+    elif not include_global:
+        clauses.append("d.project_slug IS NOT NULL")
+
+    effective_excluded = sorted(
+        slug
+        for slug in excluded_project_slugs
+        if project_slug is None or slug != project_slug
+    )
+    if effective_excluded:
+        placeholders = ", ".join("?" for _ in effective_excluded)
+        clauses.append(
+            f"(d.project_slug IS NULL OR d.project_slug NOT IN ({placeholders}))"
+        )
+        params.extend(effective_excluded)
+
+    if not clauses:
+        return "1 = 1", []
+    return " AND ".join(clauses), params
 
 
 class _TranscriptIndex:
@@ -1303,6 +1342,7 @@ class _TranscriptIndex:
         include_global: bool,
         global_only: bool,
         limit: int,
+        excluded_project_slugs: frozenset[str] = frozenset(),
     ) -> list[MemorySearchHit]:
         query_tokens = _unique_query_tokens(query)
         if not query_tokens or not self.db_path.is_file():
@@ -1311,6 +1351,7 @@ class _TranscriptIndex:
             project_slug=project_slug,
             include_global=include_global,
             global_only=global_only,
+            excluded_project_slugs=excluded_project_slugs,
         )
         if scope is None:
             return []
@@ -1374,6 +1415,7 @@ class _TranscriptIndex:
         global_only: bool,
         limit: int = 240,
         include_recent_for_vector: bool = False,
+        excluded_project_slugs: frozenset[str] = frozenset(),
     ) -> list[_SearchableDoc]:
         """Fetch scoped transcript documents from the disposable SQLite cache strictly read-only."""
         if not self.db_path.is_file():
@@ -1382,6 +1424,7 @@ class _TranscriptIndex:
             project_slug=project_slug,
             include_global=include_global,
             global_only=global_only,
+            excluded_project_slugs=excluded_project_slugs,
         )
         if scope is None:
             return []
@@ -1528,6 +1571,7 @@ def hybrid_search(
     regex: bool = False,
     limit: int = 8,
     read_only: bool = False,
+    excluded_project_slugs: Iterable[str] | None = None,
     embedder: EmbeddingProvider | None = None,
     index: NyxIndex | None = None,
 ) -> list[MemorySearchHit]:
@@ -1548,6 +1592,11 @@ def hybrid_search(
         except ProvisioningValidationError as exc:
             raise NyxMemoryError(str(exc)) from exc
 
+    normalized_excluded = _normalize_excluded_project_slugs(
+        excluded_project_slugs,
+        target_project_slug=normalized_slug,
+    )
+
     vault._assert_no_symlinks(vault.context_dir)
     allowed_kinds: frozenset[str] | None = frozenset(kinds) if kinds is not None else None
     per_path_limit = max(12, limit * 3)
@@ -1565,6 +1614,7 @@ def hybrid_search(
                 include_global=include_global,
                 global_only=global_only,
                 include_retired=include_retired,
+                excluded_project_slugs=normalized_excluded,
             )
 
     want_transcripts = "transcripts" in sources and (
@@ -1582,6 +1632,7 @@ def hybrid_search(
                 project_slug=normalized_slug,
                 include_global=include_global,
                 global_only=global_only,
+                excluded_project_slugs=normalized_excluded,
             )
 
     if not memory_docs and not transcript_docs and not tr_index_ready:
@@ -1607,6 +1658,7 @@ def hybrid_search(
                     limit=per_path_limit,
                     read_only=read_only,
                     global_only=global_only,
+                    excluded_project_slugs=normalized_excluded,
                 )
                 fts_hits.extend(
                     h.model_copy(update={"source": "memory", "matched_by": ["fts5"]})
@@ -1621,6 +1673,7 @@ def hybrid_search(
                         include_global=include_global,
                         global_only=global_only,
                         limit=per_path_limit,
+                        excluded_project_slugs=normalized_excluded,
                     )
                 )
             elif transcript_docs:
@@ -1632,6 +1685,7 @@ def hybrid_search(
                         include_global=include_global,
                         global_only=global_only,
                         limit=per_path_limit,
+                        excluded_project_slugs=normalized_excluded,
                     )
                 )
         fts_hits.sort(key=lambda h: (-h.score, h.doc_id))
@@ -1653,6 +1707,7 @@ def hybrid_search(
                 include_global=include_global,
                 global_only=global_only,
                 limit=candidate_cap,
+                excluded_project_slugs=normalized_excluded,
             )
             if want_vector:
                 vector_transcript_docs = tr_index.fetch_candidates(
@@ -1663,6 +1718,7 @@ def hybrid_search(
                     global_only=global_only,
                     limit=candidate_cap,
                     include_recent_for_vector=True,
+                    excluded_project_slugs=normalized_excluded,
                 )
         elif want_grep or want_vector:
             shared_candidates = tr_index.fetch_candidates(
@@ -1673,6 +1729,7 @@ def hybrid_search(
                 global_only=global_only,
                 limit=candidate_cap,
                 include_recent_for_vector=want_vector,
+                excluded_project_slugs=normalized_excluded,
             )
             grep_transcript_docs = shared_candidates
             vector_transcript_docs = shared_candidates
@@ -1756,6 +1813,7 @@ def build_lessons_map_snippet(
     global_only: bool = False,
     max_entries: int = 25,
     max_chars: int = DEFAULT_LESSONS_MAP_MAX_CHARS,
+    excluded_project_slugs: Iterable[str] | None = None,
 ) -> str:
     """L0 always-on compact index map of active lessons (titles + triggers, never full bodies)."""
     if vault.context_dir.is_symlink() or vault.lessons_dir.is_symlink():
@@ -1769,6 +1827,16 @@ def build_lessons_map_snippet(
         include_global=True,
         global_only=global_only,
     )
+    normalized_excluded = _normalize_excluded_project_slugs(
+        excluded_project_slugs,
+        target_project_slug=project_slug,
+    )
+    if normalized_excluded:
+        records = [
+            r
+            for r in records
+            if r.project_slug is None or r.project_slug not in normalized_excluded
+        ]
     if not records:
         return ""
 
@@ -1833,6 +1901,7 @@ def build_gated_recall_bundle(
     lessons_map_max_chars: int = DEFAULT_LESSONS_MAP_MAX_CHARS,
     min_rrf_score: float = 0.014,
     read_only: bool = False,
+    excluded_project_slugs: Iterable[str] | None = None,
     embedder: EmbeddingProvider | None = None,
     index: NyxIndex | None = None,
 ) -> RecallBundle:
@@ -1845,11 +1914,17 @@ def build_gated_recall_bundle(
         except ProvisioningValidationError as exc:
             raise NyxMemoryError(str(exc)) from exc
 
+    normalized_excluded = _normalize_excluded_project_slugs(
+        excluded_project_slugs,
+        target_project_slug=normalized_slug,
+    )
+
     lessons_map = build_lessons_map_snippet(
         vault,
         project_slug=normalized_slug,
         global_only=global_only,
         max_chars=lessons_map_max_chars,
+        excluded_project_slugs=normalized_excluded,
     )
 
     active_modes: tuple[RetrievalMode, ...] = (
@@ -1894,6 +1969,7 @@ def build_gated_recall_bundle(
                 include_retired=False,
                 limit=max(1, max_lessons),
                 read_only=read_only,
+                excluded_project_slugs=normalized_excluded,
                 embedder=embedder,
                 index=index,
             )
@@ -1909,6 +1985,7 @@ def build_gated_recall_bundle(
                 global_only=global_only,
                 limit=max(1, max_transcripts),
                 read_only=read_only,
+                excluded_project_slugs=normalized_excluded,
                 embedder=embedder,
                 index=index,
             )
@@ -1921,6 +1998,12 @@ def build_gated_recall_bundle(
             include_global=True,
             global_only=global_only,
         )
+        if normalized_excluded:
+            recent = [
+                r
+                for r in recent
+                if r.project_slug is None or r.project_slug not in normalized_excluded
+            ]
         for item in recent[: min(3, max(1, max_lessons))]:
             lesson_hits.append(
                 MemorySearchHit(
@@ -1965,6 +2048,7 @@ def build_gated_recall_bundle(
                 include_global=True,
                 global_only=global_only,
                 include_retired=False,
+                excluded_project_slugs=normalized_excluded,
             ),
             cleaned_query,
             embedder=embedder,
@@ -2047,5 +2131,213 @@ def build_gated_recall_bundle(
             top_score=round(top_score, 6),
         ),
         total_chars=used_chars,
+        truncated=truncated,
+    )
+
+
+# ---- Requirements-Layer Read-Only Nyx Context for Four-Agent Align --------
+
+_FIRST_SENTENCE_SPLIT_RE = re.compile(r"[。！？.!?](?:\s|$)")
+
+
+def _one_sentence_rule(text: str, *, max_chars: int = 160) -> str:
+    cleaned = " ".join(text.split()).strip()
+    if not cleaned:
+        return ""
+    match = _FIRST_SENTENCE_SPLIT_RE.search(cleaned)
+    sentence = cleaned[: match.end()].strip() if match else cleaned
+    if len(sentence) <= max_chars:
+        return sentence
+    return sentence[: max(1, max_chars - 3)].rstrip() + "..."
+
+
+def build_align_nyx_context(
+    vault: NyxVault,
+    *,
+    project_slug: str,
+    query: str = "",
+    max_chars: int = ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS,
+    profile_max_chars: int = ALIGN_NYX_PROFILE_DEFAULT_MAX_CHARS,
+    max_lessons: int = ALIGN_NYX_DEFAULT_MAX_LESSONS,
+) -> AlignNyxContextBundle:
+    """Assemble a strictly read-only, <=2,000-char Nyx requirements bundle for Four-Agent Align.
+
+    Zero LLM calls, zero disk writes, zero transcript index rebuilds.
+    Includes ONLY 3 high-signal requirements-layer sources:
+      1. Current project profile (``projects/<slug>.md``, freshness-preserving read)
+      2. Compact global user preferences (``profile.md``, <= ``profile_max_chars``)
+      3. Current-project-only Top-``max_lessons`` active lessons (title + 1-sentence core rule)
+
+    Explicitly EXCLUDES ``skills/``, ``handoff.md``, other projects' lessons, and raw transcripts.
+    """
+    if max_chars < 1:
+        raise NyxMemoryError("max_chars must be >= 1.")
+    if profile_max_chars < 0:
+        raise NyxMemoryError("profile_max_chars must be >= 0.")
+    if max_lessons < 0:
+        raise NyxMemoryError("max_lessons must be >= 0.")
+
+    vault._assert_no_symlinks(vault.context_dir)
+    try:
+        normalized_slug = validate_project_slug(project_slug)
+    except ProvisioningValidationError as exc:
+        raise NyxMemoryError(str(exc)) from exc
+
+    truncated = False
+
+    # 1. Current-project-only active lessons (strictly include_global=False; no other projects)
+    candidate_lessons = (
+        vault.list_lessons(
+            status="active",
+            project_slug=normalized_slug,
+            include_global=False,
+        )
+        if max_lessons > 0
+        else []
+    )
+    if candidate_lessons and query.strip():
+        q_tokens = {
+            tok for tok in tokenize_for_index(query) if len(tok) >= 2 and tok not in _STOPWORDS
+        }
+        if q_tokens:
+            ranked_pairs: list[tuple[int, int, LessonRecord]] = []
+            for idx, item in enumerate(candidate_lessons):
+                lesson_tokens = set(
+                    tokenize_for_index(
+                        f"{item.title}\n{item.trigger}\n{item.rule}\n{' '.join(item.tags)}"
+                    )
+                )
+                overlap = len(q_tokens.intersection(lesson_tokens))
+                ranked_pairs.append((-overlap, idx, item))
+            ranked_pairs.sort(key=lambda entry: (entry[0], entry[1]))
+            candidate_lessons = [entry[2] for entry in ranked_pairs]
+
+    selected_lessons = candidate_lessons[:max_lessons]
+    if len(candidate_lessons) > len(selected_lessons):
+        truncated = True
+
+    lesson_items: list[tuple[str, str]] = []
+    for item in selected_lessons:
+        clean_title = " ".join(item.title.split()).strip()[:90]
+        core_rule = _one_sentence_rule(item.rule or item.trigger, max_chars=150)
+        line = (
+            f"- [{item.lesson_id}] {clean_title}: {core_rule}"
+            if core_rule
+            else f"- [{item.lesson_id}] {clean_title}"
+        )
+        lesson_items.append((item.lesson_id, line))
+
+    # 2. Compact global user preferences (profile.md, <= profile_max_chars; skipped if empty)
+    raw_profile = ""
+    if profile_max_chars > 0:
+        try:
+            full_profile = vault.read_profile().strip()
+        except (NyxMemoryError, OSError):
+            full_profile = ""
+        if full_profile:
+            effective_prof_cap = min(profile_max_chars, max_chars)
+            if len(full_profile) > effective_prof_cap:
+                truncated = True
+                if effective_prof_cap > 3:
+                    raw_profile = full_profile[: effective_prof_cap - 3].rstrip() + "..."
+                else:
+                    raw_profile = full_profile[:effective_prof_cap]
+            else:
+                raw_profile = full_profile
+
+    # 3. Current project profile (projects/<slug>.md, freshness-preserving read)
+    raw_project = ""
+    try:
+        raw_project = vault.read_project(normalized_slug).strip()
+    except (NyxMemoryError, OSError):
+        raw_project = ""
+
+    proj_header = f"### Current Project Profile (projects/{normalized_slug}.md)\n"
+    prof_header = "### Global User Preferences (profile.md)\n"
+    lessons_header = "### Project Active Lessons\n"
+
+    # Allocate budget deterministically within max_chars:
+    # Reserve compact lessons + profile excerpt first, then give all remaining room to
+    # freshness-preserving project context so Summary + latest rulings + latest deliveries stay.
+    kept_lesson_ids: list[str] = []
+    kept_lesson_lines: list[str] = []
+    lessons_budget = (
+        min(max_chars, max(240, max_chars // 3)) if raw_project or raw_profile else max_chars
+    )
+    if lesson_items:
+        used_lessons = len(lessons_header)
+        for lid, line in lesson_items:
+            sep = 1 if kept_lesson_lines else 0
+            if used_lessons + sep + len(line) <= lessons_budget:
+                kept_lesson_ids.append(lid)
+                kept_lesson_lines.append(line)
+                used_lessons += sep + len(line)
+            else:
+                truncated = True
+                break
+
+    lessons_block = (
+        lessons_header + "\n".join(kept_lesson_lines) if kept_lesson_lines else ""
+    )
+
+    profile_excerpt = raw_profile
+    profile_block = ""
+    if profile_excerpt:
+        reserved_other = len(lessons_block) + (2 if lessons_block else 0)
+        if raw_project:
+            # Keep reasonable room for project context when max_chars is tight
+            max_prof_share = min(
+                profile_max_chars,
+                max(0, max_chars - reserved_other - len(prof_header) - min(320, max_chars // 2)),
+            )
+        else:
+            max_prof_share = min(
+                profile_max_chars,
+                max(0, max_chars - reserved_other - len(prof_header)),
+            )
+        if max_prof_share <= 0:
+            profile_excerpt = ""
+            truncated = True
+        elif len(profile_excerpt) > max_prof_share:
+            truncated = True
+            profile_excerpt = (
+                profile_excerpt[: max_prof_share - 3].rstrip() + "..."
+                if max_prof_share > 3
+                else profile_excerpt[:max_prof_share]
+            )
+        if profile_excerpt:
+            profile_block = prof_header + profile_excerpt
+
+    project_context = ""
+    project_block = ""
+    if raw_project:
+        other_blocks = [b for b in (profile_block, lessons_block) if b]
+        other_len = sum(len(b) for b in other_blocks) + 2 * len(other_blocks)
+        remaining_for_proj = max_chars - other_len - len(proj_header)
+        if remaining_for_proj >= 40:
+            project_context = extract_fresh_project_context(
+                raw_project, max_chars=remaining_for_proj
+            ).strip()
+            if len(project_context) < len(raw_project):
+                truncated = True
+            if project_context:
+                project_block = proj_header + project_context
+        else:
+            truncated = True
+
+    blocks = [b for b in (project_block, profile_block, lessons_block) if b]
+    rendered_brief = "\n\n".join(blocks)
+    if len(rendered_brief) > max_chars:
+        truncated = True
+        rendered_brief = rendered_brief[:max_chars].rstrip()
+
+    return AlignNyxContextBundle(
+        project_slug=normalized_slug,
+        project_context=project_context,
+        profile_excerpt=profile_excerpt,
+        lesson_ids=kept_lesson_ids,
+        lesson_lines=kept_lesson_lines,
+        rendered_brief=rendered_brief,
+        total_chars=len(rendered_brief),
         truncated=truncated,
     )

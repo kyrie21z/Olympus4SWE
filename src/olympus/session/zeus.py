@@ -121,6 +121,7 @@ from olympus.memory import (
     RetrievalMode,
     RetrievalSource,
     ZeusRulingOverride,
+    build_align_nyx_context,
     build_gated_recall_bundle,
     capture_verified_delivery,
     distill_pending_overrides,
@@ -410,6 +411,81 @@ class ZeusConfig:
     use_external_host_driver: bool = True
     extra_run_stores: tuple[RunStore, ...] = ()
     on_tool_event: Callable[[dict[str, Any]], None] | None = None
+
+
+def _query_explicitly_mentions_project(query: str, project: ProjectRecord) -> bool:
+    """Return True when ``query`` explicitly names ``project`` by slug, name, or alias."""
+    cleaned = (query or "").strip().lower()
+    if not cleaned:
+        return False
+    slug = project.slug.strip().lower()
+    if slug and re.search(rf"(?<![a-z0-9_-]){re.escape(slug)}(?![a-z0-9_-])", cleaned):
+        return True
+    name = project.name.strip().lower()
+    if len(name) >= 2 and name in cleaned:
+        return True
+    for alias in project.aliases:
+        al = alias.strip().lower()
+        if not al:
+            continue
+        if al.isascii():
+            if re.search(rf"(?<![a-z0-9_-]){re.escape(al)}(?![a-z0-9_-])", cleaned):
+                return True
+        elif al in cleaned:
+            return True
+    return False
+
+
+def _resolve_excluded_archived_slugs(
+    projects: Sequence[ProjectRecord],
+    *,
+    bound_project_slug: str | None,
+    query: str,
+) -> frozenset[str]:
+    """Return archived project slugs to exclude from recall unless explicitly named/bound."""
+    bound_norm = bound_project_slug.strip().lower() if bound_project_slug else None
+    excluded: set[str] = set()
+    for proj in projects:
+        if proj.status != "archived":
+            continue
+        slug = proj.slug.strip().lower()
+        if not slug:
+            continue
+        if bound_norm is not None and slug == bound_norm:
+            continue
+        if _query_explicitly_mentions_project(query, proj):
+            continue
+        excluded.add(slug)
+    return frozenset(excluded)
+
+
+def _build_align_nyx_metadata(
+    olympus_home: Path | None,
+    *,
+    project_slug: str,
+    query: str,
+) -> dict[str, Any]:
+    """Build read-only <=2,000-char Nyx requirements metadata for Four-Agent Align runs."""
+    if not project_slug.strip():
+        return {}
+    home = resolve_olympus_home(olympus_home)
+    try:
+        vault = NyxVault(home)
+        bundle = build_align_nyx_context(
+            vault,
+            project_slug=project_slug,
+            query=query,
+        )
+    except (NyxMemoryError, GlobalContextError, OSError):
+        return {}
+    if not bundle.rendered_brief:
+        return {}
+    return {
+        "nyx_align_context": {
+            "brief": bundle.rendered_brief,
+            "meta": bundle.to_meta(),
+        }
+    }
 
 
 def _provider_session_overrides(provider: LLMProvider) -> dict[str, Any]:
@@ -935,6 +1011,11 @@ class ProjectHermesBridgeRunner:
 
         dispatcher = None
         if not self._config.record_only:
+            align_nyx_meta = _build_align_nyx_metadata(
+                self._config.olympus_home,
+                project_slug=project.slug,
+                query=objective,
+            )
             base_session_cfg = SessionConfig(
                 workspace_root=project_root,
                 state_dir=project_state_dir,
@@ -946,6 +1027,7 @@ class ProjectHermesBridgeRunner:
                 pi_provider=self._config.pi_provider,
                 thinking_level=self._config.thinking_level,
                 execution_drivers=self._config.execution_drivers,
+                metadata=align_nyx_meta,
                 provider_builder=lambda **_kwargs: self._provider,
             )
             dispatcher = executor.as_dispatcher(
@@ -1598,6 +1680,11 @@ def _handoff_approved_spec_to_hermes(
     )
     dispatcher = None
     if not config.record_only:
+        align_nyx_meta = _build_align_nyx_metadata(
+            config.olympus_home,
+            project_slug=project.slug,
+            query=final_spec.goal,
+        )
         base_session_cfg = SessionConfig(
             workspace_root=project_root,
             state_dir=project_state_dir,
@@ -1609,6 +1696,7 @@ def _handoff_approved_spec_to_hermes(
             pi_provider=config.pi_provider,
             thinking_level=config.thinking_level,
             execution_drivers=config.execution_drivers,
+            metadata=align_nyx_meta,
             provider_builder=lambda **_kwargs: provider,
         )
         dispatcher = executor.as_dispatcher(
@@ -1977,6 +2065,11 @@ def build_default_escalation_resume_bridge(
             )
             dispatcher = None
             if not config.record_only:
+                align_nyx_meta = _build_align_nyx_metadata(
+                    config.olympus_home,
+                    project_slug=project.slug,
+                    query=f"{packet.question_summary}\n{effective_ruling_text}",
+                )
                 base_session_cfg = SessionConfig(
                     workspace_root=project_root,
                     state_dir=project_state_dir,
@@ -1988,6 +2081,7 @@ def build_default_escalation_resume_bridge(
                     pi_provider=config.pi_provider,
                     thinking_level=config.thinking_level,
                     execution_drivers=config.execution_drivers,
+                    metadata=align_nyx_meta,
                     provider_builder=lambda **_kwargs: provider,
                 )
                 dispatcher = executor.as_dispatcher(
@@ -3711,6 +3805,11 @@ class ZeusToolkit:
             }
         mode = cast(ContextWriteMode, mode_raw)
 
+        def _refresh_markdown_fts() -> None:
+            """Lightweight Markdown-only nyx_fts.sqlite refresh (never rebuilds transcripts)."""
+            with contextlib.suppress(NyxMemoryError, sqlite3.Error, OSError):
+                self._service.memory_index.rebuild()
+
         try:
             if target in ("profile", "handoff"):
                 if not content.strip():
@@ -3718,6 +3817,7 @@ class ZeusToolkit:
                 if target == "profile":
                     path = self._service.memory_vault.write_profile(content, mode=mode)
                     stored = self._service.memory_vault.read_profile()
+                    _refresh_markdown_fts()
                 else:
                     path = self._service.memory_vault.write_handoff(content, mode=mode)
                     stored = self._service.memory_vault.read_handoff()
@@ -3743,6 +3843,7 @@ class ZeusToolkit:
                 slug = existing.slug if existing is not None else raw_slug
                 path = self._service.memory_vault.write_project(slug, content, mode=mode)
                 stored = self._service.memory_vault.read_project(slug)
+                _refresh_markdown_fts()
                 return {
                     "ok": True,
                     "target": "project",
@@ -3768,6 +3869,7 @@ class ZeusToolkit:
                     reason=retire_reason,
                     superseded_by=superseded_by,
                 )
+                _refresh_markdown_fts()
                 return {
                     "ok": True,
                     "target": "lesson",
@@ -3834,6 +3936,7 @@ class ZeusToolkit:
                 grounding_refs=refs,
                 body=body,
             )
+            _refresh_markdown_fts()
             return {
                 "ok": True,
                 "target": "lesson",
@@ -3896,6 +3999,12 @@ class ZeusToolkit:
         raw_limit = args.get("limit", 6)
         limit = max(1, min(20, int(raw_limit))) if isinstance(raw_limit, int) else 6
 
+        excluded_archived = _resolve_excluded_archived_slugs(
+            self._service.store.list_projects(include_archived=True),
+            bound_project_slug=resolved_proj,
+            query=query,
+        )
+
         try:
             hits = hybrid_search(
                 self._service.memory_vault,
@@ -3908,6 +4017,7 @@ class ZeusToolkit:
                 regex=regex,
                 limit=limit,
                 read_only=False,
+                excluded_project_slugs=excluded_archived,
                 embedder=self._service.embedding_provider,
                 index=self._service.memory_index,
             )
@@ -4670,7 +4780,8 @@ class ZeusService:
         ):
             sections.append(f"## Active Handoff Digest (handoff.md)\n{handoff_text}")
 
-        projects = self.store.list_projects(include_archived=False)
+        all_projects = self.store.list_projects(include_archived=True)
+        projects = [p for p in all_projects if p.status != "archived"]
         if projects:
             proj_lines = []
             for p in projects:
@@ -4688,8 +4799,8 @@ class ZeusService:
                 f"Active bound project: `{resolved_project.slug}` ({resolved_project.name})"
             ]
             try:
-                p_summary = self.context_store.read_project_context(
-                    resolved_project.slug, max_chars=1200
+                p_summary = self.context_store.read_project_context_fresh(
+                    resolved_project.slug, max_chars=2_000
                 ).strip()
             except (GlobalContextError, OSError):
                 p_summary = ""
@@ -4763,15 +4874,23 @@ class ZeusService:
             for esc in open_escalations[:5]:
                 recall_parts.append(esc.question_summary[:200])
             combined_query = "\n".join(recall_parts)
+            bound_slug = resolved_project.slug if resolved_project is not None else None
+            excluded_archived = _resolve_excluded_archived_slugs(
+                all_projects,
+                bound_project_slug=bound_slug,
+                query=combined_query,
+            )
             try:
                 bundle = build_gated_recall_bundle(
                     self.memory_vault,
                     query=combined_query,
                     has_open_escalations=bool(open_escalations),
+                    project_slug=bound_slug,
                     max_lessons=5,
                     max_transcripts=4,
                     max_chars=RECALL_DEFAULT_MAX_CHARS,
                     lessons_map_max_chars=DEFAULT_LESSONS_MAP_MAX_CHARS,
+                    excluded_project_slugs=excluded_archived,
                     embedder=self.embedding_provider,
                     index=self.memory_index,
                 )

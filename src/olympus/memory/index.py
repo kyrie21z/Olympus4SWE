@@ -7,6 +7,7 @@ import math
 import re
 import sqlite3
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from olympus.core.global_store import open_sqlite_readonly
@@ -356,6 +357,24 @@ def _compact_snippet(doc: _IndexedDoc, *, max_len: int = 240) -> str:
     return text
 
 
+def _normalize_excluded_project_slugs(
+    excluded_project_slugs: Iterable[str] | None,
+    *,
+    target_project_slug: str | None = None,
+) -> frozenset[str]:
+    if not excluded_project_slugs:
+        return frozenset()
+    out: set[str] = set()
+    for raw in excluded_project_slugs:
+        cleaned = str(raw or "").strip().lower()
+        if not cleaned:
+            continue
+        if target_project_slug is not None and cleaned == target_project_slug:
+            continue
+        out.add(cleaned)
+    return frozenset(out)
+
+
 def _passes_filters(
     *,
     kind: str,
@@ -366,6 +385,7 @@ def _passes_filters(
     include_global: bool,
     include_retired: bool,
     global_only: bool = False,
+    excluded_project_slugs: frozenset[str] = frozenset(),
 ) -> bool:
     if allowed_kinds is not None and kind not in allowed_kinds:
         return False
@@ -373,6 +393,13 @@ def _passes_filters(
         return False
     if global_only:
         return doc_project_slug is None
+    if (
+        excluded_project_slugs
+        and doc_project_slug is not None
+        and doc_project_slug in excluded_project_slugs
+        and doc_project_slug != target_project_slug
+    ):
+        return False
     if target_project_slug is not None:
         if doc_project_slug is not None and doc_project_slug != target_project_slug:
             return False
@@ -391,6 +418,7 @@ def _lexical_search(
     include_retired: bool,
     limit: int,
     global_only: bool = False,
+    excluded_project_slugs: frozenset[str] = frozenset(),
 ) -> list[MemorySearchHit]:
     """Deterministic BM25-like pure-Python fallback search (zero disk writes)."""
     query_tokens = _unique_query_tokens(query)
@@ -409,6 +437,7 @@ def _lexical_search(
             include_global=include_global,
             include_retired=include_retired,
             global_only=global_only,
+            excluded_project_slugs=excluded_project_slugs,
         )
     ]
     if not filtered:
@@ -615,6 +644,7 @@ class NyxIndex:
         include_retired: bool,
         limit: int,
         global_only: bool = False,
+        excluded_project_slugs: frozenset[str] = frozenset(),
     ) -> list[MemorySearchHit]:
         query_tokens = _unique_query_tokens(query)
         if not query_tokens:
@@ -639,6 +669,17 @@ class NyxIndex:
             else:
                 where_clauses.append("d.project_slug = ?")
             params.append(target_project_slug)
+        effective_excluded = sorted(
+            slug
+            for slug in excluded_project_slugs
+            if target_project_slug is None or slug != target_project_slug
+        )
+        if effective_excluded and not global_only:
+            excl_placeholders = ", ".join("?" for _ in effective_excluded)
+            where_clauses.append(
+                f"(d.project_slug IS NULL OR d.project_slug NOT IN ({excl_placeholders}))"
+            )
+            params.extend(effective_excluded)
 
         sql = (
             "SELECT "
@@ -672,6 +713,7 @@ class NyxIndex:
                 include_global=include_global,
                 include_retired=include_retired,
                 global_only=global_only,
+                excluded_project_slugs=excluded_project_slugs,
             ):
                 continue
             # SQLite bm25() returns smaller (more negative) values for better matches.
@@ -712,6 +754,7 @@ class NyxIndex:
         limit: int = 5,
         read_only: bool = False,
         global_only: bool = False,
+        excluded_project_slugs: Iterable[str] | None = None,
     ) -> list[MemorySearchHit]:
         """Search Nyx Vault documents with automatic staleness sync and lexical fallback."""
         normalized_slug: str | None = None
@@ -721,6 +764,10 @@ class NyxIndex:
             except ProvisioningValidationError as exc:
                 raise NyxMemoryError(str(exc)) from exc
 
+        normalized_excluded = _normalize_excluded_project_slugs(
+            excluded_project_slugs,
+            target_project_slug=normalized_slug,
+        )
         allowed_kinds: frozenset[str] | None = frozenset(kinds) if kinds is not None else None
         docs, current_fp = _collect_vault_documents(self.vault)
         if not query.strip() or not docs:
@@ -736,6 +783,7 @@ class NyxIndex:
                 include_retired=include_retired,
                 limit=limit,
                 global_only=global_only,
+                excluded_project_slugs=normalized_excluded,
             )
 
         # Check whether existing index is fresh.
@@ -759,6 +807,7 @@ class NyxIndex:
                         include_retired=include_retired,
                         limit=limit,
                         global_only=global_only,
+                        excluded_project_slugs=normalized_excluded,
                     )
                 finally:
                     conn.close()
@@ -775,6 +824,7 @@ class NyxIndex:
                 include_retired=include_retired,
                 limit=limit,
                 global_only=global_only,
+                excluded_project_slugs=normalized_excluded,
             )
 
         rebuilt = self.rebuild()
@@ -791,6 +841,7 @@ class NyxIndex:
                         include_retired=include_retired,
                         limit=limit,
                         global_only=global_only,
+                        excluded_project_slugs=normalized_excluded,
                     )
                 finally:
                     conn.close()
@@ -804,6 +855,7 @@ class NyxIndex:
             include_retired=include_retired,
             limit=limit,
             global_only=global_only,
+            excluded_project_slugs=normalized_excluded,
         )
 
     def status(self) -> VaultStatus:
@@ -871,6 +923,7 @@ def build_recall_bundle(
     fallback_recent_lessons: bool = True,
     read_only: bool = False,
     global_only: bool = False,
+    excluded_project_slugs: Iterable[str] | None = None,
     index: NyxIndex | None = None,
 ) -> RecallBundle:
     """Assemble a strictly budget-capped Nyx context recall bundle for Zeus/Hermes prompts."""
@@ -885,6 +938,11 @@ def build_recall_bundle(
         except ProvisioningValidationError as exc:
             raise NyxMemoryError(str(exc)) from exc
 
+    normalized_excluded = _normalize_excluded_project_slugs(
+        excluded_project_slugs,
+        target_project_slug=normalized_slug,
+    )
+
     profile_snippet = ""
     if include_profile:
         try:
@@ -895,7 +953,7 @@ def build_recall_bundle(
     project_snippet = ""
     if include_project and normalized_slug is not None:
         try:
-            project_snippet = vault.read_project(
+            project_snippet = vault.read_project_fresh(
                 normalized_slug,
                 max_chars=max(1, project_max_chars),
             ).strip()
@@ -914,6 +972,7 @@ def build_recall_bundle(
             limit=max(1, max_lessons),
             read_only=read_only,
             global_only=global_only,
+            excluded_project_slugs=normalized_excluded,
         )
 
     if not hits and fallback_recent_lessons:
@@ -923,6 +982,12 @@ def build_recall_bundle(
             include_global=True,
             global_only=global_only,
         )
+        if normalized_excluded:
+            recent = [
+                r
+                for r in recent
+                if r.project_slug is None or r.project_slug not in normalized_excluded
+            ]
         # Prefer project-scoped lessons first (newest-first preserved from list_lessons).
         if normalized_slug is not None:
             project_first = [r for r in recent if r.project_slug == normalized_slug]

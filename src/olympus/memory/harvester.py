@@ -654,13 +654,13 @@ def _format_verdict_badge(receipt: VerificationReceipt) -> str:
     return "PASS"
 
 
-def _normalize_commit_sha(commit_sha: str | None) -> str:
+def _normalize_commit_sha(commit_sha: str | None, *, length: int = 12) -> str:
     if not commit_sha:
         return "n/a"
     cleaned = re.sub(r"[^a-fA-F0-9]", "", commit_sha.strip())
     if not cleaned:
         return "n/a"
-    return f"`{cleaned[:12]}`"
+    return f"`{cleaned[: max(1, length)]}`"
 
 
 def _fit_section_budget(
@@ -879,7 +879,8 @@ def capture_verified_delivery(
     )
     files_str = _format_changed_files_summary(changed_files)
     verified_str = _format_verified_counts(receipt)
-    commit_str = _normalize_commit_sha(commit_sha)
+    commit_str = _normalize_commit_sha(commit_sha, length=12)
+    short_commit_str = _normalize_commit_sha(commit_sha, length=7)
     verdict_badge = _format_verdict_badge(receipt)
     dedup_key = f"{receipt.run_id}:{receipt.receipt_id}"
     run_token = f"run:{receipt.run_id}"
@@ -887,8 +888,7 @@ def capture_verified_delivery(
 
     delivery_bullet = (
         f"- **{today}** | {clean_goal} | {files_str} | "
-        f"receipt: {receipt_token} (`{run_token}`) | {verified_str} | "
-        f"commit: {commit_str} | verdict: {verdict_badge}"
+        f"{verified_str} | {short_commit_str}"
     )
 
     summary_backfilled = False

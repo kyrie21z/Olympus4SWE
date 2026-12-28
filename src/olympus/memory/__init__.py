@@ -1,14 +1,19 @@
 """Nyx: Olympus4SWE local-first Context & Memory subsystem."""
 
 from olympus.memory.contracts import (
+    ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS,
+    ALIGN_NYX_DEFAULT_MAX_LESSONS,
+    ALIGN_NYX_PROFILE_DEFAULT_MAX_CHARS,
     DREAM_ID_RE,
     INDEX_MAX_LESSONS,
     ISO_DATE_RE,
     LESSON_ID_RE,
     LESSON_MAX_CHARS,
     MAX_RECENT_VERIFIED_DELIVERIES,
+    MAX_RULING_PREFERENCES,
     PROFILE_RECOMMENDED_MAX_CHARS,
     RECALL_DEFAULT_MAX_CHARS,
+    AlignNyxContextBundle,
     DreamPlan,
     DreamReport,
     DreamRunStatus,
@@ -70,6 +75,7 @@ from olympus.memory.retrieval import (
     RRF_K,
     EmbeddingProvider,
     HttpEmbeddingProvider,
+    build_align_nyx_context,
     build_gated_recall_bundle,
     build_lessons_map_snippet,
     collect_transcript_documents,
@@ -90,6 +96,10 @@ from olympus.memory.verify import (
 )
 
 __all__ = [
+    "ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS",
+    "ALIGN_NYX_DEFAULT_MAX_LESSONS",
+    "ALIGN_NYX_PROFILE_DEFAULT_MAX_CHARS",
+    "AlignNyxContextBundle",
     "DEFAULT_LESSONS_MAP_MAX_CHARS",
     "DREAM_ID_RE",
     "DreamPlan",
@@ -106,6 +116,7 @@ __all__ = [
     "LESSON_ID_RE",
     "LESSON_MAX_CHARS",
     "MAX_RECENT_VERIFIED_DELIVERIES",
+    "MAX_RULING_PREFERENCES",
     "LessonRecord",
     "LessonRetireOp",
     "LessonScope",
@@ -138,6 +149,7 @@ __all__ = [
     "VerificationSeverity",
     "ZeusRulingOverride",
     "assert_no_secrets",
+    "build_align_nyx_context",
     "build_deterministic_dream_plan",
     "build_gated_recall_bundle",
     "build_lesson_id",

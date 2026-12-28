@@ -186,15 +186,15 @@ def test_delivery_pass_updates_project_summary_handoff_idempotency_and_rolling_c
     assert "No summary recorded yet." not in proj_text
     assert "## Summary\n\nShip OAuth2 PKCE login flow" in proj_text
     assert "## Recent Verified Deliveries" in proj_text
-    assert "`vrcpt-01`" in proj_text
-    assert "`run:run-01`" in proj_text
+    assert "`vrcpt-01`" not in proj_text
+    assert "`run:run-01`" not in proj_text
     assert (
         "files: 4 (`src/auth/pkce.py`, `src/auth/routes.py`, `tests/test_pkce.py`, ...)"
         in proj_text
     )
     assert "verified: 3/3 (holdout 2/2)" in proj_text
-    assert "`abcdef123456`" in proj_text
-    assert "PASS (with warnings)" in proj_text
+    assert "`abcdef1`" in proj_text
+    assert "`abcdef123456`" not in proj_text
 
     handoff_text = vault.read_handoff()
     assert "## Delegations" in handoff_text
@@ -214,9 +214,14 @@ def test_delivery_pass_updates_project_summary_handoff_idempotency_and_rolling_c
     assert replay.deduplicated is True
     assert replay.project_updated is False
     assert replay.handoff_updated is False
-    assert vault.read_project("alpha-app").count("vrcpt-01") == 1
+    assert (
+        vault.read_project("alpha-app").count(
+            "- **2026-12-28** | Ship OAuth2 PKCE login flow"
+        )
+        == 1
+    )
 
-    # Add 12 more deliveries (total 13) -> rolling window caps at 10 newest entries,
+    # Add 12 more deliveries (total 13) -> rolling window caps at 5 newest entries,
     # custom Summary (now filled) is preserved, and replaying rolled-out #1 stays idempotent.
     for idx in range(2, 14):
         rx = _make_receipt(
@@ -241,10 +246,10 @@ def test_delivery_pass_updates_project_summary_handoff_idempotency_and_rolling_c
     delivery_lines = [
         line for line in final_proj.splitlines() if line.startswith("- **2026-12-28**")
     ]
-    assert len(delivery_lines) == MAX_RECENT_VERIFIED_DELIVERIES
-    assert "vrcpt-13" in delivery_lines[0]
-    assert "vrcpt-04" in delivery_lines[-1]
-    assert "vrcpt-01" not in final_proj
+    assert len(delivery_lines) == MAX_RECENT_VERIFIED_DELIVERIES == 5
+    assert "Delivery goal #13" in delivery_lines[0]
+    assert "Delivery goal #9" in delivery_lines[-1]
+    assert "Ship OAuth2 PKCE login flow" not in "\n".join(delivery_lines)
     assert "vrcpt-13" in vault.read_handoff()
 
     # Replaying old rolled-out #1 must still deduplicate and never clobber handoff.md!
@@ -446,15 +451,18 @@ def test_distill_pending_overrides_is_deterministic_idempotent_and_budget_safe(
         assert row.processed_at is not None
         assert row.processed_dream_id == res.dream_id
 
-    # Project context & profile carry traceability tokens.
+    # Project context & profile carry denoised ruling preferences
+    # (traceability stays in lessons/overrides).
     proj_doc = vault.read_project("delta-web")
     assert "## Ruling Preferences" in proj_doc
-    assert ovr1.override_id in proj_doc
-    assert "esc-101" in proj_doc
+    assert "Always escalate layout CSS changes to the user." in proj_doc
+    assert ovr1.override_id not in proj_doc
+    assert "esc-101" not in proj_doc
     profile_doc = vault.read_profile()
     assert "## Ruling Preferences" in profile_doc
-    assert ovr2.override_id in profile_doc
-    assert "esc-102" in profile_doc
+    assert "Write release changelog bullets in concise English." in profile_doc
+    assert ovr2.override_id not in profile_doc
+    assert "esc-102" not in profile_doc
     assert len(profile_doc) <= PROFILE_RECOMMENDED_MAX_CHARS
 
     # Old lesson retired & superseded; new lessons searchable.
@@ -587,7 +595,9 @@ def test_runtime_hooks_worker_orchestrator_startup_and_web_bridge_and_resilience
 
         proj_md = vault.read_project("ws-app")
         assert "Enforce positive payment amount validation" in proj_md
-        assert out2["receipt"]["receipt_id"] in proj_md
+        assert "## Recent Verified Deliveries" in proj_md
+        assert out2["receipt"]["receipt_id"] not in proj_md
+        assert out2["receipt"]["receipt_id"] in vault.read_handoff()
         assert "ws-app" in vault.read_handoff()
         lessons = vault.list_lessons(status="active", project_slug="ws-app")
         assert len(lessons) == 1
@@ -747,7 +757,7 @@ def test_concurrent_multi_project_delivery_captures_zero_corruption(tmp_path: Pa
         proj_md = vault.read_project(slug)
         assert "No summary recorded yet." not in proj_md
         for wave in range(1, 5):
-            assert f"vrcpt-{slug}-{wave}-r2" in proj_md
+            assert f"Deliver {slug} wave {wave}" in proj_md
         assert f"**{slug}**" in handoff
         active_proj_lessons = vault.list_lessons(
             status="active", project_slug=slug, include_global=False
@@ -823,7 +833,8 @@ def test_distill_rollback_preserves_concurrent_deliveries_and_lessons(
         distill_pending_overrides(vault, date_str="2026-12-28")
 
     # Concurrent project delivery and Argus red-to-green lesson must remain completely intact!
-    assert "vrcpt-conc-r2" in vault.read_project("proj-concurrent")
+    assert "Fix auth header check" in vault.read_project("proj-concurrent")
+    assert "vrcpt-conc-r2" in vault.read_handoff()
     conc_lessons = vault.list_lessons(
         status="active", project_slug="proj-concurrent", include_global=False
     )
@@ -878,7 +889,7 @@ def test_ledger_not_poisoned_on_project_write_failure_and_handoff_converges_on_r
     )
     assert res1.project_updated is True
     assert res1.deduplicated is False
-    assert "vrcpt-r1" in vault.read_project("retry-app")
+    assert "First delivery after transient write error" in vault.read_project("retry-app")
     assert "vrcpt-r1" in vault.read_handoff()
 
     # Path B: run-r2 succeeds on projects/retry-app.md, then fails transiently on handoff.md.
@@ -904,7 +915,7 @@ def test_ledger_not_poisoned_on_project_write_failure_and_handoff_converges_on_r
             goal_summary="Second delivery with transient handoff failure",
             date_str="2026-12-28",
         )
-    assert "vrcpt-r2" in vault.read_project("retry-app")
+    assert "Second delivery with transient handoff failure" in vault.read_project("retry-app")
     assert "vrcpt-r1" in vault.read_handoff()
 
     # Replaying latest delivery (run-r2, vrcpt-r2) converges handoff.md to vrcpt-r2!

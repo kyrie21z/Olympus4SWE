@@ -78,7 +78,11 @@ from olympus.memory import (
 )
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
-from olympus.session.hermes_mcp import HermesMcpBridge, extract_benchmark_guard_telemetry
+from olympus.session.hermes_mcp import (
+    HermesMcpBridge,
+    extract_benchmark_guard_telemetry,
+    extract_plan_update_telemetry,
+)
 from olympus.session.router import (
     LEGACY_STATIC_WORKFLOWS,
     classify_rail_to_fence_route,
@@ -127,6 +131,7 @@ _HERMES_CONTROL_TOOLS: frozenset[str] = frozenset(
 )
 _ORCHESTRATOR_CONTROL_TOOLS: frozenset[str] = frozenset(
     {
+        "update_plan",
         "spawn_worker",
         "check_workers",
         "cancel_worker",
@@ -193,8 +198,14 @@ physical primitives) as the PRIMARY default execution path, paired with first-cl
        `run_local_fast_checks` -> `run_independent_verification` with 2-round stop-loss).
      - MUST NOT re-dispatch `spec_deliberate` or `full_sdlc_tdd` on an `[ACCEPTED_SPEC_HANDOFF]`
        turn.
-3. **Targeted Execution & Local Ops — Worker Orchestration** (`spawn_worker`, `check_workers`,
-   `cancel_worker`, `promote_worker_changes`, `benchmark_guard_freeze`, `benchmark_guard_evaluate`):
+3. **Targeted Execution & Local Ops — Worker Orchestration** (`update_plan`, `spawn_worker`,
+   `check_workers`, `cancel_worker`, `promote_worker_changes`, `benchmark_guard_freeze`,
+   `benchmark_guard_evaluate`):
+   - **Lightweight Soft Plan (`update_plan`, non-mandatory)**: For multi-step delivery tasks,
+     consider calling `update_plan` near the start to share a concise 3-6 step roadmap (and pass
+     matching `plan_step_id` into `spawn_worker` so planned steps materialize in place), refreshing
+     it if your route changes. It is purely declarative and never locks or blocks execution; skip
+     it for trivial single-step edits.
    - Use workers for: (a) local ops & diagnostics, (b) clear, narrow ad-hoc chores or tasks guided
      by built-in `pstack/*.md` or discovered project Markdown playbooks/skills, or (c) parallel
      disjoint `write_scope` execution *after* requirements/scope are aligned (via
@@ -1474,6 +1485,68 @@ class HermesToolkit:
 
     def _build_orchestrator_specs(self) -> dict[str, ToolSpec]:
         return {
+            "update_plan": ToolSpec(
+                name="update_plan",
+                description=(
+                    "Publish or refresh Hermes's lightweight declarative soft execution plan "
+                    "for live UI progress visibility. Purely observational (never locks or "
+                    "blocks spawn_worker or run_independent_verification). Optional: helpful "
+                    "for multi-step tasks; skip for trivial single-step edits."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "maxItems": 20,
+                            "description": (
+                                "Ordered list of up to 20 soft plan steps. Pass a step's `id` "
+                                "as `plan_step_id` in `spawn_worker` to materialize it in place."
+                            ),
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {
+                                        "type": "string",
+                                        "description": (
+                                            "Short unique step identifier (e.g. 'impl-api')."
+                                        ),
+                                    },
+                                    "label": {
+                                        "type": "string",
+                                        "description": "Concise human-readable step description.",
+                                    },
+                                    "phase": {
+                                        "type": "string",
+                                        "enum": ["discover", "implement", "verify", "other"],
+                                        "description": "Optional step phase (default 'implement').",
+                                    },
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["pending", "in_progress", "done", "skipped"],
+                                        "description": "Optional soft status (default 'pending').",
+                                    },
+                                    "depends_on": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                        "description": "Optional prerequisite step IDs.",
+                                    },
+                                },
+                                "required": ["id", "label"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "summary": {
+                            "type": "string",
+                            "description": (
+                                "Optional short note describing the current route or replan."
+                            ),
+                        },
+                    },
+                    "required": ["steps"],
+                    "additionalProperties": False,
+                },
+            ),
             "spawn_worker": ToolSpec(
                 name="spawn_worker",
                 description=(
@@ -1578,6 +1651,13 @@ class HermesToolkit:
                         "base_ref": {
                             "type": "string",
                             "description": "Optional git base ref for worktree checkout.",
+                        },
+                        "plan_step_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional soft-plan step ID from `update_plan` so the live "
+                                "execution topology materializes that planned step in place."
+                            ),
                         },
                     },
                     "required": ["title", "prompt"],
@@ -1991,6 +2071,8 @@ class HermesToolkit:
             return self._exec_list_runs(arguments)
         if name == "get_run_receipt":
             return self._exec_get_run_receipt(arguments)
+        if name == "update_plan":
+            return self._exec_update_plan(arguments)
         if name == "spawn_worker":
             return self._exec_spawn_worker(arguments)
         if name == "check_workers":
@@ -2672,6 +2754,66 @@ class HermesToolkit:
             return None
         return self._worker_orchestrator
 
+    def _exec_update_plan(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("update_plan", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("update_plan", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("update_plan")
+        if orchestrator is None:
+            err = "Error: worker orchestration is not enabled for this Hermes session."
+            self._record_trace("update_plan", arguments, ok=False, summary=err)
+            return err
+
+        raw_steps = arguments.get("steps")
+        if not isinstance(raw_steps, list):
+            err = "Error: update_plan requires a list of 'steps'."
+            self._record_trace("update_plan", arguments, ok=False, summary=err)
+            return err
+
+        thread_key = self.thread_id or "hermes-default"
+        raw_summary = arguments.get("summary")
+        summary_str = raw_summary if isinstance(raw_summary, str) else None
+        try:
+            receipt = orchestrator.update_plan(
+                raw_steps,
+                thread_id=thread_key,
+                delegation_id=self.delegation_id,
+                summary=summary_str,
+            )
+        except (ValidationError, WorkerGuardrailError, ValueError, RuntimeError) as exc:
+            if isinstance(exc, ValidationError):
+                detail = exc.errors()[0]["msg"] if exc.errors() else str(exc)
+                err = f"Error: invalid update_plan payload: {detail}"
+            else:
+                err = f"Error: {exc}"
+            self._record_trace("update_plan", arguments, ok=False, summary=err)
+            return err
+
+        run_id = str(receipt.get("run_id") or "").strip()
+        if run_id and not any(r.run_id == run_id for r in self.dispatched_runs):
+            self.dispatched_runs.append(
+                HermesDispatchedRun(
+                    run_id=run_id,
+                    title=f"Hermes orchestration ({thread_key})",
+                    workflow_name="hermes_orchestrator",
+                    workflow_family="orchestrator",
+                    dispatch_mode="autonomous",
+                    status="running",
+                    scope_paths=list(self.default_scope_paths),
+                    rationale=summary_str or f"Soft plan ({receipt.get('step_count', 0)} steps)",
+                )
+            )
+
+        self._record_trace(
+            "update_plan",
+            arguments,
+            ok=True,
+            summary=f"updated soft plan ({receipt.get('step_count', 0)} steps)",
+        )
+        return json.dumps(receipt, ensure_ascii=False, indent=2)
+
     def _exec_spawn_worker(self, arguments: Mapping[str, Any]) -> str:
         arg_err = self._validate_control_arguments("spawn_worker", arguments)
         if arg_err is not None:
@@ -2790,6 +2932,7 @@ class HermesToolkit:
             "write_scope": record.write_scope,
             "depth": record.depth,
             "timeout_s": record.timeout_s,
+            "plan_step_id": record.plan_step_id,
         }
         self._record_trace(
             "spawn_worker",
@@ -3931,6 +4074,9 @@ class HermesService:
         bg_telemetry = extract_benchmark_guard_telemetry(tool_name, output)
         if bg_telemetry is not None:
             payload["benchmark_guard"] = bg_telemetry
+        plan_telemetry = extract_plan_update_telemetry(tool_name, output)
+        if plan_telemetry is not None:
+            payload["plan_update"] = plan_telemetry
 
         orch_run_id: str | None = None
         for card in reversed(toolkit.dispatched_runs):
@@ -4585,6 +4731,7 @@ class HermesService:
                             RunStatus.COMPLETED,
                             reason="hermes_turn_completed",
                             allowed_from=(
+                                RunStatus.CREATED,
                                 RunStatus.RUNNING,
                                 RunStatus.PAUSED,
                                 RunStatus.AWAITING_HUMAN,

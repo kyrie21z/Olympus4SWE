@@ -89,7 +89,7 @@ function DynamicReport({
     value.toLocaleString(locale, { style: "percent", maximumFractionDigits: 2 });
 
   const budget = run.budget;
-  const nodes = graph.nodes ?? [];
+  const nodes = (graph.nodes ?? []).filter((n) => !n.is_planned);
   const breakdown = graph.role_breakdown ?? [];
   const rankedNodes = nodes
     .slice()

@@ -75,6 +75,7 @@ export type DynamicGraphNode = Schemas["DynamicGraphNode"];
 export type DynamicGraphEdge = Schemas["DynamicGraphEdge"];
 export type DynamicGraphActionItem = Schemas["DynamicGraphActionItem"];
 export type DynamicRoleTokenBreakdown = Schemas["DynamicRoleTokenBreakdown"];
+export type DynamicPlanProgress = Schemas["DynamicPlanProgress"];
 export type TaskArtifacts = Schemas["TaskArtifacts"];
 export type RecordedAttemptArtifacts = Schemas["RecordedAttemptArtifacts"];
 export type AttemptArtifactsResponse = Schemas["AttemptArtifactsResponse"];

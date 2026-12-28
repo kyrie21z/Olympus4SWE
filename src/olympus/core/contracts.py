@@ -2159,6 +2159,64 @@ class ProjectSkillEntry(StrictModel):
     triggers: list[str] = Field(default_factory=list)
 
 
+PlanStepPhase = Literal["discover", "implement", "verify", "other"]
+PlanStepStatus = Literal["pending", "in_progress", "done", "skipped"]
+MAX_HERMES_PLAN_STEPS = 20
+
+
+class HermesPlanStep(StrictModel):
+    """Single declarative soft-plan step emitted by Hermes via ``update_plan``."""
+
+    id: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=160)
+    phase: PlanStepPhase = "implement"
+    status: PlanStepStatus = "pending"
+    depends_on: list[str] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> HermesPlanStep:
+        clean_id = self.id.strip()
+        clean_label = self.label.strip()
+        if not clean_id:
+            raise ValueError("plan step 'id' must not be empty.")
+        if not clean_label:
+            raise ValueError("plan step 'label' must not be empty.")
+        deps: list[str] = []
+        seen: set[str] = set()
+        for raw_dep in self.depends_on:
+            dep = raw_dep.strip()
+            if not dep or dep == clean_id or dep in seen:
+                continue
+            seen.add(dep)
+            deps.append(dep)
+        object.__setattr__(self, "id", clean_id)
+        object.__setattr__(self, "label", clean_label)
+        object.__setattr__(self, "depends_on", deps)
+        return self
+
+
+class HermesPlanPayload(StrictModel):
+    """Validated payload for Hermes's zero-lock declarative ``update_plan`` tool."""
+
+    steps: list[HermesPlanStep] = Field(
+        default_factory=list, max_length=MAX_HERMES_PLAN_STEPS
+    )
+
+    @model_validator(mode="after")
+    def _validate_unique_step_ids(self) -> HermesPlanPayload:
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for step in self.steps:
+            if step.id in seen:
+                duplicates.append(step.id)
+            seen.add(step.id)
+        if duplicates:
+            raise ValueError(
+                f"duplicate plan step id(s): {', '.join(sorted(set(duplicates)))}"
+            )
+        return self
+
+
 class WorkerSpec(StrictModel):
     """Typed spawn request for an external AgentDriver worker managed by Hermes."""
 
@@ -2178,9 +2236,13 @@ class WorkerSpec(StrictModel):
     base_ref: str | None = None
     acceptance_spec_hash: str | None = None
     verification_round: int = Field(default=0, ge=0)
+    plan_step_id: str | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def _validate_shared_isolation_read_only(self) -> WorkerSpec:
+        if isinstance(self.plan_step_id, str):
+            trimmed = self.plan_step_id.strip()
+            object.__setattr__(self, "plan_step_id", trimmed or None)
         if (
             self.workspace_isolation == "shared"
             and not self.read_only
@@ -2251,6 +2313,7 @@ class WorkerRecord(StrictModel):
     promotion_receipt: PromotionReceipt | None = None
     acceptance_spec_hash: str | None = None
     verification_round: int = Field(default=0, ge=0)
+    plan_step_id: str | None = Field(default=None, max_length=64)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     finished_at: datetime | None = None

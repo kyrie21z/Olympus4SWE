@@ -271,6 +271,29 @@ export function ZeusHandoffExecutionCard({
       </div>
       )}
 
+      {/* Same-source dual-layer progress summary (facts vs dynamic plan & fences) */}
+      {vm.planProgressSummary && (
+        <div
+          className="zeus-handoff-plan-progress flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border/85 bg-card/75 px-2.5 py-1.5 text-2xs"
+          data-testid="zeus-plan-progress-summary"
+          data-has-soft-plan={vm.planProgress?.has_soft_plan ? "true" : "false"}
+          data-includes-verify-fence={vm.planProgress?.includes_verify_fence ? "true" : "false"}
+        >
+          <span className="font-medium text-foreground tabular-nums">
+            {vm.planProgressSummary}
+          </span>
+          {vm.planProgress?.next_step_label ? (
+            <span
+              className="max-w-[320px] truncate rounded-full border border-dashed border-border/80 bg-secondary/50 px-2 py-0.5 text-3xs text-muted-foreground"
+              title={vm.planProgress.next_step_label}
+              data-testid="zeus-plan-next-step"
+            >
+              {t("下一步：{step}", { step: vm.planProgress.next_step_label })}
+            </span>
+          ) : null}
+        </div>
+      )}
+
       {/* Live Hermes worker dispatch roster */}
       {vm.totalWorkers > 0 ? (
         <div

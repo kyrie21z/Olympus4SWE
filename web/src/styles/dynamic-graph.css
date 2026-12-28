@@ -7,8 +7,8 @@
   .dg-shell {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 12px;
+    gap: 8px;
+    padding: 10px 12px;
     border-radius: var(--radius-lg);
     border: 1px solid var(--border);
     background: var(--card);
@@ -59,7 +59,7 @@
   }
 
   .dg-lane-nodes {
-    max-height: 230px;
+    max-height: 196px;
     overflow-y: auto;
   }
 
@@ -68,8 +68,8 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding-bottom: 10px;
+    gap: 8px;
+    padding-bottom: 8px;
     border-bottom: 1px solid var(--border);
   }
 
@@ -137,20 +137,75 @@
     border-color: color-mix(in srgb, var(--info) 42%, transparent);
   }
 
+  .dg-pill[data-tone="planned"] {
+    background: color-mix(in srgb, var(--secondary) 68%, var(--card));
+    color: var(--muted-foreground);
+    border: 1.5px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
+  }
+
+  .dg-pill[data-tone="fence"] {
+    background: color-mix(in srgb, var(--warning-surface) 58%, var(--card));
+    color: var(--warning-foreground);
+    border: 1.5px dashed color-mix(in srgb, var(--warning) 58%, var(--border));
+  }
+
   .dg-flow {
     display: grid;
-    grid-template-columns: minmax(170px, 0.9fr) auto minmax(185px, 1fr) auto minmax(220px, 1.35fr) auto minmax(210px, 1.2fr);
-    gap: 10px;
+    grid-template-columns: minmax(160px, 0.85fr) auto minmax(175px, 0.95fr) auto minmax(220px, 1.35fr) auto minmax(220px, 1.2fr);
+    gap: 8px;
     align-items: stretch;
     overflow-x: auto;
     padding-bottom: 4px;
   }
 
-  @media (max-width: 1080px) {
-    .dg-flow {
+  .dg-flow[data-dual-worker="true"] {
+    grid-template-columns: minmax(140px, 0.72fr) auto minmax(158px, 0.82fr) auto minmax(380px, 2.08fr) auto minmax(225px, 1.15fr);
+  }
+
+  .dg-worker-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.12fr) auto minmax(0, 0.92fr);
+    gap: 7px;
+    align-items: start;
+    min-width: 0;
+  }
+
+  .dg-split-connector {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    align-self: center;
+    color: var(--muted-foreground);
+    user-select: none;
+  }
+
+  .dg-split-arrow {
+    font-size: var(--text-sm);
+    line-height: 1;
+    opacity: 0.8;
+  }
+
+  .dg-split-label {
+    font-size: var(--text-xs);
+    padding: 0 4px;
+    border-radius: var(--shape-chip);
+    border: 1px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
+    white-space: nowrap;
+  }
+
+  @media (max-width: 1180px) {
+    .dg-flow,
+    .dg-flow[data-dual-worker="true"] {
       grid-template-columns: 1fr;
     }
 
+    .dg-worker-split {
+      grid-template-columns: 1fr;
+    }
+
+    .dg-split-connector,
     .dg-connector {
       justify-self: center;
       transform: rotate(90deg);
@@ -161,9 +216,9 @@
   .dg-lane {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
-    padding: 10px;
+    padding: 8px;
     border-radius: var(--radius);
     border: 1px solid var(--border);
     background: color-mix(in srgb, var(--secondary) 55%, var(--card));
@@ -194,7 +249,7 @@
   .dg-lane-nodes {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
   }
 
@@ -222,14 +277,67 @@
     color: var(--muted-foreground);
   }
 
+  .dg-connector[data-planned="true"] .dg-connector-arrow {
+    color: var(--muted-foreground);
+    opacity: 0.85;
+  }
+
+  .dg-connector[data-planned="true"] .dg-connector-label {
+    padding: 1px 6px;
+    border-radius: var(--shape-chip);
+    border: 1px dashed color-mix(in srgb, var(--muted-foreground) 48%, var(--border));
+    background: color-mix(in srgb, var(--secondary) 45%, transparent);
+  }
+
+  .dg-inline-edge {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 2px 0;
+    color: var(--muted-foreground);
+    font-size: var(--text-xs);
+  }
+
+  .dg-inline-edge-line {
+    flex: 1;
+    border-top: 1.5px dashed color-mix(in srgb, var(--muted-foreground) 42%, var(--border));
+  }
+
+  .dg-inline-edge-label {
+    white-space: nowrap;
+    letter-spacing: 0.02em;
+  }
+
+  .dg-planned-stack-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .dg-inline-edge-step {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    font-size: var(--text-xs);
+    color: var(--muted-foreground);
+    line-height: 1.1;
+  }
+
+  .dg-inline-edge-arrow {
+    font-weight: 500;
+    opacity: 0.8;
+  }
+
   .dg-node {
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     width: 100%;
     text-align: left;
-    padding: 10px 11px;
+    padding: 7px 9px;
     border-radius: var(--radius);
     border: 1px solid var(--border);
     border-left-width: 3px;
@@ -276,6 +384,28 @@
     border-left-color: var(--muted-foreground);
   }
 
+  .dg-node[data-planned="true"] {
+    border: 1.5px dashed color-mix(in srgb, var(--muted-foreground) 52%, var(--border));
+    background: color-mix(in srgb, var(--secondary) 38%, var(--card));
+    color: var(--foreground);
+  }
+
+  .dg-node[data-node-state="fence_pending"] {
+    border: 1.5px dashed color-mix(in srgb, var(--warning) 62%, var(--border));
+    background: color-mix(in srgb, var(--warning-surface) 32%, var(--card));
+  }
+
+  .dg-node[data-planned="true"]:hover {
+    border-color: color-mix(in srgb, var(--primary) 72%, var(--border));
+    background: color-mix(in srgb, var(--primary) 6%, var(--card));
+  }
+
+  .dg-node[data-planned="true"][data-selected="true"] {
+    border-style: dashed;
+    border-color: var(--primary);
+    outline: 2px solid color-mix(in srgb, var(--primary) 28%, transparent);
+  }
+
   .dg-node-top {
     display: flex;
     align-items: center;
@@ -319,6 +449,16 @@
     background: var(--error);
   }
 
+  .dg-dot[data-tone="planned"] {
+    background: transparent;
+    border: 1.5px dashed var(--muted-foreground);
+  }
+
+  .dg-dot[data-tone="fence"] {
+    background: transparent;
+    border: 1.5px dashed var(--warning);
+  }
+
   .dg-node-badge {
     display: inline-flex;
     align-items: center;
@@ -350,6 +490,77 @@
   .dg-node-badge[data-tone="bad"] {
     background: var(--error-surface);
     color: var(--error-foreground);
+  }
+
+  .dg-node-badge[data-tone="planned"] {
+    background: color-mix(in srgb, var(--secondary) 75%, var(--card));
+    color: var(--muted-foreground);
+    border: 1px dashed color-mix(in srgb, var(--muted-foreground) 48%, var(--border));
+  }
+
+  .dg-node-badge[data-tone="fence"] {
+    background: color-mix(in srgb, var(--warning-surface) 75%, var(--card));
+    color: var(--warning-foreground);
+    border: 1px dashed color-mix(in srgb, var(--warning) 55%, var(--border));
+  }
+
+  .dg-materialized-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 5px;
+    border-radius: var(--shape-chip);
+    border: 1px solid color-mix(in srgb, var(--success) 35%, var(--border));
+    background: color-mix(in srgb, var(--success-surface) 60%, var(--card));
+    color: var(--success-foreground);
+  }
+
+  .dg-node-ghost-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .dg-node-dep-hint {
+    font-size: var(--text-xs);
+    color: var(--muted-foreground);
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .dg-plan-meta {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    border: 1.5px dashed color-mix(in srgb, var(--muted-foreground) 40%, var(--border));
+    background: color-mix(in srgb, var(--secondary) 32%, var(--card));
+    font-size: var(--text-xs);
+  }
+
+  .dg-plan-meta-row {
+    display: grid;
+    grid-template-columns: 68px 1fr;
+    gap: 8px;
+    align-items: baseline;
+  }
+
+  .dg-plan-meta-row dt {
+    margin: 0;
+    color: var(--muted-foreground);
+    font-weight: 500;
+  }
+
+  .dg-plan-meta-row dd {
+    margin: 0;
+    color: var(--foreground);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
   }
 
   .dg-node-title {
@@ -397,8 +608,8 @@
   .dg-inspector {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 12px 14px;
+    gap: 8px;
+    padding: 10px 12px;
     border-radius: var(--radius);
     border: 1px solid var(--border);
     background: color-mix(in srgb, var(--secondary) 45%, var(--card));

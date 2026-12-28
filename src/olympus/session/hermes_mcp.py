@@ -195,6 +195,28 @@ class HermesMcpBridge(LocalMcpBridge):
 BENCHMARK_GUARD_MCP_TOOLS: frozenset[str] = frozenset(
     {"benchmark_guard_freeze", "benchmark_guard_evaluate"}
 )
+PLAN_UPDATE_MCP_TOOL = "update_plan"
+
+
+def extract_plan_update_telemetry(
+    tool_name: str,
+    output: str,
+) -> dict[str, Any] | None:
+    """Extract lightweight ``update_plan`` telemetry from a tool JSON receipt."""
+    if tool_name != PLAN_UPDATE_MCP_TOOL:
+        return None
+    stripped = output.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    keys = ("run_id", "step_count", "step_ids", "summary")
+    telemetry = {k: parsed[k] for k in keys if k in parsed}
+    return telemetry or None
 
 
 def extract_benchmark_guard_telemetry(
@@ -248,10 +270,12 @@ def run_hermes_stdio_mcp_proxy() -> int:
 
 __all__ = [
     "BENCHMARK_GUARD_MCP_TOOLS",
+    "PLAN_UPDATE_MCP_TOOL",
     "HermesMcpBridge",
     "HermesToolCallCallback",
     "HermesToolkitLike",
     "extract_benchmark_guard_telemetry",
+    "extract_plan_update_telemetry",
     "run_hermes_stdio_mcp_proxy",
 ]
 

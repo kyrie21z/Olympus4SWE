@@ -5,6 +5,14 @@
 <h1 align="center">Olympus4SWE</h1>
 
 <p align="center">
+  <a href="https://github.com/kyrie21z/Olympus4SWE/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush"><img src="https://github.com/kyrie21z/Olympus4SWE/actions/workflows/ci.yml/badge.svg?branch=main&amp;event=push" alt="CI" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.13%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.13+" /></a>
+  <a href="web/package.json"><img src="https://img.shields.io/badge/TypeScript-7-3178C6?logo=typescript&amp;logoColor=white" alt="TypeScript 7" /></a>
+  <a href="https://github.com/kyrie21z/Olympus4SWE/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/kyrie21z/Olympus4SWE/main?nameFilter=browser&amp;label=Browser%20tests" alt="Browser tests" /></a>
+  <a href="docs/releases/v0.4.0/README.md"><img src="https://img.shields.io/badge/Version-v0.4.0-orange" alt="Version v0.4.0" /></a>
+</p>
+
+<p align="center">
   <strong>保护人类注意力，凭独立验货交付。</strong><br />
   <code>v0.4.0</code> · <strong>Rail → Fence</strong>（从静态轨道转向确定性物理护栏）· 统一持久 CLI + MCP 控制面与可见信任
 </p>

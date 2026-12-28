@@ -208,6 +208,7 @@ CREATE TABLE IF NOT EXISTS hermes_workers (
     promotion_receipt_json TEXT,
     acceptance_spec_hash TEXT,
     verification_round INTEGER NOT NULL DEFAULT 0,
+    plan_step_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     finished_at TEXT
@@ -301,6 +302,7 @@ class RunStore:
             "last_action": "last_action TEXT NOT NULL DEFAULT ''",
             "last_activity_at": "last_activity_at TEXT",
             "reconcile_reason": "reconcile_reason TEXT",
+            "plan_step_id": "plan_step_id TEXT",
         }
         for column, ddl in additions.items():
             if column in existing:
@@ -2281,6 +2283,7 @@ class RunStore:
                 "promotion_receipt": receipt,
                 "acceptance_spec_hash": row["acceptance_spec_hash"],
                 "verification_round": int(row["verification_round"]),
+                "plan_step_id": row["plan_step_id"] if "plan_step_id" in keys else None,
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "finished_at": row["finished_at"],
@@ -2301,7 +2304,7 @@ class RunStore:
                     changed_files_json, diff_stat, diff_patch_path,
                     final_summary, error_message, task_prompt, last_action, last_activity_at,
                     promoted, promotion_receipt_json,
-                    acceptance_spec_hash, verification_round,
+                    acceptance_spec_hash, verification_round, plan_step_id,
                     created_at, updated_at, finished_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
@@ -2312,7 +2315,7 @@ class RunStore:
                     ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?,
-                    ?, ?,
+                    ?, ?, ?,
                     ?, ?, ?
                 )
                 """,
@@ -2355,6 +2358,7 @@ class RunStore:
                     ),
                     record.acceptance_spec_hash,
                     record.verification_round,
+                    record.plan_step_id,
                     record.created_at.isoformat(),
                     record.updated_at.isoformat(),
                     record.finished_at.isoformat() if record.finished_at else None,

@@ -4,6 +4,41 @@ All notable changes to Olympus4SWE are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-28
+
+Cross-round self-improving context & restrained workbench milestone (**"Nyx Cross-Round Context Loop, Olympus Council B1 Theater & L0 Symmetric Floating Restraint"**), spanning `#637`, `#639`, `#641`, `#643`, `#647`, `#649`, and `#652` on `main` (`v0.5.0` → `ea82ecf`), backed by a two-round live end-to-end BlackNote v2 campaign proving deterministic cross-round lesson reuse (`Round 1 FAIL 13/16 → 16/16 PASS` to `Round 2 first-pass 13/13 PASS`, zero layout rework).
+
+### Added
+
+- **Deterministic Nyx post-delivery capture loop (`#641`).**
+  - Added deterministic post-delivery extraction in `src/olympus/memory/harvester.py` (`capture_verified_delivery`, `capture_argus_red_to_green_lessons`, `is_passing_verification_verdict`) and atomic vault writers in `src/olympus/memory/vault.py` (`update_project_atomic`, `update_profile_atomic`, `update_handoff_atomic`), backed by strict contracts `PostDeliveryCaptureResult` and `OverrideDistillResult`.
+  - Automatically appends verified deliveries to `$OLYMPUS_HOME/context/projects/<slug>.md` and `handoff.md` with replay-idempotent ledgers under `.dream/`, distills pending Zeus ruling overrides via `distill_pending_overrides` (with atomic backup & rollback), and extracts `argus_red_to_green` lesson cards whenever Argus catches real blocking defects that pass on rework.
+  - Wired deterministic post-delivery capture into `src/olympus/session/zeus.py`, `src/olympus/session/worker_orchestrator.py`, `src/olympus/web/supervisor.py`, and `src/olympus/web/zeus_service.py`.
+- **Nyx cross-round Align context injection, scoped Zeus recall & freshness (`#649`, closes `#648`).**
+  - Added deterministic, read-only, bounded (`<= 2,000` chars) `build_align_nyx_context()` (`AlignNyxContextBundle`) in `src/olympus/memory/retrieval.py`, assembling only fresh `projects/<slug>.md`, compact `profile.md` (`<= 600` chars), and current-project Top-3 active lessons while explicitly excluding `handoff.md` and `skills/`.
+  - Wired `AlignNyxContextBundle` into Four-Agent Align (`src/olympus/stages/four_agent_align.py`, Captain + 3 specialists) with observable audit telemetry (`nyx_context_injected`, `nyx_context_chars`, `nyx_lesson_ids`) emitted on `round_started` and `round_completed`.
+  - Scoped Zeus `recall_memory` to the bound `project_slug` with archived-project exclusion (`_resolve_excluded_archived_slugs` / `_normalize_excluded_project_slugs`), triggered immediate Markdown-only `nyx_fts.sqlite` refresh after `update_global_context`, capped `Recent Verified Deliveries` (`MAX_RECENT_VERIFIED_DELIVERIES`) and `Ruling Preferences` (`MAX_RULING_PREFERENCES`) at the newest 5 denoised entries, and introduced section-aware `extract_fresh_project_context` / `read_project_context_fresh` / `NyxVault.read_project_fresh` (2,000-char fresh budget).
+- **Olympus Council B1 medallion round-table deliberation theater (`#647`, closes `#646`).**
+  - Added 256×256 circular transparent B1 copperplate medallion assets (`web/src/assets/council/{captain,researcher,logician,critic}.png`) bundled via Vite static imports and unified the stage identity to **Olympus Council** with 4 seat labels (`Captain` / `Researcher` / `Logician` / `Critic`, preserving backend `contrarian` enum compatibility).
+  - Upgraded `DeliberationTheater` (`web/src/components/DeliberationTheater.tsx`) with dashed round-table geometry, thinking dots, FIFO queued badge, spring comic speech bubble, and Round 2 flowing pulse critique arcs with `resolveCritiqueTargets` broadcast fan-out (`to_agent="all"`) and challenged-target callouts across light and dark themes.
+- **Default-collapsed left Live Stage overlay & L0 symmetric floating restraint (`#643`, `#652`).**
+  - Converted the left Live Stage (`web/src/components/ZeusLiveStagePanel.tsx`) into a default-collapsed floating overlay with a compact liveness capsule (`deriveLiveStageTriggerSummary`, `deriveLiveStageProjectLiveness`, `LIVE_STAGE_STALL_THRESHOLD_MS = 90_000`, `resolveProjectEntryTargetRunId`) and one-click L2 navigation.
+  - Applied L0 topbar minimalism (`zeus-more-menu-trigger` / `zeus-more-menu-popover` in `web/src/components/ZeusShell.tsx`) and symmetric left/right floating restraint (`ProjectContextRail` floating capsule `project-rail-floating-capsule` mirrored with `live-stage-drawer-trigger`), keeping the central Zeus timeline unobstructed by default.
+- **Canonical brand mark, documentation refresh & offline `v0.6.0` archive (`#637`, `#639`, `342a0ec`).**
+  - Standardized canonical `OlympusMark` SVG and dark/light inline SVG favicon across release archive pages (`#637`), refreshed `README.md` presentation visuals (`#639`), added pre-defense submission materials (`342a0ec`), and created the self-contained, zero-CDN `v0.6.0` release visual archive under [`docs/releases/v0.6.0/`](docs/releases/v0.6.0/README.md).
+
+### Changed
+
+- **Package, frontend, runtime, and OpenAPI version metadata.** Updated `pyproject.toml`, `uv.lock`, `olympus.__version__`, `web/package.json`, `/healthz`, FastAPI OpenAPI (`src/olympus/web/openapi.json`), `web/src/api/schema.d.ts`, and `src/olympus/web/static/*` from `0.5.0` to `0.6.0`.
+- **Expanded verification & browser E2E suite.** Grew unit and Playwright browser test modules from `117` to `119` (`test_v051_nyx_post_delivery_capture.py`, `test_nyx_align_scope_freshness.py`, plus expanded deliberation theater, live-stage liveness, and L0 shell browser tests) and frontend TypeScript tests from `111` to `113`.
+
+### Verified Live Acceptance Highlights
+
+- **Two-round isolated BlackNote v2 flagship campaign (`pi` + `gemini-helium (high)`, Argus `os_bwrap`, zero mock/downgrade):**
+  - **Round 1 (`F1` multi-image upload, 4/3/2-col masonry & carousel lightbox):** Argus `os_bwrap` Round 1 caught 2 real responsive CSS blocking defects (`390px` header horizontal overflow `80px` + `768px/1024px` card footer overlap, `FAIL 13/16`) → Hermes dispatched targeted CSS rework → Argus Round 2 **`16/16 PASS`** (`132/132` tests). Nyx deterministically persisted `projects/blacknote-v2.md` (zero noise) and extracted **2 `argus_red_to_green` lesson cards** (`Active: 2 | Retired: 0`).
+  - **Round 2 (`F4` author profile & Following/Discover dual feed + `F7` pagination, search history, hot tags & 500-note perf):** Without repeating viewport hints in the prompt, Nyx automatically injected `profile.md` + `projects/blacknote-v2.md` + both Round 1 lesson cards into Four-Agent Align (`nyx_context_chars: 418 → 1208`, `nyx_lesson_ids: [] → [2]`, `0` `handoff.md`/`skills/` leakage). Align and Hermes inherited the `390px/768px/1024px` CSS guardrails verbatim, achieving **first-pass Argus `os_bwrap` `13/13 PASS` with `0` layout rework** (`26m 36s → 17m 13s`) and `0` redundant lesson spam (`Active: 2`).
+  - **External BlackNote v2 benchmark & E2E verification:** `144/144 PASS` (`+26` vs. `118/118` baseline, zero external npm runtime deps); on `500` notes with real PNG covers + `2,000` comments + `50` users + `250` follows, all 5 core APIs achieved **P95 `3.46–4.88 ms`** (well below `< 100 ms`), 20-concurrency × 15 waves (`300` requests) hit **`772.0 RPS` / `0` errors / P95 `26.44 ms`**; `1440×900` & `390×844` Playwright E2E + cold restart persistence passed with `console.error = 0`, `pageerror = 0`, unexpected `>=400 = 0`, and `CLS = 0`.
+
 ## [0.5.0] - 2026-12-28
 
 Single-dialog multi-project concurrent development & live stage convergence milestone (**"True Multi-Project Concurrency, Live Deliberation Theater & Dual-Layer Dynamic Topology"**), spanning `v0.4.1` (`#628`), `v0.4.2` (`#629`), `v0.5.0` Wave 1 (`#631`), and `v0.5.0` Wave 2 (`#633`) on `main` (`fe3500c` → `10429ed`), backed by spoiler-free live end-to-end acceptance runs (`4/4 PASS` on `v0.4.1 + v0.4.2` and `5/5 PASS` on `v0.5.0`).

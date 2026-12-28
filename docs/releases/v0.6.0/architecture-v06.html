@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Olympus4SWE v0.6.0 全景架构 — Nyx 跨轮闭环、Olympus Council B1 剧场与 L0 对称浮层工作台</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%3E%3Cstyle%3E.frame%7Bfill%3A%23f2e2c8%3Bfill-opacity%3A.78%3Bstroke%3A%23a8621b%7D.peak%7Bstroke%3A%238a4d12%7D.base%7Bstroke%3A%23a8621b%3Bopacity%3A.9%7D.core%7Bfill%3A%238a4d12%7D%40media(prefers-color-scheme%3Adark)%7B.frame%7Bfill%3A%23372a18%3Bfill-opacity%3A.9%3Bstroke%3A%23d99a4c%7D.peak%7Bstroke%3A%23eebc7b%7D.base%7Bstroke%3A%23d99a4c%7D.core%7Bfill%3A%23eebc7b%7D%7D%3C%2Fstyle%3E%3Cpath%20class%3D%22frame%22%20d%3D%22M12%202L22%2012L12%2022L2%2012Z%22%20stroke-width%3D%221.65%22%20stroke-linejoin%3D%22miter%22%2F%3E%3Cpath%20class%3D%22peak%22%20d%3D%22M7.5%2014.25L12%207.75L16.5%2014.25%22%20stroke-width%3D%221.75%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20class%3D%22base%22%20d%3D%22M9%2016.5H15%22%20stroke-width%3D%221.5%22%20stroke-linecap%3D%22round%22%2F%3E%3Cpath%20class%3D%22core%22%20d%3D%22M12%2011.2L13.45%2012.65L12%2014.1L10.55%2012.65Z%22%2F%3E%3C%2Fsvg%3E" />
+<style>
+  :root {
+    --bg: #f8f7f4;
+    --surface: #ffffff;
+    --surface-2: #f2f0ea;
+    --surface-3: #e8e4da;
+    --fg: #14181f;
+    --fg-muted: #4b5563;
+    --fg-subtle: #6b7280;
+    --line: #e2ddd3;
+    --line-strong: #cfc8ba;
+    --gold: #a16207;
+    --gold-bg: rgba(161, 98, 7, 0.10);
+    --gold-border: rgba(161, 98, 7, 0.30);
+    --brand-frame-fill: #f2e2c8;
+    --brand-frame-stroke: #a8621b;
+    --brand-peak-stroke: #8a4d12;
+    --brand-base-stroke: #a8621b;
+    --brand-core-fill: #8a4d12;
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.09);
+    --teal-border: rgba(15, 118, 110, 0.28);
+    --indigo: #4338ca;
+    --indigo-bg: rgba(67, 56, 202, 0.09);
+    --indigo-border: rgba(67, 56, 202, 0.28);
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.28);
+    --warn: #c2410c;
+    --warn-bg: rgba(194, 65, 12, 0.10);
+    --warn-border: rgba(194, 65, 12, 0.32);
+    --danger: #b91c1c;
+    --danger-bg: rgba(185, 28, 28, 0.09);
+    --danger-border: rgba(185, 28, 28, 0.28);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 1px 2px rgba(20, 24, 31, 0.05), 0 10px 26px rgba(20, 24, 31, 0.05);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --surface-3: #20293c;
+      --fg: #edf0f5;
+      --fg-muted: #9aa5b8;
+      --fg-subtle: #78849a;
+      --line: #253045;
+      --line-strong: #364561;
+      --gold: #eab308;
+      --gold-bg: rgba(234, 179, 8, 0.12);
+      --gold-border: rgba(234, 179, 8, 0.34);
+      --brand-frame-fill: #372a18;
+      --brand-frame-stroke: #d99a4c;
+      --brand-peak-stroke: #eebc7b;
+      --brand-base-stroke: #d99a4c;
+      --brand-core-fill: #eebc7b;
+      --teal: #2dd4bf;
+      --teal-bg: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.34);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --indigo-border: rgba(129, 140, 248, 0.34);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.34);
+      --warn: #fb923c;
+      --warn-bg: rgba(251, 146, 60, 0.14);
+      --warn-border: rgba(251, 146, 60, 0.38);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.13);
+      --danger-border: rgba(248, 113, 113, 0.34);
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --surface-3: #20293c;
+    --fg: #edf0f5;
+    --fg-muted: #9aa5b8;
+    --fg-subtle: #78849a;
+    --line: #253045;
+    --line-strong: #364561;
+    --gold: #eab308;
+    --gold-bg: rgba(234, 179, 8, 0.12);
+    --gold-border: rgba(234, 179, 8, 0.34);
+    --brand-frame-fill: #372a18;
+    --brand-frame-stroke: #d99a4c;
+    --brand-peak-stroke: #eebc7b;
+    --brand-base-stroke: #d99a4c;
+    --brand-core-fill: #eebc7b;
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: rgba(45, 212, 191, 0.34);
+    --indigo: #818cf8;
+    --indigo-bg: rgba(129, 140, 248, 0.12);
+    --indigo-border: rgba(129, 140, 248, 0.34);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --ok-border: rgba(52, 211, 153, 0.34);
+    --warn: #fb923c;
+    --warn-bg: rgba(251, 146, 60, 0.14);
+    --warn-border: rgba(251, 146, 60, 0.38);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.13);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--fg);
+    font-family: var(--sans); font-size: 14px; line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  code, .mono { font-family: var(--mono); font-size: 0.9em; }
+  a { color: var(--teal); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar-inner {
+    max-width: 1240px; margin: 0 auto; padding: 11px 22px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
+  .brand-mark {
+    width: 26px; height: 26px;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .brand-mark svg { display: block; width: 26px; height: 26px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg-muted);
+  }
+  .badge.gold { background: var(--gold-bg); border-color: var(--gold-border); color: var(--gold); }
+  .badge.teal { background: var(--teal-bg); border-color: var(--teal-border); color: var(--teal); }
+  .badge.indigo { background: var(--indigo-bg); border-color: var(--indigo-border); color: var(--indigo); }
+  .badge.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+  .badge.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex; padding: 3px; border-radius: 10px;
+    background: var(--surface-2); border: 1px solid var(--line);
+  }
+  .seg button {
+    border: 0; background: transparent; color: var(--fg-muted);
+    font: inherit; font-size: 12px; font-weight: 600;
+    padding: 4px 10px; border-radius: 7px; cursor: pointer;
+    transition: background .15s ease, color .15s ease;
+  }
+  .seg button.active { background: var(--surface); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 28px 22px 64px; }
+
+  .hero {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 18px; padding: 28px 30px; box-shadow: var(--shadow);
+    margin-bottom: 24px;
+  }
+  .hero-kicker { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .hero h1 {
+    margin: 0 0 10px; font-size: 28px; line-height: 1.25; letter-spacing: -0.02em;
+  }
+  .hero p { margin: 0; color: var(--fg-muted); max-width: 920px; font-size: 14.5px; }
+
+  .kpi-row {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px;
+    margin-top: 22px;
+  }
+  .kpi {
+    background: var(--surface-2); border: 1px solid var(--line);
+    border-radius: 12px; padding: 14px 16px;
+  }
+  .kpi .k-label { font-size: 11.5px; color: var(--fg-subtle); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi .k-val { font-size: 22px; font-weight: 800; margin: 4px 0 2px; letter-spacing: -0.02em; }
+  .kpi .k-sub { font-size: 12px; color: var(--fg-muted); }
+
+  .section { margin-top: 28px; }
+  .section-head {
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 14px; flex-wrap: wrap; margin-bottom: 14px;
+  }
+  .section-head h2 { margin: 0; font-size: 19px; letter-spacing: -0.015em; }
+  .section-head .sub { color: var(--fg-muted); font-size: 13px; }
+
+  .diagram-card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 16px; padding: 20px; box-shadow: var(--shadow);
+    overflow-x: auto;
+  }
+  .diagram-card svg { display: block; width: 100%; height: auto; min-width: 960px; }
+
+  .filter-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip {
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg-muted);
+    border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all .15s ease;
+  }
+  .chip.active { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow);
+    transition: opacity .2s ease, transform .2s ease, border-color .2s ease;
+  }
+  .card.dim { opacity: 0.28; }
+  .card.hi { border-color: var(--gold-border); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .card h3 { margin: 0; font-size: 15.5px; letter-spacing: -0.01em; }
+  .card p { margin: 0 0 10px; color: var(--fg-muted); font-size: 13.5px; }
+  .card ul { margin: 0; padding-left: 18px; color: var(--fg-muted); font-size: 13px; }
+  .card li { margin: 5px 0; }
+  .sym {
+    display: inline-block; padding: 1px 6px; border-radius: 5px;
+    background: var(--surface-2); border: 1px solid var(--line);
+    color: var(--fg); font-family: var(--mono); font-size: 11.5px;
+  }
+
+  .inv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .inv {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 13px 15px; display: flex; gap: 11px; align-items: flex-start;
+  }
+  .inv-num {
+    width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0;
+    display: grid; place-items: center; font-weight: 800; font-size: 12px;
+    background: var(--teal-bg); color: var(--teal); border: 1px solid var(--teal-border);
+  }
+  .inv h4 { margin: 0 0 3px; font-size: 13.5px; }
+  .inv p { margin: 0; font-size: 12.5px; color: var(--fg-muted); }
+
+  .footer {
+    margin-top: 36px; padding-top: 18px; border-top: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    color: var(--fg-subtle); font-size: 12.5px;
+  }
+
+  @media (max-width: 960px) {
+    .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="26" height="26" fill="none" data-slot="olympus-mark">
+          <path d="M12 2L22 12L12 22L2 12Z" fill="var(--brand-frame-fill)" fill-opacity="0.86" stroke="var(--brand-frame-stroke)" stroke-width="1.65" stroke-linejoin="miter" />
+          <path d="M7.5 14.25L12 7.75L16.5 14.25" stroke="var(--brand-peak-stroke)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M9 16.5H15" stroke="var(--brand-base-stroke)" stroke-opacity="0.9" stroke-width="1.5" stroke-linecap="round" />
+          <path d="M12 11.2L13.45 12.65L12 14.1L10.55 12.65Z" fill="var(--brand-core-fill)" />
+        </svg>
+      </div>
+      <span>Olympus4SWE</span>
+      <span class="badge gold">v0.6.0</span>
+      <span class="badge teal">Offline · Zero-CDN</span>
+    </div>
+    <div class="controls">
+      <a class="badge" href="v05-to-v06-evolution.html">v0.5 → v0.6 演进对比 →</a>
+      <div class="seg" role="group" aria-label="Theme">
+        <button type="button" data-theme-btn="system" class="active">跟随系统</button>
+        <button type="button" data-theme-btn="light">亮色</button>
+        <button type="button" data-theme-btn="dark">暗色</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <div class="hero-kicker">
+      <span class="badge gold">Release Architecture Panorama</span>
+      <span class="badge ok">Nyx Cross-Round Loop Closed</span>
+      <span class="badge indigo">Olympus Council B1 Medallions</span>
+      <span class="badge teal">L0 Symmetric Floating Restraint</span>
+    </div>
+    <h1>Olympus4SWE <code>v0.6.0</code> 全景架构：自进化跨轮经验闭环与克制聚焦工作台</h1>
+    <p>
+      在 <code>v0.5.0</code> 单框多项目真并发控制面之上，<code>v0.6.0</code> 完整打通了 <strong>Nyx 交付后确定性沉淀 → 下轮四体需求对齐受控注入（<code>&lt;= 2,000</code> 字符）→ 绑定项目作用域召回与新鲜度读取</strong> 闭环，并将前端升级为 <strong>L0 极简顶栏 + 左右对称折叠微胶囊 + Olympus Council B1 古希腊浮雕圆桌剧场</strong>。所有状态迁移、写域校验、教训提取与跨轮注入均由确定性 Python 代码执行。
+    </p>
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="k-label">Nyx 跨轮注入闭环</div>
+        <div class="k-val" style="color:var(--ok);">418 → 1,208 chars</div>
+        <div class="k-sub">Round 2 精准召回 2 条 <code>argus_red_to_green</code> 教训，零 <code>handoff/skills</code> 泄漏</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">跨轮避坑实效</div>
+        <div class="k-val" style="color:var(--teal);">13/13 一次过验</div>
+        <div class="k-sub">Round 1 返工转绿（<code>16/16</code>）→ Round 2 零排版返工，耗时 <code>26m36s → 17m13s</code></div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Olympus Council B1</div>
+        <div class="k-val" style="color:var(--gold);">4 枚 256px 铜版浮雕</div>
+        <div class="k-sub"><code>Captain / Researcher / Logician / Critic</code> 圆桌脉冲挑刺 + 广播扇出</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">工程门禁与契约</div>
+        <div class="k-val" style="color:var(--indigo);">119 后端 · 113 前端</div>
+        <div class="k-sub"><code>113</code> 源码模块 · <code>16/16</code> 架构不变量 · OpenAPI <code>0.6.0</code> 零漂移</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div>
+        <h2>1. 分层控制面与 Nyx 跨轮闭环全景图</h2>
+        <div class="sub">展示 L0 对称工作台、Zeus/Hermes 并发编排、Hephaestus/Argus 物理隔离与 Nyx 确定性跨轮反馈回路</div>
+      </div>
+      <span class="badge">Zero-CDN Inline SVG</span>
+    </div>
+    <div class="diagram-card">
+      <svg viewBox="0 0 1120 620" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Olympus4SWE v0.6.0 分层控制面与 Nyx 跨轮闭环全景图">
+        <defs>
+          <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--teal)" />
+          </marker>
+          <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--gold)" />
+          </marker>
+          <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ok)" />
+          </marker>
+          <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--indigo)" />
+          </marker>
+        </defs>
+
+        <!-- Layer 1: L0 Workbench -->
+        <rect x="20" y="16" width="1080" height="122" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2" />
+        <text x="38" y="40" fill="var(--fg-subtle)" font-size="11" font-weight="700" letter-spacing="0.06em">LAYER 1 · L0 极简克制工作台 (React 19 + TypeScript 7 · #643 / #647 / #652)</text>
+
+        <rect x="38" y="54" width="290" height="68" rx="10" fill="var(--surface)" stroke="var(--gold-border)" stroke-width="1.4" />
+        <text x="52" y="75" fill="var(--gold)" font-size="13" font-weight="700">左浮层微胶囊 · Live Stage</text>
+        <text x="52" y="94" fill="var(--fg-muted)" font-size="11.5">默认折叠 + 90s 活跃态条 · 展开切换</text>
+        <text x="52" y="111" fill="var(--fg-subtle)" font-size="11" font-family="var(--mono)">Olympus Council B1 浮雕 ↔ 双态拓扑</text>
+
+        <rect x="348" y="54" width="424" height="68" rx="10" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.5" />
+        <text x="364" y="75" fill="var(--teal)" font-size="13" font-weight="700">中央聚焦区 · Zeus 对话流 &amp; 多项目分组裁决 Dock</text>
+        <text x="364" y="94" fill="var(--fg-muted)" font-size="11.5">L0 极简顶栏收纳次级项 (zeus-more-menu-trigger) · 零遮挡拍板</text>
+        <text x="364" y="111" fill="var(--fg-subtle)" font-size="11" font-family="var(--mono)">L0 零点击交付清单 · 切项目不丢草稿 · 亮/暗主题</text>
+
+        <rect x="792" y="54" width="290" height="68" rx="10" fill="var(--surface)" stroke="var(--indigo-border)" stroke-width="1.4" />
+        <text x="806" y="75" fill="var(--indigo)" font-size="13" font-weight="700">右浮层微胶囊 · Project &amp; Nyx 抽屉</text>
+        <text x="806" y="94" fill="var(--fg-muted)" font-size="11.5">对称折叠克制 (ProjectContextRail)</text>
+        <text x="806" y="111" fill="var(--fg-subtle)" font-size="11" font-family="var(--mono)">项目上下文 / Nyx Vault / 教训只读检视</text>
+
+        <!-- Layer 2: Control Plane -->
+        <rect x="20" y="166" width="1080" height="142" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2" />
+        <text x="38" y="190" fill="var(--fg-subtle)" font-size="11" font-weight="700" letter-spacing="0.06em">LAYER 2 · 确定性联邦控制面 &amp; 四体对齐 (FastAPI + Native Persistent CLI + MCP)</text>
+
+        <rect x="38" y="204" width="246" height="88" rx="10" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.4" />
+        <text x="52" y="226" fill="var(--teal)" font-size="13" font-weight="700">Zeus 全局大秘</text>
+        <text x="52" y="245" fill="var(--fg-muted)" font-size="11.5">单框非阻塞多项目派发 + 绑定召回</text>
+        <text x="52" y="263" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">ProjectHermesBridgeRunner</text>
+        <text x="52" y="279" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">recall_memory(bound project_slug)</text>
+
+        <rect x="312" y="204" width="332" height="88" rx="10" fill="var(--surface)" stroke="var(--gold-border)" stroke-width="1.5" />
+        <text x="326" y="226" fill="var(--gold)" font-size="13" font-weight="700">Stage 1 · Four-Agent Align (Olympus Council)</text>
+        <text x="326" y="245" fill="var(--fg-muted)" font-size="11.5">Captain + Researcher + Logician + Critic</text>
+        <text x="326" y="263" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">build_align_nyx_context() &lt;= 2,000 chars</text>
+        <text x="326" y="279" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">audit: nyx_context_chars / nyx_lesson_ids</text>
+
+        <rect x="672" y="204" width="410" height="88" rx="10" fill="var(--surface)" stroke="var(--teal-border)" stroke-width="1.4" />
+        <text x="686" y="226" fill="var(--teal)" font-size="13" font-weight="700">Hermes 单项目总管 &amp; RunSupervisor (12 并发池)</text>
+        <text x="686" y="245" fill="var(--fg-muted)" font-size="11.5">独立异步车道 · update_plan + spawn_worker(plan_step_id)</text>
+        <text x="686" y="263" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">per-db_path SQLite 分片锁 · 统一多库冷对账</text>
+        <text x="686" y="279" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">绝不下场改业务源码 · 2 轮验证硬止损</text>
+
+        <!-- Layer 3: Isolated Execution & Verification -->
+        <rect x="20" y="336" width="1080" height="122" rx="14" fill="var(--surface-2)" stroke="var(--line-strong)" stroke-width="1.2" />
+        <text x="38" y="360" fill="var(--fg-subtle)" font-size="11" font-weight="700" letter-spacing="0.06em">LAYER 3 · 纯外部驱动隔离执行与独立验货护栏 (Zero Built-in Coding Agent)</text>
+
+        <rect x="38" y="374" width="330" height="68" rx="10" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.3" />
+        <text x="52" y="395" fill="var(--fg)" font-size="13" font-weight="700">Hephaestus 隔离工兵 (git worktree)</text>
+        <text x="52" y="413" fill="var(--fg-muted)" font-size="11.5">pi / antigravity (ACP) 6/6 能力对齐 · 禁静默降档</text>
+        <text x="52" y="430" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">write_scope + DiffGate + benchmark_guard</text>
+
+        <rect x="394" y="374" width="320" height="68" rx="10" fill="var(--surface)" stroke="var(--warn-border)" stroke-width="1.4" />
+        <text x="408" y="395" fill="var(--warn)" font-size="13" font-weight="700">Test-Diff 防偷改审计门禁</text>
+        <text x="408" y="413" fill="var(--fg-muted)" font-size="11.5">允许按新规格改旧测 · 严查静默删弱断言</text>
+        <text x="408" y="430" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">extract_test_diff_audit · 冻结 GoalSpec SHA-256</text>
+
+        <rect x="740" y="374" width="342" height="68" rx="10" fill="var(--surface)" stroke="var(--ok-border)" stroke-width="1.5" />
+        <text x="754" y="395" fill="var(--ok)" font-size="13" font-weight="700">Argus 冷启动独立验货员 (os_bwrap)</text>
+        <text x="754" y="413" fill="var(--fg-muted)" font-size="11.5">零共享上下文真服启动 + Playwright 截图目视</text>
+        <text x="754" y="430" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">VerificationReceipt · FAIL → Fix → PASS</text>
+
+        <!-- Layer 4: Nyx Deterministic Memory Substrate -->
+        <rect x="20" y="486" width="1080" height="118" rx="14" fill="var(--ok-bg)" stroke="var(--ok-border)" stroke-width="1.5" />
+        <text x="38" y="510" fill="var(--ok)" font-size="11" font-weight="700" letter-spacing="0.06em">LAYER 4 · NYX 纯本地 MARKDOWN 确定性跨轮记忆闭环 ($OLYMPUS_HOME/context/ · #641 / #649)</text>
+
+        <rect x="38" y="524" width="330" height="64" rx="10" fill="var(--surface)" stroke="var(--ok-border)" stroke-width="1.3" />
+        <text x="52" y="544" fill="var(--ok)" font-size="12.5" font-weight="700">1. 交付后确定性采集 (Harvester)</text>
+        <text x="52" y="561" fill="var(--fg-muted)" font-size="11">capture_verified_delivery + capture_argus_red_to_green_lessons</text>
+        <text x="52" y="577" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">distill_pending_overrides · .dream/ 幂等账本</text>
+
+        <rect x="394" y="524" width="320" height="64" rx="10" fill="var(--surface)" stroke="var(--ok-border)" stroke-width="1.3" />
+        <text x="408" y="544" fill="var(--ok)" font-size="12.5" font-weight="700">2. 原子存储与新鲜度预算 (Vault + FTS5)</text>
+        <text x="408" y="561" fill="var(--fg-muted)" font-size="11">projects/&lt;slug&gt;.md · profile.md · lessons/INDEX.md</text>
+        <text x="408" y="577" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">最新 5 条去噪上限 · read_project_context_fresh(2k)</text>
+
+        <rect x="740" y="524" width="342" height="64" rx="10" fill="var(--surface)" stroke="var(--gold-border)" stroke-width="1.4" />
+        <text x="754" y="544" fill="var(--gold)" font-size="12.5" font-weight="700">3. 下一轮受控回注 (Align + Zeus Recall)</text>
+        <text x="754" y="561" fill="var(--fg-muted)" font-size="11">注入 Four-Agent Align（零 handoff.md/skills 泄漏）</text>
+        <text x="754" y="577" fill="var(--fg-subtle)" font-size="10.5" font-family="var(--mono)">排除已归档项目 · Markdown 即时刷新 nyx_fts.sqlite</text>
+
+        <!-- Flow Arrows -->
+        <line x1="560" y1="122" x2="560" y2="164" stroke="var(--teal)" stroke-width="2" marker-end="url(#arr-teal)" />
+        <line x1="284" y1="248" x2="310" y2="248" stroke="var(--gold)" stroke-width="2" marker-end="url(#arr-gold)" />
+        <line x1="644" y1="248" x2="670" y2="248" stroke="var(--teal)" stroke-width="2" marker-end="url(#arr-teal)" />
+        <line x1="870" y1="292" x2="870" y2="334" stroke="var(--teal)" stroke-width="2" marker-end="url(#arr-teal)" />
+        <line x1="368" y1="408" x2="392" y2="408" stroke="var(--teal)" stroke-width="1.8" marker-end="url(#arr-teal)" />
+        <line x1="714" y1="408" x2="738" y2="408" stroke="var(--ok)" stroke-width="1.8" marker-end="url(#arr-ok)" />
+        <!-- Argus PASS -> Nyx Harvester (routed cleanly in gap between Layer 3 & Layer 4) -->
+        <path d="M 910 442 L 910 472 L 203 472 L 203 522" fill="none" stroke="var(--ok)" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-ok)" />
+        <!-- Nyx -> Next Round Align (routed cleanly along outer right gutter -> gap above Layer 2 -> Align) -->
+        <path d="M 1082 556 L 1110 556 L 1110 152 L 478 152 L 478 202" fill="none" stroke="var(--gold)" stroke-width="2" stroke-dasharray="6 3" marker-end="url(#arr-gold)" />
+      </svg>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div>
+        <h2>2. <code>v0.6.0</code> 核心子系统拆解</h2>
+        <div class="sub">按领域筛选查看精确代码符号、契约边界与 PR 溯源</div>
+      </div>
+      <div class="filter-bar" role="group" aria-label="Architecture Layer Filter">
+        <button type="button" class="chip active" data-filter="all">全部模块 (6)</button>
+        <button type="button" class="chip" data-filter="nyx">Nyx 跨轮闭环</button>
+        <button type="button" class="chip" data-filter="ui">L0 界面与剧场</button>
+        <button type="button" class="chip" data-filter="runtime">并发与验货底座</button>
+      </div>
+    </div>
+
+    <div class="grid-2" id="subsystem-grid">
+      <article class="card" data-cat="nyx">
+        <div class="card-head">
+          <h3>Nyx 交付后确定性采集闭环</h3>
+          <span class="badge ok">#641</span>
+        </div>
+        <p>独立验货通过后零依赖 LLM 猜测，直接由确定性代码完成项目摘要写入、红转绿教训提取与人工裁决偏好提炼。</p>
+        <ul>
+          <li><span class="sym">capture_verified_delivery</span> 与 <span class="sym">capture_argus_red_to_green_lessons</span> 自动写入 <code>projects/&lt;slug&gt;.md</code>、<code>handoff.md</code> 与 <code>lessons/</code>，以 <code>.dream/</code> 账本保障 100% 重放幂等。</li>
+          <li><span class="sym">distill_pending_overrides</span> 配合原子备份回滚（<span class="sym">_capture_lesson_backup</span> / <span class="sym">_rollback_distill_mutations</span>）将 Zeus 人类改判沉淀为偏好规则。</li>
+          <li>通过 <span class="sym">update_project_atomic</span> / <span class="sym">update_profile_atomic</span> / <span class="sym">update_handoff_atomic</span> 与 <span class="sym">PostDeliveryCaptureResult</span> 严格落盘。</li>
+        </ul>
+      </article>
+
+      <article class="card" data-cat="nyx">
+        <div class="card-head">
+          <h3>Four-Agent Align 2K 受控注入与新鲜度护栏</h3>
+          <span class="badge ok">#649</span>
+        </div>
+        <p>让 Round 1 踩过的真坑在 Round 2 需求讨论阶段自动生效，同时通过确定性字符预算与作用域排除彻底杜绝噪声污染。</p>
+        <ul>
+          <li><span class="sym">build_align_nyx_context()</span> 输出严格受控的 <span class="sym">AlignNyxContextBundle</span>（总计 <code>&lt;= 2,000</code> 字符：新鲜项目摘要 + <code>&lt;= 600</code> 字符 <code>profile.md</code> + 当前项目 Top-3 活跃教训），严禁泄漏 <code>handoff.md</code> 与 <code>skills/</code>。</li>
+          <li><code>four_agent_align.py</code> 在 <code>round_started</code> / <code>round_completed</code> 事件中记录可审计字段 <code>nyx_context_injected</code>、<code>nyx_context_chars</code>、<code>nyx_lesson_ids</code>。</li>
+          <li>Zeus <span class="sym">recall_memory</span> 默认绑定当前 <code>project_slug</code> 并排除已归档项目；<span class="sym">read_project_context_fresh</span> / <span class="sym">NyxVault.read_project_fresh</span> 结合最新 5 条上限（<span class="sym">MAX_RECENT_VERIFIED_DELIVERIES</span> / <span class="sym">MAX_RULING_PREFERENCES</span>）防止旧交付截断新事实。</li>
+        </ul>
+      </article>
+
+      <article class="card" data-cat="ui">
+        <div class="card-head">
+          <h3>Olympus Council B1 铜版浮雕圆桌剧场</h3>
+          <span class="badge gold">#647</span>
+        </div>
+        <p>将四体需求讨论升级为辨识度更高、过程透明且不遮挡中央拍板的古希腊铜版浮雕议会剧场。</p>
+        <ul>
+          <li>通过 Vite 静态引入 4 枚 256×256 透明铜版浮雕 PNG（<code>web/src/assets/council/{captain,researcher,logician,critic}.png</code>），统一舞台标题为 <strong>Olympus Council</strong>，保持后端 <code>contrarian</code> 枚举零破坏兼容。</li>
+          <li><span class="sym">DeliberationTheater</span> 实现虚线圆桌布局、思考脉冲点、FIFO 排队徽标、弹簧气泡与 Round 2 脉冲交叉挑刺弧线。</li>
+          <li><span class="sym">resolveCritiqueTargets</span> 将 <code>to_agent="all"</code> 广播边精准扇出至其余 3 席位并防护自环，亮/暗主题视觉和谐。</li>
+        </ul>
+      </article>
+
+      <article class="card" data-cat="ui">
+        <div class="card-head">
+          <h3>L0 极简顶栏与左右对称浮层克制</h3>
+          <span class="badge indigo">#643 · #652</span>
+        </div>
+        <p>遵循「保护人类注意力」第一性原理，默认把空间还给中央对话与拍板流，左右辅助面板统一收拢为对称微胶囊。</p>
+        <ul>
+          <li>左舞台（<span class="sym">ZeusLiveStagePanel</span>）改为默认折叠的浮动抽屉，微胶囊实时展示活跃态与 90s 停滞检测（<span class="sym">deriveLiveStageProjectLiveness</span>、<span class="sym">LIVE_STAGE_STALL_THRESHOLD_MS</span>、<span class="sym">deriveLiveStageTriggerSummary</span>）。</li>
+          <li>右抽屉（<span class="sym">ProjectContextRail</span>）以对称微胶囊（<code>project-rail-floating-capsule</code>）按需展开项目上下文与 Nyx 记忆视图。</li>
+          <li>顶栏（<span class="sym">ZeusShell</span>）做信息减法，次级操作收进 <code>zeus-more-menu-popover</code>，主视野干净克制。</li>
+        </ul>
+      </article>
+
+      <article class="card" data-cat="runtime">
+        <div class="card-head">
+          <h3>单框多项目真并发与分片零锁存储</h3>
+          <span class="badge teal">v0.5.0 底座延续</span>
+        </div>
+        <p>延续 <code>v0.5.0</code> 经受双项目墙钟重叠实测的并发架构，支撑同一 Zeus 线程同时调度多个活跃项目。</p>
+        <ul>
+          <li><span class="sym">ProjectHermesBridgeRunner</span> 为每个项目分配独立异步执行车道，<span class="sym">RunSupervisor</span> 默认 <code>12</code> 并发池（<code>OLYMPUS_SUPERVISOR_MAX_WORKERS</code>）。</li>
+          <li><code>RunStore</code> 与 <code>GlobalStore</code> 按 <code>db_path</code> 分片加写锁并带指数退避重试，支持多项目统一冷对账与 <code>failed_dbs</code> 显式告警。</li>
+          <li>仅依赖外部 <code>AgentDriver</code>（<code>pi</code> / <code>antigravity (ACP)</code> 6/6 能力对齐），严禁回退内置 Coding Agent。</li>
+        </ul>
+      </article>
+
+      <article class="card" data-cat="runtime">
+        <div class="card-head">
+          <h3>隔离冷启动独立验货与防偷改测试护栏</h3>
+          <span class="badge warn">物理不可绕过</span>
+        </div>
+        <p>将「干活的人绝不自评」落成物理隔离边界，并将真实拦截结果直接喂给 Nyx 形成跨轮飞轮。</p>
+        <ul>
+          <li>冻结 <code>GoalSpec</code> SHA-256 哈希，开发工兵仅可在独立 <code>git worktree</code> 与 <code>write_scope</code> 内修改代码，受 <code>DiffGate</code> 后置强检。</li>
+          <li><code>extract_test_diff_audit</code> 允许按新规格合理修改测试，严查静默删弱断言；Argus 在 <code>os_bwrap</code> 沙盒零共享上下文拉起真实服务与浏览器验货。</li>
+          <li>连续 2 轮验证红牌自动触发 <code>verification_stop_loss</code> 三选项人类裁决，拒绝无限空转。</li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div>
+        <h2>3. CI 机械守护的 7 条架构不变量</h2>
+        <div class="sub">由 <code>tests/unit/test_architecture_invariants.py</code>（<code>16/16</code>）在每次提交自动强检</div>
+      </div>
+    </div>
+    <div class="inv-grid">
+      <div class="inv"><div class="inv-num">1</div><div><h4>确定性控制面 vs 概率模型面</h4><p>状态迁移、写域、预算、哈希审批、Nyx 采集与 2K 注入均由确定性代码独占。</p></div></div>
+      <div class="inv"><div class="inv-num">2</div><div><h4>纯净底座 (<code>core/</code>)</h4><p><code>src/olympus/core/</code> 不得导入任何同级 <code>olympus.*</code>、厂商 SDK、Web/CLI 或 <code>tests</code>。</p></div></div>
+      <div class="inv"><div class="inv-num">3</div><div><h4>厂商 SDK 严格隔离</h4><p>仅 <code>src/olympus/providers/</code> 允许导入 <code>openai</code> 或 <code>anthropic</code>。</p></div></div>
+      <div class="inv"><div class="inv-num">4</div><div><h4>表现层彻底解耦</h4><p>核心与运行时层严禁反向依赖 <code>olympus.web</code>、<code>olympus.cli</code>、FastAPI 或 Typer。</p></div></div>
+      <div class="inv"><div class="inv-num">5</div><div><h4>评测单向独立性</h4><p>依赖严格单向（<code>tests/evals/ → src/olympus/</code>），生产代码零导入 <code>tests</code>。</p></div></div>
+      <div class="inv"><div class="inv-num">6</div><div><h4>前端契约零漂移</h4><p><code>web/src/</code> 禁止无类型 JS；OpenAPI <code>0.6.0</code>、<code>schema.d.ts</code> 与静态产物强制同步。</p></div></div>
+      <div class="inv"><div class="inv-num">7</div><div><h4>纯外部驱动执行</h4><p>严禁内置或回退自研 Coding Agent；无可用外部驱动时 fail-closed 报错。</p></div></div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div>Olympus4SWE <code>v0.6.0</code> · Offline Self-Contained Release Archive · Canonical OlympusMark SVG</div>
+    <div><a href="README.md">Release README</a> · <a href="v05-to-v06-evolution.html">v0.5 → v0.6 演进对照页</a></div>
+  </footer>
+</main>
+
+<script>
+(function () {
+  const root = document.documentElement;
+  const themeBtns = document.querySelectorAll('[data-theme-btn]');
+  function setTheme(mode) {
+    if (mode === 'system') root.removeAttribute('data-theme');
+    else root.setAttribute('data-theme', mode);
+    themeBtns.forEach(b => b.classList.toggle('active', b.dataset.themeBtn === mode));
+  }
+  themeBtns.forEach(btn => btn.addEventListener('click', () => setTheme(btn.dataset.themeBtn)));
+
+  const chips = document.querySelectorAll('[data-filter]');
+  const cards = document.querySelectorAll('#subsystem-grid .card');
+  chips.forEach(chip => {
+    chip.addEventListener('click', () => {
+      const f = chip.dataset.filter;
+      chips.forEach(c => c.classList.toggle('active', c === chip));
+      cards.forEach(card => {
+        const match = f === 'all' || card.dataset.cat === f;
+        card.classList.toggle('dim', !match);
+        card.classList.toggle('hi', f !== 'all' && match);
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>

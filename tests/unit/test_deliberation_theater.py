@@ -701,4 +701,3 @@ def test_round_failed_clears_stale_active_turns_and_marks_not_live() -> None:
     seat_map = {s.role: s for s in proj.seats}
     assert seat_map["researcher"].status == "failed"
     assert seat_map["logician"].status == "failed"
-

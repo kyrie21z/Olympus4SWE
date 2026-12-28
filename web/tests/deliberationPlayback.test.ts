@@ -7,20 +7,25 @@ import type {
   TheaterUtterance,
 } from "../src/api/types.ts";
 import {
+  LIVE_STAGE_STALL_THRESHOLD_MS,
   MAX_BUBBLE_DURATION_MS,
   MIN_BUBBLE_DURATION_MS,
   advanceNextUtterance,
   computeUtteranceDurationMs,
   createInitialPlaybackState,
+  deriveLiveStageProjectLiveness,
+  deriveLiveStageTriggerSummary,
   deriveSeatVisuals,
   deriveVisibleCritiqueEdges,
   ingestTheaterUpdate,
   isProjectionActivelyExecuting,
+  resolveProjectEntryTargetRunId,
   restartReplay,
   selectLiveStageTarget,
   skipToAllStatic,
   tickPlayback,
   togglePausePlayback,
+  type LiveStageProjectEntry,
 } from "../src/lib/deliberationPlayback.ts";
 
 function mkUtterance(
@@ -378,4 +383,142 @@ test("live pause -> next on last speaker resumes newly arrived utterances and co
   const settled = ingestTheaterUpdate(state, finished);
   assert.equal(settled.mode, "completed_static");
   assert.equal(settled.pausedFrom, null);
+});
+
+test("deriveLiveStageProjectLiveness distinguishes healthy (<90s), stalled (>=90s), awaiting, failed, and replay", () => {
+  const nowMs = Date.parse("2026-12-28T10:05:00Z");
+
+  const mkEntry = (
+    projOverrides: Record<string, unknown>,
+    opts: {
+      recommendedTab?: "theater" | "topology";
+      isLiveActivity?: boolean;
+      statusLabel?: LiveStageProjectEntry["statusLabel"];
+      latestUpdatedAtMs?: number;
+    } = {},
+  ): LiveStageProjectEntry => {
+    const tab = opts.recommendedTab ?? "topology";
+    const proj = {
+      run_id: "orch-live-1",
+      status: "running",
+      updated_at: "2026-12-28T10:04:52Z",
+      events: [],
+      dynamic_execution_graph: { nodes: [], edges: [] },
+      ...projOverrides,
+    } as unknown as RunProjection;
+    return {
+      projectKey: "proj:blacknote-v2",
+      projectId: "proj-bn",
+      projectSlug: "blacknote-v2",
+      label: "blacknote-v2",
+      statusLabel: opts.statusLabel ?? (tab === "theater" ? "讨论中" : "执行中"),
+      latestUpdatedAtMs: opts.latestUpdatedAtMs ?? Date.parse(proj.updated_at),
+      selection: {
+        theaterRunId: tab === "theater" ? proj.run_id : null,
+        theaterProjection: tab === "theater" ? proj : null,
+        topologyRunId: tab === "topology" ? proj.run_id : null,
+        topologyProjection: tab === "topology" ? proj : null,
+        recommendedTab: tab,
+        hasBoth: false,
+        isLiveActivity: opts.isLiveActivity ?? true,
+      },
+    };
+  };
+
+  // 1. Healthy running (< 90s heartbeat): pulsing live dot + "活跃 8s 前"
+  const healthy = deriveLiveStageProjectLiveness(
+    mkEntry({ updated_at: "2026-12-28T10:04:52Z" }),
+    nowMs,
+  );
+  assert.equal(healthy.state, "healthy");
+  assert.equal(healthy.dotTone, "live");
+  assert.equal(healthy.pulse, true);
+  assert.equal(healthy.heartbeatLabel, "活跃 8s 前");
+  assert.equal(healthy.ageSeconds, 8);
+
+  // 1b. Freshest event timestamp overrides older projection updated_at
+  const eventFresh = deriveLiveStageProjectLiveness(
+    mkEntry({
+      updated_at: "2026-12-28T10:00:00Z",
+      events: [{ event_seq: 1, event_type: "worker_tick", actor: "hermes", created_at: "2026-12-28T10:04:48Z" }],
+    }),
+    nowMs,
+  );
+  assert.equal(eventFresh.state, "healthy");
+  assert.equal(eventFresh.heartbeatLabel, "活跃 12s 前");
+
+  // 2. Stalled running (exact >= 90s boundary & multi-minute stall): amber warn dot + "停滞 Xm"
+  assert.equal(LIVE_STAGE_STALL_THRESHOLD_MS, 90_000);
+  const stalled90s = deriveLiveStageProjectLiveness(
+    mkEntry({ updated_at: "2026-12-28T10:03:30Z" }),
+    nowMs,
+  );
+  assert.equal(stalled90s.state, "stalled");
+  assert.equal(stalled90s.dotTone, "warn");
+  assert.equal(stalled90s.pulse, false);
+  assert.equal(stalled90s.heartbeatLabel, "停滞 1m");
+
+  const stalled3m = deriveLiveStageProjectLiveness(
+    mkEntry({ updated_at: "2026-12-28T10:01:40Z" }),
+    nowMs,
+  );
+  assert.equal(stalled3m.state, "stalled");
+  assert.equal(stalled3m.heartbeatLabel, "停滞 3m");
+
+  // 3a. Interrupted / failed run: red bad dot + "已中断"
+  const failed = deriveLiveStageProjectLiveness(
+    mkEntry({ status: "failed", updated_at: "2026-12-28T10:04:55Z" }, { isLiveActivity: false }),
+    nowMs,
+  );
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.dotTone, "bad");
+  assert.equal(failed.pulse, false);
+  assert.equal(failed.heartbeatLabel, "已中断");
+
+  // 3b. Paused / awaiting_human run: amber warn dot + "待拍板"
+  const awaiting = deriveLiveStageProjectLiveness(
+    mkEntry({ status: "awaiting_human", updated_at: "2026-12-28T10:04:50Z" }, { isLiveActivity: false }),
+    nowMs,
+  );
+  assert.equal(awaiting.state, "awaiting");
+  assert.equal(awaiting.dotTone, "warn");
+  assert.equal(awaiting.pulse, false);
+  assert.equal(awaiting.heartbeatLabel, "待拍板");
+
+  // 4. Completed / replayable run: calm ok dot + "可回放"
+  const replay = deriveLiveStageProjectLiveness(
+    mkEntry(
+      { status: "completed", updated_at: "2026-12-28T09:50:00Z" },
+      { isLiveActivity: false, statusLabel: "执行拓扑" },
+    ),
+    nowMs,
+  );
+  assert.equal(replay.state, "idle");
+  assert.equal(replay.dotTone, "ok");
+  assert.equal(replay.pulse, false);
+  assert.equal(replay.heartbeatLabel, "可回放");
+
+  // 5. Trigger summary & L2 target run resolution for single vs multi-project
+  const entryA = mkEntry({ run_id: "align-bn-1" }, { recommendedTab: "theater", isLiveActivity: true });
+  const entryB = mkEntry({ run_id: "orch-api-1" }, { recommendedTab: "topology", isLiveActivity: true });
+  assert.equal(resolveProjectEntryTargetRunId(entryA), "align-bn-1");
+  assert.equal(resolveProjectEntryTargetRunId(entryB), "orch-api-1");
+
+  const multiSummary = deriveLiveStageTriggerSummary({
+    selection: entryB.selection,
+    projectEntries: [entryA, entryB],
+    effectiveTab: "topology",
+  });
+  assert.equal(multiSummary.primaryLabel, "2 个项目推进中");
+  assert.equal(multiSummary.secondaryLabel, "执行拓扑");
+  assert.equal(multiSummary.targetRunId, "orch-api-1");
+
+  const singleSummary = deriveLiveStageTriggerSummary({
+    selection: entryA.selection,
+    projectEntries: [entryA],
+    effectiveTab: "theater",
+  });
+  assert.equal(singleSummary.primaryLabel, "多体讨论");
+  assert.equal(singleSummary.secondaryLabel, "进行中");
+  assert.equal(singleSummary.targetRunId, "align-bn-1");
 });

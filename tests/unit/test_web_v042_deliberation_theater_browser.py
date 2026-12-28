@@ -490,9 +490,49 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
         console_errors, bad_responses = _attach_error_collectors(page)
         try:
             page.goto(f"{ctx['url']}/?lang=zh", wait_until="domcontentloaded")
+            page.wait_for_selector('[data-testid="live-stage-floating-capsule"]', timeout=10000)
+            page.wait_for_selector("#zeus-timeline", timeout=10000)
+
+            # 1. Default collapsed: floating overlay stays closed on first load;
+            # central chat stays 100% centered.
+            assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
+            trigger = page.locator('[data-testid="live-stage-floating-trigger"]')
+            assert trigger.is_visible()
+            assert trigger.get_attribute("aria-expanded") == "false"
+            liveness_row = page.locator('[data-testid="live-stage-liveness-row-checkout-v2"]')
+            assert liveness_row.is_visible()
+            assert liveness_row.get_attribute("data-liveness") == "healthy"
+            assert "活跃" in (liveness_row.get_attribute("data-heartbeat-label") or "")
+
+            chat_col = page.locator("#zeus-timeline > div").first
+            before_box = chat_col.bounding_box()
+            assert before_box is not None
+            # Central chat sits comfortably centered in the 1440px viewport (left margin > 200px)
+            assert before_box["x"] > 200, f"Expected centered chat column, got {before_box}"
+
+            if out_dir:
+                page.screenshot(
+                    path=str(out_dir / "01-default-collapsed-centered-light.png")
+                )
+
+            # 2. Click left floating capsule -> opens non-layout-pushing floating overlay window
+            trigger.click()
             page.wait_for_selector('[data-testid="zeus-live-stage"]', timeout=10000)
             page.wait_for_selector('[data-testid="deliberation-theater"]', timeout=10000)
             page.wait_for_selector('[data-testid="theater-active-bubble"]', timeout=10000)
+
+            stage = page.locator('[data-testid="zeus-live-stage"]')
+            assert stage.get_attribute("data-presentation") == "floating"
+            assert page.locator('[data-testid="live-stage-open-l2-header"]').is_visible()
+
+            after_box = chat_col.bounding_box()
+            assert after_box is not None
+            assert abs(after_box["x"] - before_box["x"]) < 1.0, (
+                f"Floating overlay must not shift central chat: {before_box} -> {after_box}"
+            )
+            assert abs(after_box["width"] - before_box["width"]) < 1.0, (
+                f"Floating overlay must not squeeze central chat: {before_box} -> {after_box}"
+            )
 
             # Pause right away and advance once so Contrarian speaks while Researcher waits queued
             page.click('[data-testid="theater-toggle-pause"]')
@@ -515,16 +555,17 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
             assert page.locator('[data-testid="theater-queue-strip"]').is_visible()
 
             if out_dir:
+                page.wait_for_timeout(220)
                 page.screenshot(
-                    path=str(out_dir / "01-left-stage-deliberation-speaking-light.png")
+                    path=str(out_dir / "02-floating-deliberation-expanded-light.png")
                 )
 
-            # Switch to dark theme and capture Screenshot 2
+            # Switch to dark theme and capture Screenshot 3
             _set_theme(page, "dark")
             page.wait_for_timeout(150)
             if out_dir:
                 page.screenshot(
-                    path=str(out_dir / "02-left-stage-deliberation-speaking-dark.png")
+                    path=str(out_dir / "03-floating-deliberation-expanded-dark.png")
                 )
 
             # Back to light theme and advance to Round 2 cross-critique bubble + SVG directed edges
@@ -534,10 +575,23 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
             page.click('[data-testid="theater-next-btn"]')  # contrarian debate cross-critique
             page.wait_for_selector('[data-testid="theater-peer-handoff-line"]', timeout=5000)
             assert page.locator('[data-testid="critique-edge-contrarian-logician"]').count() == 1
-            if out_dir:
-                page.screenshot(path=str(out_dir / "03-left-stage-cross-critique-light.png"))
 
-            # Seed Execute/Verify orch-* run -> Left Stage auto-switches to Topology mode
+            # Dismiss via Esc, reopen via trigger, then toggle closed via trigger click
+            page.keyboard.press("Escape")
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid=\"zeus-live-stage\"]').length === 0",
+                timeout=5000,
+            )
+            page.click('[data-testid="live-stage-floating-trigger"]')
+            page.wait_for_selector('[data-testid="zeus-live-stage"]', timeout=5000)
+            page.click('[data-testid="live-stage-floating-trigger"]')
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid=\"zeus-live-stage\"]').length === 0",
+                timeout=5000,
+            )
+
+            # 3. Seed Execute/Verify orch-* run -> reload still defaults collapsed
+            # (no localStorage auto-expand).
             orch_run_id = _seed_orchestration_run(store, repo)
             del_exec = DelegationRecord(
                 delegation_id="del-v042-exec",
@@ -552,36 +606,47 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
             global_store.create_delegation(del_exec)
 
             page.reload(wait_until="domcontentloaded")
+            page.wait_for_selector('[data-testid="live-stage-floating-capsule"]', timeout=10000)
+            assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
+
+            # Click floating trigger -> auto-switches to Topology mode with tabs & L2 CTAs
+            page.click('[data-testid="live-stage-floating-trigger"]')
             page.wait_for_selector('[data-testid="live-stage-topology-view"]', timeout=10000)
             page.wait_for_selector('[data-testid="dynamic-execution-graph"]', timeout=10000)
             assert page.locator('[data-testid="live-stage-tab-theater"]').is_visible()
             assert page.locator('[data-testid="live-stage-tab-topology"]').is_visible()
+            assert page.locator('[data-testid="live-stage-open-l2-header"]').is_visible()
             assert page.locator('[data-testid="live-stage-open-l2-topology"]').is_visible()
             if out_dir:
-                page.screenshot(path=str(out_dir / "04-left-stage-topology-mode-light.png"))
+                page.wait_for_timeout(220)
+                page.screenshot(
+                    path=str(out_dir / "04-floating-topology-and-detail-cta-light.png")
+                )
 
-            # One-click collapse of Left Stage -> clean widescreen conversation + reopen pill
+            # Close button collapses cleanly
             page.click('[data-testid="live-stage-collapse-btn"]')
-            page.wait_for_selector('[data-testid="live-stage-reopen-btn"]', timeout=5000)
-            assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
-            if out_dir:
-                page.screenshot(path=str(out_dir / "05-left-stage-collapsed-light.png"))
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid=\"zeus-live-stage\"]').length === 0",
+                timeout=5000,
+            )
 
-            # Reopen works cleanly
-            page.click('[data-testid="live-stage-reopen-btn"]')
-            page.wait_for_selector('[data-testid="zeus-live-stage"]', timeout=5000)
-
-            # Narrow viewport (< 1280px): desktop left stage unmounts, drawer mounts single instance
+            # 4. Narrow viewport (< 1280px): desktop host hides, topbar trigger opens drawer
             page.set_viewport_size({"width": 900, "height": 800})
             page.wait_for_selector('[data-testid="live-stage-drawer-trigger"]', timeout=5000)
             assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
             page.click('[data-testid="live-stage-drawer-trigger"]')
             page.wait_for_selector('[data-testid="zeus-live-stage-drawer"]', timeout=5000)
             assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
-            # Expanding back to >= 1280px automatically dismisses the drawer and restores left stage
+            # Expanding back to >= 1280px dismisses drawer and transitions to floating card
             page.set_viewport_size({"width": 1440, "height": 900})
             page.wait_for_selector('[data-testid="zeus-live-stage"]', timeout=5000)
             assert page.locator('[data-testid="zeus-live-stage-drawer"]').count() == 0
+
+            # 5. Click "进入详情" -> navigates directly to L2 Run Detail & auto-collapses overlay
+            page.click('[data-testid="live-stage-open-l2-header"]')
+            page.wait_for_selector("#stage", timeout=10000)
+            assert orch_run_id in page.url
+            assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
 
             assert console_errors == [], f"Console/page errors: {console_errors}"
             assert bad_responses == [], f"HTTP >=400 responses: {bad_responses}"

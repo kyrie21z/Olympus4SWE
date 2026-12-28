@@ -65,6 +65,28 @@ export interface LiveStageProjectEntry {
   latestUpdatedAtMs: number;
 }
 
+export interface LiveStageTriggerSummary {
+  primaryLabel: string;
+  secondaryLabel: string;
+  targetRunId: string | null;
+  liveProjectCount: number;
+  totalProjectCount: number;
+  isLiveActivity: boolean;
+}
+
+export const LIVE_STAGE_STALL_THRESHOLD_MS = 90_000;
+
+export type LiveStageLivenessState = "healthy" | "stalled" | "awaiting" | "failed" | "idle";
+
+export interface LiveStageProjectLiveness {
+  state: LiveStageLivenessState;
+  dotTone: "live" | "warn" | "bad" | "ok";
+  pulse: boolean;
+  stageLabel: string;
+  heartbeatLabel: string;
+  ageSeconds: number | null;
+}
+
 export const EMPTY_LIVE_STAGE_SELECTION: LiveStageSelection = {
   theaterRunId: null,
   theaterProjection: null,
@@ -828,4 +850,191 @@ export function buildLiveStageProjectEntries(args: {
   });
 
   return entries;
+}
+
+/**
+ * Derive compact copy and L2 detail target for the collapsed left-margin floating capsule.
+ */
+export function deriveLiveStageTriggerSummary(args: {
+  selection: LiveStageSelection;
+  projectEntries: readonly LiveStageProjectEntry[];
+  effectiveTab: LiveStageTab;
+}): LiveStageTriggerSummary {
+  const { selection, projectEntries, effectiveTab } = args;
+  const totalProjectCount = projectEntries.length;
+  const liveProjectCount = projectEntries.filter((entry) => entry.selection.isLiveActivity).length;
+  const isLiveActivity = selection.isLiveActivity || liveProjectCount > 0;
+  const modeLabel = effectiveTab === "theater" ? "多体讨论" : "执行拓扑";
+
+  let primaryLabel: string;
+  let secondaryLabel: string;
+
+  if (totalProjectCount >= 2) {
+    if (liveProjectCount >= 2) {
+      primaryLabel = `${liveProjectCount} 个项目推进中`;
+    } else if (liveProjectCount === 1) {
+      primaryLabel = `${totalProjectCount} 个项目`;
+    } else {
+      primaryLabel = `${totalProjectCount} 个项目回放`;
+    }
+    secondaryLabel = modeLabel;
+  } else {
+    primaryLabel = modeLabel;
+    secondaryLabel = selection.isLiveActivity ? "进行中" : "可回放";
+  }
+
+  const targetRunId =
+    effectiveTab === "theater"
+      ? (selection.theaterRunId ?? selection.topologyRunId)
+      : (selection.topologyRunId ?? selection.theaterRunId);
+
+  return {
+    primaryLabel,
+    secondaryLabel,
+    targetRunId,
+    liveProjectCount,
+    totalProjectCount,
+    isLiveActivity,
+  };
+}
+
+const FAILED_RUN_STATUSES = new Set([
+  "failed",
+  "error",
+  "cancelled",
+  "canceled",
+  "aborted",
+  "stopped",
+  "timed_out",
+]);
+
+const AWAITING_RUN_STATUSES = new Set([
+  "paused",
+  "awaiting_human",
+  "awaiting_approval",
+  "awaiting_user",
+  "blocked",
+  "needs_input",
+]);
+
+function latestHeartbeatTimestampMs(
+  entry: Pick<LiveStageProjectEntry, "selection" | "latestUpdatedAtMs">,
+  primaryProj: RunProjection | null,
+): number {
+  let latest = entry.latestUpdatedAtMs > 0 ? entry.latestUpdatedAtMs : 0;
+  const consider = (iso: string | null | undefined) => {
+    const parsed = parseIsoMs(iso);
+    if (parsed > latest) latest = parsed;
+  };
+  consider(primaryProj?.updated_at);
+  consider(entry.selection.theaterProjection?.updated_at);
+  consider(entry.selection.topologyProjection?.updated_at);
+  const events = primaryProj?.events;
+  if (events && events.length > 0) {
+    consider(events[events.length - 1]?.created_at);
+  }
+  return latest;
+}
+
+export function resolveProjectEntryTargetRunId(
+  entry: Pick<LiveStageProjectEntry, "selection">,
+  preferredTab?: LiveStageTab,
+): string | null {
+  const tab = preferredTab ?? entry.selection.recommendedTab;
+  if (tab === "theater") {
+    return entry.selection.theaterRunId ?? entry.selection.topologyRunId;
+  }
+  return entry.selection.topologyRunId ?? entry.selection.theaterRunId;
+}
+
+/**
+ * Compute calm macro-stage + 3-state external liveness signal for collapsed left-margin rows:
+ * - healthy (< 90s heartbeat while running) -> pulsing live dot + "活跃 Xs 前"
+ * - stalled (>= 90s without heartbeat while running) -> amber dot + "停滞 Xm"
+ * - awaiting / failed -> clear amber ("待拍板") or red ("已中断") alert
+ * - idle -> calm ok dot + "可回放"
+ */
+export function deriveLiveStageProjectLiveness(
+  entry: Pick<LiveStageProjectEntry, "selection" | "statusLabel" | "latestUpdatedAtMs">,
+  nowMs: number = Date.now(),
+  stallThresholdMs: number = LIVE_STAGE_STALL_THRESHOLD_MS,
+): LiveStageProjectLiveness {
+  const { selection, statusLabel } = entry;
+  const primaryProj =
+    selection.recommendedTab === "theater"
+      ? (selection.theaterProjection ?? selection.topologyProjection)
+      : (selection.topologyProjection ?? selection.theaterProjection);
+
+  const rawStatus = (primaryProj?.status ?? "").trim().toLowerCase();
+  const heartbeatMs = latestHeartbeatTimestampMs(entry, primaryProj);
+  const ageMs = heartbeatMs > 0 ? Math.max(0, nowMs - heartbeatMs) : null;
+  const ageSeconds = ageMs !== null ? Math.floor(ageMs / 1000) : null;
+
+  if (
+    FAILED_RUN_STATUSES.has(rawStatus) ||
+    primaryProj?.deliberation_theater?.phase === "failed" ||
+    (!selection.isLiveActivity && Boolean(primaryProj?.failure_summary))
+  ) {
+    return {
+      state: "failed",
+      dotTone: "bad",
+      pulse: false,
+      stageLabel: statusLabel,
+      heartbeatLabel: "已中断",
+      ageSeconds,
+    };
+  }
+
+  if (
+    AWAITING_RUN_STATUSES.has(rawStatus) ||
+    Boolean(primaryProj?.active_pause) ||
+    Boolean(primaryProj?.hitl_banner)
+  ) {
+    return {
+      state: "awaiting",
+      dotTone: "warn",
+      pulse: false,
+      stageLabel: statusLabel,
+      heartbeatLabel: "待拍板",
+      ageSeconds,
+    };
+  }
+
+  if (selection.isLiveActivity || rawStatus === "running") {
+    if (ageMs !== null && ageMs >= stallThresholdMs) {
+      const secs = ageSeconds ?? Math.floor(stallThresholdMs / 1000);
+      const stallText =
+        secs >= 3600
+          ? `停滞 ${Math.floor(secs / 3600)}h`
+          : `停滞 ${Math.max(1, Math.floor(secs / 60))}m`;
+      return {
+        state: "stalled",
+        dotTone: "warn",
+        pulse: false,
+        stageLabel: statusLabel,
+        heartbeatLabel: stallText,
+        ageSeconds,
+      };
+    }
+
+    const activeText =
+      ageSeconds !== null ? `活跃 ${Math.max(1, ageSeconds)}s 前` : "活跃中";
+    return {
+      state: "healthy",
+      dotTone: "live",
+      pulse: true,
+      stageLabel: statusLabel,
+      heartbeatLabel: activeText,
+      ageSeconds,
+    };
+  }
+
+  return {
+    state: "idle",
+    dotTone: "ok",
+    pulse: false,
+    stageLabel: statusLabel,
+    heartbeatLabel: "可回放",
+    ageSeconds,
+  };
 }

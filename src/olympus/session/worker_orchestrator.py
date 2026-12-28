@@ -9,6 +9,7 @@ All actual coding/shell turns run strictly via external ``AgentDriver`` harnesse
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import shutil
@@ -112,9 +113,16 @@ from olympus.harness.worktree import (
     snapshot_sandbox_state,
     sync_workspace_dirty_state_to_sandbox,
 )
+from olympus.memory.harvester import (
+    capture_verified_delivery,
+    is_passing_verification_verdict,
+)
+from olympus.memory.vault import NyxVault
 from olympus.providers.base import LLMProvider
 from olympus.session.skills import load_skill_ref_contents
 from olympus.tools.aci import IGNORED_DIR_NAMES, WorkspacePolicy
+
+logger = logging.getLogger(__name__)
 
 ORCHESTRATION_DEPTH_ENV = "OLYMPUS_ORCHESTRATION_DEPTH"
 _WORKSPACE_SCOPED_VERIFIER_DRIVERS: frozenset[str] = frozenset(
@@ -2579,6 +2587,15 @@ class WorkerOrchestrator:
             },
         )
 
+        if is_passing_verification_verdict(receipt.verdict):
+            self._capture_post_delivery_to_nyx(
+                thread_id=thread_id,
+                run_id=run_id,
+                receipt=receipt,
+                spec=spec,
+                changed_files=changed_files,
+            )
+
         stop_loss_triggered = False
         escalation_draft: dict[str, Any] | None = None
         if receipt.verdict != "pass" and next_failed_rounds >= stop_loss_cap:
@@ -2632,6 +2649,82 @@ class WorkerOrchestrator:
             "escalation_draft": escalation_draft,
             "test_diff_audit": test_diff_audit_payload,
         }
+
+    def _capture_post_delivery_to_nyx(
+        self,
+        *,
+        thread_id: str,
+        run_id: str,
+        receipt: VerificationReceipt,
+        spec: AcceptanceSpec | None,
+        changed_files: Sequence[str],
+    ) -> None:
+        """Deterministically capture verified delivery + Argus red-to-green lessons into Nyx.
+
+        Failures are caught and logged as structured warnings; never blocks main delivery.
+        """
+        try:
+            resolved_files = list(changed_files)
+            if not resolved_files:
+                seen_files: set[str] = set()
+                for worker in self.store.list_hermes_workers(thread_id=thread_id, limit=50):
+                    for path_str in worker.changed_files:
+                        if path_str and path_str not in seen_files:
+                            seen_files.add(path_str)
+                            resolved_files.append(path_str)
+
+            goal_summary = ""
+            if spec is not None and spec.task_summary.strip():
+                goal_summary = spec.task_summary.strip()
+            elif receipt.summary.strip():
+                goal_summary = receipt.summary.strip()
+            else:
+                try:
+                    run_rec = self.store.get_run(run_id)
+                    goal_summary = str(
+                        run_rec.get("user_prompt") or run_rec.get("goal") or ""
+                    ).strip()
+                except Exception:  # noqa: BLE001
+                    goal_summary = ""
+
+            commit_sha: str | None = None
+            if _has_git_head(self.workspace_root):
+                try:
+                    proc = subprocess.run(
+                        ["git", "rev-parse", "--short=12", "HEAD"],
+                        cwd=str(self.workspace_root),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=5,
+                    )
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        commit_sha = proc.stdout.strip()
+                except (OSError, subprocess.SubprocessError):
+                    commit_sha = None
+
+            prior_receipts = self.holdout_vault.list_receipts(run_id)
+            vault = NyxVault(self.holdout_vault.olympus_home)
+            capture_verified_delivery(
+                vault,
+                receipt=receipt,
+                goal_summary=goal_summary,
+                changed_files=resolved_files,
+                commit_sha=commit_sha,
+                project_name=self.workspace_root.name,
+                project_root=self.workspace_root,
+                prior_receipts=prior_receipts,
+            )
+        except Exception as exc:  # noqa: BLE001 - capture must never fail verification delivery
+            logger.warning(
+                "Nyx post-delivery capture failed (non-blocking) "
+                "project=%s run=%s receipt=%s round=%d: %s",
+                self.project_slug,
+                run_id,
+                receipt.receipt_id,
+                receipt.round_index,
+                exc,
+            )
 
     def active_worker_ids(self, *, thread_id: str | None = None) -> list[str]:
         with self._lock:

@@ -46,6 +46,8 @@ from olympus.harness.driver import (
     ExecutionDriversConfig,
     default_driver_factories,
 )
+from olympus.memory.dream import distill_pending_overrides
+from olympus.memory.vault import NyxVault
 from olympus.providers.auth import resolve_env_mapping
 from olympus.providers.base import LLMProvider, MockLLMProvider
 from olympus.providers.factory import build_provider
@@ -505,6 +507,16 @@ class RunSupervisor:
                             _reconcile_run_store(RunStore(scratch_db))
                         except Exception as exc:  # noqa: BLE001 - isolate corrupted scratch DB
                             _record_db_failure(scratch_db, "scratch_store", exc)
+
+            try:
+                vault = NyxVault(self.olympus_home)
+                if vault.overrides_path.is_file():
+                    distill_pending_overrides(vault)
+            except Exception as exc:  # noqa: BLE001 - never block startup reconcile on Nyx error
+                logger.warning(
+                    "Startup pending override distillation failed (non-blocking): %s",
+                    exc,
+                )
 
         return {
             "reconciled_delegations": reconciled_delegations,

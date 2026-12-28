@@ -18,7 +18,14 @@ from olympus.core.provisioning_rules import (
 
 LessonStatus = Literal["active", "retired"]
 LessonScope = Literal["global", "project"]
-LessonSource = Literal["user_feedback", "zeus_hotpath", "hermes_signal", "cli", "nyx_dream"]
+LessonSource = Literal[
+    "user_feedback",
+    "zeus_hotpath",
+    "hermes_signal",
+    "cli",
+    "nyx_dream",
+    "argus_red_to_green",
+]
 MemoryDocumentKind = Literal["profile", "project", "lesson", "transcript"]
 RetrievalSource = Literal["memory", "transcripts"]
 RetrievalMode = Literal["fts5", "grep", "vector"]
@@ -51,6 +58,7 @@ PROFILE_RECOMMENDED_MAX_CHARS = 2_000
 LESSON_MAX_CHARS = 4_000
 RECALL_DEFAULT_MAX_CHARS = 1_800
 INDEX_MAX_LESSONS = 500
+MAX_RECENT_VERIFIED_DELIVERIES = 10
 
 LESSON_ID_RE = re.compile(r"^L-\d{8}-[a-z0-9][a-z0-9-]{1,62}$")
 DREAM_ID_RE = re.compile(r"^dream-[a-z0-9][a-z0-9-]{1,62}$")
@@ -588,3 +596,33 @@ class DreamReport(StrictModel):
                 f"Invalid dream_id {value!r}; expected format 'dream-<alnum-slug>'."
             )
         return cleaned
+
+
+class OverrideDistillResult(StrictModel):
+    """Outcome of deterministic pending override distillation into Nyx."""
+
+    dream_id: str | None = None
+    processed_override_ids: list[str] = Field(default_factory=list)
+    upserted_lesson_ids: list[str] = Field(default_factory=list)
+    retired_lesson_ids: list[str] = Field(default_factory=list)
+    updated_projects: list[str] = Field(default_factory=list)
+    profile_updated: bool = False
+    index_rebuilt: bool = False
+
+
+class PostDeliveryCaptureResult(StrictModel):
+    """Outcome of deterministic post-delivery Nyx capture after Argus verification pass."""
+
+    project_slug: str
+    run_id: str
+    receipt_id: str
+    verdict: str
+    project_updated: bool = False
+    summary_backfilled: bool = False
+    handoff_updated: bool = False
+    deduplicated: bool = False
+    lesson_ids_created: list[str] = Field(default_factory=list)
+    lesson_ids_skipped: list[str] = Field(default_factory=list)
+    overrides_processed: list[str] = Field(default_factory=list)
+    override_dream_id: str | None = None
+    index_rebuilt: bool = False

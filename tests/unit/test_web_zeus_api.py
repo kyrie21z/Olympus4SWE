@@ -502,7 +502,8 @@ def test_escalations_ack_resolve_idempotency_conflict_and_override(tmp_path: Pat
     assert ovr_list[0]["override_id"] == ovr_body["override_id"]
     assert ovr_list[0]["escalation_id"] == esc2.escalation_id
     assert ovr_list[0]["project_slug"] == "demo-repo"
-    assert ovr_list[0]["processed"] is False
+    assert ovr_list[0]["processed"] is True
+    assert "Always enforce line-length 100." in vault.read_project("demo-repo")
 
 
 def test_control_plane_works_without_factory_or_api_key(

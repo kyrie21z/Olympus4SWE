@@ -18,6 +18,7 @@ from olympus.memory.contracts import (
     LessonRetireOp,
     LessonUpsertOp,
     NyxMemoryError,
+    OverrideDistillResult,
     assert_no_secrets,
     build_lesson_id,
     redact_secrets,
@@ -25,6 +26,10 @@ from olympus.memory.contracts import (
     utcnow_iso,
 )
 from olympus.memory.harvester import (
+    _clean_single_line,
+    _extract_h2_bullets,
+    _fit_section_budget,
+    _render_minimal_project_seed,
     harvest_dream_signals,
     load_dream_state,
     save_dream_state,
@@ -756,3 +761,249 @@ class NyxDreamer:
         )
         saved = persist_dream_report(self.vault, report)
         return report.model_copy(update={"report_path": str(saved)})
+
+
+_MAX_RULING_PREFERENCE_BULLETS = 20
+
+
+def distill_pending_overrides(
+    vault: NyxVault,
+    *,
+    index: NyxIndex | None = None,
+    date_str: str | None = None,
+    rebuild_index: bool = True,
+) -> OverrideDistillResult:
+    """Deterministically consume pending ``overrides.jsonl`` entries with zero LLM calls.
+
+    Idempotent, re-entrant, and mutex-serialized on the same lock as ``NyxDreamer.run()``.
+    Distills each pending user ruling override into scoped Nyx rules (lessons + project
+    context or budget-guarded ``profile.md``) with ``override_id`` / ``escalation_id``
+    traceability, verifies the vault snapshot, and atomically marks rows ``processed``.
+    """
+    vault._assert_no_symlinks(vault.overrides_path)
+    if not vault.overrides_path.exists():
+        return OverrideDistillResult()
+
+    lock_target = vault.dream_dir / "dream.lock"
+    with vault._document_lock(lock_target):
+        pending = vault.list_ruling_overrides(status="pending")
+        if not pending:
+            return OverrideDistillResult()
+
+        dream_id = f"dream-ovr-{uuid4().hex[:10]}"
+        today = date_str or today_iso_date()
+        snapshot = capture_vault_snapshot(vault)
+
+        active_lessons = {item.lesson_id: item for item in vault.list_lessons(status="active")}
+        all_lessons = vault.list_lessons(status=None)
+        already_retired: set[str] = set()
+
+        processed_ids: list[str] = []
+        upserted_ids: list[str] = []
+        retired_ids: list[str] = []
+        updated_projects: list[str] = []
+        profile_updated = False
+
+        try:
+            for ovr in pending:
+                rule_text = _clean_single_line(
+                    ovr.preferred_rule.strip() or ovr.user_reason.strip(),
+                    max_chars=560,
+                )
+                reason_text = _clean_single_line(ovr.user_reason.strip(), max_chars=420)
+                if not rule_text:
+                    continue
+
+                override_ref = f"override:{ovr.override_id}"
+                escalation_ref = f"escalation:{ovr.escalation_id}"
+                base_refs = list(
+                    dict.fromkeys([override_ref, escalation_ref, *ovr.original_grounding_refs])
+                )[:16]
+
+                cited_lids = [
+                    lid
+                    for lid in extract_lesson_ids_from_refs(ovr.original_grounding_refs)
+                    if lid in active_lessons and lid not in already_retired
+                ]
+
+                if cited_lids:
+                    for old_id in cited_lids:
+                        old = active_lessons[old_id]
+                        superseded_id: str | None = None
+                        if rule_text:
+                            new_title = f"{old.title[:110]} (revised)"
+                            superseded_id = build_lesson_id(
+                                f"override-{ovr.override_id}-{old_id[-8:]}",
+                                date_str=today,
+                            )
+                            rec, _ = vault.upsert_lesson(
+                                lesson_id=superseded_id,
+                                title=new_title,
+                                trigger=old.trigger,
+                                rule=rule_text,
+                                project_slug=ovr.project_slug or old.project_slug,
+                                tags=list(old.tags) or ["override", "zeus"],
+                                source="nyx_dream",
+                                grounding_refs=[*base_refs, f"lesson:{old_id}"],
+                                body=(
+                                    f"Supersedes `{old_id}` from user override "
+                                    f"`{ovr.override_id}` (escalation `{ovr.escalation_id}`): "
+                                    f"{reason_text}"
+                                ),
+                                date_str=today,
+                            )
+                            upserted_ids.append(rec.lesson_id)
+                            all_lessons.append(rec)
+
+                        retired_rec, _ = vault.retire_lesson(
+                            old_id,
+                            reason=(
+                                f"Overturned by user ({override_ref}): {reason_text[:300]}"
+                            ),
+                            superseded_by=superseded_id,
+                            date_str=today,
+                        )
+                        retired_ids.append(retired_rec.lesson_id)
+                        already_retired.add(old_id)
+                else:
+                    existing_match = next(
+                        (
+                            item
+                            for item in all_lessons
+                            if override_ref in item.grounding_refs
+                        ),
+                        None,
+                    )
+                    if existing_match is None:
+                        lesson_id = build_lesson_id(
+                            f"override-{ovr.override_id}",
+                            date_str=today,
+                        )
+                        trigger_seed = _clean_single_line(
+                            ovr.original_ruling or ovr.user_reason,
+                            max_chars=160,
+                        )
+                        rec, _ = vault.upsert_lesson(
+                            lesson_id=lesson_id,
+                            title=f"User ruling preference ({ovr.override_id})"[:140],
+                            trigger=(
+                                f"When handling escalations matching: {trigger_seed}"
+                            )[:300],
+                            rule=rule_text,
+                            project_slug=ovr.project_slug,
+                            tags=["override", "zeus", "ruling"],
+                            source="nyx_dream",
+                            grounding_refs=base_refs,
+                            body=(
+                                f"Distilled from user override `{ovr.override_id}` "
+                                f"on escalation `{ovr.escalation_id}`.\n\n"
+                                f"Reason: {reason_text}"
+                            ),
+                            date_str=today,
+                        )
+                        upserted_ids.append(rec.lesson_id)
+                        all_lessons.append(rec)
+
+                pref_bullet = (
+                    f"- **{today}** | {rule_text} "
+                    f"(`{override_ref}`, `{escalation_ref}`)"
+                )
+                if ovr.project_slug:
+                    slug = ovr.project_slug
+
+                    def _transform_project(
+                        existing: str,
+                        *,
+                        _slug: str = slug,
+                        _bullet: str = pref_bullet,
+                        _marker: str = override_ref,
+                    ) -> str | None:
+                        existing_bullets = _extract_h2_bullets(existing, "Ruling Preferences")
+                        if any(_marker in item for item in existing_bullets):
+                            return None
+                        base_doc = (
+                            existing
+                            if existing.strip()
+                            else _render_minimal_project_seed(vault, _slug)
+                        )
+                        merged = [_bullet, *existing_bullets][:_MAX_RULING_PREFERENCE_BULLETS]
+                        return _fit_section_budget(
+                            base_doc,
+                            heading="Ruling Preferences",
+                            entries=merged,
+                            max_chars=vault.context_store.project_max_chars,
+                        )
+
+                    changed, _ = vault.update_project_atomic(slug, _transform_project)
+                    if changed and slug not in updated_projects:
+                        updated_projects.append(slug)
+                else:
+
+                    def _transform_profile(
+                        existing: str,
+                        *,
+                        _bullet: str = pref_bullet,
+                        _marker: str = override_ref,
+                    ) -> str | None:
+                        existing_bullets = _extract_h2_bullets(existing, "Ruling Preferences")
+                        if any(_marker in item for item in existing_bullets):
+                            return None
+                        base_doc = existing if existing.strip() else "# User Profile\n"
+                        merged = [_bullet, *existing_bullets][:_MAX_RULING_PREFERENCE_BULLETS]
+                        candidate = _fit_section_budget(
+                            base_doc,
+                            heading="Ruling Preferences",
+                            entries=merged,
+                            max_chars=PROFILE_RECOMMENDED_MAX_CHARS,
+                        )
+                        if candidate == base_doc or len(candidate) > PROFILE_RECOMMENDED_MAX_CHARS:
+                            return None
+                        return candidate
+
+                    changed, _ = vault.update_profile_atomic(
+                        _transform_profile,
+                        max_chars=PROFILE_RECOMMENDED_MAX_CHARS,
+                    )
+                    if changed:
+                        profile_updated = True
+
+                processed_ids.append(ovr.override_id)
+
+            if vault.lessons_dir.exists() and (upserted_ids or retired_ids):
+                vault.refresh_lessons_index()
+
+            verification = verify_vault(
+                vault,
+                baseline_lesson_ids=snapshot.lesson_ids,
+                strict_profile_budget=profile_updated,
+            )
+            if not verification.passed:
+                reason = "; ".join(
+                    f"{err.code}: {err.message}" for err in verification.errors[:5]
+                )
+                raise NyxMemoryError(
+                    f"Deterministic override distillation verification failed: {reason}"
+                )
+        except Exception:
+            restore_vault_snapshot(vault, snapshot)
+            if vault.index_db_path.is_file():
+                (index or NyxIndex(vault)).rebuild()
+            raise
+
+        vault.mark_overrides_processed(processed_ids, dream_id=dream_id)
+        index_rebuilt = False
+        if rebuild_index and (
+            processed_ids or upserted_ids or retired_ids or updated_projects or profile_updated
+        ):
+            (index or NyxIndex(vault)).rebuild()
+            index_rebuilt = True
+
+        return OverrideDistillResult(
+            dream_id=dream_id,
+            processed_override_ids=processed_ids,
+            upserted_lesson_ids=upserted_ids,
+            retired_lesson_ids=retired_ids,
+            updated_projects=updated_projects,
+            profile_updated=profile_updated,
+            index_rebuilt=index_rebuilt,
+        )

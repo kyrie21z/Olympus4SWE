@@ -507,8 +507,8 @@ class NyxIndex:
 
     def rebuild(self) -> dict[str, object]:
         """Rebuild the disposable local index from current Markdown truth files."""
-        docs, fingerprint = _collect_vault_documents(self.vault)
         if self.force_lexical:
+            docs, fingerprint = _collect_vault_documents(self.vault)
             return {
                 "backend": "lexical",
                 "indexed_docs": len(docs),
@@ -517,6 +517,7 @@ class NyxIndex:
             }
 
         with self.vault._document_lock(self.db_path):
+            docs, fingerprint = _collect_vault_documents(self.vault)
             conn = self._open_rw()
             backend = "fts5"
             try:

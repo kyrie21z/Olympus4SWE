@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -376,6 +376,81 @@ class NyxVault:
             )
         except GlobalContextError as exc:
             raise NyxMemoryError(str(exc)) from exc
+
+    def _update_context_doc_atomic(
+        self,
+        path: Path,
+        transform: Callable[[str], str | None],
+        *,
+        context_label: str,
+        max_chars: int,
+        backup_prev: bool,
+    ) -> tuple[bool, Path]:
+        """Atomically read-modify-write a context Markdown document under its single lock."""
+        try:
+            with self.context_store._document_lock(path):
+                existing = self.context_store._read_bounded(path, max_chars=None)
+                updated = transform(existing)
+                if updated is None or updated == existing:
+                    return False, path
+                assert_no_secrets(updated, context_label=context_label)
+                self.context_store._write_file_unlocked(
+                    path,
+                    updated,
+                    mode="replace",
+                    max_chars=max_chars,
+                    backup_prev=backup_prev,
+                )
+                return True, path
+        except GlobalContextError as exc:
+            raise NyxMemoryError(str(exc)) from exc
+
+    def update_profile_atomic(
+        self,
+        transform: Callable[[str], str | None],
+        *,
+        max_chars: int | None = None,
+    ) -> tuple[bool, Path]:
+        limit = self.context_store.profile_max_chars if max_chars is None else max_chars
+        return self._update_context_doc_atomic(
+            self.profile_path,
+            transform,
+            context_label="profile.md",
+            max_chars=limit,
+            backup_prev=True,
+        )
+
+    def update_handoff_atomic(
+        self,
+        transform: Callable[[str], str | None],
+        *,
+        max_chars: int | None = None,
+    ) -> tuple[bool, Path]:
+        limit = self.context_store.handoff_max_chars if max_chars is None else max_chars
+        return self._update_context_doc_atomic(
+            self.handoff_path,
+            transform,
+            context_label="handoff.md",
+            max_chars=limit,
+            backup_prev=True,
+        )
+
+    def update_project_atomic(
+        self,
+        slug: str,
+        transform: Callable[[str], str | None],
+        *,
+        max_chars: int | None = None,
+    ) -> tuple[bool, Path]:
+        path = self.project_path(slug)
+        limit = self.context_store.project_max_chars if max_chars is None else max_chars
+        return self._update_context_doc_atomic(
+            path,
+            transform,
+            context_label=f"projects/{slug}.md",
+            max_chars=limit,
+            backup_prev=False,
+        )
 
     def list_project_slugs(self) -> list[str]:
         self._assert_no_symlinks(self.projects_dir)

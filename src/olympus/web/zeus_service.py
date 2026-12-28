@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -63,7 +64,7 @@ from olympus.memory.contracts import (
     ZeusRulingOverride,
     redact_secrets,
 )
-from olympus.memory.dream import list_dream_reports
+from olympus.memory.dream import distill_pending_overrides, list_dream_reports
 from olympus.memory.retrieval import hybrid_search
 from olympus.memory.vault import NyxVault
 from olympus.memory.verify import verify_vault
@@ -150,6 +151,9 @@ _FOUR_AGENT_PROBE_DELEGATION_STATUSES: frozenset[str] = frozenset(
     {"dispatched", "running", "awaiting_human", "paused", "pending", "queued"}
 )
 _CANCELLED_STOP_REASONS: frozenset[str] = frozenset({"cancelled", "pi_aborted"})
+
+
+logger = logging.getLogger(__name__)
 
 
 def _project_attachment(item: ZeusAttachment) -> ZeusAttachmentView:
@@ -2718,11 +2722,26 @@ class ZeusWebBridge:
             idempotent_replay = bool(res.get("idempotent_replay", False))
             profile_updated = bool(res.get("persisted_profile_rule"))
             downstream_applied = packet.status == "applied"
+            if not idempotent_replay:
+                self._distill_pending_overrides_safe(trigger="resolve_escalation")
             return EscalationResolveResponse(
                 escalation=self._project_escalation(packet, slug_map),
                 idempotent_replay=idempotent_replay,
                 profile_updated=profile_updated,
                 downstream_applied=downstream_applied,
+            )
+
+    def _distill_pending_overrides_safe(self, *, trigger: str) -> None:
+        """Deterministically distill pending overrides without failing control-plane requests."""
+        try:
+            vault = self._vault()
+            if vault.overrides_path.is_file():
+                distill_pending_overrides(vault)
+        except Exception as exc:  # noqa: BLE001 - never fail ruling/override submission
+            logger.warning(
+                "Pending override distillation failed (non-blocking) trigger=%s: %s",
+                trigger,
+                exc,
             )
 
     def override_escalation(
@@ -2761,6 +2780,7 @@ class ZeusWebBridge:
                 raise NotFoundError(str(exc)) from exc
             raise ValueError(str(exc)) from exc
 
+        self._distill_pending_overrides_safe(trigger="override_escalation")
         self._bump_version()
         fresh_store = self._readonly_store()
         packet = fresh_store.find_escalation(escalation_id)

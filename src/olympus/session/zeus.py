@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -121,7 +122,10 @@ from olympus.memory import (
     RetrievalSource,
     ZeusRulingOverride,
     build_gated_recall_bundle,
+    capture_verified_delivery,
+    distill_pending_overrides,
     hybrid_search,
+    is_passing_verification_verdict,
 )
 from olympus.memory.contracts import redact_secrets
 from olympus.providers.base import LLMProvider, ToolSpec, canonical_tool_specs
@@ -627,6 +631,80 @@ def _sleep_transient_retry(attempt: int) -> None:
     sleep_transient_retry(attempt)
 
 
+def _capture_completed_project_delivery_safe(
+    *,
+    olympus_home: Path,
+    project: ProjectRecord,
+    run_ids: Sequence[str],
+    objective: str = "",
+) -> None:
+    """Idempotently backfill Nyx post-delivery capture for completed project delegations.
+
+    Zero LLM calls; failures are logged as structured warnings and never block delivery.
+    """
+    try:
+        holdout = HoldoutVault(project.slug, olympus_home=olympus_home)
+        vault = NyxVault(olympus_home)
+        project_root = Path(project.root_path).expanduser().resolve()
+        commit_sha: str | None = None
+        if (project_root / ".git").exists():
+            try:
+                proc = subprocess.run(
+                    ["git", "rev-parse", "--short=12", "HEAD"],
+                    cwd=str(project_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    commit_sha = proc.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                commit_sha = None
+
+        captured_any = False
+        for run_id in run_ids:
+            if not run_id:
+                continue
+            receipts = holdout.list_receipts(run_id)
+            if not receipts:
+                continue
+            passing = [r for r in receipts if is_passing_verification_verdict(r.verdict)]
+            if not passing:
+                continue
+            latest_pass = passing[-1]
+            spec = (
+                holdout.load_acceptance_spec(latest_pass.acceptance_spec_hash)
+                if latest_pass.acceptance_spec_hash
+                else None
+            )
+            goal = (
+                spec.task_summary.strip()
+                if spec is not None and spec.task_summary.strip()
+                else (objective.strip() or latest_pass.summary.strip())
+            )
+            capture_verified_delivery(
+                vault,
+                receipt=latest_pass,
+                goal_summary=goal,
+                commit_sha=commit_sha,
+                project_name=project.name,
+                project_root=project_root,
+                prior_receipts=receipts,
+                consume_pending_overrides=not captured_any,
+            )
+            captured_any = True
+
+        if not captured_any and vault.overrides_path.is_file():
+            distill_pending_overrides(vault)
+    except Exception as exc:  # noqa: BLE001 - never block delegation completion
+        logger.warning(
+            "Nyx post-delivery reconciliation failed (non-blocking) project=%s: %s",
+            project.slug,
+            exc,
+        )
+
+
 def _build_handoff_command(
     *,
     olympus_home: Path,
@@ -1047,6 +1125,14 @@ class ProjectHermesBridgeRunner:
                     project.slug,
                     exc,
                 )
+
+        if result.status == "completed":
+            _capture_completed_project_delivery_safe(
+                olympus_home=resolve_olympus_home(self._config.olympus_home),
+                project=project,
+                run_ids=merged_run_ids,
+                objective=(existing.objective if existing is not None else "") or summary,
+            )
 
     def _persist_async_failure(
         self,
@@ -6811,6 +6897,18 @@ class ZeusService:
             delegation_id=delegation.delegation_id,
             status=("open", "awaiting_user"),
         )
+        if (
+            not self.store.read_only
+            and project is not None
+            and delegation.status == "completed"
+            and delegation.dispatched_run_ids
+        ):
+            _capture_completed_project_delivery_safe(
+                olympus_home=self.olympus_home,
+                project=project,
+                run_ids=delegation.dispatched_run_ids,
+                objective=delegation.objective,
+            )
         return {
             "ok": True,
             "delegation": delegation.model_dump(mode="json"),

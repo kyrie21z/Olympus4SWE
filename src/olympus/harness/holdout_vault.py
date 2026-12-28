@@ -393,3 +393,22 @@ class HoldoutVault:
             json.dumps(receipt.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
         )
         return path
+
+    def list_receipts(self, run_id: str) -> list[VerificationReceipt]:
+        """Return persisted verification receipts for ``run_id`` sorted by round_index."""
+        safe_run = _validate_safe_id(run_id, "run_id")
+        run_dir = self.receipts_dir / safe_run
+        if not run_dir.is_dir():
+            return []
+        receipts: list[VerificationReceipt] = []
+        for entry in sorted(run_dir.glob("round_*.json")):
+            if not entry.is_file():
+                continue
+            try:
+                receipts.append(
+                    VerificationReceipt.model_validate_json(entry.read_text(encoding="utf-8"))
+                )
+            except Exception:  # noqa: BLE001 - tolerate partially written/corrupt receipt files
+                continue
+        receipts.sort(key=lambda item: (item.round_index, item.created_at))
+        return receipts

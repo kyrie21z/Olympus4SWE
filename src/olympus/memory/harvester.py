@@ -2,21 +2,34 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from olympus.core.global_store import open_sqlite_readonly
+from olympus.core.provisioning_rules import validate_project_slug
+from olympus.core.verification_contracts import VerificationFinding, VerificationReceipt
 from olympus.memory.contracts import (
+    MAX_RECENT_VERIFIED_DELIVERIES,
     DreamSignal,
     NyxMemoryError,
+    PostDeliveryCaptureResult,
+    build_lesson_id,
     redact_secrets,
+    slugify_lesson_topic,
+    today_iso_date,
     utcnow_iso,
 )
+from olympus.memory.index import NyxIndex
 from olympus.memory.vault import NyxVault
+
+logger = logging.getLogger(__name__)
 
 _USER_FEEDBACK_CUE_RE = re.compile(
     r"(?:"
@@ -435,3 +448,553 @@ def harvest_dream_signals(
         )
 
     return signals
+
+
+# ---- Deterministic Post-Delivery Context Capture (v0.5.1) -----------------
+
+_PASSING_VERDICTS = frozenset({"pass", "pass_with_warnings"})
+_SUMMARY_PLACEHOLDER_LOWER = "no summary recorded yet."
+_MAX_HANDOFF_PROJECTS = 20
+_MAX_ARGUS_LESSONS_PER_WAVE = 5
+_MAX_DELIVERY_LEDGER_KEYS = 500
+_H2_RE = re.compile(r"^##\s+(.+?)\s*$")
+_H1_OR_H2_RE = re.compile(r"^#{1,2}\s+")
+
+
+def is_passing_verification_verdict(verdict: str) -> bool:
+    """Return True when an Argus verification verdict counts as PASS."""
+    return str(verdict or "").strip().lower() in _PASSING_VERDICTS
+
+
+def _find_h2_section_bounds(lines: list[str], heading: str) -> tuple[int, int] | None:
+    """Return (heading_idx, end_idx_exclusive) for an exact ``## <heading>`` section."""
+    target = heading.strip().lower()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        match = _H2_RE.match(line)
+        if match and match.group(1).strip().lower() == target:
+            start_idx = idx
+            break
+    if start_idx is None:
+        return None
+    end_idx = len(lines)
+    for idx in range(start_idx + 1, len(lines)):
+        if _H1_OR_H2_RE.match(lines[idx]):
+            end_idx = idx
+            break
+    return start_idx, end_idx
+
+
+def _extract_h2_bullets(text: str, heading: str) -> list[str]:
+    """Extract existing top-level ``- `` bullet lines from an H2 section."""
+    lines = text.splitlines()
+    bounds = _find_h2_section_bounds(lines, heading)
+    if bounds is None:
+        return []
+    start_idx, end_idx = bounds
+    return [
+        line.rstrip()
+        for line in lines[start_idx + 1 : end_idx]
+        if line.lstrip().startswith("- ")
+    ]
+
+
+def _set_h2_section_body(text: str, heading: str, body_lines: list[str]) -> str:
+    """Replace an existing ``## <heading>`` section or append it cleanly at EOF."""
+    lines = text.splitlines()
+    bounds = _find_h2_section_bounds(lines, heading)
+    block = [f"## {heading}", "", *body_lines]
+    if bounds is None:
+        prefix = lines[:]
+        while prefix and not prefix[-1].strip():
+            prefix.pop()
+        merged = [*prefix, "", *block] if prefix else block
+        return "\n".join(merged).rstrip() + "\n"
+
+    start_idx, end_idx = bounds
+    before = lines[:start_idx]
+    after = lines[end_idx:]
+    while before and not before[-1].strip():
+        before.pop()
+    while after and not after[0].strip():
+        after.pop(0)
+    merged_lines: list[str] = []
+    if before:
+        merged_lines.extend(before)
+        merged_lines.append("")
+    merged_lines.extend(block)
+    if after:
+        merged_lines.append("")
+        merged_lines.extend(after)
+    return "\n".join(merged_lines).rstrip() + "\n"
+
+
+def _render_minimal_project_seed(
+    vault: NyxVault,
+    slug: str,
+    *,
+    project_name: str | None = None,
+    project_root: Path | str | None = None,
+    summary: str = "",
+) -> str:
+    if project_root is not None and str(project_root).strip():
+        return vault.context_store.render_project_context_seed(
+            slug,
+            name=(project_name or slug).strip(),
+            root_path=project_root,
+            description=summary,
+        )
+    lines = [
+        f"# {(project_name or slug).strip()}",
+        "",
+        f"- Slug: `{slug}`",
+        "",
+        "## Summary",
+        "",
+        summary.strip() or "No summary recorded yet.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _delivery_ledger_path(vault: NyxVault, slug: str) -> Path:
+    return vault.dream_dir / f"deliveries_{slug}.json"
+
+
+def _load_delivery_ledger(vault: NyxVault, slug: str) -> list[str]:
+    path = _delivery_ledger_path(vault, slug)
+    vault._assert_no_symlinks(path)
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [str(item) for item in raw if isinstance(item, str) and item.strip()]
+    except (json.JSONDecodeError, OSError):
+        return []
+    return []
+
+
+def _save_delivery_ledger(vault: NyxVault, slug: str, keys: list[str]) -> None:
+    path = _delivery_ledger_path(vault, slug)
+    vault._assert_no_symlinks(path)
+    vault.dream_dir.mkdir(parents=True, exist_ok=True)
+    vault._assert_no_symlinks(path)
+    bounded = keys[-_MAX_DELIVERY_LEDGER_KEYS:]
+    vault._atomic_write_text(path, json.dumps(bounded, ensure_ascii=False, indent=2) + "\n")
+
+
+def _clean_single_line(text: str, *, max_chars: int) -> str:
+    cleaned = redact_secrets(_compact_text(text, max_chars=max_chars))
+    return cleaned.replace("|", "/").strip()
+
+
+def _format_changed_files_summary(changed_files: Sequence[str]) -> str:
+    unique: list[str] = []
+    seen: set[str] = set()
+    for item in changed_files:
+        norm = str(item).strip().replace("`", "")
+        if norm and norm not in seen:
+            seen.add(norm)
+            unique.append(norm)
+    if not unique:
+        return "files: 0"
+    preview = ", ".join(f"`{p}`" for p in unique[:3])
+    suffix = ", ..." if len(unique) > 3 else ""
+    return f"files: {len(unique)} ({preview}{suffix})"
+
+
+def _format_verified_counts(receipt: VerificationReceipt) -> str:
+    if receipt.acceptance_total > 0:
+        acc_str = f"{receipt.acceptance_passed}/{receipt.acceptance_total}"
+    else:
+        passed_items = sum(1 for item in receipt.items if item.status == "passed")
+        acc_str = f"{passed_items}/{len(receipt.items)}"
+    if receipt.holdout_total > 0:
+        return f"verified: {acc_str} (holdout {receipt.holdout_passed}/{receipt.holdout_total})"
+    return f"verified: {acc_str}"
+
+
+def _format_verdict_badge(receipt: VerificationReceipt) -> str:
+    if str(receipt.verdict).strip().lower() == "pass_with_warnings" or receipt.advisory_findings:
+        return "PASS (with warnings)"
+    return "PASS"
+
+
+def _normalize_commit_sha(commit_sha: str | None) -> str:
+    if not commit_sha:
+        return "n/a"
+    cleaned = re.sub(r"[^a-fA-F0-9]", "", commit_sha.strip())
+    if not cleaned:
+        return "n/a"
+    return f"`{cleaned[:12]}`"
+
+
+def _fit_section_budget(
+    doc: str,
+    *,
+    heading: str,
+    entries: list[str],
+    max_chars: int,
+) -> str:
+    """Keep as many newest entries in ``heading`` as fit within ``max_chars``."""
+    trimmed = list(entries)
+    while trimmed:
+        candidate = _set_h2_section_body(doc, heading, trimmed)
+        if len(candidate) <= max_chars:
+            return candidate
+        trimmed.pop()
+    candidate = _set_h2_section_body(doc, heading, [entries[0][:240]]) if entries else doc
+    if len(candidate) <= max_chars:
+        return candidate
+    return doc
+
+
+def _build_argus_lesson_fields(
+    *,
+    slug: str,
+    fail_receipt: VerificationReceipt,
+    pass_receipt: VerificationReceipt,
+    finding: VerificationFinding,
+) -> tuple[str, str, str, list[str], str]:
+    clean_title = _clean_single_line(finding.title, max_chars=116)
+    title = f"Argus fix: {clean_title}"[:140]
+    trigger = _clean_single_line(
+        f"When implementing or updating changes related to {clean_title} in {slug}",
+        max_chars=280,
+    )
+    remediation = _clean_single_line(finding.remediation_hint, max_chars=520)
+    description = _clean_single_line(finding.description, max_chars=480)
+    if remediation:
+        rule = remediation
+    else:
+        rule = _clean_single_line(
+            f"Prevent blocking defect '{clean_title}': {description}",
+            max_chars=560,
+        )
+    tags = ["argus", "red-to-green", "verification", pass_receipt.risk_tier]
+
+    body_lines = [
+        f"- **Failed Round**: round {fail_receipt.round_index} (`{fail_receipt.receipt_id}`)",
+        f"- **Verified Fix Round**: round {pass_receipt.round_index} (`{pass_receipt.receipt_id}`)",
+        f"- **Finding ID**: `{finding.finding_id}`",
+        f"- **Problem**: {description}",
+    ]
+    if finding.repro_steps:
+        steps = "; ".join(
+            _clean_single_line(step, max_chars=160) for step in finding.repro_steps[:4]
+        )
+        if steps:
+            body_lines.append(f"- **Repro**: {steps}")
+    if remediation:
+        body_lines.append(f"- **Remediation**: {remediation}")
+    if finding.evidence_ref.strip():
+        ev = _clean_single_line(finding.evidence_ref, max_chars=200)
+        body_lines.append(f"- **Evidence**: `{ev}`")
+    if pass_receipt.summary.strip():
+        pass_sum = _clean_single_line(pass_receipt.summary, max_chars=220)
+        body_lines.append(f"- **Pass Summary**: {pass_sum}")
+    body = "\n".join(body_lines)[:1_800]
+    return title, trigger, rule, tags, body
+
+
+def capture_argus_red_to_green_lessons(
+    vault: NyxVault,
+    *,
+    pass_receipt: VerificationReceipt,
+    prior_receipts: Sequence[VerificationReceipt],
+    index: NyxIndex | None = None,
+    date_str: str | None = None,
+    rebuild_index: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Deterministically synthesize lessons only when a wave went Argus FAIL -> PASS.
+
+    Zero-noise invariant: a first-round PASS (or a wave with no prior blocking failure)
+    produces zero lessons. Replays of the same ``(fail_receipt_id, finding_id)`` are
+    strictly deduplicated.
+    """
+    if not is_passing_verification_verdict(pass_receipt.verdict):
+        return [], []
+
+    slug = validate_project_slug(pass_receipt.project_slug)
+    today = date_str or pass_receipt.created_at.date().isoformat() or today_iso_date()
+
+    same_run_prior = [
+        r
+        for r in prior_receipts
+        if r.run_id == pass_receipt.run_id and r.round_index < pass_receipt.round_index
+    ]
+    if not same_run_prior:
+        return [], []
+
+    last_pass_round = max(
+        (r.round_index for r in same_run_prior if is_passing_verification_verdict(r.verdict)),
+        default=0,
+    )
+    wave_fail_receipts = sorted(
+        (
+            r
+            for r in same_run_prior
+            if r.round_index > last_pass_round
+            and r.verdict == "fail"
+            and len(r.blocking_findings) > 0
+        ),
+        key=lambda item: (item.round_index, item.receipt_id),
+    )
+    if not wave_fail_receipts:
+        return [], []
+
+    existing_lessons = vault.list_lessons(status=None, project_slug=slug, include_global=False)
+    created_ids: list[str] = []
+    skipped_ids: list[str] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    captured_budget = 0
+
+    for fail_receipt in wave_fail_receipts:
+        for finding in fail_receipt.blocking_findings:
+            if captured_budget >= _MAX_ARGUS_LESSONS_PER_WAVE:
+                break
+            pair = (fail_receipt.receipt_id, finding.finding_id)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+
+            fail_ref = f"verification_receipt:{fail_receipt.receipt_id}"
+            pass_ref = f"verification_receipt:{pass_receipt.receipt_id}"
+            finding_ref = f"verification_finding:{finding.finding_id}"
+            run_ref = f"run:{pass_receipt.run_id}"
+
+            duplicate = next(
+                (
+                    lesson
+                    for lesson in existing_lessons
+                    if fail_ref in lesson.grounding_refs and finding_ref in lesson.grounding_refs
+                ),
+                None,
+            )
+            if duplicate is not None:
+                skipped_ids.append(duplicate.lesson_id)
+                continue
+
+            digest = hashlib.sha256(
+                f"{fail_receipt.receipt_id}:{finding.finding_id}".encode()
+            ).hexdigest()[:6]
+            topic = slugify_lesson_topic(finding.title, max_len=28)
+            lesson_id = build_lesson_id(f"argus-{topic}-{digest}", date_str=today)
+
+            title, trigger, rule, tags, body = _build_argus_lesson_fields(
+                slug=slug,
+                fail_receipt=fail_receipt,
+                pass_receipt=pass_receipt,
+                finding=finding,
+            )
+            rec, _ = vault.upsert_lesson(
+                lesson_id=lesson_id,
+                title=title,
+                trigger=trigger,
+                rule=rule,
+                project_slug=slug,
+                tags=tags,
+                source="argus_red_to_green",
+                grounding_refs=[fail_ref, pass_ref, finding_ref, run_ref],
+                body=body,
+                date_str=today,
+            )
+            created_ids.append(rec.lesson_id)
+            existing_lessons.append(rec)
+            captured_budget += 1
+
+    if created_ids and rebuild_index:
+        (index or NyxIndex(vault)).rebuild()
+
+    return created_ids, skipped_ids
+
+
+def capture_verified_delivery(
+    vault: NyxVault,
+    *,
+    receipt: VerificationReceipt,
+    goal_summary: str = "",
+    changed_files: Sequence[str] = (),
+    commit_sha: str | None = None,
+    project_name: str | None = None,
+    project_root: Path | str | None = None,
+    prior_receipts: Sequence[VerificationReceipt] = (),
+    consume_pending_overrides: bool = True,
+    index: NyxIndex | None = None,
+    date_str: str | None = None,
+) -> PostDeliveryCaptureResult:
+    """Deterministically refresh project context, handoff, red-to-green lessons, and overrides.
+
+    Zero LLM calls. Strictly idempotent per ``(run_id, receipt_id)`` and safe under
+    concurrent multi-project execution via per-document locks and atomic replacement.
+    """
+    slug = validate_project_slug(receipt.project_slug)
+    result = PostDeliveryCaptureResult(
+        project_slug=slug,
+        run_id=receipt.run_id,
+        receipt_id=receipt.receipt_id,
+        verdict=str(receipt.verdict),
+    )
+    if not is_passing_verification_verdict(receipt.verdict):
+        return result
+
+    today = date_str or receipt.created_at.date().isoformat() or today_iso_date()
+    clean_goal = _clean_single_line(
+        goal_summary or receipt.summary or f"Verified delivery for {slug}",
+        max_chars=160,
+    )
+    files_str = _format_changed_files_summary(changed_files)
+    verified_str = _format_verified_counts(receipt)
+    commit_str = _normalize_commit_sha(commit_sha)
+    verdict_badge = _format_verdict_badge(receipt)
+    dedup_key = f"{receipt.run_id}:{receipt.receipt_id}"
+    run_token = f"run:{receipt.run_id}"
+    receipt_token = f"`{receipt.receipt_id}`"
+
+    delivery_bullet = (
+        f"- **{today}** | {clean_goal} | {files_str} | "
+        f"receipt: {receipt_token} (`{run_token}`) | {verified_str} | "
+        f"commit: {commit_str} | verdict: {verdict_badge}"
+    )
+
+    summary_backfilled = False
+    deduplicated = False
+
+    def _transform_project(existing: str) -> str | None:
+        nonlocal summary_backfilled, deduplicated
+        ledger = _load_delivery_ledger(vault, slug)
+        existing_bullets = _extract_h2_bullets(existing, "Recent Verified Deliveries")
+        already_in_doc = any(
+            run_token in item and receipt.receipt_id in item for item in existing_bullets
+        )
+        if dedup_key in ledger or already_in_doc:
+            deduplicated = True
+            return None
+
+        if not existing.strip():
+            doc = _render_minimal_project_seed(
+                vault,
+                slug,
+                project_name=project_name,
+                project_root=project_root,
+                summary=clean_goal,
+            )
+            if clean_goal:
+                summary_backfilled = True
+        else:
+            doc = existing
+            lines = doc.splitlines()
+            bounds = _find_h2_section_bounds(lines, "Summary")
+            if bounds is not None and clean_goal:
+                s_start, s_end = bounds
+                body_text = "\n".join(lines[s_start + 1 : s_end]).strip()
+                if body_text.lower() == _SUMMARY_PLACEHOLDER_LOWER:
+                    doc = _set_h2_section_body(doc, "Summary", [clean_goal])
+                    summary_backfilled = True
+
+        merged_entries = [delivery_bullet, *existing_bullets][:MAX_RECENT_VERIFIED_DELIVERIES]
+        updated_doc = _fit_section_budget(
+            doc,
+            heading="Recent Verified Deliveries",
+            entries=merged_entries,
+            max_chars=vault.context_store.project_max_chars,
+        )
+        ledger.append(dedup_key)
+        _save_delivery_ledger(vault, slug, ledger)
+        return updated_doc
+
+    project_updated, _ = vault.update_project_atomic(slug, _transform_project)
+
+    handoff_bullet = (
+        f"- **{slug}** (`{today}` | {verdict_badge}): {clean_goal} — "
+        f"{verified_str}, {files_str}, receipt: {receipt_token} (`{run_token}`), "
+        f"commit: {commit_str}"
+    )
+
+    def _transform_handoff(existing: str) -> str | None:
+        existing_bullets = _extract_h2_bullets(existing, "Latest Verified Project Deliveries")
+        project_prefix = f"- **{slug}** ("
+        has_project_entry = any(item.startswith(project_prefix) for item in existing_bullets)
+        if deduplicated and has_project_entry:
+            return None
+        if any(
+            item.startswith(project_prefix)
+            and run_token in item
+            and receipt.receipt_id in item
+            for item in existing_bullets
+        ):
+            return None
+        base_doc = existing if existing.strip() else "# Olympus Handoff\n"
+        filtered = [item for item in existing_bullets if not item.startswith(project_prefix)]
+        merged = [handoff_bullet, *filtered][:_MAX_HANDOFF_PROJECTS]
+        return _fit_section_budget(
+            base_doc,
+            heading="Latest Verified Project Deliveries",
+            entries=merged,
+            max_chars=vault.context_store.handoff_max_chars,
+        )
+
+    handoff_updated, _ = vault.update_handoff_atomic(_transform_handoff)
+
+    created_lessons, skipped_lessons = capture_argus_red_to_green_lessons(
+        vault,
+        pass_receipt=receipt,
+        prior_receipts=prior_receipts,
+        index=None,
+        date_str=today,
+        rebuild_index=False,
+    )
+
+    overrides_processed: list[str] = []
+    override_dream_id: str | None = None
+    overrides_mutated = False
+    if consume_pending_overrides and vault.overrides_path.is_file():
+        from olympus.memory.dream import distill_pending_overrides
+
+        try:
+            ovr_res = distill_pending_overrides(
+                vault,
+                index=None,
+                date_str=today,
+                rebuild_index=False,
+            )
+            overrides_processed = list(ovr_res.processed_override_ids)
+            override_dream_id = ovr_res.dream_id
+            overrides_mutated = bool(
+                ovr_res.processed_override_ids
+                or ovr_res.upserted_lesson_ids
+                or ovr_res.retired_lesson_ids
+                or ovr_res.updated_projects
+                or ovr_res.profile_updated
+            )
+        except Exception as exc:  # noqa: BLE001 - isolate override failure from delivery capture
+            logger.warning(
+                "Pending override distillation failed during post-delivery capture "
+                "(project=%s run=%s receipt=%s): %s",
+                slug,
+                receipt.run_id,
+                receipt.receipt_id,
+                exc,
+            )
+
+    index_rebuilt = False
+    if project_updated or created_lessons or overrides_mutated:
+        (index or NyxIndex(vault)).rebuild()
+        index_rebuilt = True
+
+    return PostDeliveryCaptureResult(
+        project_slug=slug,
+        run_id=receipt.run_id,
+        receipt_id=receipt.receipt_id,
+        verdict=str(receipt.verdict),
+        project_updated=project_updated,
+        summary_backfilled=summary_backfilled,
+        handoff_updated=handoff_updated,
+        deduplicated=deduplicated,
+        lesson_ids_created=created_lessons,
+        lesson_ids_skipped=skipped_lessons,
+        overrides_processed=overrides_processed,
+        override_dream_id=override_dream_id,
+        index_rebuilt=index_rebuilt,
+    )

@@ -892,11 +892,28 @@ export function filterHermesWorkersForDelegation(
     delegation?.delegation_id?.trim() ||
     escalation?.delegation_id?.trim() ||
     "";
-  const delegationStartMs =
+  let delegationStartMs =
     parseIsoTimestampMs(delegation?.created_at) ??
-    parseIsoTimestampMs(escalation?.updated_at) ??
     parseIsoTimestampMs(escalation?.created_at) ??
+    parseIsoTimestampMs(escalation?.updated_at) ??
     parseIsoTimestampMs(delegation?.updated_at);
+
+  if (delegationStartMs !== null) {
+    for (const worker of rawWorkers) {
+      const status = (worker.status ?? "").trim().toLowerCase();
+      if (status !== "running") continue;
+      const workerDelegationId = (worker.delegation_id ?? "").trim();
+      if (workerDelegationId && delegationId && workerDelegationId !== delegationId) {
+        continue;
+      }
+      const workerStartMs =
+        parseIsoTimestampMs(worker.started_at) ??
+        parseIsoTimestampMs(worker.updated_at);
+      if (workerStartMs !== null && workerStartMs < delegationStartMs) {
+        delegationStartMs = workerStartMs;
+      }
+    }
+  }
 
   const scoped: HermesWorkerView[] = [];
   for (const worker of rawWorkers) {

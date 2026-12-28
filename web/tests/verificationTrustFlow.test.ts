@@ -1200,3 +1200,109 @@ test("resolveHandoffExecutionViewModel distinguishes spec handoff vs direct disp
   assert.equal(specVm.headline, "已冻结验货单，Hermes 正在编排实现");
   assert.match(specVm.subcopy, /已确认验货单并交棒给 Hermes 开始实现/);
 });
+
+test("filterHermesWorkersForDelegation keeps same-wave legacy siblings of an active worker without pulling in older rounds", () => {
+  const delegation: ZeusDelegationView = {
+    delegation_id: "del-rework-2",
+    zeus_thread_id: "th-1",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Deliver BlackNote v2",
+    status: "running",
+    dispatched_run_ids: ["orch-shared-rework"],
+    created_at: "2026-12-27T17:02:00Z",
+    updated_at: "2026-12-27T17:02:00Z",
+  };
+
+  const rawWorkers = [
+    {
+      worker_id: "wrk-wave-run",
+      thread_id: "hermes-1",
+      title: "Current wave active builder",
+      role: "builder",
+      status: "running",
+      started_at: "2026-12-27T17:00:00Z",
+      updated_at: "2026-12-27T17:02:00Z",
+    },
+    {
+      worker_id: "wrk-wave-cancelled",
+      thread_id: "hermes-1",
+      title: "Current wave cancelled sibling",
+      role: "builder",
+      status: "cancelled",
+      started_at: "2026-12-27T17:00:00Z",
+      updated_at: "2026-12-27T17:00:30Z",
+    },
+    {
+      worker_id: "wrk-wave-done",
+      thread_id: "hermes-1",
+      title: "Current wave completed sibling",
+      role: "backend",
+      status: "completed",
+      started_at: "2026-12-27T17:00:01Z",
+      updated_at: "2026-12-27T17:01:00Z",
+    },
+    {
+      worker_id: "wrk-older-7h",
+      thread_id: "hermes-1",
+      title: "Seven-hour-old historical worker",
+      role: "builder",
+      status: "completed",
+      started_at: "2026-12-27T10:00:00Z",
+      updated_at: "2026-12-27T10:05:00Z",
+    },
+  ] as unknown as RunProjection["hermes_workers"];
+
+  const result = filterHermesWorkersForDelegation(rawWorkers, delegation);
+  assert.equal(result.hiddenHistoricalCount, 1);
+  assert.deepEqual(
+    result.workers.map((w) => w.worker_id),
+    ["wrk-wave-run", "wrk-wave-cancelled", "wrk-wave-done"],
+  );
+});
+
+test("filterHermesWorkersForDelegation uses escalation.created_at before updated_at when delegation is absent", () => {
+  const escalation: EscalationView = {
+    escalation_id: "esc-standalone-1",
+    delegation_id: "del-standalone-1",
+    zeus_thread_id: "th-1",
+    run_id: "orch-1",
+    project_slug: "blacknote-v2",
+    scope: "user_inbox",
+    category: "approval",
+    pause_kind: "four_agent_spec_ruling",
+    status: "applied",
+    question_summary: "Approve spec",
+    ruling_payload: { post_approve_action: "handoff_hermes" },
+    created_at: "2026-12-27T18:00:00Z",
+    updated_at: "2026-12-27T18:02:00Z",
+  };
+
+  const rawWorkers = [
+    {
+      worker_id: "wrk-during-ruling",
+      thread_id: "hermes-1",
+      title: "Ran during synchronous resume",
+      role: "builder",
+      status: "completed",
+      started_at: "2026-12-27T18:00:10Z",
+      updated_at: "2026-12-27T18:01:00Z",
+    },
+    {
+      worker_id: "wrk-before-ruling",
+      thread_id: "hermes-1",
+      title: "Ran hours earlier",
+      role: "builder",
+      status: "completed",
+      started_at: "2026-12-27T11:00:00Z",
+      updated_at: "2026-12-27T11:05:00Z",
+    },
+  ] as unknown as RunProjection["hermes_workers"];
+
+  const result = filterHermesWorkersForDelegation(rawWorkers, null, escalation);
+  assert.equal(result.hiddenHistoricalCount, 1);
+  assert.deepEqual(
+    result.workers.map((w) => w.worker_id),
+    ["wrk-during-ruling"],
+  );
+});

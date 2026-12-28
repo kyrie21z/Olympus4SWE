@@ -4331,7 +4331,8 @@ class ZeusService:
                 "summary": f"Escalation {packet.escalation_id} has no bound project (fenced).",
             }
         project = self.store.get_project(packet.project_id)
-        resume_res = self.escalation_resume_bridge(project, packet, ruling)
+        with active_delegation_scope(packet.delegation_id):
+            resume_res = self.escalation_resume_bridge(project, packet, ruling)
         if resume_res.outcome == "fenced":
             fenced = self.store.mark_escalation_applied(
                 packet.escalation_id,

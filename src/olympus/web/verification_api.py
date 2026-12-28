@@ -398,14 +398,14 @@ def _count_item_evidence(
     matched: set[str] = set()
     if direct_artifact is not None:
         matched.add(direct_artifact.relpath)
-    normalized_token = re.sub(r"[^a-z0-9]+", "", item_id.lower())
     raw_lower = item_id.lower().strip()
-    if len(normalized_token) >= 3:
-        raw_pattern = rf"(?<![a-z0-9]){re.escape(raw_lower)}(?![a-z0-9])" if raw_lower else ""
+    tokens = [part for part in re.split(r"[^a-z0-9]+", raw_lower) if part]
+    if len("".join(tokens)) >= 3 and tokens:
+        joined = r"[^a-z0-9]*".join(re.escape(p) for p in tokens)
+        sep_pattern = rf"(?<![a-z0-9]){joined}(?![a-z0-9])"
         for art in all_artifacts:
-            name_norm = re.sub(r"[^a-z0-9]+", "", art.filename.lower())
-            if normalized_token in name_norm or (
-                raw_pattern and re.search(raw_pattern, art.relpath.lower())
+            if re.search(sep_pattern, art.filename.lower()) or re.search(
+                sep_pattern, art.relpath.lower()
             ):
                 matched.add(art.relpath)
     return len(matched)

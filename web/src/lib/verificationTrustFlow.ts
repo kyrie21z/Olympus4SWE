@@ -250,20 +250,21 @@ export function computeUnifiedActiveCount(args: {
 }): number {
   const { snapshot, chaptersById, projectionsByRunId } = args;
   const serverRunning = Math.max(0, snapshot?.running_delegation_count ?? 0);
-  const projectActiveTotal = (snapshot?.projects ?? []).reduce(
-    (sum, p) => sum + Math.max(0, p.active_delegation_count ?? 0, p.active_run_count ?? 0),
-    0,
-  );
 
   let liveActiveDelegations = 0;
-  let observed = 0;
+  let settledTotal = 0;
+  const settledBySlug = new Map<string, number>();
   const seen = new Set<string>();
+
   for (const detail of Object.values(chaptersById ?? {})) {
     for (const del of detail.delegations ?? []) {
       if (seen.has(del.delegation_id)) continue;
       seen.add(del.delegation_id);
-      observed += 1;
-      if (!ACTIVE_DELEGATION_STATUSES.has(del.status) && del.status !== "awaiting_human" && del.status !== "paused") {
+      if (
+        !ACTIVE_DELEGATION_STATUSES.has(del.status) &&
+        del.status !== "awaiting_human" &&
+        del.status !== "paused"
+      ) {
         continue;
       }
       const projs = (del.dispatched_run_ids ?? [])
@@ -271,15 +272,33 @@ export function computeUnifiedActiveCount(args: {
         .filter((p): p is RunProjection => Boolean(p));
       const allTerminal =
         projs.length > 0 &&
-        projs.every((p) => TERMINAL_RUN_STATUSES.has(resolveEffectiveRunStatus(p)) && !isProjectionActivelyExecuting(p));
-      if (!allTerminal) liveActiveDelegations += 1;
+        projs.every(
+          (p) =>
+            TERMINAL_RUN_STATUSES.has(resolveEffectiveRunStatus(p)) &&
+            !isProjectionActivelyExecuting(p),
+        );
+      if (allTerminal) {
+        settledTotal += 1;
+        if (del.project_slug) {
+          settledBySlug.set(
+            del.project_slug,
+            (settledBySlug.get(del.project_slug) ?? 0) + 1,
+          );
+        }
+      } else {
+        liveActiveDelegations += 1;
+      }
     }
   }
-  const delBase =
-    observed > 0 && serverRunning > liveActiveDelegations
-      ? Math.max(liveActiveDelegations, projectActiveTotal)
-      : Math.max(serverRunning, liveActiveDelegations);
-  return Math.max(delBase, projectActiveTotal);
+
+  const reconciledServerRunning = Math.max(0, serverRunning - settledTotal);
+  const projectActiveTotal = (snapshot?.projects ?? []).reduce((sum, p) => {
+    const settledForProj = settledBySlug.get(p.slug) ?? 0;
+    const reconciledDel = Math.max(0, (p.active_delegation_count ?? 0) - settledForProj);
+    return sum + Math.max(0, reconciledDel, p.active_run_count ?? 0);
+  }, 0);
+
+  return Math.max(reconciledServerRunning, liveActiveDelegations, projectActiveTotal);
 }
 
 // ── 2. Receipt Verdict, Criteria, Metrics & Artifacts ─────────────────
@@ -844,7 +863,13 @@ export function matchLatestReceiptForRunIds(
     const byDel = receipts.find((r) => (r.delegation_id ?? "").trim() === cleanDelId);
     if (byDel) return byDel;
   }
-  return receipts.find((r) => idSet.has(r.run_id)) ?? null;
+  return (
+    receipts.find((r) => {
+      if (!idSet.has(r.run_id)) return false;
+      const rDelId = (r.delegation_id ?? "").trim();
+      return !cleanDelId || !rDelId || rDelId === cleanDelId;
+    }) ?? null
+  );
 }
 
 export function pickUnattachedProjectReceipts(

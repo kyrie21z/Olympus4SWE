@@ -1445,3 +1445,71 @@ test("resolveEffectiveRunStatus and computeUnifiedActiveCount keep three surface
   assert.equal(settledAdvisoryVm.phase, "completed");
   assert.equal(settledAdvisoryVm.activeStepIndex, 2);
 });
+
+test("computeUnifiedActiveCount reconciles settled project delegations without dropping unseen scratch runs", () => {
+  const completedProj = {
+    run_id: "run-settled-1",
+    status: "completed",
+    stage_pipeline: [],
+    hermes_workers: [],
+  } as unknown as RunProjection;
+
+  // Carbon R1 P1-1a: settled project delegation deducts from both serverRunning and project.active_delegation_count
+  const settledCount = computeUnifiedActiveCount({
+    snapshot: {
+      running_delegation_count: 1,
+      projects: [{ slug: "demo-app", active_delegation_count: 1, active_run_count: 0 }],
+    } as unknown as Parameters<typeof computeUnifiedActiveCount>[0]["snapshot"],
+    chaptersById: {
+      "th-1": {
+        delegations: [
+          {
+            delegation_id: "del-settled-1",
+            project_slug: "demo-app",
+            status: "running",
+            dispatched_run_ids: ["run-settled-1"],
+          },
+        ],
+      } as unknown as NonNullable<Parameters<typeof computeUnifiedActiveCount>[0]["chaptersById"]>[string],
+    },
+    projectionsByRunId: { "run-settled-1": completedProj },
+  });
+  assert.equal(settledCount, 0);
+
+  // Carbon R1 P1-1b: historical completed delegation in loaded chapter must NOT zero out unseen scratch delegation
+  const unseenScratchCount = computeUnifiedActiveCount({
+    snapshot: {
+      running_delegation_count: 1,
+      projects: [{ slug: "demo-app", active_delegation_count: 0, active_run_count: 0 }],
+    } as unknown as Parameters<typeof computeUnifiedActiveCount>[0]["snapshot"],
+    chaptersById: {
+      "th-hist": {
+        delegations: [
+          {
+            delegation_id: "del-old-done",
+            project_slug: "demo-app",
+            status: "completed",
+            dispatched_run_ids: ["run-settled-1"],
+          },
+        ],
+      } as unknown as NonNullable<Parameters<typeof computeUnifiedActiveCount>[0]["chaptersById"]>[string],
+    },
+  });
+  assert.equal(unseenScratchCount, 1);
+});
+
+test("matchLatestReceiptForRunIds refuses receipt tagged with a different delegation_id on shared orch-* run", () => {
+  const del2Receipt = makeReceipt({
+    receipt_id: "rcpt-del-2",
+    run_id: "orch-shared-1",
+    delegation_id: "del-2",
+  });
+  assert.equal(
+    matchLatestReceiptForRunIds([del2Receipt], ["orch-shared-1"], "del-1"),
+    null,
+  );
+  assert.equal(
+    matchLatestReceiptForRunIds([del2Receipt], ["orch-shared-1"], "del-2")?.receipt_id,
+    "rcpt-del-2",
+  );
+});

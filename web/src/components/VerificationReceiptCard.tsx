@@ -369,7 +369,7 @@ export function VerificationReceiptCard({
                       {statusText}
                     </span>
                     {(item.evidence_count ?? 0) > 0 && (
-                      <span className="shrink-0 rounded-full border border-border/70 bg-card/80 px-1.5 py-0.2 font-mono text-3xs tabular-nums text-muted-foreground">
+                      <span className="shrink-0 rounded-full border border-border/70 bg-card/80 px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground">
                         {t("{n} 证", { n: item.evidence_count ?? 0 })}
                       </span>
                     )}

@@ -432,6 +432,29 @@ def test_verification_receipts_aggregation_criterion_summary_and_deduplication(
     assert dedup.json()["total"] == 1
     assert [r["receipt_id"] for r in dedup.json()["receipts"]] == ["rcpt-a-r2"]
 
+    # Boundary-aware evidence counting: AC-1 must NOT match ac-10.png
+    from olympus.web.verification_api import VerificationArtifactItem, _count_item_evidence
+
+    ac10_art = VerificationArtifactItem(
+        relpath="artifacts/run-x/ac-10.png",
+        filename="ac-10.png",
+        url="/api/projects/notes-app/verification-artifacts/artifacts/run-x/ac-10.png",
+        media_type="image/png",
+        size_bytes=100,
+        is_image=True,
+    )
+    ac1_art = VerificationArtifactItem(
+        relpath="artifacts/run-x/ac-1.png",
+        filename="ac-1.png",
+        url="/api/projects/notes-app/verification-artifacts/artifacts/run-x/ac-1.png",
+        media_type="image/png",
+        size_bytes=100,
+        is_image=True,
+    )
+    assert _count_item_evidence("AC-1", None, [ac10_art]) == 0
+    assert _count_item_evidence("AC-1", None, [ac1_art, ac10_art]) == 1
+    assert _count_item_evidence("AC-10", None, [ac1_art, ac10_art]) == 1
+
 
 def test_verification_artifacts_security_gates_traversal_symlink_allowlist_and_size(
     tmp_path: Path,

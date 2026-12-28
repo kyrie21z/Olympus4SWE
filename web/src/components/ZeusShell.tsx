@@ -4291,6 +4291,7 @@ export function ZeusShell({
                           const delLatestReceipt = matchLatestReceiptForRunIds(
                             delProjectReceipts,
                             delResolvedRunIds,
+                            del.delegation_id,
                           );
                           const matchedReceipt =
                             receiptOwnership.receiptByDelegationId.get(del.delegation_id) ??
@@ -4480,7 +4481,7 @@ export function ZeusShell({
                               <ZeusHandoffExecutionCard
                                 delegation={del}
                                 projection={primaryProjection}
-                                latestReceipt={matchedReceipt}
+                                latestReceipt={delLatestReceipt}
                                 resolvedRunIds={delResolvedRunIds}
                                 onOpenRun={handleNavigateRun}
                                 onOpenRuns={(slug) =>
@@ -4630,6 +4631,7 @@ export function ZeusShell({
                         const escLatestReceipt = matchLatestReceiptForRunIds(
                           escProjectReceipts,
                           escRunIds,
+                          linkedDelegation?.delegation_id ?? item.data.delegation_id,
                         );
                         const escOwnedReceipt =
                           receiptOwnership.receiptByEscalationId.get(

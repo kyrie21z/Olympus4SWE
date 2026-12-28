@@ -512,7 +512,11 @@ class WorkerOrchestrator:
                 snap = self.store.get_run(run_id)
             except NotFoundError:
                 return
-            if snap["status"] not in (RunStatus.CREATED, RunStatus.PAUSED):
+            if snap["status"] not in (
+                RunStatus.CREATED,
+                RunStatus.PAUSED,
+                RunStatus.AWAITING_HUMAN,
+            ):
                 return
             try:
                 self.store.set_run_status(

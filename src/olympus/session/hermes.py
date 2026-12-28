@@ -2957,7 +2957,7 @@ class HermesService:
             run_id,
             RunStatus.PAUSED,
             reason=reason or "provider_error",
-            allowed_from=(RunStatus.CREATED, RunStatus.RUNNING),
+            allowed_from=(RunStatus.CREATED, RunStatus.RUNNING, RunStatus.AWAITING_HUMAN),
         )
 
     def build_workflow_catalog(self) -> list[dict[str, Any]]:
@@ -4274,6 +4274,14 @@ class HermesService:
                     case_id=proposal.case_id,
                     manifest_hash=updated_manifest.content_hash,
                 )
+        if not is_bounce:
+            for rid in backing_run_ids:
+                self._mark_orchestrator_run_status(
+                    rid,
+                    RunStatus.RUNNING,
+                    reason="resumed_by_escalation_ruling",
+                    allowed_from=(RunStatus.AWAITING_HUMAN, RunStatus.PAUSED),
+                )
         if is_bounce:
             ruling_prompt = (
                 f"[Zeus Repo Check Request] {clean_ruling}\n"
@@ -5278,6 +5286,8 @@ def extract_hermes_escalation_draft(
     reply_text = turn.assistant_message.content.strip()
 
     for run in turn.dispatched_runs:
+        if run.workflow_name == "hermes_orchestrator":
+            continue
         snapshot = extract_run_pause_snapshot(store, run.run_id)
         if snapshot is not None:
             snapshot["hermes_thread_id"] = turn.thread.thread_id

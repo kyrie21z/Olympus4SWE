@@ -1826,13 +1826,18 @@ class _AriadneFastAPI(FastAPI):
         return schema
 
 
-def create_fastapi_app(app: AriadneApp) -> FastAPI:
+def create_fastapi_app(
+    app: AriadneApp,
+    *,
+    reconcile_on_startup: bool = False,
+) -> FastAPI:
     """Create the ASGI application serving the Ariadne console over one service layer."""
     service = app
 
     @contextlib.asynccontextmanager
     async def _lifespan(_api: FastAPI) -> AsyncIterator[None]:
-        service.supervisor.reconcile_startup_state()
+        if reconcile_on_startup:
+            service.supervisor.reconcile_startup_state()
         service.zeus_bridge.start_idle_sweeper()
         try:
             yield
@@ -3001,7 +3006,12 @@ def serve_ariadne(
         olympus_home=resolve_olympus_home(olympus_home),
     )
     app.supervisor.recover_orphaned_runs()
-    uvicorn.run(create_fastapi_app(app), host=host, port=port)
+    app.supervisor.reconcile_startup_state()
+    uvicorn.run(
+        create_fastapi_app(app, reconcile_on_startup=True),
+        host=host,
+        port=port,
+    )
 
 
 __all__ = [

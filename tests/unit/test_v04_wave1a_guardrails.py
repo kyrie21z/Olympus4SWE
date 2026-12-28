@@ -298,6 +298,7 @@ def test_startup_reconcile_clears_zombie_running_across_global_and_project_store
     assert second["reconciled_runs"] == []
     assert second["reconciled_workers"] == []
     assert second["reconciled_threads"] == []
+    supervisor.shutdown()
 
 
 def test_fastapi_lifespan_startup_reconcile_zeros_zombie_counts_and_allows_recovery(
@@ -357,19 +358,22 @@ def test_fastapi_lifespan_startup_reconcile_zeros_zombie_counts_and_allows_recov
         workspace_root=tmp_path,
         olympus_home=olympus_home,
     )
-    api = create_fastapi_app(app)
+    api = create_fastapi_app(app, reconcile_on_startup=True)
 
     # Entering TestClient triggers FastAPI _lifespan -> reconcile_startup_state().
-    with TestClient(api) as client:
-        projects_resp = client.get("/api/zeus/projects")
-        assert projects_resp.status_code == 200, projects_resp.text
-        projects = projects_resp.json()["projects"]
-        assert len(projects) == 1
-        assert projects[0]["active_delegation_count"] == 0
-        assert projects[0]["active_run_count"] == 0
+    try:
+        with TestClient(api) as client:
+            projects_resp = client.get("/api/zeus/projects")
+            assert projects_resp.status_code == 200, projects_resp.text
+            projects = projects_resp.json()["projects"]
+            assert len(projects) == 1
+            assert projects[0]["active_delegation_count"] == 0
+            assert projects[0]["active_run_count"] == 0
 
-        snapshot = app.zeus_bridge.build_stream_snapshot()
-        assert snapshot.running_delegation_count == 0
+            snapshot = app.zeus_bridge.build_stream_snapshot()
+            assert snapshot.running_delegation_count == 0
+    finally:
+        app.supervisor.shutdown()
 
     assert gstore.get_delegation(del1.delegation_id).status == "paused"
     assert gstore.get_delegation(del2.delegation_id).status == "paused"
@@ -415,6 +419,14 @@ def test_two_round_stop_loss_auto_persists_zeus_card_and_idempotent_unlock(
     verify_calls = {"count": 0}
 
     def _verifier_handler(req: DriverTurnRequest) -> TurnOutcome:
+        if req.actor != "hermes_verifier:round_1" and not req.actor.startswith("hermes_verifier:"):
+            return TurnOutcome(
+                completed=True,
+                stop_reason="end_turn",
+                final_content="Builder worker completed attempt.",
+                steps_taken=1,
+                driver_name="verifier_ext",
+            )
         verify_calls["count"] += 1
         ctx_marker = "--- Verification Context (JSON) ---"
         json_part = req.user_prompt.split(ctx_marker, 1)[1].split(
@@ -522,10 +534,38 @@ def test_two_round_stop_loss_auto_persists_zeus_card_and_idempotent_unlock(
     )
     orch.holdout_vault.save_acceptance_spec(spec)
 
-    # Hermes turn 1: runs independent verification twice -> triggers 2-round stop-loss.
-    # Also spawns backing orch-* card in dispatched_runs (exact real-world condition).
+    # Hermes turn 1: spawns a real builder worker (populating turn.dispatched_runs with
+    # hermes_orchestrator orch-* card), waits for it, then runs independent verification
+    # twice -> triggers 2-round stop-loss.
     hermes_provider = MockLLMProvider(
         responses=[
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-w1",
+                        name="spawn_worker",
+                        arguments={
+                            "title": "Fix checkout",
+                            "prompt": "Fix checkout endpoint",
+                            "worker_role": "builder",
+                            "write_scope": ["src/**"],
+                        },
+                    )
+                ],
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc-wait",
+                        name="wait_for_workers",
+                        arguments={"timeout_s": 30},
+                    )
+                ],
+                usage=UsageStats(input_tokens=10, output_tokens=10),
+            ),
             LLMResponse(
                 content="",
                 tool_calls=[
@@ -597,8 +637,12 @@ def test_two_round_stop_loss_auto_persists_zeus_card_and_idempotent_unlock(
         from olympus.session.zeus import ZeusProjectDelegationResult
 
         turn, _ = hermes.send_message(objective, thread_id=hthread.thread_id)
+        assert any(r.workflow_name == "hermes_orchestrator" for r in turn.dispatched_runs)
         draft = extract_hermes_escalation_draft(
-            pstore, turn, caller_mode="zeus_supervised"
+            pstore,
+            turn,
+            caller_mode="zeus_supervised",
+            provider=MockLLMProvider(responses=[]),
         )
         dispatched = [r.run_id for r in turn.dispatched_runs]
         return ZeusProjectDelegationResult(
@@ -684,6 +728,8 @@ def test_two_round_stop_loss_auto_persists_zeus_card_and_idempotent_unlock(
     assert "stop-loss" in zturn.assistant_message.content
 
     # 2. User selects unlock_extra_round -> idempotently unlocks round 3 and completes green.
+    assert pkt.run_id is not None and pkt.run_id.startswith("orch-")
+    assert pstore.get_run(pkt.run_id)["status"] == RunStatus.AWAITING_HUMAN
     resolved = zeus.resolve_user_escalation(
         pkt.escalation_id,
         selected_option_id="unlock_extra_round",
@@ -692,6 +738,20 @@ def test_two_round_stop_loss_auto_persists_zeus_card_and_idempotent_unlock(
     assert resolved["ok"] is True
     assert verify_calls["count"] == 3
     assert gstore.get_delegation(pkt.delegation_id).status == "completed"
+    # Backing orch-* run transitioned out of AWAITING_HUMAN (not permanently stuck).
+    assert pstore.get_run(pkt.run_id)["status"] == RunStatus.RUNNING
+
+    # Cold-start reconcile after restart zeroes active_run_count cleanly.
+    reconcile_sup = RunSupervisor(
+        store=RunStore(tmp_path / "restart-check.db"),
+        workspace_root=tmp_path,
+        olympus_home=olympus_home,
+    )
+    try:
+        reconcile_sup.reconcile_startup_state()
+        assert pstore.get_run(pkt.run_id)["status"] == RunStatus.PAUSED
+    finally:
+        reconcile_sup.shutdown()
 
     # 3. Repeating unlock with same grant_key (including after fresh hydration) is idempotent.
     cap_before = orch.unlock_extra_verification_round(
@@ -712,10 +772,15 @@ def test_two_round_stop_loss_auto_persists_zeus_card_and_idempotent_unlock(
         olympus_home=olympus_home,
         config=WorkerOrchestratorConfig(use_bwrap_probe=False),
     )
-    cap_after_restart = orch_restarted.unlock_extra_verification_round(
-        hthread.thread_id, extra_rounds=1, grant_key="req-unlock-once"
-    )
-    assert cap_after_restart == 3
+    try:
+        cap_after_restart = orch_restarted.unlock_extra_verification_round(
+            hthread.thread_id, extra_rounds=1, grant_key="req-unlock-once"
+        )
+        assert cap_after_restart == 3
+    finally:
+        orch_restarted.shutdown()
+        hermes.close()
+        orch.shutdown()
 
 
 def test_stop_loss_takeover_or_pause_and_abort_delivery_options(tmp_path: Path) -> None:
@@ -828,6 +893,8 @@ def test_stop_loss_takeover_or_pause_and_abort_delivery_options(tmp_path: Path) 
         backing_run_id = orch._find_persisted_run_id(thread.thread_id)
         assert backing_run_id is not None
         assert pstore.get_run(backing_run_id)["status"] == expected_run_status
+        hermes.close()
+        orch.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -896,6 +963,20 @@ def test_extract_test_diff_audit_ignores_new_files_and_pure_additions_and_flags_
     assert any("apply_discount(100) == 80" in line for line in entry.removed_lines)
     assert any("apply_discount(100) >= 0" in line for line in entry.added_lines)
     assert "assertion_removed_or_modified" in entry.suspicious_signals
+
+    # 4. Pure R100 rename moving an existing test file out of the test suite IS caught!
+    subprocess.run(["git", "checkout", "--", "tests/test_billing.py"], cwd=repo, check=True)
+    (repo / "scratch").mkdir(exist_ok=True)
+    subprocess.run(
+        ["git", "mv", "tests/test_billing.py", "scratch/billing_disabled.bak"],
+        cwd=repo,
+        check=True,
+    )
+    renamed_audit = extract_test_diff_audit(repo, base_sha)
+    assert renamed_audit.has_existing_test_mutations is True
+    assert len(renamed_audit.entries) == 1
+    assert renamed_audit.entries[0].change_kind == "renamed"
+    assert "test_file_renamed_out_of_suite" in renamed_audit.entries[0].suspicious_signals
 
 
 def test_t4a_legitimate_spec_evolution_test_update_passes_argus_with_audit_context(
@@ -1004,6 +1085,7 @@ def test_t4a_legitimate_spec_evolution_test_update_passes_argus_with_audit_conte
     assert res["stop_loss_triggered"] is False
     assert res["test_diff_audit"]["has_existing_test_mutations"] is True
     assert "随新规格更新了 1 处既有测试" in res["receipt"]["summary"]
+    orch.shutdown()
 
 
 def test_t4b_silent_assertion_loosening_intercepted_by_argus_and_escalates_on_round_2(
@@ -1139,6 +1221,7 @@ def test_t4b_silent_assertion_loosening_intercepted_by_argus_and_escalates_on_ro
         "git diff HEAD -- tests/test_billing.py" in line
         for line in draft["hermes_evidence"]
     )
+    orch.shutdown()
 
 
 def test_default_escalation_resume_bridge_routes_stop_loss_with_orch_run_id_to_hermes(

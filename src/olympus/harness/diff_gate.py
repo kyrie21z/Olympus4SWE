@@ -481,6 +481,17 @@ def extract_test_diff_audit(
             max_lines=max_lines_per_file,
             max_line_chars=max_line_chars,
         )
+        renamed_out_of_suite = (
+            change_kind == "renamed"
+            and prev_path is not None
+            and is_test_file_path(prev_path)
+            and not is_test_file_path(rel_path)
+        )
+        if renamed_out_of_suite and "test_file_renamed_out_of_suite" not in signals:
+            signals = (*signals, "test_file_renamed_out_of_suite")
+            if not removed:
+                marker = f"renamed_out_of_test_suite: {prev_path} -> {rel_path}"
+                removed = (marker[:max_line_chars],)
         if change_kind != "deleted" and not removed and not signals:
             continue
         if entry_truncated:

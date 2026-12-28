@@ -474,23 +474,33 @@ class WorkerOrchestrator:
         return persisted[-1] if persisted else None
 
     def _ensure_backing_run(self, thread_id: str) -> str:
+        terminal_statuses = (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED)
         with self._lock:
+            has_active = any(w.thread_id == thread_id for w in self._active.values())
             existing = self._thread_runs.get(thread_id)
             if existing is not None:
-                return existing
+                if has_active:
+                    return existing
+                try:
+                    snap_existing = self.store.get_run(existing)
+                    if snap_existing.get("status") not in terminal_statuses:
+                        return existing
+                except NotFoundError:
+                    pass
+                self._thread_runs.pop(thread_id, None)
             persisted = self._find_persisted_run_id(thread_id)
             if persisted is not None:
                 # Never permanently brick future delegations by reusing an already-exhausted
-                # historical backing run once all prior workers have finished; within an active
-                # orchestrator instance ``self._thread_runs`` keeps monotonic enforcement intact.
+                # or terminal historical backing run once all prior workers have finished;
+                # within an active orchestrator instance ``self._thread_runs`` keeps monotonic
+                # enforcement intact.
                 rotate = False
-                has_active = any(w.thread_id == thread_id for w in self._active.values())
                 if not has_active:
                     try:
                         snap = self.store.get_run(persisted)
                         ledger = snap.get("budget_ledger")
                         policy = snap.get("budget_policy")
-                        if (
+                        if snap.get("status") in terminal_statuses or (
                             isinstance(ledger, BudgetLedger)
                             and isinstance(policy, BudgetPolicy)
                             and not ledger.can_reserve(policy)
@@ -533,7 +543,6 @@ class WorkerOrchestrator:
                 RunStatus.CREATED,
                 RunStatus.PAUSED,
                 RunStatus.AWAITING_HUMAN,
-                RunStatus.COMPLETED,
             ):
                 return
             try:

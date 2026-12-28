@@ -364,7 +364,13 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
   const logs = projection.dag.nodes.find(task => task.task_id === blocker?.task_id)?.artifacts?.check_logs;
   const hasLogs = Boolean(logs && Object.keys(logs).length);
   const canRetry = Boolean(gateBanner && Array.isArray(gateBanner.actions) && gateBanner.actions.includes("retry_workflow"));
+  const nodeStatuses = projection.workflow?.node_statuses ?? {};
+  const activeDebateNode = ["critic", "deliberate", "deliberate_design"].some((nid) => {
+    const st = String(nodeStatuses[nid] ?? "").trim().toLowerCase();
+    return st === "running" || st === "active";
+  });
   const activelyDeliberating =
+    activeDebateNode &&
     (projection.status === "aligning" || projection.status === "designing") &&
     !blocker &&
     !runFailed &&

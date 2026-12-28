@@ -284,6 +284,7 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "10px", flexShrink: 0 }}>
             <span id="run-recent-progress" className="run-progress-note" style={{ margin: 0 }}>
+              {t("最近确认 · {progress}", { progress: progressText(recent) })}{" "}
               <time id="run-progress-time" dateTime={stamp}>
                 {stamp ? new Date(stamp).toLocaleString(locale === "zh" ? "zh-CN" : "en-US") : ""}
               </time>

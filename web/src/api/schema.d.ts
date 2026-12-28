@@ -1907,6 +1907,48 @@ export interface components {
             /** Unresolved Blocking Ids */
             unresolved_blocking_ids?: string[];
         };
+        /** DeliberationTheaterProjection */
+        DeliberationTheaterProjection: {
+            captain_assignment?: components["schemas"]["TheaterCaptainAssignment"] | null;
+            /** Cross Critique Edges */
+            cross_critique_edges?: components["schemas"]["TheaterCritiqueEdge"][];
+            /** Executive Summary */
+            executive_summary?: string | null;
+            /** Is Completed */
+            is_completed: boolean;
+            /** Is Live */
+            is_live: boolean;
+            /**
+             * Pending Decision Count
+             * @default 0
+             */
+            pending_decision_count: number;
+            /**
+             * Phase
+             * @enum {string}
+             */
+            phase: "idle" | "assigning" | "investigating" | "cross_critiquing" | "synthesizing" | "completed" | "failed";
+            /**
+             * Resolved Conflict Count
+             * @default 0
+             */
+            resolved_conflict_count: number;
+            /** Round Index */
+            round_index: number;
+            /** Run Id */
+            run_id: string;
+            /** Seats */
+            seats?: components["schemas"]["TheaterAgentSeat"][];
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "events" | "artifact_backfill" | "merged";
+            /** Total Rounds */
+            total_rounds: number;
+            /** Utterances */
+            utterances?: components["schemas"]["TheaterUtterance"][];
+        };
         /** DeliberationView */
         DeliberationView: {
             stage1?: components["schemas"]["DeliberationStage1View"] | null;
@@ -4388,6 +4430,7 @@ export interface components {
             created_at: string;
             dag: components["schemas"]["DagView"];
             deliberation?: components["schemas"]["DeliberationView"] | null;
+            deliberation_theater?: components["schemas"]["DeliberationTheaterProjection"] | null;
             delivery_acceptance?: components["schemas"]["DeliveryAcceptance"] | null;
             design?: components["schemas"]["DesignSpec"] | null;
             /** Design Approved */
@@ -4887,6 +4930,142 @@ export interface components {
          * @enum {string}
          */
         TaskStatus: "waiting" | "ready" | "running" | "verifying" | "accepted" | "failed" | "blocked" | "cancelled" | "stale";
+        /** TheaterAgentMandate */
+        TheaterAgentMandate: {
+            /** Focus Questions */
+            focus_questions?: string[];
+            /** Label */
+            label: string;
+            /** Mission */
+            mission: string;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "captain" | "researcher" | "logician" | "contrarian";
+        };
+        /** TheaterAgentSeat */
+        TheaterAgentSeat: {
+            /** Completed At */
+            completed_at?: string | null;
+            /** Current Phase */
+            current_phase?: ("decompose" | "investigate" | "debate" | "synthesize") | null;
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /** Label */
+            label: string;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "captain" | "researcher" | "logician" | "contrarian";
+            /** Started At */
+            started_at?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "idle" | "thinking" | "ready" | "speaking" | "done" | "failed";
+            /**
+             * Utterance Count
+             * @default 0
+             */
+            utterance_count: number;
+        };
+        /** TheaterCaptainAssignment */
+        TheaterCaptainAssignment: {
+            /** Assigned At */
+            assigned_at?: string | null;
+            /** Key Tensions */
+            key_tensions?: string[];
+            /** Mandates */
+            mandates?: components["schemas"]["TheaterAgentMandate"][];
+            /** Problem Framing */
+            problem_framing: string;
+            /** Round Index */
+            round_index: number;
+        };
+        /** TheaterCritiqueEdge */
+        TheaterCritiqueEdge: {
+            /** Completed At */
+            completed_at?: string | null;
+            /** Edge Id */
+            edge_id: string;
+            /** Event Seq */
+            event_seq?: number | null;
+            /**
+             * From Agent
+             * @enum {string}
+             */
+            from_agent: "captain" | "researcher" | "logician" | "contrarian";
+            /** Resolution Summary */
+            resolution_summary?: string | null;
+            /**
+             * Resolved
+             * @default false
+             */
+            resolved: boolean;
+            /** Round Index */
+            round_index: number;
+            /**
+             * Severity
+             * @default medium
+             * @enum {string}
+             */
+            severity: "high" | "medium" | "low" | "info";
+            /** Stance */
+            stance?: string | null;
+            /** Suggested Resolution */
+            suggested_resolution?: string | null;
+            /** Summary */
+            summary: string;
+            /**
+             * To Agent
+             * @enum {string}
+             */
+            to_agent: "captain" | "researcher" | "logician" | "contrarian" | "all";
+            /** Topic */
+            topic: string;
+        };
+        /** TheaterUtterance */
+        TheaterUtterance: {
+            /** Agent Label */
+            agent_label: string;
+            /**
+             * Agent Role
+             * @enum {string}
+             */
+            agent_role: "captain" | "researcher" | "logician" | "contrarian";
+            /** Completed At */
+            completed_at?: string | null;
+            /** Critiques */
+            critiques?: components["schemas"]["TheaterCritiqueEdge"][];
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /** Event Seq */
+            event_seq?: number | null;
+            /** Key Points */
+            key_points?: string[];
+            /** Order Index */
+            order_index: number;
+            /**
+             * Phase
+             * @enum {string}
+             */
+            phase: "decompose" | "investigate" | "debate" | "synthesize";
+            /** Round Index */
+            round_index: number;
+            /** Speech Summary */
+            speech_summary: string;
+            /**
+             * Status
+             * @default completed
+             * @enum {string}
+             */
+            status: "completed" | "failed";
+            /** Utterance Id */
+            utterance_id: string;
+        };
         /** ToolCallItem */
         ToolCallItem: {
             /** Duration Ms */

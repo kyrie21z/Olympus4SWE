@@ -272,7 +272,11 @@ export function useZeusTrustFlow({
               JSON.stringify(prevProj.stage_pipeline ?? []) !==
                 JSON.stringify(proj.stage_pipeline ?? []) ||
               JSON.stringify(prevProj.delivery_acceptance ?? null) !==
-                JSON.stringify(proj.delivery_acceptance ?? null)
+                JSON.stringify(proj.delivery_acceptance ?? null) ||
+              JSON.stringify(prevProj.deliberation_theater ?? null) !==
+                JSON.stringify(proj.deliberation_theater ?? null) ||
+              JSON.stringify(prevProj.dynamic_execution_graph ?? null) !==
+                JSON.stringify(proj.dynamic_execution_graph ?? null)
             ) {
               next[runId] = proj;
               changed = true;
@@ -297,8 +301,16 @@ export function useZeusTrustFlow({
     visibleDelegations,
   ]);
 
+  const hasLiveTheaterOrRun = useMemo(
+    () =>
+      Object.values(projectionsByRunId).some(
+        (proj) => Boolean(proj.deliberation_theater?.is_live) || proj.status === "running",
+      ),
+    [projectionsByRunId],
+  );
+
   useEffect(() => {
-    if (!enabled || !hasActivelyRunningDelegation) return;
+    if (!enabled || (!hasActivelyRunningDelegation && !hasLiveTheaterOrRun)) return;
     if (
       projectSlugs.length === 0 &&
       candidateRunIds.length === 0 &&
@@ -314,6 +326,7 @@ export function useZeusTrustFlow({
     candidateRunIds.length,
     enabled,
     hasActivelyRunningDelegation,
+    hasLiveTheaterOrRun,
     projectSlugs.length,
     visibleDelegations.length,
   ]);

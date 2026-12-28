@@ -45,6 +45,7 @@ from olympus.harness.catalog import (
     ModelSlotConfig,
     RoleModelDefaults,
 )
+from olympus.web.deliberation_theater import DeliberationTheaterProjection
 from olympus.web.zeus_schemas import (
     CreateZeusThreadRequest,
     EscalationListResponse,
@@ -1285,6 +1286,7 @@ class RunProjection(StrictModel):
     unresolved_blockers: list[UnresolvedBlockerInfo] = Field(default_factory=list)
     clarification_notes: list[ClarificationNoteView] = Field(default_factory=list)
     deliberation: DeliberationView | None = None
+    deliberation_theater: DeliberationTheaterProjection | None = None
     spec: GoalSpec | None = None
     design: DesignSpec | None = None
     plan: TaskPlan | None = None

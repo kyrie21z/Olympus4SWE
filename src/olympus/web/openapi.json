@@ -2728,6 +2728,116 @@
         "title": "DeliberationStage2View",
         "type": "object"
       },
+      "DeliberationTheaterProjection": {
+        "additionalProperties": false,
+        "properties": {
+          "captain_assignment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TheaterCaptainAssignment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cross_critique_edges": {
+            "items": {
+              "$ref": "#/components/schemas/TheaterCritiqueEdge"
+            },
+            "title": "Cross Critique Edges",
+            "type": "array"
+          },
+          "executive_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Executive Summary"
+          },
+          "is_completed": {
+            "title": "Is Completed",
+            "type": "boolean"
+          },
+          "is_live": {
+            "title": "Is Live",
+            "type": "boolean"
+          },
+          "pending_decision_count": {
+            "default": 0,
+            "title": "Pending Decision Count",
+            "type": "integer"
+          },
+          "phase": {
+            "enum": [
+              "idle",
+              "assigning",
+              "investigating",
+              "cross_critiquing",
+              "synthesizing",
+              "completed",
+              "failed"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "resolved_conflict_count": {
+            "default": 0,
+            "title": "Resolved Conflict Count",
+            "type": "integer"
+          },
+          "round_index": {
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "seats": {
+            "items": {
+              "$ref": "#/components/schemas/TheaterAgentSeat"
+            },
+            "title": "Seats",
+            "type": "array"
+          },
+          "source": {
+            "enum": [
+              "events",
+              "artifact_backfill",
+              "merged"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "total_rounds": {
+            "title": "Total Rounds",
+            "type": "integer"
+          },
+          "utterances": {
+            "items": {
+              "$ref": "#/components/schemas/TheaterUtterance"
+            },
+            "title": "Utterances",
+            "type": "array"
+          }
+        },
+        "required": [
+          "run_id",
+          "round_index",
+          "total_rounds",
+          "phase",
+          "is_live",
+          "is_completed",
+          "source"
+        ],
+        "title": "DeliberationTheaterProjection",
+        "type": "object"
+      },
       "DeliberationView": {
         "additionalProperties": false,
         "properties": {
@@ -9003,6 +9113,16 @@
               }
             ]
           },
+          "deliberation_theater": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliberationTheaterProjection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery_acceptance": {
             "anyOf": [
               {
@@ -10460,6 +10580,415 @@
         ],
         "title": "TaskStatus",
         "type": "string"
+      },
+      "TheaterAgentMandate": {
+        "additionalProperties": false,
+        "properties": {
+          "focus_questions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Focus Questions",
+            "type": "array"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "mission": {
+            "title": "Mission",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "captain",
+              "researcher",
+              "logician",
+              "contrarian"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "label",
+          "mission"
+        ],
+        "title": "TheaterAgentMandate",
+        "type": "object"
+      },
+      "TheaterAgentSeat": {
+        "additionalProperties": false,
+        "properties": {
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "current_phase": {
+            "anyOf": [
+              {
+                "enum": [
+                  "decompose",
+                  "investigate",
+                  "debate",
+                  "synthesize"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Phase"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "captain",
+              "researcher",
+              "logician",
+              "contrarian"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "enum": [
+              "idle",
+              "thinking",
+              "ready",
+              "speaking",
+              "done",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "utterance_count": {
+            "default": 0,
+            "title": "Utterance Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "role",
+          "label",
+          "status"
+        ],
+        "title": "TheaterAgentSeat",
+        "type": "object"
+      },
+      "TheaterCaptainAssignment": {
+        "additionalProperties": false,
+        "properties": {
+          "assigned_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assigned At"
+          },
+          "key_tensions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Key Tensions",
+            "type": "array"
+          },
+          "mandates": {
+            "items": {
+              "$ref": "#/components/schemas/TheaterAgentMandate"
+            },
+            "title": "Mandates",
+            "type": "array"
+          },
+          "problem_framing": {
+            "title": "Problem Framing",
+            "type": "string"
+          },
+          "round_index": {
+            "title": "Round Index",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "round_index",
+          "problem_framing"
+        ],
+        "title": "TheaterCaptainAssignment",
+        "type": "object"
+      },
+      "TheaterCritiqueEdge": {
+        "additionalProperties": false,
+        "properties": {
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "edge_id": {
+            "title": "Edge Id",
+            "type": "string"
+          },
+          "event_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Seq"
+          },
+          "from_agent": {
+            "enum": [
+              "captain",
+              "researcher",
+              "logician",
+              "contrarian"
+            ],
+            "title": "From Agent",
+            "type": "string"
+          },
+          "resolution_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Summary"
+          },
+          "resolved": {
+            "default": false,
+            "title": "Resolved",
+            "type": "boolean"
+          },
+          "round_index": {
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "severity": {
+            "default": "medium",
+            "enum": [
+              "high",
+              "medium",
+              "low",
+              "info"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "stance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stance"
+          },
+          "suggested_resolution": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggested Resolution"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "to_agent": {
+            "enum": [
+              "captain",
+              "researcher",
+              "logician",
+              "contrarian",
+              "all"
+            ],
+            "title": "To Agent",
+            "type": "string"
+          },
+          "topic": {
+            "title": "Topic",
+            "type": "string"
+          }
+        },
+        "required": [
+          "edge_id",
+          "round_index",
+          "from_agent",
+          "to_agent",
+          "topic",
+          "summary"
+        ],
+        "title": "TheaterCritiqueEdge",
+        "type": "object"
+      },
+      "TheaterUtterance": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_label": {
+            "title": "Agent Label",
+            "type": "string"
+          },
+          "agent_role": {
+            "enum": [
+              "captain",
+              "researcher",
+              "logician",
+              "contrarian"
+            ],
+            "title": "Agent Role",
+            "type": "string"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "critiques": {
+            "items": {
+              "$ref": "#/components/schemas/TheaterCritiqueEdge"
+            },
+            "title": "Critiques",
+            "type": "array"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "event_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Seq"
+          },
+          "key_points": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Key Points",
+            "type": "array"
+          },
+          "order_index": {
+            "title": "Order Index",
+            "type": "integer"
+          },
+          "phase": {
+            "enum": [
+              "decompose",
+              "investigate",
+              "debate",
+              "synthesize"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "round_index": {
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "speech_summary": {
+            "title": "Speech Summary",
+            "type": "string"
+          },
+          "status": {
+            "default": "completed",
+            "enum": [
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "utterance_id": {
+            "title": "Utterance Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "utterance_id",
+          "round_index",
+          "phase",
+          "agent_role",
+          "agent_label",
+          "speech_summary",
+          "order_index"
+        ],
+        "title": "TheaterUtterance",
+        "type": "object"
       },
       "ToolCallItem": {
         "additionalProperties": false,

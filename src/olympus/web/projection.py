@@ -79,6 +79,7 @@ from olympus.web.approval_review import (
     goal_review_sections,
     plan_review_sections,
 )
+from olympus.web.deliberation_theater import build_deliberation_theater
 from olympus.web.schemas import TurnReceipt
 
 _LOGGER = logging.getLogger(__name__)
@@ -4087,6 +4088,21 @@ def build_run_projection(
     deliberation = _build_deliberation_view(
         events, spec, run_dir=run_dir, fallback_dir=fallback_run_dir
     )
+    stage1_four_agent = (
+        deliberation["stage1"].get("four_agent")
+        if deliberation is not None and deliberation.get("stage1") is not None
+        else None
+    )
+    deliberation_theater_model = build_deliberation_theater(
+        run_id=run_id,
+        events=events,
+        four_agent=stage1_four_agent,
+    )
+    deliberation_theater = (
+        deliberation_theater_model.model_dump(mode="json")
+        if deliberation_theater_model is not None
+        else None
+    )
     stage2_view = deliberation["stage2"] if deliberation is not None else None
     stage2_persisted = (
         _read_deliberation_json(run_dir, fallback_run_dir, "deliberation-design.json") is not None
@@ -4771,6 +4787,7 @@ def build_run_projection(
         ),
         "clarification_notes": clarification_notes,
         "deliberation": deliberation,
+        "deliberation_theater": deliberation_theater,
         "spec": spec.model_dump(mode="json") if spec else None,
         "design": design.model_dump(mode="json") if design else None,
         "plan": plan.model_dump(mode="json") if plan else None,

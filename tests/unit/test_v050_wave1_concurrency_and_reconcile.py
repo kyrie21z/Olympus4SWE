@@ -552,6 +552,184 @@ def test_default_bridge_sync_mode_remains_synchronous(tmp_path: Path) -> None:
         bridge.shutdown(wait=True)
 
 
+def test_cross_instance_zeus_async_dispatch_serializes_same_project_and_shares_visibility(
+    tmp_path: Path,
+) -> None:
+    """Separate ZeusService instances sharing olympus_home serialize same-project turns."""
+    olympus_home = tmp_path / "olympus-home"
+    repos_root = tmp_path / "repos"
+    repo_a = repos_root / "proj-a"
+    repo_a.mkdir(parents=True)
+    provisioner = ProjectProvisioner(olympus_home=olympus_home, allowed_roots=(repos_root,))
+    provisioner.register_project(root_path=repo_a, name="Proj A", slug="proj-a")
+
+    t1_entered = threading.Event()
+    t1_release = threading.Event()
+    provider = _SlowGateProvider(
+        block_keyword="TURN_ONE",
+        enter_event=t1_entered,
+        release_event=t1_release,
+    )
+    cfg = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(repos_root,),
+        record_only=True,
+        wait=False,
+    )
+    zeus1 = ZeusService(provider=provider, config=cfg, provisioner=provisioner)
+    zeus2 = ZeusService(provider=provider, config=cfg, provisioner=provisioner)
+    zthread = zeus1.get_or_create_thread()
+    tk1 = ZeusToolkit(service=zeus1, thread_id=zthread.thread_id, user_message_id="zmsg-1")
+    tk2 = ZeusToolkit(service=zeus2, thread_id=zthread.thread_id, user_message_id="zmsg-2")
+
+    try:
+        r1 = json.loads(
+            tk1.execute(
+                "delegate_to_project",
+                {"project_ref": "proj-a", "objective": "Run TURN_ONE", "mode": "async"},
+            )
+        )
+        del1_id = r1["delegation"]["delegation_id"]
+        assert t1_entered.wait(timeout=5.0)
+        # Second ZeusService instance sees Turn 1's in-flight delegation via shared coordinator.
+        assert del1_id in zeus2.active_async_delegation_ids()
+
+        # Dispatching Turn 2 from zeus2 queues behind Turn 1 on the same project lane.
+        r2 = json.loads(
+            tk2.execute(
+                "delegate_to_project",
+                {"project_ref": "proj-a", "objective": "Run TURN_TWO", "mode": "async"},
+            )
+        )
+        del2_id = r2["delegation"]["delegation_id"]
+        assert del2_id in zeus1.active_async_delegation_ids()
+        assert zeus2.store.get_delegation(del2_id).status == "running"
+
+        # Closing zeus1 without waiting must not break zeus2's queued turn on the shared lane.
+        zeus1.close(wait=False)
+        t1_release.set()
+        zeus2.project_bridge.wait_all(timeout=5.0)  # type: ignore[attr-defined]
+
+        # Both turns complete cleanly with zero ConcurrencyConflictError on Hermes thread seq.
+        assert zeus2.store.get_delegation(del1_id).status == "completed"
+        assert zeus2.store.get_delegation(del2_id).status == "completed"
+        assert zeus2.active_async_delegation_ids() == []
+    finally:
+        t1_release.set()
+        zeus1.close(wait=False)
+        zeus2.close(wait=True)
+
+
+def test_async_hermes_refresh_race_preserves_running_run_ids_and_dedups_escalation(
+    tmp_path: Path,
+) -> None:
+    """Mid-flight refresh_delegation never completes early, wipes run IDs, or dupes escalations."""
+    olympus_home = tmp_path / "olympus-home"
+    repos_root = tmp_path / "repos"
+    repo_a = repos_root / "proj-a"
+    repo_a.mkdir(parents=True)
+    provisioner = ProjectProvisioner(olympus_home=olympus_home, allowed_roots=(repos_root,))
+    proj_a = provisioner.register_project(root_path=repo_a, name="Proj A", slug="proj-a").project
+
+    t1_entered = threading.Event()
+    t1_release = threading.Event()
+    provider = _SlowGateProvider(
+        block_keyword="HOLD_MIDFLIGHT",
+        enter_event=t1_entered,
+        release_event=t1_release,
+    )
+    cfg = ZeusConfig(
+        olympus_home=olympus_home,
+        allowed_roots=(repos_root,),
+        record_only=True,
+        wait=False,
+    )
+    zeus = ZeusService(provider=provider, config=cfg, provisioner=provisioner)
+    zthread = zeus.get_or_create_thread()
+    tk = ZeusToolkit(service=zeus, thread_id=zthread.thread_id, user_message_id="zmsg-race")
+
+    try:
+        res = json.loads(
+            tk.execute(
+                "delegate_to_project",
+                {"project_ref": "proj-a", "objective": "Run HOLD_MIDFLIGHT", "mode": "async"},
+            )
+        )
+        del_id = res["delegation"]["delegation_id"]
+        hthread_id = res["hermes_thread_id"]
+        assert t1_entered.wait(timeout=5.0)
+
+        # Simulate a completed wave-1 orchestrator run + worker while Hermes turn is still active.
+        pstore = RunStore(Path(proj_a.state_dir) / "olympus.db")
+        orch_id = pstore.create_run(
+            run_id="orch-wave1-race",
+            title="Hermes Orchestrator Wave 1",
+            workflow_name="hermes_orchestrator",
+            workspace_root=str(repo_a),
+        )
+        pstore.set_run_status(orch_id, RunStatus.RUNNING, actor="hermes", stage="hermes")
+        pstore.create_hermes_worker(
+            WorkerRecord(
+                worker_id="wrk-wave1-done",
+                thread_id=hthread_id,
+                run_id=orch_id,
+                title="Wave 1 worker",
+                status="completed",
+                driver_name="pi",
+            )
+        )
+
+        # Mid-flight refresh_delegation from a fresh ZeusService discovers orch_id,
+        # but MUST keep status="running" because the async Hermes turn is still active.
+        poller = ZeusService(provider=provider, config=cfg, provisioner=provisioner)
+        try:
+            receipt = poller.refresh_delegation(del_id)
+            assert receipt["ok"] is True
+            assert receipt["status"] == "running"
+            assert orch_id in receipt["delegation"]["dispatched_run_ids"]
+        finally:
+            poller.close(wait=False)
+
+        # Release async Hermes turn; final writeback must preserve orch_id (not wipe to []).
+        t1_release.set()
+        zeus.project_bridge.wait_all(timeout=5.0)  # type: ignore[attr-defined]
+        final_del = zeus.store.get_delegation(del_id)
+        assert final_del.status == "completed"
+        assert orch_id in final_del.dispatched_run_ids
+
+        # Duplicate escalation guard: if refresh already materialized (run_id, artifact_hash),
+        # _handle_async_bridge_escalation must skip inserting a duplicate packet.
+        from olympus.session.zeus import ZeusProjectDelegationResult
+
+        draft = {
+            "run_id": orch_id,
+            "artifact_hash": "sha256:abc123",
+            "question_summary": "Choose deployment target?",
+            "risk_tier": "medium",
+        }
+        zeus._materialize_escalation_packet(
+            delegation=final_del,
+            zeus_thread_id=zthread.thread_id,
+            draft=draft,
+            round_index=0,
+        )
+        zeus._handle_async_bridge_escalation(
+            proj_a,
+            del_id,
+            ZeusProjectDelegationResult(
+                hermes_thread_id=hthread_id,
+                dispatched_run_ids=[orch_id],
+                status="awaiting_human",
+                needs_human=True,
+                escalation=draft,
+            ),
+        )
+        assert len(zeus.store.list_escalations(delegation_id=del_id)) == 1
+    finally:
+        t1_release.set()
+        zeus.close(wait=True)
+
+
 # ---------------------------------------------------------------------------
 # 3. RunSupervisor configurable concurrency pool (>= 8)
 # ---------------------------------------------------------------------------

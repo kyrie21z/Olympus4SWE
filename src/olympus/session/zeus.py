@@ -658,15 +658,137 @@ AsyncBridgeEscalationCallback = Callable[
 ]
 
 
+class _AsyncBridgeCoordinator:
+    """Process-wide async Hermes lane & in-flight registry sharded by canonical olympus_home."""
+
+    def __init__(self, home_key: str) -> None:
+        self.home_key = home_key
+        self._lock = threading.Lock()
+        self._project_lanes: dict[str, ThreadPoolExecutor] = {}
+        self._in_flight_by_delegation: dict[str, Future[ZeusProjectDelegationResult]] = {}
+        self._in_flight_futures: set[Future[ZeusProjectDelegationResult]] = set()
+        self._active_runner_ids: set[int] = set()
+
+    def register_runner(self, runner_id: int) -> None:
+        with self._lock:
+            self._active_runner_ids.add(runner_id)
+
+    def submit(
+        self,
+        *,
+        project: ProjectRecord,
+        delegation_id: str | None,
+        fn: Callable[[], ZeusProjectDelegationResult],
+    ) -> Future[ZeusProjectDelegationResult]:
+        with self._lock:
+            lane = self._project_lanes.get(project.project_id)
+            if lane is None:
+                slug_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "-", project.slug)[:20] or "project"
+                lane = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix=f"zeus-hermes-{slug_prefix}",
+                )
+                self._project_lanes[project.project_id] = lane
+            future = lane.submit(fn)
+            self._in_flight_futures.add(future)
+            if delegation_id:
+                self._in_flight_by_delegation[delegation_id] = future
+
+        def _cleanup(done_future: Future[ZeusProjectDelegationResult]) -> None:
+            lanes_to_shutdown: list[ThreadPoolExecutor] = []
+            with _ASYNC_BRIDGE_COORDINATORS_LOCK, self._lock:
+                self._in_flight_futures.discard(done_future)
+                if (
+                    delegation_id
+                    and self._in_flight_by_delegation.get(delegation_id) is done_future
+                ):
+                    self._in_flight_by_delegation.pop(delegation_id, None)
+                if not self._in_flight_futures and not self._active_runner_ids:
+                    lanes_to_shutdown = list(self._project_lanes.values())
+                    self._project_lanes.clear()
+                    if _ASYNC_BRIDGE_COORDINATORS.get(self.home_key) is self:
+                        _ASYNC_BRIDGE_COORDINATORS.pop(self.home_key, None)
+            for idle_lane in lanes_to_shutdown:
+                idle_lane.shutdown(wait=False)
+
+        future.add_done_callback(_cleanup)
+        return future
+
+    def active_delegation_ids(self) -> list[str]:
+        with self._lock:
+            return sorted(
+                did for did, fut in self._in_flight_by_delegation.items() if not fut.done()
+            )
+
+    def wait_delegation(
+        self,
+        delegation_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> ZeusProjectDelegationResult | None:
+        with self._lock:
+            future = self._in_flight_by_delegation.get(delegation_id)
+        if future is None:
+            return None
+        return future.result(timeout=timeout)
+
+    def wait_all(self, *, timeout: float | None = None) -> None:
+        with self._lock:
+            futures = list(self._in_flight_futures)
+        if not futures:
+            return
+        wait_futures(futures, timeout=timeout)
+
+    def release_runner(self, runner_id: int) -> None:
+        lanes_to_shutdown: list[ThreadPoolExecutor] = []
+        with _ASYNC_BRIDGE_COORDINATORS_LOCK, self._lock:
+            self._active_runner_ids.discard(runner_id)
+            if not self._active_runner_ids and not self._in_flight_futures:
+                lanes_to_shutdown = list(self._project_lanes.values())
+                self._project_lanes.clear()
+                if _ASYNC_BRIDGE_COORDINATORS.get(self.home_key) is self:
+                    _ASYNC_BRIDGE_COORDINATORS.pop(self.home_key, None)
+        for idle_lane in lanes_to_shutdown:
+            idle_lane.shutdown(wait=False)
+
+
+_ASYNC_BRIDGE_COORDINATORS_LOCK = threading.Lock()
+_ASYNC_BRIDGE_COORDINATORS: dict[str, _AsyncBridgeCoordinator] = {}
+
+
+def _acquire_async_bridge_coordinator(
+    olympus_home: Path | None,
+    *,
+    runner_id: int,
+) -> _AsyncBridgeCoordinator:
+    home_key = str(resolve_olympus_home(olympus_home))
+    with _ASYNC_BRIDGE_COORDINATORS_LOCK:
+        coord = _ASYNC_BRIDGE_COORDINATORS.get(home_key)
+        if coord is None:
+            coord = _AsyncBridgeCoordinator(home_key)
+            _ASYNC_BRIDGE_COORDINATORS[home_key] = coord
+        coord.register_runner(runner_id)
+        return coord
+
+
+def _get_async_bridge_coordinator(
+    olympus_home: Path | None,
+) -> _AsyncBridgeCoordinator | None:
+    home_key = str(resolve_olympus_home(olympus_home))
+    with _ASYNC_BRIDGE_COORDINATORS_LOCK:
+        return _ASYNC_BRIDGE_COORDINATORS.get(home_key)
+
+
 class ProjectHermesBridgeRunner:
     """Callable ProjectHermesBridge with per-project non-blocking async lanes.
 
     - ``mode="sync"`` or ``config.wait=True`` executes Hermes synchronously in the
       caller thread (preserving legacy callers and blocking tests).
     - ``mode="async"`` (with ``config.wait=False``) returns immediately with a
-      ``running`` receipt while an isolated per-project single-worker lane drives
-      Hermes concurrently across different projects and writes final status,
-      escalations, and failures back to ``GlobalStore``.
+      ``running`` receipt while a process-shared per-project single-worker lane
+      (sharded by canonical ``olympus_home``) drives Hermes concurrently across
+      different projects and writes final status, escalations, and failures back
+      to ``GlobalStore``.
     """
 
     def __init__(
@@ -682,10 +804,12 @@ class ProjectHermesBridgeRunner:
         self._store = store
         self._on_escalation = on_escalation
         self._lock = threading.Lock()
-        self._project_lanes: dict[str, ThreadPoolExecutor] = {}
-        self._in_flight_by_delegation: dict[str, Future[ZeusProjectDelegationResult]] = {}
-        self._in_flight_futures: set[Future[ZeusProjectDelegationResult]] = set()
+        self._owned_futures: set[Future[ZeusProjectDelegationResult]] = set()
         self._closed = False
+        self._coordinator = _acquire_async_bridge_coordinator(
+            config.olympus_home,
+            runner_id=id(self),
+        )
 
     def _resolve_global_store(self) -> GlobalStore | None:
         if self._store is not None:
@@ -694,20 +818,6 @@ class ProjectHermesBridgeRunner:
         if global_db.is_file():
             return GlobalStore(global_db)
         return None
-
-    def _get_or_create_lane(self, project: ProjectRecord) -> ThreadPoolExecutor:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("ProjectHermesBridgeRunner has been shut down.")
-            lane = self._project_lanes.get(project.project_id)
-            if lane is None:
-                slug_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "-", project.slug)[:20] or "project"
-                lane = ThreadPoolExecutor(
-                    max_workers=1,
-                    thread_name_prefix=f"zeus-hermes-{slug_prefix}",
-                )
-                self._project_lanes[project.project_id] = lane
-            return lane
 
     def _execute_hermes_turn(
         self,
@@ -886,11 +996,29 @@ class ProjectHermesBridgeRunner:
             return
         summary = (result.summary or result.assistant_reply or "").strip()[:400]
         try:
+            existing = target_store.find_delegation(delegation_id)
+            discovered_orch: list[str] = []
+            if result.hermes_thread_id:
+                proj_db = Path(project.state_dir).expanduser().resolve() / "olympus.db"
+                discovered_orch = discover_hermes_orchestrator_run_ids_readonly(
+                    proj_db,
+                    result.hermes_thread_id,
+                    since_iso=existing.created_at.isoformat() if existing is not None else None,
+                )
+            merged_run_ids = list(
+                dict.fromkeys(
+                    [
+                        *(existing.dispatched_run_ids if existing is not None else ()),
+                        *discovered_orch,
+                        *result.dispatched_run_ids,
+                    ]
+                )
+            )
             target_store.update_delegation(
                 delegation_id,
                 status=result.status,
                 target_hermes_thread_id=result.hermes_thread_id,
-                dispatched_run_ids=result.dispatched_run_ids,
+                dispatched_run_ids=merged_run_ids if merged_run_ids else None,
                 summary=summary,
             )
         except Exception as exc:  # noqa: BLE001 - never silently drop persistence failure
@@ -972,6 +1100,10 @@ class ProjectHermesBridgeRunner:
             f"Dispatched asynchronously to {project.slug} Hermes ({thread.thread_id})."
         )
 
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("ProjectHermesBridgeRunner has been shut down.")
+
         # Persist running state BEFORE launching the background task so a fast
         # worker completion can never be overwritten back to "running".
         if delegation_id and target_store is not None and not target_store.read_only:
@@ -982,7 +1114,6 @@ class ProjectHermesBridgeRunner:
                 summary=dispatch_summary,
             )
 
-        lane = self._get_or_create_lane(project)
         captured_constraints = list(constraints)
 
         def _run_async_turn() -> ZeusProjectDelegationResult:
@@ -1018,22 +1149,19 @@ class ProjectHermesBridgeRunner:
                 )
                 return result
 
-        future = lane.submit(_run_async_turn)
+        future = self._coordinator.submit(
+            project=project,
+            delegation_id=delegation_id,
+            fn=_run_async_turn,
+        )
         with self._lock:
-            self._in_flight_futures.add(future)
-            if delegation_id:
-                self._in_flight_by_delegation[delegation_id] = future
+            self._owned_futures.add(future)
 
-        def _cleanup(done_future: Future[ZeusProjectDelegationResult]) -> None:
+        def _cleanup_owned(done_future: Future[ZeusProjectDelegationResult]) -> None:
             with self._lock:
-                self._in_flight_futures.discard(done_future)
-                if (
-                    delegation_id
-                    and self._in_flight_by_delegation.get(delegation_id) is done_future
-                ):
-                    self._in_flight_by_delegation.pop(delegation_id, None)
+                self._owned_futures.discard(done_future)
 
-        future.add_done_callback(_cleanup)
+        future.add_done_callback(_cleanup_owned)
         return ZeusProjectDelegationResult(
             hermes_thread_id=thread.thread_id,
             dispatched_run_ids=[],
@@ -1051,10 +1179,7 @@ class ProjectHermesBridgeRunner:
         )
 
     def active_delegation_ids(self) -> list[str]:
-        with self._lock:
-            return sorted(
-                did for did, fut in self._in_flight_by_delegation.items() if not fut.done()
-            )
+        return self._coordinator.active_delegation_ids()
 
     def wait_delegation(
         self,
@@ -1062,26 +1187,22 @@ class ProjectHermesBridgeRunner:
         *,
         timeout: float | None = None,
     ) -> ZeusProjectDelegationResult | None:
-        with self._lock:
-            future = self._in_flight_by_delegation.get(delegation_id)
-        if future is None:
-            return None
-        return future.result(timeout=timeout)
+        return self._coordinator.wait_delegation(delegation_id, timeout=timeout)
 
     def wait_all(self, *, timeout: float | None = None) -> None:
-        with self._lock:
-            futures = list(self._in_flight_futures)
-        if not futures:
-            return
-        wait_futures(futures, timeout=timeout)
+        self._coordinator.wait_all(timeout=timeout)
 
     def shutdown(self, *, wait: bool = False) -> None:
         with self._lock:
             self._closed = True
-            lanes = list(self._project_lanes.values())
-            self._project_lanes.clear()
-        for lane in lanes:
-            lane.shutdown(wait=wait, cancel_futures=not wait)
+            owned = list(self._owned_futures)
+        if owned:
+            if wait:
+                wait_futures(owned)
+            else:
+                for fut in owned:
+                    fut.cancel()
+        self._coordinator.release_runner(id(self))
 
 
 def build_default_project_hermes_bridge(
@@ -4235,19 +4356,45 @@ class ZeusService:
         raw_draft.setdefault("hermes_thread_id", bridge_res.hermes_thread_id)
         if not raw_draft.get("run_id") and bridge_res.dispatched_run_ids:
             raw_draft["run_id"] = bridge_res.dispatched_run_ids[0]
+        existing_tracked = [
+            esc
+            for esc in self.store.list_escalations(delegation_id=delegation_id)
+            if esc.status != "superseded"
+        ]
+        draft_run_id = str(raw_draft.get("run_id") or "").strip() or None
+        draft_artifact_hash = str(raw_draft.get("artifact_hash") or "").strip()
+        draft_question = str(raw_draft.get("question_summary") or "").strip()
+        if draft_run_id is not None:
+            if any(
+                esc.run_id == draft_run_id
+                and str(esc.artifact_hash or "").strip() == draft_artifact_hash
+                for esc in existing_tracked
+            ):
+                return
+        elif any(
+            esc.status in ("open", "awaiting_user")
+            and esc.question_summary.strip() == draft_question
+            for esc in existing_tracked
+        ):
+            return
+        next_round = max((esc.round_index for esc in existing_tracked), default=-1) + 1
         self._materialize_escalation_packet(
             delegation=delegation,
             zeus_thread_id=delegation.zeus_thread_id,
             draft=raw_draft,
-            round_index=0,
+            round_index=next_round,
         )
 
     def active_async_delegation_ids(self) -> list[str]:
         """Return delegation IDs currently executing on async project Hermes lanes."""
+        active: set[str] = set()
         getter = getattr(self.project_bridge, "active_delegation_ids", None)
         if callable(getter):
-            return list(getter())
-        return []
+            active.update(getter())
+        coord = _get_async_bridge_coordinator(self.olympus_home)
+        if coord is not None:
+            active.update(coord.active_delegation_ids())
+        return sorted(active)
 
     def close(self, *, wait: bool = False) -> None:
         """Cleanly shut down background project Hermes execution lanes if owned."""
@@ -6538,7 +6685,11 @@ class ZeusService:
                     effective_statuses,
                     fallback=delegation.status,
                 )
-                if delegation.status in {"completed", "failed", "cancelled"} and (
+                if new_status == "completed" and (
+                    delegation.delegation_id in self.active_async_delegation_ids()
+                ):
+                    new_status = "running"
+                elif delegation.status in {"completed", "failed", "cancelled"} and (
                     new_status == "running"
                 ):
                     new_status = delegation.status

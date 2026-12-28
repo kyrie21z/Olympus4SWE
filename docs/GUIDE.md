@@ -82,7 +82,7 @@ uv run olympus run <run_id> --apply
 
 ### 可选配置：并发池与自定义 LLM Gateway / 裸 API Key
 
-- 可通过环境变量 `OLYMPUS_MAX_CONCURRENT_RUNS` 调整 `RunSupervisor` 并发池上限（`v0.5.0` 默认 `12`）。
+- 可通过环境变量 `OLYMPUS_SUPERVISOR_MAX_WORKERS` 调整 `RunSupervisor` 并发池上限（`v0.5.0` 默认 `12`）。
 - Olympus4SWE 默认直接复用本机已登录的外部 Agent CLI；仅在需要为可选网关或评测配置独立 Provider 与粘性故障转移池（`CredentialPool`）时，可配置环境变量或 `~/.olympus/providers.json`：
 
 ```bash

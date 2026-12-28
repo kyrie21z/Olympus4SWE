@@ -442,7 +442,7 @@
               <span class="node-title">非阻塞跨项目派工车道</span>
               <span class="badge indigo">#631</span>
             </div>
-            <p class="node-desc"><code>ZeusService._exec_lock</code> 缩容为轻量元数据锁；引入 per-home <code>ProjectHermesBridgeRunner</code> 为每个项目维护独立异步车道，Turn A 派工后台运行期间 Turn B 可立即派发 Project B。</p>
+            <p class="node-desc"><code>ZeusMcpBridge._exec_lock</code> 缩容为轻量元数据锁；引入 per-home <code>ProjectHermesBridgeRunner</code> 为每个项目维护独立异步车道，Turn A 派工后台运行期间 Turn B 可立即派发 Project B。</p>
             <div class="code-pills">
               <span class="pill">session/zeus.py</span>
               <span class="pill">session/zeus_mcp.py</span>
@@ -454,10 +454,10 @@
               <span class="node-title">RunSupervisor 12 并发池</span>
               <span class="badge indigo">#631</span>
             </div>
-            <p class="node-desc">默认并发执行上限提升至 <code>12</code>（<code>OLYMPUS_MAX_CONCURRENT_RUNS</code>），支撑多项目同时并发运行 Hermes 编排、4+ 隔离工兵与双路 <code>os_bwrap</code> Argus 独立验货。</p>
+            <p class="node-desc">默认并发执行上限提升至 <code>12</code>（<code>OLYMPUS_SUPERVISOR_MAX_WORKERS</code>），支撑多项目同时并发运行 Hermes 编排、4+ 隔离工兵与双路 <code>os_bwrap</code> Argus 独立验货。</p>
             <div class="code-pills">
               <span class="pill">web/supervisor.py</span>
-              <span class="pill">max_concurrent_runs=12</span>
+              <span class="pill">max_workers=12</span>
             </div>
           </div>
           <div class="node">

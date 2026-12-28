@@ -36,7 +36,7 @@ Olympus4SWE **不是又一个内置 Coding Agent，也不是把强模型绑死�
 
 ## 核心架构跃迁（`v0.5.0`）
 
-- **单 Zeus 对话框多项目真并发（`#631` + `#633`）**：缩容 `ZeusService._exec_lock` 至轻量元数据同步，引入 per-home `ProjectHermesBridgeRunner` 为每个项目维护独立异步车道；`RunStore` / `GlobalStore` 按 `db_path` 分片写锁 + 指数退避重试（8 线程写压测与真机双项目并行均 **`0`** 次 `database is locked`）；`RunSupervisor` 默认 **`12`** 并发池；`zeus_service` 细粒度同步锁 + 前端多项目并发裁决 Dock 分组筛选（`All` / 单项目胶囊 + 阶段徽标，拍板零串台）与左舞台项目切换器（切换不丢中央草稿）。
+- **单 Zeus 对话框多项目真并发（`#631` + `#633`）**：缩容 `ZeusMcpBridge._exec_lock` 至轻量元数据同步，引入 per-home `ProjectHermesBridgeRunner` 为每个项目维护独立异步车道；`RunStore` / `GlobalStore` 按 `db_path` 分片写锁 + 指数退避重试（8 线程写压测与真机双项目并行均 **`0`** 次 `database is locked`）；`RunSupervisor` 默认 **`12`** 并发池；`zeus_service` 细粒度同步锁 + 前端多项目并发裁决 Dock 分组筛选（`All` / 单项目胶囊 + 阶段徽标，拍板零串台）与左舞台项目切换器（切换不丢中央草稿）。
 - **Orca 风格多体讨论剧场 & 双区实时舞台（`v0.4.2`, `#629`）**：四方需求对齐（`four_agent_align`）通过确定性投影驱动左侧实时执行舞台——大屏默认展开、一键折叠；队长与三专员按 FIFO 不抢话顺序发言并绘制 Round 2 有向交叉挑刺 SVG 连线，纯旁路播放绝不阻塞中央拍板；规格冻结交棒后自动从「讨论剧场」无缝切换至「执行拓扑」。
 - **双态动态进度拓扑（`v0.4.1`, `#628`）**：Hermes 新增声明式 `update_plan` MCP 工具，并通过 `spawn_worker(plan_step_id)` 将虚线计划节点原地充血为实线 MCP 事实节点，尾端永久铆接确定性 `Test-Diff 审计 & Argus 独立验货 → L0 交付` 护栏，与 Zeus 主屏交棒进度卡同源联动。
 - **统一多项目崩溃冷对账 & `Rail → Fence` 物理护栏**：服务重启统一冷对账 `global.db` 与全部项目库，遭遇 `pkill -9` 后孤儿 `running` 编排/工兵/委派全部归零、`clarify = 0`，异常库经 `failed_dbs` 显式告警；延续 `v0.4.0` 纯外部驱动（`pi` + `antigravity ACP` 双一等公民、零内置 Coding Agent）、`Test-Diff` 审计、`benchmark_guard` 与 Nyx 纯本地 Markdown 资产底座。

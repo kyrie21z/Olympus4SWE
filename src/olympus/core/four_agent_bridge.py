@@ -546,6 +546,14 @@ def project_four_agent_progress(
     last_completed_seq = last_completed_ev.event_seq if last_completed_ev is not None else 0
     last_failed_seq = round_failed_events[-1].event_seq if round_failed_events else 0
     last_terminal_seq = max(last_completed_seq, last_failed_seq)
+    last_risk_accepted_seq = max(
+        (ev.event_seq for ev in events if ev.event_type == "spec.risk_accepted"),
+        default=0,
+    )
+    risk_accepted_after_round = (
+        last_risk_accepted_seq > 0
+        and last_risk_accepted_seq >= max(last_started_seq, last_terminal_seq)
+    )
     round_in_flight = last_started_seq > last_terminal_seq
     legacy_running = last_started_seq == 0 and last_terminal_seq == 0
 
@@ -666,10 +674,14 @@ def project_four_agent_progress(
         round_index = 0
 
     if latest_round is not None:
-        pending_decision_count = sum(
-            1
-            for fork in latest_round.pending_decisions
-            if not is_decision_fork_resolved(fork)
+        pending_decision_count = (
+            0
+            if risk_accepted_after_round
+            else sum(
+                1
+                for fork in latest_round.pending_decisions
+                if not is_decision_fork_resolved(fork)
+            )
         )
         resolved_conflict_count = len(latest_round.resolved_conflicts)
     else:
@@ -678,7 +690,8 @@ def project_four_agent_progress(
         if last_completed_ev is not None:
             raw_pending = last_completed_ev.payload.get("pending_decision_count")
             if (
-                isinstance(raw_pending, int)
+                not risk_accepted_after_round
+                and isinstance(raw_pending, int)
                 and not isinstance(raw_pending, bool)
                 and raw_pending >= 0
             ):

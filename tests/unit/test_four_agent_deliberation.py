@@ -2347,6 +2347,23 @@ def test_single_ledger_accept_risk_clears_both_ledgers_with_audit_trail(tmp_path
     assert ar_preview.decision_forks == []
     assert ar_preview.unresolved_blockers == []
 
+    # Progress snapshot also zeroes pending_decision_count after spec.risk_accepted event
+    from olympus.core.four_agent_bridge import project_four_agent_progress
+
+    events = store.list_events(rid)
+    max_seq = max((ev.event_seq for ev in events), default=0)
+    risk_ev = events[-1].model_copy(
+        update={
+            "event_seq": max_seq + 1,
+            "event_type": "spec.risk_accepted",
+            "payload": {"reason": "manual accept_risk"},
+        }
+    )
+    prog = project_four_agent_progress(
+        run_id=rid, events=[*events, risk_ev], persisted=r0_summary.four_agent
+    )
+    assert prog is not None and prog.pending_decision_count == 0
+
     r1_spec = stage.apply_four_agent_ruling(
         run_id=rid,
         raw_goal="做一个内部报表工具",

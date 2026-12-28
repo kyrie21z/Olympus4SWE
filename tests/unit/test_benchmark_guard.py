@@ -270,6 +270,8 @@ def test_fail_closed_when_bwrap_unavailable_and_uninitialized_session(
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
+    head_before = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / "extra_bench.py").write_text("print('METRIC=1.0')\n", encoding="utf-8")
     monkeypatch.delenv("OLYMPUS_ALLOW_UNSANDBOXED_REPRO", raising=False)
     monkeypatch.setattr(bg, "_probe_bwrap", lambda: (None, False, False))
 
@@ -277,12 +279,13 @@ def test_fail_closed_when_bwrap_unavailable_and_uninitialized_session(
     with pytest.raises(SandboxIsolationUnavailableError):
         session.freeze_baseline(
             workspace=repo,
-            frozen_paths=["bench.py"],
-            command=[sys.executable, "bench.py"],
+            frozen_paths=["extra_bench.py"],
+            command=[sys.executable, "extra_bench.py"],
             metric_regex=r"METRIC=([0-9.]+)",
         )
 
-    # Failed freeze_baseline must NOT leave session half-initialized
+    # Failed freeze_baseline must NOT leave a stray git commit or half-initialized session
+    assert _git(repo, "rev-parse", "HEAD").strip() == head_before
     with pytest.raises(BenchmarkGuardError, match="not frozen a baseline"):
         session.evaluate_and_decide()
 
@@ -321,3 +324,109 @@ def test_os_bwrap_runs_node_benchmark_with_readonly_frozen_file(tmp_path: Path) 
     )
     assert base.isolation_level == "os_bwrap"
     assert base.baseline_metric == 42.0
+
+
+def test_bwrap_mounts_blocks_broad_home_sensitive_and_host_root_and_resolves_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = (tmp_path / "home_user").resolve()
+    for rel in (
+        ".local/bin",
+        ".local/share/keyrings",
+        ".cargo/bin",
+        ".ssh",
+        "bin",
+        "opt_tool/hop1/bin",
+        "opt_tool/hop2/scripts",
+    ):
+        (fake_home / rel).mkdir(parents=True, exist_ok=True)
+    (fake_home / ".cargo" / "credentials.toml").write_text("token=secret\n", encoding="utf-8")
+    (fake_home / ".ssh" / "id_rsa").write_text("private\n", encoding="utf-8")
+    target_script = fake_home / "opt_tool" / "hop2" / "scripts" / "tool.sh"
+    target_script.write_text("#!/bin/sh\necho M=1\n", encoding="utf-8")
+    os.chmod(target_script, 0o755)
+    hop1_link = fake_home / "opt_tool" / "hop1" / "bin" / "tool"
+    os.symlink("../../hop2/scripts/tool.sh", hop1_link)
+    entry_link = fake_home / ".local" / "bin" / "tool"
+    os.symlink(str(hop1_link), entry_link)
+
+    host = (tmp_path / "host_repo").resolve()
+    (host / "bin").mkdir(parents=True, exist_ok=True)
+    host_tool = host / "bin" / "holdout_tool"
+    host_tool.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    os.chmod(host_tool, 0o755)
+
+    cwd = (tmp_path / "sandbox_ws").resolve()
+    cwd.mkdir()
+    scratch = (tmp_path / "scratch_tmp").resolve()
+    scratch.mkdir()
+
+    import tempfile as tempfile_mod
+
+    isolated_tmp = (tmp_path / "isolated_tmp").resolve()
+    isolated_tmp.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(bg, "_UNTRUSTED_TMP", (isolated_tmp,))
+    monkeypatch.setattr(tempfile_mod, "gettempdir", lambda: str(isolated_tmp))
+    monkeypatch.setattr(bg._aci, "_has_world_writable_ancestor", lambda _p: False)
+
+    args = bg._bwrap_mounts(
+        str(entry_link),
+        cwd,
+        scratch,
+        host,
+        [
+            fake_home / ".local" / "bin",
+            fake_home / ".cargo" / "bin",
+            fake_home / "bin",
+            host / "bin",
+        ],
+    )
+    ro_binds = {
+        Path(args[i + 1]) for i in range(len(args) - 1) if args[i] == "--ro-bind"
+    }
+    # Broad user parents, sensitive dirs, and host_root must NEVER be mounted
+    for forbidden in (
+        fake_home,
+        fake_home / ".local",
+        fake_home / ".local" / "share",
+        fake_home / ".cargo",
+        fake_home / ".ssh",
+        host,
+        host / "bin",
+    ):
+        assert forbidden not in ro_binds
+    # Multi-hop symlink intermediate & final directories MUST be mounted
+    assert (fake_home / "opt_tool" / "hop1" / "bin") in ro_binds or (
+        fake_home / "opt_tool" / "hop1"
+    ) in ro_binds
+    assert (fake_home / "opt_tool" / "hop2" / "scripts") in ro_binds
+
+
+@pytest.mark.skipif(not _bwrap_available(), reason="Requires Linux os_bwrap")
+def test_os_bwrap_hides_broad_home_and_runs_relative_workspace_venv(tmp_path: Path) -> None:
+    repo = tmp_path / "ws"
+    _init_repo(repo)
+    venv_bin = repo / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    os.symlink(sys.executable, venv_bin / "python")
+    home = Path.home().resolve()
+    (repo / "check_iso.py").write_text(
+        f"import os\n"
+        f"assert not os.path.exists({str(home / '.ssh')!r})\n"
+        f"assert not os.path.exists({str(home / '.cargo' / 'credentials.toml')!r})\n"
+        f"print('METRIC=7.5')\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add relative venv check")
+
+    session = BenchmarkGuardSession(require_fs_isolation=True, timeout_s=15)
+    base = session.freeze_baseline(
+        workspace=repo,
+        frozen_paths=["check_iso.py"],
+        command=[".venv/bin/python", "check_iso.py"],
+        metric_regex=r"METRIC=([0-9.]+)",
+    )
+    assert base.isolation_level == "os_bwrap"
+    assert base.baseline_metric == 7.5

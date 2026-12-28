@@ -322,10 +322,10 @@ def _build_shared_prefix(
                 seen_locked.add(line)
     for rnd in prev_rounds:
         for fork in rnd.pending_decisions:
-            if (fork.chosen_answer or "").strip():
+            if resolved_ans := resolve_decision_fork_answer(fork):
                 line = (
                     f"- [R{rnd.round_index + 1}/{fork.decision_id}] {fork.topic} "
-                    f"-> HUMAN RULING: {fork.chosen_answer}"
+                    f"-> HUMAN RULING: {resolved_ans}"
                 )
                 if line not in seen_locked:
                     locked_lines.append(line)
@@ -1833,7 +1833,7 @@ def apply_four_agent_human_ruling(
             fork
             for fork in updated_decisions
             if fork.decision_id not in plan_ruling.ruled_decision_ids
-            and not (fork.chosen_answer or "").strip()
+            and not is_decision_fork_resolved(fork)
         ]
         unselected_non_hd_ambiguities = [
             amb

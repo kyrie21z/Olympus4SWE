@@ -166,6 +166,54 @@ def test_dynamic_graph_projects_benchmark_guard_and_live_worker_last_action(
     worker_node = next(n for n in dg["nodes"] if n["worker_id"] == "wrk-live-1")
     assert any("node benchmarks/markdown-bench.js" in a["label"] for a in worker_node["actions"])
 
+    # P1 regression (Carbon R1 #3a): Once Wave 2 worker completes (e.g. during hillclimb gap
+    # before Round 2 Argus), stale Wave 1 PASS must NOT snap back and hermes stays running.
+    store.update_hermes_worker(
+        WorkerRecord(
+            worker_id="wrk-live-1",
+            run_id=run_id,
+            thread_id="hermes-wave4a",
+            title="Hillclimb Iter 2",
+            worker_role="builder",
+            status="completed",
+            last_action="Done",
+        )
+    )
+    proj_gap = build_run_projection(store=store, run_id=run_id, workspace_root=tmp_path)
+    dg_gap = proj_gap["dynamic_execution_graph"]
+    assert dg_gap is not None
+    assert dg_gap["latest_verdict"] is None
+    hermes_gap = next(n for n in dg_gap["nodes"] if n["node_id"] == "hermes")
+    assert hermes_gap["status"] == "running"
+
+    # P1 regression (Carbon R1 #3b): A second benchmark_guard.frozen on the same run resets
+    # prior session counters/delta instead of leaking stale hillclimb metrics.
+    store.append_event(
+        run_id=run_id,
+        stage="hermes_orchestrator",
+        event_type="benchmark_guard.frozen",
+        actor="hermes",
+        payload={
+            "guard_id": "bg-2",
+            "baseline_metric": 12.0,
+            "direction": "lower_is_better",
+        },
+    )
+    proj_bg2 = build_run_projection(store=store, run_id=run_id, workspace_root=tmp_path)
+    dg_bg2 = proj_bg2["dynamic_execution_graph"]
+    assert dg_bg2 is not None
+    bg2 = dg_bg2["benchmark_guard"]
+    assert bg2 is not None
+    assert bg2["guard_id"] == "bg-2"
+    assert bg2["baseline"] == 12.0
+    assert bg2["best"] == 12.0
+    assert bg2["delta_pct"] is None
+    assert bg2["rounds"] == 0
+    assert bg2["kept_count"] == 0
+    assert bg2["reverted_count"] == 0
+    assert bg2["latest_decision"] == "frozen"
+    assert bg2["latest_hypothesis"] == ""
+
 
 def test_zeus_active_run_count_excludes_idle_created_orch_shell(tmp_path: Path) -> None:
     """Idle hermes_orchestrator runs in 'created' status must not inflate active_run_count."""

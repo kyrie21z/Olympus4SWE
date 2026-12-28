@@ -150,9 +150,17 @@ export function resolveHeaderStagePipeline(
     !deliveryPassed;
 
   // Stage 3: Independent Verification
+  const dynamicArgusRunning = (dynamicGraph?.nodes ?? []).some(
+    (node) => node.kind === "argus" && node.status === "running",
+  );
+  const implActiveWithoutArgus =
+    effectiveImplWorkers.some(isActiveWorker) && !dynamicArgusRunning && !verifierWorkers.some(isActiveWorker);
+
   let verifyStatus: string;
-  if (verifierWorkers.some(isActiveWorker) || postDagStatus === "verifying") {
+  if (verifierWorkers.some(isActiveWorker) || postDagStatus === "verifying" || dynamicArgusRunning) {
     verifyStatus = "active";
+  } else if (implActiveWithoutArgus && dynamicVerdict === null) {
+    verifyStatus = "pending";
   } else if (
     stopLossActive ||
     postDagStatus === "repairing" ||

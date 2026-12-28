@@ -2235,8 +2235,55 @@ export interface components {
             /** Statement */
             statement: string;
         };
+        /** DynamicBenchmarkGuardView */
+        DynamicBenchmarkGuardView: {
+            /** Baseline */
+            baseline?: number | null;
+            /** Best */
+            best?: number | null;
+            /** Current */
+            current?: number | null;
+            /** Delta Pct */
+            delta_pct?: number | null;
+            /**
+             * Direction
+             * @default lower_is_better
+             */
+            direction: string;
+            /**
+             * Guard Id
+             * @default
+             */
+            guard_id: string;
+            /**
+             * Kept Count
+             * @default 0
+             */
+            kept_count: number;
+            /**
+             * Latest Decision
+             * @default
+             */
+            latest_decision: string;
+            /**
+             * Latest Hypothesis
+             * @default
+             */
+            latest_hypothesis: string;
+            /**
+             * Reverted Count
+             * @default 0
+             */
+            reverted_count: number;
+            /**
+             * Rounds
+             * @default 0
+             */
+            rounds: number;
+        };
         /** DynamicExecutionGraph */
         DynamicExecutionGraph: {
+            benchmark_guard?: components["schemas"]["DynamicBenchmarkGuardView"] | null;
             /** Edges */
             edges?: components["schemas"]["DynamicGraphEdge"][];
             /**

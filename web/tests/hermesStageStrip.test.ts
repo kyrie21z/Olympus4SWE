@@ -360,4 +360,62 @@ test("resolveHeaderStagePipeline tracks latest wave across multi-round recovery,
       ["hermes_verify", "pending"],
     ],
   );
+
+  // 6. Running Argus node in dynamic_execution_graph marks Verify stage active
+  const argusRunning = resolveHeaderStagePipeline({
+    ...baseProj,
+    status: "running",
+    hermes_workers: [
+      { worker_id: "w-build-1", role: "builder", title: "Build", status: "completed" },
+    ],
+    dynamic_execution_graph: {
+      mode: "dynamic_hermes",
+      nodes: [
+        { node_id: "argus:round-1", kind: "argus", role: "argus", god: "Argus", title: "Argus R1", status: "running" },
+      ],
+      edges: [],
+      role_breakdown: [],
+      latest_verdict: null,
+      latest_round: 1,
+      stop_loss_triggered: false,
+    },
+  } as unknown as RunProjection);
+  assert.deepEqual(
+    argusRunning.stages.map((s) => [s.id, s.status]),
+    [
+      ["hermes_dispatch", "done"],
+      ["hermes_execute", "done"],
+      ["hermes_verify", "active"],
+    ],
+  );
+
+  // 7. New active implementation wave on shared orch-* resets Verify stage to pending when latest_verdict is null
+  const newWaveAfterPriorPass = resolveHeaderStagePipeline({
+    ...baseProj,
+    status: "running",
+    hermes_workers: [
+      { worker_id: "w-build-2", role: "builder", title: "Hillclimb Iter 2", status: "running" },
+      { worker_id: "w-build-1", role: "builder", title: "Bugfix", status: "completed" },
+    ],
+    dynamic_execution_graph: {
+      mode: "dynamic_hermes",
+      nodes: [
+        { node_id: "worker:w-build-2", kind: "worker", role: "builder", god: "Hephaestus", title: "Hillclimb Iter 2", status: "running" },
+        { node_id: "argus:round-1", kind: "argus", role: "argus", god: "Argus", title: "Argus R1", status: "passed", verdict: "pass" },
+      ],
+      edges: [],
+      role_breakdown: [],
+      latest_verdict: null,
+      latest_round: 1,
+      stop_loss_triggered: false,
+    },
+  } as unknown as RunProjection);
+  assert.deepEqual(
+    newWaveAfterPriorPass.stages.map((s) => [s.id, s.status]),
+    [
+      ["hermes_dispatch", "done"],
+      ["hermes_execute", "active"],
+      ["hermes_verify", "pending"],
+    ],
+  );
 });

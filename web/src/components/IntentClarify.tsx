@@ -11,7 +11,15 @@ export function IntentCard({ state }: { state: WorkbenchState }) {
   const projection = state.projection;
   const triage = projection?.triage;
   const raw = String(projection?.raw_input || "").trim();
-  const hidden = !projection || state.view !== "topology" || (!triage && !raw);
+  const isRedundantHermesPlaceholder =
+    projection?.workflow_name === "hermes_orchestrator" &&
+    !triage &&
+    (!raw || raw === String(projection.title || "").trim() || raw.startsWith("Hermes orchestration ("));
+  const hidden =
+    !projection ||
+    state.view !== "topology" ||
+    (!triage && !raw) ||
+    isRedundantHermesPlaceholder;
   const maturity = triage?.maturity || "raw_intent";
   const variant = !triage
     ? "muted"

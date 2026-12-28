@@ -364,8 +364,15 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
   const logs = projection.dag.nodes.find(task => task.task_id === blocker?.task_id)?.artifacts?.check_logs;
   const hasLogs = Boolean(logs && Object.keys(logs).length);
   const canRetry = Boolean(gateBanner && Array.isArray(gateBanner.actions) && gateBanner.actions.includes("retry_workflow"));
-  const hasGate = reviews.size > 0 || promoteGate || runFailed || canRetry;
-  const hidden = !banner && !hasGate;
+  const activelyDeliberating =
+    (projection.status === "aligning" || projection.status === "designing") &&
+    !blocker &&
+    !runFailed &&
+    !budgetHold &&
+    !readyToResume &&
+    !promoteGate;
+  const hasGate = !activelyDeliberating && (reviews.size > 0 || promoteGate || runFailed || canRetry);
+  const hidden = activelyDeliberating || (!banner && !hasGate);
   const tone = banner ? ("tone" in banner && banner.tone) || "danger" : "warn";
   const glyph = TONE_GLYPHS[tone] || "✕";
   const headline = banner?.headline || t("候选版本待批准");

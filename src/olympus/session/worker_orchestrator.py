@@ -533,6 +533,7 @@ class WorkerOrchestrator:
                 RunStatus.CREATED,
                 RunStatus.PAUSED,
                 RunStatus.AWAITING_HUMAN,
+                RunStatus.COMPLETED,
             ):
                 return
             try:

@@ -1879,6 +1879,9 @@ def _build_dynamic_execution_graph(
     stop_loss_round: int | None = None
     latest_verdict: str | None = None
     latest_round = 0
+    latest_argus_seq = 0
+    latest_worker_spawn_seq = 0
+    benchmark_guard_state: dict[str, Any] | None = None
     hermes_first_ts: str | None = None
     hermes_last_ts: str | None = None
     zeus_first_ts: str | None = created_at
@@ -2079,7 +2082,98 @@ def _build_dynamic_execution_graph(
                     "created_at": ev_ts,
                 },
             )
+        elif etype in ("benchmark_guard.frozen", "benchmark_guard.evaluated"):
+            if hermes_first_ts is None:
+                hermes_first_ts = ev_ts
+            hermes_last_ts = ev_ts
+            if benchmark_guard_state is None:
+                benchmark_guard_state = {
+                    "guard_id": "",
+                    "direction": "lower_is_better",
+                    "baseline": None,
+                    "best": None,
+                    "current": None,
+                    "delta_pct": None,
+                    "rounds": 0,
+                    "kept_count": 0,
+                    "reverted_count": 0,
+                    "latest_decision": "",
+                    "latest_hypothesis": "",
+                }
+            if payload.get("guard_id"):
+                benchmark_guard_state["guard_id"] = str(payload["guard_id"])
+            if payload.get("direction"):
+                benchmark_guard_state["direction"] = str(payload["direction"])
+            if etype == "benchmark_guard.frozen":
+                base_val = payload.get("baseline_metric", payload.get("baseline"))
+                if isinstance(base_val, (int, float)):
+                    benchmark_guard_state["baseline"] = float(base_val)
+                    benchmark_guard_state["best"] = float(base_val)
+                    benchmark_guard_state["current"] = float(base_val)
+                benchmark_guard_state["latest_decision"] = "frozen"
+                _add_action(
+                    hermes_actions,
+                    {
+                        "event_seq": ev.event_seq,
+                        "event_type": etype,
+                        "label": f"冻结基准 {base_val}" if base_val is not None else "冻结基准",
+                        "detail": _scrub_worker_text(
+                            str(payload.get("direction") or ""), max_chars=120
+                        ),
+                        "tool_name": "benchmark_guard_freeze",
+                        "status": "ok",
+                        "duration_ms": None,
+                        "created_at": ev_ts,
+                    },
+                )
+            else:
+                benchmark_guard_state["rounds"] = int(benchmark_guard_state["rounds"]) + 1
+                for src_k, dst_k in (
+                    ("baseline", "baseline"),
+                    ("best", "best"),
+                    ("current", "current"),
+                    ("delta_pct", "delta_pct"),
+                ):
+                    val = payload.get(src_k)
+                    if isinstance(val, (int, float)):
+                        benchmark_guard_state[dst_k] = float(val)
+                decision = str(payload.get("decision") or "").strip().lower()
+                benchmark_guard_state["latest_decision"] = decision
+                if decision == "keep":
+                    benchmark_guard_state["kept_count"] = (
+                        int(benchmark_guard_state["kept_count"]) + 1
+                    )
+                elif decision == "revert":
+                    benchmark_guard_state["reverted_count"] = (
+                        int(benchmark_guard_state["reverted_count"]) + 1
+                    )
+                hyp = str(payload.get("hypothesis") or "").strip()
+                if hyp:
+                    benchmark_guard_state["latest_hypothesis"] = _scrub_worker_text(
+                        hyp, max_chars=140
+                    )
+                delta = benchmark_guard_state.get("delta_pct")
+                cur = benchmark_guard_state.get("current")
+                delta_str = f" ({delta:+.2f}%)" if isinstance(delta, (int, float)) else ""
+                _add_action(
+                    hermes_actions,
+                    {
+                        "event_seq": ev.event_seq,
+                        "event_type": etype,
+                        "label": (
+                            f"基准评估 #{benchmark_guard_state['rounds']} · "
+                            f"{decision or 'eval'} · {cur}{delta_str}"
+                        ),
+                        "detail": benchmark_guard_state["latest_hypothesis"],
+                        "tool_name": "benchmark_guard_evaluate",
+                        "status": "ok" if decision == "keep" else "warn",
+                        "duration_ms": None,
+                        "created_at": ev_ts,
+                    },
+                )
         elif etype.startswith("hermes.worker_"):
+            if etype == "hermes.worker_spawned":
+                latest_worker_spawn_seq = max(latest_worker_spawn_seq, ev.event_seq)
             if hermes_first_ts is None:
                 hermes_first_ts = ev_ts
             hermes_last_ts = ev_ts
@@ -2125,6 +2219,7 @@ def _build_dynamic_execution_graph(
             if etype == "hermes.worker_spawned":
                 _add_action(hermes_actions, item)
         elif etype == VERIFICATION_EVENT_ROUND_STARTED:
+            latest_argus_seq = max(latest_argus_seq, ev.event_seq)
             r_num = int(payload.get("round") or (latest_round + 1))
             if not active_stop_loss_pause:
                 stop_loss_triggered = False
@@ -2306,12 +2401,15 @@ def _build_dynamic_execution_graph(
         if w_dur is not None:
             role_stats["hephaestus"]["duration_ms"] += w_dur
         node_actions = list(worker_actions.get(w_id, []))
-        if not node_actions and w.get("last_action"):
+        last_action_text = str(w.get("last_action") or "").strip()
+        if last_action_text and (
+            not node_actions or node_actions[-1].get("label") != last_action_text
+        ):
             node_actions.append(
                 {
                     "event_seq": 0,
                     "event_type": "hermes.worker_activity",
-                    "label": str(w["last_action"]),
+                    "label": last_action_text,
                     "detail": str(w.get("summary") or w.get("stop_reason") or ""),
                     "tool_name": None,
                     "status": "error"
@@ -2567,6 +2665,12 @@ def _build_dynamic_execution_graph(
 
     any_active_worker = any(n["status"] == "running" for n in hephaestus_nodes)
     any_active_argus = any(n["status"] == "running" for n in argus_nodes)
+    newer_wave_after_argus = (
+        any_active_worker
+        and not any_active_argus
+        and latest_worker_spawn_seq > latest_argus_seq
+    )
+    effective_latest_verdict = None if newer_wave_after_argus else latest_verdict
 
     if stop_loss_triggered or run_status == RunStatus.AWAITING_HUMAN:
         zeus_status = "paused"
@@ -2581,7 +2685,9 @@ def _build_dynamic_execution_graph(
     else:
         zeus_status = "running"
 
-    if run_status == RunStatus.COMPLETED or latest_verdict == "pass":
+    if any_active_worker or any_active_argus:
+        hermes_status = "running"
+    elif run_status == RunStatus.COMPLETED or effective_latest_verdict == "pass":
         hermes_status = "completed"
     elif stop_loss_triggered or run_status in (RunStatus.PAUSED, RunStatus.AWAITING_HUMAN):
         hermes_status = "paused"
@@ -2589,7 +2695,7 @@ def _build_dynamic_execution_graph(
         hermes_status = "failed"
     elif run_status == RunStatus.CANCELLED:
         hermes_status = "cancelled"
-    elif any_active_worker or any_active_argus or run_status == RunStatus.RUNNING:
+    elif run_status == RunStatus.RUNNING:
         hermes_status = "running"
     else:
         hermes_status = "completed" if (hephaestus_nodes or hermes_actions) else "pending"
@@ -2767,9 +2873,10 @@ def _build_dynamic_execution_graph(
         "total_tool_calls": total_tool_calls,
         "total_tokens": total_tokens,
         "total_duration_ms": total_duration_ms,
-        "latest_verdict": latest_verdict,
+        "latest_verdict": effective_latest_verdict,
         "latest_round": latest_round,
         "stop_loss_triggered": stop_loss_triggered,
+        "benchmark_guard": benchmark_guard_state,
     }
 
 def _hermes_progress_summary(

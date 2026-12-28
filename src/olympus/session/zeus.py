@@ -292,7 +292,7 @@ def _build_active_run_progress_summary(runs: Sequence[Mapping[str, Any]]) -> str
                 return f"正在推进第 {round_num} 轮需求对齐（{phase_zh}）"
         status_str = str(run_entry.get("status") or "").lower()
         if status_str == "aligning":
-            return "正在重新对齐需求并更新验货单"
+            return "正在对齐需求并起草验货单"
         if status_str in ("designing", "planning"):
             return "正在推进架构设计与任务拆解"
         if status_str in ("running", "executing", "verifying", "repairing"):

@@ -1244,6 +1244,20 @@ class DynamicRoleTokenBreakdown(StrictModel):
     node_count: int = 0
 
 
+class DynamicBenchmarkGuardView(StrictModel):
+    guard_id: str = ""
+    direction: str = "lower_is_better"
+    baseline: float | None = None
+    best: float | None = None
+    current: float | None = None
+    delta_pct: float | None = None
+    rounds: int = 0
+    kept_count: int = 0
+    reverted_count: int = 0
+    latest_decision: str = ""
+    latest_hypothesis: str = ""
+
+
 class DynamicExecutionGraph(StrictModel):
     mode: Literal["dynamic_hermes"] = "dynamic_hermes"
     nodes: list[DynamicGraphNode] = Field(default_factory=list)
@@ -1257,6 +1271,7 @@ class DynamicExecutionGraph(StrictModel):
     ] | None = None
     latest_round: int = 0
     stop_loss_triggered: bool = False
+    benchmark_guard: DynamicBenchmarkGuardView | None = None
 
 
 class RunProjection(StrictModel):

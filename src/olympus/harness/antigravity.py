@@ -656,8 +656,9 @@ class AntigravityDriver:
         effective_thinking: str | None,
         on_handle: Callable[[ActiveTurnHandle], None] | None,
     ) -> TurnOutcome:
+        skip_diff_gate = bool(request.host_exec_mode)
         sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
-        baseline = snapshot_sandbox_state(sandbox)
+        baseline = None if skip_diff_gate else snapshot_sandbox_state(sandbox)
         command = [binary_path, "acp", "--stdio"]
         if not request.read_only and not request.disable_tools:
             command.append("--dangerously-skip-permissions")
@@ -1017,18 +1018,19 @@ class AntigravityDriver:
             diag = turn.clean(turn.diagnostic).strip()[:500]
             if diag:
                 reason = turn.format_classified_error(f"{reason}: {diag}")
-        gate = run_diff_gate(
-            sandbox,
-            baseline,
-            allowed_write_scope=request.write_scope,
-            forbidden_globs=request.forbidden_globs,
-            strict_scope=request.strict_scope,
-            forbidden_abs_paths=request.masked_host_paths,
-            check_escaping_symlinks=True,
-        )
-        if gate.rejected:
-            gate_reason = turn.clean(gate.rejection_message())
-            reason = f"{reason}; {gate_reason}" if reason else gate_reason
+        if baseline is not None:
+            gate = run_diff_gate(
+                sandbox,
+                baseline,
+                allowed_write_scope=request.write_scope,
+                forbidden_globs=request.forbidden_globs,
+                strict_scope=request.strict_scope,
+                forbidden_abs_paths=request.masked_host_paths,
+                check_escaping_symlinks=True,
+            )
+            if gate.rejected:
+                gate_reason = turn.clean(gate.rejection_message())
+                reason = f"{reason}; {gate_reason}" if reason else gate_reason
         return turn.finish(reason)
 
     @staticmethod
@@ -1103,8 +1105,9 @@ class AntigravityDriver:
         conversation_id = _resolve_conversation_arg(request)
         if conversation_id:
             command.extend(["--conversation", conversation_id])
+        skip_diff_gate = bool(request.host_exec_mode)
         sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
-        baseline = snapshot_sandbox_state(sandbox)
+        baseline = None if skip_diff_gate else snapshot_sandbox_state(sandbox)
         command = _wrap_command_with_isolation(
             command,
             masked_host_paths=request.masked_host_paths,
@@ -1177,18 +1180,19 @@ class AntigravityDriver:
             diag = turn.clean(turn.diagnostic).strip()[:500]
             if diag:
                 reason = turn.format_classified_error(f"{reason}: {diag}")
-        gate = run_diff_gate(
-            sandbox,
-            baseline,
-            allowed_write_scope=request.write_scope,
-            forbidden_globs=request.forbidden_globs,
-            strict_scope=request.strict_scope,
-            forbidden_abs_paths=request.masked_host_paths,
-            check_escaping_symlinks=True,
-        )
-        if gate.rejected:
-            gate_reason = turn.clean(gate.rejection_message())
-            reason = f"{reason}; {gate_reason}" if reason else gate_reason
+        if baseline is not None:
+            gate = run_diff_gate(
+                sandbox,
+                baseline,
+                allowed_write_scope=request.write_scope,
+                forbidden_globs=request.forbidden_globs,
+                strict_scope=request.strict_scope,
+                forbidden_abs_paths=request.masked_host_paths,
+                check_escaping_symlinks=True,
+            )
+            if gate.rejected:
+                gate_reason = turn.clean(gate.rejection_message())
+                reason = f"{reason}; {gate_reason}" if reason else gate_reason
         return turn.finish(reason)
 
 

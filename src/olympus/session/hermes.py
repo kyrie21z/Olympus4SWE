@@ -4641,6 +4641,19 @@ class HermesService:
                             reason="awaiting_user_escalation",
                             allowed_from=(RunStatus.CREATED, RunStatus.RUNNING, RunStatus.PAUSED),
                         )
+            elif orch_status == "completed":
+                for card in toolkit.dispatched_runs:
+                    if card.workflow_name == "hermes_orchestrator" and card.run_id:
+                        self._mark_orchestrator_run_status(
+                            card.run_id,
+                            RunStatus.COMPLETED,
+                            reason="hermes_turn_completed",
+                            allowed_from=(
+                                RunStatus.RUNNING,
+                                RunStatus.PAUSED,
+                                RunStatus.AWAITING_HUMAN,
+                            ),
+                        )
             toolkit.dispatched_runs = [
                 (
                     card.model_copy(update={"status": orch_status})

@@ -113,13 +113,38 @@ function verdictPillMeta(
 }
 
 function defaultSelectedNodeId(nodes: readonly DynamicGraphNode[]): string {
-  const running = nodes.find((n) => n.status === "running");
-  if (running) return running.node_id;
+  const runningArgus = [...nodes].reverse().find((n) => n.kind === "argus" && n.status === "running");
+  if (runningArgus) return runningArgus.node_id;
+  const runningWorker = [...nodes].reverse().find((n) => n.kind === "worker" && n.status === "running");
+  if (runningWorker) return runningWorker.node_id;
+  const runningAny = [...nodes].reverse().find((n) => n.status === "running");
+  if (runningAny) return runningAny.node_id;
   const argus = [...nodes].reverse().find((n) => n.kind === "argus");
   if (argus) return argus.node_id;
   const worker = [...nodes].reverse().find((n) => n.kind === "worker");
   if (worker) return worker.node_id;
   return nodes.find((n) => n.kind === "hermes")?.node_id ?? nodes[0]?.node_id ?? "";
+}
+
+function latestActionPreview(node: DynamicGraphNode): string | null {
+  const actions = node.actions ?? [];
+  if (actions.length === 0) return null;
+  const last = actions[actions.length - 1];
+  const tool = (last.tool_name ?? "").trim();
+  const label = (last.label ?? "").trim();
+  const detail = (last.detail ?? "").trim();
+  const parts: string[] = [];
+  if (tool && !label.includes(tool)) parts.push(tool);
+  if (label) parts.push(label);
+  else if (detail) parts.push(detail);
+  const text = parts.join(" · ").trim();
+  return text ? (text.length > 76 ? `${text.slice(0, 75)}…` : text) : null;
+}
+
+function prioritizeLaneNodes(nodes: readonly DynamicGraphNode[]): DynamicGraphNode[] {
+  const running = nodes.filter((n) => n.status === "running").reverse();
+  const rest = nodes.filter((n) => n.status !== "running").reverse();
+  return [...running, ...rest];
 }
 
 export interface DynamicExecutionGraphProps {
@@ -131,21 +156,33 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
   const { locale, t } = useI18n();
   const nodes = graph.nodes ?? [];
   const [selectedNodeId, setSelectedNodeId] = useState<string>(() => defaultSelectedNodeId(nodes));
+  const [userPinned, setUserPinned] = useState(false);
 
   useEffect(() => {
+    const autoTarget = defaultSelectedNodeId(nodes);
     if (!nodes.some((n) => n.node_id === selectedNodeId)) {
-      setSelectedNodeId(defaultSelectedNodeId(nodes));
+      setSelectedNodeId(autoTarget);
+      setUserPinned(false);
+    } else if (!userPinned && autoTarget && autoTarget !== selectedNodeId) {
+      setSelectedNodeId(autoTarget);
     }
-  }, [nodes, selectedNodeId]);
+  }, [nodes, selectedNodeId, userPinned]);
 
   const zeusNodes = useMemo(() => nodes.filter((n) => n.kind === "zeus"), [nodes]);
   const hermesNodes = useMemo(() => nodes.filter((n) => n.kind === "hermes"), [nodes]);
-  const workerNodes = useMemo(() => nodes.filter((n) => n.kind === "worker"), [nodes]);
-  const argusNodes = useMemo(() => nodes.filter((n) => n.kind === "argus"), [nodes]);
+  const workerNodes = useMemo(
+    () => prioritizeLaneNodes(nodes.filter((n) => n.kind === "worker")),
+    [nodes],
+  );
+  const argusNodes = useMemo(
+    () => prioritizeLaneNodes(nodes.filter((n) => n.kind === "argus")),
+    [nodes],
+  );
   const selected = nodes.find((n) => n.node_id === selectedNodeId) ?? nodes[0] ?? null;
 
   const formatNum = (n: number) => n.toLocaleString(locale);
   const verdictPill = verdictPillMeta(graph.latest_verdict, Boolean(graph.stop_loss_triggered), t);
+  const bg = graph.benchmark_guard ?? null;
   const breakdown = graph.role_breakdown ?? [];
   const maxRoleTokens = breakdown.reduce((m, b) => Math.max(m, b.total_tokens ?? 0), 0);
 
@@ -153,6 +190,7 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
     const tone = nodeTone(node);
     const isSelected = selected?.node_id === node.node_id;
     const isEscalatedArgus = node.kind === "argus" && node.verdict === "stop_loss";
+    const livePreview = latestActionPreview(node);
     return (
       <button
         key={node.node_id}
@@ -163,7 +201,10 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
         data-tone={tone}
         data-selected={isSelected ? "true" : "false"}
         aria-pressed={isSelected}
-        onClick={() => setSelectedNodeId(node.node_id)}
+        onClick={() => {
+          setSelectedNodeId(node.node_id);
+          setUserPinned(true);
+        }}
       >
         <div className="dg-node-top">
           <span className="dg-node-god">
@@ -203,6 +244,12 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
             </span>
           ) : null}
         </div>
+        {livePreview ? (
+          <div className="dg-node-live-action" data-testid="dg-node-live-action" title={livePreview}>
+            <span aria-hidden="true">{node.status === "running" ? "▶" : "•"}</span>
+            <span>{livePreview}</span>
+          </div>
+        ) : null}
         {isEscalatedArgus ? (
           <span className="dg-escalate-tag" data-testid="dg-stop-loss-escalate-tag">
             ↩ {t("自动升级回 Zeus 裁决")}
@@ -242,6 +289,34 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
           ) : null}
         </div>
       </header>
+
+      {bg ? (
+        <div className="dg-benchmark-strip" data-testid="dg-benchmark-guard">
+          <span className="dg-pill" data-tone={bg.latest_decision === "keep" ? "ok" : bg.latest_decision === "revert" ? "warn" : "live"}>
+            benchmark_guard · {bg.latest_decision || "frozen"}
+          </span>
+          {bg.baseline != null ? (
+            <span className="dg-bench-metric">
+              {t("基线")} <strong>{bg.baseline}</strong>
+              {bg.best != null ? (
+                <>
+                  {" → "}
+                  {t("最佳")} <strong>{bg.best}</strong>
+                </>
+              ) : null}
+              {bg.delta_pct != null ? ` (${bg.delta_pct > 0 ? "+" : ""}${bg.delta_pct.toFixed(2)}%)` : ""}
+            </span>
+          ) : null}
+          <span className="dg-bench-metric">
+            {t("轮次")} {bg.rounds ?? 0} · keep {bg.kept_count ?? 0} / revert {bg.reverted_count ?? 0}
+          </span>
+          {bg.latest_hypothesis ? (
+            <span className="dg-bench-hyp" title={bg.latest_hypothesis}>
+              {bg.latest_hypothesis}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="dg-flow" role="group" aria-label={t("动态角色拓扑流")}>
         <div className="dg-lane" data-lane="zeus">

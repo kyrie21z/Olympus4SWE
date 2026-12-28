@@ -1290,6 +1290,13 @@ class ZeusWebBridge:
 
     def _count_active_runs_for_project(self, project: ProjectRecord) -> int:
         active_run_ids: set[str] = set()
+
+        def _is_countably_active(status: str, workflow_name: str) -> bool:
+            if status not in _ACTIVE_RUN_STATUSES:
+                return False
+            # An idle hermes_orchestrator shell in 'created' status has no active workers yet.
+            return not (workflow_name == "hermes_orchestrator" and status == "created")
+
         with contextlib.suppress(Exception):
             runs = self.run_store.list_runs(
                 workspace_root=project.root_path,
@@ -1297,7 +1304,10 @@ class ZeusWebBridge:
                 include_archived=False,
             )
             for row in runs:
-                if str(row.get("status") or "") in _ACTIVE_RUN_STATUSES:
+                if _is_countably_active(
+                    str(row.get("status") or ""),
+                    str(row.get("workflow_name") or ""),
+                ):
                     active_run_ids.add(str(row["run_id"]))
 
         sub_db = Path(project.state_dir) / "olympus.db"
@@ -1310,9 +1320,14 @@ class ZeusWebBridge:
                     contextlib.suppress(sqlite3.Error, OSError),
                     contextlib.closing(open_sqlite_readonly(sub_db, timeout=2.0)) as conn,
                 ):
-                    rows = conn.execute("SELECT run_id, status FROM runs").fetchall()
+                    rows = conn.execute(
+                        "SELECT run_id, status, workflow_name FROM runs"
+                    ).fetchall()
                     for row in rows:
-                        if str(row["status"] or "") in _ACTIVE_RUN_STATUSES:
+                        if _is_countably_active(
+                            str(row["status"] or ""),
+                            str(row["workflow_name"] or ""),
+                        ):
                             active_run_ids.add(str(row["run_id"]))
         return len(active_run_ids)
 

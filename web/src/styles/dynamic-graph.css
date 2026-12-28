@@ -7,11 +7,60 @@
   .dg-shell {
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    padding: 14px;
+    gap: 10px;
+    padding: 12px;
     border-radius: var(--radius-lg);
     border: 1px solid var(--border);
     background: var(--card);
+  }
+
+  .dg-benchmark-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: var(--radius);
+    border: 1px solid color-mix(in srgb, var(--info) 30%, var(--border));
+    background: color-mix(in srgb, var(--info-surface) 45%, var(--card));
+    font-size: var(--text-xs);
+    color: var(--foreground);
+  }
+
+  .dg-bench-metric {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .dg-bench-hyp {
+    color: var(--muted-foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 440px;
+  }
+
+  .dg-node-live-action {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 2px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border);
+    font-size: 11px;
+    color: var(--muted-foreground);
+    overflow: hidden;
+  }
+
+  .dg-node-live-action > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dg-lane-nodes {
+    max-height: 230px;
+    overflow-y: auto;
   }
 
   .dg-header {

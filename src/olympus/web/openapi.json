@@ -3598,9 +3598,105 @@
         "title": "DivergencePoint",
         "type": "object"
       },
+      "DynamicBenchmarkGuardView": {
+        "additionalProperties": false,
+        "properties": {
+          "baseline": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline"
+          },
+          "best": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Best"
+          },
+          "current": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current"
+          },
+          "delta_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delta Pct"
+          },
+          "direction": {
+            "default": "lower_is_better",
+            "title": "Direction",
+            "type": "string"
+          },
+          "guard_id": {
+            "default": "",
+            "title": "Guard Id",
+            "type": "string"
+          },
+          "kept_count": {
+            "default": 0,
+            "title": "Kept Count",
+            "type": "integer"
+          },
+          "latest_decision": {
+            "default": "",
+            "title": "Latest Decision",
+            "type": "string"
+          },
+          "latest_hypothesis": {
+            "default": "",
+            "title": "Latest Hypothesis",
+            "type": "string"
+          },
+          "reverted_count": {
+            "default": 0,
+            "title": "Reverted Count",
+            "type": "integer"
+          },
+          "rounds": {
+            "default": 0,
+            "title": "Rounds",
+            "type": "integer"
+          }
+        },
+        "title": "DynamicBenchmarkGuardView",
+        "type": "object"
+      },
       "DynamicExecutionGraph": {
         "additionalProperties": false,
         "properties": {
+          "benchmark_guard": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DynamicBenchmarkGuardView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "edges": {
             "items": {
               "$ref": "#/components/schemas/DynamicGraphEdge"

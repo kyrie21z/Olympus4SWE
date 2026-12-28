@@ -522,10 +522,11 @@ class WorkerOrchestrator:
         self,
         run_id: str,
         *,
-        worker_id: str,
-        worker_role: str,
+        worker_id: str | None = None,
+        worker_role: str | None = None,
+        reason: str | None = None,
     ) -> None:
-        """Advance a newly created or paused backing run to RUNNING on worker spawn.
+        """Advance a newly created or paused backing run to RUNNING.
 
         Terminal or other non-resumable statuses are left untouched.
         """
@@ -540,6 +541,13 @@ class WorkerOrchestrator:
                 RunStatus.AWAITING_HUMAN,
             ):
                 return
+            detail: dict[str, Any] = {}
+            if worker_id is not None:
+                detail["worker_id"] = worker_id
+            if worker_role is not None:
+                detail["worker_role"] = worker_role
+            if reason is not None:
+                detail["reason"] = reason
             try:
                 self.store.set_run_status(
                     run_id,
@@ -547,12 +555,12 @@ class WorkerOrchestrator:
                     expected_revision=int(snap["state_revision"]),
                     actor="hermes",
                     stage="hermes_orchestrator",
-                    detail={"worker_id": worker_id, "worker_role": worker_role},
+                    detail=detail,
                 )
                 return
             except ConcurrencyConflictError:
                 continue
-            except Exception:  # noqa: BLE001 - never fail worker spawn on non-fatal status transition
+            except Exception:  # noqa: BLE001 - never fail caller on non-fatal status transition
                 return
 
     def _mark_backing_run_paused(self, run_id: str, *, reason: str) -> None:
@@ -728,6 +736,7 @@ class WorkerOrchestrator:
             raise WorkerGuardrailError("WorkerOrchestrator has been shut down.")
         plan = HermesPlanPayload.model_validate({"steps": list(steps)})
         target_run_id = run_id or self._ensure_backing_run(thread_id)
+        self._mark_backing_run_running(target_run_id, reason="plan_updated")
         clean_delegation_id = (
             delegation_id.strip()
             if isinstance(delegation_id, str) and delegation_id.strip()

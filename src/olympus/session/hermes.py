@@ -4731,6 +4731,7 @@ class HermesService:
                             RunStatus.COMPLETED,
                             reason="hermes_turn_completed",
                             allowed_from=(
+                                RunStatus.CREATED,
                                 RunStatus.RUNNING,
                                 RunStatus.PAUSED,
                                 RunStatus.AWAITING_HUMAN,

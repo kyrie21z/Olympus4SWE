@@ -2607,6 +2607,15 @@ def _build_dynamic_execution_graph(
                         combined_actions.append(act)
             verdict_val = r_entry["verdict"]
             round_label = f"Argus 独立验货 · 第 {r_key} 轮"
+            raw_v_plan_step = matched_vw.get("plan_step_id") if matched_vw else None
+            v_plan_step_id = (
+                str(raw_v_plan_step).strip()
+                if isinstance(raw_v_plan_step, str) and raw_v_plan_step.strip()
+                else (worker_spawn_plan_steps.get(w_id) if w_id else None)
+            )
+            matched_v_plan = (
+                latest_plan_by_id.get(v_plan_step_id) if v_plan_step_id else None
+            )
             argus_nodes.append(
                 {
                     "node_id": f"argus:round-{r_key}",
@@ -2618,9 +2627,11 @@ def _build_dynamic_execution_graph(
                     "status": r_entry["status"],
                     "is_planned": False,
                     "node_state": "actual",
-                    "plan_step_id": None,
-                    "plan_phase": None,
-                    "plan_depends_on": [],
+                    "plan_step_id": v_plan_step_id,
+                    "plan_phase": matched_v_plan["phase"] if matched_v_plan else None,
+                    "plan_depends_on": (
+                        list(matched_v_plan["depends_on"]) if matched_v_plan else []
+                    ),
                     "trigger_condition": "",
                     "verdict": verdict_val,
                     "round_index": r_key,
@@ -2704,6 +2715,15 @@ def _build_dynamic_execution_graph(
                         ),
                     }
                 )
+            raw_v_plan_step = vw.get("plan_step_id")
+            v_plan_step_id = (
+                str(raw_v_plan_step).strip()
+                if isinstance(raw_v_plan_step, str) and raw_v_plan_step.strip()
+                else worker_spawn_plan_steps.get(w_id)
+            )
+            matched_v_plan = (
+                latest_plan_by_id.get(v_plan_step_id) if v_plan_step_id else None
+            )
             argus_nodes.append(
                 {
                     "node_id": f"argus:worker-{w_id}",
@@ -2717,9 +2737,11 @@ def _build_dynamic_execution_graph(
                     "status": "passed" if verdict_val == "pass" else w_status,
                     "is_planned": False,
                     "node_state": "actual",
-                    "plan_step_id": None,
-                    "plan_phase": None,
-                    "plan_depends_on": [],
+                    "plan_step_id": v_plan_step_id,
+                    "plan_phase": matched_v_plan["phase"] if matched_v_plan else None,
+                    "plan_depends_on": (
+                        list(matched_v_plan["depends_on"]) if matched_v_plan else []
+                    ),
                     "trigger_condition": "",
                     "verdict": verdict_val,
                     "round_index": idx,
@@ -2926,10 +2948,22 @@ def _build_dynamic_execution_graph(
     current_wave_passed = effective_latest_verdict == "pass"
 
     materialized_step_to_node: dict[str, str] = {}
-    for hn in hephaestus_nodes:
-        step_id = hn.get("plan_step_id")
+    for actual_node in (*hephaestus_nodes, *argus_nodes):
+        step_id = actual_node.get("plan_step_id")
         if isinstance(step_id, str) and step_id:
-            materialized_step_to_node[step_id] = hn["node_id"]
+            materialized_step_to_node[step_id] = actual_node["node_id"]
+    if argus_nodes:
+        fallback_argus_node_id = argus_nodes[-1]["node_id"]
+        for vw in verifier_workers:
+            vw_id = str(vw.get("worker_id") or "").strip()
+            raw_vw_step = vw.get("plan_step_id")
+            vw_step = (
+                str(raw_vw_step).strip()
+                if isinstance(raw_vw_step, str) and raw_vw_step.strip()
+                else worker_spawn_plan_steps.get(vw_id)
+            )
+            if vw_step and vw_step not in materialized_step_to_node:
+                materialized_step_to_node[vw_step] = fallback_argus_node_id
 
     planned_nodes: list[dict[str, Any]] = []
     step_id_to_node_id: dict[str, str] = dict(materialized_step_to_node)

@@ -705,3 +705,93 @@ def test_v041_update_plan_mcp_tool_validation_and_telemetry(tmp_path: Path) -> N
         {"steps": [{"id": f"s{i}", "label": f"Step {i}"} for i in range(21)]},
     )
     assert too_many_err.startswith("Error:")
+
+    # Carbon R1 P1-1: update_plan advances backing run to RUNNING immediately (before spawn_worker)
+    backing_run = store.get_run(parsed["run_id"])
+    assert backing_run["status"] == RunStatus.RUNNING
+
+
+def test_v041_verifier_worker_plan_step_id_materializes_in_place(tmp_path: Path) -> None:
+    """Carbon R1 P1-2: verifier worker with plan_step_id materializes without duplicate ghost."""
+    from olympus.session.worker_orchestrator import WorkerOrchestrator
+
+    store = RunStore(tmp_path / "runs.db")
+    orch = WorkerOrchestrator(
+        store=store, workspace_root=tmp_path, state_dir=tmp_path / ".olympus"
+    )
+    receipt = orch.update_plan(
+        [
+            {"id": "step-impl", "label": "Implement fix", "phase": "implement", "status": "done"},
+            {
+                "id": "step-verify",
+                "label": "Targeted verifier pass",
+                "phase": "verify",
+                "status": "pending",
+                "depends_on": ["step-impl"],
+            },
+        ],
+        thread_id="hth-verifier-mat",
+    )
+    run_id = receipt["run_id"]
+    # Backing run already RUNNING from update_plan alone (P1-1)
+    assert store.get_run(run_id)["status"] == RunStatus.RUNNING
+
+    base = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
+    store.create_hermes_worker(
+        WorkerRecord(
+            worker_id="wrk-impl-v",
+            run_id=run_id,
+            thread_id="hth-verifier-mat",
+            title="Implement fix",
+            worker_role="builder",
+            status="completed",
+            driver_name="pi",
+            plan_step_id="step-impl",
+            created_at=base,
+            updated_at=base + timedelta(seconds=10),
+            finished_at=base + timedelta(seconds=10),
+        )
+    )
+    store.create_hermes_worker(
+        WorkerRecord(
+            worker_id="wrk-ver-v",
+            run_id=run_id,
+            thread_id="hth-verifier-mat",
+            title="Targeted verifier pass",
+            worker_role="verifier",
+            status="running",
+            driver_name="pi",
+            plan_step_id="step-verify",
+            created_at=base + timedelta(seconds=12),
+            updated_at=base + timedelta(seconds=15),
+        )
+    )
+
+    # Branch A: verifier worker without verification.round_started events
+    proj_a = RunProjection.model_validate(build_run_projection(store, tmp_path, run_id))
+    ga = proj_a.dynamic_execution_graph
+    assert ga is not None
+    assert "plan:step-verify" not in {n.node_id for n in ga.nodes}
+    ver_node_a = next(n for n in ga.nodes if n.node_id == "argus:worker-wrk-ver-v")
+    assert ver_node_a.plan_step_id == "step-verify"
+    assert ver_node_a.is_planned is False
+    assert ga.plan_progress.running_facts == 1
+    assert ga.plan_progress.planned_remaining == 1  # only fence:l0-delivery remains
+    assert ga.plan_progress.next_step_label == "L0 验货交付"
+
+    # Branch B: with verification.round_started event matching verifier worker
+    store.append_event(
+        run_id=run_id,
+        stage="verify",
+        event_type=VERIFICATION_EVENT_ROUND_STARTED,
+        actor="argus",
+        payload={"round": 1, "max_rounds": 2, "verifier_driver": "pi"},
+    )
+    proj_b = RunProjection.model_validate(build_run_projection(store, tmp_path, run_id))
+    gb = proj_b.dynamic_execution_graph
+    assert gb is not None
+    assert "plan:step-verify" not in {n.node_id for n in gb.nodes}
+    ver_node_b = next(n for n in gb.nodes if n.node_id == "argus:round-1")
+    assert ver_node_b.plan_step_id == "step-verify"
+    assert gb.plan_progress.planned_remaining == 1
+    assert gb.plan_progress.next_step_label == "L0 验货交付"

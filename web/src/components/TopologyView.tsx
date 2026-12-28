@@ -435,11 +435,13 @@ function workflowBadge(projection: RunProjection | null): string {
 function ProductVerificationCard({
   workbench,
   runId,
+  openTemplates,
   verification,
   output,
 }: {
   workbench: Workbench;
   runId: string;
+  openTemplates?: () => void;
   verification: ProductVerificationView;
   output: DeliveryOutputView | null;
 }) {
@@ -551,7 +553,8 @@ function ProductVerificationCard({
           </button>
         ) : null}
       </div>
-      <BrowserEvidence key={runId + ":" + verification.event_seq} verification={verification} shotUrl={shotUrl} />
+      <BrowserEvidence key={runId + ":" + verification.event_seq} verification={verification}
+        shotUrl={shotUrl} openTemplates={openTemplates} />
     </article>
   );
 }
@@ -665,6 +668,14 @@ function DeliveryAcceptanceSection({ workbench, projection }: { workbench: Workb
           workbench={workbench}
           runId={projection.run_id}
           verification={productVerification}
+          openTemplates={projection.spec?.deliverable_kind === "web_app" ? () => {
+            workbench.setView("design");
+            const panel = document.querySelector<HTMLDetailsElement>("#run-spec-detail .browser-templates");
+            if (!panel) return;
+            panel.open = true;
+            panel.querySelector("summary")?.focus();
+            panel.scrollIntoView({ block: "start" });
+          } : undefined}
           output={deliveryOutput}
         />
       ) : null}

@@ -66,9 +66,10 @@ function Result({ status }: { status: string }) {
   }
 }
 
-export function BrowserEvidence({ verification, shotUrl }: {
+export function BrowserEvidence({ verification, shotUrl, openTemplates }: {
   verification: Verification;
   shotUrl: string | null;
+  openTemplates?: () => void;
 }) {
   const t = useT();
   const checks = verification.checks ?? [];
@@ -103,7 +104,11 @@ export function BrowserEvidence({ verification, shotUrl }: {
       </div>
 
       {suite?.status === "skipped" && !steps.length ? (
-        <p className="card-note">{t("未配置业务用例，首页探测不计作业务测试。")}</p>
+        <p className="card-note">{t("未配置业务用例，首页探测不计作业务测试。")}
+          {openTemplates && <button type="button" className="btn btn-quiet" onClick={openTemplates}>
+            {t("查看推荐模板")}
+          </button>}
+        </p>
       ) : null}
       {current ? (
         <div className="browser-proof-grid">

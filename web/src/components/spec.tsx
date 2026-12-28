@@ -10,6 +10,7 @@ import { formatSchemaFields } from "../lib/designStructure";
 import { splitRequirementText } from "../lib/goalSpecGuide";
 import { unresolvedAmbiguities } from "../lib/labels";
 import { DesignArchitecture } from "./DesignArchitecture";
+import { BrowserTemplates } from "./BrowserTemplates";
 import { RequirementQuality } from "./RequirementQuality";
 import { Badge, Card, DataTable, KeyValues, Mono, Notice, Row } from "./ui";
 
@@ -294,6 +295,11 @@ export function GoalSpecCard({ spec, projection, workbench }: {
             <RequirementQuality key={`quality:${projection.run_id}:${spec.content_hash}`} spec={spec} />
           </div>
         )}
+
+        <BrowserTemplates
+          key={`${projection.run_id}:${spec.version}:${spec.content_hash}:${projection.spec_approved}`}
+          spec={spec} approved={Boolean(projection.spec_approved)}
+        />
 
         <section className="goalspec-section">
           <div className="goalspec-section-head">

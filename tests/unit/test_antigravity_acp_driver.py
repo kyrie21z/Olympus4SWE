@@ -143,6 +143,17 @@ for raw in sys.stdin:
         elif cid == "thought_level":
             if os.environ.get("FAKE_SILENT_DOWNGRADE") == "1":
                 current_thinking = "low"
+            elif os.environ.get("FAKE_OMIT_THOUGHT_LEVEL") == "1":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "configOptions": [
+                            opt for opt in config_options() if opt["id"] != "thought_level"
+                        ]
+                    },
+                })
+                continue
             else:
                 current_thinking = val
         elif cid == "mode":
@@ -178,14 +189,80 @@ for raw in sys.stdin:
                 "error": {"code": 503, "message": "stream disconnected: 503 service unavailable"},
             })
             continue
+        if prompt_text == "multi_chunk_no_msgid":
+            for part in ("hel", "lo ", "wor", "ld"):
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": part},
+                        },
+                    },
+                })
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 10, "outputTokens": 4},
+                },
+            })
+            continue
+        if prompt_text == "pure_tool_loop":
+            for i in range(1, 5):
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": f"loop-{i}",
+                            "title": "read_file",
+                            "status": "in_progress",
+                        },
+                    },
+                })
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": f"loop-{i}",
+                            "title": "read_file",
+                            "status": "completed",
+                            "rawInput": {"Path": f"file{i}.txt"},
+                            "rawOutput": "ok",
+                        },
+                    },
+                })
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 20, "outputTokens": 5},
+                },
+            })
+            continue
         if prompt_text == "perm_check":
-            # Request write tool permission first, then MCP tool permission.
+            # Standard ACP v1 RequestPermissionParams shape (title + rawInput, no name/args).
             send({
                 "jsonrpc": "2.0",
                 "id": 901,
                 "method": "session/request_permission",
                 "params": {
-                    "toolCall": {"name": "write_file", "kind": "edit", "args": {"Path": "x.txt"}},
+                    "toolCall": {
+                        "toolCallId": "c1",
+                        "title": "Write x.txt",
+                        "kind": "edit",
+                        "rawInput": {"Path": "x.txt"},
+                    },
                     "options": [
                         {"optionId": "allow_opt", "kind": "allow_once"},
                         {"optionId": "reject_opt", "kind": "reject_once"},
@@ -200,9 +277,10 @@ for raw in sys.stdin:
                 "method": "session/request_permission",
                 "params": {
                     "toolCall": {
-                        "name": "call_mcp_tool",
+                        "toolCallId": "c2",
+                        "title": "call_mcp_tool",
                         "kind": "execute",
-                        "args": {"ServerName": "olympus_hermes", "ToolName": "status"},
+                        "rawInput": {"ServerName": "olympus_hermes", "ToolName": "status"},
                     },
                     "options": [
                         {"optionId": "allow_opt", "kind": "allow_once"},
@@ -442,6 +520,15 @@ def test_strict_thinking_level_and_helium_high_only_guard(
     )
     assert downgraded.completed is False
     assert downgraded.stop_reason.startswith("thinking_level_downgrade_rejected:")
+    monkeypatch.delenv("FAKE_SILENT_DOWNGRADE")
+
+    # Omitting thought_level from set_config_option response must also fail closed.
+    monkeypatch.setenv("FAKE_OMIT_THOUGHT_LEVEL", "1")
+    omitted = driver.run_turn(
+        _req(acp_agy.parent, "hi", model="gemini-4-neon", thinking_level="high")
+    )
+    assert omitted.completed is False
+    assert omitted.stop_reason.startswith("thinking_level_downgrade_rejected:")
 
 
 @pytest.mark.parametrize(
@@ -497,24 +584,115 @@ def test_acp_read_only_and_disable_tools_permission_boundaries(
 def test_bwrap_command_wrapping_for_masked_paths_and_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import subprocess
+
     ws = tmp_path / "ws"
     ws.mkdir()
-    secret_dir = tmp_path / "holdout"
+    secret_dir = ws / "holdout"
     secret_dir.mkdir()
+    secret_file = secret_dir / "answers.txt"
+    secret_file.write_text("TOP_SECRET_HOLDOUT", encoding="utf-8")
+
+    # 1. Ordering unit check: --ro-bind MUST strictly precede --tmpfs so tmpfs stays on top.
     monkeypatch.setattr(agy_mod, "probe_bwrap_tmpfs", lambda: "/usr/bin/bwrap")
     monkeypatch.setattr(
         "olympus.harness.holdout_isolation.probe_bwrap_tmpfs", lambda: "/usr/bin/bwrap"
     )
     cmd = agy_mod._wrap_command_with_isolation(
         ["/usr/bin/agy", "acp", "--stdio"],
-        masked_host_paths=[str(secret_dir)],
+        masked_host_paths=[str(secret_dir), str(ws / "nonexistent_dir")],
         read_only=True,
         workspace_path=ws,
     )
     assert cmd[0] == "/usr/bin/bwrap"
-    assert "--tmpfs" in cmd
-    assert str(secret_dir.resolve()) in cmd
-    assert "--ro-bind" in cmd
-    assert str(ws.resolve()) in cmd
-    assert cmd.index("--ro-bind") < cmd.index("--")
+    assert "--ro-bind" in cmd and "--tmpfs" in cmd
+    assert cmd.index("--ro-bind") < cmd.index("--tmpfs") < cmd.index("--")
     assert cmd[cmd.index("--") + 1 :] == ["/usr/bin/agy", "acp", "--stdio"]
+    # Non-existent masked path inside workspace must NOT be created under read_only=True.
+    assert not (ws / "nonexistent_dir").exists()
+
+    # 2. Live kernel bwrap check (when available on host): holdout file inside ws is invisible!
+    monkeypatch.undo()
+    from olympus.harness.holdout_isolation import probe_bwrap_tmpfs
+
+    if probe_bwrap_tmpfs() is not None:
+        cat_cmd = agy_mod._wrap_command_with_isolation(
+            ["/bin/cat", str(secret_file)],
+            masked_host_paths=[str(secret_dir)],
+            read_only=True,
+            workspace_path=ws,
+        )
+        res = subprocess.run(cat_cmd, capture_output=True, text=True, check=False)
+        assert res.returncode != 0
+        assert "TOP_SECRET_HOLDOUT" not in res.stdout
+
+
+def test_acp_permission_read_only_is_fail_closed_and_supports_acp_mcp_formats() -> None:
+    opts = [
+        {"optionId": "allow_opt", "kind": "allow_once"},
+        {"optionId": "reject_opt", "kind": "reject_once"},
+    ]
+    declared = frozenset({"olympus_hermes"})
+
+    # Unknown / switch_mode / other / missing kind must be REJECTED fail-closed in read_only mode.
+    for bad_tool in (
+        {"title": "Switch mode", "kind": "switch_mode"},
+        {"title": "Unknown action", "kind": "other"},
+        {"title": "Opaque tool"},
+        {"title": "Run shell", "kind": "execute"},
+    ):
+        res = agy_mod._select_permission_option(
+            {"toolCall": bad_tool, "options": opts},
+            read_only=True,
+            disable_tools=False,
+            declared_mcp_names=declared,
+        )
+        assert res["outcome"]["optionId"] == "reject_opt"
+
+    # Explicit read-only kinds (read/search/think) are allowed when disable_tools=False.
+    for ro_kind in ("read", "search", "think"):
+        res = agy_mod._select_permission_option(
+            {"toolCall": {"title": "Inspect file", "kind": ro_kind}, "options": opts},
+            read_only=True,
+            disable_tools=False,
+            declared_mcp_names=declared,
+        )
+        assert res["outcome"]["optionId"] == "allow_opt"
+
+    # Standard ACP v1 MCP formats (rawInput.ServerName, mcp_<srv>_, mcp:<srv>:, mcp__<srv>__).
+    for mcp_call in (
+        {
+            "title": "call_mcp_tool",
+            "kind": "execute",
+            "rawInput": {"ServerName": "olympus_hermes", "ToolName": "status"},
+        },
+        {"title": "mcp_olympus_hermes_status", "kind": "execute"},
+        {"title": "mcp:olympus_hermes:status", "kind": "execute"},
+        {"title": "mcp__olympus_hermes__status", "kind": "execute"},
+    ):
+        res = agy_mod._select_permission_option(
+            {"toolCall": mcp_call, "options": opts},
+            read_only=True,
+            disable_tools=True,
+            declared_mcp_names=declared,
+        )
+        assert res["outcome"]["optionId"] == "allow_opt"
+
+
+def test_acp_max_steps_handles_missing_message_id_and_pure_tool_loops(
+    acp_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agy_mod, "probe_bwrap_tmpfs", lambda: None)
+    driver = AntigravityDriver()
+
+    # 4 streaming chunks without messageId in a single turn must count as 1 step (max_steps=1 OK).
+    ok = driver.run_turn(_req(acp_agy.parent, "multi_chunk_no_msgid", max_steps=1))
+    assert ok.completed is True
+    assert ok.final_content == "hello world"
+    assert ok.steps_taken == 1
+
+    # Pure tool-call loop with 4 rounds must hit max_steps_exceeded at max_steps=2.
+    stopped = driver.run_turn(_req(acp_agy.parent, "pure_tool_loop", max_steps=2))
+    assert stopped.completed is False
+    assert stopped.stop_reason == "max_steps_exceeded"
+    assert stopped.steps_taken > 2

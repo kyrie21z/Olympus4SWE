@@ -234,6 +234,23 @@ def get_driver_capabilities(driver: AgentDriver) -> DriverCapabilities:
     declared = getattr(driver, "capabilities", None)
     if isinstance(declared, DriverCapabilities):
         return declared
+    canonical = _canonical_driver_name(str(getattr(driver, "name", "") or ""))
+    if canonical == "antigravity":
+        from olympus.harness.antigravity import antigravity_capabilities
+
+        return antigravity_capabilities(binary=getattr(driver, "binary", None))
+    if canonical in {"pi", "opencode", "codebuddy", "codex", "zcode", "claude_code"}:
+        from olympus.harness.holdout_isolation import probe_bwrap_tmpfs
+
+        has_bwrap = probe_bwrap_tmpfs() is not None
+        return DriverCapabilities(
+            persistent_session=(canonical != "codex"),
+            native_mcp=(canonical != "zcode"),
+            thinking_level=(canonical in {"pi", "codebuddy"}),
+            os_bwrap=has_bwrap,
+            read_only_enforcement=True,
+            acp_protocol=False,
+        )
     return DriverCapabilities(
         persistent_session=bool(getattr(driver, "supports_persistent_session", False)),
         native_mcp=bool(getattr(driver, "supports_mcp_servers", False)),
@@ -242,6 +259,26 @@ def get_driver_capabilities(driver: AgentDriver) -> DriverCapabilities:
         read_only_enforcement=bool(getattr(driver, "supports_read_only", True)),
         acp_protocol=bool(getattr(driver, "supports_acp_protocol", False)),
     )
+
+
+def merge_fallback_settings(
+    fallback_driver: str | None,
+    fallback_model: str | None,
+    env: Mapping[str, str],
+) -> tuple[str | None, str | None]:
+    """Merge explicit fallback overrides with ``OLYMPUS_FALLBACK_*`` env vars consistently."""
+    eff_driver = (fallback_driver or "").strip() or None
+    eff_model = (fallback_model or "").strip() or None
+    if eff_driver is None and eff_model is None:
+        return resolve_fallback_driver_env(env)
+    if eff_driver is None:
+        env_driver, _ = resolve_fallback_driver_env(env)
+        return env_driver, eff_model
+    if eff_model is None and "@" not in eff_driver:
+        env_driver, env_model = resolve_fallback_driver_env(env)
+        if env_driver and _canonical_driver_name(env_driver) == _canonical_driver_name(eff_driver):
+            eff_model = env_model
+    return eff_driver, eff_model
 
 
 class McpServerSpec(StrictModel):
@@ -831,11 +868,11 @@ class ExecutionDriversConfig(StrictModel):
 
     def default_thinking_for_driver(self, driver_name: str) -> str | None:
         """Return default thinking_level scoped to ``driver_name`` when slot targets exist."""
-        normalized = driver_name.strip().lower()
+        normalized = _canonical_driver_name(driver_name)
         targets = self._slot_targets()
         if not targets:
             return self.thinking_level
-        matching = [t for t in targets if t.driver == normalized]
+        matching = [t for t in targets if _canonical_driver_name(t.driver) == normalized]
         if not matching:
             return None
         levels = {t.thinking_level for t in matching}
@@ -855,10 +892,10 @@ class ExecutionDriversConfig(StrictModel):
 
     def model_thinking_map_for_driver(self, driver_name: str) -> dict[str, str | None]:
         """Map exact model IDs to per-slot ``thinking_level`` for ``driver_name``."""
-        normalized = driver_name.strip().lower()
+        normalized = _canonical_driver_name(driver_name)
         result: dict[str, str | None] = {}
         for target in self._slot_targets():
-            if target.driver == normalized and target.model:
+            if _canonical_driver_name(target.driver) == normalized and target.model:
                 result[target.model] = target.thinking_level
         return result
 
@@ -910,19 +947,9 @@ class ExecutionDriversConfig(StrictModel):
                 values[field_name] = value
             elif setting := environ.get(f"OLYMPUS_{field_name.upper()}", "").strip():
                 values[field_name] = setting
-        eff_fb_driver = (fallback_driver or "").strip() or None
-        eff_fb_model = (fallback_model or "").strip() or None
-        if eff_fb_driver is None and eff_fb_model is None:
-            env_fb_driver, env_fb_model = resolve_fallback_driver_env(environ)
-            eff_fb_driver = env_fb_driver
-            eff_fb_model = env_fb_model
-        elif eff_fb_driver is None:
-            env_fb_driver, _ = resolve_fallback_driver_env(environ)
-            eff_fb_driver = env_fb_driver
-        elif eff_fb_model is None and "@" not in eff_fb_driver:
-            env_fb_driver, env_fb_model = resolve_fallback_driver_env(environ)
-            if env_fb_driver == eff_fb_driver.lower():
-                eff_fb_model = env_fb_model
+        eff_fb_driver, eff_fb_model = merge_fallback_settings(
+            fallback_driver, fallback_model, environ
+        )
         if eff_fb_driver is not None:
             values["fallback_driver"] = eff_fb_driver
         if eff_fb_model is not None:
@@ -1122,20 +1149,32 @@ class QuotaFallbackDriver:
         self,
         primary: AgentDriver,
         *,
-        fallback_factory: DriverFactory,
-        fallback_driver_name: str,
+        fallback_factory: DriverFactory | None = None,
+        fallback_driver_name: str | None = None,
         fallback_model: str | None = None,
+        fallback_routes: Mapping[str, tuple[DriverFactory, str, str | None]] | None = None,
         store: RunStore | None = None,
         run_id: str | None = None,
         default_thinking_level: str | None = None,
+        model_thinking_levels: Mapping[str, str | None] | None = None,
     ) -> None:
         self._primary = primary
         self._fallback_factory = fallback_factory
-        self._fallback_driver_name = _canonical_driver_name(fallback_driver_name)
+        self._fallback_driver_name = (
+            _canonical_driver_name(fallback_driver_name) if fallback_driver_name else None
+        )
         self._fallback_model = (fallback_model or "").strip() or None
+        self._fallback_routes: dict[str, tuple[DriverFactory, str, str | None]] = {
+            k.strip(): (factory, _canonical_driver_name(drv), (mdl or "").strip() or None)
+            for k, (factory, drv, mdl) in (fallback_routes or {}).items()
+            if k.strip()
+        }
         self._store = store
         self._run_id = run_id
         self._default_thinking_level = default_thinking_level
+        self._model_thinking_levels: dict[str, str | None] = {
+            k.strip(): v for k, v in (model_thinking_levels or {}).items() if k.strip()
+        }
         self.name = primary.name
 
     @property
@@ -1158,6 +1197,26 @@ class QuotaFallbackDriver:
     def records_usage_internally(self) -> bool:
         return bool(getattr(self._primary, "records_usage_internally", False))
 
+    def _resolve_effective_thinking(self, request: DriverTurnRequest) -> str | None:
+        if request.thinking_level is not None:
+            return request.thinking_level
+        if request.model and request.model in self._model_thinking_levels:
+            return self._model_thinking_levels[request.model]
+        return self._default_thinking_level
+
+    def _resolve_route(
+        self, request: DriverTurnRequest
+    ) -> tuple[DriverFactory, str, str | None] | None:
+        if request.model and request.model in self._fallback_routes:
+            return self._fallback_routes[request.model]
+        if self._fallback_factory is not None and self._fallback_driver_name is not None:
+            return (
+                self._fallback_factory,
+                self._fallback_driver_name,
+                self._fallback_model,
+            )
+        return None
+
     def run_turn(
         self,
         request: DriverTurnRequest,
@@ -1174,15 +1233,75 @@ class QuotaFallbackDriver:
         if error_kind not in QUOTA_FALLBACK_ERROR_KINDS:
             return primary_outcome
 
-        effective_thinking = request.thinking_level or self._default_thinking_level
-        fb_model = self._fallback_model
+        route = self._resolve_route(request)
+        if route is None:
+            return primary_outcome
+        fb_factory, fb_driver_name, fb_model = route
+
+        primary_canonical = _canonical_driver_name(
+            primary_outcome.driver_name or self._primary.name
+        )
+        if fb_driver_name == primary_canonical and (
+            fb_model is None or fb_model == request.model
+        ):
+            return primary_outcome
+
+        effective_thinking = self._resolve_effective_thinking(request)
+        fallback_driver = fb_factory()
+        if effective_thinking is not None and not get_driver_capabilities(
+            fallback_driver
+        ).thinking_level:
+            reject_reason = (
+                f"thinking_level_downgrade_rejected: fallback driver {fb_driver_name!r} "
+                f"does not support thinking_level={effective_thinking!r}"
+            )
+            reject_payload: dict[str, Any] = {
+                "primary_driver": primary_outcome.driver_name or self._primary.name,
+                "primary_model": request.model,
+                "fallback_driver": fb_driver_name,
+                "fallback_model": fb_model,
+                "error_kind": error_kind,
+                "primary_stop_reason": primary_outcome.stop_reason[:300],
+                "thinking_level": effective_thinking,
+                "rejected_reason": reject_reason,
+            }
+            if on_event is not None:
+                with suppress(Exception):
+                    on_event("driver.quota_fallback", dict(reject_payload))
+            if self._store is not None and self._run_id:
+                with suppress(Exception):
+                    self._store.append_event(
+                        run_id=self._run_id,
+                        stage="orchestrate",
+                        actor=request.actor,
+                        event_type="driver.quota_fallback",
+                        payload=reject_payload,
+                    )
+            merged_receipt = dict(primary_outcome.receipt)
+            merged_receipt["quota_fallback"] = reject_payload
+            return TurnOutcome(
+                completed=False,
+                stop_reason=reject_reason,
+                final_content="",
+                steps_taken=primary_outcome.steps_taken,
+                total_input_tokens=primary_outcome.total_input_tokens,
+                total_output_tokens=primary_outcome.total_output_tokens,
+                total_cache_read_tokens=primary_outcome.total_cache_read_tokens,
+                total_cache_write_tokens=primary_outcome.total_cache_write_tokens,
+                total_reasoning_tokens=primary_outcome.total_reasoning_tokens,
+                receipt=merged_receipt,
+                driver_name=primary_outcome.driver_name or self._primary.name,
+                session_id=primary_outcome.session_id,
+                native_session_persisted=primary_outcome.native_session_persisted,
+            )
+
         fb_pi_provider: str | None = None
-        if self._fallback_driver_name == "pi" and fb_model and "/" in fb_model:
+        if fb_driver_name == "pi" and fb_model and "/" in fb_model:
             prefix, _, rest = fb_model.partition("/")
             if prefix.strip() and rest.strip():
                 fb_pi_provider = prefix.strip()
         fb_session_dir = (
-            request.session_dir / f"fallback-{self._fallback_driver_name}"
+            request.session_dir / f"fallback-{fb_driver_name}"
             if request.session_dir is not None
             else None
         )
@@ -1198,7 +1317,7 @@ class QuotaFallbackDriver:
         event_payload: dict[str, Any] = {
             "primary_driver": primary_outcome.driver_name or self._primary.name,
             "primary_model": request.model,
-            "fallback_driver": self._fallback_driver_name,
+            "fallback_driver": fb_driver_name,
             "fallback_model": fb_model,
             "error_kind": error_kind,
             "primary_stop_reason": primary_outcome.stop_reason[:300],
@@ -1217,7 +1336,6 @@ class QuotaFallbackDriver:
                     payload=event_payload,
                 )
 
-        fallback_driver = self._fallback_factory()
         fallback_outcome = fallback_driver.run_turn(
             fallback_request, on_event=on_event, on_handle=on_handle
         )
@@ -1245,7 +1363,7 @@ class QuotaFallbackDriver:
                 primary_outcome.total_reasoning_tokens + fallback_outcome.total_reasoning_tokens
             ),
             receipt=merged_receipt,
-            driver_name=fallback_outcome.driver_name or self._fallback_driver_name,
+            driver_name=fallback_outcome.driver_name or fb_driver_name,
             session_id=fallback_outcome.session_id,
             native_session_persisted=fallback_outcome.native_session_persisted,
         )
@@ -1339,32 +1457,77 @@ def default_driver_factories(
     for extra_name, (extra_factory, _probe) in extra_entries:
         raw_factories[extra_name] = _bind_extra(extra_factory)
 
-    fallback_name = settings.fallback_driver
-    if not fallback_name or fallback_name not in raw_factories:
+    top_fb_name = settings.fallback_driver
+    top_fb_canonical = _canonical_driver_name(top_fb_name) if top_fb_name else None
+    top_fb_factory = (
+        raw_factories.get(top_fb_name)
+        if top_fb_name
+        else None
+    )
+    top_fb_model = settings.fallback_model
+
+    # Collect per-slot DriverTarget fallback routes keyed by canonical primary driver.
+    per_driver_model_routes: dict[str, dict[str, tuple[DriverFactory, str, str | None]]] = {}
+    per_driver_default_route: dict[str, tuple[DriverFactory, str, str | None]] = {}
+    for target in settings._slot_targets():
+        if target.fallback_driver is None or target.fallback_driver not in raw_factories:
+            continue
+        p_canon = _canonical_driver_name(target.driver)
+        fb_canon = _canonical_driver_name(target.fallback_driver)
+        route = (raw_factories[target.fallback_driver], fb_canon, target.fallback_model)
+        if target.model:
+            per_driver_model_routes.setdefault(p_canon, {})[target.model] = route
+        else:
+            per_driver_default_route[p_canon] = route
+
+    if top_fb_factory is None and not per_driver_model_routes and not per_driver_default_route:
         return raw_factories
 
-    canonical_fallback = _canonical_driver_name(fallback_name)
-    fallback_factory = raw_factories[fallback_name]
-    fallback_model = settings.fallback_model
-
-    def _wrap_with_fallback(driver_key: str, primary_factory: DriverFactory) -> DriverFactory:
-        default_thinking = (
-            settings.default_thinking_for_driver(driver_key) or settings.thinking_level
-        )
+    def _wrap_with_fallback(
+        driver_key: str,
+        primary_factory: DriverFactory,
+        *,
+        default_route: tuple[DriverFactory, str, str | None] | None,
+        model_routes: dict[str, tuple[DriverFactory, str, str | None]],
+    ) -> DriverFactory:
+        default_thinking = settings.default_thinking_for_driver(driver_key)
+        model_thinking = settings.model_thinking_map_for_driver(driver_key)
+        fb_factory = default_route[0] if default_route else None
+        fb_name = default_route[1] if default_route else None
+        fb_model = default_route[2] if default_route else None
         return lambda: QuotaFallbackDriver(
             primary_factory(),
-            fallback_factory=fallback_factory,
-            fallback_driver_name=canonical_fallback,
-            fallback_model=fallback_model,
+            fallback_factory=fb_factory,
+            fallback_driver_name=fb_name,
+            fallback_model=fb_model,
+            fallback_routes=model_routes or None,
             store=store,
             run_id=run_id,
             default_thinking_level=default_thinking,
+            model_thinking_levels=model_thinking or None,
         )
 
     wrapped: dict[str, DriverFactory] = {}
     for driver_key, factory in raw_factories.items():
-        if _canonical_driver_name(driver_key) == canonical_fallback:
+        canon_key = _canonical_driver_name(driver_key)
+        model_routes = dict(per_driver_model_routes.get(canon_key, {}))
+        default_route = per_driver_default_route.get(canon_key)
+        if (
+            default_route is None
+            and top_fb_factory is not None
+            and top_fb_canonical is not None
+            and (canon_key != top_fb_canonical or top_fb_model is not None)
+        ):
+            # Allow same-driver fallback when an explicit fallback_model is configured;
+            # skip wrapping only when same driver AND no fallback_model is specified.
+            default_route = (top_fb_factory, top_fb_canonical, top_fb_model)
+        if default_route is None and not model_routes:
             wrapped[driver_key] = factory
         else:
-            wrapped[driver_key] = _wrap_with_fallback(driver_key, factory)
+            wrapped[driver_key] = _wrap_with_fallback(
+                driver_key,
+                factory,
+                default_route=default_route,
+                model_routes=model_routes,
+            )
     return wrapped

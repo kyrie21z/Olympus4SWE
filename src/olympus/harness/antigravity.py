@@ -79,7 +79,7 @@ _HEADLESS_EFFORT_MAP: dict[str, str] = {
     "xhigh": "xhigh",
     "max": "max",
 }
-_READ_ONLY_DENIED_KINDS: frozenset[str] = frozenset({"edit", "delete", "move", "execute"})
+_READ_ONLY_ALLOWED_KINDS: frozenset[str] = frozenset({"read", "search", "think"})
 _READ_ONLY_DENIED_TOOLS: frozenset[str] = frozenset(
     {
         "write_file",
@@ -256,6 +256,14 @@ def resolve_antigravity_model_and_thinking(
     return base_model, effective_thinking
 
 
+def _is_within_dir(target: Path, parent: Path) -> bool:
+    try:
+        target.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
 def _wrap_command_with_isolation(
     command: Sequence[str],
     *,
@@ -263,34 +271,45 @@ def _wrap_command_with_isolation(
     read_only: bool,
     workspace_path: Path,
 ) -> list[str]:
-    """Wrap command with ``bwrap`` for holdout ``--tmpfs`` masking and/or ``--ro-bind``."""
+    """Wrap command with ``bwrap`` applying ``--ro-bind`` strictly BEFORE ``--tmpfs`` masks."""
     wrapped = list(command)
+    ws_resolved = workspace_path.resolve()
     has_bwrap_wrapper = False
+
     if masked_host_paths:
-        resolved_masks = [
-            str(
-                (Path(p).expanduser() if Path(p).expanduser().is_absolute() else workspace_path / p)
-                .resolve()
-            )
-            for p in masked_host_paths
-        ]
-        wrapped = wrap_command_with_holdout_isolation(wrapped, resolved_masks)
-        has_bwrap_wrapper = "--" in wrapped and wrapped[0] != command[0]
+        resolved_masks: list[str] = []
+        for raw_mask in masked_host_paths:
+            expanded = Path(raw_mask).expanduser()
+            candidate = (
+                expanded if expanded.is_absolute() else workspace_path / expanded
+            ).resolve()
+            # Under read_only=True, never create missing directories inside workspace_path.
+            if read_only and _is_within_dir(candidate, ws_resolved) and not candidate.exists():
+                continue
+            resolved_masks.append(str(candidate))
+        if resolved_masks:
+            wrapped = wrap_command_with_holdout_isolation(wrapped, resolved_masks)
+            has_bwrap_wrapper = "--" in wrapped and wrapped[0] != command[0]
 
     if read_only:
         bwrap_bin = probe_bwrap_tmpfs()
         if bwrap_bin is not None:
             ro_args: list[str] = []
             seen: set[str] = set()
-            for candidate_path in (workspace_path.resolve(), workspace_path):
-                candidate = str(candidate_path)
-                if candidate not in seen and candidate_path.is_dir():
-                    seen.add(candidate)
-                    ro_args.extend(["--ro-bind", candidate, candidate])
+            for candidate_path in (ws_resolved, workspace_path):
+                candidate_str = str(candidate_path)
+                if candidate_str not in seen and candidate_path.is_dir():
+                    seen.add(candidate_str)
+                    ro_args.extend(["--ro-bind", candidate_str, candidate_str])
             if ro_args:
                 if has_bwrap_wrapper:
-                    sep_idx = wrapped.index("--")
-                    wrapped = wrapped[:sep_idx] + ro_args + wrapped[sep_idx:]
+                    # Insert --ro-bind strictly BEFORE the first --tmpfs so tmpfs masks stay on top.
+                    insert_idx = (
+                        wrapped.index("--tmpfs")
+                        if "--tmpfs" in wrapped
+                        else wrapped.index("--")
+                    )
+                    wrapped = wrapped[:insert_idx] + ro_args + wrapped[insert_idx:]
                 else:
                     wrapped = [
                         bwrap_bin,
@@ -412,6 +431,20 @@ def _resolve_conversation_arg(request: DriverTurnRequest) -> str | None:
     return None
 
 
+def _extract_tool_args(tool_obj: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    raw = tool_obj.get("rawInput")
+    if raw is None:
+        raw = tool_obj.get("args")
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        with suppress(json.JSONDecodeError, ValueError):
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping):
+                return parsed
+    return None
+
+
 def _is_declared_mcp_tool(
     tool_name: str,
     args: Mapping[str, Any] | None,
@@ -420,10 +453,26 @@ def _is_declared_mcp_tool(
     if not declared_mcp_names:
         return False
     lowered = tool_name.strip().lower()
-    if lowered == "call_mcp_tool" and isinstance(args, Mapping):
-        server_name = str(args.get("ServerName") or args.get("server_name") or "").strip()
-        return server_name in declared_mcp_names
-    return any(lowered.startswith(f"mcp__{server.lower()}__") for server in declared_mcp_names)
+    if isinstance(args, Mapping) and (
+        lowered == "call_mcp_tool" or "mcp" in lowered
+    ):
+        server_name = str(
+            args.get("ServerName") or args.get("server_name") or args.get("server") or ""
+        ).strip()
+        if server_name in declared_mcp_names:
+            return True
+    for server in declared_mcp_names:
+        s_low = server.lower()
+        if (
+            lowered.startswith(f"mcp__{s_low}__")
+            or lowered.startswith(f"mcp_{s_low}_")
+            or lowered.startswith(f"mcp:{s_low}:")
+            or lowered.startswith(f"{s_low}/")
+            or f"mcp: {s_low}/" in lowered
+            or f"mcp {s_low}:" in lowered
+        ):
+            return True
+    return False
 
 
 def _select_permission_option(
@@ -433,7 +482,7 @@ def _select_permission_option(
     disable_tools: bool,
     declared_mcp_names: frozenset[str],
 ) -> dict[str, Any]:
-    """Deterministically enforce ``read_only`` / ``disable_tools`` on ACP permission prompts."""
+    """Deterministically enforce ``read_only`` / ``disable_tools`` fail-closed on ACP prompts."""
     options = params.get("options")
     option_list = options if isinstance(options, list) else []
     raw_tool_call = params.get("toolCall")
@@ -442,19 +491,18 @@ def _select_permission_option(
         tool_call.get("name") or tool_call.get("title") or params.get("toolName") or ""
     ).strip()
     tool_kind = str(tool_call.get("kind") or "").strip().lower()
-    tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), Mapping) else None
+    tool_args = _extract_tool_args(tool_call)
 
     is_mcp = _is_declared_mcp_tool(tool_name, tool_args, declared_mcp_names)
-    allow = True
     if disable_tools:
         allow = is_mcp
-    elif read_only and (
-        not is_mcp
-        and (
-            tool_kind in _READ_ONLY_DENIED_KINDS or tool_name.lower() in _READ_ONLY_DENIED_TOOLS
+    elif read_only:
+        allow = is_mcp or (
+            tool_kind in _READ_ONLY_ALLOWED_KINDS
+            and tool_name.lower() not in _READ_ONLY_DENIED_TOOLS
         )
-    ):
-        allow = False
+    else:
+        allow = True
 
     if allow:
         for preferred in ("allow_once", "allow_always"):
@@ -608,6 +656,8 @@ class AntigravityDriver:
         effective_thinking: str | None,
         on_handle: Callable[[ActiveTurnHandle], None] | None,
     ) -> TurnOutcome:
+        sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
+        baseline = snapshot_sandbox_state(sandbox)
         command = [binary_path, "acp", "--stdio"]
         if not request.read_only and not request.disable_tools:
             command.append("--dangerously-skip-permissions")
@@ -617,9 +667,6 @@ class AntigravityDriver:
             read_only=request.read_only,
             workspace_path=request.workspace_path,
         )
-
-        sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
-        baseline = snapshot_sandbox_state(sandbox)
         acp_mcp_servers = _build_acp_mcp_servers(request.mcp_servers, turn.env)
         declared_mcp_names = frozenset(spec.name for spec in request.mcp_servers)
         conversation_id = _resolve_conversation_arg(request)
@@ -844,22 +891,37 @@ class AntigravityDriver:
                                     turn.error = (
                                         f"thinking_level_rejected: {turn.clean(msg_text)[:300]}"
                                     )
-                                elif isinstance(tl_resp.get("result"), dict):
+                                elif not isinstance(tl_resp.get("result"), dict):
+                                    turn.error = (
+                                        "thinking_level_downgrade_rejected: "
+                                        "malformed ACP response when setting thought_level"
+                                    )
+                                else:
                                     updated_opts = tl_resp["result"].get("configOptions")
                                     updated_tl = _extract_config_option(
                                         updated_opts, "thought_level"
                                     )
-                                    actual_val = (
-                                        str(updated_tl.get("currentValue") or "").strip().lower()
-                                        if updated_tl is not None
-                                        else effective_thinking
-                                    )
-                                    if actual_val != effective_thinking:
+                                    if updated_tl is None and (
+                                        tl_opt is not None or updated_opts is not None
+                                    ):
                                         turn.error = (
                                             "thinking_level_downgrade_rejected: "
-                                            f"requested {effective_thinking!r}, "
-                                            f"server returned {actual_val!r}"
+                                            "server omitted thought_level in configOptions"
                                         )
+                                    else:
+                                        actual_val = (
+                                            str(updated_tl.get("currentValue") or "")
+                                            .strip()
+                                            .lower()
+                                            if updated_tl is not None
+                                            else effective_thinking
+                                        )
+                                        if actual_val != effective_thinking:
+                                            turn.error = (
+                                                "thinking_level_downgrade_rejected: "
+                                                f"requested {effective_thinking!r}, "
+                                                f"server returned {actual_val!r}"
+                                            )
 
                         # 3. Enforce read-only / plan mode when requested.
                         if (
@@ -1041,6 +1103,8 @@ class AntigravityDriver:
         conversation_id = _resolve_conversation_arg(request)
         if conversation_id:
             command.extend(["--conversation", conversation_id])
+        sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
+        baseline = snapshot_sandbox_state(sandbox)
         command = _wrap_command_with_isolation(
             command,
             masked_host_paths=request.masked_host_paths,
@@ -1050,8 +1114,6 @@ class AntigravityDriver:
 
         user_prompt = format_prompt_with_images(request.user_prompt, request.images)
         prompt = "\n\n".join(filter(None, (request.system_prompt, user_prompt)))
-        sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
-        baseline = snapshot_sandbox_state(sandbox)
         with subprocess.Popen(
             command,
             cwd=request.workspace_path,
@@ -1162,6 +1224,7 @@ class _Turn:
         self.started: set[int] = set()
         self.counted_steps: set[int] = set()
         self._acp_message_ids: set[str] = set()
+        self._acp_step_open = False
         self._acp_tools_started: dict[str, tuple[str, float, int]] = {}
         self._acp_tools_done: set[str] = set()
         self._acp_tool_seq = 0
@@ -1311,9 +1374,18 @@ class _Turn:
                 text = str(content_obj.get("text") or "")
             elif isinstance(content_obj, str):
                 text = content_obj
-            msg_id = str(update.get("messageId") or f"msg-{len(self._acp_message_ids) + 1}")
-            if msg_id not in self._acp_message_ids:
-                self._acp_message_ids.add(msg_id)
+            raw_msg_id = update.get("messageId")
+            msg_id = str(raw_msg_id).strip() if raw_msg_id is not None else ""
+            if msg_id:
+                if msg_id not in self._acp_message_ids:
+                    self._acp_message_ids.add(msg_id)
+                    self._acp_step_open = True
+                    self.steps += 1
+                    if self.request.max_steps and self.steps > self.request.max_steps:
+                        handle.stop("max_steps_exceeded")
+                        return
+            elif not self._acp_step_open:
+                self._acp_step_open = True
                 self.steps += 1
                 if self.request.max_steps and self.steps > self.request.max_steps:
                     handle.stop("max_steps_exceeded")
@@ -1328,6 +1400,12 @@ class _Turn:
             call_id = str(update.get("toolCallId") or f"call-{self._acp_tool_seq + 1}")
             name = self.clean(update.get("name") or update.get("title") or "tool")
             if call_id not in self._acp_tools_started:
+                if not self._acp_step_open:
+                    self._acp_step_open = True
+                    self.steps += 1
+                    if self.request.max_steps and self.steps > self.request.max_steps:
+                        handle.stop("max_steps_exceeded")
+                        return
                 self._acp_tool_seq += 1
                 step_num = self._acp_tool_seq
                 self._acp_tools_started[call_id] = (name, time.monotonic(), step_num)
@@ -1340,12 +1418,20 @@ class _Turn:
             if not call_id or call_id in self._acp_tools_done:
                 return
             if call_id not in self._acp_tools_started:
+                if not self._acp_step_open:
+                    self._acp_step_open = True
+                    self.steps += 1
+                    if self.request.max_steps and self.steps > self.request.max_steps:
+                        handle.stop("max_steps_exceeded")
+                        return
                 name = self.clean(update.get("name") or update.get("title") or "tool")
                 self._acp_tool_seq += 1
                 self._acp_tools_started[call_id] = (name, time.monotonic(), self._acp_tool_seq)
                 self.emit("agent.tool_started", {"tool": name, "step": self._acp_tool_seq})
             if status in ("completed", "failed", "error", "cancelled"):
                 self._acp_tools_done.add(call_id)
+                if len(self._acp_tools_done) >= len(self._acp_tools_started):
+                    self._acp_step_open = False
                 name, started_at, step_num = self._acp_tools_started[call_id]
                 ms = max(0, int((time.monotonic() - started_at) * 1000))
                 failed = status != "completed" or bool(update.get("error"))
@@ -1353,6 +1439,9 @@ class _Turn:
                 self.events.append(
                     {"kind": "tool_end", **payload, "duration_ms": ms, "is_error": failed}
                 )
+                tool_args = update.get("rawInput")
+                if tool_args is None:
+                    tool_args = update.get("args", {})
                 self.emit(
                     "agent.tool_finished",
                     {
@@ -1362,7 +1451,7 @@ class _Turn:
                         "error_signature": "tool_error" if failed else "",
                     },
                     event="tool_end",
-                    arguments=self.clean(update.get("args", {}))[:2000],
+                    arguments=self.clean(tool_args)[:2000],
                     output=self.clean(update.get("rawOutput") or update.get("content") or "")[
                         :2000
                     ],

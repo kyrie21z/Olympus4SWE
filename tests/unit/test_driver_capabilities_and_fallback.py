@@ -96,18 +96,31 @@ def test_capability_manifest_honestly_reflects_unavailable_partial_and_full_driv
     assert probe_driver_capabilities("pi", available=False) == DriverCapabilities()
     assert probe_driver_capabilities("antigravity", available=False) == DriverCapabilities()
 
-    # Half-capable legacy agy (no ACP) must NOT claim native_mcp / read_only_enforcement / acp.
-    legacy_agy = probe_driver_capabilities(
-        "antigravity", available=True, acp_available=False, bwrap_available=True
+    # Half-capable legacy agy (no ACP, no --effort) must NOT claim thinking_level/mcp/ro/acp.
+    legacy_agy_no_effort = probe_driver_capabilities(
+        "antigravity",
+        available=True,
+        acp_available=False,
+        bwrap_available=True,
+        effort_available=False,
     )
-    assert legacy_agy == DriverCapabilities(
+    assert legacy_agy_no_effort == DriverCapabilities(
         persistent_session=True,
         native_mcp=False,
-        thinking_level=True,
+        thinking_level=False,
         os_bwrap=True,
         read_only_enforcement=False,
         acp_protocol=False,
     )
+    legacy_agy_with_effort = probe_driver_capabilities(
+        "antigravity",
+        available=True,
+        acp_available=False,
+        bwrap_available=True,
+        effort_available=True,
+    )
+    assert legacy_agy_with_effort.thinking_level is True
+    assert legacy_agy_with_effort.acp_protocol is False
 
     # Full ACP agy matches first-class parity with pi plus acp_protocol=True.
     full_agy = probe_driver_capabilities(
@@ -320,4 +333,140 @@ def test_default_driver_factories_wraps_primary_only_when_fallback_configured() 
     pi_driver, _ = registry.resolve("pi")
     agy_driver, _ = registry.resolve("antigravity")
     assert isinstance(pi_driver, QuotaFallbackDriver)
-    assert not isinstance(agy_driver, QuotaFallbackDriver)
+    # Explicit fallback_model allows same-driver-different-model fallback on antigravity too.
+    assert isinstance(agy_driver, QuotaFallbackDriver)
+
+    # Without fallback_model, same-driver factory is NOT wrapped (no self-loop).
+    cfg_no_model = ExecutionDriversConfig.resolve(fallback_driver="antigravity", env={})
+    reg_no_model = DriverRegistry(
+        factories=default_driver_factories(store=None, run_id=None, execution_drivers=cfg_no_model)
+    )
+    assert isinstance(reg_no_model.resolve("pi")[0], QuotaFallbackDriver)
+    assert not isinstance(reg_no_model.resolve("antigravity")[0], QuotaFallbackDriver)
+
+
+def test_thinking_level_preservation_for_agy_alias_dual_slots_and_unsupported_fallback(
+    tmp_path: Path,
+) -> None:
+    # 1. 'agy' alias in RoleModelDefaults must preserve thinking_level in AntigravityDriver.
+    defaults = RoleModelDefaults(
+        primary=ModelSlotConfig(
+            kind="driver", provider="agy", model="gemini-4-neon", thinking_level="xhigh"
+        ),
+        worker=ModelSlotConfig(
+            kind="driver",
+            provider="pi",
+            model="google-ai-ultra/gemini-4-carbon",
+            thinking_level="medium",
+        ),
+    )
+    cfg = defaults.resolve_execution_drivers(env={})
+    assert cfg.default_thinking_for_driver("antigravity") == "xhigh"
+    assert cfg.model_thinking_map_for_driver("antigravity") == {"gemini-4-neon": "xhigh"}
+    factories = default_driver_factories(store=None, run_id=None, execution_drivers=cfg)
+    from olympus.harness.antigravity import AntigravityDriver
+
+    agy_inst = factories["agy"]()
+    assert isinstance(agy_inst, AntigravityDriver)
+    assert agy_inst.thinking_level == "xhigh"
+    assert agy_inst.model_thinking_levels == {"gemini-4-neon": "xhigh"}
+
+    # 2. Dual-slot Pi models with different thinking_levels preserve worker's 'high' on fallback
+    #    even when request.thinking_level is None (stages/* pattern).
+    dual_defaults = RoleModelDefaults(
+        primary=ModelSlotConfig(
+            kind="driver",
+            provider="pi",
+            model="google-ai-ultra/gemini-4-carbon",
+            thinking_level="low",
+        ),
+        worker=ModelSlotConfig(
+            kind="driver",
+            provider="pi",
+            model="google-ai-ultra/gemini-helium",
+            thinking_level="high",
+        ),
+    )
+    dual_cfg = dual_defaults.resolve_execution_drivers(
+        fallback_driver="antigravity",
+        fallback_model="gemini-4-neon",
+        env={},
+    )
+    quota_fail = TurnOutcome(
+        completed=False,
+        stop_reason="quota_exceeded: limit",
+        final_content="",
+        steps_taken=0,
+        driver_name="pi",
+    )
+    fb_ok = TurnOutcome(
+        completed=True,
+        stop_reason="final_response",
+        final_content="ok",
+        steps_taken=1,
+        driver_name="antigravity",
+    )
+    primary_stub = _StubDriver("pi", quota_fail)
+    fb_stub = _StubDriver("antigravity", fb_ok)
+    wrapper = QuotaFallbackDriver(
+        primary_stub,
+        fallback_factory=lambda: fb_stub,
+        fallback_driver_name="antigravity",
+        fallback_model="gemini-4-neon",
+        default_thinking_level=dual_cfg.default_thinking_for_driver("pi"),
+        model_thinking_levels=dual_cfg.model_thinking_map_for_driver("pi"),
+    )
+    out = wrapper.run_turn(
+        _request(tmp_path, model="google-ai-ultra/gemini-helium", thinking_level=None)
+    )
+    assert out.completed is True
+    assert fb_stub.requests[0].thinking_level == "high"
+
+    # 3. Falling back to a driver lacking thinking_level support MUST fail closed (no silent drop).
+    no_think_fb = _StubDriver(
+        "opencode",
+        fb_ok,
+        capabilities=DriverCapabilities(
+            persistent_session=True,
+            native_mcp=True,
+            thinking_level=False,
+            os_bwrap=True,
+            read_only_enforcement=True,
+            acp_protocol=False,
+        ),
+    )
+    strict_wrapper = QuotaFallbackDriver(
+        _StubDriver("pi", quota_fail),
+        fallback_factory=lambda: no_think_fb,
+        fallback_driver_name="opencode",
+        fallback_model="demo/model",
+    )
+    rejected = strict_wrapper.run_turn(_request(tmp_path, thinking_level="high"))
+    assert rejected.completed is False
+    assert rejected.stop_reason.startswith("thinking_level_downgrade_rejected:")
+    assert len(no_think_fb.requests) == 0
+
+    # 4. Per-slot DriverTarget.fallback_* wires into default_driver_factories.
+    slot_cfg = ExecutionDriversConfig.resolve(
+        worker_target=DriverTarget(
+            driver="pi",
+            model="google-ai-ultra/gemini-helium",
+            thinking_level="high",
+            fallback_driver="antigravity",
+            fallback_model="gemini-helium",
+        ),
+        env={},
+    )
+    slot_factories = default_driver_factories(store=None, run_id=None, execution_drivers=slot_cfg)
+    assert isinstance(slot_factories["pi"](), QuotaFallbackDriver)
+
+    # 5. resolve_driver_overrides matches ExecutionDriversConfig.resolve fallback env merging.
+    merged = RoleModelDefaults().resolve_driver_overrides(
+        fallback_driver="antigravity",
+        env={
+            "OLYMPUS_FALLBACK_DRIVER": "antigravity",
+            "OLYMPUS_FALLBACK_MODEL": "gemini-helium",
+        },
+    )
+    assert merged["fallback_driver"] == "antigravity"
+    assert merged["fallback_model"] == "gemini-helium"

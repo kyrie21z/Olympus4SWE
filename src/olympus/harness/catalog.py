@@ -27,7 +27,6 @@ from olympus.core.global_store import resolve_olympus_home
 from olympus.harness.cli_env import (
     clear_cli_binary_cache,
     resolve_cli_binary,
-    resolve_fallback_driver_env,
     run_probe_command,
 )
 from olympus.harness.driver import (
@@ -35,6 +34,7 @@ from olympus.harness.driver import (
     DriverCapabilities,
     DriverTarget,
     ExecutionDriversConfig,
+    merge_fallback_settings,
 )
 from olympus.harness.holdout_isolation import probe_bwrap_tmpfs
 
@@ -142,6 +142,7 @@ def probe_driver_capabilities(
     available: bool | None = None,
     acp_available: bool | None = None,
     bwrap_available: bool | None = None,
+    effort_available: bool | None = None,
 ) -> DriverCapabilities:
     """Return the deterministic executable :class:`DriverCapabilities` for ``driver_name``.
 
@@ -158,8 +159,16 @@ def probe_driver_capabilities(
         from olympus.harness.antigravity import (
             antigravity_acp_available,
             antigravity_available,
+            antigravity_capabilities,
         )
 
+        if (
+            available is None
+            and acp_available is None
+            and bwrap_available is None
+            and effort_available is None
+        ):
+            return antigravity_capabilities()
         is_avail = antigravity_available() if available is None else available
         if not is_avail:
             return DriverCapabilities()
@@ -167,10 +176,16 @@ def probe_driver_capabilities(
         has_bwrap = (
             (probe_bwrap_tmpfs() is not None) if bwrap_available is None else bwrap_available
         )
+        if effort_available is not None:
+            has_thinking = bool(has_acp or effort_available)
+        elif has_acp:
+            has_thinking = True
+        else:
+            has_thinking = bool(antigravity_capabilities().thinking_level)
         return DriverCapabilities(
             persistent_session=True,
             native_mcp=bool(has_acp),
-            thinking_level=True,
+            thinking_level=has_thinking,
             os_bwrap=bool(has_bwrap),
             read_only_enforcement=bool(has_acp),
             acp_protocol=bool(has_acp),
@@ -429,10 +444,9 @@ class RoleModelDefaults(StrictModel):
             if len(pi_prefixes) == 1:
                 eff_pi_provider = next(iter(pi_prefixes))
 
-        eff_fb_driver = (fallback_driver or "").strip() or None
-        eff_fb_model = (fallback_model or "").strip() or None
-        if eff_fb_driver is None and eff_fb_model is None:
-            eff_fb_driver, eff_fb_model = resolve_fallback_driver_env(environ)
+        eff_fb_driver, eff_fb_model = merge_fallback_settings(
+            fallback_driver, fallback_model, environ
+        )
 
         return {
             "stage_driver": eff_stage,

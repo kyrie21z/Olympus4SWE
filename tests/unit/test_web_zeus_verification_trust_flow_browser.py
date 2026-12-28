@@ -19,7 +19,7 @@ import struct
 import threading
 import time
 import zlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ from olympus.core.contracts import (
 from olympus.core.global_contracts import (
     FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
     EscalationPacket,
+    SymmetricOption,
 )
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
@@ -1212,5 +1213,329 @@ def test_zeus_handoff_orch_live_binding_and_one_click_detail_jump(
         assert console_errors == [], f"Unexpected console errors: {console_errors}"
         assert bad_responses == [], f"Unexpected 4xx/5xx responses: {bad_responses}"
         context.close()
+    finally:
+        _stop_server(ctx)
+
+
+def test_direct_dispatch_worker_scoping_copy_and_ruling_l0_hierarchy(
+    tmp_path: Path, browser: Any
+) -> None:
+    """Real FastAPI + Chromium E2E across light & dark themes verifying:
+    1. Shared orch-* direct-dispatch card scopes out 22 earlier-round historical workers,
+       displays only the 2 current-round workers with exact counts + subtle collapsed hint,
+       and uses direct-dispatch copy (never frozen-spec handoff copy).
+    2. True frozen-spec handoff (`handoff_hermes`) card preserves frozen-spec copy & stepper.
+    3. 3-column EscalationRulingCard hides raw machine option_id badges at L0 (no
+       `adjust_acceptance_and_retry` line-wrap overflow) while keeping `data-option-id`.
+    """
+    ctx = _start_server(tmp_path)
+    try:
+        olympus_home: Path = ctx["olympus_home"]
+        global_store = GlobalStore(olympus_home / "global.db")
+        proj_root = tmp_path / "blacknote-v2"
+        proj_root.mkdir(parents=True, exist_ok=True)
+        proj_state_dir = olympus_home / "projects" / "blacknote-v2" / "state"
+        proj_state_dir.mkdir(parents=True, exist_ok=True)
+
+        project = ProjectRecord(
+            project_id="proj-blacknote-v2-qa",
+            slug="blacknote-v2",
+            name="blacknote-v2",
+            root_path=str(proj_root),
+            state_dir=str(proj_state_dir),
+            context_path=str(olympus_home / "context" / "projects" / "blacknote-v2.md"),
+        )
+        global_store.create_project(project)
+        proj_store = RunStore(proj_state_dir / "olympus.db")
+        hermes_tid = "hermes-bn-shared"
+        shared_orch_run_id = "orch-bn-shared-001"
+        spec_stage1_run_id = "run-bn-spec-align-001"
+        spec_impl_run_id = "run-bn-spec-impl-001"
+
+        now = datetime.now(UTC)
+        seven_hours_ago = now - timedelta(hours=7)
+
+        # Shared orch-* run containing 22 historical workers + 2 current-round workers.
+        proj_store.create_run(
+            run_id=shared_orch_run_id,
+            title=f"Hermes orchestration ({hermes_tid})",
+            workflow_name="hermes_orchestrator",
+            workspace_root=str(proj_root),
+        )
+        proj_store.set_run_status(shared_orch_run_id, RunStatus.RUNNING)
+
+        for idx in range(22):
+            hist_status = (
+                "completed" if idx < 17 else ("failed" if idx < 20 else "cancelled")
+            )
+            hist_created = seven_hours_ago + timedelta(minutes=idx)
+            proj_store.create_hermes_worker(
+                WorkerRecord(
+                    worker_id=f"wrk-hist-{idx + 1:02d}",
+                    thread_id=hermes_tid,
+                    run_id=shared_orch_run_id,
+                    title=f"历史轮次任务 #{idx + 1}",
+                    worker_role="builder",
+                    status=hist_status,  # type: ignore[arg-type]
+                    driver_name="pi",
+                    steps_taken=4,
+                    created_at=hist_created,
+                    updated_at=hist_created + timedelta(seconds=45),
+                    finished_at=hist_created + timedelta(seconds=45),
+                )
+            )
+
+        proj_store.create_hermes_worker(
+            WorkerRecord(
+                worker_id="wrk-perf-cur-01",
+                thread_id=hermes_tid,
+                run_id=shared_orch_run_id,
+                delegation_id="del-direct-perf-001",
+                title="后端 SQLite 索引与慢查询剖析",
+                worker_role="builder",
+                status="running",
+                driver_name="pi",
+                steps_taken=3,
+                last_action="分析 /api/notes p95 查询计划",
+                created_at=now - timedelta(seconds=20),
+                updated_at=now - timedelta(seconds=2),
+            )
+        )
+        proj_store.create_hermes_worker(
+            WorkerRecord(
+                worker_id="wrk-perf-cur-02",
+                thread_id=hermes_tid,
+                run_id=shared_orch_run_id,
+                delegation_id="del-direct-perf-001",
+                title="响应缓存与连接池基准对比",
+                worker_role="explorer",
+                status="completed",
+                driver_name="pi",
+                steps_taken=4,
+                final_summary="定位 2 处 N+1 查询瓶颈",
+                created_at=now - timedelta(seconds=25),
+                updated_at=now - timedelta(seconds=5),
+                finished_at=now - timedelta(seconds=5),
+            )
+        )
+
+        # True Stage-1 spec handoff runs.
+        proj_store.create_run(
+            run_id=spec_stage1_run_id,
+            title="Blacknote Spec Align",
+            workflow_name="four_agent_deliberation",
+            workspace_root=str(proj_root),
+        )
+        proj_store.set_run_status(spec_stage1_run_id, RunStatus.COMPLETED)
+        proj_store.create_run(
+            run_id=spec_impl_run_id,
+            title="Blacknote Spec Impl",
+            workflow_name="repo_fast_patch",
+            workspace_root=str(proj_root),
+        )
+        proj_store.set_run_status(spec_impl_run_id, RunStatus.RUNNING)
+
+        thread = global_store.get_or_create_zeus_thread(
+            thread_id="zeus-issue-587-qa",
+            title="Blacknote v2 Perf & Ruling QA",
+            pinned=True,
+        )
+        global_store.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="直接帮我排查并优化 blacknote-v2 后端查询性能。",
+            project_id=project.project_id,
+            project_slug=project.slug,
+        )
+
+        # Scenario 1: Direct dispatch sharing orch-* with 22 older historical workers.
+        direct_del = DelegationRecord(
+            delegation_id="del-direct-perf-001",
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="优化 blacknote-v2 后端查询性能",
+            status="running",
+            target_hermes_thread_id=hermes_tid,
+            dispatched_run_ids=[shared_orch_run_id],
+            summary="",
+            created_at=now - timedelta(seconds=30),
+            updated_at=now - timedelta(seconds=2),
+        )
+        global_store.create_delegation(direct_del)
+
+        # Scenario 2: True frozen-spec handoff (handoff_hermes escalation).
+        spec_del = DelegationRecord(
+            delegation_id="del-spec-handoff-001",
+            zeus_thread_id=thread.thread_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective="按已冻结验货单交付导出功能",
+            status="running",
+            target_hermes_thread_id="hermes-spec-thread",
+            dispatched_run_ids=[spec_stage1_run_id, spec_impl_run_id],
+            summary="已冻结验货单，Hermes 正在编排实现",
+            created_at=now - timedelta(seconds=28),
+            updated_at=now - timedelta(seconds=4),
+        )
+        global_store.create_delegation(spec_del)
+        global_store.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-spec-handoff-001",
+                delegation_id=spec_del.delegation_id,
+                zeus_thread_id=thread.thread_id,
+                run_id=spec_stage1_run_id,
+                project_id=project.project_id,
+                hermes_thread_id="hermes-spec-thread",
+                scope="user_inbox",
+                category="approval",
+                pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+                status="user_resolved",
+                question_summary="确认导出功能验货单并交棒给 Hermes",
+                ruling_payload={
+                    "selected_option_id": "handoff_hermes",
+                    "post_approve_action": "handoff_hermes",
+                },
+            )
+        )
+
+        # Scenario 3: 3-column awaiting_user escalation with long machine option_ids.
+        global_store.create_escalation(
+            EscalationPacket(
+                escalation_id="esc-ruling-3col-001",
+                delegation_id=direct_del.delegation_id,
+                zeus_thread_id=thread.thread_id,
+                run_id=shared_orch_run_id,
+                project_id=project.project_id,
+                hermes_thread_id=hermes_tid,
+                scope="user_inbox",
+                category="decision",
+                status="awaiting_user",
+                question_summary="压测发现缓存穿透触发阈值告警，请选择下一步处理策略",
+                recommended_option_id="investigate_and_fix",
+                options=[
+                    SymmetricOption(
+                        option_id="investigate_and_fix",
+                        label="排查根因并定向修复",
+                        summary="由 Hermes 定位 SQL 热点与索引缺失并提交定点修复后复验。",
+                        failure_cost="额外消耗 1 轮实现与基准验证时间。",
+                    ),
+                    SymmetricOption(
+                        option_id="adjust_acceptance_and_retry",
+                        label="调整验收阈值并重试",
+                        summary="结合当前硬件吞吐上限校准延迟阈值，保留现有实现继续复跑。",
+                        failure_cost="可能放宽尾延迟目标，需在发布说明中明确标注。",
+                    ),
+                    SymmetricOption(
+                        option_id="pause_and_keep_state",
+                        label="暂停并保留当前状态",
+                        summary="不修改代码或阈值，保留现场日志与快照等待人工介入。",
+                        failure_cost="当前优化任务保持挂起，不会自动推进交付。",
+                        is_do_nothing_baseline=True,
+                    ),
+                ],
+            )
+        )
+
+        capture_dir_raw = os.environ.get("OLYMPUS_CAPTURE_DIR", "").strip()
+        capture_dir = Path(capture_dir_raw) if capture_dir_raw else None
+        if capture_dir is not None:
+            capture_dir.mkdir(parents=True, exist_ok=True)
+
+        for theme in ("light", "dark"):
+            context = browser.new_context(viewport={"width": 1360, "height": 960})
+            page = context.new_page()
+            console_errors, bad_responses = _attach_error_collectors(page)
+
+            page.add_init_script(
+                f"window.localStorage.setItem('olympus-theme', '{theme}');"
+            )
+            page.goto(
+                f"{ctx['url']}/threads/{thread.thread_id}?lang=zh",
+                wait_until="domcontentloaded",
+            )
+
+            # Assert 1: Direct dispatch card scopes to 2 current workers and uses direct copy.
+            direct_card = page.locator(
+                '.zeus-handoff-execution-card[data-delegation-id="del-direct-perf-001"]'
+            )
+            direct_card.wait_for(state="visible", timeout=15000)
+            direct_card.locator(".zeus-handoff-workers").wait_for(
+                state="visible", timeout=15000
+            )
+            assert direct_card.get_attribute("data-spec-handoff") == "false"
+            assert direct_card.get_attribute("data-hidden-historical-workers") == "22"
+            assert direct_card.locator(".zeus-handoff-worker-row").count() == 2
+            assert direct_card.locator(".zeus-handoff-stepper").count() == 0
+
+            direct_text = direct_card.inner_text()
+            assert "共 2 个执行单元" in direct_text
+            assert "1 运行中 · 1 已完成" in direct_text
+            assert "后端 SQLite 索引与慢查询剖析" in direct_text
+            assert "响应缓存与连接池基准对比" in direct_text
+            assert "历史轮次任务 #1" not in direct_text
+            assert "Hermes 正在编排执行" in direct_text
+            assert "正在按当前指令拆解并派发执行单元" in direct_text
+            assert "已冻结验货单" not in direct_text
+            assert "已确认验货单" not in direct_text
+
+            hist_hint = direct_card.locator(".zeus-handoff-historical-hint")
+            hist_hint.wait_for(state="visible", timeout=10000)
+            assert "已收起更早轮次的 22 个历史单元" in hist_hint.inner_text()
+
+            # Assert 2: True frozen-spec handoff card retains spec copy & 3-step stepper.
+            spec_card = page.locator(
+                '.zeus-handoff-execution-card[data-delegation-id="del-spec-handoff-001"]'
+            )
+            spec_card.wait_for(state="visible", timeout=15000)
+            assert spec_card.get_attribute("data-spec-handoff") == "true"
+            assert spec_card.locator(".zeus-handoff-stepper").count() == 1
+            spec_text = spec_card.inner_text()
+            assert "已交棒 Hermes" in spec_text
+            assert "已确认验货单并交棒给 Hermes 开始实现" in spec_text
+
+            # Assert 3: 3-column EscalationRulingCard shows human labels and hides raw option_ids.
+            opt_cards = page.locator(".esc-option-card")
+            opt_cards.first.wait_for(state="visible", timeout=15000)
+            assert opt_cards.count() == 3
+
+            for raw_id, human_label in (
+                ("investigate_and_fix", "排查根因并定向修复"),
+                ("adjust_acceptance_and_retry", "调整验收阈值并重试"),
+                ("pause_and_keep_state", "暂停并保留当前状态"),
+            ):
+                card = page.locator(f'.esc-option-card[data-option-id="{raw_id}"]')
+                card.wait_for(state="visible", timeout=10000)
+                text = card.inner_text()
+                assert human_label in text
+                assert raw_id not in text, (
+                    f"Raw machine option_id {raw_id!r} must not render in L0 card: {text!r}"
+                )
+                overflow = card.evaluate("el => el.scrollWidth > el.clientWidth + 1")
+                assert not overflow, f"Option card {raw_id} overflowed horizontally"
+
+            if capture_dir is not None:
+                page.screenshot(
+                    path=str(capture_dir / f"issue-587-{theme}-full.png"),
+                    full_page=True,
+                )
+                direct_card.scroll_into_view_if_needed()
+                direct_card.screenshot(
+                    path=str(capture_dir / f"issue-587-{theme}-direct-card.png"),
+                )
+                # Also verify narrow viewport has no overflow on the 3-column ruling card.
+                page.set_viewport_size({"width": 768, "height": 900})
+                for raw_id in (
+                    "investigate_and_fix",
+                    "adjust_acceptance_and_retry",
+                    "pause_and_keep_state",
+                ):
+                    card = page.locator(f'.esc-option-card[data-option-id="{raw_id}"]')
+                    card.wait_for(state="visible", timeout=10000)
+                    assert not card.evaluate("el => el.scrollWidth > el.clientWidth + 1")
+
+            assert console_errors == [], f"[{theme}] Unexpected console errors: {console_errors}"
+            assert bad_responses == [], f"[{theme}] Unexpected 4xx/5xx responses: {bad_responses}"
+            context.close()
     finally:
         _stop_server(ctx)

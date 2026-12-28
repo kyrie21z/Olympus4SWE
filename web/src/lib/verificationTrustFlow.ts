@@ -102,6 +102,7 @@ export interface HandoffWorkerRow {
 
 export interface HandoffExecutionViewModel {
   isHermesFlow: boolean;
+  isSpecHandoff: boolean;
   phase: HandoffPhaseKind;
   phaseBadge: string;
   headline: string;
@@ -115,7 +116,13 @@ export interface HandoffExecutionViewModel {
   failedWorkers: number;
   cancelledWorkers: number;
   queuedWorkers: number;
+  hiddenHistoricalWorkerCount: number;
   workers: HandoffWorkerRow[];
+}
+
+export interface ScopedHermesWorkersResult {
+  workers: HermesWorkerView[];
+  hiddenHistoricalCount: number;
 }
 
 const MAX_REPAIR_ROUNDS_FALLBACK = 2;
@@ -850,6 +857,87 @@ function detectProjectionPhase(
   return null;
 }
 
+const DELEGATION_WORKER_CLOCK_SKEW_MS = 5_000;
+
+function parseIsoTimestampMs(raw: string | null | undefined): number | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Scope `projection.hermes_workers` on a long-lived shared `orch-*` run to the
+ * current delegation turn so earlier-round historical workers do not flood the
+ * L0 execution card or inflate its counts.
+ *
+ * Matching precedence:
+ * 1. Always keep any actively `running` worker.
+ * 2. Prefer exact `worker.delegation_id === delegation.delegation_id` when both
+ *    identifiers are present.
+ * 3. Fall back to timestamp window (`workerStartMs >= delegationStartMs - 5000`)
+ *    for legacy rows without `delegation_id`.
+ * 4. Safely keep workers that lack parseable timestamps.
+ */
+export function filterHermesWorkersForDelegation(
+  rawWorkers: readonly HermesWorkerView[],
+  delegation?: ZeusDelegationView | null,
+  escalation?: EscalationView | null,
+): ScopedHermesWorkersResult {
+  if (rawWorkers.length === 0 || (!delegation && !escalation)) {
+    return { workers: [...rawWorkers], hiddenHistoricalCount: 0 };
+  }
+
+  const delegationId =
+    delegation?.delegation_id?.trim() ||
+    escalation?.delegation_id?.trim() ||
+    "";
+  const delegationStartMs =
+    parseIsoTimestampMs(delegation?.created_at) ??
+    parseIsoTimestampMs(escalation?.updated_at) ??
+    parseIsoTimestampMs(escalation?.created_at) ??
+    parseIsoTimestampMs(delegation?.updated_at);
+
+  const scoped: HermesWorkerView[] = [];
+  for (const worker of rawWorkers) {
+    const status = (worker.status ?? "").trim().toLowerCase();
+    if (status === "running") {
+      scoped.push(worker);
+      continue;
+    }
+
+    const workerDelegationId = (worker.delegation_id ?? "").trim();
+    if (workerDelegationId && delegationId) {
+      if (workerDelegationId === delegationId) {
+        scoped.push(worker);
+      }
+      continue;
+    }
+
+    if (delegationStartMs !== null) {
+      const workerStartMs =
+        parseIsoTimestampMs(worker.started_at) ??
+        parseIsoTimestampMs(worker.updated_at);
+      if (workerStartMs === null) {
+        scoped.push(worker);
+      } else if (
+        workerStartMs >=
+        delegationStartMs - DELEGATION_WORKER_CLOCK_SKEW_MS
+      ) {
+        scoped.push(worker);
+      }
+      continue;
+    }
+
+    scoped.push(worker);
+  }
+
+  return {
+    workers: scoped,
+    hiddenHistoricalCount: Math.max(0, rawWorkers.length - scoped.length),
+  };
+}
+
 /**
  * Derive the continuous trust-flow execution handoff view model from
  * escalation ruling, delegation summary, live run projection (`hermes_workers`,
@@ -868,7 +956,11 @@ export function resolveHandoffExecutionViewModel(args: {
   const nowMs = args.nowMs ?? Date.now();
   const action = resolveEscalationAction(args.escalation, args.actionHint);
   const rawWorkers = args.projection?.hermes_workers ?? [];
-  const workers = rawWorkers.map((w) => summarizeWorkerRow(w, nowMs, t));
+  const {
+    workers: scopedRawWorkers,
+    hiddenHistoricalCount: hiddenHistoricalWorkerCount,
+  } = filterHermesWorkersForDelegation(rawWorkers, args.delegation, args.escalation);
+  const workers = scopedRawWorkers.map((w) => summarizeWorkerRow(w, nowMs, t));
 
   const runningWorkers = workers.filter((w) => w.status === "running").length;
   const completedWorkers = workers.filter((w) => w.status === "completed").length;
@@ -890,7 +982,9 @@ export function resolveHandoffExecutionViewModel(args: {
   );
   const hasVerifierWorker = workers.some((w) => w.role === "verifier");
   const hasVerificationReceipt = Boolean(args.latestReceipt);
-  const hasActiveWorker = hasActiveHermesWorker(args.projection);
+  const hasActiveWorker = scopedRawWorkers.some((w) =>
+    ACTIVE_WORKER_STATUSES.has((w.status ?? "").toLowerCase()),
+  );
   const receiptGreenPassed = Boolean(
     args.latestReceipt && resolveVerdictPresentation(args.latestReceipt, t).isGreenAllowed,
   );
@@ -906,9 +1000,17 @@ export function resolveHandoffExecutionViewModel(args: {
   const mentionsRepairing =
     allowTextPhaseInference && /红牌|定向修复|repairing/i.test(summaryText);
 
+  const isSpecHandoff =
+    action === "handoff_hermes" ||
+    args.escalation?.pause_kind === "four_agent_spec_ruling" ||
+    Boolean(args.delegation?.four_agent_progress) ||
+    Boolean(args.latestReceipt?.spec_sha256) ||
+    /已冻结验货单|冻结验货单|frozen acceptance spec/i.test(summaryText);
+
   const isHermesFlow =
     action === "handoff_hermes" ||
     rawWorkers.length > 0 ||
+    isOrchProjection(args.projection) ||
     detectedPhase === "executing" ||
     detectedPhase === "verifying" ||
     detectedPhase === "repairing" ||
@@ -941,7 +1043,7 @@ export function resolveHandoffExecutionViewModel(args: {
     phase = "completed";
   } else if (detectedPhase === "failed") {
     phase = "failed";
-  } else if (rawWorkers.length > 0 || detectedPhase === "executing") {
+  } else if (scopedRawWorkers.length > 0 || detectedPhase === "executing") {
     phase = "executing";
   } else {
     phase = "handoff_preparing";
@@ -954,12 +1056,14 @@ export function resolveHandoffExecutionViewModel(args: {
     failedWorkers,
     cancelledWorkers,
     queuedWorkers,
+    hiddenHistoricalWorkerCount,
     workers,
   };
 
   if (phase === "verifying") {
     return {
       isHermesFlow,
+      isSpecHandoff,
       phase,
       phaseBadge: t("独立验货中"),
       headline: t("独立验货员实机验货中"),
@@ -974,6 +1078,7 @@ export function resolveHandoffExecutionViewModel(args: {
   if (phase === "repairing") {
     return {
       isHermesFlow,
+      isSpecHandoff,
       phase,
       phaseBadge: t("第 {round}/{max} 轮定向修复", { round: roundIndex, max: maxRounds }),
       headline: t("发现红牌问题，正在第 {round}/{max} 轮定向修复", {
@@ -989,12 +1094,18 @@ export function resolveHandoffExecutionViewModel(args: {
   }
 
   if (phase === "completed") {
+    const useSpecCompletedCopy = isSpecHandoff || hasVerificationReceipt;
     return {
       isHermesFlow,
+      isSpecHandoff,
       phase,
-      phaseBadge: t("交货阶段完成"),
-      headline: t("Hermes 实现与独立验货流程已结束"),
-      subcopy: t("请在下方 L0 交货验货卡核对裁决结果并查阅完整证据包。"),
+      phaseBadge: useSpecCompletedCopy ? t("交货阶段完成") : t("执行阶段完成"),
+      headline: useSpecCompletedCopy
+        ? t("Hermes 实现与独立验货流程已结束")
+        : t("Hermes 编排执行已结束"),
+      subcopy: useSpecCompletedCopy
+        ? t("请在下方 L0 交货验货卡核对裁决结果并查阅完整证据包。")
+        : t("本轮执行单元已收敛，可点击「查看编排详情 ↗」查阅完整过程与产出。"),
       activeStepIndex: 2,
       roundIndex,
       maxRounds,
@@ -1005,10 +1116,17 @@ export function resolveHandoffExecutionViewModel(args: {
   if (phase === "failed") {
     return {
       isHermesFlow,
+      isSpecHandoff,
       phase,
       phaseBadge: t("执行受阻"),
-      headline: t("Hermes 执行或验货流程异常中断"),
-      subcopy: summaryText || t("请查看下方验货回执或运行详情定位阻塞原因。"),
+      headline: isSpecHandoff
+        ? t("Hermes 执行或验货流程异常中断")
+        : t("Hermes 编排执行异常中断"),
+      subcopy:
+        summaryText ||
+        (isSpecHandoff
+          ? t("请查看下方验货回执或运行详情定位阻塞原因。")
+          : t("请点击「查看编排详情 ↗」定位阻塞原因。")),
       activeStepIndex: 1,
       roundIndex,
       maxRounds,
@@ -1019,15 +1137,27 @@ export function resolveHandoffExecutionViewModel(args: {
   // `handoff_preparing` or `executing`: highlight verification step once a
   // round receipt or verifier worker exists (e.g. Round 2 rework after Round 1).
   const liveHeadline =
-    summaryText || t("已冻结验货单，Hermes 正在编排实现");
+    summaryText ||
+    (isSpecHandoff
+      ? t("已冻结验货单，Hermes 正在编排实现")
+      : t("Hermes 正在编排执行"));
   return {
     isHermesFlow,
+    isSpecHandoff,
     phase,
-    phaseBadge: rawWorkers.length > 0 ? t("Hermes 实现中") : t("已交棒 Hermes"),
+    phaseBadge: isSpecHandoff
+      ? scopedRawWorkers.length > 0
+        ? t("Hermes 实现中")
+        : t("已交棒 Hermes")
+      : scopedRawWorkers.length > 0
+        ? t("Hermes 执行中")
+        : t("已派发 Hermes"),
     headline: liveHeadline,
-    subcopy: t(
-      "已确认验货单并交棒给 Hermes 开始实现，完成后将由独立验货员真跑验收并出具证据包。",
-    ),
+    subcopy: isSpecHandoff
+      ? t(
+          "已确认验货单并交棒给 Hermes 开始实现，完成后将由独立验货员真跑验收并出具证据包。",
+        )
+      : t("正在按当前指令拆解并派发执行单元，过程与结果可随时查看详情。"),
     activeStepIndex: hasVerificationReceipt || hasVerifierWorker ? 1 : 0,
     roundIndex,
     maxRounds,

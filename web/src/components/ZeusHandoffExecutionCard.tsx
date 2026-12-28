@@ -120,6 +120,12 @@ export function ZeusHandoffExecutionCard({
           ? "border-info/35 bg-info-surface/55"
           : "border-success/30 bg-success/[0.06]";
 
+  const showVerificationStepper =
+    vm.isSpecHandoff ||
+    vm.phase === "verifying" ||
+    vm.phase === "repairing" ||
+    Boolean(latestReceipt);
+
   const steps = [
     { key: "exec", label: t("Hermes 编排实现") },
     { key: "verify", label: t("独立验货员实机验货") },
@@ -142,10 +148,12 @@ export function ZeusHandoffExecutionCard({
       )}
       role="status"
       aria-live="polite"
-      data-action={action || "handoff_hermes"}
+      data-action={action || (vm.isSpecHandoff ? "handoff_hermes" : "direct_hermes")}
+      data-spec-handoff={vm.isSpecHandoff ? "true" : "false"}
       data-delegation-id={delegation?.delegation_id ?? escalation?.delegation_id ?? ""}
       data-delegation-status={delegation?.status ?? "running"}
       data-handoff-phase={vm.phase}
+      data-hidden-historical-workers={vm.hiddenHistoricalWorkerCount}
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-start gap-2">
@@ -202,7 +210,8 @@ export function ZeusHandoffExecutionCard({
         </div>
       </div>
 
-      {/* Continuous 3-step trust micro-stepper */}
+      {/* Continuous 3-step trust micro-stepper (only for spec handoff / verification flows) */}
+      {showVerificationStepper && (
       <div
         className="zeus-handoff-stepper flex flex-wrap items-center gap-1.5 text-2xs"
         aria-label={t("连续交付阶段")}
@@ -255,6 +264,7 @@ export function ZeusHandoffExecutionCard({
           );
         })}
       </div>
+      )}
 
       {/* Live Hermes worker dispatch roster */}
       {vm.totalWorkers > 0 ? (
@@ -342,6 +352,17 @@ export function ZeusHandoffExecutionCard({
               ? t("当前由独立验货员接管实机验证，执行单元已收敛。")
               : t("正在等待 Hermes 派发子执行单元，有新进展将实时同步。")}
           </span>
+        </div>
+      )}
+
+      {vm.hiddenHistoricalWorkerCount > 0 && (
+        <div
+          className="zeus-handoff-historical-hint text-2xs leading-snug text-muted-foreground/85"
+          data-hidden-historical-workers={vm.hiddenHistoricalWorkerCount}
+        >
+          {t("已收起更早轮次的 {count} 个历史单元，可点击「查看编排详情 ↗」查阅全史", {
+            count: vm.hiddenHistoricalWorkerCount,
+          })}
         </div>
       )}
     </div>

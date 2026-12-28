@@ -2801,6 +2801,8 @@ export interface components {
              * @default 0
              */
             changed_files_count: number;
+            /** Delegation Id */
+            delegation_id?: string | null;
             /**
              * Diff Stat
              * @default

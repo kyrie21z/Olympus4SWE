@@ -1614,6 +1614,7 @@ def _build_hermes_workers(
             {
                 "worker_id": record.worker_id,
                 "thread_id": record.thread_id,
+                "delegation_id": record.delegation_id,
                 "title": _scrub_worker_text(record.title, max_chars=160) or record.worker_id,
                 "role": str(record.worker_role),
                 "status": str(record.status),

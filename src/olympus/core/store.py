@@ -177,6 +177,7 @@ CREATE TABLE IF NOT EXISTS hermes_workers (
     worker_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL,
     run_id TEXT NOT NULL,
+    delegation_id TEXT,
     title TEXT NOT NULL,
     worker_role TEXT NOT NULL DEFAULT 'builder',
     status TEXT NOT NULL,
@@ -293,6 +294,7 @@ class RunStore:
             for row in conn.execute("PRAGMA table_info(hermes_workers)").fetchall()
         }
         additions: dict[str, str] = {
+            "delegation_id": "delegation_id TEXT",
             "task_prompt": "task_prompt TEXT NOT NULL DEFAULT ''",
             "last_action": "last_action TEXT NOT NULL DEFAULT ''",
             "last_activity_at": "last_activity_at TEXT",
@@ -2220,6 +2222,7 @@ class RunStore:
                 "worker_id": str(row["worker_id"]),
                 "thread_id": str(row["thread_id"]),
                 "run_id": str(row["run_id"]),
+                "delegation_id": row["delegation_id"] if "delegation_id" in keys else None,
                 "title": str(row["title"]),
                 "worker_role": cast(WorkerRole, str(row["worker_role"])),
                 "status": cast(WorkerStatus, str(row["status"])),
@@ -2264,7 +2267,7 @@ class RunStore:
             conn.execute(
                 """
                 INSERT INTO hermes_workers (
-                    worker_id, thread_id, run_id, title, worker_role, status,
+                    worker_id, thread_id, run_id, delegation_id, title, worker_role, status,
                     workspace_isolation, read_only, driver_name, model,
                     worktree_path, base_commit, write_scope_json,
                     forbidden_globs_json, strict_scope, skill_refs_json,
@@ -2275,7 +2278,7 @@ class RunStore:
                     acceptance_spec_hash, verification_round,
                     created_at, updated_at, finished_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
@@ -2291,6 +2294,7 @@ class RunStore:
                     record.worker_id,
                     record.thread_id,
                     record.run_id,
+                    record.delegation_id,
                     record.title,
                     record.worker_role,
                     record.status,

@@ -129,6 +129,7 @@ from olympus.session.hermes import (
     HermesConfig,
     HermesDispatchRequest,
     HermesService,
+    active_delegation_scope,
     extract_hermes_escalation_draft,
     resolve_hermes_context_snippets,
     resolve_hermes_memory_lessons,
@@ -1119,10 +1120,11 @@ def _handoff_approved_spec_to_hermes(
         execution_tracker=executor,
     )
     try:
-        turn, _ = hermes.send_message(
-            handoff_message,
-            thread_id=target_hermes_thread_id,
-        )
+        with active_delegation_scope(packet.delegation_id):
+            turn, _ = hermes.send_message(
+                handoff_message,
+                thread_id=target_hermes_thread_id,
+            )
     except Exception as exc:  # noqa: BLE001 - preserve frozen spec and record retryable failure
         err_text = str(exc).strip() or type(exc).__name__
         run_store.append_event(
@@ -1497,18 +1499,19 @@ def build_default_escalation_resume_bridge(
                     f"repo verification: {effective_ruling_text}"
                 )
             try:
-                outcome, turn = hermes.apply_escalation_ruling(
-                    thread_id=target_hermes_thread_id,
-                    expected_artifact_hash=(
-                        ""
-                        if (ruling.action == "bounce_hermes" and packet.run_id)
-                        else packet.artifact_hash
-                    ),
-                    ruling_message=bounce_prompt,
-                    approve_gate=ruling.approve_gate,
-                    selected_option_id=ruling.selected_option_id,
-                    is_bounce=(ruling.action == "bounce_hermes"),
-                )
+                with active_delegation_scope(packet.delegation_id):
+                    outcome, turn = hermes.apply_escalation_ruling(
+                        thread_id=target_hermes_thread_id,
+                        expected_artifact_hash=(
+                            ""
+                            if (ruling.action == "bounce_hermes" and packet.run_id)
+                            else packet.artifact_hash
+                        ),
+                        ruling_message=bounce_prompt,
+                        approve_gate=ruling.approve_gate,
+                        selected_option_id=ruling.selected_option_id,
+                        is_bounce=(ruling.action == "bounce_hermes"),
+                    )
             finally:
                 hermes.close()
                 executor.shutdown(wait=wait)
@@ -2800,12 +2803,13 @@ class ZeusToolkit:
             else clean_objective
         )
         try:
-            bridge_res = self._service.project_bridge(
-                project,
-                forwarded_objective,
-                clean_constraints,
-                mode,
-            )
+            with active_delegation_scope(delegation.delegation_id):
+                bridge_res = self._service.project_bridge(
+                    project,
+                    forwarded_objective,
+                    clean_constraints,
+                    mode,
+                )
         except Exception as exc:  # noqa: BLE001 - persist failed delegation truthfully
             failed = self._service.store.update_delegation(
                 delegation.delegation_id,

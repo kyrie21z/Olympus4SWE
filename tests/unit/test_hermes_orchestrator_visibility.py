@@ -500,3 +500,73 @@ def test_shutdown_pauses_backing_run_and_surfaces_cancelled_reason_in_projection
         )
     finally:
         resumed_orch.shutdown()
+
+
+def test_hermes_worker_delegation_id_persists_migrates_and_projects(tmp_path: Path) -> None:
+    """delegation_id propagates spawn_worker -> SQLite -> projection and migrates legacy DBs."""
+    driver = _EventEmittingDriver(
+        lambda _req, _ev: TurnOutcome(
+            completed=True,
+            stop_reason="completed",
+            final_content="indexed notes table",
+            steps_taken=2,
+        )
+    )
+    repo, store, orch = _make_orchestrator(tmp_path, driver)
+    try:
+        worker = orch.spawn_worker(
+            thread_id="hermes-del-scope",
+            delegation_id="del-perf-round-2",
+            spec=WorkerSpec(
+                title="Optimize query index",
+                prompt="Inspect query plan",
+                worker_role="builder",
+                read_only=True,
+                workspace_isolation="shared",
+            ),
+        )
+        orch.check_workers(
+            thread_id="hermes-del-scope",
+            worker_ids=[worker.worker_id],
+            wait=True,
+            wait_for="all",
+        )
+
+        stored = store.get_hermes_worker(worker.worker_id)
+        assert stored is not None
+        assert stored.delegation_id == "del-perf-round-2"
+
+        raw_projection = build_run_projection(store, repo, worker.run_id)
+        projection = RunProjection.model_validate(raw_projection)
+        assert len(projection.hermes_workers) == 1
+        assert projection.hermes_workers[0].worker_id == worker.worker_id
+        assert projection.hermes_workers[0].delegation_id == "del-perf-round-2"
+        assert projection.hermes_workers[0].started_at
+    finally:
+        orch.shutdown()
+
+    # Legacy DB without delegation_id column migrates idempotently on reopen.
+    legacy_db = tmp_path / "legacy" / "olympus.db"
+    legacy_store = RunStore(legacy_db)
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute("ALTER TABLE hermes_workers DROP COLUMN delegation_id")
+        conn.commit()
+        cols_before = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(hermes_workers)").fetchall()
+        }
+        assert "delegation_id" not in cols_before
+    finally:
+        conn.close()
+
+    migrated = RunStore(legacy_db)
+    assert migrated.list_hermes_workers() == []
+    conn2 = sqlite3.connect(legacy_db)
+    try:
+        cols_after = {
+            str(r[1]) for r in conn2.execute("PRAGMA table_info(hermes_workers)").fetchall()
+        }
+        assert "delegation_id" in cols_after
+    finally:
+        conn2.close()
+    assert legacy_store is not None

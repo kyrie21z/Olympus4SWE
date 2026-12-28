@@ -4847,6 +4847,17 @@
             "title": "Changed Files Count",
             "type": "integer"
           },
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegation Id"
+          },
           "diff_stat": {
             "default": "",
             "title": "Diff Stat",

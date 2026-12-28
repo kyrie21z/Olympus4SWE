@@ -13,6 +13,7 @@ Hermes mirrors the T3 Chief-of-Staff workflow natively inside Olympus4SWE:
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -24,7 +25,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -374,6 +375,26 @@ class HermesDispatchRequest(StrictModel):
 
 
 HermesRunDispatcher = Callable[[HermesDispatchRequest], HermesDispatchedRun]
+
+_ACTIVE_HERMES_DELEGATION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "olympus_active_hermes_delegation_id",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def active_delegation_scope(delegation_id: str | None) -> Iterator[None]:
+    """Bind the active Zeus delegation_id for Hermes worker attribution."""
+    clean = (
+        delegation_id.strip()
+        if isinstance(delegation_id, str) and delegation_id.strip()
+        else None
+    )
+    token = _ACTIVE_HERMES_DELEGATION_ID.set(clean)
+    try:
+        yield
+    finally:
+        _ACTIVE_HERMES_DELEGATION_ID.reset(token)
 
 
 @dataclass(frozen=True)
@@ -1007,6 +1028,7 @@ class HermesToolkit:
         freshness_check: Callable[[], None] | None = None,
         turn_fence: tuple[str, int, int] | None = None,
         thread_id: str | None = None,
+        delegation_id: str | None = None,
         execution_tracker: RunExecutionTracker | None = None,
         worker_orchestrator: WorkerOrchestrator | None = None,
         include_deprecated_workflows: bool | None = None,
@@ -1035,6 +1057,11 @@ class HermesToolkit:
         self._freshness_check = freshness_check
         self._turn_fence = turn_fence
         self.thread_id = thread_id
+        self.delegation_id = (
+            delegation_id.strip()
+            if isinstance(delegation_id, str) and delegation_id.strip()
+            else None
+        )
         self._execution_tracker = execution_tracker
         self._worker_orchestrator = worker_orchestrator
         self._include_deprecated_workflows = (
@@ -2386,7 +2413,11 @@ class HermesToolkit:
 
         thread_key = self.thread_id or "hermes-default"
         try:
-            record = orchestrator.spawn_worker(spec, thread_id=thread_key)
+            record = orchestrator.spawn_worker(
+                spec,
+                thread_id=thread_key,
+                delegation_id=self.delegation_id,
+            )
         except (WorkerGuardrailError, ValueError, RuntimeError, OSError) as exc:
             err = f"Error: {exc}"
             self._record_trace("spawn_worker", arguments, ok=False, summary=err)
@@ -3753,6 +3784,7 @@ class HermesService:
         message: str,
         *,
         thread_id: str | None = None,
+        delegation_id: str | None = None,
         constraints: Sequence[str] = (),
         hillclimb_config: Mapping[str, Any] | None = None,
         run_dispatcher: HermesRunDispatcher | None = None,
@@ -3814,6 +3846,9 @@ class HermesService:
                 expected_prev_seq=user_msg.seq,
             )
 
+        effective_delegation_id = (
+            delegation_id if delegation_id is not None else _ACTIVE_HERMES_DELEGATION_ID.get()
+        )
         turn_fence = (thread.thread_id, turn_generation, user_msg.seq)
         toolkit = HermesToolkit(
             store=self.store,
@@ -3832,6 +3867,7 @@ class HermesService:
             freshness_check=_check_turn_fresh,
             turn_fence=turn_fence,
             thread_id=thread.thread_id,
+            delegation_id=effective_delegation_id,
             execution_tracker=self._execution_tracker,
             worker_orchestrator=orchestrator,
             include_deprecated_workflows=include_deprecated,
@@ -4050,6 +4086,7 @@ class HermesService:
         approve_gate: bool | None = None,
         selected_option_id: str | None = None,
         is_bounce: bool = False,
+        delegation_id: str | None = None,
         constraints: Sequence[str] = (),
         run_dispatcher: HermesRunDispatcher | None = None,
     ) -> tuple[Literal["applied", "fenced"], HermesTurnResult | None]:
@@ -4131,12 +4168,16 @@ class HermesService:
                 "confirmation or follow-up questions unless genuinely blocked by a new "
                 "unresolved decision."
             )
-        turn, _ = self.send_message(
-            ruling_prompt,
-            thread_id=thread_id,
-            constraints=constraints,
-            run_dispatcher=run_dispatcher,
+        effective_delegation_id = (
+            delegation_id if delegation_id is not None else _ACTIVE_HERMES_DELEGATION_ID.get()
         )
+        with active_delegation_scope(effective_delegation_id):
+            turn, _ = self.send_message(
+                ruling_prompt,
+                thread_id=thread_id,
+                constraints=constraints,
+                run_dispatcher=run_dispatcher,
+            )
         return "applied", turn
 
 

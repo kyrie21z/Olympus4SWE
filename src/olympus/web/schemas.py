@@ -1144,6 +1144,7 @@ class DeliberationView(StrictModel):
 class HermesWorkerView(StrictModel):
     worker_id: str
     thread_id: str
+    delegation_id: str | None = None
     title: str
     role: str
     status: str

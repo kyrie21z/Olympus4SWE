@@ -683,6 +683,7 @@ class WorkerOrchestrator:
         *,
         thread_id: str,
         run_id: str | None = None,
+        delegation_id: str | None = None,
     ) -> WorkerRecord:
         """Validate guardrails, provision an isolated sandbox, and launch an external worker."""
         if self._closed:
@@ -858,10 +859,16 @@ class WorkerOrchestrator:
                     else (spec.strict_scope if normalized_scope else False)
                 )
             )
+            clean_delegation_id = (
+                delegation_id.strip()
+                if isinstance(delegation_id, str) and delegation_id.strip()
+                else None
+            )
             record = WorkerRecord(
                 worker_id=worker_id,
                 thread_id=thread_id,
                 run_id=target_run_id,
+                delegation_id=clean_delegation_id,
                 title=spec.title,
                 worker_role=spec.worker_role,
                 status="running",

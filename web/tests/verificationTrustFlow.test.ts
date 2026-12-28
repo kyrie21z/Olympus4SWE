@@ -10,6 +10,7 @@ import type { RunProjection, RunSummary } from "../src/api/types.ts";
 import {
   computeReceiptMetrics,
   extractFirstScreenHighlights,
+  filterHermesWorkersForDelegation,
   findMatchingHermesOrchestratorRunIds,
   formatEvidenceBundleButtonLabel,
   groupVerificationItemsBySource,
@@ -986,4 +987,216 @@ test("resolveHandoffExecutionViewModel partitions all non-terminal queued status
       vm.queuedWorkers,
     vm.totalWorkers,
   );
+});
+
+test("filterHermesWorkersForDelegation and resolveHandoffExecutionViewModel isolate current delegation from 22 older shared-orch workers", () => {
+  const delegation: ZeusDelegationView = {
+    delegation_id: "del-perf-new",
+    zeus_thread_id: "th-perf",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Optimize backend query latency",
+    status: "running",
+    dispatched_run_ids: ["orch-shared-1"],
+    created_at: "2026-12-27T17:00:00Z",
+    updated_at: "2026-12-27T17:00:30Z",
+  };
+
+  const historicalWorkers = Array.from({ length: 22 }, (_, idx) => ({
+    worker_id: `wrk-hist-${idx + 1}`,
+    thread_id: "hermes-shared",
+    title: `Historical worker ${idx + 1}`,
+    role: "builder",
+    status: idx < 17 ? "completed" : idx < 20 ? "failed" : "cancelled",
+    step_count: 5,
+    started_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:05:00Z",
+    finished_at: "2026-12-27T10:05:00Z",
+  }));
+
+  const currentWorkers = [
+    {
+      worker_id: "wrk-cur-1",
+      thread_id: "hermes-shared",
+      title: "Profile SQLite query hotspots",
+      role: "builder",
+      status: "running",
+      step_count: 2,
+      last_action: "Benchmarking /api/notes",
+      started_at: "2026-12-27T17:00:04Z",
+      updated_at: "2026-12-27T17:00:25Z",
+    },
+    {
+      worker_id: "wrk-cur-2",
+      thread_id: "hermes-shared",
+      title: "Add covering index on notes",
+      role: "builder",
+      status: "completed",
+      step_count: 4,
+      summary: "Index reduced p95 from 210ms to 18ms",
+      started_at: "2026-12-27T16:59:57Z", // within 5s clock-skew tolerance
+      updated_at: "2026-12-27T17:00:20Z",
+      finished_at: "2026-12-27T17:00:20Z",
+    },
+  ];
+
+  const projection = {
+    run_id: "orch-shared-1",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    stage_pipeline: [],
+    hermes_workers: [...currentWorkers, ...historicalWorkers],
+  } as unknown as RunProjection;
+
+  const vm = resolveHandoffExecutionViewModel({
+    delegation,
+    projection,
+    nowMs: Date.parse("2026-12-27T17:00:40Z"),
+  });
+
+  assert.equal(vm.isHermesFlow, true);
+  assert.equal(vm.isSpecHandoff, false);
+  assert.equal(vm.phase, "executing");
+  assert.equal(vm.totalWorkers, 2);
+  assert.equal(vm.runningWorkers, 1);
+  assert.equal(vm.completedWorkers, 1);
+  assert.equal(vm.failedWorkers, 0);
+  assert.equal(vm.cancelledWorkers, 0);
+  assert.equal(vm.hiddenHistoricalWorkerCount, 22);
+  assert.deepEqual(
+    vm.workers.map((w) => w.workerId),
+    ["wrk-cur-1", "wrk-cur-2"],
+  );
+  // Direct dispatch must not display frozen acceptance spec copy.
+  assert.equal(vm.phaseBadge, "Hermes 执行中");
+  assert.equal(vm.headline, "Hermes 正在编排执行");
+  assert.doesNotMatch(vm.headline, /已冻结验货单/);
+  assert.doesNotMatch(vm.subcopy, /已确认验货单/);
+  assert.match(vm.subcopy, /正在按当前指令拆解并派发执行单元/);
+});
+
+test("filterHermesWorkersForDelegation prioritizes exact delegation_id and always keeps running workers", () => {
+  const delegation: ZeusDelegationView = {
+    delegation_id: "del-round-2",
+    zeus_thread_id: "th-1",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Second quick turn",
+    status: "running",
+    dispatched_run_ids: ["orch-shared-1"],
+    created_at: "2026-12-27T17:00:00Z",
+    updated_at: "2026-12-27T17:00:05Z",
+  };
+
+  const rawWorkers = [
+    {
+      worker_id: "wrk-prev-same-second",
+      thread_id: "hermes-1",
+      delegation_id: "del-round-1",
+      title: "Previous turn done",
+      role: "builder",
+      status: "completed",
+      started_at: "2026-12-27T17:00:00Z",
+      updated_at: "2026-12-27T17:00:01Z",
+    },
+    {
+      worker_id: "wrk-prev-still-running",
+      thread_id: "hermes-1",
+      delegation_id: "del-round-1",
+      title: "Still actively running",
+      role: "builder",
+      status: "running",
+      started_at: "2026-12-27T16:00:00Z",
+      updated_at: "2026-12-27T17:00:04Z",
+    },
+    {
+      worker_id: "wrk-current-match",
+      thread_id: "hermes-1",
+      delegation_id: "del-round-2",
+      title: "Current turn completed",
+      role: "builder",
+      status: "completed",
+      started_at: "2026-12-27T17:00:02Z",
+      updated_at: "2026-12-27T17:00:04Z",
+    },
+  ] as unknown as RunProjection["hermes_workers"];
+
+  const result = filterHermesWorkersForDelegation(rawWorkers, delegation);
+  assert.equal(result.hiddenHistoricalCount, 1);
+  assert.deepEqual(
+    result.workers.map((w) => w.worker_id),
+    ["wrk-prev-still-running", "wrk-current-match"],
+  );
+});
+
+test("resolveHandoffExecutionViewModel distinguishes spec handoff vs direct dispatch copy cleanly", () => {
+  const directDelegation: ZeusDelegationView = {
+    delegation_id: "del-direct-1",
+    zeus_thread_id: "th-direct",
+    project_slug: "blacknote-v2",
+    kind: "project_hermes",
+    objective: "Speed up search endpoint",
+    status: "running",
+    dispatched_run_ids: ["orch-1"],
+    created_at: "2026-12-27T18:00:00Z",
+    updated_at: "2026-12-27T18:00:02Z",
+  };
+  const historicalOnlyProj = {
+    run_id: "orch-1",
+    workflow_name: "hermes_orchestrator",
+    status: "paused",
+    stage_pipeline: [],
+    hermes_workers: [
+      {
+        worker_id: "wrk-old",
+        thread_id: "hermes-1",
+        title: "Old task",
+        role: "builder",
+        status: "completed",
+        started_at: "2026-12-27T11:00:00Z",
+        updated_at: "2026-12-27T11:05:00Z",
+      },
+    ],
+  } as unknown as RunProjection;
+
+  const directVm = resolveHandoffExecutionViewModel({
+    delegation: directDelegation,
+    projection: historicalOnlyProj,
+  });
+  assert.equal(directVm.isHermesFlow, true);
+  assert.equal(directVm.isSpecHandoff, false);
+  assert.equal(directVm.phase, "handoff_preparing");
+  assert.equal(directVm.totalWorkers, 0);
+  assert.equal(directVm.hiddenHistoricalWorkerCount, 1);
+  assert.equal(directVm.phaseBadge, "已派发 Hermes");
+  assert.equal(directVm.headline, "Hermes 正在编排执行");
+  assert.doesNotMatch(directVm.subcopy, /验货单/);
+
+  const specEscalation: EscalationView = {
+    escalation_id: "esc-spec-1",
+    delegation_id: "del-spec-1",
+    zeus_thread_id: "th-spec",
+    run_id: "run-align-1",
+    project_slug: "blacknote-v2",
+    scope: "user_inbox",
+    category: "approval",
+    pause_kind: "four_agent_spec_ruling",
+    status: "user_resolved",
+    question_summary: "Approve frozen spec",
+    ruling_payload: {
+      selected_option_id: "handoff_hermes",
+      post_approve_action: "handoff_hermes",
+    },
+    created_at: "2026-12-27T18:00:00Z",
+    updated_at: "2026-12-27T18:01:00Z",
+  };
+  const specVm = resolveHandoffExecutionViewModel({
+    delegation: { ...directDelegation, delegation_id: "del-spec-1" },
+    escalation: specEscalation,
+    projection: historicalOnlyProj,
+  });
+  assert.equal(specVm.isSpecHandoff, true);
+  assert.equal(specVm.phaseBadge, "已交棒 Hermes");
+  assert.equal(specVm.headline, "已冻结验货单，Hermes 正在编排实现");
+  assert.match(specVm.subcopy, /已确认验货单并交棒给 Hermes 开始实现/);
 });

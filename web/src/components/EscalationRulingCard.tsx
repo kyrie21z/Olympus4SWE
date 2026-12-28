@@ -794,7 +794,9 @@ export function EscalationRulingCard({
                         "esc-override-opt h-auto min-h-6 max-w-full whitespace-normal py-1 text-left break-words [overflow-wrap:anywhere]",
                         active && "border-primary text-foreground",
                       )}
+                      data-option-id={opt.option_id}
                       data-selected={active ? "true" : "false"}
+                      title={opt.option_id}
                       onClick={() => {
                         setOverrideOptionId(opt.option_id);
                         if (!overrideMessage.trim()) {
@@ -802,7 +804,7 @@ export function EscalationRulingCard({
                         }
                       }}
                     >
-                      <InlineCodeText text={`${opt.option_id} · ${opt.label}`} />
+                      <InlineCodeText text={opt.label} />
                     </Button>
                   );
                 })}
@@ -1089,12 +1091,12 @@ export function EscalationRulingCard({
                 }}
               >
                 <div className="flex min-w-0 flex-col gap-2">
-                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
-                    <span className="inline-flex min-w-0 items-center gap-2">
+                  <div className="flex min-w-0 items-start justify-between gap-2">
+                    <span className="flex min-w-0 flex-1 items-start gap-2">
                       <span
                         aria-hidden="true"
                         className={cn(
-                          "inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                          "mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
                           isSelected
                             ? "border-primary bg-primary text-primary-foreground"
                             : "border-input bg-card group-hover:border-muted-foreground",
@@ -1102,39 +1104,30 @@ export function EscalationRulingCard({
                       >
                         {isSelected && <span className="size-1.5 rounded-full bg-primary-foreground" />}
                       </span>
-                      <span
-                        title={opt.option_id}
-                        className={cn(
-                          "inline-block max-w-full break-all rounded px-1.5 py-0.5 font-mono text-2xs font-semibold leading-tight",
-                          isSelected
-                            ? "bg-primary text-primary-foreground"
-                            : "border border-border bg-secondary text-foreground",
+                      <strong className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[13px] font-semibold leading-snug text-foreground">
+                        <InlineCodeText text={opt.label} />
+                      </strong>
+                    </span>
+                    {(isRecommended || opt.is_do_nothing_baseline) && (
+                      <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-1">
+                        {isRecommended && (
+                          <UiBadge
+                            className="esc-recommended-tag shrink-0 font-semibold"
+                            variant="info"
+                            size="sm"
+                          >
+                            <Sparkles className="size-2.5 shrink-0" aria-hidden="true" />
+                            <span>{t("建议")}</span>
+                          </UiBadge>
                         )}
-                      >
-                        {opt.option_id}
+                        {opt.is_do_nothing_baseline && (
+                          <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
+                            {t("基线")}
+                          </UiBadge>
+                        )}
                       </span>
-                    </span>
-                    <span className="inline-flex flex-wrap items-center gap-1 shrink-0">
-                      {isRecommended && (
-                        <UiBadge
-                          className="esc-recommended-tag shrink-0 font-semibold"
-                          variant="info"
-                          size="sm"
-                        >
-                          <Sparkles className="size-2.5 shrink-0" aria-hidden="true" />
-                          <span>{t("建议")}</span>
-                        </UiBadge>
-                      )}
-                      {opt.is_do_nothing_baseline && (
-                        <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
-                          {t("基线")}
-                        </UiBadge>
-                      )}
-                    </span>
+                    )}
                   </div>
-                  <strong className="min-w-0 break-words [overflow-wrap:anywhere] text-[13px] font-semibold leading-snug text-foreground">
-                    <InlineCodeText text={opt.label} />
-                  </strong>
                   {distinctSummary && (
                     <p className="min-w-0 break-words [overflow-wrap:anywhere] text-xs leading-relaxed text-muted-foreground">
                       <InlineCodeText text={distinctSummary} />

@@ -742,6 +742,20 @@ export const EN: Record<string, string> = {
     "Alignment complete — {count} trade-offs awaiting your decision",
   "需求已对齐，请审阅验货单并选择下一步":
     "Alignment complete — review the spec and choose next step",
+  "Hermes 执行中": "Hermes Executing",
+  "已派发 Hermes": "Dispatched to Hermes",
+  "Hermes 正在编排执行": "Hermes is orchestrating execution",
+  "正在按当前指令拆解并派发执行单元，过程与结果可随时查看详情。":
+    "Decomposing your instruction and dispatching execution units; inspect full details at any time.",
+  "执行阶段完成": "Execution Complete",
+  "Hermes 编排执行已结束": "Hermes orchestration finished",
+  "本轮执行单元已收敛，可点击「查看编排详情 ↗」查阅完整过程与产出。":
+    "Current-round execution units have settled. Click \"View orchestration ↗\" for the full trace and outputs.",
+  "Hermes 编排执行异常中断": "Hermes orchestration interrupted",
+  "请点击「查看编排详情 ↗」定位阻塞原因。":
+    "Click \"View orchestration ↗\" to inspect the blocking cause.",
+  "已收起更早轮次的 {count} 个历史单元，可点击「查看编排详情 ↗」查阅全史":
+    "Collapsed {count} earlier-round historical units — open \"View orchestration ↗\" for full history",
 };
 
 export const ZH: Record<string, string> = {};

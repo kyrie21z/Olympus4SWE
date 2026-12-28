@@ -2220,6 +2220,7 @@ class WorkerRecord(StrictModel):
     worker_id: str = Field(default_factory=lambda: new_id("wrk"), min_length=1)
     thread_id: str = Field(min_length=1)
     run_id: str = Field(min_length=1)
+    delegation_id: str | None = None
     title: str = Field(min_length=1)
     worker_role: WorkerRole = "builder"
     status: WorkerStatus = "queued"

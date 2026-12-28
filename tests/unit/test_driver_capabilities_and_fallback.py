@@ -180,7 +180,10 @@ def test_error_classification_helpers() -> None:
     assert is_transient_stream_error("stream disconnected: 503 service unavailable") is True
 
 
-def test_fallback_env_and_config_resolution_are_opt_in_with_zero_side_effects() -> None:
+def test_fallback_env_and_config_resolution_are_opt_in_with_zero_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("olympus.harness.pi._resolve_binary", lambda _bin=None: "/fake/bin/pi")
     assert resolve_fallback_driver_env({}) == (None, None)
     assert resolve_fallback_driver_env(
         {"OLYMPUS_FALLBACK_DRIVER": "antigravity", "OLYMPUS_FALLBACK_MODEL": "gemini-helium"}
@@ -318,7 +321,10 @@ def test_quota_fallback_driver_triggers_only_on_quota_errors_and_preserves_think
     assert len(unused_fallback.requests) == 0
 
 
-def test_default_driver_factories_wraps_primary_only_when_fallback_configured() -> None:
+def test_default_driver_factories_wraps_primary_only_when_fallback_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("olympus.harness.pi._resolve_binary", lambda _bin=None: "/fake/bin/pi")
     cfg = ExecutionDriversConfig.resolve(
         worker_target=DriverTarget(
             driver="pi", model="google-ai-ultra/gemini-helium", thinking_level="high"
@@ -347,7 +353,9 @@ def test_default_driver_factories_wraps_primary_only_when_fallback_configured() 
 
 def test_thinking_level_preservation_for_agy_alias_dual_slots_and_unsupported_fallback(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("olympus.harness.pi._resolve_binary", lambda _bin=None: "/fake/bin/pi")
     # 1. 'agy' alias in RoleModelDefaults must preserve thinking_level in AntigravityDriver.
     defaults = RoleModelDefaults(
         primary=ModelSlotConfig(

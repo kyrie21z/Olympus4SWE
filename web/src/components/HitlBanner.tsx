@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, Clock, XCircle } from "lucide-react";
 
 import type {
   ApprovalAction,
@@ -336,7 +337,18 @@ export function ApprovalReviewCard({
   );
 }
 
-const TONE_GLYPHS: Record<string, string> = { ok: "✓", warn: "⚠", info: "◷" };
+function ToneIcon({ tone }: { tone: string }) {
+  switch (tone) {
+    case "ok":
+      return <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" />;
+    case "warn":
+      return <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />;
+    case "info":
+      return <Clock className="size-3.5 shrink-0" aria-hidden="true" />;
+    default:
+      return <XCircle className="size-3.5 shrink-0" aria-hidden="true" />;
+  }
+}
 
 export function findPrimaryInterruptedHermesWorker(
   projection: RunProjection,
@@ -385,10 +397,10 @@ function formatInterruptedWorkerNote(
   }
   const heading =
     worker.status === "cancelled"
-      ? t("⚠ 执行已中断（已取消） · {role}", { role: worker.role })
+      ? t("执行已中断（已取消） · {role}", { role: worker.role })
       : worker.status === "timed_out"
-        ? t("✕ 执行已中断（超时） · {role}", { role: worker.role })
-        : t("✕ 执行已中断（失败） · {role}", { role: worker.role });
+        ? t("执行已中断（超时） · {role}", { role: worker.role })
+        : t("执行已中断（失败） · {role}", { role: worker.role });
   return [heading, worker.stop_reason].filter(Boolean).join(" · ");
 }
 
@@ -435,7 +447,6 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
   const hasGate = !activelyDeliberating && (reviews.size > 0 || promoteGate || runFailed || canRetry);
   const hidden = activelyDeliberating || (!banner && !hasGate);
   const tone = banner ? ("tone" in banner && banner.tone) || "danger" : "warn";
-  const glyph = TONE_GLYPHS[tone] || "✕";
   const headline = banner?.headline || t("候选版本待批准");
   const detailAlreadyShown =
     (reviews.has("approve_spec") && banner?.detail === projection.spec?.goal) ||
@@ -489,7 +500,7 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
         <div className="pause-reason-body" id="pause-reason-card">
           <div className="pause-reason-head">
             <p className="hitl-headline" id="hitl-headline">
-              <span aria-hidden="true">⚠</span>
+              <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
               <span>{t("运行已暂停 · 阶段受阻")}</span>
             </p>
             <div className="pause-reason-meta">
@@ -583,7 +594,6 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
         ? "warn"
         : "danger"
       : tone;
-  const effectiveGlyph = TONE_GLYPHS[effectiveTone] || glyph;
 
   return (
     <section
@@ -596,7 +606,7 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
     >
       <div className="hitl-copy">
         <p className="hitl-headline" id="hitl-headline">
-          <span aria-hidden="true">{effectiveGlyph}</span>
+          <ToneIcon tone={effectiveTone} />
           <span>{headline}</span>
         </p>
         <p className="hitl-detail" id="hitl-detail" hidden={!localized}>

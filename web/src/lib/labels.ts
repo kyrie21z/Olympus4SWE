@@ -182,7 +182,7 @@ export function localizeTriageReason(text: string): string {
     return tr("需先经 Stage 1 需求对齐生成 EARS GoalSpec，再进入白盒架构设计。");
   }
   if (raw.startsWith("Input describes WHAT the product must do")) {
-    return tr("已明确业务目标（What），待 Stage 2a 补齐模块路径、数据归属与接口接缝（How）。");
+    return tr("已明确业务目标（What），待架构编排补齐模块路径、数据归属与接口接缝（How）。");
   }
   if (raw.startsWith("No interface contracts")) {
     return tr("缺少明确的模块间接口签名与异常分支契约。");
@@ -455,11 +455,11 @@ export const TASK_TYPE_LABELS = localized<Record<TaskType, string>>({
 });
 
 export const GOD_META = localized<Record<PantheonGod, { name: string; role: string; monogram: string }>>({
-  prometheus: { name: "Prometheus", role: "Align · Needs", monogram: "P" },
-  athena: { name: "Athena", role: "Design · Arch", monogram: "A" },
+  prometheus: { name: "Council", role: "Align · Needs", monogram: "C" },
+  athena: { name: "Hermes", role: "Design · Plan", monogram: "H" },
   hephaestus: { name: "Hephaestus", role: "Build · Sandbox", monogram: "H" },
-  momus: { name: "Momus", role: "Review · Audit", monogram: "M" },
-  argus: { name: "Argus", role: "Verify · Gate", monogram: "G" },
+  momus: { name: "Argus", role: "Review · Verify", monogram: "A" },
+  argus: { name: "Argus", role: "Verify · Gate", monogram: "A" },
 });
 
 export const STATUS_BADGE_LABELS = localized<Record<string, string>>({

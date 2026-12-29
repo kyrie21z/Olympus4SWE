@@ -182,7 +182,7 @@ export function WorkspaceDialog({
         </div>
         <p className="dialog-desc">
           {t(
-            "注册本地仓库作为项目工作区以筛选 Oracle Board。移除注册仅清理索引条目，绝不会删除磁盘文件或历史编排记录。",
+            "注册本地仓库作为项目工作区以筛选 Olympus 工作台。移除注册仅清理索引条目，绝不会删除磁盘文件或历史编排记录。",
           )}
         </p>
 

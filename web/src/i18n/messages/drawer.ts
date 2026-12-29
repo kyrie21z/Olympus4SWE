@@ -54,8 +54,8 @@ export const EN: Record<string, string> = {
 
   // paused / resynthesis
   "编排当前处于暂停状态": "Orchestration is currently paused",
-  "恢复调度后，Pantheon 将继续推进剩余任务。":
-    "Once resumed, the Pantheon continues with the remaining tasks.",
+  "恢复调度后，Olympus 将继续推进剩余任务。":
+    "Once resumed, Olympus continues with the remaining tasks.",
   "恢复编排": "Resume orchestration",
   "正在将澄清与补充约束融合进 GoalSpec…":
     "Folding clarifications and extra constraints into the GoalSpec…",
@@ -77,16 +77,16 @@ export const EN: Record<string, string> = {
   "转入沙盒执行 (full_sdlc_tdd)": "Promote to sandbox execution (full_sdlc_tdd)",
 
   // empty / loading states
-  "找不到该 Oracle 的运行记录。": "No run record found for this Oracle.",
-  "正在加载 Oracle 裁决上下文…": "Loading the Oracle ruling context…",
-  "该 Oracle 当前没有待裁决关口，可关闭抽屉或进入 Ariadne 控制台查看完整进度。":
-    "This Oracle has no gate awaiting a ruling. Close the drawer, or open the Ariadne cockpit for full progress.",
+  "找不到该运行的记录。": "No run record found.",
+  "正在加载运行裁决上下文…": "Loading run ruling context…",
+  "该运行当前没有待裁决关口，可关闭抽屉或进入 L2 执行详情查看完整进度。":
+    "This run has no gate awaiting a ruling. Close the drawer, or open L2 Run Detail for full progress.",
 };
 
 export const ZH: Record<string, string> = {
   "Ruling": "裁决",
   "Intent": "意图",
-  "Oracle Intent": "Oracle 意图",
+  "Run Intent": "运行意图",
   "Close Quick Ruling Drawer": "关闭快速裁决抽屉",
-  "Open Full Ariadne Cockpit ↗": "打开完整 Ariadne 控制台 ↗",
+  "Open L2 Run Detail ↗": "打开 L2 执行详情 ↗",
 };

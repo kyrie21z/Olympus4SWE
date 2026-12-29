@@ -22,7 +22,7 @@ const STAGE_STATUS: Record<string, string> = {
   done: "✓ 已完成", active: "▶ 运行中", blocked: "✕ 中断/阻塞", skipped: "— 已跳过",
 };
 
-// Prometheus' torch, Athena's temple, a branching thread, Hephaestus' hammer and Argus' eye.
+// Council alignment, architecture structure, Hermes planning, Hephaestus build and Argus verification.
 const STAGES: Record<string, { label: string; icon: string; view: View; target: string }> = {
   align: {
     label: "需求", view: "design", target: "run-spec-detail",

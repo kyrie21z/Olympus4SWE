@@ -349,7 +349,7 @@ export function Stage1DeliberationPanel({ runId, stage1, spec, specApproved = fa
         </div>
         <div className="stage-pills">
           <Badge variant={unresolvedCount ? "warn" : "ok"}>
-            {unresolvedCount ? t("⚠ {count} 项阻断未处置", { count: unresolvedCount }) : t("✓ Stage 1 无未决阻断项")}
+            {unresolvedCount ? t("{count} 项阻断未处置", { count: unresolvedCount }) : t("Stage 1 无未决阻断项")}
           </Badge>
         </div>
       </header>

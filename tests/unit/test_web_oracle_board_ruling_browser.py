@@ -261,7 +261,7 @@ def test_workflow_library_does_not_override_issue_oracle(board_server, browser, 
             if request.method == "POST" and request.url == f"{url}/api/runs" else None)
     page.goto(f"{url}/runs?lang=zh")
     page.locator("#btn-issue-oracle").click()
-    form = page.get_by_role("dialog", name="发起 Oracle", exact=True)
+    form = page.get_by_role("dialog", name="新建运行", exact=True)
     form.locator("#new-run-input").fill("核对搜索逻辑和已有测试。")
     summary = form.locator("#new-run-workflow-meta")
     if override:

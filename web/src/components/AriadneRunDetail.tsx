@@ -211,7 +211,7 @@ export function AriadneRunDetail({
             variant="ghost"
             size="compact"
             className="gap-1.5 text-muted-foreground hover:text-foreground"
-            aria-label={t("返回 Oracle Board")}
+            aria-label={t("返回 Olympus 工作台")}
             onClick={() => onNavigate({ kind: "runs" })}
           >
             <Layers className="size-3.5" />
@@ -294,7 +294,7 @@ export function AriadneRunDetail({
                     run: projection.run_id,
                     seq: projection.latest_event_seq,
                   })
-                : "Ariadne v0.1"}
+                : "Olympus"}
             </span>
           </footer>
         </main>

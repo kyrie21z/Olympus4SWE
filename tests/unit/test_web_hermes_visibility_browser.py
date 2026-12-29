@@ -287,12 +287,12 @@ def test_hermes_orchestrator_live_board_drilldown_and_key_events(hermes_server, 
     expect(events_view).to_contain_text("Worker 已完成")
     expect(events_view).to_contain_text("Worker 执行失败")
 
-    # 5. Collaboration View displays Hermes and worker participation without errors.
+    # 5. Collaboration View displays unified core roles and merged sub-workers cleanly.
     page.locator("a[data-view='collaboration']").click()
     collab_view = page.get_by_role("region", name="智能体协作地图")
     expect(collab_view).to_be_visible()
     expect(collab_view).to_contain_text("Hermes")
-    expect(collab_view).to_contain_text("Hermes · ops")
+    expect(collab_view).to_contain_text("hermes_worker:ops:wrk-ops-2")
     expect(collab_view).to_contain_text("wrk-builder-1")
 
     page.close()

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, Check, Circle, Play, X } from "lucide-react";
 
 import type {
   DynamicExecutionGraph as DynamicExecutionGraphData,
@@ -63,18 +64,18 @@ function actionTone(status: DynamicGraphActionItem["status"]): Tone {
   }
 }
 
-function actionMark(status: DynamicGraphActionItem["status"]): string {
+function ActionStatusIcon({ status }: { status: DynamicGraphActionItem["status"] }) {
   switch (status) {
     case "ok":
-      return "✓";
+      return <Check className="size-3 shrink-0" aria-hidden="true" />;
     case "running":
-      return "▶";
+      return <Play className="size-3 shrink-0" aria-hidden="true" />;
     case "warn":
-      return "⚠";
+      return <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />;
     case "error":
-      return "✕";
+      return <X className="size-3 shrink-0" aria-hidden="true" />;
     default:
-      return "•";
+      return <Circle className="size-2 shrink-0 fill-current" aria-hidden="true" />;
   }
 }
 
@@ -651,7 +652,7 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
                     return (
                       <li key={`${act.event_seq}-${idx}`} className="dg-action-row">
                         <span className="dg-action-mark" data-tone={aTone} aria-hidden="true">
-                          {actionMark(act.status)}
+                          <ActionStatusIcon status={act.status} />
                         </span>
                         {act.tool_name ? <code className="dg-action-tool">{act.tool_name}</code> : null}
                         <span className="dg-action-label">{act.label}</span>

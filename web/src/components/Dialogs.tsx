@@ -360,18 +360,18 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
         <div className="oracle-modal-head">
           <div>
             <h2 className="dialog-title" id="new-run-dialog-title">
-              {t("Issue Oracle")}
+              {t("New Run")}
             </h2>
             <p className="dialog-desc">
               {t(
-                "声明目标作用域与任务类型后发起受控编排。每个人工关口都会在 Oracle Board 停下等待裁决。",
+                "声明目标作用域与任务类型后发起受控编排。每个人工关口都会在 Olympus 工作台停下等待裁决。",
               )}
             </p>
           </div>
           <button
             type="button"
             className="btn btn-quiet"
-            aria-label={t("关闭 Issue Oracle 对话框")}
+            aria-label={t("关闭新建运行对话框")}
             onClick={closeDialog}
           >
             ×
@@ -844,7 +844,7 @@ export function NewRunDialog({ workbench, state, onBrowseWorkflows }: {
             id="new-run-submit"
             disabled={state.submitting || !!constraint}
           >
-            {state.submitting ? t("正在提交…") : t("Issue Oracle · 创建并启动")}
+            {state.submitting ? t("正在提交…") : t("新建运行 · 创建并启动")}
           </button>
         </div>
         </div>

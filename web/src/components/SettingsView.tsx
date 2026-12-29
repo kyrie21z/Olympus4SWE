@@ -82,7 +82,7 @@ const ACCENT_OPTIONS: { id: AccentPreset; label: string; subtitle: string; swatc
     },
     {
       id: "indigo",
-      label: "雅典娜靛蓝",
+      label: "深海靛蓝",
       subtitle: "经典工程蓝紫",
       swatchClass: "bg-[var(--swatch-indigo)]",
     },
@@ -94,7 +94,7 @@ const ACCENT_OPTIONS: { id: AccentPreset; label: string; subtitle: string; swatc
     },
     {
       id: "crimson",
-      label: "圣火朱砂",
+      label: "朱砂暖红",
       subtitle: "克制赤红",
       swatchClass: "bg-[var(--swatch-crimson)]",
     },

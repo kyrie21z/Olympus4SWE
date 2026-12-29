@@ -3,7 +3,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { RunProjection } from "../api/types";
 import { useRunEventHistory } from "../api/useRunEventHistory";
 import { useI18n, useT } from "../i18n";
-import { collaborationEvent, collaborationMap, type Evidence, type Participant } from "../lib/collaboration";
+import {
+  CORE_ROLE_LABELS,
+  collaborationEvent,
+  collaborationMap,
+  type CoreRole,
+  type Evidence,
+  type Participant,
+} from "../lib/collaboration";
 import { buildPlayback, type Playback } from "../lib/collaborationPlayback";
 import { AttemptChart, PlaybackControls, usePlayback } from "./CollaborationPlayback";
 import { publicEvidenceSummary } from "../lib/evidenceId";
@@ -17,14 +24,8 @@ import "../styles/collaboration.css";
 type MapData = ReturnType<typeof collaborationMap>;
 type Work = MapData["items"][number];
 type Selection = { person: string } | { item: string };
-const roles = new Map([
-  ["Zeus", "全局协调"], ["Hermes", "项目调度"], ["Prometheus", "需求分析"], ["Athena", "架构与编排"],
-  ["Hephaestus", "代码实现"], ["Argus", "独立审查"], ["Momus", "多维评审"], ["Chronos", "调度与验收"],
-  ["intake", "输入分流"],
-]);
-
-function role(name: string) {
-  return roles.get(name.replace(/^Hephaestus-\d+$/, "Hephaestus")) ?? "参与者";
+function role(name: CoreRole) {
+  return CORE_ROLE_LABELS[name];
 }
 
 function WorkButton({ item, selected, choose }: { item: Work; selected: boolean; choose: () => void }) {
@@ -156,6 +157,11 @@ function Details({ data, person, item, run, workbench, choose, historical }: {
   const related = data.items.filter(work => person?.links.has(work.id))
     .sort((a, b) => Number(person?.active.has(b.id)) - Number(person?.active.has(a.id)));
   const actors = data.participants.filter(p => item && p.links.has(item.id));
+  const mergedSubActors = person &&
+    (person.subActors.length > 1 ||
+      (person.subActors.length === 1 && person.subActors[0].actor.toLowerCase() !== person.name.toLowerCase()))
+    ? person.subActors
+    : [];
   return <aside className="coop-detail" aria-label={t("协作详情")}>
     <header>
       {person && <Olympian name={person.name} />}
@@ -186,6 +192,24 @@ function Details({ data, person, item, run, workbench, choose, historical }: {
       <button type="button" className="btn" key={actor.name} onClick={() => choose({ person: actor.name })}>
         {actor.name}</button>)}</div>}
     {!historical && task?.blocker && <Notice level="warn">{publicEvidenceSummary(task.blocker.detail) ?? t("阻塞")}</Notice>}
+    {mergedSubActors.length > 0 && <>
+      <h4>{t("归并执行体")}</h4>
+      <div className="coop-subactors">
+        {mergedSubActors.map(sub => <button className="coop-subactor" type="button" key={sub.actor}
+          data-busy={sub.active} onClick={() => openEvent(sub.latestSeq)}>
+          <span>
+            <strong>{sub.actor}</strong>
+            <small>
+              {sub.tasks.length > 0 ? sub.tasks.join(" · ") + " · " : ""}
+              {t("{n} 条记录", { n: sub.eventCount })}
+              {sub.callCount > 0 ? " · " + t("{n} 项调用", { n: sub.callCount }) : ""}
+              {sub.toolCount > 0 ? " · " + t("{n} 次工具", { n: sub.toolCount }) : ""}
+            </small>
+          </span>
+          <code>#{sub.latestSeq} ↗</code>
+        </button>)}
+      </div>
+    </>}
     <h4>{t("协作记录")}</h4>
     {!evidence.length && <p className="view-note">{t("暂无相关记录。")}</p>}
     {evidence.slice(0, limit).map(e => {
@@ -244,9 +268,6 @@ function LinkedViews({ run, rows, replay, workbench, ready }: {
   const before = previous.current.historical === historical ? previous.current.seq : Infinity;
   useEffect(() => { previous.current = { seq: through, historical }; }, [through, historical]);
   const { participants, items } = data;
-  const missing = [...roles.keys()].filter(name => name !== "intake" &&
-    !participants.some(p => p.name.replace(/^Hephaestus-\d+$/, "Hephaestus") === name));
-  const quiet = selection && "person" in selection && missing.includes(selection.person) ? selection.person : undefined;
   const follow = historical && !selection ? items.find(i => i.status === "running") : undefined;
   const item = selection && "item" in selection ? items.find(i => i.id === selection.item) : follow;
   const person = item ? undefined : (selection && "person" in selection
@@ -254,7 +275,7 @@ function LinkedViews({ run, rows, replay, workbench, ready }: {
     participants.find(p => p.active.size) ?? participants.find(p => p.events.some(e => e.passed === false)) ??
     participants.at(0);
   const chosen = item ?? (!person ? items[0] : undefined);
-  const selected = quiet ? { person: quiet } : person ? { person: person.name } : { item: chosen?.id ?? "" };
+  const selected: Selection = person ? { person: person.name } : { item: chosen?.id ?? "" };
   const detail = useRef<HTMLDivElement>(null);
   function choose(next: Selection) {
     select(next);
@@ -289,19 +310,12 @@ function LinkedViews({ run, rows, replay, workbench, ready }: {
       participants.length || items.length ? <>
       {replay && <PlaybackControls replay={replay} control={control} selected={selectedId}
         select={id => select(id ? { item: id } : null)} />}
-      {view !== "timeline" && <>
-        <p className="view-note">{t(view === "map"
-          ? "点选角色或任务查看证据。连线表示事件记录中的参与关系，同一角色的调用合并统计。"
-          : "按角色汇总参与记录。同一角色可关联多个任务，实际并行请看执行时序。")}</p>
-        {missing.length > 0 && <div className="coop-tags coop-quiet">
-          <small>{t(historical ? "此刻尚无参与记录" : "本次未记录参与")}</small>
-          {missing.map(name => <button key={name} type="button" className="btn" aria-pressed={quiet === name}
-            onClick={() => choose({ person: name })}><Olympian name={name} />{name}</button>)}
-        </div>}
-      </>}
+      {view !== "timeline" && <p className="view-note">{t(view === "map"
+        ? "点选角色或任务查看证据。连线表示事件记录中的参与关系，同一角色的调用合并统计。"
+        : "按角色汇总参与记录。同一角色可关联多个任务，实际并行请看执行时序。")}</p>}
       <div className="coop-layout">
         {view === "timeline" ? replay ?
-          <AttemptChart replay={replay} cursor={cursor} selected={selectedId} actor={quiet ? undefined : person}
+          <AttemptChart replay={replay} cursor={cursor} selected={selectedId} actor={person}
             tasks={run.dag.nodes}
             choose={(id, at) => { control.seek(at); choose({ item: id }); }} />
           : <Notice>{t("当前计划缺少可核对的起止时间，暂不能回放。可查看角色分工和协作地图。")}</Notice>
@@ -309,11 +323,8 @@ function LinkedViews({ run, rows, replay, workbench, ready }: {
           : <CollaborationMap data={data} selected={selected} choose={choose}
             previous={before} />}
         <div ref={detail} tabIndex={-1} className="coop-info">
-          {quiet ? <aside className="coop-detail" aria-label={t("协作详情")}>
-            <header><Olympian name={quiet} /><div><h3>{quiet}</h3><small>{t(role(quiet))}</small></div></header>
-            <p className="view-note">{t(historical ? "此刻尚无参与记录" : "本次运行未记录该角色的参与事件。")}</p>
-          </aside> : <Details key={person ? "actor:" + person.name : chosen?.id} data={data}
-            person={person} item={chosen} run={run} workbench={workbench} choose={choose} historical={historical} />}
+          <Details key={person ? "actor:" + person.name : chosen?.id} data={data}
+            person={person} item={chosen} run={run} workbench={workbench} choose={choose} historical={historical} />
         </div>
       </div>
     </> : <Notice>{t("尚无协作记录。")}</Notice>}

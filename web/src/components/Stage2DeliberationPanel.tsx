@@ -168,10 +168,10 @@ export function Stage2DeliberationPanel({ stage2, pausedNode, busy, runAction, w
         </div>
         <div className="stage-pills">
           {decision ? (
-            <Badge variant="ok">{t("✓ 已选定 {id} ({ref})", { id: decision.selected_option_id, ref: decision.decision_id })}</Badge>
+            <Badge variant="ok">{t("已选定 {id} ({ref})", { id: decision.selected_option_id, ref: decision.decision_id })}</Badge>
           ) : (
             <Badge variant={unresolvedIds.length ? "warn" : "live"}>
-              {unresolvedIds.length ? t("⚠ {count} 项阻断质疑未处置", { count: unresolvedIds.length }) : t("◷ 待选定主路线")}
+              {unresolvedIds.length ? t("{count} 项阻断质疑未处置", { count: unresolvedIds.length }) : t("待选定主路线")}
             </Badge>
           )}
         </div>

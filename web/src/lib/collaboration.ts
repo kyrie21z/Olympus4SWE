@@ -5,12 +5,23 @@ import { buildExecutionTimeline, timelineEvent, timestamp } from "./executionTim
 import { replayTask, type Playback } from "./collaborationPlayback";
 import { LIVE_TASK_STATUSES, taskDisplayStatus } from "./labels";
 
-const gods = new Map([
-  ["align", "Prometheus"], ["prometheus", "Prometheus"], ["design", "Athena"],
-  ["orchestrate", "Athena"], ["athena", "Athena"], ["hephaestus", "Hephaestus"],
-  ["momus", "Momus"], ["argus", "Argus"], ["zeus", "Zeus"], ["hermes", "Hermes"],
-  ["chronos", "Chronos"],
-]);
+import {
+  CORE_ROLE_LABELS,
+  RIGHT_COLUMN_ROLES,
+  canonicalizeCollaborationRole,
+  resolveOlympianMedallionKey,
+  type CoreRole,
+  type OlympianMedallionKey,
+} from "./collaborationRoles";
+
+export {
+  CORE_ROLE_LABELS,
+  RIGHT_COLUMN_ROLES,
+  canonicalizeCollaborationRole,
+  resolveOlympianMedallionKey,
+  type CoreRole,
+  type OlympianMedallionKey,
+};
 
 function count(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -45,8 +56,24 @@ type Item = {
   id: string; title: string; status: string; task?: DagNode; duration?: number;
   events: Evidence[]; version?: number; risk?: string | null; subtitle?: string;
 };
+export type SubActorSummary = {
+  actor: string;
+  eventCount: number;
+  callCount: number;
+  toolCount: number;
+  tokens?: number;
+  active: boolean;
+  tasks: string[];
+  latestSeq: number;
+};
+
 export type Participant = {
-  name: string; events: Evidence[]; links: Map<string, Evidence>; active: Set<string>; right: boolean;
+  name: CoreRole;
+  events: Evidence[];
+  links: Map<string, Evidence>;
+  active: Set<string>;
+  right: boolean;
+  subActors: SubActorSummary[];
 };
 
 const shifts = new Set(["task.leased", "task.verifying", "task.blocked", "task.accepted",
@@ -111,14 +138,26 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
   }
   const delivery: Item = { id: "delivery", title: "交付复核", status: run.post_dag?.status ?? "idle", events: [] };
   const actors = new Map<Evidence, Participant>();
+  const subActorAcc = new Map<
+    CoreRole,
+    Map<
+      string,
+      {
+        eventCount: number;
+        callCount: number;
+        toolCount: number;
+        tokenTotal: number;
+        tokensComplete: boolean;
+        tasks: Set<string>;
+        latestSeq: number;
+      }
+    >
+  >();
   for (const row of rows) {
     const type = row.event_type;
     if (!type || !row.actor) continue;
-    const [prefix, suffix, extra] = row.actor.split(":");
-    const lowerPrefix = prefix.toLowerCase();
-    const name = lowerPrefix === "hermes_worker" && suffix
-      ? `Hermes · ${suffix}`
-      : (gods.get(lowerPrefix) ?? row.actor);
+    const [, suffix, extra] = row.actor.split(":");
+    const name = canonicalizeCollaborationRole(row.actor);
     const current = row.event_seq > (boundary?.event_seq ?? 0);
     let item: Item | undefined;
     if (row.hash && (type === "approval.recorded" || /^(plan|design|spec)\.saved$/.test(type))) {
@@ -130,26 +169,60 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
       item = items.get("worker:" + row.task_id);
     } else if (current && row.task_id) {
       item = items.get("task:" + row.task_id);
-    } else if (current && type === "budget.settled" && name === "Hephaestus" && suffix && !extra) {
+    } else if (current && type === "budget.settled" && (name === "Hephaestus" || name === "Argus") && suffix && !extra) {
       item = items.get("task:" + suffix);
     }
-    if (!item && !gods.has(lowerPrefix) && !row.tool &&
-        !type.startsWith("hermes.worker_") &&
-        type !== "budget.settled" && type !== "agent.swimlane" && type !== "approval.recorded" &&
-        type !== "turn.receipt" && type !== "review.verdict_recorded") continue;
+    if (!name) {
+      if (item) item.events.push(row);
+      continue;
+    }
     let person = people.get(name);
     if (!person) {
-      person = { name, events: [], links: new Map(), active: new Set(),
-        right: ["Momus", "Argus", "Chronos"].includes(name) };
+      person = {
+        name,
+        events: [],
+        links: new Map(),
+        active: new Set(),
+        right: RIGHT_COLUMN_ROLES.has(name),
+        subActors: [],
+      };
       people.set(name, person);
     }
     person.events.push(row);
     actors.set(row, person);
-    if (!item) continue;
-    item.events.push(row);
-    // A line denotes recorded participation, never a guessed agent-to-agent message.
-    const prior = person.links.get(item.id);
-    if (!prior || (!shifts.has(prior.event_type ?? "") && shifts.has(type))) person.links.set(item.id, row);
+    let byRaw = subActorAcc.get(name);
+    if (!byRaw) {
+      byRaw = new Map();
+      subActorAcc.set(name, byRaw);
+    }
+    let sub = byRaw.get(row.actor);
+    if (!sub) {
+      sub = {
+        eventCount: 0,
+        callCount: 0,
+        toolCount: 0,
+        tokenTotal: 0,
+        tokensComplete: true,
+        tasks: new Set(),
+        latestSeq: row.event_seq,
+      };
+      byRaw.set(row.actor, sub);
+    }
+    sub.eventCount += 1;
+    if (row.event_seq > sub.latestSeq) sub.latestSeq = row.event_seq;
+    if (type === "budget.settled") {
+      sub.callCount += 1;
+      if (row.tokens !== undefined) sub.tokenTotal += row.tokens;
+      else sub.tokensComplete = false;
+    }
+    if (type === "agent.tool_finished") sub.toolCount += 1;
+    if (item) {
+      sub.tasks.add(item.task?.task_id ?? item.subtitle ?? item.title);
+      item.events.push(row);
+      // A line denotes recorded participation, never a guessed agent-to-agent message.
+      const prior = person.links.get(item.id);
+      if (!prior || (!shifts.has(prior.event_type ?? "") && shifts.has(type))) person.links.set(item.id, row);
+    }
   }
   if (delivery.events.length) {
     if (replay) {
@@ -159,6 +232,7 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
     }
     items.set(delivery.id, delivery);
   }
+  const activeRawActors = new Set<string>();
   for (const item of items.values()) {
     const task = item.task;
     if (!task || !LIVE_TASK_STATUSES.has(item.status) ||
@@ -171,7 +245,24 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
       (item.status === "verifying" ? row.event_type === "task.verifying" :
         row.event_type?.startsWith("agent.") || row.event_type === "budget.settled"));
     const person = last && actors.get(last);
-    if (person) person.active.add(item.id);
+    if (person) {
+      person.active.add(item.id);
+      if (last.actor) activeRawActors.add(last.actor);
+    }
+  }
+  for (const person of people.values()) {
+    const byRaw = subActorAcc.get(person.name);
+    if (!byRaw) continue;
+    person.subActors = Array.from(byRaw, ([actor, acc]) => ({
+      actor,
+      eventCount: acc.eventCount,
+      callCount: acc.callCount,
+      toolCount: acc.toolCount,
+      tokens: acc.callCount > 0 && acc.tokensComplete ? acc.tokenTotal : undefined,
+      active: activeRawActors.has(actor),
+      tasks: Array.from(acc.tasks),
+      latestSeq: acc.latestSeq,
+    })).sort((a, b) => Number(b.active) - Number(a.active) || b.latestSeq - a.latestSeq);
   }
   // Position each role near its associated tasks to reduce crossing lines.
   const order = new Map(Array.from(items.keys(), (id, index) => [id, index]));

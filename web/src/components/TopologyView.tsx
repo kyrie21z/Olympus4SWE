@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, Check, Play, X } from "lucide-react";
 
 import type {
   DeliveryOutputView,
@@ -656,10 +657,22 @@ export function TopologyView({ workbench, state }: { workbench: Workbench; state
             {t("任务依赖图")}
           </h2>
           <div className="dag-legend" aria-label={t("任务图例")}>
-            <span className="legend-item">{t("✓ 已验收")}</span>
-            <span className="legend-item">{t("▶ 运行中")}</span>
-            <span className="legend-item">{t("✕ 阻塞")}</span>
-            <span className="legend-item">{t("⚠ 人工接受")}</span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <Check className="size-3 shrink-0" aria-hidden="true" />
+              {t("已验收")}
+            </span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <Play className="size-3 shrink-0" aria-hidden="true" />
+              {t("运行中")}
+            </span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <X className="size-3 shrink-0" aria-hidden="true" />
+              {t("阻塞")}
+            </span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+              {t("人工接受")}
+            </span>
             <span className="legend-item">
               <span className="legend-swatch" data-tone="critical" aria-hidden="true" /> {t("关键路径")}
             </span>

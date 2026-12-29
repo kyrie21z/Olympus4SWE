@@ -106,7 +106,7 @@
 .escalation-roles small { display: block; }
 .escalation-roles small:last-child { color: var(--accent-fg); }
 @media (prefers-reduced-motion: no-preference) {
-  .escalation-roles button:hover .olympian-head { animation: coop-nod .6s ease; }
+  .escalation-roles button:hover .olympian-medallion { transform: scale(1.04); }
 }
 .escalation-roles strong { margin-inline-end: var(--space-2); }
 .escalation-ticket, .escalation .view-note {

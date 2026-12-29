@@ -13,12 +13,12 @@
  * list separators, …).
  */
 export const EN: Record<string, string> = {
-  // ── Issue Oracle dialog: chrome ─────────────────────────────────────────
-  "关闭 Issue Oracle 对话框": "Close the Issue Oracle dialog",
-  "声明目标作用域与任务类型后发起受控编排。每个人工关口都会在 Oracle Board 停下等待裁决。":
-    "Declare the target scope and task type to start a controlled orchestration. Every human gate stops on the Oracle Board for a ruling.",
+  // ── New Run dialog: chrome ──────────────────────────────────────────────
+  "关闭新建运行对话框": "Close the new run dialog",
+  "声明目标作用域与任务类型后发起受控编排。每个人工关口都会在 Olympus 工作台停下等待裁决。":
+    "Declare the target scope and task type to start a controlled orchestration. Every human gate stops on the Olympus workbench for a ruling.",
   "取消": "Cancel",
-  "Issue Oracle · 创建并启动": "Issue Oracle · Create and start",
+  "新建运行 · 创建并启动": "New Run · Create and start",
 
   // ── Issue Oracle dialog: scope step ─────────────────────────────────────
   "在既有本地仓库上执行受控变更":
@@ -255,8 +255,8 @@ export const ZH: Record<string, string> = {
   'No folders matching "{prefix}"': "没有匹配“{prefix}”的文件夹",
   "No subdirectories in this folder": "此文件夹下没有子目录",
 
-  // ── Issue Oracle dialog ────────────────────────────────────────────────
-  "Issue Oracle": "发起 Oracle",
+  // ── New Run dialog ─────────────────────────────────────────────────────
+  "New Run": "新建运行",
   "Existing repository": "既有本地仓库",
   "New empty directory": "新建空目录",
   "Blueprint only": "仅产出蓝图",

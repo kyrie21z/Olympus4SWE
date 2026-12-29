@@ -115,8 +115,8 @@ export const EN: Record<string, string> = {
     "Free-form intent: no frozen acceptance criteria, module boundaries or interface contracts yet.",
   "需先经 Stage 1 需求对齐生成 EARS GoalSpec，再进入白盒架构设计。":
     "Stage 1 Align must first synthesize an EARS GoalSpec before white-box design can start.",
-  "已明确业务目标（What），待 Stage 2a 补齐模块路径、数据归属与接口接缝（How）。":
-    "Business goal (What) is clear; Stage 2a still has to fill in module paths, data ownership and interface seams (How).",
+  "已明确业务目标（What），待架构编排补齐模块路径、数据归属与接口接缝（How）。":
+    "Business goal (What) is clear; architecture & planning still has to fill in module paths, data ownership and interface seams (How).",
   "缺少明确的模块间接口签名与异常分支契约。":
     "Missing explicit inter-module interface signatures and error-branch contracts.",
   "缺少数据实体及其唯一所属模块的归属映射。":

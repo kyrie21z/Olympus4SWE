@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, XCircle } from "lucide-react";
 
 import type { HermesWorkerView, RunEvent, RunProjection } from "../api/types";
 import { useI18n } from "../i18n";
@@ -386,12 +387,19 @@ export function HermesWorkersBoard({
           role="alert"
           data-tone={latestInterrupted.status === "cancelled" ? "warn" : "bad"}
         >
-          <strong>
-            {latestInterrupted.status === "cancelled"
-              ? t("⚠ 执行已中断（已取消） · {role}", { role: latestInterrupted.role })
-              : latestInterrupted.status === "timed_out"
-                ? t("✕ 执行已中断（超时） · {role}", { role: latestInterrupted.role })
-                : t("✕ 执行已中断（失败） · {role}", { role: latestInterrupted.role })}
+          <strong className="inline-flex items-center gap-1.5">
+            {latestInterrupted.status === "cancelled" ? (
+              <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <XCircle className="size-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>
+              {latestInterrupted.status === "cancelled"
+                ? t("执行已中断（已取消） · {role}", { role: latestInterrupted.role })
+                : latestInterrupted.status === "timed_out"
+                  ? t("执行已中断（超时） · {role}", { role: latestInterrupted.role })
+                  : t("执行已中断（失败） · {role}", { role: latestInterrupted.role })}
+            </span>
           </strong>
           <span>
             {latestInterrupted.stop_reason || t("后台无活跃 Worker，请展开对应卡片查看详情或重新派发。")}

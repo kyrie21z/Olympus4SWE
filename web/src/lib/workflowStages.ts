@@ -57,11 +57,11 @@ interface PhaseDefinition {
 }
 
 const PHASE_DEFINITIONS: readonly PhaseDefinition[] = [
-  { id: "align", indexLabel: "STAGE 01", title: "需求对齐", god: "Prometheus" },
-  { id: "design", indexLabel: "STAGE 02", title: "白盒架构", god: "Athena" },
-  { id: "plan", indexLabel: "STAGE 03", title: "任务编排", god: "Athena" },
+  { id: "align", indexLabel: "STAGE 01", title: "需求对齐", god: "Council" },
+  { id: "design", indexLabel: "STAGE 02", title: "白盒架构", god: "Council" },
+  { id: "plan", indexLabel: "STAGE 03", title: "任务编排", god: "Hermes" },
   { id: "execute", indexLabel: "STAGE 04", title: "执行验收", god: "Hephaestus" },
-  { id: "review", indexLabel: "STAGE 05", title: "对抗审查", god: "Momus" },
+  { id: "review", indexLabel: "STAGE 05", title: "对抗审查", god: "Argus" },
   { id: "verify", indexLabel: "STAGE 06", title: "真实验收", god: "Argus" },
   { id: "other", indexLabel: "STAGE 07", title: "扩展步骤", god: "Olympus" },
 ];

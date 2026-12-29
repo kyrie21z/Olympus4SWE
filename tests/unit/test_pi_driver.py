@@ -1611,6 +1611,7 @@ def test_resolve_driver_spec_auto_matrix(
     monkeypatch.setenv("OLYMPUS_PI_BIN", str(fake))
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
     monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)

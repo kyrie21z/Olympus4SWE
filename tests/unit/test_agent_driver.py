@@ -163,11 +163,12 @@ def test_auto_fails_closed_without_external_drivers(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
     monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
 
-    with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
+    with pytest.raises(ExternalDriverUnavailableError, match=r"codex.*claude_code"):
         resolve_driver_spec("auto", provider=_StubExternalProvider())
     with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
         resolve_driver_spec("auto", provider=MockLLMProvider())
@@ -183,6 +184,8 @@ def test_auto_falls_back_to_antigravity_when_other_drivers_unavailable(
     monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
 
@@ -231,6 +234,7 @@ def test_register_external_driver_supports_future_agents(
     monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
     monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
     monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
@@ -273,6 +277,8 @@ def test_craft_and_arena_structured_resolution_skips_antigravity_while_runners_a
     monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
     monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
     monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: False)
@@ -314,3 +320,29 @@ def test_craft_and_arena_structured_resolution_skips_antigravity_while_runners_a
             role="architect",
             require_read_only=True,
         )
+
+
+@pytest.mark.real_driver_resolution
+def test_auto_resolves_codex_and_claude_code_without_inheriting_api_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: False)
+
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: True)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: True)
+    assert resolve_driver_spec("auto", provider=_StubExternalProvider()) == "codex"
+    assert (
+        resolve_driver_spec("auto@gpt-5.4", provider=_StubExternalProvider())
+        == "codex@gpt-5.4"
+    )
+
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
+    assert resolve_driver_spec("auto", provider=_StubExternalProvider()) == "claude_code"
+    assert (
+        resolve_driver_spec("auto@claude-sonnet-4-5", provider=_StubExternalProvider())
+        == "claude_code@claude-sonnet-4-5"
+    )

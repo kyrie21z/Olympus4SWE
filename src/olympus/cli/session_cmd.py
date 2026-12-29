@@ -84,7 +84,7 @@ StageDriverOpt = Annotated[
         "--stage-driver",
         help=(
             "Planning driver for Align/Design/Plan: "
-            "auto|pi|opencode|codebuddy|codex|zcode (optionally driver@model)."
+            "auto|pi|opencode|codebuddy|codex|zcode|antigravity (optionally driver@model)."
         ),
     ),
 ]
@@ -105,7 +105,7 @@ ReviewerDriverOpt = Annotated[
         "--reviewer-driver",
         help=(
             "Stage 2 reviewer driver: "
-            "auto|pi|opencode|codebuddy|codex|zcode (optionally driver@model). "
+            "auto|pi|opencode|codebuddy|codex|zcode|antigravity (optionally driver@model). "
             "Default auto selects an available external agent."
         ),
     ),
@@ -142,7 +142,14 @@ MessageOpt = Annotated[
 
 
 def build_session_provider(
-    *, provider: str | None, model: str | None, base_url: str | None
+    *,
+    provider: str | None,
+    model: str | None,
+    base_url: str | None,
+    workspace_root: Path | None = None,
+    pi_provider: str | None = None,
+    thinking_level: str | None = None,
+    context_window: int | None = None,
 ) -> LLMProvider:
     """Resolve one provider instance for a session invocation.
 
@@ -151,6 +158,18 @@ def build_session_provider(
     requested = (provider or "auto").strip().lower()
     if requested == "mock":
         return MockLLMProvider(model_name=model) if model else MockLLMProvider()
+    from olympus.harness.driver_provider import build_driver_provider_if_prefixed
+
+    driver_prov = build_driver_provider_if_prefixed(
+        provider,
+        model=model,
+        workspace_root=workspace_root,
+        pi_provider=pi_provider,
+        thinking_level=thinking_level,
+        context_window=context_window,
+    )
+    if driver_prov is not None:
+        return driver_prov
     return build_provider(provider=provider or "auto", model=model, base_url=base_url)
 
 

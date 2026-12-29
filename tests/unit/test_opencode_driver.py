@@ -1086,3 +1086,55 @@ def test_opencode_availability_registry_and_auto_isolation(
         "--",
         "<prompt: 18 chars>",
     ]
+
+
+def test_opencode_isolated_runtime_stages_host_auth_without_copying_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.harness.opencode import _prepare_opencode_runtime
+
+    host_xdg_data = tmp_path / "host-xdg-data"
+    host_oc = host_xdg_data / "opencode"
+    host_oc.mkdir(parents=True)
+    secret_token = "oc-live-oauth-token-987654321"
+    auth_payload = json.dumps(
+        {
+            "anthropic": {
+                "type": "oauth",
+                "access": secret_token,
+                "refresh": "oc-refresh-token-123456789",
+            }
+        }
+    )
+    (host_oc / "auth.json").write_text(auth_payload, encoding="utf-8")
+    (host_oc / "opencode.db").write_text("host-db-sentinel", encoding="utf-8")
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(host_xdg_data))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    session_dir = tmp_path / "isolated-session"
+
+    env, effective_model, state_dir, redaction_secrets = _prepare_opencode_runtime(
+        DriverTurnRequest(
+            workspace_path=workspace,
+            env_root=workspace,
+            system_prompt="sys",
+            user_prompt="hello",
+            actor="worker",
+            model="anthropic/claude-sonnet-4",
+            session_dir=session_dir,
+        ),
+        provider=None,
+        context_window=None,
+    )
+
+    assert effective_model == "anthropic/claude-sonnet-4"
+    assert env["XDG_DATA_HOME"] == str(state_dir / "data")
+    staged_auth = state_dir / "data" / "opencode" / "auth.json"
+    assert staged_auth.is_file()
+    assert not staged_auth.is_symlink()
+    assert staged_auth.read_text(encoding="utf-8") == auth_payload
+    assert not (state_dir / "data" / "opencode" / "opencode.db").exists()
+    assert (host_oc / "opencode.db").read_text(encoding="utf-8") == "host-db-sentinel"
+    assert secret_token in redaction_secrets
+    assert "oc-refresh-token-123456789" in redaction_secrets

@@ -243,7 +243,13 @@ def _isolated_auth(
                     raise _CodexAuthError("Codex could not save its refreshed login") from exc
 
 
-def _prepare_runtime(request: DriverTurnRequest, state: Path, api_key: str) -> dict[str, str]:
+def _prepare_runtime(
+    request: DriverTurnRequest,
+    state: Path,
+    api_key: str,
+    *,
+    base_url: str = "",
+) -> dict[str, str]:
     env = _runtime_env(
         state,
         build_sandbox_env(
@@ -255,6 +261,9 @@ def _prepare_runtime(request: DriverTurnRequest, state: Path, api_key: str) -> d
     )
     if api_key:
         env["CODEX_API_KEY"] = api_key
+    cleaned_base_url = base_url.strip()
+    if cleaned_base_url:
+        env["OPENAI_BASE_URL"] = cleaned_base_url
     for env_key, env_val in request.extra_env.items():
         env[str(env_key)] = str(env_val)
 
@@ -519,7 +528,8 @@ class _CodexTurn:
         with tempfile.TemporaryDirectory(prefix="olympus-codex-") as tmp, ExitStack() as runtime:
             state = Path(tmp)
             api_key = os.getenv("CODEX_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-            env = _prepare_runtime(self.request, state, api_key)
+            base_url = (os.getenv("OPENAI_BASE_URL") or "").strip()
+            env = _prepare_runtime(self.request, state, api_key, base_url=base_url)
             self.secrets = runtime.enter_context(
                 _isolated_auth(state, api_key, lambda: self.cancelled)
             )

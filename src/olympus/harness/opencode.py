@@ -498,6 +498,60 @@ def _build_agent_permissions(request: DriverTurnRequest) -> dict[str, Any]:
     }
 
 
+def _extract_auth_json_secrets(raw: bytes) -> list[str]:
+    """Extract credential strings from OpenCode ``auth.json`` for trace redaction."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    secrets: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, str):
+                    cleaned = value.strip()
+                    if len(cleaned) >= 8 and any(
+                        token in str(key).lower()
+                        for token in ("key", "token", "secret", "access", "refresh", "password")
+                    ):
+                        secrets.append(cleaned)
+                else:
+                    _walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(doc)
+    return secrets
+
+
+def _stage_host_opencode_auth(state_dir: Path) -> list[str]:
+    """Stage host ``auth.json`` into isolated ``XDG_DATA_HOME`` without touching ``opencode.db``."""
+    raw_xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    host_data_root = (
+        Path(raw_xdg_data).expanduser() if raw_xdg_data else Path.home() / ".local" / "share"
+    )
+    host_auth = host_data_root / "opencode" / "auth.json"
+    if not host_auth.is_file():
+        return []
+    staged_dir = state_dir / "data" / "opencode"
+    staged_auth = staged_dir / "auth.json"
+    try:
+        if host_auth.resolve() == staged_auth.resolve():
+            return _extract_auth_json_secrets(host_auth.read_bytes())
+        raw = host_auth.read_bytes()
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(staged_dir, 0o700)
+        staged_auth.write_bytes(raw)
+        with suppress(OSError):
+            os.chmod(staged_auth, 0o600)
+        return _extract_auth_json_secrets(raw)
+    except OSError:
+        return []
+
+
 def _binding_secrets(binding: ExternalGatewayBinding, env: Mapping[str, str]) -> list[str]:
     secrets: list[str] = []
     if binding.api_key and binding.api_key.strip():
@@ -673,6 +727,7 @@ def _prepare_opencode_runtime(
         for sub in ("data", "config", "state"):
             sub_path = state_dir / sub
             sub_path.mkdir(mode=0o700, exist_ok=True)
+    extra_secrets.extend(_stage_host_opencode_auth(state_dir))
     env["XDG_DATA_HOME"] = str(state_dir / "data")
     if not is_native:
         env["XDG_CONFIG_HOME"] = str(state_dir / "config")

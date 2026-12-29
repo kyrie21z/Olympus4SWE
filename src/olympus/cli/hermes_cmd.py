@@ -403,6 +403,15 @@ def cmd_ask(
     )
     dispatcher = None
     if not record_only:
+        is_driver_llm = str(getattr(llm, "provider_name", "") or "").lower().startswith("driver:")
+        resolved_thinking = eff_thinking_level
+        resolved_pi_provider = eff_pi_provider
+        resolved_context_window: int | None = None
+        if is_driver_llm:
+            resolved_thinking = resolved_thinking or getattr(llm, "thinking_level", None)
+            resolved_pi_provider = resolved_pi_provider or getattr(llm, "pi_provider", None)
+            llm_target = getattr(llm, "target", None)
+            resolved_context_window = getattr(llm_target, "context_window", None)
         base_session_cfg = SessionConfig(
             workspace_root=root,
             state_dir=resolved_state,
@@ -410,20 +419,21 @@ def cmd_ask(
             step_mode=step_mode,
             provider=(
                 str(getattr(llm, "provider_name", "") or "").strip()
-                if str(getattr(llm, "provider_name", "") or "").lower().startswith("driver:")
+                if is_driver_llm
                 else (eff_provider or "auto")
             ),
             model=(
                 str(getattr(llm, "model_name", "") or "").strip() or None
-                if str(getattr(llm, "provider_name", "") or "").lower().startswith("driver:")
+                if is_driver_llm
                 else eff_model
             ),
             base_url=base_url,
             stage_driver=eff_stage_driver,
             worker_driver=eff_worker_driver,
             reviewer_driver=eff_reviewer_driver,
-            thinking_level=eff_thinking_level,
-            pi_provider=eff_pi_provider,
+            thinking_level=resolved_thinking,
+            pi_provider=resolved_pi_provider,
+            context_window=resolved_context_window,
             execution_drivers=exec_drivers,
             scope_enforcement=scope_enforcement or "advisory",
             provider_builder=build_session_provider,

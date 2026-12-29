@@ -1255,3 +1255,43 @@ def test_openai_dialect_enable_thinking_false_streaming_and_fallback() -> None:
         assert "enable_thinking" not in strict_bodies[1]
     finally:
         strict_client.close()
+
+
+def test_resolve_external_gateway_from_env_falls_back_to_default_base_urls() -> None:
+    from olympus.providers.factory import resolve_external_gateway_from_env
+
+    openai_only = resolve_external_gateway_from_env({"OPENAI_API_KEY": "sk-test"}, "gpt-5.4")
+    assert openai_only is not None
+    assert openai_only.api == "openai-completions"
+    assert openai_only.base_url == "https://api.openai.com/v1"
+    assert openai_only.api_key_env == "OPENAI_API_KEY"
+    assert openai_only.model_id == "gpt-5.4"
+    assert openai_only.is_custom_endpoint is False
+
+    anthropic_only = resolve_external_gateway_from_env(
+        {"ANTHROPIC_API_KEY": "sk-ant-test"}, "claude-sonnet-4"
+    )
+    assert anthropic_only is not None
+    assert anthropic_only.api == "anthropic-messages"
+    assert anthropic_only.base_url == "https://api.anthropic.com"
+    assert anthropic_only.api_key_env == "ANTHROPIC_API_KEY"
+    assert anthropic_only.model_id == "claude-sonnet-4"
+    assert anthropic_only.is_custom_endpoint is False
+
+    prefixed_anthropic = resolve_external_gateway_from_env(
+        {"OPENAI_API_KEY": "sk-oai", "ANTHROPIC_API_KEY": "sk-ant"},
+        "anthropic/claude-opus-4",
+    )
+    assert prefixed_anthropic is not None
+    assert prefixed_anthropic.api == "anthropic-messages"
+    assert prefixed_anthropic.base_url == "https://api.anthropic.com"
+    assert prefixed_anthropic.model_id == "claude-opus-4"
+
+    explicit_override = resolve_external_gateway_from_env(
+        {"OPENAI_API_KEY": "sk-test", "OPENAI_BASE_URL": "https://proxy.local/v1"},
+        "gpt-5.4",
+    )
+    assert explicit_override is not None
+    assert explicit_override.base_url == "https://proxy.local/v1"
+
+    assert resolve_external_gateway_from_env({}, "gpt-5.4") is None

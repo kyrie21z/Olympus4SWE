@@ -1216,14 +1216,6 @@ class SessionRunner:
             provider = str(recorded.get("provider") or provider or "auto")
             model = recorded.get("model", model)
             base_url = recorded.get("base_url", base_url)
-        if self.config.provider_builder is not None:
-            return self.config.provider_builder(
-                provider=provider or "auto",
-                model=model,
-                base_url=base_url,
-            )
-        if (provider or "").strip().lower() == "mock":
-            return MockLLMProvider(model_name=model) if model else MockLLMProvider()
         from olympus.harness.driver_provider import build_driver_provider_if_prefixed
 
         driver_prov = build_driver_provider_if_prefixed(
@@ -1236,6 +1228,14 @@ class SessionRunner:
         )
         if driver_prov is not None:
             return driver_prov
+        if self.config.provider_builder is not None:
+            return self.config.provider_builder(
+                provider=provider or "auto",
+                model=model,
+                base_url=base_url,
+            )
+        if (provider or "").strip().lower() == "mock":
+            return MockLLMProvider(model_name=model) if model else MockLLMProvider()
         return build_provider(
             provider=provider or "auto",
             model=model,
@@ -1244,19 +1244,18 @@ class SessionRunner:
         )
 
     def _model_provider(self, model: str | None) -> LLMProvider:
-        if self.config.provider_builder is None:
-            from olympus.harness.driver_provider import build_driver_provider_if_prefixed
+        from olympus.harness.driver_provider import build_driver_provider_if_prefixed
 
-            driver_prov = build_driver_provider_if_prefixed(
-                self.config.provider,
-                model=model or self.config.model,
-                workspace_root=self.workspace_root,
-                pi_provider=self.config.pi_provider,
-                thinking_level=self.config.thinking_level,
-                context_window=self.config.context_window,
-            )
-            if driver_prov is not None:
-                return driver_prov
+        driver_prov = build_driver_provider_if_prefixed(
+            self.config.provider,
+            model=model or self.config.model,
+            workspace_root=self.workspace_root,
+            pi_provider=self.config.pi_provider,
+            thinking_level=self.config.thinking_level,
+            context_window=self.config.context_window,
+        )
+        if driver_prov is not None:
+            return driver_prov
         builder = self.config.provider_builder or build_provider
         kwargs: dict[str, Any] = {}
         if self.config.provider_builder is None:

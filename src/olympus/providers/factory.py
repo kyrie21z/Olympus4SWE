@@ -267,8 +267,8 @@ def resolve_external_gateway_from_env(
             prefix = lowered
             model_id = rest.strip()
 
-    anthropic_base = (env.get("ANTHROPIC_BASE_URL") or "").strip()
-    openai_base = (env.get("OPENAI_BASE_URL") or "").strip()
+    explicit_anthropic_base = (env.get("ANTHROPIC_BASE_URL") or "").strip()
+    explicit_openai_base = (env.get("OPENAI_BASE_URL") or "").strip()
     anthropic_key_env = (
         "ANTHROPIC_API_KEY"
         if (env.get("ANTHROPIC_API_KEY") or "").strip()
@@ -276,13 +276,38 @@ def resolve_external_gateway_from_env(
     )
     openai_key_env = "OPENAI_API_KEY" if (env.get("OPENAI_API_KEY") or "").strip() else ""
 
-    if prefix == "anthropic" or (prefix is None and anthropic_base and not openai_base):
+    anthropic_base = explicit_anthropic_base or (
+        _BUILTIN_DEFAULT_BASE_URLS.get("anthropic", "https://api.anthropic.com")
+        if anthropic_key_env
+        else ""
+    )
+    openai_base = explicit_openai_base or (
+        _BUILTIN_DEFAULT_BASE_URLS.get("openai", "https://api.openai.com/v1")
+        if openai_key_env
+        else ""
+    )
+
+    if prefix == "anthropic" or (
+        prefix is None
+        and anthropic_key_env
+        and ((explicit_anthropic_base and not explicit_openai_base) or not openai_key_env)
+    ):
         if anthropic_base and anthropic_key_env:
             return ExternalGatewayBinding(
                 api="anthropic-messages",
                 base_url=anthropic_base,
                 model_id=model_id,
                 api_key_env=anthropic_key_env,
+                is_custom_endpoint=bool(explicit_anthropic_base),
+            )
+    elif prefix == "openai":
+        if openai_base and openai_key_env:
+            return ExternalGatewayBinding(
+                api="openai-completions",
+                base_url=openai_base,
+                model_id=model_id,
+                api_key_env=openai_key_env,
+                is_custom_endpoint=bool(explicit_openai_base),
             )
     elif openai_base and openai_key_env:
         return ExternalGatewayBinding(
@@ -290,6 +315,7 @@ def resolve_external_gateway_from_env(
             base_url=openai_base,
             model_id=model_id,
             api_key_env=openai_key_env,
+            is_custom_endpoint=bool(explicit_openai_base),
         )
     elif anthropic_base and anthropic_key_env:
         return ExternalGatewayBinding(
@@ -297,6 +323,7 @@ def resolve_external_gateway_from_env(
             base_url=anthropic_base,
             model_id=model_id,
             api_key_env=anthropic_key_env,
+            is_custom_endpoint=bool(explicit_anthropic_base),
         )
     return None
 

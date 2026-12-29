@@ -106,6 +106,56 @@ def _render_messages(messages: Sequence[ChatMessage]) -> tuple[str, str]:
     return system_prompt, user_prompt
 
 
+def _effective_thinking_level(
+    target: DriverTarget,
+    enable_thinking: bool | None,
+) -> str | None:
+    """Resolve per-call thinking level without forcing ``off`` on unsupported targets."""
+    if enable_thinking is not False:
+        return target.thinking_level
+    driver_name = target.driver.strip().lower()
+    if driver_name in {"antigravity", "agy"}:
+        return target.thinking_level
+    from olympus.harness.antigravity import _is_gemini_helium_model
+
+    if _is_gemini_helium_model(target.model):
+        return target.thinking_level
+    return "off"
+
+
+def _auto_detect_control_plane_driver(
+    *,
+    workspace_root: Path | None,
+) -> DriverLLMProvider | None:
+    """Probe locally authenticated external drivers usable for read-only control-plane turns."""
+    from olympus.harness.antigravity import antigravity_acp_available
+    from olympus.harness.claude_code import claude_code_available
+    from olympus.harness.codebuddy import codebuddy_available
+    from olympus.harness.codex import codex_available
+    from olympus.harness.pi import pi_available
+    from olympus.harness.zcode import zcode_available
+
+    candidates: tuple[tuple[str, Callable[[], bool]], ...] = (
+        ("pi", pi_available),
+        ("antigravity", antigravity_acp_available),
+        ("codebuddy", codebuddy_available),
+        ("codex", codex_available),
+        ("claude_code", claude_code_available),
+        ("zcode", zcode_available),
+    )
+    for driver_name, probe in candidates:
+        try:
+            if not probe():
+                continue
+            return DriverLLMProvider(
+                target=DriverTarget(driver=driver_name),
+                workspace_root=workspace_root,
+            )
+        except ExternalDriverUnavailableError:
+            continue
+    return None
+
+
 def _parse_tool_envelope(
     raw_text: str,
     allowed_tools: frozenset[str],
@@ -284,7 +334,7 @@ class DriverLLMProvider:
     ) -> LLMResponse:
         del temperature, stream, timeout
         system_prompt, user_prompt = _render_messages(messages)
-        eff_thinking = "off" if enable_thinking is False else self.target.thinking_level
+        eff_thinking = _effective_thinking_level(self.target, enable_thinking)
 
         if tools:
             catalog_json = _format_tool_catalog(tools)
@@ -387,6 +437,13 @@ def resolve_control_plane_provider(
             base_url=base_url,
         )
     if req_provider and req_provider.lower() != "auto":
+        driver_prov = build_driver_provider_if_prefixed(
+            req_provider,
+            model=req_model or None,
+            workspace_root=workspace_root,
+        )
+        if driver_prov is not None:
+            return driver_prov
         return api_provider_builder(
             provider=req_provider,
             model=req_model or None,
@@ -411,11 +468,18 @@ def resolve_control_plane_provider(
             model=role_defaults.primary.model,
             base_url=base_url,
         )
-    return api_provider_builder(
-        provider=req_provider or None,
-        model=None,
-        base_url=base_url,
-    )
+    try:
+        return api_provider_builder(
+            provider=req_provider or None,
+            model=None,
+            base_url=base_url,
+        )
+    except ProviderError:
+        if not base_url:
+            detected = _auto_detect_control_plane_driver(workspace_root=workspace_root)
+            if detected is not None:
+                return detected
+        raise
 
 
 def build_driver_provider_if_prefixed(

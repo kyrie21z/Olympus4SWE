@@ -18,6 +18,7 @@ from pydantic import ConfigDict
 
 from olympus.core.contracts import CritiqueSeverity, GoalSpec, RunStatus, StrictModel, TaskPlan
 from olympus.providers.base import ChatMessage, LLMProvider
+from olympus.providers.types import ProviderError
 from olympus.session.contracts import PauseKind
 
 ReplyAction = Literal["clarify", "approve", "revise", "reopen", "unknown"]
@@ -952,7 +953,13 @@ def _call_router_provider(
         kwargs["stream"] = True
     if accepts_varkw or "timeout" in params:
         kwargs["timeout"] = _ROUTER_TIMEOUT_SECONDS
-    return provider.complete(**kwargs)
+    try:
+        return provider.complete(**kwargs)
+    except ProviderError as exc:
+        if "enable_thinking" in kwargs and "thinking_level_rejected" in str(exc).lower():
+            retry_kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
+            return provider.complete(**retry_kwargs)
+        raise
 
 
 def parse_reply(

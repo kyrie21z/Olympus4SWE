@@ -765,8 +765,25 @@ def parse_codebuddy_help_output(stdout: str) -> list[ModelCatalogItem]:
     return items
 
 
+_AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("xhigh", "high", "medium", "low")
+_AGY_THINKING_VALUES: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+
+
+def _split_agy_effort_suffix(model_id: str) -> tuple[str, str | None]:
+    leaf = model_id.rsplit("/", 1)[-1].lower()
+    for suffix in _AGY_EFFORT_SUFFIXES:
+        token = f"-{suffix}"
+        if leaf.endswith(token) and len(leaf) > len(token):
+            return leaf[: -len(token)], suffix
+    return leaf, None
+
+
 def parse_antigravity_models_output(stdout: str) -> list[ModelCatalogItem]:
-    """Parse ``agy models`` output (``<model_id>\\t<Display Name>``), stripping ANSI/spinners."""
+    """Parse ``agy models`` output (``<model_id>\\t<Display Name>``), stripping ANSI/spinners.
+
+    Filters out disallowed ``gemini-helium-{low,medium,xhigh}`` variants and attaches
+    accurate ``thinking`` option metadata (restricting ``gemini-helium`` to ``["high"]``).
+    """
     text = _ANSI_ESCAPE_RE.sub("", stdout)
     items: list[ModelCatalogItem] = []
     seen: set[str] = set()
@@ -791,6 +808,9 @@ def parse_antigravity_models_output(stdout: str) -> list[ModelCatalogItem]:
         model_id = cols[0]
         if " " in model_id or not _AGY_MODEL_ID_RE.match(model_id):
             continue
+        base_leaf, embedded_level = _split_agy_effort_suffix(model_id)
+        if base_leaf == "gemini-helium" and embedded_level is not None and embedded_level != "high":
+            continue
         if model_id in seen:
             continue
         seen.add(model_id)
@@ -802,13 +822,47 @@ def parse_antigravity_models_output(stdout: str) -> list[ModelCatalogItem]:
             family = model_id.partition("-")[0].lower()
             if family in _AGY_KNOWN_FAMILIES:
                 provider_prefix = family
+
+        supports_thinking = False
+        options: list[ModelOptionSpec] = []
+        if base_leaf == "gemini-helium":
+            supports_thinking = True
+            options.append(
+                ModelOptionSpec(
+                    id="thinking",
+                    label="Thinking",
+                    values=["high"],
+                    default="high",
+                )
+            )
+        elif embedded_level is not None:
+            supports_thinking = True
+            options.append(
+                ModelOptionSpec(
+                    id="thinking",
+                    label="Thinking",
+                    values=list(_AGY_THINKING_VALUES),
+                    default=embedded_level,
+                )
+            )
+        elif "orchestrator" not in base_leaf:
+            supports_thinking = True
+            options.append(
+                ModelOptionSpec(
+                    id="thinking",
+                    label="Thinking",
+                    values=list(_AGY_THINKING_VALUES),
+                    default=None,
+                )
+            )
+
         items.append(
             ModelCatalogItem(
                 id=model_id,
                 label=label,
                 provider_prefix=provider_prefix,
-                supports_thinking=False,
-                options=[],
+                supports_thinking=supports_thinking,
+                options=options,
             )
         )
     return items

@@ -78,8 +78,28 @@ def _init(session_id="sess_1"):
     }
 
 
-def _assistant(text, *, tin, tout, cache_read=0, cache_write=0, tool=None, stop=None):
+_MSG_COUNTER = 0
+
+
+def _assistant(
+    text,
+    *,
+    tin,
+    tout,
+    cache_read=0,
+    cache_write=0,
+    tool=None,
+    stop=None,
+    msg_id=None,
+    thinking=None,
+):
+    global _MSG_COUNTER
+    if msg_id is None:
+        _MSG_COUNTER += 1
+        msg_id = "msg_%d" % _MSG_COUNTER
     content = []
+    if thinking:
+        content.append({"type": "thinking", "thinking": thinking})
     if text:
         content.append({"type": "text", "text": text})
     if tool is not None:
@@ -95,7 +115,7 @@ def _assistant(text, *, tin, tout, cache_read=0, cache_write=0, tool=None, stop=
         "type": "assistant",
         "session_id": "sess_1",
         "message": {
-            "id": "msg_1",
+            "id": msg_id,
             "type": "message",
             "role": "assistant",
             "model": "fake-codebuddy-model",
@@ -225,6 +245,59 @@ def main():
                 )
             )
             time.sleep(0.2)
+        return 0
+
+    if scenario == "chunked_assistant_and_cache":
+        _emit(_init("sess_chunked"))
+        _emit(
+            _assistant(
+                "",
+                thinking="Planning file check...",
+                tin=1000,
+                tout=15,
+                cache_read=800,
+                msg_id="msg_chunk_1",
+                stop=None,
+            )
+        )
+        _emit(
+            _assistant(
+                "",
+                tin=1000,
+                tout=35,
+                cache_read=800,
+                tool={
+                    "id": "call_chunk_1",
+                    "name": "Read",
+                    "input": {"file_path": "README.md"},
+                },
+                msg_id="msg_chunk_1",
+                stop="tool_use",
+            )
+        )
+        _emit(_tool_result("call_chunk_1", "ok"))
+        _emit(
+            _assistant(
+                "",
+                thinking="Summarizing result...",
+                tin=1200,
+                tout=20,
+                cache_read=1000,
+                msg_id="msg_chunk_2",
+                stop=None,
+            )
+        )
+        _emit(
+            _assistant(
+                "Chunked answer OK",
+                tin=1200,
+                tout=50,
+                cache_read=1000,
+                msg_id="msg_chunk_2",
+                stop="end_turn",
+            )
+        )
+        _emit(_result("sess_chunked", text="Chunked answer OK"))
         return 0
 
     if scenario == "single_step_stop":
@@ -409,7 +482,7 @@ def test_codebuddy_driver_streams_events_usage_receipt_and_cleans_state(
     assert outcome.stop_reason == "final_response"
     assert outcome.final_content == "Final answer OK"
     assert outcome.steps_taken == 2
-    assert outcome.total_input_tokens == 150
+    assert outcome.total_input_tokens == 80
     assert outcome.total_output_tokens == 35
     assert outcome.total_cache_read_tokens == 70
     assert outcome.total_cache_write_tokens == 10
@@ -435,17 +508,18 @@ def test_codebuddy_driver_streams_events_usage_receipt_and_cleans_state(
     assert tool_finished["error_signature"] == ""
 
     ledger = store.get_run(run_id)["budget_ledger"]
-    assert ledger.input_tokens == 150
+    assert ledger.input_tokens == 80
     assert ledger.output_tokens == 35
     assert ledger.cache_read_tokens == 70
     assert ledger.cache_write_tokens == 10
-    assert ledger.total_tokens == 265
+    assert ledger.total_tokens == 195
+    assert ledger.cache_hit_rate == round(70 / 150, 4)
     assert ledger.llm_calls_used == 2
 
     receipt_events = [e for e in store.list_events(run_id) if e.event_type == "turn.receipt"]
     assert len(receipt_events) == 1
     assert receipt_events[0].payload["llm"]["calls"] == 2
-    assert receipt_events[0].payload["llm"]["total_tokens"] == 265
+    assert receipt_events[0].payload["llm"]["total_tokens"] == 195
     receipt_tools = receipt_events[0].payload["tools"]
     assert len(receipt_tools) == 1
     assert receipt_tools[0]["tool"] == "Read"
@@ -727,3 +801,35 @@ def test_codebuddy_availability_registry_and_auto_resolution(
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda **_: True)
     resolved = resolve_driver_spec("auto", provider=_StubExternalProvider())  # type: ignore[arg-type]
     assert resolved == "codebuddy@demo-model"
+
+
+def test_codebuddy_deduplicates_chunked_assistant_and_subtracts_cache_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = _install_fake_codebuddy(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    store, run_id = _new_store_and_run(tmp_path, max_llm_calls=3)
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setenv("FAKE_CBC_SCENARIO", "chunked_assistant_and_cache")
+
+    outcome = CodeBuddyDriver(binary=str(fake_bin), store=store, run_id=run_id).run_turn(
+        _request(workspace, user_prompt="check readme", max_steps=2),
+        on_event=lambda kind, payload: events.append((kind, payload)),
+    )
+
+    assert outcome.completed is True
+    assert outcome.final_content == "Chunked answer OK"
+    # 4 chunked assistant frames belong to only 2 distinct message IDs.
+    assert outcome.steps_taken == 2
+    assert [kind for kind, _ in events].count("llm") == 2
+    # Non-cached input: (1000-800) + (1200-1000) = 400; cache_read: 800 + 1000 = 1800.
+    assert outcome.total_input_tokens == 400
+    assert outcome.total_cache_read_tokens == 1800
+    assert outcome.total_output_tokens == 85
+
+    ledger = store.get_run(run_id)["budget_ledger"]
+    assert ledger.llm_calls_used == 2
+    assert ledger.input_tokens == 400
+    assert ledger.cache_read_tokens == 1800
+    assert ledger.cache_hit_rate == round(1800 / 2200, 4)

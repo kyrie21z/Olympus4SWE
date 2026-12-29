@@ -424,6 +424,7 @@ def test_availability_registry_and_auto_resolution(
     import olympus.harness.antigravity as agy_mod
     import olympus.harness.claude_code as cc_mod
     import olympus.harness.codebuddy as cb_mod
+    import olympus.harness.codex as codex_mod
     import olympus.harness.opencode as oc_mod
     import olympus.harness.pi as pi_mod
     import olympus.harness.zcode as zc_mod
@@ -432,11 +433,18 @@ def test_availability_registry_and_auto_resolution(
         (pi_mod, "pi_available"),
         (oc_mod, "opencode_available"),
         (cb_mod, "codebuddy_available"),
+        (codex_mod, "codex_available"),
         (zc_mod, "zcode_available"),
         (agy_mod, "antigravity_available"),
     ):
         monkeypatch.setattr(mod, name, lambda: False)
     monkeypatch.setattr(cc_mod, "claude_code_available", lambda: True)
+    assert resolve_driver_spec("auto", provider=_Provider()) == "claude_code"
+    assert (
+        resolve_driver_spec("auto@claude-sonnet-4-5", provider=_Provider())
+        == "claude_code@claude-sonnet-4-5"
+    )
+    monkeypatch.setattr(cc_mod, "claude_code_available", lambda: False)
     with pytest.raises(ExternalDriverUnavailableError):
         resolve_driver_spec("auto", provider=_Provider())
     assert _safe_argv(["claude", "-p", "--", "secret prompt"]) == [

@@ -1023,9 +1023,13 @@ def resolve_driver_spec(
     2. ``pi`` (when ``pi_available()`` on an external-driver-eligible provider).
     3. ``opencode`` (when ``opencode_available()`` on an external-driver-eligible provider).
     4. ``codebuddy`` (when ``codebuddy_available()`` on an external-driver-eligible provider).
-    5. ``zcode`` (when ``zcode_available()`` on an external-driver-eligible provider).
-    6. ``antigravity`` (when ``not require_read_only`` and ``antigravity_available()``;
+    5. ``codex`` (when ``codex_available()`` on an external-driver-eligible provider;
        uses explicit ``auto@<model>`` only, never inherits an upstream API model name).
+    6. ``claude_code`` (when ``claude_code_available()`` on an external-driver-eligible provider;
+       uses explicit ``auto@<model>`` only, never inherits an upstream API model name).
+    7. ``zcode`` (when ``zcode_available()`` on an external-driver-eligible provider).
+    8. ``antigravity`` (when ``antigravity_available()`` and either ``not require_read_only``
+       or ``antigravity_acp_available()``; uses explicit ``auto@<model>`` only).
     Raises :class:`ExternalDriverUnavailableError` if none is available.
     """
     cleaned = _reject_native_spec(spec)
@@ -1046,7 +1050,9 @@ def resolve_driver_spec(
             antigravity_acp_available,
             antigravity_available,
         )
+        from olympus.harness.claude_code import claude_code_available
         from olympus.harness.codebuddy import codebuddy_available
+        from olympus.harness.codex import codex_available
         from olympus.harness.opencode import opencode_available
         from olympus.harness.pi import pi_available
         from olympus.harness.zcode import zcode_available
@@ -1057,16 +1063,22 @@ def resolve_driver_spec(
             return f"opencode@{model}" if model else "opencode"
         if codebuddy_available():
             return f"codebuddy@{model}" if model else "codebuddy"
+        if codex_available():
+            return f"codex@{explicit_model}" if explicit_model else "codex"
+        if claude_code_available():
+            return f"claude_code@{explicit_model}" if explicit_model else "claude_code"
         if zcode_available():
             return f"zcode@{model}" if model else "zcode"
         if antigravity_available() and (not require_read_only or antigravity_acp_available()):
             return f"antigravity@{explicit_model}" if explicit_model else "antigravity"
 
-    checked = "pi, opencode, codebuddy, zcode, antigravity"
+    checked = "pi, opencode, codebuddy, codex, claude_code, zcode, antigravity"
     raise ExternalDriverUnavailableError(
         f"No external coding agent driver is available (checked: {checked}). "
         "Install Pi (https://github.com/badlogic/pi-mono), OpenCode (https://opencode.ai), "
-        "CodeBuddy (https://www.codebuddy.ai/docs/cli), ZCode (https://zcode.z.ai/), "
+        "CodeBuddy (https://www.codebuddy.ai/docs/cli), Codex (https://github.com/openai/codex), "
+        "Claude Code (https://docs.anthropic.com/en/docs/claude-code), "
+        "ZCode (https://zcode.z.ai/), "
         "or Antigravity (https://antigravity.google/docs/cli/headless/), "
         "or configure an explicit registered external driver. "
         "Custom native coding agent fallback has been removed."

@@ -466,6 +466,7 @@ class _CodeBuddyTurn:
         self._total_cache_read_tokens = 0
         self._total_cache_write_tokens = 0
         self._total_reasoning_tokens = 0
+        self._seen_messages: dict[str, tuple[int, int, int, int, int, int]] = {}
         self._final_content = ""
         self._pending_tools: dict[str, _PendingTool] = {}
         self._receipt_events: list[dict[str, Any]] = []
@@ -830,20 +831,60 @@ class _CodeBuddyTurn:
 
         usage = message.get("usage")
         usage = usage if isinstance(usage, dict) else {}
-        input_tokens = _non_negative_int(usage.get("input_tokens"))
+        raw_input_tokens = _non_negative_int(usage.get("input_tokens"))
         output_tokens = _non_negative_int(usage.get("output_tokens"))
         cache_read_tokens = _non_negative_int(usage.get("cache_read_input_tokens"))
         cache_write_tokens = _non_negative_int(usage.get("cache_creation_input_tokens"))
         reasoning_tokens = _non_negative_int(usage.get("reasoning_tokens"))
+        # CodeBuddy reports prompt input_tokens inclusive of cache_read_input_tokens;
+        # Olympus BudgetLedger adds input_tokens + cache_read_tokens, so store non-cached input.
+        input_tokens = max(0, raw_input_tokens - cache_read_tokens)
+
+        raw_msg_id = message.get("id")
+        msg_id = raw_msg_id.strip() if isinstance(raw_msg_id, str) else ""
+        is_duplicate_message = False
 
         with self._lock:
-            self._steps += 1
-            step = self._steps
-            self._total_input_tokens += input_tokens
-            self._total_output_tokens += output_tokens
-            self._total_cache_read_tokens += cache_read_tokens
-            self._total_cache_write_tokens += cache_write_tokens
-            self._total_reasoning_tokens += reasoning_tokens
+            existing = self._seen_messages.get(msg_id) if msg_id else None
+            if existing is not None:
+                is_duplicate_message = True
+                step, prev_in, prev_out, prev_cr, prev_cw, prev_r = existing
+                d_in = max(0, input_tokens - prev_in)
+                d_out = max(0, output_tokens - prev_out)
+                d_cr = max(0, cache_read_tokens - prev_cr)
+                d_cw = max(0, cache_write_tokens - prev_cw)
+                d_r = max(0, reasoning_tokens - prev_r)
+                if d_in or d_out or d_cr or d_cw or d_r:
+                    self._total_input_tokens += d_in
+                    self._total_output_tokens += d_out
+                    self._total_cache_read_tokens += d_cr
+                    self._total_cache_write_tokens += d_cw
+                    self._total_reasoning_tokens += d_r
+                    self._seen_messages[msg_id] = (
+                        step,
+                        prev_in + d_in,
+                        prev_out + d_out,
+                        prev_cr + d_cr,
+                        prev_cw + d_cw,
+                        prev_r + d_r,
+                    )
+            else:
+                self._steps += 1
+                step = self._steps
+                self._total_input_tokens += input_tokens
+                self._total_output_tokens += output_tokens
+                self._total_cache_read_tokens += cache_read_tokens
+                self._total_cache_write_tokens += cache_write_tokens
+                self._total_reasoning_tokens += reasoning_tokens
+                if msg_id:
+                    self._seen_messages[msg_id] = (
+                        step,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        reasoning_tokens,
+                    )
             if text:
                 self._final_content = text
 
@@ -855,19 +896,10 @@ class _CodeBuddyTurn:
             if block.get("type") == "tool_use":
                 self._on_tool_start(block, step)
 
-        llm_payload = {
-            "actor": self._request.actor,
-            "task_id": self._request.task_id,
-            "step": step,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "cache_read_tokens": cache_read_tokens,
-            "cache_write_tokens": cache_write_tokens,
-            "reasoning_tokens": reasoning_tokens,
-        }
-        self._trace.append(
-            {
-                "event": "llm",
+        if not is_duplicate_message:
+            llm_payload = {
+                "actor": self._request.actor,
+                "task_id": self._request.task_id,
                 "step": step,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
@@ -875,25 +907,35 @@ class _CodeBuddyTurn:
                 "cache_write_tokens": cache_write_tokens,
                 "reasoning_tokens": reasoning_tokens,
             }
-        )
-        self._receipt_events.append({"kind": "llm", **llm_payload})
-        over_budget = self._settle_usage(
-            step,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            reasoning_tokens,
-        )
-        self._emit("llm", llm_payload)
+            self._trace.append(
+                {
+                    "event": "llm",
+                    "step": step,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "cache_read_tokens": cache_read_tokens,
+                    "cache_write_tokens": cache_write_tokens,
+                    "reasoning_tokens": reasoning_tokens,
+                }
+            )
+            self._receipt_events.append({"kind": "llm", **llm_payload})
+            over_budget = self._settle_usage(
+                step,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+            )
+            self._emit("llm", llm_payload)
 
-        if over_budget:
-            with self._lock:
-                self._budget_exhausted_reason = (
-                    "budget_exhausted: CodeBuddy exceeded configured budget"
-                )
-            self.cancel(reason="budget_exhausted")
-            return
+            if over_budget:
+                with self._lock:
+                    self._budget_exhausted_reason = (
+                        "budget_exhausted: CodeBuddy exceeded configured budget"
+                    )
+                self.cancel(reason="budget_exhausted")
+                return
 
         has_tool_calls = any(block.get("type") == "tool_use" for block in blocks)
         max_steps = self._request.max_steps

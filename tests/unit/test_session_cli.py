@@ -1611,6 +1611,44 @@ def test_router_guards_valid_json_negations_gibberish_and_provider_errors(
             pause_kind=PauseKind.APPROVAL,
         )
 
+    # Soft enable_thinking=False rejection retries cleanly without enable_thinking.
+    seen_thinking: list[object] = []
+
+    class _ThinkingRejectingProvider(MockLLMProvider):
+        def complete(
+            self,
+            *,
+            messages: object,
+            tools: object = (),
+            temperature: float = 0.0,
+            enable_thinking: bool | None = None,
+            stream: bool = False,
+            timeout: float | None = None,
+        ) -> LLMResponse:
+            seen_thinking.append(enable_thinking)
+            if enable_thinking is False:
+                raise ProviderError("driver:antigravity turn failed: thinking_level_rejected")
+            return LLMResponse(content='{"action": "revise", "feedback": "adjust scope"}')
+
+    retried = parse_reply(
+        provider=_ThinkingRejectingProvider(),
+        message="Please adjust the scope before continuing",
+        snapshot=snap,
+        pause_kind=PauseKind.APPROVAL,
+    )
+    assert retried.action == "revise"
+    assert seen_thinking == [False, None]
+
+
+def test_session_start_help_lists_antigravity_for_stage_and_reviewer_drivers() -> None:
+    result = RUNNER.invoke(
+        app, ["session", "start", "--help"], env={"COLUMNS": "240", "NO_COLOR": "1"}
+    )
+    assert result.exit_code == 0
+    normalized = " ".join(result.stdout.split())
+    assert "auto|pi|opencode|codebuddy|codex|zcode|antigravity" in normalized
+    assert normalized.count("auto|pi|opencode|codebuddy|codex|zcode|antigravity") >= 3
+
 
 def test_reply_rejects_same_name_tampered_yaml_workflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

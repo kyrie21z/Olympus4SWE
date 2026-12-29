@@ -34,6 +34,15 @@
 
 - **一等公民双通道**：`pi` 与 `antigravity`（`agy` ACP）均完成 `6/6` `DriverCapabilities` 对齐（持久会话、标准 MCP、运行中 Steer、`git worktree` 隔离、结构化遥测与 `No Silent Thinking-Level Downgrade` 保护），支持可选配额回退链。
 - **扩展生态驱动**：同时支持 `codex`、`opencode`、`codebuddy`、`claude_code`、`zcode`，并可通过 `register_external_driver` 接入第三方 Harness；无可用外部驱动时 fail-closed 抛出 `ExternalDriverUnavailableError`。
+
+#### 外部驱动验证分级矩阵
+
+| 验证分级 | 驱动与代表模型 | 验证覆盖范围 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **Tier 1 · 主力全链路实机验证** | `pi`、`antigravity`（含 `gemini-helium` 锁定 `high`） | 完整端到端实机验证（Zeus / Hermes 持久会话 + 标准 MCP + 隔离 `git worktree` 工兵 + Argus 独立验货 + Nyx 沉淀） | 双一等公民主力通道，`6/6` `DriverCapabilities` 对齐、零静默降档。 |
+| **Tier 2 · 额外真机沙箱闭环验证** | `codebuddy`（`hy4.1-flash` 免费额度）、`opencode` | 真机隔离沙箱执行闭环、鉴权态隔离、流式遥测与预算结算验证 | 实测验证通过隔离运行态与 DiffGate 闭环；适合作为低成本或跨生态工兵/会话驱动。 |
+| **Tier 3 · 契约与单测覆盖** | `codex`、`claude_code`、`zcode`、第三方 `register_external_driver` | `AgentDriver` 契约、CLI 探针/`auto` 解析、鉴权与环境隔离、事件解析及回归单测覆盖 | 已接入 `auto` 探测链与统一隔离护栏；实机运行依赖对应宿主 CLI 与账号凭据。 |
+
 - **角色级异构混搭示例**：
 
 ```bash

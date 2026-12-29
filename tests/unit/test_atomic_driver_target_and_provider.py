@@ -675,3 +675,170 @@ def test_driver_llm_provider_fails_closed_for_antigravity_control_plane(
     assert provider.driver.name == "antigravity"
     assert provider.driver.supports_read_only is True
     assert provider.driver.supports_mcp_servers is True
+
+
+def test_driver_prefixed_provider_not_short_circuited_by_provider_builder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.cli.session_cmd import build_session_provider
+    from olympus.harness.driver import DriverCapabilities
+    from olympus.session.runner import SessionRunner
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
+    monkeypatch.setattr(
+        "olympus.harness.antigravity.antigravity_capabilities",
+        lambda **_kw: DriverCapabilities(
+            persistent_session=True,
+            native_mcp=True,
+            thinking_level=True,
+            os_bwrap=True,
+            read_only_enforcement=True,
+            acp_protocol=True,
+        ),
+    )
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: True)
+
+    for drv, mdl, thk in (
+        ("driver:antigravity", "gemini-helium", "high"),
+        ("driver:codebuddy", "hy4.1-flash", None),
+    ):
+        runner = SessionRunner(
+            SessionConfig(
+                workspace_root=workspace,
+                state_dir=tmp_path / f"state-{drv.split(':')[1]}",
+                provider=drv,
+                model=mdl,
+                thinking_level=thk,
+                provider_builder=build_session_provider,
+            )
+        )
+        p1 = runner._provider()
+        p2 = runner._model_provider(mdl)
+        assert isinstance(p1, DriverLLMProvider)
+        assert isinstance(p2, DriverLLMProvider)
+        assert p1.provider_name == drv
+        assert p1.workspace_root == workspace.resolve()
+        assert p1.thinking_level == thk
+        assert p2.provider_name == drv
+
+    direct = build_session_provider(
+        provider="driver:codebuddy",
+        model="hy4.1-flash",
+        base_url=None,
+        workspace_root=workspace,
+    )
+    assert isinstance(direct, DriverLLMProvider)
+    assert direct.provider_name == "driver:codebuddy"
+
+
+def test_driver_llm_provider_clamps_enable_thinking_false_for_antigravity_and_helium(
+    tmp_path: Path,
+) -> None:
+    captured: list[str | None] = []
+
+    class _RecordingDriver:
+        name = "antigravity"
+        supports_read_only = True
+        supports_disable_tools = True
+
+        def run_turn(self, request: DriverTurnRequest, **_kw: Any) -> TurnOutcome:
+            captured.append(request.thinking_level)
+            return TurnOutcome(
+                completed=True,
+                stop_reason="final_response",
+                final_content='{"action": "approve"}',
+                steps_taken=1,
+                driver_name=self.name,
+            )
+
+    agy_helium = DriverLLMProvider(
+        target=DriverTarget(
+            driver="antigravity", model="gemini-helium", thinking_level="high"
+        ),
+        workspace_root=tmp_path,
+        driver=_RecordingDriver(),  # type: ignore[arg-type]
+    )
+    agy_helium.complete(
+        messages=[ChatMessage(role="user", content="ok")], enable_thinking=False
+    )
+    assert captured[-1] == "high"
+
+    agy_neon = DriverLLMProvider(
+        target=DriverTarget(driver="antigravity", model="gemini-4-neon-high"),
+        workspace_root=tmp_path,
+        driver=_RecordingDriver(),  # type: ignore[arg-type]
+    )
+    agy_neon.complete(
+        messages=[ChatMessage(role="user", content="ok")], enable_thinking=False
+    )
+    assert captured[-1] is None
+
+    pi_helium = DriverLLMProvider(
+        target=DriverTarget(
+            driver="pi", model="google-ai-ultra/gemini-helium", thinking_level="high"
+        ),
+        workspace_root=tmp_path,
+        driver=_RecordingDriver(),  # type: ignore[arg-type]
+    )
+    pi_helium.complete(
+        messages=[ChatMessage(role="user", content="ok")], enable_thinking=False
+    )
+    assert captured[-1] == "high"
+
+    pi_normal = DriverLLMProvider(
+        target=DriverTarget(driver="pi", model="openai/gpt-5.4", thinking_level="medium"),
+        workspace_root=tmp_path,
+        driver=_RecordingDriver(),  # type: ignore[arg-type]
+    )
+    pi_normal.complete(
+        messages=[ChatMessage(role="user", content="ok")], enable_thinking=False
+    )
+    assert captured[-1] == "off"
+
+
+def test_resolve_control_plane_provider_auto_falls_back_to_available_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.harness.catalog import RoleModelDefaults
+    from olympus.providers.types import ProviderError
+
+    def _no_api_key(**_kwargs: Any) -> Any:
+        raise ProviderError("No API key configured")
+
+    monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: True)
+    monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.claude_code.claude_code_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.zcode.zcode_available", lambda: False)
+
+    resolved = resolve_control_plane_provider(
+        RoleModelDefaults(),
+        workspace_root=tmp_path,
+        api_provider_builder=_no_api_key,
+    )
+    assert isinstance(resolved, DriverLLMProvider)
+    assert resolved.provider_name == "driver:codebuddy"
+
+    # Explicit driver:<name> also resolves cleanly with workspace_root preserved.
+    explicit = resolve_control_plane_provider(
+        RoleModelDefaults(),
+        provider="driver:codebuddy",
+        model="hy4.1-flash",
+        workspace_root=tmp_path,
+        api_provider_builder=_no_api_key,
+    )
+    assert isinstance(explicit, DriverLLMProvider)
+    assert explicit.model_name == "hy4.1-flash"
+    assert explicit.workspace_root == tmp_path.resolve()
+
+    # If neither API keys nor any external driver is available, re-raise ProviderError.
+    monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: False)
+    with pytest.raises(ProviderError, match="No API key configured"):
+        resolve_control_plane_provider(
+            RoleModelDefaults(),
+            workspace_root=tmp_path,
+            api_provider_builder=_no_api_key,
+        )

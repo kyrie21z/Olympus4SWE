@@ -459,3 +459,36 @@ def test_codex_probe_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert codex_available()
     assert len(commands) == 4
     assert not codex_available(binary=str(tmp_path / "missing"))
+
+
+def test_codex_runtime_passes_through_openai_base_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.harness.codex import _prepare_runtime
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-codex-secret")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://gateway.example.test/v1")
+
+    env = _prepare_runtime(
+        DriverTurnRequest(
+            workspace_path=workspace,
+            env_root=workspace,
+            system_prompt="sys",
+            user_prompt="hi",
+            actor="worker",
+        ),
+        state,
+        "sk-codex-secret",
+        base_url="https://gateway.example.test/v1",
+    )
+
+    assert env["CODEX_API_KEY"] == "sk-codex-secret"
+    assert env["OPENAI_BASE_URL"] == "https://gateway.example.test/v1"
+    assert "OPENAI_API_KEY" not in env
+    config_text = (state / "config.toml").read_text(encoding="utf-8")
+    assert 'exclude = ["CODEX_*", "OPENAI_*"]' in config_text

@@ -182,10 +182,41 @@ def test_parse_antigravity_models_output_strips_ansi_and_spinners() -> None:
     ]
     assert items[0].label == "Gemini Neon (High)"
     assert items[0].provider_prefix == "gemini"
-    assert items[0].supports_thinking is False
+    assert items[0].supports_thinking is True
+    assert items[0].options[0].id == "thinking"
+    assert items[0].options[0].default == "high"
     assert items[1].label == "Claude Opus 5.5 (High)"
     assert items[1].provider_prefix == "claude"
+    assert items[1].supports_thinking is True
     assert items[2].label == "Orchestrator (Neon)"
+    assert items[2].supports_thinking is False
+    assert items[2].options == []
+
+
+def test_parse_antigravity_models_filters_disallowed_helium_and_sets_thinking() -> None:
+    sample = (
+        "gemini-helium-low\tGemini Helium (Low)\n"
+        "gemini-helium-medium\tGemini Helium (Medium)\n"
+        "gemini-helium-high\tGemini Helium (High)\n"
+        "gemini-helium-xhigh\tGemini Helium (XHigh)\n"
+        "gemini-helium\tGemini Helium\n"
+        "gemini-4-carbon-medium\tGemini Carbon (Medium)\n"
+    )
+    items = parse_antigravity_models_output(sample)
+    assert [m.id for m in items] == [
+        "gemini-helium-high",
+        "gemini-helium",
+        "gemini-4-carbon-medium",
+    ]
+    for helium_item in items[:2]:
+        assert helium_item.supports_thinking is True
+        assert len(helium_item.options) == 1
+        assert helium_item.options[0].id == "thinking"
+        assert helium_item.options[0].values == ["high"]
+        assert helium_item.options[0].default == "high"
+    assert items[2].supports_thinking is True
+    assert items[2].options[0].values == ["low", "medium", "high", "xhigh"]
+    assert items[2].options[0].default == "medium"
 
 
 def test_probe_driver_catalog_antigravity_models_timeout_and_cache_key(

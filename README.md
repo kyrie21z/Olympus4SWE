@@ -50,11 +50,11 @@
     <td width="46%" valign="middle">
       <h3>安静并发，按需下钻的工程驾驶舱</h3>
       <p>多个项目共享同一个 Zeus 主控界面，却在独立工作区与分片状态库中并行推进，彼此不抢锁、不串上下文。</p>
-      <p>平时保持克制留白，点开任意任务卡片即可下钻到完整角色协作地图、任务依赖与执行详情。</p>
+      <p>平时保持克制留白，点开任意任务卡片即可下钻到四列动态执行拓扑，实时查看已完成事实、后续计划与必过验货护栏。</p>
       <p><a href="docs/GUIDE.md">查看多项目并发与技术手册 →</a></p>
     </td>
     <td width="54%" valign="middle">
-      <img src="docs/assets/v0.6.0/feature-l2-cockpit.png" width="100%" alt="按需下钻的 L2 角色协作地图与执行驾驶舱" />
+      <img src="docs/assets/v0.6.0/feature-l2-cockpit.png" width="100%" alt="按需下钻的四列动态执行拓扑与实时任务驾驶舱" />
     </td>
   </tr>
   <tr>

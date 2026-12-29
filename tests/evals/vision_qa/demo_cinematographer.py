@@ -506,7 +506,8 @@ def _find_pillow_python() -> str | None:
         if os.environ.get(env_key):
             candidates.append(os.environ[env_key])
     for exe in (
-        "/home/kyrie/miniconda3/bin/python3",
+        str(Path.home() / "miniconda3" / "bin" / "python3"),
+        str(Path.home() / "anaconda3" / "bin" / "python3"),
         "/usr/bin/python3",
         shutil.which("python3") or "",
     ):
@@ -1237,6 +1238,8 @@ def render_demo_video(
             )
             active_track = remap_camera_track_for_speedup(camera_track, idles)
             raw_dur_s = max(_probe_media_info(active_video)["duration_s"], 0.5)
+
+    active_track.save_json(scratch / "effective_camera_track.json")
 
     segments = plan_zoom_segments(active_track)
     total_frames = max(1, int(math.ceil(raw_dur_s * st.fps)) + 2)

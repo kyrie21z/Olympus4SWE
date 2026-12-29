@@ -226,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
 
         outro_t = "" if ns.no_outro else "Olympus4SWE"
         outro_s = "" if ns.no_outro else "Deterministic Control Plane · Verified End-to-End"
+        work_dir = out_dir / "render_work"
         rendered = render_demo_video(
             Path(capture.raw_video_path),
             track,
@@ -237,13 +238,19 @@ def main(argv: list[str] | None = None) -> int:
             style=StudioStyle(fps=script.fps),
             enable_idle_speedup=not ns.no_idle_speedup,
             export_webp=ns.webp,
-            work_dir=out_dir / "render_work",
+            work_dir=work_dir,
+        )
+        effective_track_path = work_dir / "effective_camera_track.json"
+        qa_track = (
+            CameraTrack.load_json(effective_track_path)
+            if effective_track_path.exists()
+            else track
         )
         qa = verify_demo_video(
             Path(rendered.mp4_path),
             script_id=script.script_id,
             output_dir=out_dir / "qa",
-            camera_track=track,
+            camera_track=qa_track,
             expected_width=rendered.width,
             expected_height=rendered.height,
             has_intro_card=bool(script.title),

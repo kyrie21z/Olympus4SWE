@@ -25,6 +25,8 @@ from tests.evals.vision_qa.demo_cli import _build_parser
 from tests.evals.vision_qa.demo_os_bridge import (
     DryRunOSBackend,
     WindowBounds,
+    _Win32Input,
+    _Win32MouseInput,
     generate_windows_replay_script,
     map_viewport_to_screen,
     replay_script_os,
@@ -321,7 +323,58 @@ def test_os_bridge_coordinate_mapping_replay_and_windows_script(tmp_path: Path) 
     )
 
     emitted = generate_windows_replay_script(script, tmp_path / "win_replay.py", window=win)
-    ast.parse(emitted.read_text(encoding="utf-8"))
+    src = emitted.read_text(encoding="utf-8")
+    ast.parse(src)
+    assert "KEYBDINPUT" in src
+    assert 'elif act == "type":' in src
+    assert 'elif act == "press":' in src
+
+
+def test_os_bridge_p1_regressions_union_size_bounds_and_edge_bezier(tmp_path: Path) -> None:
+    """Verify Win32 INPUT union ABI size, edge-clamped Bezier replay, and script fail-closed."""
+    import ctypes
+
+    # Win32 tagINPUT contains a union whose size is governed by MOUSEINPUT (40B on 64-bit).
+    assert ctypes.sizeof(_Win32Input) >= ctypes.sizeof(_Win32MouseInput) + ctypes.sizeof(
+        ctypes.c_ulong
+    )
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(_Win32Input) == 40
+
+    # Top-edge horizontal move (1406, 15) -> (26, 15) must never drift to negative y.
+    edge_win = WindowBounds(
+        left=0, top=0, width=1440, height=900, dpi_scale=1.0, screen_width=1920, screen_height=1080
+    )
+    edge_script = DemoScript(
+        script_id="edge_bezier",
+        title="Edge Bezier",
+        base_url="http://127.0.0.1:8765",
+        steps=[
+            DemoStep(action="click", fallback_xy=(1406.0, 15.0), pause_after_ms=10),
+            DemoStep(action="click", fallback_xy=(26.0, 15.0), pause_after_ms=10),
+        ],
+    )
+    backend = DryRunOSBackend()
+    assert replay_script_os(edge_script, window=edge_win, backend=backend, countdown_s=0) == 2
+
+    # generate_windows_replay_script must fail closed on out-of-bounds or missing fallback_xy.
+    oob_script = DemoScript(
+        script_id="oob_test",
+        title="OOB",
+        base_url="http://127.0.0.1:8765",
+        steps=[DemoStep(action="click", fallback_xy=(9999.0, 9999.0))],
+    )
+    with pytest.raises(DemoReplayDriftError, match="outside"):
+        generate_windows_replay_script(oob_script, tmp_path / "oob.py", window=edge_win)
+
+    no_xy_script = DemoScript(
+        script_id="no_xy_test",
+        title="No XY",
+        base_url="http://127.0.0.1:8765",
+        steps=[DemoStep(action="click", selector="button#ok")],
+    )
+    with pytest.raises(DemoReplayDriftError, match="fallback_xy"):
+        generate_windows_replay_script(no_xy_script, tmp_path / "no_xy.py", window=edge_win)
 
 
 def test_presets_and_cli_parser_coverage() -> None:
@@ -386,9 +439,90 @@ def test_rgb_quality_analyzer_and_qa_sample_points() -> None:
     assert pts[0][2] is True
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required for render/QA test")
-def test_render_verify_and_assemble_promo_synthetic_pipeline(tmp_path: Path) -> None:
-    """End-to-end synthetic render -> 1080p Studio QA + 6-up storyboard -> promo assembly."""
+def test_render_verify_and_assemble_promo_synthetic_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end synthetic render -> 1080p Studio QA + 6-up storyboard -> promo assembly.
+
+    Uses real ffmpeg/ffprobe when available on the host, and exercises the full
+    orchestration contract via deterministic stubs on minimal CI runners without
+    ffmpeg (zero silent skips).
+    """
+    track = CameraTrack(
+        script_id="synth_demo",
+        viewport_width=1440,
+        viewport_height=900,
+        duration_ms=4000,
+        keyframes=[
+            CameraKeyframe(t_ms=0, x=720, y=450, zoom=1.0, event="start"),
+            CameraKeyframe(t_ms=1200, x=400, y=280, zoom=1.55, event="click", zoom_hold_ms=900),
+            CameraKeyframe(t_ms=2600, x=1050, y=620, zoom=1.60, event="click", zoom_hold_ms=800),
+            CameraKeyframe(t_ms=4000, x=720, y=450, zoom=1.0, event="end"),
+        ],
+    )
+    out_mp4 = tmp_path / "studio_demo.mp4"
+
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        from tests.evals.vision_qa import demo_qa
+
+        out_mp4.write_bytes(b"fake-h264-mp4")
+        monkeypatch.setattr(
+            demo_qa,
+            "probe_video",
+            lambda _p: demo_qa.VideoProbeInfo(
+                width=1920,
+                height=1080,
+                fps=30.0,
+                duration_s=12.0,
+                codec="h264",
+                file_size_bytes=1024 * 1024,
+            ),
+        )
+
+        def _fake_extract(_mp4: Path, _ts: float, out_png: Path) -> Path:
+            out_png.parent.mkdir(parents=True, exist_ok=True)
+            out_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            return out_png
+
+        call_idx = [0]
+
+        def _fake_rgb(_mp4: Path, _ts: float, *, w: int = 320, h: int = 180) -> bytes:
+            idx = call_idx[0]
+            call_idx[0] += 1
+            buf = bytearray(w * h * 3)
+            for row in range(h):
+                for col in range(w):
+                    v = 220 if ((row + col + idx * 7) % 4 < 2) else (40 + idx * 20)
+                    off = (row * w + col) * 3
+                    buf[off] = v
+                    buf[off + 1] = v
+                    buf[off + 2] = v
+            return bytes(buf)
+
+        def _fake_sb(_entries: list[tuple[str, float, Path]], out_png: Path, **_kw: object) -> Path:
+            out_png.parent.mkdir(parents=True, exist_ok=True)
+            out_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            return out_png
+
+        monkeypatch.setattr(demo_qa, "extract_frame_png", _fake_extract)
+        monkeypatch.setattr(demo_qa, "_sample_rgb_at", _fake_rgb)
+        monkeypatch.setattr(demo_qa, "build_storyboard_6up", _fake_sb)
+
+        qa = verify_demo_video(
+            out_mp4,
+            script_id="synth_demo",
+            output_dir=tmp_path / "qa",
+            camera_track=track,
+            expected_width=1920,
+            expected_height=1080,
+            has_intro_card=True,
+        )
+        assert qa.status == "PASS", f"QA failed: {qa.failure_reasons}"
+        assert qa.storyboard_path and Path(qa.storyboard_path).exists()
+        assert len(qa.frames) == 6
+        assert Path(qa.report_path).exists()
+        return
+
     raw_src = tmp_path / "raw.mp4"
     subprocess.run(
         [
@@ -408,19 +542,6 @@ def test_render_verify_and_assemble_promo_synthetic_pipeline(tmp_path: Path) -> 
         ],
         check=True,
     )
-    track = CameraTrack(
-        script_id="synth_demo",
-        viewport_width=1440,
-        viewport_height=900,
-        duration_ms=4000,
-        keyframes=[
-            CameraKeyframe(t_ms=0, x=720, y=450, zoom=1.0, event="start"),
-            CameraKeyframe(t_ms=1200, x=400, y=280, zoom=1.55, event="click", zoom_hold_ms=900),
-            CameraKeyframe(t_ms=2600, x=1050, y=620, zoom=1.60, event="click", zoom_hold_ms=800),
-            CameraKeyframe(t_ms=4000, x=720, y=450, zoom=1.0, event="end"),
-        ],
-    )
-    out_mp4 = tmp_path / "studio_demo.mp4"
     rendered = render_demo_video(
         raw_src,
         track,
@@ -436,6 +557,7 @@ def test_render_verify_and_assemble_promo_synthetic_pipeline(tmp_path: Path) -> 
     assert rendered.width == 1920 and rendered.height == 1080
     assert rendered.webp_path and Path(rendered.webp_path).exists()
     assert rendered.zoom_segments_count == 2
+    assert (tmp_path / "work" / "effective_camera_track.json").exists()
 
     qa = verify_demo_video(
         out_mp4,

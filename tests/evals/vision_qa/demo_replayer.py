@@ -145,8 +145,14 @@ def cubic_bezier_points(
     *,
     steps: int = 24,
     arc_ratio: float = 0.14,
+    bounds: tuple[float, float] | None = None,
 ) -> list[tuple[float, float]]:
-    """Generate deterministic smoothstep-paced points along a natural cubic Bezier curve."""
+    """Generate deterministic smoothstep-paced points along a natural cubic Bezier curve.
+
+    When ``bounds=(max_x, max_y)`` is supplied, intermediate samples are clamped
+    into ``[0, max_x] x [0, max_y]`` so edge-to-edge arcs never drift outside
+    the viewport while exact ``start`` and ``end`` remain unchanged.
+    """
     if steps < 1:
         raise ValueError("steps must be >= 1")
     x0, y0 = start
@@ -170,6 +176,9 @@ def cubic_bezier_points(
         inv = 1.0 - u
         px = (inv**3) * x0 + 3.0 * (inv**2) * u * c1[0] + 3.0 * inv * (u**2) * c2[0] + (u**3) * x3
         py = (inv**3) * y0 + 3.0 * (inv**2) * u * c1[1] + 3.0 * inv * (u**2) * c2[1] + (u**3) * y3
+        if bounds is not None and 0 < i < steps:
+            px = max(0.0, min(bounds[0], px))
+            py = max(0.0, min(bounds[1], py))
         points.append((px, py))
     points[0] = (x0, y0)
     points[-1] = (x3, y3)
@@ -474,7 +483,12 @@ def record_demo_script(
 
         def move_smooth(tx: float, ty: float, duration_ms: int) -> None:
             steps_count = max(10, min(36, duration_ms // 18))
-            pts = cubic_bezier_points((cursor_pos[0], cursor_pos[1]), (tx, ty), steps=steps_count)
+            pts = cubic_bezier_points(
+                (cursor_pos[0], cursor_pos[1]),
+                (tx, ty),
+                steps=steps_count,
+                bounds=(float(script.viewport_width), float(script.viewport_height)),
+            )
             step_sleep_ms = max(8, duration_ms // max(1, len(pts) - 1))
             for px, py in pts[1:]:
                 page.mouse.move(px, py)

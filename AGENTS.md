@@ -15,12 +15,12 @@ This file is the canonical technical guide for both human contributors and AI co
   - `providers/` — Pluggable LLM provider layer (`dialects/`, `registry.py`, `factory.py`, `base.py`, `types.py`) isolating official vendor SDKs (`openai`, `anthropic`)
   - `tools/` — Safe ACI file/shell primitives with absolute-path enforcement and bounded output
   - `harness/` — External `AgentDriver` abstraction (`pi`, `opencode`, and extensible third-party harnesses via `register_external_driver`), `DiffGate`, `escape_hatches`, `git worktree` sandbox, `TurnReceipt`, structured parsing (`parsing.py`)
-  - `stages/` — Stage 1 `Align` (`align.py`), Stage 2a `Design` (`design.py`), Stage 2 `Orchestrate & Verify` (`orchestrate.py`)
+  - `stages/` — Intent alignment (`align.py`), architecture design (`design.py`), and orchestration/verification (`orchestrate.py`) modules backing the `v0.6.0` canonical entities (`Zeus`, `Olympus Council`, `Hermes`, `Hephaestus`, `Argus`, `Nyx`)
   - `graph/` — Declarative workflow loader/engine (`engine.py`, `loader.py`, `progress.py`) and YAML workflow templates (`workflows/*.yaml`)
   - `session/` — Headless session routing, policy, and runner (`contracts.py`, `policy.py`, `router.py`, `runner.py`)
   - `web/` — FastAPI server, OpenAPI schema export (`openapi.json`), read-only event projection, supervisor, and built static assets
   - `cli/` — Typer CLI entrypoints (`olympus`)
-- Frontend source (`web/src/`): React + TypeScript Ariadne & Oracle Board workbench, consuming typed OpenAPI contracts (`web/src/api/schema.d.ts`)
+- Frontend source (`web/src/`): React + TypeScript Olympus Web Workbench (L0/L1 `Zeus` primary workspace & L2 execution detail; `Ariadne` is kept solely as an internal backend service identifier), consuming typed OpenAPI contracts (`web/src/api/schema.d.ts`)
 - Tests & benchmarks: `tests/unit/` (unit, contract, architecture, and browser tests), `tests/evals/` (isolated evaluation suites, datasets, scorers, and reports)
 
 ## Architecture Invariants (Enforced by CI)

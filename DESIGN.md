@@ -47,7 +47,7 @@ Visual representation must match the physical width of its host container. Never
 | --- | --- | --- | --- |
 | **Narrow** (L0 floating overlays, slide-over drawers, side rails) | `<= 400px` | Single-column **Vertical Pulse Rail**, compact 1-line tabular metric bar, hairline-separated recent action list (2–3 items max). | **No** multi-column horizontal DAGs or swimlanes. **No** expanded nested detail cards. **Zero** horizontal overflow (`scrollWidth <= clientWidth`). **Zero** title/badge overlap or wrap collision. |
 | **Medium** (split panes, tablets) | `401px – 1023px` | Single- or two-column responsive stack with collapsible summaries. | **No** forced horizontal-scroll swimlanes inside narrow cards. |
-| **Wide** (L2 full-screen Run Detail / Ariadne Workbench) | `>= 1024px` | Full horizontal multi-lane topology (`DynamicExecutionGraph`), side-by-side comparison matrices, resizable Inspector Dock. | Keep top banners restrained; do not stack redundant status frames above the primary workspace. |
+| **Wide** (L2 full-screen Olympus Run Detail / Execution Detail) | `>= 1024px` | Full horizontal multi-lane topology (`DynamicExecutionGraph`), side-by-side comparison matrices, resizable Inspector Dock. | Keep top banners restrained; do not stack redundant status frames above the primary workspace. |
 
 ### Invariant 3 — 4px Spacing Scale, Token Discipline & CTA/Badge Budget
 

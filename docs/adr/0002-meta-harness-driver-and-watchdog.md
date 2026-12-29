@@ -1,5 +1,7 @@
 # ADR-0002: Meta-Harness AgentDriver Seam, Post-Flight Diff Gate, and Two-Tier Watchdog
 
+> **状态：历史 ADR（v0.1–v0.4 时期，部分旧角色/五神命名已被 v0.6.0 六实体体系取代）**
+
 - **Status**: Accepted
 - **Date**: 2026-11-21
 - **Tracking**: #61 (`Diff Gate`), #62 (`AgentDriver` seam & config), #63 (Live milestone observability), #64 (`PiDriver` & heterogeneous `Argus`), #65 (Two-tier `Watchdog`)

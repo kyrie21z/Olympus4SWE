@@ -24,7 +24,7 @@ uv run mypy src
 uv run pytest -q
 ```
 
-If you are working on the Ariadne web console (`web/`):
+If you are working on the Olympus Web Console (`web/`):
 ```bash
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web typecheck
@@ -41,10 +41,10 @@ Instead of everyone editing the same core files at once, Olympus4SWE is structur
 | --- | --- | --- |
 | **Loop 1 · Platform Core** | `src/olympus/core/`, `harness/`, `stages/`, `graph/engine.py`, `graph/loader.py`, `graph/progress.py`, `session/`, `src/olympus/web/` | Deterministic kernel, state machine, sandboxing, verification, and backend OpenAPI contracts. Maintained by the Tech Lead (`@kyrie21z`) to preserve conceptual integrity and keep all downstream tracks unblocked. |
 | **Loop 2 · Evaluation & Benchmarking** | `tests/evals/` | Scientific benchmarks, datasets, scoring rubrics, ablation experiments, and diagnostic reports that objectively measure system quality and drive Core iteration. |
-| **Loop 3A · Ariadne Web UX** | `web/src/`, `tests/unit/test_web_*_browser.py` | Oracle Board & Ariadne Console UI/UX, workflow/DAG visualizations, responsive polish, and browser end-to-end tests consuming the typed OpenAPI contract (`web/src/api/schema.d.ts`). |
+| **Loop 3A · Olympus Web UX** | `web/src/`, `tests/unit/test_web_*_browser.py` | Olympus Web Workbench (L0/L1 `Zeus` workspace & L2 execution detail) UI/UX, workflow/DAG visualizations, responsive polish, and browser end-to-end tests consuming the typed OpenAPI contract (`web/src/api/schema.d.ts`). |
 | **Loop 3B · Workflows, Providers & DX** | `src/olympus/graph/workflows/*.yaml`, `src/olympus/providers/dialects/`, `src/olympus/providers/registry.py`, `src/olympus/cli/`, `README.md`, `docs/` | Declarative YAML workflow templates, model dialect adapters & presets, CLI ergonomics (`olympus doctor` / UX), documentation, and real-repository end-to-end demos. |
 
-> See [AGENTS.md](AGENTS.md) for the full repository map and [GLOSSARY.md](GLOSSARY.md) for canonical domain terms (`Oracle`, `GoalSpec`, `DesignSpec`, `TaskPlan`, `Argus`, `Watchdog`, etc.).
+> See [AGENTS.md](AGENTS.md) for the full repository map and [GLOSSARY.md](GLOSSARY.md) for canonical `v0.6.0` domain terms (`Zeus`, `Olympus Council`, `Hermes`, `Hephaestus`, `Argus`, `Nyx`, `Fence`, `Oracle`, `GoalSpec`, `DesignSpec`, `TaskPlan`).
 
 ---
 

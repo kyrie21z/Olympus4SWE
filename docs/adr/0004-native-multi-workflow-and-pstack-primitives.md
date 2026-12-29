@@ -1,5 +1,7 @@
 # ADR-0004: Native Multi-Workflow Architecture and Distilled `t3-pstack` Primitives
 
+> **状态：历史 ADR（v0.1–v0.4 时期，部分旧角色/五神命名已被 v0.6.0 六实体体系取代）**
+
 - **Status**: Accepted
 - **Date**: 2026-11-28
 - **Tracking**: #188 (Platform Core workflow decoupling), #189 (`pstack_craft` & 6 orthogonal primitives), #190 (`pstack_bugfix` & read-only `investigate`), #191 (`pstack_arena` & `pstack_hillclimb`)

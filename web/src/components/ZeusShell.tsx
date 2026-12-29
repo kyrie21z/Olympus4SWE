@@ -30,6 +30,7 @@ import {
   Moon,
   MoreHorizontal,
   PanelLeft,
+  PanelRight,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -97,6 +98,16 @@ import {
   isCommandPaletteTrigger,
   isShortcutsHelpTrigger,
 } from "../lib/commandPalette";
+import {
+  INITIAL_PROJECT_RAIL_STATE,
+  collapseProjectRailState,
+  dismissProjectRailState,
+  openProjectRailState,
+  resolveRecallProjectSlug,
+  toggleProjectRailFromTopbar,
+  type ProjectRailMeta,
+  type ProjectRailState,
+} from "../lib/projectRailState";
 import {
   clearComposerDraft,
   composeMessageWithPastedTexts,
@@ -547,16 +558,20 @@ export function ZeusShell({
   // Inline chapter rename state
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [projectRailSlug, setProjectRailSlug] = useState<string | null>(null);
-  const projectRailSlugRef = useRef<string | null>(null);
-  const [projectRailExpanded, setProjectRailExpanded] = useState(false);
+  const [projectRailState, setProjectRailState] = useState<ProjectRailState>(
+    INITIAL_PROJECT_RAIL_STATE,
+  );
+  const projectRailStateRef = useRef<ProjectRailState>(INITIAL_PROJECT_RAIL_STATE);
+  const [projectRailEmptyOpen, setProjectRailEmptyOpen] = useState(false);
+  const projectRailSlug = projectRailState.activeSlug;
+  const projectRailExpanded = projectRailState.expanded;
+  const projectRailMeta = projectRailState.meta;
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [projectRailMeta, setProjectRailMeta] = useState<{
-    source?: string | null;
-    reason?: string | null;
-    autoPulled?: boolean;
-  } | null>(null);
   const [projectRailRefresh, setProjectRailRefresh] = useState(0);
+  const commitProjectRailState = useCallback((next: ProjectRailState) => {
+    projectRailStateRef.current = next;
+    setProjectRailState(next);
+  }, []);
   const [autoPullDrawer, setAutoPullDrawer] = useState<boolean | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [expandedDigests, setExpandedDigests] = useState<Record<string, boolean>>({});
@@ -1108,24 +1123,12 @@ export function ZeusShell({
   }, []);
 
   const openProjectRail = useCallback(
-    (
-      slug: string,
-      meta?: { source?: string | null; reason?: string | null; autoPulled?: boolean },
-    ) => {
-      const sameProject = projectRailSlugRef.current === slug;
-      projectRailSlugRef.current = slug;
-      setProjectRailSlug(slug);
-      setProjectRailMeta(meta ?? null);
-      if (meta?.autoPulled === true) {
-        if (!sameProject) {
-          setProjectRailExpanded(false);
-        }
-      } else {
-        setProjectRailExpanded(true);
-      }
+    (slug: string, meta?: ProjectRailMeta) => {
+      commitProjectRailState(openProjectRailState(projectRailStateRef.current, slug, meta));
+      setProjectRailEmptyOpen(false);
       setProjectRailRefresh((n) => n + 1);
     },
-    [],
+    [commitProjectRailState],
   );
 
   const highlightMessageInDom = useCallback(
@@ -1225,23 +1228,109 @@ export function ZeusShell({
     }
   }, [activeDetail, allChronologicalMessages, highlightMessageInDom]);
 
-  const handleCloseProjectRail = useCallback(() => {
-    const closedSlug = projectRailSlug;
-    if (closedSlug) {
+  const markProjectAutoPullSeen = useCallback(
+    (slug: string | null) => {
+      if (!slug) return;
       if (activeTurn?.turn_id) {
-        seenAutoPullKeysRef.current.add(`turn:${activeTurn.turn_id}:${closedSlug}`);
-        activeAutoPullTurnRef.current = { turnId: activeTurn.turn_id, slug: closedSlug };
+        seenAutoPullKeysRef.current.add(`turn:${activeTurn.turn_id}:${slug}`);
+        activeAutoPullTurnRef.current = { turnId: activeTurn.turn_id, slug };
       }
       for (const msg of allChronologicalMessages.slice(-2)) {
-        if (msg.project_slug === closedSlug) {
-          seenAutoPullKeysRef.current.add(`msg:${msg.message_id}:${closedSlug}`);
+        if (msg.project_slug === slug) {
+          seenAutoPullKeysRef.current.add(`msg:${msg.message_id}:${slug}`);
         }
       }
+    },
+    [activeTurn?.turn_id, allChronologicalMessages],
+  );
+
+  const handleCollapseProjectRail = useCallback(() => {
+    const current = projectRailStateRef.current;
+    markProjectAutoPullSeen(current.activeSlug);
+    commitProjectRailState(collapseProjectRailState(current));
+  }, [commitProjectRailState, markProjectAutoPullSeen]);
+
+  const handleDismissProjectRail = useCallback(() => {
+    const current = projectRailStateRef.current;
+    markProjectAutoPullSeen(current.activeSlug);
+    commitProjectRailState(dismissProjectRailState(current));
+  }, [commitProjectRailState, markProjectAutoPullSeen]);
+
+  const handleToggleProjectRailExpanded = useCallback(() => {
+    const current = projectRailStateRef.current;
+    if (current.expanded) {
+      markProjectAutoPullSeen(current.activeSlug);
+      commitProjectRailState(collapseProjectRailState(current));
+      return;
     }
-    projectRailSlugRef.current = null;
-    setProjectRailExpanded(false);
-    setProjectRailSlug(null);
-  }, [projectRailSlug, activeTurn?.turn_id, allChronologicalMessages]);
+    if (!current.activeSlug) return;
+    commitProjectRailState({
+      ...current,
+      lastSlug: current.activeSlug,
+      expanded: true,
+    });
+    setProjectRailRefresh((n) => n + 1);
+  }, [commitProjectRailState, markProjectAutoPullSeen]);
+
+  const recallProjectSlug = useMemo(
+    () =>
+      resolveRecallProjectSlug({
+        currentRailSlug: projectRailState.activeSlug,
+        lastRailSlug: projectRailState.lastSlug,
+        activeTurnProjectSlug: activeTurn?.resolved_project_slug,
+        messages: allChronologicalMessages,
+        projects,
+      }),
+    [
+      projectRailState.activeSlug,
+      projectRailState.lastSlug,
+      activeTurn?.resolved_project_slug,
+      allChronologicalMessages,
+      projects,
+    ],
+  );
+
+  const recallProjectTitle = useMemo(() => {
+    if (!recallProjectSlug) return null;
+    return projects.find((p) => p.slug === recallProjectSlug)?.name ?? recallProjectSlug;
+  }, [projects, recallProjectSlug]);
+
+  const isProjectRailOpen =
+    activeMode === "zeus" && projectRailSlug !== null && projectRailExpanded;
+
+  useEffect(() => {
+    if (recallProjectSlug !== null || activeMode !== "zeus") {
+      setProjectRailEmptyOpen(false);
+    }
+  }, [recallProjectSlug, activeMode]);
+
+  const handleToggleProjectRailFromTopbar = useCallback(() => {
+    setMoreMenuOpen(false);
+    setShortcutsOpen(false);
+    const result = toggleProjectRailFromTopbar(projectRailStateRef.current, {
+      activeTurnProjectSlug: activeTurn?.resolved_project_slug,
+      messages: allChronologicalMessages,
+      projects,
+    });
+    if (result.outcome === "no_project") {
+      setProjectRailEmptyOpen((prev) => !prev);
+      return;
+    }
+    setProjectRailEmptyOpen(false);
+    if (result.outcome === "collapsed") {
+      markProjectAutoPullSeen(result.targetSlug);
+      commitProjectRailState(result.state);
+      return;
+    }
+    commitProjectRailState(result.state);
+    setProjectRailRefresh((n) => n + 1);
+  }, [
+    activeTurn?.resolved_project_slug,
+    allChronologicalMessages,
+    commitProjectRailState,
+    markProjectAutoPullSeen,
+    projects,
+  ]);
 
   const isProjectContextBuried = useCallback(
     (slug: string, currentTurnMsgIds: Set<string> = new Set()): boolean => {
@@ -3664,10 +3753,13 @@ export function ZeusShell({
 
       {/* ── Main Surface Column ── */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Quiet 52px Topbar — L0 restraint: brand anchor, title, active decision signal, search + single overflow menu */}
+        {/* Seamless 52px Topbar — continuous canvas with subtle downward scroll fade, zero hard horizontal border */}
         <header
+          id="zeus-topbar"
+          data-testid="zeus-topbar"
+          data-seamless="true"
           className={cn(
-            "flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-background/90 pr-4 backdrop-blur-xs sm:pr-5",
+            "relative z-20 flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-3 bg-background pr-4 sm:pr-5",
             sidebarPinned ? "pl-5" : "pl-12",
           )}
         >
@@ -3959,7 +4051,92 @@ export function ZeusShell({
                 </div>
               </PopoverPopup>
             </Popover>
+
+            {activeMode === "zeus" &&
+              (recallProjectSlug !== null ? (
+                <button
+                  type="button"
+                  id="zeus-project-rail-topbar-toggle"
+                  data-testid="zeus-project-rail-topbar-toggle"
+                  aria-expanded={isProjectRailOpen}
+                  aria-pressed={isProjectRailOpen}
+                  aria-controls={isProjectRailOpen ? "zeus-project-context-rail" : undefined}
+                  aria-label={
+                    isProjectRailOpen
+                      ? t("收起项目侧边栏")
+                      : recallProjectTitle
+                        ? t("展开项目侧边栏 ({name})", { name: recallProjectTitle })
+                        : t("展开项目侧边栏")
+                  }
+                  title={
+                    isProjectRailOpen
+                      ? t("收起项目侧边栏")
+                      : recallProjectTitle
+                        ? t("展开项目侧边栏 ({name})", { name: recallProjectTitle })
+                        : t("展开项目侧边栏")
+                  }
+                  onClick={handleToggleProjectRailFromTopbar}
+                  className={cn(
+                    "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                    isProjectRailOpen && "bg-accent text-foreground",
+                  )}
+                >
+                  <PanelRight className="size-4" aria-hidden="true" />
+                </button>
+              ) : (
+                <Popover open={projectRailEmptyOpen} onOpenChange={setProjectRailEmptyOpen}>
+                  <PopoverTrigger
+                    id="zeus-project-rail-topbar-toggle"
+                    data-testid="zeus-project-rail-topbar-toggle"
+                    aria-expanded={projectRailEmptyOpen}
+                    aria-pressed={projectRailEmptyOpen}
+                    aria-label={t("展开项目侧边栏")}
+                    title={t("展开项目侧边栏")}
+                    className={cn(
+                      "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                      projectRailEmptyOpen && "bg-accent text-foreground",
+                    )}
+                  >
+                    <PanelRight className="size-4" aria-hidden="true" />
+                  </PopoverTrigger>
+                  <PopoverPopup
+                    align="end"
+                    sideOffset={8}
+                    data-testid="zeus-project-rail-empty-popover"
+                    className="w-[260px] border-border/80 p-3"
+                  >
+                    <div className="text-xs font-medium text-foreground">
+                      {t("项目侧边栏")}
+                    </div>
+                    <p className="mt-1.5 text-2xs leading-relaxed text-muted-foreground">
+                      {t(
+                        "当前工作台暂无关联项目。发送包含 @项目 的对话或在左侧绑定项目后，可在此一键展开同项目历史上下文。",
+                      )}
+                    </p>
+                    {!sidebarPinned && (
+                      <div className="mt-2.5 flex justify-end">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => {
+                            setProjectRailEmptyOpen(false);
+                            handleToggleSidebarPin();
+                          }}
+                        >
+                          {t("打开左侧项目列表")}
+                        </Button>
+                      </div>
+                    )}
+                  </PopoverPopup>
+                </Popover>
+              ))}
           </div>
+          <div
+            aria-hidden="true"
+            data-testid="zeus-topbar-fade"
+            className="pointer-events-none absolute inset-x-0 top-full h-5 bg-linear-to-b from-background via-background/75 to-transparent"
+          />
         </header>
 
         {/* ── Active Surface Body ── */}
@@ -5234,12 +5411,13 @@ export function ZeusShell({
             <ProjectContextRail
               projectSlug={projectRailSlug}
               expanded={projectRailExpanded}
-              onToggleExpanded={() => setProjectRailExpanded((prev) => !prev)}
+              onToggleExpanded={handleToggleProjectRailExpanded}
               routingSource={projectRailMeta?.source}
               routingReason={projectRailMeta?.reason}
               autoPulled={projectRailMeta?.autoPulled}
               refreshKey={projectRailRefresh}
-              onClose={handleCloseProjectRail}
+              onCollapse={handleCollapseProjectRail}
+              onClose={handleDismissProjectRail}
               onFocusMessage={handleFocusRailMessage}
               onOpenRuns={(slug) => onNavigate({ kind: "runs", projectSlug: slug })}
               onContinueProject={(slug) => insertProjectMention(slug)}

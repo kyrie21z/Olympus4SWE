@@ -841,6 +841,13 @@ export const EN: Record<string, string> = {
   "等待执行事件…": "Waiting for execution events…",
   "刚刚": "now",
   "{m}分前": "{m}m",
+  "展开项目侧边栏": "Open project sidebar",
+  "收起项目侧边栏": "Collapse project sidebar",
+  "展开项目侧边栏 ({name})": "Open project sidebar ({name})",
+  "项目侧边栏": "Project sidebar",
+  "当前工作台暂无关联项目。发送包含 @项目 的对话或在左侧绑定项目后，可在此一键展开同项目历史上下文。":
+    "No linked project context yet. Mention @project in chat or bind a project in the left sidebar to recall it here.",
+  "打开左侧项目列表": "Open project list",
 };
 
 export const ZH: Record<string, string> = {};

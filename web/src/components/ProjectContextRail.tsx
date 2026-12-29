@@ -88,6 +88,7 @@ export interface ProjectContextRailProps {
   routingReason?: string | null;
   autoPulled?: boolean;
   refreshKey?: number;
+  onCollapse?: () => void;
   onClose: () => void;
   onFocusMessage: (messageId: string, threadId?: string) => void;
   onOpenRuns: (projectSlug: string) => void;
@@ -154,6 +155,7 @@ export function ProjectContextRail({
   routingReason,
   autoPulled,
   refreshKey = 0,
+  onCollapse,
   onClose,
   onFocusMessage,
   onOpenRuns,
@@ -398,7 +400,7 @@ export function ProjectContextRail({
                 size="icon-xs"
                 title={t("收起右侧上下文")}
                 aria-label={t("收起右侧上下文")}
-                onClick={onClose}
+                onClick={onCollapse ?? onToggleExpanded}
               >
                 <X className="size-3.5 text-muted-foreground" />
               </Button>

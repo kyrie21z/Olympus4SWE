@@ -181,7 +181,7 @@ def test_all_modal_dialogs_centered_desktop_and_mobile(workbench, browser):
 
         # 2. Workflow library modal (#workflow-library-dialog)
         page.set_viewport_size({"width": 1280, "height": 800})
-        page.get_by_role("button", name="返回 Oracle Board").click()
+        page.get_by_role("button", name="返回 Olympus 工作台").click()
         page.get_by_role("button", name="工作流库", exact=True).click()
         wf_dialog = page.locator("#workflow-library-dialog")
         playwright.expect(wf_dialog).to_be_visible()
@@ -212,7 +212,7 @@ def test_builtin_workflow_previews_follow_declared_routes(workbench, browser):
     page = browser.new_page()
     expect = playwright.expect
     page.goto(f"{url}/?run={run_id}&lang=zh#topology")
-    page.get_by_role("button", name="返回 Oracle Board").click()
+    page.get_by_role("button", name="返回 Olympus 工作台").click()
     page.get_by_role("button", name="工作流库", exact=True).click()
     dialog = page.get_by_role("dialog", name="工作流库", exact=True)
     picker = dialog.get_by_role("combobox", name="预览工作流")
@@ -246,7 +246,7 @@ def test_compare_catalog_workflows_on_mobile(workbench, browser):
     page = browser.new_page(viewport={"width": 375, "height": 852})
     expect = playwright.expect
     page.goto(f"{url}/?run={run_id}&lang=zh#topology")
-    page.get_by_role("button", name="返回 Oracle Board").click()
+    page.get_by_role("button", name="返回 Olympus 工作台").click()
     page.get_by_role("button", name="工作流库", exact=True).click()
     dialog = page.locator("#workflow-library-dialog")
     dialog.get_by_label("预览工作流").select_option("full_sdlc_tdd")
@@ -787,7 +787,7 @@ def test_event_browser_discards_a_pending_read_when_switching_runs(workbench, br
         page.goto(f"{url}/?run={run_id}&lang=en#events")
     panel = page.get_by_role("region", name="Run events")
     panel.get_by_role("searchbox").fill("#9")
-    page.get_by_role("button", name="Back to Oracle Board").click()
+    page.get_by_role("button", name="Back to Olympus Workbench").click()
     page.locator(f".oracle-card[data-run-id='{other}'] .oracle-card-trigger").click()
     page.get_by_role("link", name="Event browser").click()
     expect = playwright.expect
@@ -960,7 +960,7 @@ def test_waterfall_model_usage_hides_prior_run_and_handles_empty_ledger(workbenc
     page.route(f"{url}/api/runs/{run_id}/events?after_seq=0", hold, times=1)
     with page.expect_request(f"{url}/api/runs/{run_id}/events?after_seq=0"):
         panel.locator("summary").click()
-    page.get_by_role("button", name="Back to Oracle Board").click()
+    page.get_by_role("button", name="Back to Olympus Workbench").click()
     page.locator(f".oracle-card[data-run-id='{empty_id}'] .oracle-card-trigger").click()
     page.get_by_role("link", name="Execution waterfall").click()
     expect(panel.get_by_text("No input recorded", exact=True)).to_be_visible()
@@ -2204,7 +2204,7 @@ def test_board_compares_only_selected_runs_and_opens_recorded_evidence(workbench
     expect(page.get_by_role("searchbox", name="Search run events")).to_have_value(f"#{latest}")
     assert f"event={latest}#events" in page.url
 
-    page.get_by_role("button", name="Back to Oracle Board").click()
+    page.get_by_role("button", name="Back to Olympus Workbench").click()
     assert "event=" not in page.url
     board.get_by_role("button", name="Compare runs", exact=True).click()
     delivery = "run-delivery-acceptance"

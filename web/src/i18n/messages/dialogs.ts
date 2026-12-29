@@ -75,8 +75,8 @@ export const EN: Record<string, string> = {
 
   // ── workspace dialog ───────────────────────────────────────────────────
   "关闭工作区管理": "Close the workspace manager",
-  "注册本地仓库作为项目工作区以筛选 Oracle Board。移除注册仅清理索引条目，绝不会删除磁盘文件或历史编排记录。":
-    "Register local repositories as project workspaces to filter the Oracle Board. Unregistering only drops the index entry — it never deletes files on disk or past orchestration records.",
+  "注册本地仓库作为项目工作区以筛选 Olympus 工作台。移除注册仅清理索引条目，绝不会删除磁盘文件或历史编排记录。":
+    "Register local repositories as project workspaces to filter the Olympus workbench. Unregistering only drops the index entry — it never deletes files on disk or past orchestration records.",
   "已注册工作区": "Registered workspaces",
   "尚未注册工作区": "No workspaces registered yet",
   "请填写或选择本地仓库目录路径": "Enter or pick the local repository path",

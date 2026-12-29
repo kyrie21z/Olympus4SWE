@@ -31,7 +31,7 @@ export const EN: Record<string, string> = {
     "— means data is unavailable. Delivery is measured as criteria passed out of all criteria.",
   "全部": "All",
   "待你裁决": "Awaiting Your Ruling",
-  "运行中": "In Flight",
+  "运行中 · 进行中": "In Flight · Active",
   "已交付并验收": "Delivered & Verified",
   "没有待你裁决的运行。": "No runs awaiting your ruling.",
   "当前没有运行中的任务。": "No runs currently in flight.",
@@ -65,7 +65,7 @@ export const EN: Record<string, string> = {
 export const ZH: Record<string, string> = {
   "All": "全部",
   "Awaiting Your Ruling": "待你裁决",
-  "In Flight": "运行中",
+  "In Flight · Active": "运行中 · 进行中",
   "Delivered & Verified": "已交付并验收",
   "No runs awaiting your ruling.": "没有待你裁决的运行。",
   "No runs currently in flight.": "当前没有运行中的任务。",

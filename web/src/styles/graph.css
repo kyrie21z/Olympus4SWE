@@ -196,23 +196,24 @@
 
 .ag-card-pill {
   flex: none;
-  padding-inline: 6px;
-  border: 1px solid var(--rule-hard);
-  border-radius: var(--shape-pill);
-  color: var(--text-secondary);
+  padding-inline: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
   font-size: var(--text-xs);
   line-height: 16px;
 }
 
 .ag-card-pill[data-tone="warn"] {
-  border-color: var(--warn);
-  background: var(--warn-soft);
+  border-color: transparent;
+  background: transparent;
   color: var(--warn);
 }
 
 .ag-card-pill[data-tone="live"] {
-  border-color: var(--live);
-  background: var(--live-soft);
+  border-color: transparent;
+  background: transparent;
   color: var(--live);
 }
 
@@ -220,9 +221,9 @@
   justify-self: start;
   max-inline-size: 100%;
   overflow: hidden;
-  padding-inline: var(--space-2);
-  border-radius: var(--shape-pill);
-  background: var(--surface-sunk);
+  padding-inline: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-secondary);
   font-size: var(--text-xs);
   line-height: 18px;
@@ -236,7 +237,7 @@
 }
 
 .ag-card[data-tone="ok"] .ag-card-status {
-  background: var(--surface-raised);
+  background: transparent;
   color: var(--ok);
 }
 
@@ -246,7 +247,7 @@
 }
 
 .ag-card[data-tone="live"] .ag-card-status {
-  background: var(--surface-raised);
+  background: transparent;
   color: var(--live);
 }
 
@@ -256,7 +257,7 @@
 }
 
 .ag-card[data-tone="bad"] .ag-card-status {
-  background: var(--surface-raised);
+  background: transparent;
   color: var(--bad);
 }
 
@@ -266,7 +267,7 @@
 }
 
 .ag-card[data-tone="warn"] .ag-card-status {
-  background: var(--surface-raised);
+  background: transparent;
   color: var(--warn);
 }
 

@@ -22,7 +22,6 @@ import type {
 } from "../api/types";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { StatusDot } from "./ui/status-dot";
 
@@ -301,9 +300,9 @@ export function ModelSlotPicker({
                   </span>
                 )}
                 {isWorkerOnlyBlocked && (
-                  <UiBadge size="sm" variant="muted">
+                  <span className="text-2xs text-muted-foreground">
                     {t("仅 Worker")}
-                  </UiBadge>
+                  </span>
                 )}
                 {!isAvailable && (
                   <span className="text-3xs text-muted-foreground">{t("未安装")}</span>
@@ -324,22 +323,22 @@ export function ModelSlotPicker({
                 disabled={disabled}
                 data-slot-provider={`${slotKey}:api:${entry.id}`}
                 className={cn(
-                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-60",
+                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                   active
-                    ? "border-primary bg-primary/[0.08] text-foreground ring-1 ring-primary/40"
+                    ? "border-foreground/45 bg-secondary/50 text-foreground"
                     : configured
-                      ? "border-border bg-background text-foreground hover:border-input hover:bg-accent/60"
-                      : "border-border/60 bg-background/45 text-muted-foreground opacity-65 hover:opacity-100",
+                      ? "border-border/70 bg-transparent text-foreground hover:border-border hover:bg-secondary/35"
+                      : "border-border/60 bg-transparent text-muted-foreground opacity-65 hover:opacity-100",
                 )}
                 onClick={() => selectProviderEntry(entry)}
               >
                 <StatusDot tone={configured ? "ok" : "muted"} className="size-1.5" />
                 <Cpu className="size-3 opacity-70" />
                 <span className="font-mono">{entry.label || entry.id}</span>
-                <UiBadge size="sm" variant={configured ? "success" : "muted"}>
+                <span className="text-2xs text-muted-foreground">
                   {configured ? t("API") : t("未配置")}
-                </UiBadge>
-                {active && <Check className="size-3 text-primary" />}
+                </span>
+                {active && <Check className="size-3 text-foreground" />}
               </button>
             );
           })}

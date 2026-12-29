@@ -1,10 +1,10 @@
 .wf-board {
   container-type: inline-size;
   min-inline-size: 0;
-  padding: var(--space-3);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-lg);
-  background: var(--surface-paper);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .wf-board[data-empty="true"] {
@@ -126,9 +126,9 @@
 }
 
 .wf-stage-god {
-  padding: 1px var(--space-2);
-  border-radius: var(--shape-pill);
-  background: var(--surface-sunk);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-muted);
   font-family: var(--face-mono);
   font-size: var(--text-xs);
@@ -139,10 +139,10 @@
 
 .wf-stage-status {
   flex: none;
-  padding: 1px var(--space-2);
-  border: 1px solid var(--rule-hard);
-  border-radius: var(--shape-pill);
-  background: var(--surface-raised);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-muted);
   font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
@@ -150,26 +150,18 @@
 }
 
 .wf-stage-status[data-tone="ok"] {
-  border-color: var(--ok);
-  background: var(--ok-soft);
   color: var(--ok);
 }
 
 .wf-stage-status[data-tone="live"] {
-  border-color: var(--live);
-  background: var(--surface-raised);
   color: var(--live);
 }
 
 .wf-stage-status[data-tone="warn"] {
-  border-color: var(--warn);
-  background: var(--surface-raised);
   color: var(--warn);
 }
 
 .wf-stage-status[data-tone="bad"] {
-  border-color: var(--bad);
-  background: var(--surface-raised);
   color: var(--bad);
 }
 
@@ -345,20 +337,20 @@
 
 .wf-step-kind {
   flex: none;
-  padding-inline: 6px;
-  border: 1px solid var(--rule-hard);
-  border-radius: var(--shape-pill);
-  background: var(--surface-raised);
-  color: var(--text-secondary);
+  padding-inline: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
   font-family: var(--face-mono);
   font-size: var(--text-xs);
   line-height: 16px;
 }
 
 .wf-step-kind[data-kind="gate"] {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-fg);
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
   font-family: var(--face-sans);
 }
 

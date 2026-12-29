@@ -25,22 +25,26 @@ import { ReplayDialog } from "./TaskReplay";
 import { DeliveryOutputBanner, TopologyView } from "./TopologyView";
 import { DesignView, MatrixView, WaterfallView } from "./Views";
 import type { NyxOpenRequest } from "./ZeusShell";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Separator } from "./ui/separator";
+import { StatusDot } from "./ui/status-dot";
 
 const DOCK_MIN = 320;
 const DOCK_MAX = 720;
 const DOCK_STEP = 24;
 
-function statusBadgeVariant(
-  variant: string,
-): "success" | "warning" | "error" | "info" | "muted" {
-  if (variant === "ok") return "success";
-  if (variant === "warn") return "warning";
-  if (variant === "bad") return "error";
-  if (variant === "live" || variant === "accent") return "info";
+function statusDotTone(variant: string): "ok" | "warn" | "bad" | "live" | "muted" {
+  if (variant === "ok") return "ok";
+  if (variant === "warn") return "warn";
+  if (variant === "bad") return "bad";
+  if (variant === "live" || variant === "accent") return "live";
   return "muted";
+}
+
+function statusTextClass(variant: string): string {
+  if (variant === "bad") return "text-error-foreground";
+  if (variant === "warn") return "text-warning-foreground";
+  return "text-muted-foreground";
 }
 
 function DockResizer({ cockpit }: { cockpit: RefObject<HTMLDivElement | null> }) {
@@ -154,21 +158,21 @@ export function AriadneRunDetail({
       className="ariadne-detail-shell flex min-h-dvh flex-col bg-background text-foreground min-[1025px]:h-dvh min-[1025px]:overflow-hidden"
       id="ariadne-run-detail"
     >
-      <header className="ariadne-topbar flex min-h-[var(--workspace-topbar-height)] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-background/95 px-3 py-1.5 backdrop-blur-xs sm:px-4 min-[1025px]:h-[var(--workspace-topbar-height)] min-[1025px]:flex-nowrap min-[1025px]:py-0">
+      <header className="ariadne-topbar flex min-h-[var(--workspace-topbar-height)] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-background px-3 py-1.5 sm:px-4 min-[1025px]:h-[var(--workspace-topbar-height)] min-[1025px]:flex-nowrap min-[1025px]:py-0">
         <div className="flex min-w-0 items-center gap-2">
           <Button
             type="button"
             id="btn-back-zeus"
             variant="ghost"
             size="compact"
-            className="gap-1.5 text-foreground"
+            className="gap-1.5 text-muted-foreground hover:text-foreground"
             onClick={() => onNavigate({ kind: "zeus" })}
           >
             <ArrowLeft className="size-3.5" />
             <span>{t("← 返回 Zeus").replace(/^←\s*/, "")}</span>
           </Button>
 
-          <Separator orientation="vertical" className="mx-0.5" />
+          <Separator orientation="vertical" className="mx-0.5 opacity-60" />
 
           <div className="flex min-w-0 items-center gap-2">
             {workspaceLabel && (
@@ -176,22 +180,26 @@ export function AriadneRunDetail({
                 <span className="hidden truncate text-xs text-muted-foreground sm:inline">
                   {workspaceLabel}
                 </span>
-                <span className="hidden text-xs text-muted-foreground/60 sm:inline" aria-hidden="true">
+                <span className="hidden text-xs text-muted-foreground/50 sm:inline" aria-hidden="true">
                   /
                 </span>
               </>
             )}
-            <span className="truncate text-sm font-semibold tracking-tight text-foreground">
+            <span className="truncate text-sm font-medium tracking-tight text-foreground">
               {projection?.title || runId}
             </span>
             {runMeta && (
-              <UiBadge
-                size="sm"
-                variant={statusBadgeVariant(runMeta.variant)}
+              <span
+                className={`inline-flex shrink-0 items-center gap-1.5 text-xs font-medium tabular-nums ${statusTextClass(runMeta.variant)}`}
                 data-variant={runMeta.variant}
               >
-                {runMeta.label}
-              </UiBadge>
+                <StatusDot
+                  tone={statusDotTone(runMeta.variant)}
+                  pulse={runMeta.variant === "live"}
+                  className="size-1.5"
+                />
+                <span>{runMeta.label}</span>
+              </span>
             )}
           </div>
         </div>

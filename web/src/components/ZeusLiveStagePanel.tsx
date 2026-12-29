@@ -8,7 +8,9 @@ import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
 import {
+  deriveLiveStageHeaderModel,
   deriveLiveStageProjectLiveness,
+  deriveLiveStageProjectRowSummary,
   deriveLiveStageTriggerSummary,
   resolveProjectEntryTargetRunId,
   type LiveStageProjectEntry,
@@ -161,33 +163,43 @@ export function ZeusLiveStagePanel({
     }
   };
 
-  const headerTitle =
-    effectiveTab === "theater"
-      ? t("Olympus Council · 议事席")
-      : topologyProjection?.run_id || t("执行脉冲");
-
-  const headerTooltip =
-    effectiveTab === "theater"
-      ? t("Olympus Council · 议事席")
-      : topologyProjection
-        ? `${topologyProjection.run_id}${topologyProjection.title ? ` · ${topologyProjection.title}` : ""}`
-        : t("执行脉冲");
+  const headerModel = deriveLiveStageHeaderModel({
+    activeProjectEntry,
+    selection,
+    effectiveTab,
+    nowMs,
+  });
 
   const renderStageInner = (mode: "floating" | "drawer") => (
     <>
       <header className="zeus-live-stage-header">
         <div className="zeus-live-stage-title-group">
           <StatusDot
-            tone={selection.isLiveActivity ? "live" : "ok"}
-            pulse={selection.isLiveActivity}
+            tone={headerModel.dotTone}
+            pulse={headerModel.dotPulse}
+            className="zeus-live-stage-dot"
           />
-          <h2
-            className="zeus-live-stage-title"
-            data-variant={effectiveTab === "topology" ? "mono" : "editorial"}
-            title={headerTooltip}
-          >
-            {headerTitle}
-          </h2>
+          <div className="zeus-live-stage-title-stack">
+            <h2
+              className="zeus-live-stage-title"
+              data-testid="live-stage-header-title"
+              title={headerModel.tooltip}
+            >
+              {activeProjectEntry ? headerModel.title : t(headerModel.title)}
+            </h2>
+            {headerModel.subtitle && (
+              <span
+                className="zeus-live-stage-subtitle"
+                data-testid="live-stage-header-subtitle"
+                data-variant={headerModel.subtitleVariant}
+                title={headerModel.tooltip}
+              >
+                {headerModel.subtitleVariant === "mono"
+                  ? headerModel.subtitle
+                  : t(headerModel.subtitle)}
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="zeus-live-stage-header-actions">
@@ -195,6 +207,7 @@ export function ZeusLiveStagePanel({
             <button
               type="button"
               data-testid="live-stage-open-l2-header"
+              data-target-run-id={activeRunId}
               className="zeus-live-stage-l2-btn"
               onClick={() => openRunDetail(activeRunId, "topology")}
               title={t("进入完整 L2 详情视图")}
@@ -219,6 +232,78 @@ export function ZeusLiveStagePanel({
           </button>
         </div>
       </header>
+
+      {showProjectSwitcher && (
+        <section
+          className="zeus-live-stage-projects-section"
+          aria-label={t("切换活跃项目舞台")}
+        >
+          <div className="zeus-live-stage-projects-heading">
+            <span>{t("并发项目")}</span>
+            <span className="zeus-live-stage-projects-count">
+              {projectEntries.length}
+            </span>
+          </div>
+          <div
+            className="zeus-live-stage-projects"
+            role="tablist"
+            aria-label={t("切换活跃项目舞台")}
+            data-testid="live-stage-project-switcher"
+            data-project-count={projectEntries.length}
+          >
+            {projectEntries.map((entry) => {
+              const isSelected = entry.projectKey === activeProjectEntry?.projectKey;
+              const rowSummary = deriveLiveStageProjectRowSummary(entry, nowMs);
+              const progressPct = Math.round(rowSummary.progressRatio * 100);
+              const slugOrKey = entry.projectSlug ?? entry.projectKey;
+              const rowTooltip = `${entry.label} · ${t(rowSummary.stageLabel)} · ${t(rowSummary.statusText)} (${progressPct}%)`;
+              return (
+                <button
+                  key={entry.projectKey}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  data-active={isSelected ? "true" : "false"}
+                  data-liveness={rowSummary.state}
+                  data-progress-pct={progressPct}
+                  data-project-key={entry.projectKey}
+                  data-project-slug={entry.projectSlug ?? ""}
+                  data-testid={`live-stage-project-${slugOrKey}`}
+                  className="zeus-live-stage-project-row"
+                  title={rowTooltip}
+                  onClick={() => onSelectProjectKey?.(entry.projectKey)}
+                >
+                  <StatusDot
+                    tone={rowSummary.dotTone}
+                    pulse={rowSummary.pulse}
+                    className="zeus-live-stage-dot"
+                  />
+                  <span className="zeus-live-stage-project-name">{entry.label}</span>
+                  <span className="zeus-live-stage-project-meta">
+                    <span
+                      className="zeus-live-stage-project-track"
+                      data-tone={rowSummary.statusTone}
+                      aria-hidden="true"
+                    >
+                      <span
+                        className="zeus-live-stage-project-fill"
+                        data-tone={rowSummary.statusTone}
+                        style={{ width: `${progressPct}%` }}
+                      />
+                    </span>
+                    <span
+                      className="zeus-live-stage-project-status"
+                      data-tone={rowSummary.statusTone}
+                    >
+                      {t(rowSummary.statusText)}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {selection.hasBoth && (
         <div className="zeus-live-stage-subbar">
@@ -250,45 +335,6 @@ export function ZeusLiveStagePanel({
               {t("执行进度")}
             </button>
           </div>
-        </div>
-      )}
-
-      {showProjectSwitcher && (
-        <div
-          className="zeus-live-stage-projects"
-          role="tablist"
-          aria-label={t("切换活跃项目舞台")}
-          data-testid="live-stage-project-switcher"
-          data-project-count={projectEntries.length}
-        >
-          {projectEntries.map((entry) => {
-            const isSelected = entry.projectKey === activeProjectEntry?.projectKey;
-            const entryLiveness = deriveLiveStageProjectLiveness(entry, nowMs);
-            return (
-              <button
-                key={entry.projectKey}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                data-active={isSelected ? "true" : "false"}
-                data-liveness={entryLiveness.state}
-                data-project-key={entry.projectKey}
-                data-project-slug={entry.projectSlug ?? ""}
-                data-testid={`live-stage-project-${entry.projectSlug ?? entry.projectKey}`}
-                className="zeus-live-stage-project-pill"
-                onClick={() => onSelectProjectKey?.(entry.projectKey)}
-              >
-                <StatusDot tone={entryLiveness.dotTone} pulse={entryLiveness.pulse} />
-                <span className="zeus-live-stage-project-name">{entry.label}</span>
-                <span className="zeus-live-stage-project-sep" aria-hidden="true">
-                  ·
-                </span>
-                <span className="zeus-live-stage-project-status">
-                  {t(entry.statusLabel)}
-                </span>
-              </button>
-            );
-          })}
         </div>
       )}
 
@@ -364,7 +410,11 @@ export function ZeusLiveStagePanel({
                         project: entry.label,
                       })}
                     >
-                      <StatusDot tone={liveness.dotTone} pulse={liveness.pulse} />
+                      <StatusDot
+                        tone={liveness.state === "idle" ? "muted" : liveness.dotTone}
+                        pulse={liveness.pulse}
+                        className="zeus-live-stage-dot"
+                      />
                       <span className="zeus-live-stage-capsule-label">
                         <span className="zeus-live-stage-capsule-project">
                           {entry.label}
@@ -448,8 +498,9 @@ export function ZeusLiveStagePanel({
                 title={expanded ? t("收起实时舞台悬浮窗") : t("展开实时舞台悬浮窗")}
               >
                 <StatusDot
-                  tone={triggerSummary.isLiveActivity ? "live" : "ok"}
+                  tone={triggerSummary.isLiveActivity ? "live" : "muted"}
                   pulse={triggerSummary.isLiveActivity}
+                  className="zeus-live-stage-dot"
                 />
                 <span className="zeus-live-stage-capsule-label">
                   <span className="zeus-live-stage-capsule-primary">

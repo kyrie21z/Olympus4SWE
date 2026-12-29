@@ -169,6 +169,20 @@ export function ZeusLiveStagePanel({
     effectiveTab,
     nowMs,
   });
+  const headerDisplayTitle = activeProjectEntry
+    ? headerModel.title
+    : t(headerModel.title);
+  const headerDisplaySubtitle =
+    headerModel.subtitleVariant === "mono"
+      ? headerModel.subtitle
+      : headerModel.subtitle
+        ? t(headerModel.subtitle)
+        : "";
+  const headerDisplayTooltip = activeProjectEntry
+    ? headerModel.tooltip
+    : headerDisplaySubtitle
+      ? `${headerDisplayTitle} · ${headerDisplaySubtitle}`
+      : headerDisplayTitle;
 
   const renderStageInner = (mode: "floating" | "drawer") => (
     <>
@@ -183,20 +197,18 @@ export function ZeusLiveStagePanel({
             <h2
               className="zeus-live-stage-title"
               data-testid="live-stage-header-title"
-              title={headerModel.tooltip}
+              title={headerDisplayTooltip}
             >
-              {activeProjectEntry ? headerModel.title : t(headerModel.title)}
+              {headerDisplayTitle}
             </h2>
-            {headerModel.subtitle && (
+            {headerDisplaySubtitle && (
               <span
                 className="zeus-live-stage-subtitle"
                 data-testid="live-stage-header-subtitle"
                 data-variant={headerModel.subtitleVariant}
-                title={headerModel.tooltip}
+                title={headerDisplayTooltip}
               >
-                {headerModel.subtitleVariant === "mono"
-                  ? headerModel.subtitle
-                  : t(headerModel.subtitle)}
+                {headerDisplaySubtitle}
               </span>
             )}
           </div>
@@ -247,6 +259,7 @@ export function ZeusLiveStagePanel({
           <div
             className="zeus-live-stage-projects"
             role="tablist"
+            aria-orientation="vertical"
             aria-label={t("切换活跃项目舞台")}
             data-testid="live-stage-project-switcher"
             data-project-count={projectEntries.length}

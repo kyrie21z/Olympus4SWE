@@ -67,6 +67,7 @@ export interface LiveStageProjectEntry {
   latestUpdatedAtMs: number;
   hasAwaitingUser?: boolean;
   hasFailedDelegation?: boolean;
+  hasCompletedDelegation?: boolean;
 }
 
 export interface LiveStageTriggerSummary {
@@ -944,6 +945,9 @@ export function buildLiveStageProjectEntries(args: {
     const hasFailedDelegation =
       bucket.latestDelegationStatus !== null &&
       FAILED_RUN_STATUSES.has(bucket.latestDelegationStatus);
+    const hasCompletedDelegation =
+      bucket.latestDelegationStatus !== null &&
+      COMPLETED_RUN_STATUSES.has(bucket.latestDelegationStatus);
 
     entries.push({
       projectKey: bucket.projectKey,
@@ -955,6 +959,7 @@ export function buildLiveStageProjectEntries(args: {
       latestUpdatedAtMs,
       hasAwaitingUser: bucket.hasAwaitingUser,
       hasFailedDelegation,
+      hasCompletedDelegation,
     });
   }
 
@@ -1089,6 +1094,15 @@ function hasProjectionFailure(proj: RunProjection | null): boolean {
   return Boolean(summary);
 }
 
+function hasActivePauseBlocked(proj: RunProjection | null): boolean {
+  const summary = proj?.failure_summary as
+    | { active_pause_blocked?: boolean }
+    | string
+    | null
+    | undefined;
+  return Boolean(summary && typeof summary === "object" && summary.active_pause_blocked);
+}
+
 /**
  * Compute calm macro-stage + 3-state external liveness signal for collapsed left-margin rows:
  * - awaiting (pending user ruling / pause) -> amber dot + "待拍板"
@@ -1100,7 +1114,12 @@ function hasProjectionFailure(proj: RunProjection | null): boolean {
 export function deriveLiveStageProjectLiveness(
   entry: Pick<
     LiveStageProjectEntry,
-    "selection" | "statusLabel" | "latestUpdatedAtMs" | "hasAwaitingUser" | "hasFailedDelegation"
+    | "selection"
+    | "statusLabel"
+    | "latestUpdatedAtMs"
+    | "hasAwaitingUser"
+    | "hasFailedDelegation"
+    | "hasCompletedDelegation"
   >,
   nowMs: number = Date.now(),
   stallThresholdMs: number = LIVE_STAGE_STALL_THRESHOLD_MS,
@@ -1132,11 +1151,20 @@ export function deriveLiveStageProjectLiveness(
     };
   }
 
+  const isCompletedHealthy =
+    !selection.isLiveActivity &&
+    !Boolean(entry.hasFailedDelegation) &&
+    !Boolean(entry.hasAwaitingUser) &&
+    !Boolean(primaryProj?.workflow?.failed_node) &&
+    !hasActivePauseBlocked(primaryProj) &&
+    (COMPLETED_RUN_STATUSES.has(rawStatus) || isProjectEntryCompleted(entry));
+
   if (
     FAILED_RUN_STATUSES.has(rawStatus) ||
     primaryProj?.deliberation_theater?.phase === "failed" ||
     (!selection.isLiveActivity &&
-      (hasProjectionFailure(primaryProj) || Boolean(entry.hasFailedDelegation)))
+      (Boolean(entry.hasFailedDelegation) ||
+        (!isCompletedHealthy && hasProjectionFailure(primaryProj))))
   ) {
     return {
       state: "failed",
@@ -1261,7 +1289,22 @@ function summarizeGraphStageBuckets(graph: DynamicExecutionGraph): {
   return { doneStages, activeStages, warnOrBadStages };
 }
 
-function isProjectEntryCompleted(entry: Pick<LiveStageProjectEntry, "selection">): boolean {
+function isProjectEntryCompleted(
+  entry: Pick<
+    LiveStageProjectEntry,
+    "selection" | "hasAwaitingUser" | "hasFailedDelegation" | "hasCompletedDelegation"
+  >,
+): boolean {
+  if (
+    entry.selection.isLiveActivity ||
+    Boolean(entry.hasFailedDelegation) ||
+    Boolean(entry.hasAwaitingUser)
+  ) {
+    return false;
+  }
+  if (Boolean(entry.hasCompletedDelegation)) {
+    return true;
+  }
   const primaryProj =
     entry.selection.recommendedTab === "theater"
       ? (entry.selection.theaterProjection ?? entry.selection.topologyProjection)
@@ -1270,7 +1313,7 @@ function isProjectEntryCompleted(entry: Pick<LiveStageProjectEntry, "selection">
   if (COMPLETED_RUN_STATUSES.has(rawStatus)) return true;
   if (primaryProj?.deliberation_theater?.phase === "completed") return true;
   const graph = entry.selection.topologyProjection?.dynamic_execution_graph;
-  if (graph && !entry.selection.isLiveActivity) {
+  if (graph) {
     const { doneStages } = summarizeGraphStageBuckets(graph);
     if (doneStages >= 4) return true;
   }

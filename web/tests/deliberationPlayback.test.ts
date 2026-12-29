@@ -1066,3 +1066,112 @@ test("deriveLiveStageProjectRowSummary computes monochrome tones, 4-stage progre
   assert.equal(stallRow.statusText, "停滞 3m");
   assert.equal(stallRow.targetRunId, "orch-stall-4");
 });
+
+test("recovered completed runs with historical failure_count > 0 and idle shared orch-* completed delegations resolve as 已完成 (not 已中断 or 可回放)", () => {
+  const nowMs = Date.parse("2026-12-28T12:00:00Z");
+
+  // 1. Completed run that experienced a TDD red-test or Round-1 Argus fail before Round-2 PASS
+  const recoveredCompletedProj: RunProjection = {
+    run_id: "orch-recovered-1",
+    status: "completed",
+    updated_at: "2026-12-28T11:55:00Z",
+    failure_summary: {
+      failure_count: 2,
+      human_intervention_count: 0,
+      active_pause_blocked: false,
+    },
+    workflow: {
+      autonomy: "gated",
+      family: "sdlc",
+      finished: true,
+      failed_node: null,
+    },
+    dynamic_execution_graph: {
+      run_id: "orch-recovered-1",
+      nodes: [
+        { id: "z1", kind: "zeus", label: "Zeus", status: "completed", lane_index: 0, step_count: 1, changed_files_count: 0 },
+        { id: "h1", kind: "hermes", label: "Hermes", status: "completed", lane_index: 1, step_count: 2, changed_files_count: 0 },
+        { id: "w1", kind: "worker", label: "Worker 1", status: "completed", lane_index: 2, step_count: 5, changed_files_count: 3 },
+        { id: "a1", kind: "argus", label: "Argus", status: "passed", verdict: "pass", lane_index: 3, step_count: 2, changed_files_count: 0 },
+      ],
+      edges: [],
+      actions: [],
+    },
+  } as unknown as RunProjection;
+
+  // 2. Shared hermes_orchestrator orch-* container stays status="running" with hermes node "running" after delegation completes
+  const idleSharedOrchProj: RunProjection = {
+    run_id: "orch-shared-idle",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    updated_at: "2026-12-28T11:50:00Z",
+    failure_summary: {
+      failure_count: 1,
+      human_intervention_count: 0,
+      active_pause_blocked: false,
+    },
+    hermes_workers: [
+      {
+        worker_id: "w-done",
+        status: "completed",
+        last_activity_at: "2026-12-28T11:50:00Z",
+      },
+    ],
+    dynamic_execution_graph: {
+      run_id: "orch-shared-idle",
+      nodes: [
+        { id: "z2", kind: "zeus", label: "Zeus", status: "completed", lane_index: 0, step_count: 1, changed_files_count: 0 },
+        { id: "h2", kind: "hermes", label: "Hermes", status: "running", lane_index: 1, step_count: 1, changed_files_count: 0 },
+        { id: "w2", kind: "worker", label: "Worker 2", status: "completed", lane_index: 2, step_count: 3, changed_files_count: 2 },
+      ],
+      edges: [],
+      actions: [],
+    },
+  } as unknown as RunProjection;
+
+  const entries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-rec",
+            project_id: "proj-rec",
+            project_slug: "recovered-app",
+            status: "completed",
+            dispatched_run_ids: ["orch-recovered-1"],
+          },
+          {
+            delegation_id: "del-shared",
+            project_id: "proj-shared",
+            project_slug: "shared-orch-app",
+            status: "completed",
+            dispatched_run_ids: ["orch-shared-idle"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: {
+      "orch-recovered-1": recoveredCompletedProj,
+      "orch-shared-idle": idleSharedOrchProj,
+    },
+  });
+
+  const bySlug = new Map(entries.map((e) => [e.projectSlug, e]));
+
+  const recRow = deriveLiveStageProjectRowSummary(bySlug.get("recovered-app")!, nowMs);
+  assert.equal(recRow.state, "idle");
+  assert.equal(recRow.dotTone, "muted");
+  assert.equal(recRow.statusTone, "neutral");
+  assert.equal(recRow.statusText, "已完成");
+  assert.equal(recRow.progressRatio, 1);
+
+  const sharedRow = deriveLiveStageProjectRowSummary(bySlug.get("shared-orch-app")!, nowMs);
+  assert.equal(sharedRow.state, "idle");
+  assert.equal(sharedRow.dotTone, "muted");
+  assert.equal(sharedRow.statusTone, "neutral");
+  assert.equal(sharedRow.statusText, "已完成");
+  assert.equal(sharedRow.progressRatio, 1);
+  assert.equal(sharedRow.completedStages, 4);
+});

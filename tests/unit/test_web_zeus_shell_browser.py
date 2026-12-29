@@ -4260,4 +4260,3 @@ def test_seamless_l0_topbar_and_right_rail_close_recall_flow(
         page.close()
     finally:
         _stop_server(ctx)
-

@@ -242,6 +242,16 @@ test("deriveVerticalPulseModel falls back to node summaries without actions and 
         started_at: "2026-12-28T19:59:45Z",
       }),
       makeNode({
+        node_id: "zeus-empty",
+        kind: "zeus",
+        god: "Zeus",
+        role: "   ",
+        title: "   ",
+        summary: "   ",
+        status: "completed",
+        finished_at: "2026-12-28T19:59:55Z",
+      }),
+      makeNode({
         node_id: "argus-2",
         kind: "argus",
         god: "Argus",

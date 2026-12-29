@@ -297,11 +297,7 @@ export function ZeusLiveStagePanel({
         data-mode={effectiveTab === "topology" ? "pulse" : "theater"}
       >
         {effectiveTab === "theater" && theater && theaterRunId ? (
-          <DeliberationTheater
-            key={theaterRunId}
-            theater={theater}
-            onOpenRunDetail={() => openRunDetail(theaterRunId, "topology")}
-          />
+          <DeliberationTheater key={theaterRunId} theater={theater} />
         ) : effectiveTab === "topology" && topologyGraph && topologyProjection ? (
           <div className="live-stage-topology-host" data-testid="live-stage-topology-view">
             <VerticalPulseRail

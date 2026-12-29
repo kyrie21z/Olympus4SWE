@@ -479,15 +479,16 @@ function deriveRecentActions(
       const tsB = Date.parse(b.finished_at ?? b.started_at ?? "") || 0;
       return tsB - tsA;
     })
-    .slice(0, MAX_RECENT_ACTIONS)
     .map((node, index) => ({
       id: `node:${node.node_id}:${index}`,
       eventSeq: 0,
       actor: shortActorLabel(node),
-      summary: (node.summary || node.title || node.role).trim(),
+      summary: (node.summary || node.title || node.role || "").trim(),
       tone: nodeToTone(node),
       timeText: formatCompactActionTime(node.finished_at ?? node.started_at, nowMs, t),
-    }));
+    }))
+    .filter((item) => item.summary.length > 0)
+    .slice(0, MAX_RECENT_ACTIONS);
 
   return fallback;
 }

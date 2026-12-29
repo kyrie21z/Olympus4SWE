@@ -846,6 +846,7 @@ export const EN: Record<string, string> = {
   "完成 {done} · 进行 {running} · 工具 {tools} · {tokens}": "{done} done · {running} active · {tools} tools · {tokens}",
   "最近执行动态": "Recent execution activity",
   "最近动态": "Recent activity",
+  "并发项目": "Concurrent projects",
   "等待执行事件…": "Waiting for execution events…",
   "刚刚": "now",
   "{m}分前": "{m}m",

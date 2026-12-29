@@ -827,4 +827,3 @@ def test_export_clip_focus_webp_respects_size_budget(
     assert meta["within_limit"] is True
     assert meta["file_size_bytes"] == 650_000
     assert any("crop=1554:972:183:54" in arg for arg in calls[0])
-

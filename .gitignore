@@ -5,6 +5,23 @@ docs/references/
 tests/evals/results/
 tests/evals/reports/vision_qa/
 
+# Generated demo studio video binaries and per-run work artifacts (never commit heavy media)
+送审/演示视频/**/*.mp4
+送审/演示视频/**/*.webm
+送审/演示视频/**/*.mov
+送审/演示视频/**/*.mkv
+送审/演示视频/**/*.webp
+送审/演示视频/**/raw_recording.*
+送审/演示视频/*/capture/
+送审/演示视频/*/render_work/
+送审/演示视频/*/qa/
+送审/演示视频/*/demo_script.json
+送审/演示视频/*.mp4
+送审/演示视频/*.webm
+送审/演示视频/*.mov
+送审/演示视频/*.mkv
+送审/演示视频/*.webp
+
 # Python / uv / local artifacts
 .venv/
 __pycache__/

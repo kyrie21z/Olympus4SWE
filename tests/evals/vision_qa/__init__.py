@@ -6,6 +6,17 @@ Strictly isolated under ``tests/evals/vision_qa/`` so production code under
 
 from __future__ import annotations
 
+from tests.evals.vision_qa.demo_replayer import DemoReplayDriftError
+from tests.evals.vision_qa.demo_schemas import (
+    CameraKeyframe,
+    CameraTrack,
+    DemoCaptureResult,
+    DemoQAReport,
+    DemoRenderResult,
+    DemoScript,
+    DemoStep,
+    export_journey_script,
+)
 from tests.evals.vision_qa.schemas import (
     FindingRecord,
     FinishSummary,
@@ -15,9 +26,18 @@ from tests.evals.vision_qa.schemas import (
 )
 
 __all__ = [
+    "CameraKeyframe",
+    "CameraTrack",
+    "DemoCaptureResult",
+    "DemoQAReport",
+    "DemoRenderResult",
+    "DemoReplayDriftError",
+    "DemoScript",
+    "DemoStep",
     "FindingRecord",
     "FinishSummary",
     "ForensicEvent",
     "SessionConfig",
     "StepRecord",
+    "export_journey_script",
 ]

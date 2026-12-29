@@ -541,7 +541,9 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
             page.click('[data-testid="theater-next-btn"]')
 
             stage_title = page.locator(".zeus-live-stage-title").text_content() or ""
-            assert "Olympus Council" in stage_title
+            assert "checkout-v2" in stage_title
+            stage_subtitle = page.locator(".zeus-live-stage-subtitle").text_content() or ""
+            assert "Olympus Council" in stage_subtitle
 
             # All 4 neoclassical medallion PNG avatars load cleanly at 256x256
             for role in ("captain", "researcher", "logician", "contrarian"):

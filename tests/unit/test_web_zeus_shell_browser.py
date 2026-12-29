@@ -4063,3 +4063,200 @@ def test_escalation_discuss_in_chat_button_and_in_place_reframe(
         page.close()
     finally:
         _stop_server(ctx)
+
+
+def test_seamless_l0_topbar_and_right_rail_close_recall_flow(
+    tmp_path: Path, browser
+) -> None:
+    """Issue #664: Seamless borderless L0 topbar matches canvas across light/dark themes
+    and closing or dismissing ProjectContextRail remains recallable via topbar PanelRight."""
+    from olympus.session.provisioning import ProjectProvisioner
+
+    ctx = _start_server(tmp_path)
+    try:
+        home = ctx["olympus_home"]
+        repos = tmp_path / "seamless-repos"
+        proj_a_dir = repos / "olympus4swe"
+        proj_b_dir = repos / "shipreid"
+        proj_a_dir.mkdir(parents=True)
+        proj_b_dir.mkdir(parents=True)
+
+        prov = ProjectProvisioner(olympus_home=home, allowed_roots=(repos,))
+        proj_a = prov.register_project(
+            root_path=proj_a_dir, name="Olympus4SWE", slug="olympus4swe"
+        ).project
+        proj_b = prov.register_project(
+            root_path=proj_b_dir, name="ShipReID", slug="shipreid"
+        ).project
+
+        gstore = GlobalStore(home / "global.db")
+        thread = gstore.get_or_create_zeus_thread(title="Seamless topbar verification")
+        for idx in range(6):
+            gstore.append_zeus_message(
+                thread_id=thread.thread_id,
+                role="user",
+                content=f"ShipReID checkpoint #{idx + 1}: inspect multi-scale augmentation loss",
+                generation=0,
+                project_id=proj_b.project_id,
+                project_slug=proj_b.slug,
+            )
+            gstore.append_zeus_message(
+                thread_id=thread.thread_id,
+                role="assistant",
+                content=f"ShipReID checkpoint #{idx + 1} verified at mAP 74.{idx + 2}%.",
+                generation=0,
+                project_id=proj_b.project_id,
+                project_slug=proj_b.slug,
+            )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="Check Olympus4SWE L0 topbar spacing",
+            generation=0,
+            project_id=proj_a.project_id,
+            project_slug=proj_a.slug,
+        )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content="Olympus4SWE L0 topbar is aligned.",
+            generation=0,
+            project_id=proj_a.project_id,
+            project_slug=proj_a.slug,
+        )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content="Resume ShipReID final verification run",
+            generation=0,
+            project_id=proj_b.project_id,
+            project_slug=proj_b.slug,
+        )
+        gstore.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content="ShipReID verification run queued.",
+            generation=0,
+            project_id=proj_b.project_id,
+            project_slug=proj_b.slug,
+        )
+
+        url = ctx["url"]
+        expect = playwright.expect
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        bad_responses: list[str] = []
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on(
+            "response",
+            lambda res: bad_responses.append(f"{res.status} {res.url}")
+            if res.status >= 400
+            else None,
+        )
+
+        page.goto(f"{url}/")
+
+        topbar = page.locator("#zeus-topbar")
+        expect(topbar).to_be_visible(timeout=10_000)
+        expect(topbar).to_have_attribute("data-seamless", "true")
+
+        def _assert_seamless_topbar_contract() -> None:
+            metrics = page.evaluate(
+                """() => {
+                    const header = document.querySelector('#zeus-topbar');
+                    const fade = document.querySelector('[data-testid="zeus-topbar-fade"]');
+                    const hs = header ? getComputedStyle(header) : null;
+                    const fs = fade ? getComputedStyle(fade) : null;
+                    const bs = getComputedStyle(document.body);
+                    return {
+                        borderBottomWidth: hs?.borderBottomWidth ?? null,
+                        headerBg: hs?.backgroundColor ?? null,
+                        bodyBg: bs.backgroundColor,
+                        fadePointerEvents: fs?.pointerEvents ?? null,
+                        fadeBgImage: fs?.backgroundImage ?? null,
+                    };
+                }"""
+            )
+            assert metrics["borderBottomWidth"] == "0px", metrics
+            assert metrics["headerBg"] == metrics["bodyBg"], metrics
+            assert metrics["fadePointerEvents"] == "none", metrics
+            assert "linear-gradient" in (metrics["fadeBgImage"] or ""), metrics
+
+        _assert_seamless_topbar_contract()
+
+        # Verify dark theme preserves seamless contract as well.
+        page.locator('[data-testid="zeus-more-menu-trigger"]').click()
+        page.locator("#theme-toggle").click()
+        page.keyboard.press("Escape")
+        expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+        _assert_seamless_topbar_contract()
+
+        # Switch back to light theme for click-flow checks.
+        page.locator('[data-testid="zeus-more-menu-trigger"]').click()
+        page.locator("#theme-toggle").click()
+        page.keyboard.press("Escape")
+        expect(page.locator("html")).to_have_attribute("data-theme", "light")
+
+        # 1. Auto-pulled right rail starts collapsed; topbar PanelRight toggle is visible & synced.
+        topbar_toggle = page.locator("#zeus-project-rail-topbar-toggle")
+        capsule = page.locator('[data-testid="project-rail-floating-capsule"]')
+        rail = page.locator("#zeus-project-context-rail")
+        expect(topbar_toggle).to_be_visible(timeout=10_000)
+        expect(capsule).to_be_visible(timeout=10_000)
+        expect(rail).to_have_count(0)
+        expect(topbar_toggle).to_have_attribute("aria-expanded", "false")
+        expect(topbar_toggle).to_have_attribute("aria-pressed", "false")
+
+        # 2. Expand via topbar toggle -> panel opens and ARIA states flip to true.
+        topbar_toggle.click()
+        expect(rail).to_be_visible(timeout=10_000)
+        expect(rail).to_have_attribute("data-project-slug", "shipreid")
+        expect(topbar_toggle).to_have_attribute("aria-expanded", "true")
+        expect(topbar_toggle).to_have_attribute("aria-pressed", "true")
+
+        # 3. Click 'x' inside expanded panel -> symmetric collapse (capsule stays + recallable).
+        page.locator("#zeus-project-rail-close").click()
+        expect(rail).to_have_count(0)
+        expect(capsule).to_be_visible()
+        expect(topbar_toggle).to_have_attribute("aria-expanded", "false")
+        expect(topbar_toggle).to_have_attribute("aria-pressed", "false")
+
+        # 4. Recall via topbar toggle -> re-expands same project cleanly.
+        topbar_toggle.click()
+        expect(rail).to_be_visible(timeout=10_000)
+        expect(rail).to_have_attribute("data-project-slug", "shipreid")
+        expect(topbar_toggle).to_have_attribute("aria-expanded", "true")
+
+        # 5. Collapse then dismiss floating capsule -> both hidden, yet topbar toggle still recalls.
+        page.locator("#zeus-project-rail-close").click()
+        expect(rail).to_have_count(0)
+        page.locator('[data-testid="project-rail-capsule-dismiss"]').click()
+        expect(capsule).to_have_count(0)
+        expect(rail).to_have_count(0)
+
+        topbar_toggle.click()
+        expect(rail).to_be_visible(timeout=10_000)
+        expect(rail).to_have_attribute("data-project-slug", "shipreid")
+        expect(topbar_toggle).to_have_attribute("aria-expanded", "true")
+        expect(topbar_toggle).to_have_attribute("aria-pressed", "true")
+
+        # 6. Keyboard Enter toggles symmetrically.
+        topbar_toggle.focus()
+        page.keyboard.press("Enter")
+        expect(rail).to_have_count(0)
+        expect(topbar_toggle).to_have_attribute("aria-expanded", "false")
+        page.keyboard.press("Enter")
+        expect(rail).to_be_visible(timeout=10_000)
+        expect(topbar_toggle).to_have_attribute("aria-expanded", "true")
+
+        assert console_errors == [], f"console errors: {console_errors}"
+        assert page_errors == [], f"page errors: {page_errors}"
+        assert bad_responses == [], f"HTTP>=400 responses: {bad_responses}"
+        page.close()
+    finally:
+        _stop_server(ctx)

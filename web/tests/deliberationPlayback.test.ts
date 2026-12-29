@@ -14,7 +14,9 @@ import {
   buildLiveStageProjectEntries,
   computeUtteranceDurationMs,
   createInitialPlaybackState,
+  deriveLiveStageHeaderModel,
   deriveLiveStageProjectLiveness,
+  deriveLiveStageProjectRowSummary,
   deriveLiveStageTriggerSummary,
   deriveSeatVisuals,
   deriveVisibleCritiqueEdges,
@@ -779,4 +781,397 @@ test("liveness handles idle shared orch-*, hermes_workers last_activity_at, sibl
   const clearedEsc = deriveLiveStageProjectLiveness(resolvedEscEntries[0]!, nowMs);
   assert.equal(clearedEsc.state, "healthy");
   assert.equal(clearedEsc.heartbeatLabel, "活跃 5s 前");
+});
+
+test("deriveLiveStageHeaderModel surfaces active project name as primary title and demotes run_id to muted subtitle", () => {
+  const nowMs = Date.parse("2026-12-28T12:00:00Z");
+  const topoProj: RunProjection = {
+    run_id: "orch-bde3c50b17e9",
+    title: "Multi-project checkout sync",
+    status: "running",
+    updated_at: "2026-12-28T11:59:55Z",
+    hermes_workers: [
+      {
+        worker_id: "w-1",
+        status: "running",
+        last_activity_at: "2026-12-28T11:59:55Z",
+      },
+    ],
+    dynamic_execution_graph: {
+      run_id: "orch-bde3c50b17e9",
+      nodes: [
+        {
+          id: "zeus-1",
+          kind: "zeus",
+          label: "Zeus",
+          status: "completed",
+          lane_index: 0,
+          step_count: 1,
+          changed_files_count: 0,
+        },
+        {
+          id: "w-1",
+          kind: "worker",
+          label: "Worker 1",
+          status: "running",
+          lane_index: 2,
+          step_count: 3,
+          changed_files_count: 2,
+        },
+      ],
+      edges: [],
+      actions: [],
+    },
+  } as unknown as RunProjection;
+
+  const theaterProj: RunProjection = {
+    run_id: "align-9a2f0011",
+    status: "running",
+    updated_at: "2026-12-28T11:59:54Z",
+    deliberation_theater: mkLiveTheater([], { is_live: true, phase: "investigating" }),
+  } as unknown as RunProjection;
+
+  const entries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-bn",
+            project_id: "proj-bn",
+            project_slug: "blacknote-v2",
+            status: "running",
+            dispatched_run_ids: ["align-9a2f0011", "orch-bde3c50b17e9"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: {
+      "align-9a2f0011": theaterProj,
+      "orch-bde3c50b17e9": topoProj,
+    },
+  });
+
+  const entry = entries[0]!;
+  // Topology view: primary title is project name, subtitle is monospace run_id
+  const topoHeader = deriveLiveStageHeaderModel({
+    activeProjectEntry: entry,
+    selection: entry.selection,
+    effectiveTab: "topology",
+    nowMs,
+  });
+  assert.equal(topoHeader.title, "blacknote-v2");
+  assert.equal(topoHeader.subtitle, "orch-bde3c50b17e9");
+  assert.equal(topoHeader.subtitleVariant, "mono");
+  assert.equal(topoHeader.targetRunId, "orch-bde3c50b17e9");
+  assert.equal(topoHeader.dotTone, "live");
+  assert.equal(topoHeader.dotPulse, true);
+  assert.ok(topoHeader.tooltip.includes("blacknote-v2"));
+  assert.ok(topoHeader.tooltip.includes("orch-bde3c50b17e9"));
+
+  // Theater view: primary title stays project name, subtitle demotes Council label
+  const theaterHeader = deriveLiveStageHeaderModel({
+    activeProjectEntry: entry,
+    selection: entry.selection,
+    effectiveTab: "theater",
+    nowMs,
+  });
+  assert.equal(theaterHeader.title, "blacknote-v2");
+  assert.equal(theaterHeader.subtitle, "Olympus Council · 议事席");
+  assert.equal(theaterHeader.subtitleVariant, "editorial");
+  assert.equal(theaterHeader.targetRunId, "align-9a2f0011");
+
+  // Graceful fallback when no projectEntry exists
+  const fallbackHeader = deriveLiveStageHeaderModel({
+    activeProjectEntry: null,
+    selection: entry.selection,
+    effectiveTab: "topology",
+    nowMs,
+  });
+  assert.equal(fallbackHeader.title, "orch-bde3c50b17e9");
+});
+
+test("deriveLiveStageProjectRowSummary computes monochrome tones, 4-stage progress, and status labels for 3 concurrent projects", () => {
+  const nowMs = Date.parse("2026-12-28T12:00:00Z");
+
+  const runningProj: RunProjection = {
+    run_id: "orch-run-1",
+    status: "running",
+    updated_at: "2026-12-28T11:59:55Z",
+    hermes_workers: [
+      { worker_id: "w-1", status: "running", last_activity_at: "2026-12-28T11:59:55Z" },
+    ],
+    dynamic_execution_graph: {
+      run_id: "orch-run-1",
+      nodes: [
+        { id: "z1", kind: "zeus", label: "Zeus", status: "completed", lane_index: 0, step_count: 1, changed_files_count: 0 },
+        { id: "h1", kind: "hermes", label: "Hermes", status: "completed", lane_index: 1, step_count: 2, changed_files_count: 0 },
+        { id: "w1", kind: "worker", label: "Worker 1", status: "running", lane_index: 2, step_count: 4, changed_files_count: 3 },
+      ],
+      edges: [],
+      actions: [],
+    },
+  } as unknown as RunProjection;
+
+  const awaitingTheaterProj: RunProjection = {
+    run_id: "align-await-2",
+    status: "awaiting_user",
+    updated_at: "2026-12-28T11:59:40Z",
+    deliberation_theater: mkLiveTheater([], { is_live: true, phase: "investigating" }),
+  } as unknown as RunProjection;
+
+  const stalledProj: RunProjection = {
+    run_id: "orch-stall-4",
+    status: "running",
+    updated_at: "2026-12-28T11:57:00Z",
+    hermes_workers: [
+      { worker_id: "w-stall", status: "running", last_activity_at: "2026-12-28T11:57:00Z" },
+    ],
+    dynamic_execution_graph: {
+      run_id: "orch-stall-4",
+      nodes: [
+        { id: "z4", kind: "zeus", label: "Zeus", status: "completed", lane_index: 0, step_count: 1, changed_files_count: 0 },
+        { id: "w4", kind: "worker", label: "Worker 4", status: "running", lane_index: 2, step_count: 2, changed_files_count: 1 },
+      ],
+      edges: [],
+      actions: [],
+    },
+  } as unknown as RunProjection;
+
+  const completedProj: RunProjection = {
+    run_id: "orch-done-3",
+    status: "completed",
+    updated_at: "2026-12-28T11:50:00Z",
+    failure_summary: {
+      failure_count: 0,
+      human_intervention_count: 0,
+      active_pause_blocked: false,
+    },
+    dynamic_execution_graph: {
+      run_id: "orch-done-3",
+      nodes: [
+        { id: "z3", kind: "zeus", label: "Zeus", status: "completed", lane_index: 0, step_count: 1, changed_files_count: 0 },
+        { id: "h3", kind: "hermes", label: "Hermes", status: "completed", lane_index: 1, step_count: 1, changed_files_count: 0 },
+        { id: "w3", kind: "worker", label: "Worker", status: "completed", lane_index: 2, step_count: 5, changed_files_count: 4 },
+        { id: "a3", kind: "argus", label: "Argus", status: "passed", verdict: "pass", lane_index: 3, step_count: 2, changed_files_count: 0 },
+      ],
+      edges: [],
+      actions: [],
+    },
+  } as unknown as RunProjection;
+
+  const entries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-1",
+            project_id: "proj-bn",
+            project_slug: "blacknote-v2",
+            status: "running",
+            dispatched_run_ids: ["orch-run-1"],
+          },
+          {
+            delegation_id: "del-2",
+            project_id: "proj-api",
+            project_slug: "api-service",
+            status: "awaiting_human",
+            dispatched_run_ids: ["align-await-2"],
+          },
+          {
+            delegation_id: "del-3",
+            project_id: "proj-pay",
+            project_slug: "billing-core",
+            status: "completed",
+            dispatched_run_ids: ["orch-done-3"],
+          },
+          {
+            delegation_id: "del-4",
+            project_id: "proj-search",
+            project_slug: "search-indexer",
+            status: "running",
+            dispatched_run_ids: ["orch-stall-4"],
+          },
+        ],
+        escalations: [
+          {
+            escalation_id: "esc-api",
+            delegation_id: "del-2",
+            project_id: "proj-api",
+            project_slug: "api-service",
+            run_id: "align-await-2",
+            status: "awaiting_user",
+            scope: "user_inbox",
+          },
+        ],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: {
+      "orch-run-1": runningProj,
+      "align-await-2": awaitingTheaterProj,
+      "orch-done-3": completedProj,
+      "orch-stall-4": stalledProj,
+    },
+    pendingEscalations: [
+      {
+        escalation_id: "esc-api",
+        delegation_id: "del-2",
+        project_id: "proj-api",
+        project_slug: "api-service",
+        run_id: "align-await-2",
+        status: "awaiting_user",
+        scope: "user_inbox",
+      },
+    ],
+  });
+
+  assert.equal(entries.length, 4);
+  const bySlug = new Map(entries.map((e) => [e.projectSlug, e]));
+
+  const bnRow = deriveLiveStageProjectRowSummary(bySlug.get("blacknote-v2")!, nowMs);
+  assert.equal(bnRow.state, "healthy");
+  assert.equal(bnRow.dotTone, "live");
+  assert.equal(bnRow.pulse, true);
+  assert.equal(bnRow.statusTone, "neutral");
+  assert.equal(bnRow.statusText, "活跃 5s 前");
+  assert.equal(bnRow.completedStages, 2);
+  assert.equal(bnRow.progressRatio, 0.63);
+  assert.equal(bnRow.targetRunId, "orch-run-1");
+
+  const apiRow = deriveLiveStageProjectRowSummary(bySlug.get("api-service")!, nowMs);
+  assert.equal(apiRow.state, "awaiting");
+  assert.equal(apiRow.dotTone, "warn");
+  assert.equal(apiRow.pulse, false);
+  assert.equal(apiRow.statusTone, "warn");
+  assert.equal(apiRow.statusText, "待拍板");
+  assert.equal(apiRow.targetRunId, "align-await-2");
+
+  const payRow = deriveLiveStageProjectRowSummary(bySlug.get("billing-core")!, nowMs);
+  assert.equal(payRow.state, "idle");
+  assert.equal(payRow.dotTone, "muted");
+  assert.equal(payRow.pulse, false);
+  assert.equal(payRow.statusTone, "neutral");
+  assert.equal(payRow.statusText, "已完成");
+  assert.equal(payRow.completedStages, 4);
+  assert.equal(payRow.progressRatio, 1);
+  assert.equal(payRow.targetRunId, "orch-done-3");
+
+  const stallRow = deriveLiveStageProjectRowSummary(bySlug.get("search-indexer")!, nowMs);
+  assert.equal(stallRow.state, "stalled");
+  assert.equal(stallRow.dotTone, "warn");
+  assert.equal(stallRow.pulse, false);
+  assert.equal(stallRow.statusTone, "warn");
+  assert.equal(stallRow.statusText, "停滞 3m");
+  assert.equal(stallRow.targetRunId, "orch-stall-4");
+});
+
+test("recovered completed runs with historical failure_count > 0 and idle shared orch-* completed delegations resolve as 已完成 (not 已中断 or 可回放)", () => {
+  const nowMs = Date.parse("2026-12-28T12:00:00Z");
+
+  // 1. Completed run that experienced a TDD red-test or Round-1 Argus fail before Round-2 PASS
+  const recoveredCompletedProj: RunProjection = {
+    run_id: "orch-recovered-1",
+    status: "completed",
+    updated_at: "2026-12-28T11:55:00Z",
+    failure_summary: {
+      failure_count: 2,
+      human_intervention_count: 0,
+      active_pause_blocked: false,
+    },
+    workflow: {
+      autonomy: "gated",
+      family: "sdlc",
+      finished: true,
+      failed_node: null,
+    },
+    dynamic_execution_graph: {
+      run_id: "orch-recovered-1",
+      nodes: [
+        { id: "z1", kind: "zeus", label: "Zeus", status: "completed", lane_index: 0, step_count: 1, changed_files_count: 0 },
+        { id: "h1", kind: "hermes", label: "Hermes", status: "completed", lane_index: 1, step_count: 2, changed_files_count: 0 },
+        { id: "w1", kind: "worker", label: "Worker 1", status: "completed", lane_index: 2, step_count: 5, changed_files_count: 3 },
+        { id: "a1", kind: "argus", label: "Argus", status: "passed", verdict: "pass", lane_index: 3, step_count: 2, changed_files_count: 0 },
+      ],
+      edges: [],
+      actions: [],
+    },
+  } as unknown as RunProjection;
+
+  // 2. Shared hermes_orchestrator orch-* container stays status="running" with hermes node "running" after delegation completes
+  const idleSharedOrchProj: RunProjection = {
+    run_id: "orch-shared-idle",
+    workflow_name: "hermes_orchestrator",
+    status: "running",
+    updated_at: "2026-12-28T11:50:00Z",
+    failure_summary: {
+      failure_count: 1,
+      human_intervention_count: 0,
+      active_pause_blocked: false,
+    },
+    hermes_workers: [
+      {
+        worker_id: "w-done",
+        status: "completed",
+        last_activity_at: "2026-12-28T11:50:00Z",
+      },
+    ],
+    dynamic_execution_graph: {
+      run_id: "orch-shared-idle",
+      nodes: [
+        { id: "z2", kind: "zeus", label: "Zeus", status: "completed", lane_index: 0, step_count: 1, changed_files_count: 0 },
+        { id: "h2", kind: "hermes", label: "Hermes", status: "running", lane_index: 1, step_count: 1, changed_files_count: 0 },
+        { id: "w2", kind: "worker", label: "Worker 2", status: "completed", lane_index: 2, step_count: 3, changed_files_count: 2 },
+      ],
+      edges: [],
+      actions: [],
+    },
+  } as unknown as RunProjection;
+
+  const entries = buildLiveStageProjectEntries({
+    orderedChapters: [
+      {
+        delegations: [
+          {
+            delegation_id: "del-rec",
+            project_id: "proj-rec",
+            project_slug: "recovered-app",
+            status: "completed",
+            dispatched_run_ids: ["orch-recovered-1"],
+          },
+          {
+            delegation_id: "del-shared",
+            project_id: "proj-shared",
+            project_slug: "shared-orch-app",
+            status: "completed",
+            dispatched_run_ids: ["orch-shared-idle"],
+          },
+        ],
+        escalations: [],
+      },
+    ],
+    matchedRunIdsByDelegation: {},
+    projectionsByRunId: {
+      "orch-recovered-1": recoveredCompletedProj,
+      "orch-shared-idle": idleSharedOrchProj,
+    },
+  });
+
+  const bySlug = new Map(entries.map((e) => [e.projectSlug, e]));
+
+  const recRow = deriveLiveStageProjectRowSummary(bySlug.get("recovered-app")!, nowMs);
+  assert.equal(recRow.state, "idle");
+  assert.equal(recRow.dotTone, "muted");
+  assert.equal(recRow.statusTone, "neutral");
+  assert.equal(recRow.statusText, "已完成");
+  assert.equal(recRow.progressRatio, 1);
+
+  const sharedRow = deriveLiveStageProjectRowSummary(bySlug.get("shared-orch-app")!, nowMs);
+  assert.equal(sharedRow.state, "idle");
+  assert.equal(sharedRow.dotTone, "muted");
+  assert.equal(sharedRow.statusTone, "neutral");
+  assert.equal(sharedRow.statusText, "已完成");
+  assert.equal(sharedRow.progressRatio, 1);
+  assert.equal(sharedRow.completedStages, 4);
 });

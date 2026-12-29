@@ -655,7 +655,7 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
                 f"Central chat width squeezed: {before_box} -> {after_box}"
             )
 
-            # 2. Verify Floating Live Stage multi-project switcher (Theater <-> Topology)
+            # 2. Verify Floating Live Stage multi-project list (T3 rows + project header)
             switcher = page.locator('[data-testid="live-stage-project-switcher"]')
             assert switcher.get_attribute("data-project-count") == "2"
 
@@ -663,12 +663,48 @@ def test_v050_w2_multiproject_dock_and_live_stage_browser(
             assert stage.get_attribute("data-presentation") == "floating"
             assert stage.get_attribute("data-active-project") == "blacknote-v2"
             assert stage.get_attribute("data-active-tab") == "theater"
+            assert (
+                page.locator('[data-testid="live-stage-header-title"]').text_content() or ""
+            ).strip() == "blacknote-v2"
+            bn_l2_target = page.locator(
+                '[data-testid="live-stage-open-l2-header"]'
+            ).get_attribute("data-target-run-id")
+            assert bn_l2_target
+            assert page.locator('[data-testid="live-stage-open-l2-header"]').count() == 1
+            assert page.locator('[data-testid="live-stage-trigger-open-l2"]').count() == 0
 
-            # Switch to api-service -> DynamicExecutionGraph topology
+            # Switch to api-service -> VerticalPulseRail + updated header & L2 target
             page.click('[data-testid="live-stage-project-api-service"]')
             page.wait_for_selector('[data-testid="live-stage-topology-view"]', timeout=10000)
             assert stage.get_attribute("data-active-project") == "api-service"
             assert stage.get_attribute("data-active-tab") == "topology"
+            assert (
+                page.locator('[data-testid="live-stage-header-title"]').text_content() or ""
+            ).strip() == "api-service"
+            api_l2_target = page.locator(
+                '[data-testid="live-stage-open-l2-header"]'
+            ).get_attribute("data-target-run-id")
+            assert api_l2_target and api_l2_target != bn_l2_target
+            overflow = page.evaluate(
+                """() => {
+                    const panel = document.querySelector('[data-testid="zeus-live-stage"]');
+                    const list = document.querySelector(
+                        '[data-testid="live-stage-project-switcher"]'
+                    );
+                    if (!panel || !list) return { ok: false };
+                    const ok =
+                        panel.scrollWidth <= panel.clientWidth &&
+                        list.scrollWidth <= list.clientWidth;
+                    return {
+                        ok,
+                        panelScroll: panel.scrollWidth,
+                        panelClient: panel.clientWidth,
+                        listScroll: list.scrollWidth,
+                        listClient: list.clientWidth,
+                    };
+                }"""
+            )
+            assert overflow["ok"], f"Horizontal overflow in multi-project stage: {overflow}"
 
             # Collapse dock briefly so screenshot 03 showcases Floating Live Stage switcher cleanly
             collapse_btn = page.locator("#zeus-escalation-dock .esc-dock-collapse")

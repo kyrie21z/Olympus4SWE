@@ -2220,6 +2220,9 @@ class HermesPlanPayload(StrictModel):
         return self
 
 
+DEFAULT_WORKER_TIMEOUT_S = 1800
+
+
 class WorkerSpec(StrictModel):
     """Typed spawn request for an external AgentDriver worker managed by Hermes."""
 
@@ -2234,7 +2237,7 @@ class WorkerSpec(StrictModel):
     driver: str | None = None
     model: str | None = None
     skill_refs: list[str] = Field(default_factory=list)
-    timeout_s: int = Field(default=600, ge=5, le=3600)
+    timeout_s: int | None = Field(default=None, ge=5, le=3600)
     max_steps: int | None = Field(default=None, ge=1)
     base_ref: str | None = None
     acceptance_spec_hash: str | None = None
@@ -2300,7 +2303,7 @@ class WorkerRecord(StrictModel):
     strict_scope: bool = True
     skill_refs: list[str] = Field(default_factory=list)
     depth: int = Field(default=1, ge=1)
-    timeout_s: int = Field(default=600, ge=5, le=3600)
+    timeout_s: int = Field(default=DEFAULT_WORKER_TIMEOUT_S, ge=5, le=3600)
     steps_taken: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)

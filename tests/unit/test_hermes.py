@@ -3015,14 +3015,27 @@ def test_hermes_spawn_worker_schema_and_prompt_warn_read_only_has_no_bash(tmp_pa
     spawn_spec = specs_by_name["spawn_worker"]
     props = spawn_spec.parameters["properties"]
 
+    assert "timeout_s" not in props
+    assert "max_steps" not in props
+
+    tool_desc = spawn_spec.description.lower()
+    assert "no bash/shell" in tool_desc
+    assert "read/grep/find/ls" in tool_desc
+    assert "read_only=false" in tool_desc
+
     role_desc = props["worker_role"]["description"]
     ro_desc = props["read_only"]["description"]
     for text in (role_desc, ro_desc):
         lowered = text.lower()
         assert "no bash/shell" in lowered
+        assert "read/grep/find/ls" in lowered
         assert "ops" in lowered
         assert "workspace_isolation='shared'" in lowered
         assert "read_only=false" in lowered
+        assert "write_scope=[]" in lowered
+    assert "git status" in ro_desc.lower()
+    assert "pytest" in ro_desc.lower()
+    assert "npm run check" in ro_desc.lower()
 
     svc = HermesService(store=store, provider=ScriptedProvider([]), config=cfg)
     msgs = svc._build_turn_messages(

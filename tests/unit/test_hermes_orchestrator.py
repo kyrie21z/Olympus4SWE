@@ -864,3 +864,84 @@ def test_hermes_provider_error_after_spawn_preserves_error_and_marks_orch_paused
         assert store.get_run(card.run_id)["status"] == RunStatus.RUNNING
     finally:
         orch.shutdown()
+
+
+def test_hermes_spawn_worker_strips_legacy_timeout_and_max_steps_and_uses_high_default(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.contracts import DEFAULT_WORKER_TIMEOUT_S, HermesDispatchedRun
+    from olympus.session.hermes import HermesToolkit, load_workflow_catalog
+
+    repo = tmp_path / "repo"
+    _init_repo_with_skill(repo)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    driver = _FakeDriver(
+        lambda _req, _ev: TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content="v22.0.0",
+            steps_taken=2,
+            driver_name="fake_ext",
+        )
+    )
+    orch = WorkerOrchestrator(
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        store=store,
+        driver_registry=DriverRegistry(drivers={"fake_ext": driver}),
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="fake_ext"),
+    )
+    toolkit = HermesToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=lambda req: HermesDispatchedRun(
+            run_id="run-1", title=req.title, workflow_name=req.workflow_name
+        ),
+        workspace_root=repo,
+        thread_id="thr-strip",
+        worker_orchestrator=orch,
+    )
+    try:
+        # Legacy/hallucinated short timeout_s=60 and low max_steps=5 are ignored at boundary.
+        raw = toolkit.execute(
+            "spawn_worker",
+            {
+                "title": "Probe versions",
+                "prompt": "Run node -v and git status",
+                "worker_role": "ops",
+                "workspace_isolation": "shared",
+                "read_only": False,
+                "write_scope": [],
+                "timeout_s": 60,
+                "max_steps": 5,
+            },
+        )
+        payload = json.loads(raw)
+        assert payload["timeout_s"] == DEFAULT_WORKER_TIMEOUT_S
+        assert payload["timeout_s"] > 60
+
+        done = orch.check_workers(
+            thread_id="thr-strip",
+            worker_ids=[payload["worker_id"]],
+            wait=True,
+            wait_for="all",
+            wait_timeout_s=5.0,
+        )
+        assert len(done) == 1
+        assert done[0].status == "completed"
+        assert done[0].timeout_s == DEFAULT_WORKER_TIMEOUT_S
+        assert len(driver.requests) == 1
+        assert driver.requests[0].max_steps is None
+
+        # Unknown keys are still rejected deterministically.
+        bad = toolkit.execute(
+            "spawn_worker",
+            {
+                "title": "Bad arg",
+                "prompt": "noop",
+                "unknown_flag": True,
+            },
+        )
+        assert "unsupported argument(s): unknown_flag" in bad
+    finally:
+        orch.shutdown()

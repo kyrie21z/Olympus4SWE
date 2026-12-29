@@ -72,7 +72,7 @@ function renderInlineCodeNodes(text: string, keyPrefix: string) {
     tok.kind === "code" ? (
       <code
         key={`${keyPrefix}-c-${idx}`}
-        className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
+        className="mx-0.5 inline rounded bg-muted/70 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
       >
         {tok.value}
       </code>
@@ -97,7 +97,7 @@ function InlineEvidenceMarkdown({ text }: { text: string }) {
           return (
             <code
               key={idx}
-              className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
+              className="mx-0.5 inline rounded bg-muted/70 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
             >
               {tok.value}
             </code>
@@ -577,7 +577,7 @@ export function VerificationEvidenceModal({
                   {itemGroups.map((group) => (
                     <div
                       key={group.source}
-                      className="verification-item-group flex flex-col gap-2 rounded-xl border border-border/80 bg-background/45 p-3"
+                      className="verification-item-group flex flex-col gap-2 border-t border-border/60 pt-3 first:border-t-0 first:pt-0"
                       data-item-source={group.source}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -657,7 +657,7 @@ export function VerificationEvidenceModal({
                                 </p>
                               )}
                               {item.unverified_reason && (
-                                <p className="m-0 rounded-md border border-error/25 bg-error-surface/40 px-2 py-1 text-2xs leading-relaxed text-error-foreground">
+                                <p className="m-0 border-l-2 border-l-error/75 py-0.5 pl-2.5 text-2xs leading-relaxed text-error-foreground">
                                   <InlineEvidenceMarkdown
                                     text={t("未验证原因：{reason}", {
                                       reason: item.unverified_reason,

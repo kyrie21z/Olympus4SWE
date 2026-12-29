@@ -126,7 +126,7 @@ function InlinePreviewMarkdown({ text }: { text: string }) {
           return (
             <code
               key={idx}
-              className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.9em] font-medium text-foreground [box-decoration-break:clone]"
+              className="mx-0.5 inline rounded bg-muted/70 px-1 py-0.5 font-mono text-[0.9em] font-medium text-foreground [box-decoration-break:clone]"
             >
               {tok.value}
             </code>

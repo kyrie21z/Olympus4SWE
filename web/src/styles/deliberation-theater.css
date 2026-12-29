@@ -1454,9 +1454,9 @@
   align-items: center;
   gap: 2.5px;
   padding: 4px 6px;
-  border-radius: var(--shape-chip);
+  border-radius: var(--radius);
   background: var(--theater-surface);
-  border: 1px solid var(--theater-border-strong);
+  border: 1px solid var(--theater-border);
   pointer-events: none;
 }
 
@@ -1510,32 +1510,32 @@
 }
 
 .dtheater-seat-callout[data-tone="queued"] {
-  background: color-mix(in srgb, var(--role-researcher) 14%, var(--theater-surface));
-  border-color: color-mix(in srgb, var(--role-researcher) 52%, var(--theater-surface));
-  color: var(--role-researcher);
+  background: var(--theater-surface);
+  border-color: var(--theater-border);
+  color: var(--text-secondary);
 }
 
 .dtheater-seat-callout[data-tone="target"] {
-  background: color-mix(in srgb, var(--role-contrarian) 14%, var(--theater-surface));
-  border-color: color-mix(in srgb, var(--role-contrarian) 58%, var(--theater-surface));
+  background: var(--theater-surface);
+  border-color: var(--theater-border);
   color: var(--role-contrarian);
 }
 
 .dtheater-seat-callout[data-tone="target"][data-severity="low"] {
-  background: color-mix(in srgb, var(--role-logician) 14%, var(--theater-surface));
-  border-color: color-mix(in srgb, var(--role-logician) 54%, var(--theater-surface));
+  background: var(--theater-surface);
+  border-color: var(--theater-border);
   color: var(--role-logician);
 }
 
 .dtheater-seat-callout[data-tone="source"] {
-  background: color-mix(in srgb, var(--role-captain) 16%, var(--theater-surface));
-  border-color: color-mix(in srgb, var(--role-captain) 56%, var(--theater-surface));
+  background: var(--theater-surface);
+  border-color: var(--theater-border);
   color: var(--role-captain);
 }
 
 .dtheater-seat-callout[data-tone="source"][data-severity="high"] {
-  background: color-mix(in srgb, var(--role-contrarian) 14%, var(--theater-surface));
-  border-color: color-mix(in srgb, var(--role-contrarian) 58%, var(--theater-surface));
+  background: var(--theater-surface);
+  border-color: var(--theater-border);
   color: var(--role-contrarian);
 }
 
@@ -1940,13 +1940,13 @@
 }
 
 .dtheater-queue-chip[data-role="logician"] {
-  background: var(--role-logician-soft);
-  color: var(--role-logician);
+  background: transparent;
+  color: var(--text-secondary);
 }
 
 .dtheater-queue-chip[data-role="contrarian"] {
-  background: var(--role-contrarian-soft);
-  color: var(--role-contrarian);
+  background: transparent;
+  color: var(--text-secondary);
 }
 
 .dtheater-assignment-card {
@@ -1997,12 +1997,14 @@
 }
 
 .dtheater-summary-footer {
-  padding: 10px 11px;
-  border-radius: var(--radius);
-  background: var(--role-captain-soft);
-  border: 1px solid color-mix(in srgb, var(--role-captain) 30%, transparent);
+  padding: 8px 0 2px 10px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  border-left: 2px solid var(--theater-border-strong);
   font-size: var(--text-xs);
   line-height: 1.5;
+  color: var(--text-ink);
 }
 
 /* First-paint responsive guard independent of Tailwind v4 @layer utilities */

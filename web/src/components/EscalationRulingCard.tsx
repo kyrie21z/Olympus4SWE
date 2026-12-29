@@ -819,7 +819,7 @@ export function EscalationRulingCard({
         )}
 
         {overrideOpen && (
-          <div className="esc-override-form flex flex-col gap-2.5 rounded-lg border border-border bg-background p-3">
+          <div className="esc-override-form flex flex-col gap-2.5 border-t border-border/60 pt-2.5">
             {options.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {options.map((opt) => {
@@ -1470,7 +1470,7 @@ export function EscalationRulingCard({
 
       {error && (
         <div
-          className="esc-error flex items-start gap-2 rounded-lg border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"
+          className="esc-error flex items-start gap-2 border-l-2 border-l-error/75 py-1 pl-2.5 text-xs text-error-foreground"
           role="alert"
         >
           <AlertCircle className="mt-0.5 size-3.5 shrink-0" />

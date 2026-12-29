@@ -19,6 +19,7 @@ from tests.evals.vision_qa.demo_cinematographer import (
     detect_idle_intervals,
     evaluate_camera_pose,
     evaluate_focus_loop_poses,
+    export_clip_focus_webp,
     plan_zoom_segments,
     remap_camera_track_for_speedup,
     render_demo_video,
@@ -47,6 +48,7 @@ from tests.evals.vision_qa.demo_replayer import (
     TargetBox,
     cubic_bezier_points,
     validate_target_box,
+    visible_box_center,
 )
 from tests.evals.vision_qa.demo_schemas import (
     CameraKeyframe,
@@ -688,3 +690,141 @@ def test_render_verify_and_assemble_promo_synthetic_pipeline(
     )
     assert Path(promo.mp4_path).exists()
     assert promo.duration_s > rendered.duration_s
+
+
+def test_decoupled_focus_visible_box_and_keep_realtime_guards() -> None:
+    """Decoupled focus_x/focus_y, viewport clipping, and keep_realtime idle protection work."""
+    # Oversized vertical scroll element (like deliberation-theater height=3637) clamps to viewport.
+    tall_box = TargetBox(x=29.0, y=320.0, width=310.0, height=3637.0, visible=True)
+    center = visible_box_center(tall_box, viewport_width=1440, viewport_height=900)
+    assert center == pytest.approx((184.0, 610.0))
+    assert (
+        visible_box_center(
+            TargetBox(x=1500.0, y=100.0, width=100.0, height=100.0),
+            viewport_width=1440,
+            viewport_height=900,
+        )
+        is None
+    )
+
+    # Decoupled focus drives ZoomSegment focus independently of pointer click coordinates,
+    # and wait/scroll events with zoom >= min_zoom also create smooth segments.
+    track = CameraTrack(
+        script_id="decoupled_test",
+        viewport_width=1440,
+        viewport_height=900,
+        duration_ms=26000,
+        keyframes=[
+            CameraKeyframe(t_ms=0, x=720.0, y=450.0, zoom=1.0, event="start"),
+            CameraKeyframe(
+                t_ms=2000,
+                x=1164.0,
+                y=293.0,
+                focus_x=720.0,
+                focus_y=460.0,
+                zoom=1.20,
+                event="click",
+                zoom_hold_ms=16000,
+                keep_realtime=True,
+            ),
+            CameraKeyframe(
+                t_ms=19000,
+                x=720.0,
+                y=460.0,
+                focus_x=720.0,
+                focus_y=480.0,
+                zoom=1.25,
+                event="wait",
+                zoom_hold_ms=3000,
+                keep_realtime=True,
+            ),
+            CameraKeyframe(t_ms=25000, x=720.0, y=450.0, zoom=1.0, event="end"),
+        ],
+    )
+    segs = plan_zoom_segments(track)
+    assert len(segs) == 2
+    assert (segs[0].focus_x, segs[0].focus_y) == (720.0, 460.0)
+    assert (segs[1].focus_x, segs[1].focus_y) == (720.0, 480.0)
+    # Seamless pan chaining keeps zoom engaged without snapping back to center.
+    assert segs[1].pan_from_x == 720.0 and segs[1].pan_from_y == 460.0
+
+    # Long pause marked keep_realtime=True must never be accelerated by detect_idle_intervals.
+    assert detect_idle_intervals(track, idle_threshold_s=3.5) == []
+
+
+def test_h1_h4_presets_enforce_content_first_director_invariants() -> None:
+    """Verify H1-H4 presets obey single-frame self-explanatory & monotonic camera rules."""
+    # H1: single replay click only — no next-utterance / expand-all toolbar spam; decoupled focus.
+    h1 = build_preset_script("H1_council_deliberation")
+    h1_selectors = [s.selector or "" for s in h1.steps]
+    assert any("theater-replay-btn" in sel for sel in h1_selectors)
+    assert all("下一句" not in sel and "展开全部" not in sel for sel in h1_selectors)
+    replay_steps = [s for s in h1.steps if s.focus_selector == ".zeus-live-stage-body"]
+    assert replay_steps and max(s.pause_after_ms for s in replay_steps) >= 12000
+    assert any(s.park_cursor_xy is not None for s in h1.steps)
+
+    # H2: floating overview hold >= 2.8s + L2 strict monotonic left-to-right x coordinates.
+    h2 = build_preset_script("H2_execution_architecture")
+    float_step = next(
+        s for s in h2.steps if ".zeus-live-stage-floating" in (s.focus_selector or "")
+    )
+    assert float_step.pause_after_ms >= 2800 and float_step.keep_realtime
+    l2_steps = [s for s in h2.steps if "dynamic-execution-graph" in (s.selector or "")]
+    assert len(l2_steps) == 3
+    xs = [s.focus_xy[0] for s in l2_steps if s.focus_xy is not None]
+    assert len(xs) == 3 and xs[0] < xs[1] < xs[2]
+
+    # H3: tab click decouples focus to centered evidence modal instead of top-right tab corner.
+    h3 = build_preset_script("H3_verification_trust")
+    tab_step = next(s for s in h3.steps if "截图与日志" in (s.selector or ""))
+    assert tab_step.focus_selector == "dialog.verification-evidence-dialog"
+    assert tab_step.zoom <= 1.25 and tab_step.pause_after_ms >= 3000
+
+    # H4: focused two-artifact pacing (auto-injection -> profile/project >=3s -> lesson >=4.5s),
+    # with dry history tab removed.
+    h4 = build_preset_script("H4_nyx_cross_round_evolve")
+    assert all('data-nyx-tab="history"' not in (s.selector or "") for s in h4.steps)
+    profile_step = next(s for s in h4.steps if s.focus_selector == "#nyx-sticky-grid")
+    assert profile_step.pause_after_ms >= 3000 and profile_step.keep_realtime
+    detail_holds = [
+        s.pause_after_ms
+        for s in h4.steps
+        if s.focus_selector == "#nyx-note-detail-modal > div" and s.keep_realtime
+    ]
+    assert sum(detail_holds) >= 4500
+    lessons_tab = next(s for s in h4.steps if 'data-nyx-tab="lessons"' in (s.selector or ""))
+    assert lessons_tab.focus_xy is not None and lessons_tab.focus_xy[0] < 900.0
+
+
+def test_export_clip_focus_webp_respects_size_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """export_clip_focus_webp steps down candidates until output fits within max_bytes."""
+    from tests.evals.vision_qa import demo_cinematographer
+
+    src_mp4 = tmp_path / "body.mp4"
+    src_mp4.write_bytes(b"fake-mp4")
+    out_webp = tmp_path / "feature.webp"
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: object) -> None:
+        calls.append(cmd)
+        # First attempt exceeds budget; second fits cleanly.
+        payload_size = 2_000_000 if len(calls) == 1 else 650_000
+        out_webp.write_bytes(b"W" * payload_size)
+
+    monkeypatch.setattr(demo_cinematographer.subprocess, "run", _fake_run)
+    meta = export_clip_focus_webp(
+        src_mp4,
+        out_webp,
+        start_s=2.5,
+        duration_s=10.0,
+        crop_rect=(183, 54, 1554, 972),
+        max_bytes=1_800_000,
+    )
+    assert len(calls) == 2
+    assert meta["within_limit"] is True
+    assert meta["file_size_bytes"] == 650_000
+    assert any("crop=1554:972:183:54" in arg for arg in calls[0])
+

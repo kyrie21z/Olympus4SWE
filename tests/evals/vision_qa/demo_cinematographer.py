@@ -219,11 +219,15 @@ def plan_zoom_segments(
     duration_s = max(0.1, track.duration_ms / 1000.0)
     raw_beats: list[tuple[float, float, float, float, float]] = []
     for kf in track.keyframes:
-        if kf.event in {"click", "double_click", "type", "hover"} and kf.zoom >= min_zoom:
+        if (
+            kf.event in {"click", "double_click", "type", "hover", "scroll", "wait", "press"}
+            and kf.zoom >= min_zoom
+        ):
             t_s = kf.t_ms / 1000.0
             hold_s = max(0.85, (kf.zoom_hold_ms or 1250) / 1000.0)
             target_z = min(max_zoom, max(1.0, kf.zoom))
-            raw_beats.append((t_s, hold_s, kf.x, kf.y, target_z))
+            fx, fy = kf.effective_focus
+            raw_beats.append((t_s, hold_s, fx, fy, target_z))
 
     if not raw_beats:
         return []
@@ -391,16 +395,29 @@ def detect_idle_intervals(
     keep_padding_s: float = 0.8,
     speedup_factor: float = 3.0,
 ) -> list[IdleInterval]:
-    """Identify long idle wait spans that can be cleanly accelerated."""
-    active_times = sorted(
-        kf.t_ms / 1000.0
-        for kf in track.keyframes
-        if kf.event in {"start", "click", "double_click", "hover", "type", "press", "scroll", "end"}
+    """Identify long idle wait spans that can be cleanly accelerated.
+
+    Spans starting from a keyframe marked ``keep_realtime=True`` (e.g. live
+    theater auto-replay or intentional content-reading holds) are never sped up.
+    """
+    active_kfs = sorted(
+        (
+            kf
+            for kf in track.keyframes
+            if kf.event
+            in {"start", "click", "double_click", "hover", "type", "press", "scroll", "end"}
+            or kf.keep_realtime
+        ),
+        key=lambda kf: kf.t_ms,
     )
-    if len(active_times) < 2:
+    if len(active_kfs) < 2:
         return []
     intervals: list[IdleInterval] = []
-    for t0, t1 in zip(active_times, active_times[1:], strict=False):
+    for kf0, kf1 in zip(active_kfs, active_kfs[1:], strict=False):
+        if kf0.keep_realtime:
+            continue
+        t0 = kf0.t_ms / 1000.0
+        t1 = kf1.t_ms / 1000.0
         if t1 - t0 >= idle_threshold_s:
             s0 = t0 + keep_padding_s
             s1 = t1 - keep_padding_s
@@ -437,11 +454,14 @@ def remap_camera_track_for_speedup(
             t_ms=int(round(remap_timestamp_for_speedup(kf.t_ms / 1000.0, intervals) * 1000)),
             x=kf.x,
             y=kf.y,
+            focus_x=kf.focus_x,
+            focus_y=kf.focus_y,
             zoom=kf.zoom,
             event=kf.event,
             step_index=kf.step_index,
             caption=kf.caption,
             zoom_hold_ms=kf.zoom_hold_ms,
+            keep_realtime=kf.keep_realtime,
         )
         for kf in track.keyframes
     ]
@@ -1722,6 +1742,99 @@ def render_readme_loop_webp(
         "duration_s": round(len(poses) / float(fps), 2),
         "frames": len(poses),
         "quality": chosen_q,
+        "file_size_bytes": size_bytes,
+        "within_limit": size_bytes <= max_bytes,
+    }
+
+
+def export_clip_focus_webp(
+    source_mp4: Path,
+    output_webp: Path,
+    *,
+    start_s: float = 0.0,
+    duration_s: float = 10.0,
+    crop_rect: tuple[int, int, int, int] | None = None,
+    width: int = 960,
+    fps: int = 10,
+    quality: int = 75,
+    speedup: float = 1.0,
+    max_bytes: int = 1_800_000,
+) -> dict[str, Any]:
+    """Export a live-motion, title-card-free looping WebP from a rendered video segment.
+
+    Uses ``libwebp_anim`` inter-frame compression so UI demos stay razor-sharp while
+    remaining compact. Frame 1 immediately displays real UI motion (no title card, no
+    gray backdrop). Steps down quality/fps/width automatically to stay ``<= max_bytes``.
+    """
+    src = source_mp4.resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Source MP4 not found: {src}")
+    out = output_webp.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    speed = max(0.5, speedup)
+
+    candidates: list[tuple[int, int, int]] = [
+        (width, fps, quality),
+        (width, fps, min(quality, 66)),
+        (width, max(8, fps - 2), 62),
+        (min(width, 880), max(8, fps - 2), 58),
+        (min(width, 800), 8, 52),
+        (min(width, 720), 6, 46),
+    ]
+
+    chosen = candidates[0]
+    for try_w, try_fps, try_q in candidates:
+        chosen = (try_w, try_fps, try_q)
+        vf_parts: list[str] = []
+        if abs(speed - 1.0) > 1e-3:
+            vf_parts.append(f"setpts=PTS/{speed:.4f}")
+        vf_parts.append(f"fps={try_fps}")
+        if crop_rect is not None:
+            cx, cy, cw, ch = crop_rect
+            vf_parts.append(f"crop={cw}:{ch}:{cx}:{cy}")
+        vf_parts.append(f"scale={try_w}:-2:flags=lanczos")
+        vf_str = ",".join(vf_parts)
+
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{max(0.0, start_s):.3f}",
+                "-t",
+                f"{max(0.5, duration_s):.3f}",
+                "-i",
+                str(src),
+                "-vf",
+                vf_str,
+                "-vcodec",
+                "libwebp_anim",
+                "-lossless",
+                "0",
+                "-compression_level",
+                "5",
+                "-q:v",
+                str(try_q),
+                "-loop",
+                "0",
+                "-an",
+                str(out),
+            ],
+            check=True,
+        )
+        if out.stat().st_size <= max_bytes:
+            break
+
+    size_bytes = out.stat().st_size
+    return {
+        "webp_path": str(out),
+        "start_s": round(start_s, 3),
+        "duration_s": round(duration_s / speed, 3),
+        "width": chosen[0],
+        "fps": chosen[1],
+        "quality": chosen[2],
         "file_size_bytes": size_bytes,
         "within_limit": size_bytes <= max_bytes,
     }

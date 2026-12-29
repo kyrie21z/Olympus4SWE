@@ -52,6 +52,9 @@ class DemoStep(BaseModel):
     action: DemoActionType
     selector: str | None = None
     fallback_xy: tuple[float, float] | None = None
+    focus_selector: str | None = None
+    focus_xy: tuple[float, float] | None = None
+    park_cursor_xy: tuple[float, float] | None = None
     max_drift_px: float | None = Field(default=None, gt=0.0, le=2000.0)
     require_visible: bool = True
     url: str | None = None
@@ -64,8 +67,9 @@ class DemoStep(BaseModel):
     type_delay_ms: int = Field(default=48, ge=5, le=500)
     move_duration_ms: int = Field(default=420, ge=50, le=3000)
     zoom: float = Field(default=1.0, ge=1.0, le=2.5)
-    zoom_hold_ms: int = Field(default=1200, ge=0, le=10000)
-    pause_after_ms: int = Field(default=900, ge=0, le=30000)
+    zoom_hold_ms: int = Field(default=1200, ge=0, le=60000)
+    pause_after_ms: int = Field(default=900, ge=0, le=60000)
+    keep_realtime: bool = False
     caption: str = ""
     chapter_title: str | None = None
     chapter_subtitle: str | None = None
@@ -88,6 +92,14 @@ class DemoStep(BaseModel):
             x, y = self.fallback_xy
             if x < 0 or y < 0:
                 raise ValueError("fallback_xy coordinates must be non-negative")
+        if self.focus_xy is not None:
+            fx, fy = self.focus_xy
+            if fx < 0 or fy < 0:
+                raise ValueError("focus_xy coordinates must be non-negative")
+        if self.park_cursor_xy is not None:
+            px, py = self.park_cursor_xy
+            if px < 0 or py < 0:
+                raise ValueError("park_cursor_xy coordinates must be non-negative")
         return self
 
 
@@ -104,6 +116,7 @@ class DemoScript(BaseModel):
     viewport_width: int = Field(default=1440, ge=640, le=3840)
     viewport_height: int = Field(default=900, ge=360, le=2160)
     fps: int = Field(default=24, ge=10, le=60)
+    enable_idle_speedup: bool = True
     steps: list[DemoStep] = Field(..., min_length=1)
     source_journey_id: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
@@ -132,11 +145,22 @@ class CameraKeyframe(BaseModel):
     t_ms: int = Field(..., ge=0)
     x: float = Field(..., ge=0.0)
     y: float = Field(..., ge=0.0)
+    focus_x: float | None = Field(default=None, ge=0.0)
+    focus_y: float | None = Field(default=None, ge=0.0)
     zoom: float = Field(default=1.0, ge=1.0, le=2.5)
     event: CameraEventType
     step_index: int = Field(default=-1, ge=-1)
     caption: str = ""
-    zoom_hold_ms: int = Field(default=0, ge=0, le=10000)
+    zoom_hold_ms: int = Field(default=0, ge=0, le=60000)
+    keep_realtime: bool = False
+
+    @property
+    def effective_focus(self) -> tuple[float, float]:
+        """Return explicit camera focus coordinates if decoupled, else pointer ``(x, y)``."""
+        return (
+            self.focus_x if self.focus_x is not None else self.x,
+            self.focus_y if self.focus_y is not None else self.y,
+        )
 
 
 class ChapterMarker(BaseModel):

@@ -390,6 +390,7 @@ def verify_demo_video(
     intro_card_s: float = 2.0,
     has_outro_card: bool = False,
     forensic_errors_count: int = 0,
+    sample_points: list[tuple[str, float, bool]] | None = None,
 ) -> DemoQAReport:
     """Run frame extraction, visual QA assertions, 6-up storyboard, and Markdown report."""
     out_dir = output_dir.resolve()
@@ -411,19 +412,23 @@ def verify_demo_video(
     if forensic_errors_count > 0:
         failures.append(f"Forensic sidecar recorded {forensic_errors_count} console/HTTP error(s)")
 
-    sample_points = select_qa_sample_points(
-        probe.duration_s,
-        camera_track,
-        intro_card_s=intro_card_s,
-        has_intro_card=has_intro_card,
-        has_outro_card=has_outro_card,
+    resolved_points = (
+        sample_points
+        if sample_points is not None
+        else select_qa_sample_points(
+            probe.duration_s,
+            camera_track,
+            intro_card_s=intro_card_s,
+            has_intro_card=has_intro_card,
+            has_outro_card=has_outro_card,
+        )
     )
 
     checks: list[DemoQAFrameCheck] = []
     rgb_buffers: list[bytes] = []
     storyboard_inputs: list[tuple[str, float, Path]] = []
 
-    for idx, (label, ts, is_card) in enumerate(sample_points):
+    for idx, (label, ts, is_card) in enumerate(resolved_points):
         png_path = frames_dir / f"frame_{idx + 1:02d}_{label}.png"
         extract_frame_png(mp4_path, ts, png_path)
         rgb = _sample_rgb_at(mp4_path, ts, w=320, h=180)

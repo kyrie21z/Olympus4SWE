@@ -64,6 +64,22 @@ class TargetBox:
         return (self.x + self.width / 2.0, self.y + self.height / 2.0)
 
 
+def visible_box_center(
+    box: TargetBox,
+    *,
+    viewport_width: int,
+    viewport_height: int,
+) -> tuple[float, float] | None:
+    """Return center of ``box`` intersected with viewport bounds, or ``None`` if off-screen."""
+    x0 = max(0.0, min(float(viewport_width), box.x))
+    y0 = max(0.0, min(float(viewport_height), box.y))
+    x1 = max(0.0, min(float(viewport_width), box.x + box.width))
+    y1 = max(0.0, min(float(viewport_height), box.y + box.height))
+    if x1 - x0 <= 0.0 or y1 - y0 <= 0.0:
+        return None
+    return ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+
+
 def validate_target_box(
     box: TargetBox | None,
     *,
@@ -408,6 +424,68 @@ def _resolve_step_target(
     )
 
 
+def _resolve_step_focus(
+    page: Any,
+    step: DemoStep,
+    *,
+    step_index: int,
+    viewport_width: int,
+    viewport_height: int,
+    output_dir: Path,
+    timeout_ms: int = 8000,
+) -> tuple[float, float] | None:
+    """Resolve optional decoupled camera focus coordinates (content-first framing)."""
+    if step.focus_selector:
+        locator = page.locator(step.focus_selector).first
+        try:
+            locator.wait_for(state="visible", timeout=min(timeout_ms, 5000))
+            raw_box = locator.bounding_box()
+        except Exception as exc:
+            if step.focus_xy is not None:
+                return step.focus_xy
+            shot = _capture_drift_screenshot(page, output_dir, step_index)
+            raise DemoReplayDriftError(
+                step_index=step_index,
+                selector=step.focus_selector,
+                fallback_xy=step.focus_xy,
+                reason=f"focus_selector wait failed ({type(exc).__name__}): {exc}",
+                screenshot_path=shot,
+            ) from exc
+
+        if raw_box is not None:
+            tbox = TargetBox(
+                x=float(raw_box["x"]),
+                y=float(raw_box["y"]),
+                width=float(raw_box["width"]),
+                height=float(raw_box["height"]),
+                visible=bool(locator.is_visible()),
+            )
+            center = visible_box_center(
+                tbox,
+                viewport_width=viewport_width,
+                viewport_height=viewport_height,
+            )
+            if center is not None:
+                return center
+        if step.focus_xy is not None:
+            return step.focus_xy
+        shot = _capture_drift_screenshot(page, output_dir, step_index)
+        raise DemoReplayDriftError(
+            step_index=step_index,
+            selector=step.focus_selector,
+            reason="focus_selector has no visible intersection with viewport",
+            screenshot_path=shot,
+        )
+
+    if step.focus_xy is not None:
+        fx, fy = step.focus_xy
+        return (
+            max(0.0, min(float(viewport_width), fx)),
+            max(0.0, min(float(viewport_height), fy)),
+        )
+    return None
+
+
 def record_demo_script(
     script: DemoScript,
     output_dir: Path,
@@ -573,16 +651,32 @@ def record_demo_script(
                     elif step.action == "double_click":
                         _safe_pulse_overlay(page, tx, ty)
                         page.mouse.dblclick(tx, ty)
+                    if step.focus_selector:
+                        page.wait_for_timeout(160)
+                    focus_pt = _resolve_step_focus(
+                        page,
+                        step,
+                        step_index=idx,
+                        viewport_width=script.viewport_width,
+                        viewport_height=script.viewport_height,
+                        output_dir=out_dir,
+                        timeout_ms=step_timeout_ms,
+                    )
+                    if step.park_cursor_xy is not None:
+                        move_smooth(step.park_cursor_xy[0], step.park_cursor_xy[1], 220)
                     keyframes.append(
                         CameraKeyframe(
                             t_ms=action_t,
                             x=tx,
                             y=ty,
+                            focus_x=focus_pt[0] if focus_pt is not None else None,
+                            focus_y=focus_pt[1] if focus_pt is not None else None,
                             zoom=step.zoom,
                             event=step.action,
                             step_index=idx,
                             caption=step.caption,
                             zoom_hold_ms=step.zoom_hold_ms,
+                            keep_realtime=step.keep_realtime,
                         )
                     )
                 elif step.action == "type":
@@ -603,11 +697,22 @@ def record_demo_script(
                         page.keyboard.press("Control+A")
                         page.keyboard.press("Backspace")
                     action_t = now_ms()
+                    focus_pt = _resolve_step_focus(
+                        page,
+                        step,
+                        step_index=idx,
+                        viewport_width=script.viewport_width,
+                        viewport_height=script.viewport_height,
+                        output_dir=out_dir,
+                        timeout_ms=step_timeout_ms,
+                    )
                     keyframes.append(
                         CameraKeyframe(
                             t_ms=action_t,
                             x=cursor_pos[0],
                             y=cursor_pos[1],
+                            focus_x=focus_pt[0] if focus_pt is not None else None,
+                            focus_y=focus_pt[1] if focus_pt is not None else None,
                             zoom=step.zoom,
                             event="type",
                             step_index=idx,
@@ -616,23 +721,42 @@ def record_demo_script(
                                 step.zoom_hold_ms,
                                 len(step.text or "") * step.type_delay_ms + 500,
                             ),
+                            keep_realtime=step.keep_realtime,
                         )
                     )
                     page.keyboard.type(step.text or "", delay=step.type_delay_ms)
                     if step.press_enter:
                         page.keyboard.press("Enter")
+                    if step.park_cursor_xy is not None:
+                        move_smooth(step.park_cursor_xy[0], step.park_cursor_xy[1], 220)
                 elif step.action == "press":
                     page.keyboard.press(step.key or "Escape")
+                    if step.focus_selector:
+                        page.wait_for_timeout(160)
+                    focus_pt = _resolve_step_focus(
+                        page,
+                        step,
+                        step_index=idx,
+                        viewport_width=script.viewport_width,
+                        viewport_height=script.viewport_height,
+                        output_dir=out_dir,
+                        timeout_ms=step_timeout_ms,
+                    )
+                    if step.park_cursor_xy is not None:
+                        move_smooth(step.park_cursor_xy[0], step.park_cursor_xy[1], 220)
                     keyframes.append(
                         CameraKeyframe(
                             t_ms=now_ms(),
                             x=cursor_pos[0],
                             y=cursor_pos[1],
+                            focus_x=focus_pt[0] if focus_pt is not None else None,
+                            focus_y=focus_pt[1] if focus_pt is not None else None,
                             zoom=step.zoom,
                             event="press",
                             step_index=idx,
                             caption=step.caption,
                             zoom_hold_ms=step.zoom_hold_ms,
+                            keep_realtime=step.keep_realtime,
                         )
                     )
                 elif step.action == "scroll":
@@ -652,29 +776,58 @@ def record_demo_script(
                     for _ in range(increments):
                         page.mouse.wheel(step.dx / increments, step.dy / increments)
                         page.wait_for_timeout(55)
+                    action_t = now_ms()
+                    focus_pt = _resolve_step_focus(
+                        page,
+                        step,
+                        step_index=idx,
+                        viewport_width=script.viewport_width,
+                        viewport_height=script.viewport_height,
+                        output_dir=out_dir,
+                        timeout_ms=step_timeout_ms,
+                    )
+                    if step.park_cursor_xy is not None:
+                        move_smooth(step.park_cursor_xy[0], step.park_cursor_xy[1], 220)
                     keyframes.append(
                         CameraKeyframe(
-                            t_ms=now_ms(),
+                            t_ms=action_t,
                             x=cursor_pos[0],
                             y=cursor_pos[1],
+                            focus_x=focus_pt[0] if focus_pt is not None else None,
+                            focus_y=focus_pt[1] if focus_pt is not None else None,
                             zoom=step.zoom,
                             event="scroll",
                             step_index=idx,
                             caption=step.caption,
                             zoom_hold_ms=step.zoom_hold_ms,
+                            keep_realtime=step.keep_realtime,
                         )
                     )
                 elif step.action == "wait":
+                    if step.park_cursor_xy is not None:
+                        move_smooth(step.park_cursor_xy[0], step.park_cursor_xy[1], 220)
+                    focus_pt = _resolve_step_focus(
+                        page,
+                        step,
+                        step_index=idx,
+                        viewport_width=script.viewport_width,
+                        viewport_height=script.viewport_height,
+                        output_dir=out_dir,
+                        timeout_ms=step_timeout_ms,
+                    )
                     keyframes.append(
                         CameraKeyframe(
                             t_ms=now_ms(),
                             x=cursor_pos[0],
                             y=cursor_pos[1],
+                            focus_x=focus_pt[0] if focus_pt is not None else None,
+                            focus_y=focus_pt[1] if focus_pt is not None else None,
                             zoom=step.zoom,
                             event="wait",
                             step_index=idx,
                             caption=step.caption,
                             zoom_hold_ms=step.zoom_hold_ms,
+                            keep_realtime=step.keep_realtime,
                         )
                     )
 

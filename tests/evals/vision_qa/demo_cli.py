@@ -244,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             outro_title=outro_t,
             outro_subtitle=outro_s,
             style=StudioStyle(fps=script.fps),
-            enable_idle_speedup=not ns.no_idle_speedup,
+            enable_idle_speedup=(not ns.no_idle_speedup) and script.enable_idle_speedup,
             export_webp=ns.webp,
             work_dir=work_dir,
         )

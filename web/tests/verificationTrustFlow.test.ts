@@ -2162,3 +2162,60 @@ test("planChapterReceiptOwnership does not let a foreign receipt starve a curren
     ["rcpt-group-local"],
   );
 });
+
+test("planChapterReceiptOwnership still promotes single-turn delivery receipt when user message timestamp is newer than backdated delegation", () => {
+  const rcpt = makeReceipt({
+    receipt_id: "rcpt-wave1b-single-turn",
+    run_id: "run-wave1b-delivered",
+    project_slug: "wave1b-app",
+    created_at: "2026-12-27T14:15:00Z",
+  });
+  const chapter = {
+    thread: { thread_id: "zeus-wave1b-main", created_at: "2026-12-29T10:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T10:00:00.100Z", project_slug: "wave1b-app" },
+      { role: "assistant", created_at: "2026-12-29T10:00:00.200Z", project_slug: "wave1b-app" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-wave1b-001",
+        zeus_thread_id: "zeus-wave1b-main",
+        project_slug: "wave1b-app",
+        kind: "project_hermes" as const,
+        objective: "Deliver wave1b-app",
+        status: "completed" as const,
+        dispatched_run_ids: ["run-wave1b-delivered"],
+        created_at: "2026-12-29T09:46:00Z",
+        updated_at: "2026-12-29T09:57:00Z",
+      },
+    ],
+    escalations: [
+      {
+        escalation_id: "esc-wave1b-old-ruling",
+        delegation_id: "del-wave1b-001",
+        zeus_thread_id: "zeus-wave1b-main",
+        run_id: "run-wave1b-delivered",
+        project_slug: "wave1b-app",
+        scope: "user_inbox" as const,
+        category: "approval" as const,
+        status: "user_resolved" as const,
+        question_summary: "Confirm spec",
+        ruling_payload: { post_approve_action: "handoff_hermes" },
+        created_at: "2026-12-29T09:46:00Z",
+        updated_at: "2026-12-29T09:47:00Z",
+      },
+    ],
+  };
+
+  const plan = planChapterReceiptOwnership(
+    [chapter],
+    { "wave1b-app": [rcpt] },
+    2,
+    { currentSessionId: "zeus-wave1b-main" },
+  );
+  assert.equal(plan.receiptByEscalationId.has("esc-wave1b-old-ruling"), false);
+  assert.deepEqual(
+    (plan.deliveryReceiptsByChapterIdx.get(0) ?? []).map((r) => r.receipt_id),
+    ["rcpt-wave1b-single-turn"],
+  );
+});

@@ -1029,14 +1029,21 @@ function shouldPromoteReceiptToChapterBottom(
   if (anchorMs === null) return false;
   const messages = chapter.messages ?? [];
   let latestAssistantMs: number | null = null;
-  let latestUserMs: number | null = null;
+  let earliestAssistantMs: number | null = null;
+  let hasUserAtOrBeforeAnchor = false;
+  const userAfterAnchorMs: number[] = [];
   for (const m of messages) {
     const ms = parseIsoMs(m.created_at);
     if (ms === null) continue;
-    if (m.role === "assistant" && (latestAssistantMs === null || ms > latestAssistantMs)) {
-      latestAssistantMs = ms;
-    } else if (m.role === "user" && (latestUserMs === null || ms > latestUserMs)) {
-      latestUserMs = ms;
+    if (m.role === "assistant") {
+      if (latestAssistantMs === null || ms > latestAssistantMs) latestAssistantMs = ms;
+      if (earliestAssistantMs === null || ms < earliestAssistantMs) earliestAssistantMs = ms;
+    } else if (m.role === "user") {
+      if (ms <= anchorMs) {
+        hasUserAtOrBeforeAnchor = true;
+      } else {
+        userAfterAnchorMs.push(ms);
+      }
     }
   }
   if (latestAssistantMs === null || latestAssistantMs <= anchorMs) return false;
@@ -1053,10 +1060,19 @@ function shouldPromoteReceiptToChapterBottom(
     }
   }
 
+  let latestSubsequentUserMs: number | null = null;
+  for (const ms of userAfterAnchorMs) {
+    const isSubsequentTurn =
+      hasUserAtOrBeforeAnchor || (earliestAssistantMs !== null && earliestAssistantMs < ms);
+    if (isSubsequentTurn && (latestSubsequentUserMs === null || ms > latestSubsequentUserMs)) {
+      latestSubsequentUserMs = ms;
+    }
+  }
+
   const receiptMs = parseIsoMs(receiptIso);
   const cutoffMs = receiptMs !== null ? Math.max(anchorMs, receiptMs) : anchorMs;
-  if (latestUserMs !== null && latestUserMs > anchorMs) {
-    if (latestUserMs > cutoffMs || latestAssistantMs <= cutoffMs) {
+  if (latestSubsequentUserMs !== null) {
+    if (latestSubsequentUserMs > cutoffMs || latestAssistantMs <= cutoffMs) {
       return false;
     }
   }

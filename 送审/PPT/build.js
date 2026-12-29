@@ -75,62 +75,61 @@ function getAssetMeta(filename) {
 
 // ---------- Speaker Notes (Natural spoken Chinese, ~150-200 chars/slide, ~2050-2150 chars total) ----------
 const NOTES = {
-  1: `各位老师、同学好，今天汇报我们的项目 Olympus4SWE，当前版本 v0.5.1。
-现在大模型写代码已经很强了，我们想解决的是下一个问题：怎么让一个人只守着一个对话框，就能同时推进好几个真实项目？
-核心思路就两件事：一是少打扰人，别让人在七八个终端窗口之间来回切屏监工；二是把底线交给隔离环境和独立验货，人只做关键拍板。
-接下来 12 分钟，我沿着需求、执行、验证和长期积累这条线展开。`,
+  1: `各位老师、同学好，今天汇报我们的项目 Olympus4SWE，当前版本 v0.6.0。
+现在大模型写代码已经很强了，我们想解决的是下一个问题：怎么让一个人只守着一个对话框，就能同时放心推进好几个真实项目？
+核心思路就两件事：一是少打扰人，把界面做到极简克制，别让人在七八个终端窗口之间来回切屏监工；二是把底线交给隔离环境和冷启动独立验货，人只做关键拍板。
+接下来 12 分钟，我沿着需求对齐、并发执行、独立验货和跨轮上下文演进这条线展开。`,
 
   2: `先聊一个大实话：其实高级工程师盯着一个 Coding Agent 也能写出好产品，但代价是全天候当保姆。
 我们想做的是把原本靠人肉盯的底线交给隔离环境和确定性规则，让人只做关键拍板，就能同时推进好几个项目。
-真要同时管几个项目，四个麻烦会立刻冒出来：需求易漏边界或聊跑偏；多窗口切屏还容易锁库串台；Agent 自写自审甚至偷改测试凑绿灯；日志全吐太吵、全藏怕卡死，历史踩坑还不留下来。`,
+真要同时管几个项目，四个麻烦会立刻冒出来：需求易漏边界或聊跑偏；多窗口切屏还容易锁库串台；Agent 自写自审甚至偷改测试凑绿灯；日志全吐太吵、全藏怕卡死，历史踩坑也留不到下一轮。`,
 
-  3: `为了让人敢放手，我们把系统拆成四个分工明确的模块，前台只留一个入口。
-最前面是 Zeus，平时你只需要跟这一个对话框聊天，对齐需求、点拍板，派出去就立刻返回，绝不卡主界面。
-后台由 Hermes 按项目分车道调度，真正写代码的 Hephaestus 直接调用隔离目录里的外部 CLI，互不干扰。
-写完后交给独立的 Argus 真跑验货；底层的 Nyx 负责把项目背景和踩过的坑记在本地。`,
+  3: `为了让人敢放手，我们把系统拆成六个边界清晰的实体，前台只留一个入口。
+最前面是 Zeus 主控裁决，开工前由 Olympus Council 四席铜版圆章议事席多视角挑刺收口。
+确认后交由 Hermes 按项目分车道编排调度，真正写代码的 Hephaestus 走外部 CLI，在独立 git worktree、write_scope 和 DiffGate 三重物理围栏内施工。
+写完由冷启动的 Argus 独立验货并用零胶囊绿灯收据替人减负；底层的 Nyx 跨轮演进上下文系统把项目摘要和真实踩坑落成本地 Markdown，下轮自动带入。`,
 
   4: `先看需求怎么聊清楚。老实说，这四个视角要防的风险，跟传统 PM、架构师、QA 其实差不多。
 那为什么要换名字呢？实测里一旦给模型贴上“架构师”标签，它在需求期就会忍不住开始画表结构、挑框架。
-所以我们拿掉岗位头衔，只留四个讨论视角：Captain 主持收口，Researcher 梳理场景，Logician 查逻辑边界，Critic 专门挑刺。
-右边是新版 B1 浮雕议事席的实机画面：四位按顺序发言并互相挑刺，人一改需求旧争议自动划掉，主对话依然很清爽。`,
+所以我们拿掉岗位头衔，只留 Olympus Council 四个讨论视角：Captain 主持收口，Researcher 梳理场景，Logician 查逻辑边界，Critic 专门挑刺。
+右边是 v0.6.0 实机画面：T3 极简无边界顶栏配 B1 四席铜版圆章议事席，四位轮流发言交叉挑刺，并自动带入上轮 Nyx 沉淀的窄屏排版教训。`,
 
-  5: `需求拍板后进入执行。多项目同时跑最怕三件事：长任务把聊天框卡死、多个进程抢写一个数据库锁死、审批时点错项目串台。
-我们的解法很直接：Zeus 派完单立刻返回，每个项目分到自己的 Hermes 车道、独立 git worktree 目录和独立 SQLite 写锁；哪怕进程被强杀，重启也会自动对账，把残留任务清干净。
-看右边实机，一个对话框同时跑 F3 和 F5，Dock 按项目分组拍板互不打架；实测并行重叠 484 秒，锁冲突和串台都是 0。`,
+  5: `需求拍板后进入执行。多项目同时跑最怕三件事：长任务把聊天框卡死、多个进程抢写一个数据库锁死、越界乱改文件或强杀留僵尸。
+我们的解法很直接：Zeus 派完单立刻返回，每个项目分到独立的 Hermes 异步车道和 SQLite 分库写锁；Hephaestus 在独立 git worktree 里受 write_scope 白名单和 DiffGate 硬围栏约束施工，哪怕强杀重启也能自动冷对账清零。
+看右边 v0.6.0 的 L2 四列动态执行拓扑：Zeus 派单、Hermes 编排、Hephaestus 执行与计划、Argus 必过护栏一字排开；实测双项目并行重叠 484 秒，锁冲突和串台都是 0。`,
 
   6: `代码写完怎么让人放心？我们的底线就一句：干活的人绝不能自己给自己打满分。
-第一，Argus 在全新的 os_bwrap 沙箱里冷启动，真拉服务、真开浏览器验货，没验到的项诚实标黄。
-第二，Test-Diff 专门盯着测试文件的改动，防止 Agent 偷改考卷；第三，连续两轮不过自动叫停，把证据交给人拍板。
-右上正负对照很直观：T4a 合理改测试放行，T4b 故意弱化断言直接拦下。右下两例是真抓出的 Bug，窄屏错位和并发 500，第二轮自动修绿。`,
+第一，Argus 在全新 os_bwrap 沙箱里冷启动，真拉服务、真开浏览器验货，没验到的项诚实标黄，通过后用零胶囊绿灯收据帮人消减审阅负担。
+第二，Test-Diff 专门盯着测试改动，防止 Agent 偷改考卷；第三，连续两轮不过自动叫停，带证据交人拍板。
+右上正负对照很直观：T4a 合理改测试放行，T4b 故意弱化断言当场拦下。右下是 BlackNote v2 双轮真机战果：首轮真抓出 390px 顶栏溢出和中屏底栏重叠，返工修绿从 13/16 到 16/16 并沉淀进 Nyx，次轮首次验货 13/13 一次全过、零排版返工。`,
 
-  7: `系统跑得再稳，界面把人看累了还是不敢放手。我们踩出一个很实用的体会：要把“放心”和“活着”分开看。
-以前日志全铺在屏幕上，人根本看不过来；可全收起来，后台安静一两分钟，心里又发慌怕它断网或死循环了。
-所以 v0.5.1 默认像左下这样，只留左上角一条微条告诉你阶段和存活心跳，中间对话框完完整整居中。
-真想查细节时，像右下这样点开悬浮拓扑，再点一下就能进 L2 审计页，平时绝不刷屏打扰。`,
+  7: `系统跑得再稳，界面把人看累了还是不敢放手。我们踩出一个很实用的体会：要把“放心”和“活着”拆开看。
+以前日志全铺、重框胶囊堆满屏，人根本看不过来；可全收起来，后台安静两分钟心里又发慌。
+所以 v0.6.0 把 L0 主台做成左图这种极简质感：无边界顶栏、左侧三项目脉冲、官方模型品牌图标，交付完直接给出 Argus 零胶囊绿灯验货收据。
+平时一眼确认它活着且验货绿灯；真想核查细节时，像右图一键点开完整验货证据包，逐条清单和真实截图画廊全在手边，也能直达 L2 拓扑。`,
 
-  8: `说完单次交付，再看长期积累，也就是 Nyx。
-现在很多项目喜欢给 Agent 接复杂的向量库，用久了发现既像黑盒不好查，又往里攒了一堆过时的半成品噪音。
-Nyx 走极简路线：所有经验就是本地可读可改的 Markdown 文件。
-每次交付完，系统用纯代码刷新项目摘要，不浪费模型调用；只有像 Argus 先抓错再修绿这种真纠错，才提炼 1 条经验记下来。
-下次同项目再提需求自动带上，越用越省心。`,
+  8: `说完单次交付，再看跨轮演进，也就是 Nyx 上下文系统——我们不用黑盒外挂向量库，而是走纯本地极简路线。
+Nyx 走极简路线：所有偏好、项目摘要和避坑教训全存成本地可读可改的 Markdown 文件。
+交付后纯代码刷新项目摘要，不浪费模型调用；只有当 Argus 真抓错再修绿时，才确定性记 1 条教训。
+下一轮开工前，系统把受控 2,000 字符以内的项目背景和教训自动注入 Olympus Council。BlackNote v2 实测里，第二轮召回 2 条排版教训后首次 13/13 一次通过，零排版返工，总耗时从 26 分 36 秒缩到 17 分 13 秒，省了 35%。`,
 
-  9: `我们没拿一次性玩具 Demo 充数，而是拿同一款技术笔记社区 BlackNote 连续打磨，先后交付了 F2 双栏详情和楼中楼评论、F3 收藏夹、F5 编辑删除和草稿预览。
-回到前面那句大实话：高级工程师盯着一个 Coding Agent 当然也能写出好产品，但人得全天候当保姆。
-我们把靠人肉盯的底线交给隔离环境和确定性规则，人只拍关键决定，F3 和 F5 就能同时并行 484 秒跑完。
-最终 118 项测试全过，浏览器端取证 0 报错。`,
+  9: `我们没拿一次性玩具 Demo 充数，而是用 Olympus4SWE 持续打磨同一款技术笔记社区 BlackNote v2，先后交付了多图瀑布流与双栏楼中楼详情、自定义收藏夹，以及编辑删除和跨轮响应式回归。
+右边是线上 3001 端口实拍的 BlackNote v2：极简黑白编辑部排版，自带 7 张真实图文封面和多图画廊角标。
+回到前面那句大实话：把靠人肉盯的底线交给物理围栏和独立验货，人只拍关键决定，就能稳稳迭代真实产品。
+最终 BlackNote v2 达到 144 项测试全绿，500 篇真图压测 772 RPS、P95 不足 5 毫秒，第二轮跨轮验货 13/13 一次过且零浏览器报错。`,
 
   10: `Bonus 第一部分分享我们踩出来的两条反直觉反思。
-第一是不自己造 Coding Agent。早期我们也写过内置编码循环，后来发现边缘情况修不完，于是干脆全删，用测试锁死，专心通过持久 CLI 和标准 MCP 把 pi、opencode、antigravity 这些外部强手管起来。
+第一是不自己造 Coding Agent。早期我们也写过内置编码循环，后来发现边缘情况修不完，于是干脆全删，用架构测试锁死，专心通过持久 CLI 和标准 MCP 把 pi、opencode、antigravity 这些外部强手管起来。
 第二是轨道改护栏，也就是 Rail 到 Fence。做工程很容易本能地写一堆静态流水线防 AI 出错，结果反把强模型绑死。
-我们拆掉了硬轨道，改成 Markdown Skill 软引导加隔离与验货硬护栏，净删 9,269 行代码，反而更稳。`,
+我们拆掉了硬轨道，改成 Markdown Skill 软引导加 worktree、write_scope、DiffGate 和独立验货硬护栏，净删 9,269 行代码，反而更稳。`,
 
   11: `第二个 Bonus 分享一个有意思的探索，也如实交代它的局限——只看屏幕点鼠标的 VisionQA。
 单测全绿时，网页按钮点不动或排版错位照样会发生。VisionQA 不读 DOM、不调业务接口，只看带 100 像素标尺的截屏，像真人一样找坐标点鼠标并自动录屏取证。
 它跑通了 8 支完整实录，抓出了好几个前端隐患。
 但我们也很坦诚：目前它跑一次耗时和算力成本偏高，还没深度合进日常主流程，怎么做成低成本的按需视觉验货，是下一步的重点。`,
 
-  12: `最后用一页总结。Olympus4SWE 做的事情很直接：把原本靠人肉盯的底线交给隔离环境和独立验货，让人只守一个对话框，就能同时推进好几个项目。
-我们落了四块核心能力：四视角对齐需求、单框多项目隔离并行、防作弊独立验货，以及克制界面和本地经验库。
+  12: `最后用一页总结。Olympus4SWE v0.6.0 做的事情很直接：把原本靠人肉盯的底线交给物理围栏和冷启动独立验货，让人只守一个对话框，就能同时放心托管多个真实项目。
+我们打通了六实体完整闭环：Zeus 极简主控、Olympus Council 四席对齐、Hermes 隔离调度、Hephaestus 围栏施工、Argus 独立验货，以及 Nyx 跨轮演进上下文系统。
 团队按三条互不干扰的开发线并行协作，全套代码、工程笔记和验收实录都已归档在仓库。汇报到此结束，欢迎各位老师批评指正、随时提问！`,
 };
 
@@ -225,7 +224,7 @@ function addFooter(s, num) {
     w: 0.24,
     h: 0.24,
   });
-  s.addText("Olympus4SWE · v0.5.1 课程预答辩", {
+  s.addText("Olympus4SWE · v0.6.0 课程预答辩", {
     x: MX + 0.32,
     y: 7.0,
     w: 6.0,
@@ -412,14 +411,14 @@ function addPainCard(s, x, y, w, h, title, body) {
     line: { type: "none" },
   });
 
-  addPill(s, (SLIDE_W - 4.4) / 2, 1.38, 4.4, 0.44, "课程预答辩  ·  12 分钟  ·  v0.5.1", {
+  addPill(s, (SLIDE_W - 4.4) / 2, 1.38, 4.4, 0.44, "课程预答辩  ·  12 分钟  ·  v0.6.0", {
     fill: PAL.amberSoft,
     color: PAL.amberDeep,
     fontSize: 14.5,
   });
 
   const logoSize = 1.0;
-  const wordW = 5.15;
+  const wordW = 6.35;
   const groupW = logoSize + 0.24 + wordW;
   const startX = (SLIDE_W - groupW) / 2;
   s.addImage({
@@ -467,7 +466,7 @@ function addPainCard(s, x, y, w, h, title, body) {
     line: { type: "none" },
   });
 
-  s.addText("四视角对齐需求   |   多项目隔离并发   |   独立真跑验货   |   本地 Markdown 记经验", {
+  s.addText("四视角对齐需求   |   多项目隔离并发   |   冷启动独立验货   |   Nyx 跨轮演进上下文", {
     x: MX,
     y: 4.74,
     w: CW,
@@ -533,7 +532,7 @@ function addPainCard(s, x, y, w, h, title, body) {
       title: "漏边界 · 聊跑偏",
       points: [
         "一个人提需求，很容易漏掉异常情况和边界条件",
-        "按 PM/架构/QA 扮演，模型总爱提前聊实现",
+        "按 PM / 架构 / QA 扮演，模型总爱提前聊实现",
       ],
     },
     {
@@ -644,36 +643,36 @@ function addPainCard(s, x, y, w, h, title, body) {
 }
 
 // ============================================================================
-// P3 · 四层全景架构 (1.0m) — Top Visual + 3 Bottom Anchors
+// P3 · 六实体统一架构 (1.0m) — Top Visual + 3 Bottom Anchors
 // ============================================================================
 {
   const s = newSlide(3);
-  addHeader(s, 3, "02 · ARCHITECTURE OVERVIEW", "整体设计：前台只留 1 个入口，后台 4 个模块各管各的");
+  addHeader(s, 3, "02 · ARCHITECTURE OVERVIEW", "整体设计：前台只留 1 个入口，后台六实体各守边界");
 
-  addContainedImage(s, "architecture-v05-overview.png", MX + 1.92, 1.4, CW - 3.84, 4.24, {
+  addContainedImage(s, "architecture-v06-overview.png", MX + (CW - 8.62) / 2, 1.38, 8.62, 4.26, {
     frame: true,
     frameFill: PAL.bg,
     frameBorder: PAL.border,
-    pad: 0.06,
+    pad: 0.04,
   });
 
   const anchors = [
     {
-      tag: "入口 · Zeus",
-      title: "1 个对话框管全局",
-      desc: "对齐需求、拍板派单，发完就回不卡人",
+      tag: "入口与对齐 · Zeus + Council",
+      title: "1 个对话框 + B1 四席议事",
+      desc: "主控裁决不卡顿，四席挑刺定标准",
       accent: PAL.amber,
     },
     {
-      tag: "干活 · Hermes + Hephaestus",
-      title: "按项目分开跑",
-      desc: "独立车道并发，外部 CLI 隔离写代码",
+      tag: "编排与施工 · Hermes + Hephaestus",
+      title: "按项目分车道隔离施工",
+      desc: "独立车道 + worktree / DiffGate 围栏",
       accent: PAL.amber,
     },
     {
-      tag: "验货与积累 · Argus + Nyx",
-      title: "独立验货 + 本地记坑",
-      desc: "干活绝不自评，坑点写进本地 Markdown",
+      tag: "验货与演进 · Argus + Nyx",
+      title: "冷启动验货 + 跨轮上下文",
+      desc: "独立沙箱绿灯，本地 Markdown 演进",
       accent: PAL.green,
     },
   ];
@@ -750,7 +749,7 @@ function addPainCard(s, x, y, w, h, title, body) {
     leftW,
     1.04,
     "痛点",
-    "一个人提需求容易漏边界；让模型扮演 PM/架构/QA，又总忍不住提前聊技术方案。"
+    "一个人提需求容易漏边界；让模型扮演 PM / 架构 / QA，又总忍不住提前聊技术方案。"
   );
 
   s.addText("拿掉岗位头衔，只保留四种讨论视角", {
@@ -835,7 +834,7 @@ function addPainCard(s, x, y, w, h, title, body) {
     }
   );
 
-  // Right: Single unified warm showcase card combining focused B1 Council Theater + 2x2 B1 Medallion Closeup
+  // Right: v0.6.0 T3 Minimalist Workbench + B1 Copperplate Medallion Council Theater
   addCard(s, rightX, 1.46, rightW, 5.28, {
     fill: PAL.cardSoft,
     border: PAL.border,
@@ -843,54 +842,18 @@ function addPainCard(s, x, y, w, h, title, body) {
     radius: 0.05,
   });
 
-  // Left half inside right showcase: Focused Olympus Council Round 2 Cross-Critique (390x670, aspect 0.582)
-  addContainedImage(s, "council-theater-focused.png", rightX + 0.14, 1.6, 2.86, 4.58, {
+  addContainedImage(s, "council-b1-v06.png", rightX + 0.14, 1.58, rightW - 0.28, 4.54, {
     frame: true,
     frameFill: PAL.bg,
     frameBorder: PAL.border,
     pad: 0.05,
   });
 
-  // Right half inside right showcase: B1 4-Medallion Closeup (726x750, aspect 0.968) + mini header pill
-  addPill(s, rightX + 3.16, 1.66, 2.88, 0.36, "B1 新古典浮雕徽章四席", {
-    fill: PAL.amberSoft,
-    color: PAL.amberDeep,
-    fontSize: 13.5,
-  });
-  addContainedImage(s, "council-avatars-2x2.png", rightX + 3.14, 2.14, 2.9, 3.04, {
-    frame: true,
-    frameFill: PAL.bg,
-    frameBorder: PAL.border,
-    pad: 0.06,
-  });
-  // Small real-world evidence stat box under the 2x2 medallions
-  addCard(s, rightX + 3.14, 5.3, 2.9, 0.88, {
-    fill: PAL.card,
-    border: PAL.border,
-    leftBar: PAL.amber,
-  });
-  s.addText(
-    [
-      { text: "BlackNote F2 实跑", options: { fontFace: FONT_ZH, fontSize: 13.5, bold: true, color: PAL.amberDeep, breakLine: true, paraSpaceAfter: 3 } },
-      { text: "2 轮产出 9 条定向挑刺", options: { fontFace: FONT_ZH, fontSize: 14, color: PAL.text } },
-    ],
-    {
-      x: rightX + 3.34,
-      y: 5.38,
-      w: 2.6,
-      h: 0.72,
-      valign: "middle",
-      margin: 0,
-      lang: "zh-CN",
-    }
-  );
-
-  // Unified bottom caption for Right showcase
-  s.addText("实机：左侧议事席实时画出 Round 2 交叉挑刺弧线，收敛后一键拍板", {
+  s.addText("实机（v0.6.0）：B1 四席铜版圆章圆桌挑刺 · 自动带入 Nyx 教训", {
     x: rightX + 0.14,
-    y: 6.3,
+    y: 6.24,
     w: rightW - 0.28,
-    h: 0.38,
+    h: 0.4,
     fontFace: FONT_ZH,
     fontSize: 13.5,
     bold: true,
@@ -928,25 +891,25 @@ function addPainCard(s, x, y, w, h, title, body) {
     border: PAL.border,
   });
   const execPts = [
-    ["派单立刻返回", "同框连发多项目，主界面不卡顿"],
-    ["项目物理隔离", "独立 Hermes 车道 + worktree"],
-    ["分库锁与恢复", "各写各库，强杀重启自动清理"],
-    ["Dock 分组拍板", "批 A 绝不碰 B，不丢草稿"],
+    ["Zeus 派单即返", "多项目同框连发，主界面不卡顿"],
+    ["Hermes 分车道", "按项目隔离调度与 SQLite 分库锁"],
+    ["Hephaestus", "worktree + write_scope + DiffGate"],
+    ["崩溃自动对账", "强杀清零孤儿进程，切项不丢草稿"],
   ];
   const execRuns = [];
   execPts.forEach(([k, v], i) => {
     execRuns.push({
       text: `▪  ${k}：`,
-      options: { fontFace: FONT_ZH, fontSize: 15.5, bold: true, color: PAL.amberDeep },
+      options: { fontFace: FONT_ZH, fontSize: 14.5, bold: true, color: PAL.amberDeep },
     });
     execRuns.push({
       text: v,
       options: {
         fontFace: FONT_ZH,
-        fontSize: 15.5,
+        fontSize: 14.5,
         color: PAL.text,
         breakLine: i < execPts.length - 1,
-        paraSpaceAfter: i < execPts.length - 1 ? 10 : 0,
+        paraSpaceAfter: i < execPts.length - 1 ? 12 : 0,
       },
     });
   });
@@ -1007,11 +970,11 @@ function addPainCard(s, x, y, w, h, title, body) {
     });
   });
 
-  addContainedImage(s, "multiproject-dock-showcase.png", rightX, 1.46, rightW, 5.28, {
+  addContainedImage(s, "l2-dynamic-topology-v06.png", rightX, 1.46, rightW, 5.28, {
     frame: true,
     frameFill: PAL.cardSoft,
     pad: 0.1,
-    caption: "实机：一个对话框同时推进 F3 和 F5，按项目分组拍板",
+    caption: "L2 四列动态拓扑：Zeus → Hermes → Hephaestus → Argus",
     captionBold: true,
     captionColor: PAL.text,
   });
@@ -1041,8 +1004,8 @@ function addPainCard(s, x, y, w, h, title, body) {
   const defenses = [
     {
       num: "01",
-      title: "独立的 Argus 验货（os_bwrap）",
-      desc: "在全新沙箱拉起真服务和浏览器验货；没测到的诚实标黄，绝不充绿。",
+      title: "Argus 冷启动独立验货与注意力消减",
+      desc: "全新 os_bwrap 沙箱重启真服务与浏览器；零胶囊绿灯收据减负，未测诚实标黄。",
       accent: PAL.green,
     },
     {
@@ -1202,17 +1165,17 @@ function addPainCard(s, x, y, w, h, title, body) {
     border: PAL.border,
     leftBar: PAL.green,
   });
-  addPill(s, rightX + 0.26, 4.48, 4.55, 0.36, "Argus 第 1 轮真抓出 Bug → 第 2 轮自动修绿", {
+  addPill(s, rightX + 0.26, 4.48, 5.15, 0.36, "Argus 实机战果：先抓真 Bug → 沉淀教训 → 跨轮一次过", {
     fill: PAL.greenSoft,
     color: PAL.green,
-    fontSize: 14,
+    fontSize: 13.5,
   });
   s.addText(
     [
-      { text: "▪  F2 窄屏排版重叠：", options: { fontFace: FONT_ZH, fontSize: 15.5, bold: true, color: PAL.text } },
-      { text: "真机浏览器抓出 CSS Grid 窄屏错位 → 自动修好过检", options: { fontFace: FONT_ZH, fontSize: 15.5, color: PAL.muted, breakLine: true, paraSpaceAfter: 10 } },
-      { text: "▪  F3 并发 HTTP 500：", options: { fontFace: FONT_ZH, fontSize: 15.5, bold: true, color: PAL.text } },
-      { text: "抓出默认收藏夹懒创建竞态 → 补约束后全绿", options: { fontFace: FONT_ZH, fontSize: 15.5, color: PAL.muted } },
+      { text: "▪  首轮真抓两处排版硬伤：", options: { fontFace: FONT_ZH, fontSize: 15, bold: true, color: PAL.text } },
+      { text: "390px 顶栏溢出与中屏底栏重叠，返工修绿（13/16 → 16/16）", options: { fontFace: FONT_ZH, fontSize: 15, color: PAL.muted, breakLine: true, paraSpaceAfter: 10 } },
+      { text: "▪  次轮（R2）13/13 一次过：", options: { fontFace: FONT_ZH, fontSize: 15, bold: true, color: PAL.text } },
+      { text: "自动带入 2 条先红后绿教训，跨轮零排版返工", options: { fontFace: FONT_ZH, fontSize: 15, color: PAL.muted } },
     ],
     {
       x: rightX + 0.26,
@@ -1228,28 +1191,28 @@ function addPainCard(s, x, y, w, h, title, body) {
 }
 
 // ============================================================================
-// P7 · Highlight 4（全局交互）：克制的界面：把「放心」和「活着」拆开看 (1.0m)
+// P7 · Highlight 4（全局交互）：克制的界面：L0 极简专注，把「放心」和「活着」拆开看 (1.0m)
 // ============================================================================
 {
   const s = newSlide(7);
-  addHeader(s, 7, "06 · HIGHLIGHT 4 · CALM UX", "克制的界面：把「放心」和「活着」拆开看");
+  addHeader(s, 7, "06 · HIGHLIGHT 4A · CALM UX", "克制的界面：L0 极简专注，把「放心」和「活着」拆开看");
 
   const topCards = [
     {
-      tag: "痛点 · 看多太累，藏了发慌",
-      body: "日志全摊开会把人看晕；全藏起来，后台安静两分钟又怕它卡死了。",
+      tag: "痛点 · 重框刷屏太累，全藏发慌",
+      body: "日志和胶囊堆满屏会把人看晕；全藏起来，后台安静两分钟又怕它卡死了。",
       accent: PAL.amber,
       fill: PAL.card,
     },
     {
-      tag: "默认态 · 一眼知道它活着",
-      body: "左舞台收成左上角悬浮微条（阶段 + 心跳），中间对话 100% 居中。",
+      tag: "L0 主台 · 极简聚焦一眼放心",
+      body: "无边界顶栏、三项目脉冲与官方模型图标；交付直出 Argus 零胶囊绿灯收据。",
       accent: PAL.amber,
       fill: PAL.cardSoft,
     },
     {
-      tag: "按需态 · 想查再展开看全貌",
-      body: "L0/L1/L2 分层：点一下展开剧场或进度拓扑，再点直达完整审计页。",
+      tag: "按需下钻 · 证据与拓扑一键展开",
+      body: "点开收据即看逐条清单与真实截图画廊，点微条直达 L2 四列动态执行拓扑。",
       accent: PAL.green,
       fill: PAL.cardSoft,
     },
@@ -1269,7 +1232,7 @@ function addPainCard(s, x, y, w, h, title, body) {
       w: w3 - 0.34,
       h: 0.34,
       fontFace: FONT_ZH,
-      fontSize: 16,
+      fontSize: 15.5,
       bold: true,
       color: c.accent === PAL.green ? PAL.green : PAL.amberDeep,
       valign: "middle",
@@ -1282,7 +1245,7 @@ function addPainCard(s, x, y, w, h, title, body) {
       w: w3 - 0.34,
       h: 0.82,
       fontFace: FONT_ZH,
-      fontSize: 15,
+      fontSize: 14.5,
       color: PAL.text,
       lineSpacingMultiple: 1.28,
       valign: "top",
@@ -1296,168 +1259,102 @@ function addPainCard(s, x, y, w, h, title, body) {
   const imgY = 2.98;
   const imgH = 3.8;
 
-  addContainedImage(s, "ux-collapsed-centered.png", MX, imgY, imgW, imgH, {
+  addContainedImage(s, "l0-workbench-v06.png", MX, imgY, imgW, imgH, {
     frame: true,
     frameFill: PAL.cardSoft,
     pad: 0.1,
-    caption: "默认态：左上悬浮微条（阶段 + 心跳）· 中间对话 100% 居中",
+    caption: "L0 极简主台：无边界顶栏 · 三项目脉冲 · 零胶囊绿灯收据",
     captionBold: true,
     captionColor: PAL.text,
   });
 
-  addContainedImage(s, "ux-expanded-topology.png", MX + imgW + imgGap, imgY, imgW, imgH, {
+  addContainedImage(s, "verify-evidence-v06.png", MX + imgW + imgGap, imgY, imgW, imgH, {
     frame: true,
     frameFill: PAL.cardSoft,
     pad: 0.1,
-    caption: "按需展开：悬浮拓扑（实线在跑 / 虚线计划）· 直达 L2",
+    caption: "按需下钻：Argus 完整验货证据包 · 逐条清单与真实截图画廊",
     captionBold: true,
     captionColor: PAL.text,
   });
 }
 
 // ============================================================================
-// P8 · Highlight 4（长期积累）：Nyx 本地经验库：纯 Markdown，只记真踩过的坑 (0.9m)
+// P8 · Highlight 4（跨轮演进）：Nyx 跨轮演进上下文系统 (0.9m)
 // ============================================================================
 {
   const s = newSlide(8);
-  addHeader(s, 8, "07 · HIGHLIGHT 4 · NYX CONTEXT", "Nyx 本地经验库：纯 Markdown，只记真踩过的坑");
+  addHeader(s, 8, "07 · HIGHLIGHT 4B · NYX CONTEXT SYSTEM", "Nyx 跨轮演进上下文系统：纯本地 Markdown，只记真踩过的坑");
 
-  const gap2 = 0.33;
-  const w2 = (CW - gap2) / 2;
+  const leftW = 5.52;
+  const rightX = MX + leftW + 0.33;
+  const rightW = CW - leftW - 0.33;
 
-  addCard(s, MX, 1.46, w2, 1.88, {
+  // Pain + Solution compact card
+  addCard(s, MX, 1.46, leftW, 1.32, {
     fill: PAL.card,
     border: PAL.border,
     leftBar: PAL.amber,
   });
-  s.addText("痛点 · 每次都要从头交代", {
-    x: MX + 0.26,
-    y: 1.62,
-    w: w2 - 0.44,
-    h: 0.38,
-    fontFace: FONT_ZH,
-    fontSize: 18,
-    bold: true,
-    color: PAL.amberDeep,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
   s.addText(
     [
-      { text: "▪  一开新需求就得重新讲一遍项目结构和历史坑", options: { fontFace: FONT_ZH, fontSize: 16, color: PAL.text, breakLine: true, paraSpaceAfter: 8 } },
-      { text: "▪  外挂向量库像黑盒，不好查改，还容易攒废话", options: { fontFace: FONT_ZH, fontSize: 16, color: PAL.text } },
+      { text: "痛点：", options: { fontFace: FONT_ZH, fontSize: 14.5, bold: true, color: PAL.amberDeep } },
+      { text: "新需求总要重讲背景；外挂向量库像黑盒还攒噪音。", options: { fontFace: FONT_ZH, fontSize: 14.5, color: PAL.text, breakLine: true, paraSpaceAfter: 8 } },
+      { text: "解法：", options: { fontFace: FONT_ZH, fontSize: 14.5, bold: true, color: PAL.green } },
+      { text: "纯本地 Markdown，零向量库，按项目 slug 隔离召回。", options: { fontFace: FONT_ZH, fontSize: 14.5, color: PAL.text } },
     ],
     {
-      x: MX + 0.26,
-      y: 2.12,
-      w: w2 - 0.44,
-      h: 1.08,
-      lineSpacingMultiple: 1.32,
-      valign: "top",
+      x: MX + 0.24,
+      y: 1.54,
+      w: leftW - 0.42,
+      h: 1.16,
+      valign: "middle",
+      lineSpacingMultiple: 1.3,
       margin: 0,
       lang: "zh-CN",
     }
   );
 
-  addCard(s, MX + w2 + gap2, 1.46, w2, 1.88, {
-    fill: PAL.cardSoft,
-    border: PAL.border,
-    leftBar: PAL.green,
-  });
-  s.addText("解法 · 纯本地 Markdown，不攒垃圾", {
-    x: MX + w2 + gap2 + 0.26,
-    y: 1.62,
-    w: w2 - 0.44,
-    h: 0.38,
-    fontFace: FONT_ZH,
-    fontSize: 18,
-    bold: true,
-    color: PAL.green,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
-  s.addText(
-    [
-      { text: "▪  不绑任何向量库，全存本地可读可改的 Markdown", options: { fontFace: FONT_ZH, fontSize: 16, color: PAL.text, breakLine: true, paraSpaceAfter: 8 } },
-      { text: "▪  交付后纯代码刷摘要；只在真纠错时记 1 条经验", options: { fontFace: FONT_ZH, fontSize: 16, color: PAL.text } },
-    ],
-    {
-      x: MX + w2 + gap2 + 0.26,
-      y: 2.12,
-      w: w2 - 0.44,
-      h: 1.08,
-      lineSpacingMultiple: 1.32,
-      valign: "top",
-      margin: 0,
-      lang: "zh-CN",
-    }
-  );
-
-  s.addText("三步自然沉淀，越用越顺手", {
-    x: MX,
-    y: 3.58,
-    w: CW,
-    h: 0.36,
-    fontFace: FONT_ZH,
-    fontSize: 17,
-    bold: true,
-    color: PAL.text,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
-
+  // 3-step deterministic evolution loop
   const steps = [
     {
-      step: "STEP 01",
-      title: "真验货「先红后绿」",
-      desc: "只在 Argus 抓出真实 Bug 并修绿时触发，平时顺利通过不记流水账。",
+      num: "01",
+      title: "真验货「先红后绿」才记教训",
+      desc: "纯代码刷项目摘要，仅 Argus 真抓错修绿时沉淀教训",
       accent: PAL.amber,
-      fill: PAL.amberSoft,
     },
     {
-      step: "STEP 02",
-      title: "写进本地 Markdown",
-      desc: "交付后用纯代码更新项目摘要，顺手把这次踩坑整理成 1 条简短经验。",
+      num: "02",
+      title: "作用域隔离与新鲜度守卫",
+      desc: "按绑定项目召回并排除归档，零 handoff 污染",
       accent: PAL.amber,
-      fill: PAL.amberSoft,
     },
     {
-      step: "STEP 03",
-      title: "下次派单自动带上",
-      desc: "同一个项目下次提新需求时自动注入背景和坑点，不再重复踩坑。",
+      num: "03",
+      title: "下轮四席对齐受控自动注入",
+      desc: "注入 ≤2,000 字符与 Top-3 教训，写码前拦截旧坑",
       accent: PAL.green,
-      fill: PAL.greenSoft,
     },
   ];
-
-  const arrowW = 0.48;
-  const sw = (CW - arrowW * 2) / 3;
-  const sy = 4.06;
-  const sh = 2.04;
-
   steps.forEach((st, i) => {
-    const sx = MX + i * (sw + arrowW);
-    addCard(s, sx, sy, sw, sh, {
+    const sy = 2.94 + i * 0.9;
+    addCard(s, MX, sy, leftW, 0.8, {
       fill: PAL.cardSoft,
       border: PAL.border,
-      topBar: st.accent,
+      leftBar: st.accent,
     });
-    addPill(s, sx + 0.22, sy + 0.22, 1.2, 0.34, st.step, {
-      fill: st.fill,
-      color: st.accent === PAL.green ? PAL.green : PAL.amberDeep,
+    addPill(s, MX + 0.2, sy + 0.23, 0.54, 0.34, st.num, {
+      fill: st.accent === PAL.green ? PAL.greenSoft : PAL.amberSoft,
+      color: st.accent,
       fontFace: FONT_EN,
       fontSize: 13.5,
     });
     s.addText(st.title, {
-      x: sx + 0.22,
-      y: sy + 0.68,
-      w: sw - 0.44,
-      h: 0.4,
+      x: MX + 0.84,
+      y: sy + 0.08,
+      w: leftW - 1.0,
+      h: 0.3,
       fontFace: FONT_ZH,
-      fontSize: 17.5,
+      fontSize: 15,
       bold: true,
       color: PAL.text,
       valign: "middle",
@@ -1465,53 +1362,72 @@ function addPainCard(s, x, y, w, h, title, body) {
       lang: "zh-CN",
     });
     s.addText(st.desc, {
-      x: sx + 0.22,
-      y: sy + 1.14,
-      w: sw - 0.44,
-      h: 0.78,
+      x: MX + 0.84,
+      y: sy + 0.41,
+      w: leftW - 1.0,
+      h: 0.32,
       fontFace: FONT_ZH,
-      fontSize: 14.5,
+      fontSize: 13.5,
       color: PAL.muted,
-      lineSpacingMultiple: 1.3,
-      valign: "top",
+      valign: "middle",
       margin: 0,
       lang: "zh-CN",
     });
-
-    if (i < 2) {
-      s.addText("→", {
-        x: sx + sw,
-        y: sy + 0.78,
-        w: arrowW,
-        h: 0.5,
-        fontFace: FONT_EN,
-        fontSize: 26,
-        bold: true,
-        color: PAL.amber,
-        align: "center",
-        valign: "middle",
-        margin: 0,
-      });
-    }
   });
 
-  addCard(s, MX, 6.26, CW, 0.48, {
-    fill: PAL.card,
-    border: PAL.border,
+  // Bottom R1 -> R2 quantitative KPIs
+  const nyxKpis = [
+    { num: "418→1,208", lbl: "召回 2 条教训", col: PAL.amberDeep, fill: PAL.amberSoft },
+    { num: "13 / 13", lbl: "R2 首次零返工", col: PAL.green, fill: PAL.greenSoft },
+    { num: "-35% 耗时", lbl: "26m→17m 提速", col: PAL.green, fill: PAL.greenSoft },
+  ];
+  const nkgap = 0.14;
+  const nkw = (leftW - nkgap * 2) / 3;
+  nyxKpis.forEach((k, i) => {
+    const kx = MX + i * (nkw + nkgap);
+    addCard(s, kx, 5.72, nkw, 1.02, {
+      fill: k.fill,
+      border: PAL.border,
+      borderPt: 0.6,
+    });
+    s.addText(k.num, {
+      x: kx + 0.04,
+      y: 5.84,
+      w: nkw - 0.08,
+      h: 0.42,
+      fontFace: FONT_EN,
+      fontSize: 16.5,
+      bold: true,
+      color: k.col,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
+    s.addText(k.lbl, {
+      x: kx + 0.04,
+      y: 6.3,
+      w: nkw - 0.08,
+      h: 0.34,
+      fontFace: FONT_ZH,
+      fontSize: 13,
+      bold: true,
+      color: PAL.text,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
   });
-  s.addText("↺  全在本地文件里：人能直接打开改 · 可放进 Git · 零外置数据库", {
-    x: MX,
-    y: 6.26,
-    w: CW,
-    h: 0.48,
-    fontFace: FONT_ZH,
-    fontSize: 14.5,
-    bold: true,
-    color: PAL.amberDeep,
-    align: "center",
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
+
+  // Right: Live Nyx Context Board screenshot
+  addContainedImage(s, "nyx-context-v06.png", rightX, 1.46, rightW, 5.28, {
+    frame: true,
+    frameFill: PAL.cardSoft,
+    pad: 0.1,
+    caption: "实机：Nyx 上下文看板（偏好 · 交接 · 项目摘要 · 经验便签）",
+    captionBold: true,
+    captionColor: PAL.text,
   });
 }
 
@@ -1520,7 +1436,7 @@ function addPainCard(s, x, y, w, h, title, body) {
 // ============================================================================
 {
   const s = newSlide(9);
-  addHeader(s, 9, "08 · FLAGSHIP PROOF", "真刀真枪落地：持续打磨同一款产品 BlackNote");
+  addHeader(s, 9, "08 · FLAGSHIP PROOF", "真刀真枪落地：持续打磨同一款产品 BlackNote v2");
 
   const leftW = 5.52;
   const rightX = MX + leftW + 0.33;
@@ -1531,7 +1447,7 @@ function addPainCard(s, x, y, w, h, title, body) {
     border: PAL.amber,
     borderPt: 0.75,
   });
-  s.addText("不做一次性演示玩具 —— 用 Olympus4SWE 连续迭代同一款小红书风技术笔记社区", {
+  s.addText("不做一次性演示玩具 —— 持续迭代同一款极简多图技术笔记社区", {
     x: MX + 0.22,
     y: 1.52,
     w: leftW - 0.44,
@@ -1547,9 +1463,9 @@ function addPainCard(s, x, y, w, h, title, body) {
   });
 
   const feats = [
-    { id: "F2", title: "双栏详情与楼中楼评论", desc: "详情弹窗、代码高亮、多级嵌套回复和窄屏适配" },
-    { id: "F3", title: "自定义收藏夹", desc: "默认与自定义分类管理、一键收藏和并发防冲突" },
-    { id: "F5", title: "编辑删除与草稿预览", desc: "已发布笔记修订留痕、草稿实时预览和权限校验" },
+    { id: "多图", title: "多图瀑布流与双栏详情", desc: "7 张真实图文封面、轮播大灯箱与楼中楼评论" },
+    { id: "并发", title: "自定义收藏夹与并发防冲突", desc: "分类管理一键收藏，双功能并行 484s 零冲突" },
+    { id: "演进", title: "500 篇真图压测与跨轮回归", desc: "5 接口 P95 < 5ms，R2 复用教训零排版返工" },
   ];
   feats.forEach((f, i) => {
     const fy = 2.6 + i * 0.94;
@@ -1557,14 +1473,14 @@ function addPainCard(s, x, y, w, h, title, body) {
       fill: PAL.cardSoft,
       border: PAL.border,
     });
-    addPill(s, MX + 0.18, fy + 0.22, 0.74, 0.38, f.id, {
+    addPill(s, MX + 0.18, fy + 0.22, 0.78, 0.38, f.id, {
       fill: PAL.amber,
       color: PAL.bg,
-      fontFace: FONT_EN,
-      fontSize: 14.5,
+      fontFace: FONT_ZH,
+      fontSize: 13.5,
     });
     s.addText(f.title, {
-      x: MX + 1.06,
+      x: MX + 1.08,
       y: fy + 0.08,
       w: leftW - 1.24,
       h: 0.32,
@@ -1577,7 +1493,7 @@ function addPainCard(s, x, y, w, h, title, body) {
       lang: "zh-CN",
     });
     s.addText(f.desc, {
-      x: MX + 1.06,
+      x: MX + 1.08,
       y: fy + 0.42,
       w: leftW - 1.24,
       h: 0.32,
@@ -1591,9 +1507,9 @@ function addPainCard(s, x, y, w, h, title, body) {
   });
 
   const kpis = [
-    { num: "118 / 118", lbl: "自动化测试全通", col: PAL.green, fill: PAL.greenSoft },
-    { num: "484s", lbl: "双功能真正并行", col: PAL.amberDeep, fill: PAL.amberSoft },
-    { num: "0", lbl: "浏览器取证报错", col: PAL.green, fill: PAL.greenSoft },
+    { num: "144/144", lbl: "自动化测试全绿", col: PAL.green, fill: PAL.greenSoft },
+    { num: "772 RPS", lbl: "500 篇真图压测", col: PAL.amberDeep, fill: PAL.amberSoft },
+    { num: "13 / 13", lbl: "R2 跨轮一次过", col: PAL.green, fill: PAL.greenSoft },
   ];
   const kgap = 0.15;
   const kw = (leftW - kgap * 2) / 3;
@@ -1604,12 +1520,12 @@ function addPainCard(s, x, y, w, h, title, body) {
       border: PAL.border,
     });
     s.addText(k.num, {
-      x: kx + 0.08,
+      x: kx + 0.06,
       y: 5.66,
-      w: kw - 0.16,
+      w: kw - 0.12,
       h: 0.54,
       fontFace: FONT_EN,
-      fontSize: 23,
+      fontSize: 21,
       bold: true,
       color: k.col,
       align: "center",
@@ -1632,11 +1548,11 @@ function addPainCard(s, x, y, w, h, title, body) {
     });
   });
 
-  addContainedImage(s, "flagship-blacknote-showcase.png", rightX, 1.46, rightW, 5.28, {
+  addContainedImage(s, "blacknote-v2-live-v06.png", rightX, 1.46, rightW, 5.28, {
     frame: true,
     frameFill: PAL.cardSoft,
     pad: 0.1,
-    caption: "BlackNote 实机页面：收藏夹分类页 + 双栏详情与楼中楼评论",
+    caption: "实机（:3001）：BlackNote v2 多图社区（7 图封面 · 0 报错）",
     captionBold: true,
     captionColor: PAL.text,
   });
@@ -1664,7 +1580,7 @@ function addPainCard(s, x, y, w, h, title, body) {
       bullets: [
         ["果断删自研", "删掉早期自研循环，把写代码细节交给成熟外部工具"],
         ["统一接外部", "用持久 CLI + 标准 MCP 封装 pi / opencode / antigravity"],
-        ["专注主战场", "精力全放在多项目隔离、调度和独立验货上"],
+        ["专注主战场", "精力全放在多项目隔离、调度与验货"],
       ],
     },
     {
@@ -1895,10 +1811,10 @@ function addPainCard(s, x, y, w, h, title, body) {
   addHeader(s, 12, "11 · SUMMARY & Q&A", "总结：少打扰人，靠隔离与独立验货交付软件");
 
   const pillars = [
-    { num: "01", title: "四视角对齐需求", desc: "拿掉岗位头衔，议事席实时挑刺收口", accent: PAL.amber },
-    { num: "02", title: "单框管多项目", desc: "独立车道与工作树，不锁库不串台", accent: PAL.amber },
-    { num: "03", title: "独立防作弊验货", desc: "冷启动真跑 Argus + 拦下弱化测试", accent: PAL.green },
-    { num: "04", title: "克制界面 + Nyx", desc: "拆分放心与活着，本地 Markdown 记坑", accent: PAL.green },
+    { num: "01", title: "四席对齐需求", desc: "Olympus Council B1 圆章议事挑刺收口", accent: PAL.amber },
+    { num: "02", title: "单框隔离并行", desc: "Hermes 分车道 + Hephaestus 物理围栏", accent: PAL.amber },
+    { num: "03", title: "独立防作弊验货", desc: "冷启动 Argus 减负收据 + Test-Diff 门禁", accent: PAL.green },
+    { num: "04", title: "极简界面 + Nyx", desc: "L0 无边界聚焦，纯本地 Markdown 跨轮演进", accent: PAL.green },
   ];
   const pgap = 0.22;
   const pw = (CW - pgap * 3) / 4;

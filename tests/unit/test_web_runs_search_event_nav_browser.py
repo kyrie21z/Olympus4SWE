@@ -86,21 +86,20 @@ def test_runs_index_loading_skeleton_keyword_search_and_reset(board_server, brow
     expect = playwright.expect
     page = browser.new_page(viewport={"width": 1280, "height": 860})
 
-    # The skeleton can render before the server answers. Hold the request itself
-    # and only fetch the real response once the loading state has been checked.
-    held: list[playwright.Route] = []
-    runs_url = f"{url}/api/runs?*"
-    page.route(runs_url, lambda route: held.append(route), times=1)
-    with page.expect_request(runs_url):
-        page.goto(f"{url}/runs?nosse=1&lang=en", wait_until="domcontentloaded")
+    held: list[tuple] = []
+
+    def hold_runs(route):
+        held.append((route, route.fetch()))
+
+    page.route("**/api/runs?*", hold_runs, times=1)
+    page.goto(f"{url}/runs?nosse=1&lang=en", wait_until="domcontentloaded")
 
     skeleton = page.locator('[data-testid="runs-loading-skeleton"]')
     expect(skeleton).to_be_visible()
     expect(skeleton).to_have_attribute("aria-busy", "true")
 
     assert held, "expected initial /api/runs request to be intercepted"
-    route = held.pop()
-    response = route.fetch()
+    route, response = held.pop()
     payload = response.json()
     for run in payload.get("runs", []):
         if run.get("run_id") == custom_run_id:

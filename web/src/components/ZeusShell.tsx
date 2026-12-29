@@ -150,8 +150,6 @@ import {
 } from "../lib/deliberationPlayback";
 import type { View } from "../lib/labels";
 import { extractToolName } from "../lib/toolCallFormat";
-import { standaloneGates } from "../lib/runInbox";
-import { useRunInbox } from "../lib/useRunInbox";
 import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
 import {
   computeUnifiedActiveCount,
@@ -166,7 +164,6 @@ import type { AppRoute } from "../state/routes";
 import type { Theme } from "../state/workbench";
 import { CommandPalette, type CommandPaletteAction } from "./CommandPalette";
 import { ComposerEscalationDock } from "./ComposerEscalationDock";
-import { RunInbox } from "./RunInbox";
 import { ShortcutsDialog } from "./ShortcutsDialog";
 import {
   EscalationLiveProgressStrip,
@@ -455,8 +452,6 @@ export function ZeusShell({
   const { t, locale, toggleLocale } = useI18n();
   const prefs = usePreferences();
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [inboxOpen, setInboxOpen] = useState(false);
-  const inbox = useRunInbox(sse);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [activeEvidenceReceipt, setActiveEvidenceReceipt] =
     useState<VerificationReceiptView | null>(null);
@@ -2327,7 +2322,6 @@ export function ZeusShell({
     }
     void loadChapters(visibleChapterIds, targetThreadId);
     void refreshPendingEscalations();
-    void inbox.refresh();
     trustFlow.refresh();
   }
 
@@ -2370,7 +2364,7 @@ export function ZeusShell({
     return ids;
   }, [targetThreadId, visibleChapterIds]);
 
-  const { dockPendingEscalations, conversationCount } = useMemo(() => {
+  const { dockPendingEscalations, effectivePendingCount } = useMemo(() => {
     const loadedChapters: ZeusThreadDetailResponse[] = [];
     const seenChapterIds = new Set<string>();
     for (const cid of visibleChapterIds) {
@@ -2424,7 +2418,7 @@ export function ZeusShell({
       ordered.length === 0 && filteredFromSnapshot > 0
         ? 0
         : Math.max(ordered.length, adjustedSnapshotCount);
-    return { dockPendingEscalations: ordered, conversationCount: syncedCount };
+    return { dockPendingEscalations: ordered, effectivePendingCount: syncedCount };
   }, [
     activeDetail,
     chaptersById,
@@ -2446,12 +2440,6 @@ export function ZeusShell({
   const dockExpanded =
     dockExpandedOverride !== null ? dockExpandedOverride : currentThreadPendingCount > 0;
   const hasVisibleDock = dockPendingEscalations.length > 0;
-  const pendingRuns = useMemo(
-    () => standaloneGates(inbox.runs, dockPendingEscalations),
-    [inbox.runs, dockPendingEscalations],
-  );
-  const effectivePendingCount = conversationCount + pendingRuns.length;
-  const dockOnly = hasVisibleDock && !pendingRuns.length && inbox.status === "ready";
 
   const liveStageProjects = useMemo(() => {
     const orderedChapters: ZeusThreadDetailResponse[] = [];
@@ -2581,13 +2569,6 @@ export function ZeusShell({
     [activeMode, onNavigate, targetThreadId],
   );
 
-  function openInbox() {
-    dismissPeekOnSelect();
-    void inbox.refresh();
-    if (dockOnly) focusEscalationDock();
-    else setInboxOpen(true);
-  }
-
   function handleSelectChapter(th: ZeusThreadSummary) {
     if (th.thread_id === headThreadId) {
       onNavigate({ kind: "zeus" });
@@ -2630,7 +2611,6 @@ export function ZeusShell({
 
   useEffect(() => {
     const onGlobalKeyDown = (event: KeyboardEvent) => {
-      if (inboxOpen) return;
       if (isCommandPaletteTrigger(event)) {
         event.preventDefault();
         setMoreMenuOpen(false);
@@ -2646,7 +2626,7 @@ export function ZeusShell({
     };
     window.addEventListener("keydown", onGlobalKeyDown, true);
     return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
-  }, [commandPaletteOpen, inboxOpen]);
+  }, [commandPaletteOpen]);
 
   const handleClearComposer = useCallback(() => {
     setDraft("");
@@ -3519,7 +3499,7 @@ export function ZeusShell({
                     {runningCount > 0 ? t("推进中") : t("常驻")}
                   </span>
                   <StatusDot
-                    tone={effectivePendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "ok"}
+                    tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "ok"}
                     pulse={runningCount > 0}
                   />
                 </span>
@@ -3536,8 +3516,14 @@ export function ZeusShell({
                     ? "bg-warning-surface font-medium text-warning-foreground hover:opacity-90"
                     : "text-sidebar-foreground hover:bg-sidebar-row-hover",
                 )}
-                onClick={openInbox}
-                aria-haspopup={dockOnly ? undefined : "dialog"}
+                onClick={() => {
+                  dismissPeekOnSelect();
+                  if (dockPendingEscalations.length > 0) {
+                    focusEscalationDock();
+                  } else if (activeMode !== "zeus") {
+                    onNavigate({ kind: "zeus" });
+                  }
+                }}
               >
                 <span className="inline-flex items-center gap-2">
                   <Inbox className="size-3.5 shrink-0 text-primary/85" />
@@ -3800,11 +3786,20 @@ export function ZeusShell({
                   variant={effectivePendingCount > 0 ? "outline" : "ghost"}
                   size="compact"
                   data-pending={effectivePendingCount > 0 ? "true" : "false"}
-                  aria-expanded={dockOnly ? dockExpanded : inboxOpen}
-                  aria-controls={dockOnly ? "zeus-escalation-dock" : undefined}
-                  aria-haspopup={dockOnly ? undefined : "dialog"}
-                  title={dockOnly ? t("点击展开输入框上方的裁决台") : t("查看待办")}
-                  onClick={openInbox}
+                  aria-expanded={dockPendingEscalations.length > 0 ? dockExpanded : undefined}
+                  aria-controls={
+                    dockPendingEscalations.length > 0 ? "zeus-escalation-dock" : undefined
+                  }
+                  title={
+                    dockPendingEscalations.length > 0
+                      ? t("点击展开输入框上方的裁决台")
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (dockPendingEscalations.length > 0) {
+                      focusEscalationDock();
+                    }
+                  }}
                   className={cn(
                     "tabular-nums",
                     effectivePendingCount > 0
@@ -3819,12 +3814,10 @@ export function ZeusShell({
                     />
                   )}
                   <span className="truncate">
-                    {inbox.status === "error" && !effectivePendingCount
-                      ? t("运行待办更新失败")
-                      : t("{running} 项推进中 · {pending} 项待裁决", {
-                          running: runningCount,
-                          pending: effectivePendingCount,
-                        })}
+                    {t("{running} 项推进中 · {pending} 项待裁决", {
+                      running: runningCount,
+                      pending: effectivePendingCount,
+                    })}
                   </span>
                 </Button>
 
@@ -5568,20 +5561,6 @@ export function ZeusShell({
         commands={commandPaletteCommands}
       />
 
-      {inboxOpen && (
-        <RunInbox
-          runs={pendingRuns}
-          status={inbox.status}
-          escalationCount={dockPendingEscalations.length}
-          onRetry={inbox.refresh}
-          onClose={() => setInboxOpen(false)}
-          onOpenDock={() => {
-            setInboxOpen(false);
-            focusEscalationDock();
-          }}
-          onOpenRun={handleNavigateRun}
-        />
-      )}
       <ShortcutsDialog
         open={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}

@@ -23,11 +23,6 @@ dialog:modal {
   overscroll-behavior: contain;
 }
 
-#zeus-run-inbox {
-  inline-size: min(100%, 30rem);
-  padding: var(--space-4);
-}
-
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;

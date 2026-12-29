@@ -20,7 +20,6 @@ from olympus.core.contracts import (
     AcceptanceCheck,
     CheckKind,
     DelegationRecord,
-    DesignSpec,
     GoalSpec,
     ProjectRecord,
     RequirementItem,
@@ -199,110 +198,6 @@ def test_zeus_l1_minimal_workspace_engine_pill_and_stream_isolation(
         expect(page.locator("#zeus-shell")).to_have_attribute("data-sidebar", "closed")
         assert page.locator("#zeus-composer").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
 
-        page.close()
-    finally:
-        _stop_server(ctx)
-
-
-def _seed_inbox_design(store: RunStore, run_id: str, title: str) -> None:
-    store.create_run(run_id=run_id, title=title, workflow_name="full_sdlc_tdd")
-    store.save_design(run_id, DesignSpec.model_validate({
-        "architecture_summary": "将笔记保存在本地。",
-        "modules": [{
-            "id": "NOTES", "name": "笔记", "responsibility": "保存笔记",
-            "requirement_refs": ["R1"], "target_paths": ["src/notes.py"],
-        }],
-    }))
-    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
-
-
-def test_zeus_inbox_finds_standalone_design_without_resuming_or_approving(tmp_path: Path, browser):
-    ctx = _start_server(tmp_path)
-    try:
-        store = ctx["store"]
-        _seed_inbox_design(store, "run-notes", "随手记")
-        _seed_inbox_design(store, "run-paused", "暂停的笔记")
-        store.set_run_status("run-paused", RunStatus.PAUSED)
-        page = browser.new_page(viewport={"width": 1180, "height": 800})
-        expect = playwright.expect
-        writes: list[str] = []
-        page.on("request", lambda req: writes.append(req.url) if (
-            req.method != "GET" and "/api/runs/" in req.url
-        ) else None)
-        page.goto(f"{ctx['url']}/?lang=zh&nosse=1")
-        capsule = page.locator("#zeus-live-capsule")
-        expect(capsule).to_contain_text("1 项待裁决")
-        page.locator("#zeus-sidebar-toggle").click()
-        sidebar = page.locator("#zeus-nav-inbox")
-        expect(sidebar).to_contain_text("1")
-        sidebar.click()
-        inbox = page.locator("#zeus-run-inbox")
-        expect(inbox).to_contain_text("待批准架构")
-        expect(inbox).not_to_contain_text("Unassigned")
-        expect(inbox).not_to_contain_text("暂停的笔记")
-        page.keyboard.press("Escape")
-        expect(inbox).to_have_count(0)
-        page.locator("#zeus-sidebar-toggle").click()
-        capsule.click()
-        page.set_viewport_size({"width": 375, "height": 812})
-        expect(inbox).to_be_visible()
-        assert inbox.evaluate("el => el.scrollWidth <= el.clientWidth")
-        inbox.get_by_role("button", name=re.compile("随手记")).click()
-        expect(page).to_have_url(re.compile("/runs/run-notes/topology"))
-        expect(page.locator('[data-review-action="approve_design"]')).to_be_visible()
-        assert writes == []
-
-        store.set_run_status("run-notes", RunStatus.COMPLETED)
-        page.route("**/api/runs", lambda route: route.fulfill(status=503, json={"ok": False}))
-        page.goto(f"{ctx['url']}/?lang=en&nosse=1")
-        capsule.click()
-        expect(inbox.get_by_role("alert")).to_contain_text("Run updates failed")
-        expect(inbox).not_to_contain_text("No pending approvals or rulings.")
-        page.unroute("**/api/runs")
-        inbox.get_by_role("button", name="Retry").click()
-        expect(inbox).to_contain_text("No pending approvals or rulings.")
-        page.close()
-    finally:
-        _stop_server(ctx)
-
-
-def test_zeus_inbox_keeps_linked_ruling_and_independent_gate_distinct(tmp_path: Path, browser):
-    ctx = _start_server(tmp_path)
-    try:
-        store = ctx["store"]
-        _seed_inbox_design(store, "run-review", "Review notebook")
-        _seed_inbox_design(store, "run-linked", "Linked notebook")
-        global_store = GlobalStore(ctx["olympus_home"] / "global.db")
-        thread = global_store.get_or_create_zeus_thread(
-            thread_id="inbox", title="Inbox", pinned=True
-        )
-        delegation = global_store.create_delegation(DelegationRecord(
-            zeus_thread_id=thread.thread_id, kind="project_hermes",
-            objective="Check notebook design", status="awaiting_human",
-        ))
-        global_store.create_escalation(EscalationPacket(
-            zeus_thread_id=thread.thread_id, delegation_id=delegation.delegation_id,
-            run_id="run-linked", category="approval", risk_tier="low", scope="user_inbox",
-            status="awaiting_user", question_summary="Check notebook design?",
-        ))
-        page = browser.new_page()
-        page.goto(f"{ctx['url']}/?lang=en&nosse=1")
-        expect = playwright.expect
-        capsule = page.locator("#zeus-live-capsule")
-        expect(page.locator("#zeus-escalation-dock")).to_be_visible()
-        expect(capsule).to_contain_text("2 awaiting ruling")
-        capsule.click()
-        inbox = page.locator("#zeus-run-inbox")
-        expect(inbox).to_contain_text("Review notebook")
-        expect(inbox).not_to_contain_text("Linked notebook")
-        inbox.get_by_text("Conversation rulings · 1").click()
-        expect(page.locator("#zeus-escalation-dock")).to_have_attribute(
-            "data-dock-state", "expanded"
-        )
-        store.set_run_status("run-review", RunStatus.COMPLETED)
-        capsule.click()
-        expect(capsule).to_contain_text("1 awaiting ruling")
-        expect(inbox).not_to_contain_text("Review notebook")
         page.close()
     finally:
         _stop_server(ctx)

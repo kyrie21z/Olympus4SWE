@@ -1049,9 +1049,9 @@ export function NyxContextBoard({
             className="flex w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-popover"
             onSubmit={(e) => void handleSubmitNote(e)}
           >
-            <header className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+            <header className="flex items-center justify-between gap-2 border-b border-border/70 px-5 py-3.5">
               <div className="flex items-center gap-2">
-                <StickyNote className="size-4 text-primary" />
+                <StickyNote className="size-4 text-muted-foreground" />
                 <h3 className="font-display text-base font-medium text-foreground">
                   {editingLessonId ? t("编辑记忆便签") : t("新建记忆便签")}
                 </h3>

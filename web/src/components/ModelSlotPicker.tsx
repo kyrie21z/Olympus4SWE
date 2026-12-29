@@ -231,10 +231,10 @@ export function ModelSlotPicker({
       {/* Step 1: Provider / External Driver selector */}
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+          <span className="text-2xs font-medium tracking-wide text-muted-foreground">
             {allowApiProviders ? t("1. 选择驱动或提供方") : t("1. 选择外部编码驱动")}
           </span>
-          <span className="font-mono text-3xs text-muted-foreground">
+          <span className="font-mono text-2xs text-muted-foreground tabular-nums">
             {drivers.filter((d) => d.available).length} {t("驱动可用")}
             {allowApiProviders
               ? ` · ${apiProviders.filter((p) => p.configured).length} ${t("API 已配置")}`
@@ -249,16 +249,16 @@ export function ModelSlotPicker({
             disabled={disabled}
             data-slot-provider={`${slotKey}:auto`}
             className={cn(
-              "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-60",
+              "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60",
               value.kind === "auto"
-                ? "border-primary bg-primary/[0.08] text-foreground ring-1 ring-primary/40"
-                : "border-border bg-background text-muted-foreground hover:border-input hover:bg-accent/60 hover:text-foreground",
+                ? "border-foreground/45 bg-secondary/50 text-foreground"
+                : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:bg-secondary/35 hover:text-foreground",
             )}
             onClick={selectAuto}
           >
-            <Sparkles className="size-3 text-primary" />
+            <Sparkles className="size-3 text-muted-foreground" />
             <span>{t("自动选择")}</span>
-            {value.kind === "auto" && <Check className="size-3 text-primary" />}
+            {value.kind === "auto" && <Check className="size-3 text-foreground" />}
           </button>
 
           {/* External Coding Drivers */}
@@ -282,12 +282,12 @@ export function ModelSlotPicker({
                     : entry.error || `${entry.label || entry.id} (${modelCount} models)`
                 }
                 className={cn(
-                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-60",
+                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                   active
-                    ? "border-primary bg-primary/[0.08] text-foreground ring-1 ring-primary/40"
+                    ? "border-foreground/45 bg-secondary/50 text-foreground"
                     : isAvailable
-                      ? "border-border bg-background text-foreground hover:border-input hover:bg-accent/60"
-                      : "border-border/60 bg-background/50 text-muted-foreground opacity-70 hover:opacity-100",
+                      ? "border-border/70 bg-transparent text-foreground hover:border-border hover:bg-secondary/35"
+                      : "border-border/60 bg-transparent text-muted-foreground opacity-65 hover:opacity-100",
                 )}
                 onClick={() => selectProviderEntry(entry)}
               >
@@ -295,7 +295,7 @@ export function ModelSlotPicker({
                 <Server className="size-3 opacity-70" />
                 <span className="font-mono">{entry.label || entry.id}</span>
                 {isAvailable && modelCount > 0 && (
-                  <span className="rounded bg-secondary px-1 py-0.5 font-mono text-3xs text-muted-foreground tabular-nums">
+                  <span className="font-mono text-2xs text-muted-foreground tabular-nums">
                     {modelCount}
                   </span>
                 )}
@@ -305,9 +305,9 @@ export function ModelSlotPicker({
                   </span>
                 )}
                 {!isAvailable && (
-                  <span className="text-3xs text-muted-foreground">{t("未安装")}</span>
+                  <span className="text-2xs text-muted-foreground">{t("未安装")}</span>
                 )}
-                {active && <Check className="size-3 text-primary" />}
+                {active && <Check className="size-3 text-foreground" />}
               </button>
             );
           })}
@@ -347,7 +347,7 @@ export function ModelSlotPicker({
 
       {/* Step 2: Searchable Model List for selected provider/driver */}
       {value.kind === "auto" ? (
-        <div className="rounded-xl border border-dashed border-border/80 bg-background/50 px-3.5 py-2.5 text-xs text-muted-foreground">
+        <div className="rounded-lg bg-secondary/35 px-3.5 py-2.5 text-xs text-muted-foreground">
           {allowApiProviders
             ? t(
                 "当前跟随服务端环境变量与默认可用外部驱动自动路由；点击上方任意驱动（如 pi / opencode / codebuddy / codex / zcode）或已配置 API 提供方以锁定具体模型。",
@@ -357,9 +357,9 @@ export function ModelSlotPicker({
               )}
         </div>
       ) : (
-        <div className="flex flex-col gap-2.5 rounded-xl border border-border/80 bg-background/70 p-3">
+        <div className="flex flex-col gap-2.5 border-t border-border/60 pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <span className="text-2xs font-medium tracking-wide text-muted-foreground">
               {t("2. 选择模型")} ·{" "}
               <span className="font-mono text-foreground">
                 {selectedEntry?.label || value.provider}
@@ -371,7 +371,7 @@ export function ModelSlotPicker({
                 <input
                   type="search"
                   data-slot-search={slotKey}
-                  className="h-7 w-full rounded-lg border border-border bg-background pr-2 pl-7 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+                  className="h-7 w-full rounded-md border border-border/80 bg-transparent pr-2 pl-7 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
                   placeholder={t("搜索模型或前缀…")}
                   value={search}
                   onChange={(e) => setSearch(e.currentTarget.value)}
@@ -381,8 +381,8 @@ export function ModelSlotPicker({
           </div>
 
           {selectedEntry?.error && (
-            <div className="flex items-center gap-2 rounded-lg border border-border bg-secondary/50 px-2.5 py-2 text-xs text-muted-foreground">
-              <AlertCircle className="size-3.5 shrink-0 text-primary" />
+            <div className="flex items-center gap-2 rounded-md bg-secondary/45 px-2.5 py-2 text-xs text-muted-foreground">
+              <AlertCircle className="size-3.5 shrink-0 text-muted-foreground" />
               <span className="truncate font-mono text-2xs">{selectedEntry.error}</span>
             </div>
           )}
@@ -395,7 +395,7 @@ export function ModelSlotPicker({
               {groupedModels.map((group) => (
                 <div key={group.prefix ?? "_root"} className="flex flex-col gap-1">
                   {showPrefixHeaders && group.prefix && (
-                    <div className="px-1.5 pt-0.5 font-mono text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    <div className="px-1.5 pt-0.5 font-mono text-2xs font-medium tracking-wide text-muted-foreground">
                       {group.prefix}
                     </div>
                   )}
@@ -409,10 +409,10 @@ export function ModelSlotPicker({
                           disabled={disabled}
                           data-slot-model={`${slotKey}:${item.id}`}
                           className={cn(
-                            "flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-all disabled:cursor-not-allowed disabled:opacity-60",
+                            "flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                             isSelected
-                              ? "border-primary bg-primary/[0.08] text-foreground ring-1 ring-primary/35"
-                              : "border-border/70 bg-card text-foreground hover:border-input hover:bg-accent/55",
+                              ? "border-foreground/45 bg-secondary/50 text-foreground"
+                              : "border-border/70 bg-transparent text-foreground hover:border-border hover:bg-secondary/35",
                           )}
                           onClick={() => selectModel(item)}
                         >
@@ -421,14 +421,14 @@ export function ModelSlotPicker({
                               {item.label}
                             </span>
                             {(item.context_window || item.supports_thinking) && (
-                              <span className="flex items-center gap-1.5 text-3xs text-muted-foreground">
+                              <span className="flex items-center gap-1.5 text-2xs text-muted-foreground">
                                 {item.context_window && (
                                   <span className="font-mono tabular-nums">
                                     {item.context_window}
                                   </span>
                                 )}
                                 {item.supports_thinking && (
-                                  <span className="inline-flex items-center gap-0.5 text-primary/90">
+                                  <span className="inline-flex items-center gap-0.5 text-muted-foreground">
                                     <Brain className="size-2.5" />
                                     {t("思考")}
                                   </span>
@@ -436,7 +436,7 @@ export function ModelSlotPicker({
                               </span>
                             )}
                           </div>
-                          {isSelected && <Check className="size-3.5 shrink-0 text-primary" />}
+                          {isSelected && <Check className="size-3.5 shrink-0 text-foreground" />}
                         </button>
                       );
                     })}
@@ -445,7 +445,7 @@ export function ModelSlotPicker({
               ))}
             </div>
           ) : (
-            <div className="rounded-lg border border-dashed border-border/70 px-3 py-2 text-xs text-muted-foreground">
+            <div className="rounded-md bg-secondary/35 px-3 py-2 text-xs text-muted-foreground">
               {allModels.length > 0
                 ? t("没有匹配的模型，请调整关键词或在下方展开自定义模型 ID。")
                 : t("该驱动暂未上报内置模型列表，可在下方展开自定义模型 ID 或保持驱动默认。")}
@@ -455,17 +455,17 @@ export function ModelSlotPicker({
           {/* Step 3: Reasoning / Thinking Level Selector (when model supports options) */}
           {reasoningOption && reasoningOption.values && reasoningOption.values.length > 0 && (
             <div
-              className="flex flex-col gap-1.5 border-t border-border/70 pt-2.5"
+              className="flex flex-col gap-1.5 border-t border-border/60 pt-2.5"
               data-slot-thinking-group={slotKey}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  <Brain className="size-3 text-primary" />
+                <span className="inline-flex items-center gap-1 text-2xs font-medium tracking-wide text-muted-foreground">
+                  <Brain className="size-3 text-muted-foreground" />
                   <span>
                     {t("3. 思考档位")} ({reasoningOption.id})
                   </span>
                 </span>
-                <span className="font-mono text-3xs text-muted-foreground">
+                <span className="font-mono text-2xs text-muted-foreground">
                   {value.thinking_level || t("默认")}
                 </span>
               </div>
@@ -475,10 +475,10 @@ export function ModelSlotPicker({
                   disabled={disabled}
                   data-slot-thinking={`${slotKey}:default`}
                   className={cn(
-                    "inline-flex h-7 cursor-pointer items-center rounded-md border px-2 font-mono text-2xs transition-all",
+                    "inline-flex h-7 cursor-pointer items-center rounded-md border px-2 font-mono text-2xs font-medium transition-colors",
                     !value.thinking_level
-                      ? "border-primary bg-primary/[0.08] font-semibold text-foreground ring-1 ring-primary/35"
-                      : "border-border bg-card text-muted-foreground hover:text-foreground",
+                      ? "border-foreground/45 bg-secondary/50 text-foreground"
+                      : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:text-foreground",
                   )}
                   onClick={() => selectThinkingLevel(null)}
                 >
@@ -493,10 +493,10 @@ export function ModelSlotPicker({
                       disabled={disabled}
                       data-slot-thinking={`${slotKey}:${lvl}`}
                       className={cn(
-                        "inline-flex h-7 cursor-pointer items-center rounded-md border px-2 font-mono text-2xs transition-all",
+                        "inline-flex h-7 cursor-pointer items-center rounded-md border px-2 font-mono text-2xs font-medium transition-colors",
                         active
-                          ? "border-primary bg-primary/[0.08] font-semibold text-foreground ring-1 ring-primary/35"
-                          : "border-border bg-card text-muted-foreground hover:text-foreground",
+                          ? "border-foreground/45 bg-secondary/50 text-foreground"
+                          : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:text-foreground",
                       )}
                       onClick={() => selectThinkingLevel(lvl)}
                     >

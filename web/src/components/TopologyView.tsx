@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Play, X } from "lucide-react";
+import { AlertTriangle, Check, Clock, Minus, Play, X } from "lucide-react";
 
 import type {
   DeliveryOutputView,
@@ -628,11 +628,26 @@ export function TopologyView({ workbench, state }: { workbench: Workbench; state
             </span>
           </div>
           <div className="dag-legend" aria-label={t("状态图例")}>
-            <span className="legend-item">{t("✓ 完成")}</span>
-            <span className="legend-item">{t("▶ 运行中")}</span>
-            <span className="legend-item">{t("✕ 中断/阻塞")}</span>
-            <span className="legend-item">{t("◷ 待确认")}</span>
-            <span className="legend-item">{t("— 已跳过")}</span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <Check className="size-3 shrink-0" aria-hidden="true" />
+              {t("完成")}
+            </span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <Play className="size-3 shrink-0" aria-hidden="true" />
+              {t("运行中")}
+            </span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <X className="size-3 shrink-0" aria-hidden="true" />
+              {t("中断/阻塞")}
+            </span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <Clock className="size-3 shrink-0" aria-hidden="true" />
+              {t("待确认")}
+            </span>
+            <span className="legend-item inline-flex items-center gap-1">
+              <Minus className="size-3 shrink-0" aria-hidden="true" />
+              {t("已跳过")}
+            </span>
           </div>
         </header>
         {projection ? (

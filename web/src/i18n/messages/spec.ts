@@ -226,7 +226,7 @@ export const EN: Record<string, string> = {
   "关键接缝": "Key seams",
   "权衡与修订记录（{tradeoffs} 项代价 · {revs} 轮修订）":
     "Tradeoffs & revisions ({tradeoffs} tradeoffs · {revs} revisions)",
-  "✓ 已选为主路线": "✓ Selected primary",
+  "已选为主路线": "Selected primary",
   "选为主路线": "Select as primary",
   "收起": "Collapse",
   "追问/微调": "Ask / tweak",
@@ -304,7 +304,7 @@ export const EN: Record<string, string> = {
   "待选定 ({count})": "Pending ({count})",
   "已选定 ({count})": "Decided ({count})",
   "一键采用剩余 {count} 题推荐默认": "Apply recommended default to {count} pending",
-  "✓ 已选定：{answer}": "✓ Selected: {answer}",
+  "已选定：{answer}": "Selected: {answer}",
   "点选上方方案或输入自定义选择…": "Pick an option above or enter a custom answer…",
   "更新选择": "Update",
   "确认选择": "Confirm",

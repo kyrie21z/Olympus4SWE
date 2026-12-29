@@ -1,4 +1,5 @@
 import { Fragment } from "react";
+import { Check, X } from "lucide-react";
 
 import { localized, useT } from "../i18n";
 import { resolveHeaderStagePipeline } from "../lib/hermesStageStrip";
@@ -19,7 +20,7 @@ const VIEW_LABELS: Record<View, string> = localized({
 });
 
 const STAGE_STATUS: Record<string, string> = {
-  done: "✓ 已完成", active: "▶ 运行中", blocked: "✕ 中断/阻塞", skipped: "— 已跳过",
+  done: "已完成", active: "运行中", blocked: "中断/阻塞", skipped: "已跳过",
 };
 
 // Council alignment, architecture structure, Hermes planning, Hephaestus build and Argus verification.
@@ -125,7 +126,7 @@ export function StageHeader({ workbench, state, onReplay }: {
       <div className="stage-title-row">
         <div className="stage-title-group">
           <h1 className="stage-title" id="run-title">
-            {projection?.title || t("Ariadne 研发编排控制台")}
+            {projection?.title || t("Olympus 执行工作台")}
           </h1>
           <span
             className="stage-status-inline"
@@ -219,7 +220,7 @@ export function StageHeader({ workbench, state, onReplay }: {
           {stages.map((stage, index) => {
             const destination = STAGES[stage.id];
             const label = destination ? t(destination.label) : t(stage.label);
-            const status = t(STAGE_STATUS[stage.status] ?? "◷ 等待");
+            const status = t(STAGE_STATUS[stage.status] ?? "等待");
             return (
               <Fragment key={stage.id || index}>
                 <button type="button" className="stage-step" data-stage-id={stage.id} data-status={stage.status}
@@ -228,7 +229,11 @@ export function StageHeader({ workbench, state, onReplay }: {
                   onClick={() => jumpToStage(stage.id, stage.status)}>
                   {stage.status === "done" || stage.status === "blocked" ? (
                     <span className="stage-step-status" aria-hidden="true">
-                      {stage.status === "done" ? "✓" : "✕"}
+                      {stage.status === "done" ? (
+                        <Check className="size-3 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <X className="size-3 shrink-0" aria-hidden="true" />
+                      )}
                     </span>
                   ) : (
                     <span className="stage-step-dot" aria-hidden="true" />

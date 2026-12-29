@@ -218,6 +218,9 @@ export const EN: Record<string, string> = {
   // orchestrated workflow
   "编排工作流": "Orchestrated workflow",
   "状态图例": "Status legend",
+  "完成": "Done",
+  "中断/阻塞": "Blocked / interrupted",
+  "已跳过": "Skipped",
   "✓ 完成": "✓ Done",
 
   // task DAG
@@ -287,14 +290,14 @@ export const EN: Record<string, string> = {
   "长时间无新输出 · 已运行 {elapsed} · {age}更新":
     "No new output · elapsed {elapsed} · last seen {age}",
   "长时间无新输出 · {age}更新": "No new output · last seen {age}",
-  "✓ 已完成 · {elapsed}": "✓ Completed · {elapsed}",
-  "✕ 失败 · {elapsed}": "✕ Failed · {elapsed}",
-  "◷ 超时 · {elapsed}": "◷ Timed out · {elapsed}",
-  "◷ 超时": "◷ Timed out",
-  "— 已取消": "— Cancelled",
-  "◷ 排队中": "◷ Queued",
+  "已完成 · {elapsed}": "Completed · {elapsed}",
+  "失败 · {elapsed}": "Failed · {elapsed}",
+  "超时 · {elapsed}": "Timed out · {elapsed}",
+  "超时": "Timed out",
+  "已取消": "Cancelled",
+  "排队中": "Queued",
   "只读": "Read-only",
-  "✓ 已合入": "✓ Promoted",
+  "已合入": "Promoted",
   "{count} 文件变更": "{count} files changed",
   "等待首条工具输出…": "Waiting for first tool output…",
   "未记录停止原因": "No stop reason recorded",

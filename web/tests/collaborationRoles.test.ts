@@ -24,6 +24,11 @@ test("canonicalizeCollaborationRole maps legacy gods and fragmented workers into
     "logician",
     "critic",
     "contrarian",
+    "explorer",
+    "architect",
+    "hermes_worker:explorer:wrk-exp-1",
+    "craft:architect",
+    "arena:explorer",
   ]) {
     assert.equal(canonicalizeCollaborationRole(raw), "Council", raw);
   }
@@ -36,6 +41,7 @@ test("canonicalizeCollaborationRole maps legacy gods and fragmented workers into
     "orchestrate",
     "orchestrator",
     "hermes_worker:ops:wrk-1",
+    "craft:planner",
   ]) {
     assert.equal(canonicalizeCollaborationRole(raw), "Hermes", raw);
   }
@@ -51,18 +57,27 @@ test("canonicalizeCollaborationRole maps legacy gods and fragmented workers into
     "worker:T03",
     "coder:T04",
     "hermes_worker:builder:wrk-1",
+    "craft:builder",
+    "craft:implementer",
+    "arena:candidate_a",
+    "hillclimb:optimizer",
   ]) {
     assert.equal(canonicalizeCollaborationRole(raw), "Hephaestus", raw);
   }
 
   for (const raw of [
     "argus",
+    "hermes_verifier:round_1",
+    "hermes_verifier:round_2",
     "verifier",
     "verifier:T01",
     "momus",
     "reviewer:T02",
     "auditor:T03",
     "hermes_worker:verifier:wrk-v1",
+    "craft:reviewer",
+    "arena:verifier",
+    "hillclimb:auditor",
   ]) {
     assert.equal(canonicalizeCollaborationRole(raw), "Argus", raw);
   }

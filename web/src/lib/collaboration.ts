@@ -156,7 +156,8 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
   for (const row of rows) {
     const type = row.event_type;
     if (!type || !row.actor) continue;
-    const [, suffix, extra] = row.actor.split(":");
+    const [prefix, suffix, extra] = row.actor.split(":");
+    const lowerPrefix = prefix.toLowerCase();
     const name = canonicalizeCollaborationRole(row.actor);
     const current = row.event_seq > (boundary?.event_seq ?? 0);
     let item: Item | undefined;
@@ -167,10 +168,12 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
       item = delivery;
     } else if (type.startsWith("hermes.worker_") && row.task_id) {
       item = items.get("worker:" + row.task_id);
+    } else if (lowerPrefix === "hermes_worker" && extra) {
+      item = items.get("worker:" + extra) ?? (current && row.task_id ? items.get("task:" + row.task_id) : undefined);
     } else if (current && row.task_id) {
-      item = items.get("task:" + row.task_id);
+      item = items.get("task:" + row.task_id) ?? items.get("worker:" + row.task_id);
     } else if (current && type === "budget.settled" && (name === "Hephaestus" || name === "Argus") && suffix && !extra) {
-      item = items.get("task:" + suffix);
+      item = items.get("task:" + suffix) ?? items.get("worker:" + suffix);
     }
     if (!name) {
       if (item) item.events.push(row);
@@ -233,10 +236,10 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
     items.set(delivery.id, delivery);
   }
   const activeRawActors = new Set<string>();
+  const runTerminal = ["failed", "completed", "cancelled", "paused"].includes(run.status);
   for (const item of items.values()) {
     const task = item.task;
-    if (!task || !LIVE_TASK_STATUSES.has(item.status) ||
-        (!replay && ["failed", "completed", "cancelled", "paused"].includes(run.status))) continue;
+    if (!task || !LIVE_TASK_STATUSES.has(item.status) || (!replay && runTerminal)) continue;
     const lease = item.events.find(row => row.event_type === "task.leased");
     const attempt = replay ? lease?.attempt : task.attempt;
     const last = item.events.find(row => row.event_seq >= (lease?.event_seq ?? 0) &&
@@ -248,6 +251,50 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
     if (person) {
       person.active.add(item.id);
       if (last.actor) activeRawActors.add(last.actor);
+    }
+  }
+  if (!replay && !runTerminal) {
+    for (const worker of run.hermes_workers ?? []) {
+      if (!publicId(worker.worker_id) || worker.status !== "running") continue;
+      const workerItem = items.get("worker:" + worker.worker_id);
+      if (!workerItem) continue;
+      const syntheticActor = `hermes_worker:${worker.role}:${worker.worker_id}`;
+      const roleName = canonicalizeCollaborationRole(syntheticActor);
+      if (!roleName) continue;
+      let person = people.get(roleName);
+      if (!person) {
+        person = {
+          name: roleName,
+          events: [],
+          links: new Map(),
+          active: new Set(),
+          right: RIGHT_COLUMN_ROLES.has(roleName),
+          subActors: [],
+        };
+        people.set(roleName, person);
+      }
+      person.active.add(workerItem.id);
+      activeRawActors.add(syntheticActor);
+      const anchor = workerItem.events[0];
+      if (anchor && !person.links.has(workerItem.id)) {
+        person.links.set(workerItem.id, anchor);
+      }
+      let byRaw = subActorAcc.get(roleName);
+      if (!byRaw) {
+        byRaw = new Map();
+        subActorAcc.set(roleName, byRaw);
+      }
+      if (!byRaw.has(syntheticActor)) {
+        byRaw.set(syntheticActor, {
+          eventCount: workerItem.events.length,
+          callCount: 0,
+          toolCount: 0,
+          tokenTotal: 0,
+          tokensComplete: true,
+          tasks: new Set([worker.worker_id]),
+          latestSeq: anchor?.event_seq ?? run.latest_event_seq,
+        });
+      }
     }
   }
   for (const person of people.values()) {
@@ -269,6 +316,6 @@ export function collaborationMap(run: RunProjection, rows: Evidence[], replay?: 
   const center = (p: Participant) => p.links.size
     ? Array.from(p.links.keys()).reduce((sum, id) => sum + (order.get(id) ?? 0), 0) / p.links.size : -1;
   const participants = Array.from(people.values()).sort((a, b) => center(a) - center(b) ||
-    a.events[a.events.length - 1].event_seq - b.events[b.events.length - 1].event_seq);
+    (a.events[a.events.length - 1]?.event_seq ?? Infinity) - (b.events[b.events.length - 1]?.event_seq ?? Infinity));
   return { participants, items: Array.from(items.values()), peak: timeline.peak };
 }

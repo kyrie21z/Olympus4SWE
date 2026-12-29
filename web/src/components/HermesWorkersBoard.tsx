@@ -100,18 +100,18 @@ function HermesWorkerCard({
         : t("运行中 · 刚更新 {age}", { age });
     }
     if (worker.status === "completed") {
-      return dur ? t("✓ 已完成 · {elapsed}", { elapsed: dur }) : t("✓ 已完成");
+      return dur ? t("已完成 · {elapsed}", { elapsed: dur }) : t("已完成");
     }
     if (worker.status === "failed") {
-      return dur ? t("✕ 失败 · {elapsed}", { elapsed: dur }) : t("✕ 失败");
+      return dur ? t("失败 · {elapsed}", { elapsed: dur }) : t("失败");
     }
     if (worker.status === "timed_out") {
-      return dur ? t("◷ 超时 · {elapsed}", { elapsed: dur }) : t("◷ 超时");
+      return dur ? t("超时 · {elapsed}", { elapsed: dur }) : t("超时");
     }
     if (worker.status === "cancelled") {
-      return t("— 已取消");
+      return t("已取消");
     }
-    return t("◷ 排队中");
+    return t("排队中");
   })();
 
   const previewText = (() => {
@@ -175,7 +175,7 @@ function HermesWorkerCard({
         ) : null}
         {worker.promoted ? (
           <span className="wf-hermes-chip" data-tone="ok">
-            {t("✓ 已合入")}
+            {t("已合入")}
           </span>
         ) : (worker.changed_files_count ?? 0) > 0 ? (
           <span className="wf-hermes-chip">

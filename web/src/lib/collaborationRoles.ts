@@ -25,6 +25,8 @@ const EXACT_ROLE_MAP = new Map<string, CoreRole>([
   ["critic", "Council"],
   ["contrarian", "Council"],
   ["deliberation", "Council"],
+  ["explorer", "Council"],
+  ["architect", "Council"],
   ["hermes", "Hermes"],
   ["chronos", "Hermes"],
   ["planner", "Hermes"],
@@ -35,26 +37,24 @@ const EXACT_ROLE_MAP = new Map<string, CoreRole>([
   ["builder", "Hephaestus"],
   ["worker", "Hephaestus"],
   ["coder", "Hephaestus"],
+  ["implementer", "Hephaestus"],
+  ["optimizer", "Hephaestus"],
   ["argus", "Argus"],
+  ["hermes_verifier", "Argus"],
   ["verifier", "Argus"],
   ["momus", "Argus"],
   ["reviewer", "Argus"],
   ["auditor", "Argus"],
 ]);
 
+const EXECUTION_STAGE_PREFIXES = new Set(["craft", "arena", "hillclimb", "pstack"]);
+
 function matchRoleToken(token: string): CoreRole | null {
   if (!token) return null;
   const exact = EXACT_ROLE_MAP.get(token);
   if (exact) return exact;
   if (
-    token.startsWith("hephaestus") ||
-    token.startsWith("builder") ||
-    token.startsWith("worker") ||
-    token.startsWith("coder")
-  ) {
-    return "Hephaestus";
-  }
-  if (
+    token.startsWith("hermes_verifier") ||
     token.startsWith("argus") ||
     token.startsWith("verifier") ||
     token.startsWith("momus") ||
@@ -64,10 +64,22 @@ function matchRoleToken(token: string): CoreRole | null {
     return "Argus";
   }
   if (
+    token.startsWith("hephaestus") ||
+    token.startsWith("builder") ||
+    token.startsWith("worker") ||
+    token.startsWith("coder") ||
+    token.startsWith("implementer") ||
+    token.startsWith("optimizer")
+  ) {
+    return "Hephaestus";
+  }
+  if (
     token.startsWith("council") ||
     token.startsWith("prometheus") ||
     token.startsWith("athena") ||
-    token.startsWith("metis")
+    token.startsWith("metis") ||
+    token.startsWith("explorer") ||
+    token.startsWith("architect")
   ) {
     return "Council";
   }
@@ -110,10 +122,17 @@ export function canonicalizeCollaborationRole(rawActor: string): CoreRole | null
   if (!trimmed) return null;
   const [prefix, suffix = ""] = trimmed.split(":");
   const lowerPrefix = prefix.toLowerCase();
+  if (lowerPrefix === "hermes_verifier") {
+    return "Argus";
+  }
   if (lowerPrefix === "hermes_worker") {
     const workerRole = suffix.toLowerCase();
     const mapped = matchRoleToken(workerRole);
     return mapped ?? "Hermes";
+  }
+  if (EXECUTION_STAGE_PREFIXES.has(lowerPrefix)) {
+    const mapped = matchRoleToken(suffix.toLowerCase());
+    return mapped ?? "Hephaestus";
   }
   return matchRoleToken(lowerPrefix);
 }

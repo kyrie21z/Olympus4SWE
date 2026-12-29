@@ -2959,6 +2959,13 @@ def test_collaboration_unifies_legacy_roles_and_merges_workers(export_plan, brow
     emit("builder:EXPORT", "agent.tool_finished", task_id="EXPORT", tool="edit_file", status="ok")
     emit("builder:NOTES", "agent.tool_finished", task_id="NOTES", tool="read", status="ok")
     emit("verifier", "review.verdict_recorded", task_id="AUTH", passed=True)
+    emit(
+        "hermes_verifier:round_1",
+        "budget.settled",
+        task_id="AUTH",
+        input_tokens=30,
+        output_tokens=15,
+    )
     emit("momus", "review.verdict_recorded", task_id="EXPORT", passed=True)
 
     page = browser.new_page(viewport={"width": 1440, "height": 960})
@@ -2987,6 +2994,13 @@ def test_collaboration_unifies_legacy_roles_and_merges_workers(export_plan, brow
     expect(subactors).to_contain_text("builder:AUTH")
     expect(subactors).to_contain_text("builder:EXPORT")
     expect(subactors).to_contain_text("builder:NOTES")
+
+    # Clicking Argus confirms hermes_verifier:round_1 is attributed to Argus (not Hermes).
+    people.filter(has_text="Argus").click()
+    argus_subactors = panel.locator(".coop-detail .coop-subactors")
+    expect(argus_subactors).to_contain_text("hermes_verifier:round_1")
+    expect(argus_subactors).to_contain_text("verifier")
+    expect(argus_subactors).to_contain_text("momus")
     page.close()
 
 

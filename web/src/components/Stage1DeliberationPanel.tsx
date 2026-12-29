@@ -105,7 +105,7 @@ function Stage1ChoiceCard({ choice, ambiguity, targetLabel, disabled, onConfirm 
       <div className="delib-row">
         <Badge variant={answered ? "ok" : choice.blocking ? "warn" : "muted"}>{choice.choice_id}</Badge>
         <strong className="delib-subhead">{choice.question}</strong>
-        {answered && ambiguity?.answer ? <Badge variant="ok">{t("✓ 已选定：{answer}", { answer: ambiguity.answer })}</Badge> : null}
+        {answered && ambiguity?.answer ? <Badge variant="ok">{t("已选定：{answer}", { answer: ambiguity.answer })}</Badge> : null}
       </div>
       {choice.why_it_matters ? <p className="card-note">{choice.why_it_matters}</p> : null}
       {opts.length ? (

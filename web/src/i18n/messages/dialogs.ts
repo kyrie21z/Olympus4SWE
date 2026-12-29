@@ -226,7 +226,8 @@ export const EN: Record<string, string> = {
   "提交澄清并推进": "Submit clarifications and advance",
 
   // ── stage header ───────────────────────────────────────────────────────
-  "Ariadne 研发编排控制台": "Ariadne engineering console",
+  "Olympus 执行工作台": "Olympus execution workbench",
+  "Ariadne 研发编排控制台": "Olympus execution workbench",
   "准备就绪": "Ready",
   "视图切换": "View switcher",
   "恢复运行": "Resume run",

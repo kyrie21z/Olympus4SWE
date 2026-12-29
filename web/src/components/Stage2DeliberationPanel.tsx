@@ -77,7 +77,7 @@ function Stage2OptionCard({ option, selected, canSelect, disabled, onSelect, onR
         <div className="delib-row-between">
           {canSelect && !option.invalidated ? (
             <button type="button" className={`btn delib-btn-sm${selected ? " btn-primary" : ""}`} disabled={disabled} onClick={onSelect}>
-              {selected ? t("✓ 已选为主路线") : t("选为主路线")}
+              {selected ? t("已选为主路线") : t("选为主路线")}
             </button>
           ) : null}
           <button type="button" className="btn btn-quiet delib-btn-sm" disabled={disabled} onClick={() => setRepairOpen((v) => !v)}>

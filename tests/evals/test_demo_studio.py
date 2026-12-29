@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from tests.evals.vision_qa.demo_cinematographer import (
     FocusWaypoint,
     StudioStyle,
+    _find_pillow_python,
     assemble_promo,
     build_spring_profile,
     detect_idle_intervals,
@@ -434,7 +435,9 @@ def test_presets_and_cli_parser_coverage() -> None:
     )
 
 
-def test_evaluate_focus_loop_poses_and_render_readme_loop(tmp_path: Path) -> None:
+def test_evaluate_focus_loop_poses_and_render_readme_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Seamless focus-pan loop evaluates bounded poses and renders compact animated WebP."""
     wps = [
         FocusWaypoint(t_s=0.0, fx=0.5, fy=0.5, zoom=1.0),
@@ -448,6 +451,39 @@ def test_evaluate_focus_loop_poses_and_render_readme_loop(tmp_path: Path) -> Non
     assert (poses[8][2] - poses[8][0]) < 1100.0
 
     src_png = tmp_path / "ui.png"
+    out_webp = tmp_path / "loop.webp"
+
+    if shutil.which("ffmpeg") is None or _find_pillow_python() is None:
+        from tests.evals.vision_qa import demo_cinematographer
+
+        src_png.write_bytes(b"fake-png")
+        monkeypatch.setattr(demo_cinematographer, "_find_pillow_python", lambda: "/usr/bin/python3")
+        monkeypatch.setattr(
+            demo_cinematographer.subprocess,
+            "check_output",
+            lambda *_a, **_kw: "[640, 400]",
+        )
+
+        def _fake_run(_cmd: list[str], **_kw: object) -> None:
+            out_webp.write_bytes(b"RIFFfakeWEBPpayload")
+
+        monkeypatch.setattr(demo_cinematographer.subprocess, "run", _fake_run)
+        res = render_readme_loop_webp(
+            src_png,
+            out_webp,
+            waypoints=wps,
+            duration_s=1.5,
+            fps=10,
+            canvas_width=480,
+            source_crop=(20, 20, 620, 380),
+            max_bytes=1_800_000,
+        )
+        assert out_webp.exists()
+        assert res["within_limit"] is True
+        assert res["width"] == 480
+        assert res["frames"] == 15
+        return
+
     subprocess.run(
         [
             "ffmpeg",
@@ -464,7 +500,6 @@ def test_evaluate_focus_loop_poses_and_render_readme_loop(tmp_path: Path) -> Non
         ],
         check=True,
     )
-    out_webp = tmp_path / "loop.webp"
     res = render_readme_loop_webp(
         src_png,
         out_webp,

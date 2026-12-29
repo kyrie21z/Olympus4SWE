@@ -251,6 +251,13 @@ def _ensure_driver_available(driver_name: str) -> None:
             raise ExternalDriverUnavailableError(
                 "Configured primary driver 'codex' is not available on PATH."
             )
+    elif normalized == "claude_code":
+        from olympus.harness.claude_code import claude_code_available
+
+        if not claude_code_available():
+            raise ExternalDriverUnavailableError(
+                "Configured primary driver 'claude_code' is not available on PATH."
+            )
     elif normalized == "zcode":
         from olympus.harness.zcode import zcode_available
 
@@ -284,7 +291,7 @@ class DriverLLMProvider:
         self.workspace_root = (workspace_root or Path.cwd()).resolve()
         self.actor = actor
         self.provider_name = f"driver:{target.driver}"
-        self.model_name = target.model or target.driver
+        self.model_name = target.model or ""
         self.pi_provider = target.effective_pi_provider()
         self.thinking_level = target.thinking_level
         if driver is not None:
@@ -382,7 +389,7 @@ class DriverLLMProvider:
                     content=outcome.final_content,
                     tool_calls=(),
                     usage=UsageStats(input_tokens=total_in, output_tokens=total_out),
-                    raw_model=self.model_name,
+                    raw_model=self.model_name or self.target.driver,
                 )
 
             content, calls, parse_error = _parse_tool_envelope(
@@ -393,7 +400,7 @@ class DriverLLMProvider:
                     content=content,
                     tool_calls=calls,
                     usage=UsageStats(input_tokens=total_in, output_tokens=total_out),
-                    raw_model=self.model_name,
+                    raw_model=self.model_name or self.target.driver,
                 )
             if attempt == 0:
                 prompt = (

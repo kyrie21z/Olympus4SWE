@@ -808,6 +808,7 @@ def test_resolve_control_plane_provider_auto_falls_back_to_available_driver(
         raise ProviderError("No API key configured")
 
     monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
+    monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: False)
     monkeypatch.setattr("olympus.harness.codebuddy.codebuddy_available", lambda: True)
     monkeypatch.setattr("olympus.harness.codex.codex_available", lambda: False)
@@ -821,6 +822,19 @@ def test_resolve_control_plane_provider_auto_falls_back_to_available_driver(
     )
     assert isinstance(resolved, DriverLLMProvider)
     assert resolved.provider_name == "driver:codebuddy"
+    # P1-1 regression: unset target.model must NOT leak the driver name as model_name.
+    assert resolved.model_name == ""
+    assert resolved.target.model is None
+    from olympus.harness.driver import resolve_driver_spec
+
+    assert resolve_driver_spec("auto", provider=resolved) == "codebuddy"
+
+    # P2-1 regression: _ensure_driver_available also fails closed for claude_code.
+    with pytest.raises(ExternalDriverUnavailableError, match="claude_code"):
+        DriverLLMProvider(
+            target=DriverTarget(driver="claude_code"),
+            workspace_root=tmp_path,
+        )
 
     # Explicit driver:<name> also resolves cleanly with workspace_root preserved.
     explicit = resolve_control_plane_provider(

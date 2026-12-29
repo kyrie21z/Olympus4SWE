@@ -407,11 +407,16 @@ def cmd_ask(
         resolved_thinking = eff_thinking_level
         resolved_pi_provider = eff_pi_provider
         resolved_context_window: int | None = None
+        resolved_driver_model: str | None = None
         if is_driver_llm:
             resolved_thinking = resolved_thinking or getattr(llm, "thinking_level", None)
             resolved_pi_provider = resolved_pi_provider or getattr(llm, "pi_provider", None)
             llm_target = getattr(llm, "target", None)
             resolved_context_window = getattr(llm_target, "context_window", None)
+            if llm_target is not None:
+                resolved_driver_model = str(getattr(llm_target, "model", "") or "").strip() or None
+            else:
+                resolved_driver_model = str(getattr(llm, "model_name", "") or "").strip() or None
         base_session_cfg = SessionConfig(
             workspace_root=root,
             state_dir=resolved_state,
@@ -422,11 +427,7 @@ def cmd_ask(
                 if is_driver_llm
                 else (eff_provider or "auto")
             ),
-            model=(
-                str(getattr(llm, "model_name", "") or "").strip() or None
-                if is_driver_llm
-                else eff_model
-            ),
+            model=resolved_driver_model if is_driver_llm else eff_model,
             base_url=base_url,
             stage_driver=eff_stage_driver,
             worker_driver=eff_worker_driver,

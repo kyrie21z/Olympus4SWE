@@ -1037,7 +1037,12 @@ def resolve_driver_spec(
     if name != "auto":
         return cleaned
     explicit_model = raw_model.strip()
-    model = explicit_model or str(getattr(provider, "model_name", "") or "").strip()
+    provider_target = getattr(provider, "target", None)
+    if isinstance(provider_target, DriverTarget):
+        inherited_model = str(provider_target.model or "").strip()
+    else:
+        inherited_model = str(getattr(provider, "model_name", "") or "").strip()
+    model = explicit_model or inherited_model
 
     with _EXTRA_DRIVERS_LOCK:
         extra_entries = list(_EXTRA_EXTERNAL_DRIVERS.items())

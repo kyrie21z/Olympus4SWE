@@ -467,6 +467,8 @@ class _CodeBuddyTurn:
         self._total_cache_write_tokens = 0
         self._total_reasoning_tokens = 0
         self._seen_messages: dict[str, tuple[int, int, int, int, int, int]] = {}
+        self._pending_messages: dict[str, tuple[int, int, int, int, int, int]] = {}
+        self._settled_message_ids: set[str] = set()
         self._final_content = ""
         self._pending_tools: dict[str, _PendingTool] = {}
         self._receipt_events: list[dict[str, Any]] = []
@@ -514,6 +516,7 @@ class _CodeBuddyTurn:
             self._await_stdout_close()
         finally:
             self._reap()
+            self._flush_pending_messages()
             self._trace.close()
 
         receipt = build_turn_receipt(
@@ -842,12 +845,17 @@ class _CodeBuddyTurn:
 
         raw_msg_id = message.get("id")
         msg_id = raw_msg_id.strip() if isinstance(raw_msg_id, str) else ""
-        is_duplicate_message = False
+        raw_stop = message.get("stop_reason")
+        is_message_final = isinstance(raw_stop, str) and bool(raw_stop.strip())
+
+        with self._lock:
+            needs_prior_flush = not msg_id or msg_id not in self._seen_messages
+        if needs_prior_flush and self._flush_pending_messages(exclude_msg_id=msg_id or None):
+            return
 
         with self._lock:
             existing = self._seen_messages.get(msg_id) if msg_id else None
             if existing is not None:
-                is_duplicate_message = True
                 step, prev_in, prev_out, prev_cr, prev_cw, prev_r = existing
                 d_in = max(0, input_tokens - prev_in)
                 d_out = max(0, output_tokens - prev_out)
@@ -860,7 +868,7 @@ class _CodeBuddyTurn:
                     self._total_cache_read_tokens += d_cr
                     self._total_cache_write_tokens += d_cw
                     self._total_reasoning_tokens += d_r
-                    self._seen_messages[msg_id] = (
+                    updated = (
                         step,
                         prev_in + d_in,
                         prev_out + d_out,
@@ -868,6 +876,9 @@ class _CodeBuddyTurn:
                         prev_cw + d_cw,
                         prev_r + d_r,
                     )
+                    self._seen_messages[msg_id] = updated
+                    if msg_id not in self._settled_message_ids:
+                        self._pending_messages[msg_id] = updated
             else:
                 self._steps += 1
                 step = self._steps
@@ -877,7 +888,7 @@ class _CodeBuddyTurn:
                 self._total_cache_write_tokens += cache_write_tokens
                 self._total_reasoning_tokens += reasoning_tokens
                 if msg_id:
-                    self._seen_messages[msg_id] = (
+                    entry = (
                         step,
                         input_tokens,
                         output_tokens,
@@ -885,6 +896,8 @@ class _CodeBuddyTurn:
                         cache_write_tokens,
                         reasoning_tokens,
                     )
+                    self._seen_messages[msg_id] = entry
+                    self._pending_messages[msg_id] = entry
             if text:
                 self._final_content = text
 
@@ -896,10 +909,56 @@ class _CodeBuddyTurn:
             if block.get("type") == "tool_use":
                 self._on_tool_start(block, step)
 
-        if not is_duplicate_message:
-            llm_payload = {
-                "actor": self._request.actor,
-                "task_id": self._request.task_id,
+        if not msg_id:
+            if self._record_llm_step(
+                step,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+            ):
+                return
+        elif is_message_final and self._flush_pending_messages(only_msg_id=msg_id):
+            return
+
+        has_tool_calls = any(block.get("type") == "tool_use" for block in blocks)
+        max_steps = self._request.max_steps
+        allow_wrap_up = (
+            step == max_steps + 1
+            and not has_tool_calls
+            and (bool(text.strip()) or (bool(msg_id) and not is_message_final))
+        ) if max_steps is not None else False
+        if max_steps is not None and (
+            (step >= max_steps and has_tool_calls)
+            or (step > max_steps and not allow_wrap_up)
+        ):
+            with self._lock:
+                self._max_steps_exceeded = True
+            self.cancel(reason="max_steps_exceeded")
+
+    def _record_llm_step(
+        self,
+        step: int,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int,
+        cache_write_tokens: int,
+        reasoning_tokens: int,
+    ) -> bool:
+        llm_payload = {
+            "actor": self._request.actor,
+            "task_id": self._request.task_id,
+            "step": step,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "reasoning_tokens": reasoning_tokens,
+        }
+        self._trace.append(
+            {
+                "event": "llm",
                 "step": step,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
@@ -907,48 +966,52 @@ class _CodeBuddyTurn:
                 "cache_write_tokens": cache_write_tokens,
                 "reasoning_tokens": reasoning_tokens,
             }
-            self._trace.append(
-                {
-                    "event": "llm",
-                    "step": step,
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "cache_read_tokens": cache_read_tokens,
-                    "cache_write_tokens": cache_write_tokens,
-                    "reasoning_tokens": reasoning_tokens,
-                }
-            )
-            self._receipt_events.append({"kind": "llm", **llm_payload})
-            over_budget = self._settle_usage(
-                step,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                reasoning_tokens,
-            )
-            self._emit("llm", llm_payload)
+        )
+        self._receipt_events.append({"kind": "llm", **llm_payload})
+        over_budget = self._settle_usage(
+            step,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+        )
+        self._emit("llm", llm_payload)
 
-            if over_budget:
-                with self._lock:
-                    self._budget_exhausted_reason = (
-                        "budget_exhausted: CodeBuddy exceeded configured budget"
-                    )
-                self.cancel(reason="budget_exhausted")
-                return
-
-        has_tool_calls = any(block.get("type") == "tool_use" for block in blocks)
-        max_steps = self._request.max_steps
-        if max_steps is not None and (
-            (step >= max_steps and has_tool_calls)
-            or (
-                step > max_steps
-                and not (step == max_steps + 1 and not has_tool_calls and bool(text.strip()))
-            )
-        ):
+        if over_budget:
             with self._lock:
-                self._max_steps_exceeded = True
-            self.cancel(reason="max_steps_exceeded")
+                self._budget_exhausted_reason = (
+                    "budget_exhausted: CodeBuddy exceeded configured budget"
+                )
+            self.cancel(reason="budget_exhausted")
+            return True
+        return False
+
+    def _flush_pending_messages(
+        self,
+        *,
+        only_msg_id: str | None = None,
+        exclude_msg_id: str | None = None,
+    ) -> bool:
+        to_settle: list[tuple[int, int, int, int, int, int]] = []
+        with self._lock:
+            if only_msg_id is not None:
+                entry = self._pending_messages.pop(only_msg_id, None)
+                if entry is not None:
+                    self._settled_message_ids.add(only_msg_id)
+                    to_settle.append(entry)
+            else:
+                for key in list(self._pending_messages):
+                    if key == exclude_msg_id:
+                        continue
+                    entry = self._pending_messages.pop(key)
+                    self._settled_message_ids.add(key)
+                    to_settle.append(entry)
+        over_budget = False
+        for entry in to_settle:
+            if self._record_llm_step(*entry):
+                over_budget = True
+        return over_budget
 
     def _on_tool_start(self, block: Mapping[str, Any], step: int) -> None:
         call_id = str(block.get("id") or "")
@@ -985,6 +1048,7 @@ class _CodeBuddyTurn:
         )
 
     def _on_user(self, record: dict[str, Any]) -> None:
+        self._flush_pending_messages()
         message = record.get("message")
         if not isinstance(message, dict):
             return
@@ -1048,6 +1112,7 @@ class _CodeBuddyTurn:
         )
 
     def _on_result(self, record: dict[str, Any]) -> None:
+        self._flush_pending_messages()
         subtype = str(record.get("subtype") or "")
         is_error = bool(record.get("is_error")) or subtype.startswith("error")
         with self._lock:

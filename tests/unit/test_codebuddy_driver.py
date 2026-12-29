@@ -300,6 +300,31 @@ def main():
         _emit(_result("sess_chunked", text="Chunked answer OK"))
         return 0
 
+    if scenario == "chunked_wrap_up":
+        _emit(_init("sess_wrap"))
+        _emit(_assistant("Initial note", tin=100, tout=10, msg_id="msg_w1", stop="end_turn"))
+        _emit(
+            _assistant(
+                "",
+                thinking="Composing final summary...",
+                tin=120,
+                tout=12,
+                msg_id="msg_w2",
+                stop=None,
+            )
+        )
+        _emit(
+            _assistant(
+                "Wrapped up OK",
+                tin=120,
+                tout=30,
+                msg_id="msg_w2",
+                stop="end_turn",
+            )
+        )
+        _emit(_result("sess_wrap", text="Wrapped up OK"))
+        return 0
+
     if scenario == "single_step_stop":
         _emit(_init("sess_one"))
         _emit(_assistant("Done in one.", tin=20, tout=5, stop="end_turn"))
@@ -831,5 +856,21 @@ def test_codebuddy_deduplicates_chunked_assistant_and_subtracts_cache_read(
     ledger = store.get_run(run_id)["budget_ledger"]
     assert ledger.llm_calls_used == 2
     assert ledger.input_tokens == 400
+    assert ledger.output_tokens == 85
     assert ledger.cache_read_tokens == 1800
+    assert ledger.total_tokens == 2285
     assert ledger.cache_hit_rate == round(1800 / 2200, 4)
+    assert outcome.receipt is not None
+    assert outcome.receipt["llm"]["output_tokens"] == 85
+    assert outcome.receipt["llm"]["total_tokens"] == 2285
+
+    # P1-2 regression: chunked wrap-up message (thinking then text) on step == max_steps + 1
+    # must NOT prematurely trigger max_steps_exceeded on the thinking frame.
+    monkeypatch.setenv("FAKE_CBC_SCENARIO", "chunked_wrap_up")
+    wrap_outcome = CodeBuddyDriver(binary=str(fake_bin)).run_turn(
+        _request(workspace, user_prompt="check wrap-up", max_steps=1)
+    )
+    assert wrap_outcome.completed is True
+    assert wrap_outcome.stop_reason == "final_response"
+    assert wrap_outcome.final_content == "Wrapped up OK"
+    assert wrap_outcome.steps_taken == 2

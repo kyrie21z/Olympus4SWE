@@ -50,7 +50,6 @@ import {
   isCustomForkValue,
 } from "./FourAgentSpecPreviewCard";
 import { InlineCodeText } from "./InlineCodeText";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 
 export interface EscalationRulingDraft {
@@ -692,7 +691,7 @@ export function EscalationRulingCard({
         <button
           key={ref}
           type="button"
-          className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
+          className="esc-ref-pill esc-ref-link inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-2xs text-foreground transition-colors hover:bg-muted/60"
           onClick={() => onNavigateRun(runRef.runId, runRef.view)}
         >
           <GitBranch className="size-3 shrink-0 text-muted-foreground" />
@@ -706,7 +705,7 @@ export function EscalationRulingCard({
         <button
           key={ref}
           type="button"
-          className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
+          className="esc-ref-pill esc-ref-link inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-2xs text-foreground transition-colors hover:bg-muted/60"
           onClick={() => onOpenNyxDoc(ref)}
         >
           <FileText className="size-3 shrink-0 text-muted-foreground" />
@@ -718,7 +717,7 @@ export function EscalationRulingCard({
     return (
       <span
         key={ref}
-        className="esc-ref-pill inline-flex items-center gap-1 rounded-md border border-border/70 bg-secondary/40 px-2 py-0.5 font-mono text-2xs text-muted-foreground"
+        className="esc-ref-pill inline-flex items-center gap-1 font-mono text-2xs text-muted-foreground"
       >
         {ref}
       </span>
@@ -728,9 +727,15 @@ export function EscalationRulingCard({
   if (!isActionable) {
     const badge = resolvedBadgeMeta(escalation.status, t);
     const chosen = extractChosenLabel(escalation, locale);
+    const badgeToneClass =
+      badge.variant === "success"
+        ? "text-success-foreground"
+        : badge.variant === "warning"
+          ? "text-warning-foreground"
+          : "text-muted-foreground";
     return (
       <section
-        className="esc-receipt flex flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3 shadow-2xs"
+        className="esc-receipt flex flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3"
         data-escalation-id={escalation.escalation_id}
         data-pause-kind={escalation.pause_kind}
         data-status={escalation.status}
@@ -738,21 +743,31 @@ export function EscalationRulingCard({
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <UiBadge
-              className="esc-receipt-badge"
-              variant={badge.variant}
+            <span
+              className={cn(
+                "esc-receipt-badge inline-flex shrink-0 items-center gap-1 text-xs font-medium",
+                badgeToneClass,
+              )}
               data-variant={badge.variant}
             >
-              <Check className="size-3" />
+              <Check className="size-3 shrink-0" />
               <span>{badge.label}</span>
-            </UiBadge>
+            </span>
+            <span className="text-border" aria-hidden="true">
+              ·
+            </span>
             <span className="esc-receipt-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium text-foreground">
               <InlineCodeText text={cardHeadline} />
             </span>
             {chosen && (
-              <span className="esc-receipt-choice max-w-full break-words [overflow-wrap:anywhere] rounded-md border border-border bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
-                <InlineCodeText text={chosen} />
-              </span>
+              <>
+                <span className="text-border" aria-hidden="true">
+                  ·
+                </span>
+                <span className="esc-receipt-choice max-w-full break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">
+                  <InlineCodeText text={chosen} />
+                </span>
+              </>
             )}
           </div>
           <Button
@@ -768,12 +783,12 @@ export function EscalationRulingCard({
         </div>
 
         {(groundingRefs.length > 0 || escalation.run_id) && (
-          <div className="esc-grounding flex flex-wrap items-center gap-1.5">
+          <div className="esc-grounding flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2">
             <span className="text-2xs font-medium text-muted-foreground">{t("证据链：")}</span>
             {escalation.run_id && (
               <button
                 type="button"
-                className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
+                className="esc-ref-pill esc-ref-link inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-2xs text-foreground transition-colors hover:bg-muted/60"
                 onClick={() =>
                   onNavigateRun(escalation.run_id!, isStopLoss ? "topology" : "design")
                 }
@@ -789,7 +804,7 @@ export function EscalationRulingCard({
 
         {(fencedNotice || escalation.status === "fenced") && (
           <div
-            className="esc-fenced-note flex items-start gap-2 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-warning-foreground"
+            className="esc-fenced-note flex items-start gap-2 border-l-2 border-l-warning/75 pl-2.5 py-1 text-xs text-warning-foreground"
             role="status"
           >
             <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
@@ -804,7 +819,7 @@ export function EscalationRulingCard({
         )}
 
         {overrideOpen && (
-          <div className="esc-override-form flex flex-col gap-2.5 rounded-lg border border-border bg-background p-3">
+          <div className="esc-override-form flex flex-col gap-2.5 border-t border-border/60 pt-2.5">
             {options.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {options.map((opt) => {
@@ -915,18 +930,23 @@ export function EscalationRulingCard({
       aria-label={cardHeadline}
     >
       {!embedded && (
-        <header className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <UiBadge variant="warning" size="default">
-              <Scale className="size-3" />
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-medium text-warning-foreground">
+              <Scale className="size-3 shrink-0" />
               <span>
                 {t("Hermes → Zeus 强上报")} · {escalation.status}
               </span>
-            </UiBadge>
+            </span>
             {escalation.project_slug && (
-              <UiBadge variant="secondary" size="default" className="font-mono">
-                {escalation.project_slug}
-              </UiBadge>
+              <>
+                <span className="text-border" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-mono text-2xs text-muted-foreground">
+                  {escalation.project_slug}
+                </span>
+              </>
             )}
           </div>
           <div className="flex items-center gap-2">
@@ -958,30 +978,46 @@ export function EscalationRulingCard({
           data-testid="zeus-stop-loss-panel"
           role="region"
           aria-label={t("2 轮止损摘要与红牌复现")}
-          className="esc-stop-loss-panel flex min-w-0 flex-col gap-1.5 rounded-lg border border-error/40 bg-error-surface/65 p-2.5"
+          className="esc-stop-loss-panel flex min-w-0 flex-col gap-2 border-t border-b border-border/60 border-l-2 border-l-error/75 py-2.5 pl-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-error-foreground">
+            <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-error-foreground">
               <ShieldAlert className="size-3.5 shrink-0" aria-hidden="true" />
               <span>{t("已达独立验货止损上限，自动暂停并交由你拍板")}</span>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <UiBadge variant="error" size="sm" className="tabular-nums">
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-2xs tabular-nums">
+              <span className="text-muted-foreground">
                 {t("已消耗 {used} / {max} 轮", {
                   used: stopLossInfo.consumedRounds,
                   max: stopLossInfo.maxRounds,
                 })}
-              </UiBadge>
-              <UiBadge
-                variant={stopLossInfo.verdict === "fail" ? "error" : "warning"}
-                size="sm"
+              </span>
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 font-medium",
+                  stopLossInfo.verdict === "fail"
+                    ? "text-error-foreground"
+                    : "text-warning-foreground",
+                )}
               >
-                {stopLossInfo.verdict === "fail"
-                  ? t("红牌 FAIL")
-                  : stopLossInfo.verdict === "partial"
-                    ? t("部分通过 PARTIAL")
-                    : t("未核实 UNVERIFIED")}
-              </UiBadge>
+                <span
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    stopLossInfo.verdict === "fail" ? "bg-error" : "bg-warning",
+                  )}
+                  aria-hidden="true"
+                />
+                <span>
+                  {stopLossInfo.verdict === "fail"
+                    ? t("红牌 FAIL")
+                    : stopLossInfo.verdict === "partial"
+                      ? t("部分通过 PARTIAL")
+                      : t("未核实 UNVERIFIED")}
+                </span>
+              </span>
             </div>
           </div>
 
@@ -997,18 +1033,19 @@ export function EscalationRulingCard({
           {stopLossInfo.blockingFindings.length > 0 && (
             <ul
               data-testid="zeus-stop-loss-repro-list"
-              className="m-0 flex max-h-36 list-none flex-col gap-1.5 overflow-y-auto p-0 pr-0.5"
+              className="m-0 flex max-h-36 list-none flex-col divide-y divide-border/50 overflow-y-auto p-0 pr-0.5"
             >
               {stopLossInfo.blockingFindings.map((finding, idx) => (
                 <li
                   key={idx}
-                  className="flex min-w-0 flex-col gap-0.5 rounded-md border border-error/30 bg-card/95 px-2.5 py-1.5 text-xs"
+                  className="flex min-w-0 flex-col gap-0.5 py-1.5 text-xs first:pt-0.5 last:pb-0"
                 >
                   <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
-                    <span className="shrink-0 rounded bg-error-surface px-1.5 py-0.5 text-3xs font-semibold text-error-foreground">
-                      {t("红牌阻断")}
+                    <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-error-foreground">
+                      <span className="size-1.5 shrink-0 rounded-full bg-error" aria-hidden="true" />
+                      <span>{t("红牌阻断")}</span>
                     </span>
-                    <strong className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-semibold text-foreground">
+                    <strong className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-medium text-foreground">
                       <InlineCodeText text={finding.title} />
                     </strong>
                   </div>
@@ -1018,8 +1055,8 @@ export function EscalationRulingCard({
                     </span>
                   )}
                   {finding.reproSteps.length > 0 && (
-                    <div className="mt-0.5 flex flex-col gap-0.5 rounded border border-border/70 bg-muted/50 px-2 py-1 font-mono text-2xs text-foreground/90">
-                      <span className="font-sans text-3xs font-semibold text-muted-foreground">
+                    <div className="mt-0.5 flex flex-col gap-0.5 border-l border-border/70 pl-2.5 font-mono text-2xs text-muted-foreground">
+                      <span className="font-sans text-3xs font-medium text-muted-foreground">
                         {t("复现步骤")}
                       </span>
                       {finding.reproSteps.map((step, sIdx) => (
@@ -1035,14 +1072,15 @@ export function EscalationRulingCard({
           )}
 
           {stopLossInfo.unverifiedItems.length > 0 && (
-            <ul className="m-0 flex list-none flex-col gap-1 p-0">
+            <ul className="m-0 flex list-none flex-col divide-y divide-border/50 p-0">
               {stopLossInfo.unverifiedItems.map((item, idx) => (
                 <li
                   key={idx}
-                  className="flex min-w-0 flex-wrap items-baseline gap-1.5 rounded-md border border-warning/35 bg-warning-surface/55 px-2.5 py-1.5 text-xs"
+                  className="flex min-w-0 flex-wrap items-baseline gap-1.5 py-1 text-xs"
                 >
-                  <span className="shrink-0 rounded bg-warning-surface px-1.5 py-0.5 text-3xs font-semibold text-warning-foreground">
-                    {t("未核实")}
+                  <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-warning-foreground">
+                    <span className="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+                    <span>{t("未核实")}</span>
                   </span>
                   <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-medium text-foreground">
                     <InlineCodeText text={item.label} />
@@ -1065,14 +1103,12 @@ export function EscalationRulingCard({
             role={gateIntercepted ? "alert" : "region"}
             aria-label={t("未决规格阻断项")}
             className={cn(
-              "esc-blocker-guardrail flex min-w-0 flex-col gap-2 rounded-lg border p-2.5 transition-colors",
-              gateIntercepted
-                ? "border-error/45 bg-error-surface/80"
-                : "border-warning/45 bg-warning/10",
+              "esc-blocker-guardrail flex min-w-0 flex-col gap-2 border-t border-b border-border/60 border-l-2 py-2.5 pl-3 transition-colors",
+              gateIntercepted ? "border-l-error/75" : "border-l-warning/75",
             )}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground">
+              <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
                 <AlertTriangle
                   className={cn(
                     "size-3.5 shrink-0",
@@ -1090,20 +1126,25 @@ export function EscalationRulingCard({
                       })}
                 </span>
               </div>
-              <UiBadge variant={gateIntercepted ? "error" : "warning"} size="sm">
+              <span
+                className={cn(
+                  "font-mono text-2xs tabular-nums",
+                  gateIntercepted ? "text-error-foreground" : "text-warning-foreground",
+                )}
+              >
                 {activeUnresolvedBlockers.map((b) => b.decision_id).join(" · ")}
-              </UiBadge>
+              </span>
             </div>
 
-            <ul className="m-0 flex flex-col gap-1 p-0 list-none">
+            <ul className="m-0 flex flex-col divide-y divide-border/50 p-0 list-none">
               {activeUnresolvedBlockers.map((blocker) => (
                 <li
                   key={blocker.decision_id}
                   data-blocker-id={blocker.decision_id}
-                  className="flex min-w-0 flex-col gap-0.5 rounded-md border border-border/80 bg-card/85 px-2.5 py-1.5 text-xs"
+                  className="flex min-w-0 flex-col gap-0.5 py-1.5 text-xs first:pt-0.5 last:pb-0"
                 >
                   <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
-                    <span className="shrink-0 rounded border border-border bg-secondary px-1 py-0.5 font-mono text-3xs font-semibold text-foreground">
+                    <span className="shrink-0 font-mono text-2xs text-muted-foreground">
                       {blocker.decision_id}
                     </span>
                     <span className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-foreground">
@@ -1246,21 +1287,17 @@ export function EscalationRulingCard({
                       </strong>
                     </span>
                     {(isRecommended || opt.is_do_nothing_baseline) && (
-                      <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-1">
+                      <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-1.5 text-2xs">
                         {isRecommended && (
-                          <UiBadge
-                            className="esc-recommended-tag shrink-0 font-semibold"
-                            variant="info"
-                            size="sm"
-                          >
+                          <span className="esc-recommended-tag inline-flex shrink-0 items-center gap-1 font-medium text-primary">
                             <Sparkles className="size-2.5 shrink-0" aria-hidden="true" />
                             <span>{t("建议")}</span>
-                          </UiBadge>
+                          </span>
                         )}
                         {opt.is_do_nothing_baseline && (
-                          <UiBadge className="esc-baseline-tag shrink-0" variant="outline" size="sm">
+                          <span className="esc-baseline-tag shrink-0 text-muted-foreground">
                             {t("基线")}
-                          </UiBadge>
+                          </span>
                         )}
                       </span>
                     )}
@@ -1273,8 +1310,8 @@ export function EscalationRulingCard({
                 </div>
 
                 {showFailureCost && (
-                  <div className="esc-failure-cost mt-3 flex min-w-0 flex-col gap-1 rounded-md border border-border/60 bg-muted/40 px-2.5 py-2">
-                    <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  <div className="esc-failure-cost mt-2.5 flex min-w-0 flex-col gap-0.5 border-t border-border/50 pt-2">
+                    <span className="inline-flex items-center gap-1 text-3xs font-medium uppercase tracking-wider text-muted-foreground">
                       <AlertTriangle className="size-3 shrink-0 text-warning" />
                       <span>{t("失败代价")}</span>
                     </span>
@@ -1291,19 +1328,19 @@ export function EscalationRulingCard({
 
       {isHandoffRetryEscalation && sanitizedFrozenPreview && (
         <details
-          className="esc-frozen-spec-details group rounded-lg border border-border/80 bg-background/70"
+          className="esc-frozen-spec-details group border-t border-border/60 pt-2"
           data-frozen-spec-disclosure="true"
         >
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 py-1 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
             <span className="inline-flex items-center gap-1.5">
               <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
               <span>{t("已冻结验货单摘要（点击展开查看）")}</span>
             </span>
-            <span className="rounded-full bg-secondary/80 px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground">
+            <span className="font-mono text-2xs tabular-nums text-muted-foreground">
               v{sanitizedFrozenPreview.spec_version ?? 1}
             </span>
           </summary>
-          <div className="border-t border-border/70 p-2.5">
+          <div className="pt-2">
             <FourAgentSpecPreviewCard
               preview={sanitizedFrozenPreview}
               forkRulings={{}}
@@ -1319,11 +1356,11 @@ export function EscalationRulingCard({
 
       {hasEvidenceBlock && (
         <details
-          className="esc-evidence group rounded-lg border border-border/80 bg-background/70"
+          className="esc-evidence group border-t border-border/60 pt-2"
           data-has-raw-error={display.rawError ? "true" : "false"}
           data-legacy-folded={display.isLegacyFolded ? "true" : "false"}
         >
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 py-1 text-xs font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
             <span className="inline-flex items-center gap-1.5">
               <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
               <span>
@@ -1331,12 +1368,12 @@ export function EscalationRulingCard({
               </span>
             </span>
             {detailCount > 0 && (
-              <span className="rounded-full bg-secondary/80 px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground">
+              <span className="font-mono text-2xs tabular-nums text-muted-foreground">
                 {detailCount}
               </span>
             )}
           </summary>
-          <div className="flex flex-col gap-2.5 border-t border-border/70 px-3 py-2.5 text-xs">
+          <div className="flex flex-col gap-2.5 pt-2 text-xs">
             {display.rawError && (
               <div>
                 <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -1433,7 +1470,7 @@ export function EscalationRulingCard({
 
       {error && (
         <div
-          className="esc-error flex items-start gap-2 rounded-lg border border-error/30 bg-error-surface px-3 py-2 text-xs text-error-foreground"
+          className="esc-error flex items-start gap-2 border-l-2 border-l-error/75 py-1 pl-2.5 text-xs text-error-foreground"
           role="alert"
         >
           <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
@@ -1466,7 +1503,7 @@ export function EscalationRulingCard({
           {escalation.run_id && (
             <button
               type="button"
-              className="esc-ref-pill esc-ref-link inline-flex items-center gap-1 rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-2xs text-foreground transition-colors hover:border-input hover:bg-accent"
+              className="esc-ref-pill esc-ref-link inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-2xs text-foreground transition-colors hover:bg-muted/60"
               onClick={() =>
                 onNavigateRun(escalation.run_id!, isStopLoss ? "topology" : "design")
               }

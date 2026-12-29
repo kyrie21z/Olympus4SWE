@@ -30,7 +30,6 @@ import {
   formatEvidenceBundleButtonLabel,
   resolveVerdictPresentation,
 } from "../lib/verificationTrustFlow";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 
 export interface VerificationReceiptCardProps {
@@ -91,19 +90,19 @@ export function VerificationReceiptCard({
     : criteria.slice(0, DEFAULT_VISIBLE_CRITERIA);
   const hasMoreCriteria = criteria.length > DEFAULT_VISIBLE_CRITERIA;
 
-  const cardToneClass =
+  const verdictTextClass =
     verdict.tone === "success"
-      ? "border-success/35 bg-card"
+      ? "text-success-foreground"
       : verdict.tone === "warning"
-        ? "border-warning/40 bg-card"
-        : "border-error/45 bg-card";
+        ? "text-warning-foreground"
+        : "text-error-foreground";
 
-  const accentBarClass =
+  const verdictIconClass =
     verdict.tone === "success"
-      ? "bg-success-surface/65 border-b border-success/20"
+      ? "text-success"
       : verdict.tone === "warning"
-        ? "bg-warning-surface/70 border-b border-warning/25"
-        : "bg-error-surface/75 border-b border-error/25";
+        ? "text-warning"
+        : "text-error";
 
   const VerdictIcon =
     verdict.kind === "pass"
@@ -117,8 +116,7 @@ export function VerificationReceiptCard({
   return (
     <article
       className={cn(
-        "zeus-verification-receipt-card overflow-hidden rounded-xl border text-card-foreground shadow-2xs",
-        cardToneClass,
+        "zeus-verification-receipt-card overflow-hidden rounded-xl border border-border bg-card text-card-foreground",
         className,
       )}
       data-receipt-id={receipt.receipt_id}
@@ -128,91 +126,79 @@ export function VerificationReceiptCard({
       data-verdict-tone={verdict.tone}
       aria-label={t("L0 交货验货卡：{badge}", { badge: verdict.badgeText })}
     >
-      {/* Traffic-light decision header */}
-      <div
-        className={cn(
-          "flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5",
-          accentBarClass,
-        )}
-      >
+      {/* Flat neutral decision header with semantic micro-signal */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2.5">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-          <UiBadge
-            variant={verdict.tone}
-            size="default"
-            className="zeus-receipt-verdict-badge gap-1 font-medium"
+          <span
+            className={cn(
+              "zeus-receipt-verdict-badge inline-flex shrink-0 items-center gap-1.5 text-xs font-medium",
+              verdictTextClass,
+            )}
           >
-            <VerdictIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            <VerdictIcon className={cn("size-3.5 shrink-0", verdictIconClass)} aria-hidden="true" />
             <span>{verdict.badgeText}</span>
-          </UiBadge>
-          <span className="text-xs font-medium text-foreground">
+          </span>
+          <span className="text-border" aria-hidden="true">
+            ·
+          </span>
+          <span className="min-w-0 truncate text-xs font-medium text-foreground">
             {verdict.headline}
           </span>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          <UiBadge variant="outline" size="sm" className="font-mono">
-            {receipt.project_slug}
-          </UiBadge>
-          <UiBadge variant="secondary" size="sm">
-            {riskTierLabel(receipt.risk_tier, t)}
-          </UiBadge>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
+          <span className="font-mono">{receipt.project_slug}</span>
+          <span aria-hidden="true">·</span>
+          <span>{riskTierLabel(receipt.risk_tier, t)}</span>
         </div>
       </div>
 
       <div className="flex flex-col gap-3 px-3.5 py-3">
-        {/* Core quantitative metrics */}
+        {/* Flat hairline-divided quantitative metrics strip (zero nested boxes) */}
         <div
-          className="zeus-receipt-metrics grid grid-cols-2 gap-2 sm:grid-cols-5"
+          className="zeus-receipt-metrics grid grid-cols-2 gap-x-4 gap-y-2 border-b border-border/60 pb-2.5 sm:grid-cols-5"
           aria-label={t("核心验货指标")}
         >
-          <div className="flex flex-col gap-0.5 rounded-lg border border-border/75 bg-background/60 px-2.5 py-1.5">
+          <div className="flex flex-col gap-0.5">
             <span className="text-3xs text-muted-foreground">{t("验收项")}</span>
             <span className="font-mono text-sm font-medium tabular-nums text-foreground">
               {metrics.acceptancePassed}/{metrics.acceptanceTotal}
             </span>
           </div>
-          <div className="flex flex-col gap-0.5 rounded-lg border border-border/75 bg-background/60 px-2.5 py-1.5">
+          <div className="flex flex-col gap-0.5">
             <span className="text-3xs text-muted-foreground">{t("保底项")}</span>
             <span className="font-mono text-sm font-medium tabular-nums text-foreground">
               {metrics.holdoutPassed}/{metrics.holdoutTotal}
             </span>
           </div>
-          <div
-            className={cn(
-              "flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5",
-              metrics.blockingCount > 0
-                ? "border-error/35 bg-error-surface/65"
-                : "border-border/75 bg-background/60",
-            )}
-          >
+          <div className="flex flex-col gap-0.5">
             <span className="text-3xs text-muted-foreground">{t("红牌")}</span>
             <span
               className={cn(
-                "font-mono text-sm font-medium tabular-nums",
-                metrics.blockingCount > 0 ? "text-error-foreground" : "text-foreground",
+                "inline-flex items-center gap-1.5 font-mono text-sm font-medium tabular-nums",
+                metrics.blockingCount > 0 ? "text-error-foreground" : "text-muted-foreground",
               )}
             >
-              {metrics.blockingCount}
+              {metrics.blockingCount > 0 && (
+                <span className="size-1.5 shrink-0 rounded-full bg-error" aria-hidden="true" />
+              )}
+              <span>{metrics.blockingCount}</span>
             </span>
           </div>
-          <div
-            className={cn(
-              "flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5",
-              metrics.advisoryCount > 0
-                ? "border-warning/35 bg-warning-surface/65"
-                : "border-border/75 bg-background/60",
-            )}
-          >
+          <div className="flex flex-col gap-0.5">
             <span className="text-3xs text-muted-foreground">{t("黄牌")}</span>
             <span
               className={cn(
-                "font-mono text-sm font-medium tabular-nums",
-                metrics.advisoryCount > 0 ? "text-warning-foreground" : "text-foreground",
+                "inline-flex items-center gap-1.5 font-mono text-sm font-medium tabular-nums",
+                metrics.advisoryCount > 0 ? "text-warning-foreground" : "text-muted-foreground",
               )}
             >
-              {metrics.advisoryCount}
+              {metrics.advisoryCount > 0 && (
+                <span className="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+              )}
+              <span>{metrics.advisoryCount}</span>
             </span>
           </div>
-          <div className="col-span-2 flex flex-col gap-0.5 rounded-lg border border-border/75 bg-background/60 px-2.5 py-1.5 sm:col-span-1">
+          <div className="col-span-2 flex flex-col gap-0.5 sm:col-span-1">
             <span className="text-3xs text-muted-foreground">{t("修复轮次")}</span>
             <span className="font-mono text-sm font-medium tabular-nums text-foreground">
               {metrics.roundIndex}/{metrics.maxRounds}
@@ -224,10 +210,8 @@ export function VerificationReceiptCard({
         {highlights.length > 0 && (
           <div
             className={cn(
-              "zeus-receipt-highlights flex flex-col gap-1.5 rounded-lg border px-3 py-2",
-              verdict.tone === "error"
-                ? "border-error/30 bg-error-surface/45"
-                : "border-warning/30 bg-warning-surface/45",
+              "zeus-receipt-highlights flex flex-col gap-1.5 border-b border-border/60 border-l-2 pl-3 pb-2.5",
+              verdict.tone === "error" ? "border-l-error/70" : "border-l-warning/70",
             )}
           >
             <div className="flex items-center justify-between gap-2 text-2xs font-medium text-foreground">
@@ -239,40 +223,50 @@ export function VerificationReceiptCard({
                     : t("黄牌建议与待复核提示")}
               </span>
               {metrics.unverifiedCount > 0 && (
-                <UiBadge variant="error" size="sm">
-                  {t("未验证 {count} 项", { count: metrics.unverifiedCount })}
-                </UiBadge>
+                <span className="inline-flex items-center gap-1 font-mono text-3xs tabular-nums text-error-foreground">
+                  <span className="size-1.5 shrink-0 rounded-full bg-error" aria-hidden="true" />
+                  <span>{t("未验证 {count} 项", { count: metrics.unverifiedCount })}</span>
+                </span>
               )}
             </div>
-            <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+            <ul className="m-0 flex list-none flex-col divide-y divide-border/50 p-0">
               {highlights.slice(0, 4).map((hl) => (
                 <li
                   key={hl.id}
-                  className="flex flex-col gap-0.5 rounded-md border border-border/60 bg-card/85 px-2.5 py-1.5 text-xs"
+                  className="flex flex-col gap-0.5 py-1.5 text-xs first:pt-0.5 last:pb-0"
                   data-highlight-kind={hl.kind}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <UiBadge
-                      size="sm"
-                      variant={
-                        hl.kind === "blocking"
-                          ? "error"
-                          : hl.kind === "unverified"
-                            ? "error"
-                            : "warning"
-                      }
+                    <span
+                      className={cn(
+                        "inline-flex shrink-0 items-center gap-1 text-2xs font-medium",
+                        hl.kind === "blocking" || hl.kind === "unverified"
+                          ? "text-error-foreground"
+                          : "text-warning-foreground",
+                      )}
                     >
-                      {hl.kind === "blocking"
-                        ? t("红牌")
-                        : hl.kind === "unverified"
-                          ? t("未验证")
-                          : t("黄牌")}
-                    </UiBadge>
+                      <span
+                        className={cn(
+                          "size-1.5 shrink-0 rounded-full",
+                          hl.kind === "blocking" || hl.kind === "unverified"
+                            ? "bg-error"
+                            : "bg-warning",
+                        )}
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {hl.kind === "blocking"
+                          ? t("红牌")
+                          : hl.kind === "unverified"
+                            ? t("未验证")
+                            : t("黄牌")}
+                      </span>
+                    </span>
                     <span className="font-medium text-foreground">{hl.title}</span>
                     {hl.externalDepName && (
-                      <UiBadge size="sm" variant="outline" className="font-mono">
+                      <span className="font-mono text-2xs text-muted-foreground">
                         {hl.externalDepName}
-                      </UiBadge>
+                      </span>
                     )}
                   </div>
                   {hl.reason && (
@@ -286,16 +280,16 @@ export function VerificationReceiptCard({
           </div>
         )}
 
-        {/* First-screen per-criterion checklist (zero-click trust visibility) */}
+        {/* First-screen per-criterion checklist (flat hairline rows, zero inner border box) */}
         {criteria.length > 0 && (
           <div
-            className="zeus-receipt-criterion-list overflow-hidden rounded-lg border border-border/75 bg-background/55"
+            className="zeus-receipt-criterion-list flex flex-col"
             data-testid="receipt-criterion-checklist"
             data-total-criteria={criteria.length}
             data-expanded={criteriaExpanded ? "true" : "false"}
           >
-            <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-2.5 py-1.5">
-              <span className="text-2xs font-medium text-foreground">
+            <div className="flex items-center justify-between gap-2 pb-1.5">
+              <span className="text-2xs font-medium text-muted-foreground">
                 {t("逐条验收清单")}
               </span>
               <span className="font-mono text-3xs tabular-nums text-muted-foreground">
@@ -309,7 +303,7 @@ export function VerificationReceiptCard({
                     : t("共 {total} 条", { total: criteria.length })}
               </span>
             </div>
-            <ul className="m-0 divide-y divide-border/50 list-none p-0">
+            <ul className="m-0 divide-y divide-border/50 border-t border-border/50 list-none p-0">
               {visibleCriteria.map((item) => {
                 const isPassed = item.status === "passed";
                 const isFailed = item.status === "failed";
@@ -330,7 +324,7 @@ export function VerificationReceiptCard({
                 return (
                   <li
                     key={`${item.source}:${item.id}`}
-                    className="zeus-receipt-criterion-row flex items-center gap-2 px-2.5 py-1.5 text-xs transition-colors hover:bg-muted/25"
+                    className="zeus-receipt-criterion-row flex items-center gap-2 py-1.5 text-xs transition-colors hover:bg-muted/30"
                     data-criterion-id={item.id}
                     data-criterion-status={item.status}
                     data-criterion-source={item.source}
@@ -340,20 +334,16 @@ export function VerificationReceiptCard({
                       aria-hidden="true"
                     />
                     <span className="sr-only">{statusGlyph}</span>
-                    <code className="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 font-mono text-3xs font-medium tabular-nums text-foreground/90">
+                    <code className="shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
                       {item.id}
                     </code>
                     <span className="min-w-0 flex-1 truncate font-medium text-foreground">
                       {item.title}
                     </span>
                     {sourceTag && (
-                      <UiBadge
-                        variant="outline"
-                        size="sm"
-                        className="shrink-0 text-3xs"
-                      >
+                      <span className="shrink-0 text-3xs text-muted-foreground">
                         {sourceTag}
-                      </UiBadge>
+                      </span>
                     )}
                     <span
                       className={cn(
@@ -369,7 +359,7 @@ export function VerificationReceiptCard({
                       {statusText}
                     </span>
                     {(item.evidence_count ?? 0) > 0 && (
-                      <span className="shrink-0 rounded-full border border-border/70 bg-card/80 px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground">
+                      <span className="shrink-0 font-mono text-3xs tabular-nums text-muted-foreground">
                         {t("{n} 证", { n: item.evidence_count ?? 0 })}
                       </span>
                     )}
@@ -378,10 +368,10 @@ export function VerificationReceiptCard({
               })}
             </ul>
             {hasMoreCriteria && (
-              <div className="border-t border-border/60 bg-muted/20 px-2.5 py-1">
+              <div className="border-t border-border/50 pt-1">
                 <button
                   type="button"
-                  className="zeus-receipt-criteria-toggle inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-1 text-2xs font-medium text-primary transition-transform duration-150 hover:bg-accent/50 active:scale-[0.99]"
+                  className="zeus-receipt-criteria-toggle inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-1 text-2xs font-medium text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground active:scale-[0.99]"
                   aria-expanded={criteriaExpanded}
                   onClick={() => setCriteriaExpanded((prev) => !prev)}
                 >
@@ -410,10 +400,13 @@ export function VerificationReceiptCard({
         )}
 
         {/* High-scent CTA into L1 full evidence bundle modal */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+          <div className="flex flex-wrap items-center gap-2 font-mono text-2xs tabular-nums text-muted-foreground">
             {metrics.screenshotCount > 0 && (
               <span>{t("{n} 张真机截图", { n: metrics.screenshotCount })}</span>
+            )}
+            {metrics.screenshotCount > 0 && metrics.logArtifactCount > 0 && (
+              <span aria-hidden="true">·</span>
             )}
             {metrics.logArtifactCount > 0 && (
               <span>{t("{n} 份脱敏日志", { n: metrics.logArtifactCount })}</span>

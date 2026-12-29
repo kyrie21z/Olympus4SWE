@@ -4,7 +4,6 @@ import type { AmbiguityItem, RunProjection } from "../api/types";
 import { useT } from "../i18n";
 import { clarifyPanelVisibility, localizeTriageReason, MATURITY_LABELS } from "../lib/labels";
 import type { Workbench, WorkbenchState } from "../state/workbench";
-import { Badge } from "./ui";
 
 export function IntentCard({ state }: { state: WorkbenchState }) {
   const t = useT();
@@ -33,13 +32,16 @@ export function IntentCard({ state }: { state: WorkbenchState }) {
     <section className="intent-card" id="intent-card" hidden={hidden} aria-label={t("需求输入与分级")}>
       <div className="intent-head">
         <span className="intent-label">{t("需求输入")}</span>
-        <Badge variant={variant} id="triage-maturity">
-          {triage
-            ? MATURITY_LABELS[maturity] || maturity
-            : projection
-              ? t("输入上下文")
-              : "raw_intent"}
-        </Badge>
+        <span className="stage-status-inline" data-variant={variant} id="triage-maturity">
+          <span className="stage-status-dot" aria-hidden="true" />
+          <span>
+            {triage
+              ? MATURITY_LABELS[maturity] || maturity
+              : projection
+                ? t("输入上下文")
+                : "raw_intent"}
+          </span>
+        </span>
       </div>
       <p className="intent-text" id="intent-text" hidden={!raw}>
         {raw}
@@ -65,9 +67,10 @@ function ClarifyItem({ amb }: { amb: AmbiguityItem }) {
   return (
     <article className="clarify-item" data-amb-id={amb.id}>
       <div className="clarify-question">
-        <Badge variant={amb.blocking ? "warn" : "muted"}>
-          {amb.blocking ? t("阻断") : t("非阻断")}
-        </Badge>
+        <span className="stage-status-inline" data-variant={amb.blocking ? "warn" : "muted"}>
+          <span className="stage-status-dot" aria-hidden="true" />
+          <span>{amb.blocking ? t("阻断") : t("非阻断")}</span>
+        </span>
         <span>{amb.question}</span>
       </div>
       <p className="card-note">
@@ -199,9 +202,10 @@ export function ClarifyPanel({
         <div className="clarify-notes" id="clarify-notes" aria-label={t("已提交的补充说明")}>
           {submittedNotes.map((note) => (
             <span className="clarify-note-pill" data-consumed={note.consumed ? "true" : "false"} key={note.event_seq}>
-              <Badge variant={note.consumed ? "ok" : "warn"}>
-                {note.consumed ? t("已融合") : t("待融合")}
-              </Badge>
+              <span className="stage-status-inline" data-variant={note.consumed ? "ok" : "warn"}>
+                <span className="stage-status-dot" aria-hidden="true" />
+                <span>{note.consumed ? t("已融合") : t("待融合")}</span>
+              </span>
               <span>{note.feedback}</span>
             </span>
           ))}

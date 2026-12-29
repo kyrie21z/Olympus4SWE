@@ -1,10 +1,10 @@
 .wf-board {
   container-type: inline-size;
   min-inline-size: 0;
-  padding: var(--space-3);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-lg);
-  background: var(--surface-paper);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .wf-board[data-empty="true"] {
@@ -66,18 +66,18 @@
 }
 
 .wf-stage-col[data-stage-state="active"] {
-  border-color: var(--live);
-  background: var(--live-soft);
+  border-color: var(--rule-hard);
+  background: var(--surface-paper);
 }
 
 .wf-stage-col[data-stage-state="waiting"] {
-  border-color: var(--warn);
-  background: var(--warn-soft);
+  border-color: var(--rule-hard);
+  background: var(--surface-paper);
 }
 
 .wf-stage-col[data-stage-state="failed"] {
   border-color: var(--bad);
-  background: var(--bad-soft);
+  background: var(--surface-paper);
 }
 
 .wf-stage-col[data-stage-state="pending"] {
@@ -126,9 +126,9 @@
 }
 
 .wf-stage-god {
-  padding: 1px var(--space-2);
-  border-radius: var(--shape-pill);
-  background: var(--surface-sunk);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-muted);
   font-family: var(--face-mono);
   font-size: var(--text-xs);
@@ -139,10 +139,10 @@
 
 .wf-stage-status {
   flex: none;
-  padding: 1px var(--space-2);
-  border: 1px solid var(--rule-hard);
-  border-radius: var(--shape-pill);
-  background: var(--surface-raised);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-muted);
   font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
@@ -150,26 +150,18 @@
 }
 
 .wf-stage-status[data-tone="ok"] {
-  border-color: var(--ok);
-  background: var(--ok-soft);
   color: var(--ok);
 }
 
 .wf-stage-status[data-tone="live"] {
-  border-color: var(--live);
-  background: var(--surface-raised);
   color: var(--live);
 }
 
 .wf-stage-status[data-tone="warn"] {
-  border-color: var(--warn);
-  background: var(--surface-raised);
   color: var(--warn);
 }
 
 .wf-stage-status[data-tone="bad"] {
-  border-color: var(--bad);
-  background: var(--surface-raised);
   color: var(--bad);
 }
 
@@ -238,18 +230,18 @@
 }
 
 .wf-step[data-tone="ok"] {
-  border-color: var(--ok);
-  background: var(--ok-soft);
+  border-color: var(--rule-hard);
+  background: var(--surface-raised);
 }
 
 .wf-step[data-tone="live"] {
   border-color: var(--live);
-  background: var(--live-soft);
+  background: var(--surface-raised);
 }
 
 .wf-step[data-tone="warn"] {
   border-color: var(--warn);
-  background: var(--warn-soft);
+  background: var(--surface-raised);
 }
 
 .wf-step[data-tone="bad"] {
@@ -345,11 +337,11 @@
 
 .wf-step-kind {
   flex: none;
-  padding-inline: 6px;
-  border: 1px solid var(--rule-hard);
-  border-radius: var(--shape-pill);
-  background: var(--surface-raised);
-  color: var(--text-secondary);
+  padding-inline: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
   font-family: var(--face-mono);
   font-size: var(--text-xs);
   line-height: 16px;
@@ -357,8 +349,8 @@
 
 .wf-step-kind[data-kind="gate"] {
   border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-fg);
+  background: transparent;
+  color: var(--text-secondary);
   font-family: var(--face-sans);
 }
 
@@ -394,10 +386,10 @@
   flex: 0 1 auto;
   min-inline-size: 0;
   max-inline-size: 100%;
-  padding: 0 6px;
-  border: 1px solid var(--rule);
-  border-radius: var(--shape-pill);
-  background: var(--surface-paper);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-muted);
   font-size: var(--text-xs);
   line-height: 16px;
@@ -412,14 +404,12 @@
 }
 
 .wf-route-pill[data-tone="warn"] {
-  border-color: var(--warn);
-  background: var(--warn-soft);
+  background: transparent;
   color: var(--warn);
 }
 
 .wf-route-pill[data-tone="bad"] {
-  border-color: var(--bad);
-  background: var(--bad-soft);
+  background: transparent;
   color: var(--bad);
 }
 
@@ -644,18 +634,18 @@
 }
 
 .wf-hermes-card[data-tone="live"] {
-  border-color: var(--live);
-  background: color-mix(in srgb, var(--live-soft) 45%, var(--surface-paper));
+  border-color: var(--rule-hard);
+  background: var(--surface-paper);
 }
 
 .wf-hermes-card[data-tone="warn"] {
   border-color: var(--warn);
-  background: color-mix(in srgb, var(--warn-soft) 45%, var(--surface-paper));
+  background: var(--surface-paper);
 }
 
 .wf-hermes-card[data-tone="bad"] {
   border-color: var(--bad);
-  background: color-mix(in srgb, var(--bad-soft) 35%, var(--surface-paper));
+  background: var(--surface-paper);
 }
 
 .wf-hermes-card-head {
@@ -703,40 +693,48 @@
   align-items: center;
   gap: var(--space-1);
   flex: 0 1 auto;
-  padding: 2px var(--space-2);
+  padding: 0;
   border: 0;
-  border-radius: var(--shape-pill);
-  background: var(--surface-sunk);
-  color: var(--text-secondary);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
   font-family: var(--face-mono);
   font-size: var(--text-xs);
   line-height: 1.35;
 }
 
 .wf-hermes-status[data-tone="live"] {
-  background: var(--live-soft);
-  color: var(--live);
+  background: transparent;
+  color: var(--text-ink);
+}
+
+.wf-hermes-status[data-tone="live"] .wf-hermes-dot {
+  background: var(--live);
 }
 
 .wf-hermes-status[data-tone="ok"] {
-  background: var(--ok-soft);
-  color: var(--ok);
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.wf-hermes-status[data-tone="ok"] .wf-hermes-dot {
+  background: var(--ok);
 }
 
 .wf-hermes-status[data-tone="warn"] {
-  background: var(--warn-soft);
+  background: transparent;
   color: var(--warn);
 }
 
 .wf-hermes-status[data-tone="bad"] {
-  background: var(--bad-soft);
+  background: transparent;
   color: var(--bad);
 }
 
 .wf-hermes-dot {
-  inline-size: 7px;
-  block-size: 7px;
-  border-radius: var(--shape-pill);
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: var(--shape-circle);
   background: currentColor;
   flex: none;
   animation: wf-hermes-pulse 1.8s ease-in-out infinite;
@@ -754,17 +752,17 @@
 .wf-hermes-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--space-2);
 }
 
 .wf-hermes-chip {
   display: inline-flex;
   align-items: center;
-  padding: 1px var(--space-2);
+  padding: 0;
   border: 0;
-  border-radius: var(--radius);
-  background: var(--surface-sunk);
-  color: var(--text-secondary);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
   font-size: var(--text-xs);
   line-height: 1.4;
   max-inline-size: 100%;
@@ -774,7 +772,7 @@
 }
 
 .wf-hermes-chip[data-tone="ok"] {
-  background: var(--ok-soft);
+  background: transparent;
   color: var(--ok);
 }
 

@@ -1,5 +1,5 @@
-import { ArrowUpRight, ChevronRight } from "lucide-react";
-import { type ReactNode } from "react";
+import { ArrowUpRight, ChevronRight, PanelRightClose } from "lucide-react";
+import { Fragment, type ReactNode } from "react";
 
 import type { DagNode, DeliveryAcceptance, DeliveryCriterion, RunProjection } from "../api/types";
 import { deliveryLogUrl } from "../api/client";
@@ -24,7 +24,71 @@ import { taskDispatchStates } from "../lib/taskDispatch";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { RecordedArtifactCards } from "./Artifacts";
 import { TaskRetryProgress } from "./TaskRetryProgress";
-import { Badge, Card, KeyValues, Notice, ReceiptBlock, Row, SubPane, ToolRow } from "./ui";
+import { Card, KeyValues, Notice, ReceiptBlock, Row, SubPane, ToolRow } from "./ui";
+import { StatusDot } from "./ui/status-dot";
+
+type DockTone = "ok" | "live" | "warn" | "bad" | "muted";
+
+function toDockTone(variant?: string): DockTone {
+  if (variant === "ok") return "ok";
+  if (variant === "warn") return "warn";
+  if (variant === "bad") return "bad";
+  if (variant === "live" || variant === "accent") return "live";
+  return "muted";
+}
+
+function DockStatusInline({ variant, children }: { variant?: string; children: ReactNode }) {
+  const tone = toDockTone(variant);
+  const textTone =
+    tone === "bad"
+      ? "text-error-foreground"
+      : tone === "warn"
+        ? "text-warning-foreground"
+        : "text-foreground";
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 text-xs font-medium tabular-nums ${textTone}`}
+      data-variant={variant || "muted"}
+    >
+      <StatusDot tone={tone} pulse={tone === "live"} className="size-1.5" />
+      <span>{children}</span>
+    </span>
+  );
+}
+
+function DockMetaRow({
+  status,
+  items,
+}: {
+  status?: { variant?: string; label: ReactNode } | null;
+  items: Array<{ key: string; label: ReactNode; tone?: "warn" | "bad" | "live" | "muted" }>;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums">
+      {status ? <DockStatusInline variant={status.variant}>{status.label}</DockStatusInline> : null}
+      {items.map((item, idx) => {
+        const cls =
+          item.tone === "bad"
+            ? "text-error-foreground"
+            : item.tone === "warn"
+              ? "text-warning-foreground"
+              : item.tone === "live"
+                ? "text-foreground"
+                : "text-muted-foreground";
+        return (
+          <Fragment key={item.key}>
+            {(status || idx > 0) && (
+              <span className="text-muted-foreground/45 select-none" aria-hidden="true">
+                ·
+              </span>
+            )}
+            <span className={cls}>{item.label}</span>
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+}
 
 interface DockContent {
   title: string;
@@ -45,12 +109,16 @@ const TAB_LABELS: Record<Tab, string> = localized({
 function Tabs({ workbench, active }: { workbench: Workbench; active: Tab }) {
   const t = useT();
   return (
-    <div className="tabs" role="tablist" aria-label={t("任务详情视图切换")}>
+    <div
+      className="tabs flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/60 px-4"
+      role="tablist"
+      aria-label={t("任务详情视图切换")}
+    >
       {(Object.keys(TAB_LABELS) as Tab[]).map((tab) => (
         <button
           type="button"
           role="tab"
-          className="tab"
+          className="tab px-0 text-xs tracking-normal normal-case"
           key={tab}
           data-tab={tab}
           aria-selected={active === tab ? "true" : "false"}
@@ -273,18 +341,22 @@ function taskDock(workbench: Workbench, state: WorkbenchState, projection: RunPr
   return {
     title: `${task.task_id} · ${task.title}`,
     stages: (
-      <>
-        <Badge variant={tone}>{`${meta.glyph} ${dispatch ? tr(dispatch.label) : meta.label}`}</Badge>
-        <Badge>{tr("尝试 {attempt} / {max}", { attempt: task.attempt, max: task.max_cycles })}</Badge>
-        <Badge>{tr("审查 {round} 轮", { round: task.review_cycle })}</Badge>
-        {task.review_deferred ? <Badge variant="live">{tr("延后至 Post-DAG")}</Badge> : null}
-        {task.escape_hatch_rejections ? (
-          <Badge variant="warn">{tr("逃生舱拦截 ×{count}", { count: task.escape_hatch_rejections })}</Badge>
-        ) : null}
-        <Badge>{task.executor}</Badge>
-        <Badge>{tr("角色 {role}", { role: task.role || "engineer" })}</Badge>
-        <Badge>{tr("类型 {kind}", { kind: task.kind || "implement" })}</Badge>
-      </>
+      <DockMetaRow
+        status={{ variant: tone, label: dispatch ? tr(dispatch.label) : meta.label }}
+        items={[
+          { key: "attempt", label: tr("尝试 {attempt} / {max}", { attempt: task.attempt, max: task.max_cycles }) },
+          { key: "review", label: tr("审查 {round} 轮", { round: task.review_cycle }) },
+          ...(task.review_deferred
+            ? [{ key: "deferred", label: tr("延后至 Post-DAG"), tone: "live" as const }]
+            : []),
+          ...(task.escape_hatch_rejections
+            ? [{ key: "escape", label: tr("逃生舱拦截 ×{count}", { count: task.escape_hatch_rejections }), tone: "warn" as const }]
+            : []),
+          ...(task.executor ? [{ key: "executor", label: task.executor }] : []),
+          { key: "role", label: tr("角色 {role}", { role: task.role || "engineer" }) },
+          { key: "kind", label: tr("类型 {kind}", { kind: task.kind || "implement" }) },
+        ]}
+      />
     ),
     subpane: (
       <SubPane
@@ -343,12 +415,10 @@ function workflowDock(workbench: Workbench, projection: RunProjection, name: str
   return {
     title: `${NODE_LABELS[name] || name} · ${name}`,
     stages: (
-      <>
-        <Badge variant={meta.variant}>{`${meta.glyph} ${meta.label}`}</Badge>
-        {summary.metaChips.map((chip) => (
-          <Badge key={chip}>{chip}</Badge>
-        ))}
-      </>
+      <DockMetaRow
+        status={{ variant: meta.variant, label: meta.label }}
+        items={summary.metaChips.map((chip) => ({ key: chip, label: chip }))}
+      />
     ),
     body: (
       <>
@@ -356,13 +426,16 @@ function workflowDock(workbench: Workbench, projection: RunProjection, name: str
           <Notice level="bad">{localizeError(workflow.last_error)}</Notice>
         ) : null}
 
-        <section className="inspector-summary-card" data-inspector-summary="true">
+        <section
+          className="inspector-summary-card rounded-none border-0 border-b border-border/60 bg-transparent px-0 py-2.5"
+          data-inspector-summary="true"
+        >
           <p className="inspector-summary-text">{summary.headline}</p>
           {summary.artifactAction ? (
             <div className="inspector-summary-actions">
               <button
                 type="button"
-                className="btn btn-primary inspector-artifact-btn"
+                className="btn btn-quiet inspector-artifact-btn px-0 text-foreground hover:bg-transparent hover:underline"
                 onClick={openArtifact}
               >
                 <span>{summary.artifactAction.label}</span>
@@ -378,16 +451,31 @@ function workflowDock(workbench: Workbench, projection: RunProjection, name: str
           </div>
         </Card>
 
-        <details className="inspector-debug-details" data-inspector-debug="true">
-          <summary>{tr("底层图定义与原始事件")}</summary>
-          <div className="inspector-debug-body">
-            <div className="inspector-debug-badges">
-              <Badge>{tr("类型 {kind}", { kind: node?.kind || "node" })}</Badge>
-              {node?.routed ? <Badge variant="warn">{tr("路由分叉")}</Badge> : <Badge>{tr("直连节点")}</Badge>}
-              <Badge>{tr("最大访问 {count}", { count: node?.max_visits || 1 })}</Badge>
-              {node?.on_error ? <Badge variant="bad">{tr("失败 → {target}", { target: node.on_error })}</Badge> : null}
-            </div>
+        <details
+          className="inspector-debug-details rounded-none border-0 border-t border-border/60 bg-transparent pt-2"
+          data-inspector-debug="true"
+        >
+          <summary className="px-0 text-xs text-muted-foreground hover:text-foreground">
+            {tr("底层图定义与原始事件")}
+          </summary>
+          <div className="inspector-debug-body px-0">
             <KeyValues>
+              <Row label={tr("节点类型")} mono>
+                {node?.kind || "node"}
+              </Row>
+              <Row label={tr("路由模式")}>
+                <span className={node?.routed ? "text-warning-foreground" : "text-foreground"}>
+                  {node?.routed ? tr("路由分叉") : tr("直连节点")}
+                </span>
+              </Row>
+              <Row label={tr("最大访问")} mono>
+                {String(node?.max_visits || 1)}
+              </Row>
+              {node?.on_error ? (
+                <Row label={tr("失败路由")} mono>
+                  <span className="text-error-foreground">{node.on_error}</span>
+                </Row>
+              ) : null}
               <Row label={tr("节点状态")} mono>
                 {status}
               </Row>
@@ -411,7 +499,7 @@ function deliveryDock(projection: RunProjection, review: DeliveryAcceptance, row
   const [label, variant] = DELIVERY_STATUS[row.status] || DELIVERY_STATUS.unverified;
   return {
     title: tr("{id} · 条件 {index}", { id: row.requirement_id, index: row.criterion_index }),
-    stages: <Badge variant={variant}>{label}</Badge>,
+    stages: <DockStatusInline variant={variant}>{label}</DockStatusInline>,
     body: (
       <>
         <Card title={tr("证据引用")}>
@@ -445,21 +533,21 @@ function productDock(projection: RunProjection): DockContent {
   const verdict = postDag?.latest_argus_verdict ?? null;
   return {
     title: tr("Post-DAG 交付级复核"),
-    stages: (
-      <>
-        {postDag ? <Badge variant={postDagVariant}>{postDagLabel}</Badge> : null}
-        {postDag ? <Badge>{tr("{count} 轮记录", { count: postDag.total_rounds })}</Badge> : null}
-      </>
-    ),
+    stages: postDag ? (
+      <DockMetaRow
+        status={{ variant: postDagVariant, label: postDagLabel }}
+        items={[{ key: "rounds", label: tr("{count} 轮记录", { count: postDag.total_rounds }) }]}
+      />
+    ) : null,
     body: (
       <>
         {verdict ? (
           <Card title={tr("Argus 全局交付复核")}>
             <KeyValues>
               <Row label={tr("结论")}>
-                <Badge variant={verdict.passed ? "ok" : "bad"}>
+                <DockStatusInline variant={verdict.passed ? "ok" : "bad"}>
                   {verdict.passed ? tr("✓ 通过") : tr("✕ 未通过")}
-                </Badge>
+                </DockStatusInline>
               </Row>
               <Row label={tr("摘要")}>{verdict.summary || tr("（无摘要）")}</Row>
             </KeyValues>
@@ -486,7 +574,10 @@ function productDock(projection: RunProjection): DockContent {
                     label={`#${round.sequence} · ${POST_DAG_PHASE[round.phase] || round.phase}`}
                     key={`${round.sequence}-${round.event_seq}`}
                   >
-                    <Badge variant={variant}>{label}</Badge> <span>{round.summary}</span>
+                    <span className="inline-flex flex-wrap items-center gap-1.5">
+                      <DockStatusInline variant={variant}>{label}</DockStatusInline>
+                      <span className="text-muted-foreground">{round.summary}</span>
+                    </span>
                   </Row>
                 );
               })}
@@ -535,19 +626,29 @@ export function InspectorDock({ workbench, state }: { workbench: Workbench; stat
   const t = useT();
   const content = dockContent(workbench, state);
   return (
-    <aside id="dock" className="scroller" aria-label={t("任务检查器")}>
-      <header className="dock-head">
-        <div>
-          <span className="dock-kicker">{t("检查器")}</span>
-          <h2 className="dock-title" id="dock-title" tabIndex={-1}>
+    <aside
+      id="dock"
+      className="scroller border-l border-border/60 bg-background text-foreground"
+      aria-label={t("任务检查器")}
+    >
+      <header className="dock-head border-b border-border/60 bg-transparent px-4 py-3">
+        <div className="min-w-0">
+          <span className="dock-kicker text-muted-foreground">{t("检查器")}</span>
+          <h2 className="dock-title truncate text-sm font-medium text-foreground" id="dock-title" tabIndex={-1}>
             {content.title}
           </h2>
         </div>
-        <button type="button" className="btn btn-quiet" id="btn-dock-close" aria-label={t("收起检查器")} onClick={() => workbench.closeDock()}>
-          ⇥
+        <button
+          type="button"
+          className="btn btn-quiet inline-flex size-7 items-center justify-center rounded-md border-0 p-0 text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
+          id="btn-dock-close"
+          aria-label={t("收起检查器")}
+          onClick={() => workbench.closeDock()}
+        >
+          <PanelRightClose className="size-3.5" aria-hidden="true" />
         </button>
       </header>
-      <div className="dock-stages" id="dock-stages">
+      <div className="dock-stages border-b border-border/60 px-4 py-2.5" id="dock-stages">
         {content.stages}
       </div>
       <div id="dock-subpane">{content.subpane}</div>
@@ -555,7 +656,7 @@ export function InspectorDock({ workbench, state }: { workbench: Workbench; stat
         {content.tools}
       </div>
       <div id="dock-tabs">{content.tabs}</div>
-      <div className="dock-body" id="dock-body">
+      <div className="dock-body px-4 py-3 [&_.card]:rounded-none [&_.card]:border-0 [&_.card]:border-b [&_.card]:border-border/60 [&_.card]:bg-transparent [&_.card]:px-0 [&_.card]:py-3 [&_.card:last-child]:border-b-0" id="dock-body">
         {content.body}
       </div>
       <div id="dock-receipt">{content.receipt}</div>

@@ -6,7 +6,6 @@
 import {
   AlertCircle,
   BookOpen,
-  Check,
   FileText,
   FolderOpen,
   History,
@@ -39,7 +38,6 @@ import {
 } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { StatusDot } from "./ui/status-dot";
 
@@ -365,23 +363,25 @@ export function NyxContextBoard({
       className="mx-auto flex w-full max-w-6xl flex-col gap-5 px-5 py-6 sm:px-8"
     >
       {/* ── Top Header ── */}
-      <header className="flex flex-wrap items-start justify-between gap-4">
+      <header className="flex flex-wrap items-start justify-between gap-4 border-b border-border/60 pb-4">
         <div className="flex flex-col gap-1.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="font-display text-2xl font-medium tracking-tight text-foreground">
               {t("Nyx 记忆与上下文")}
             </h1>
-            <UiBadge
+            <span
               id="nyx-verify-badge"
-              size="sm"
-              variant={verifyOk ? "success" : "warning"}
               data-ok={verifyOk ? "true" : "false"}
+              className={cn(
+                "inline-flex items-center gap-1.5 text-xs font-medium tabular-nums",
+                verifyOk ? "text-muted-foreground" : "text-warning-foreground",
+              )}
             >
               <StatusDot tone={verifyOk ? "ok" : "warn"} className="size-1.5" />
               <span>
                 {verifyOk ? t("校验通过") : t("{count} 项问题", { count: issueCount })}
               </span>
-            </UiBadge>
+            </span>
           </div>
           {status?.vault_root && (
             <div
@@ -389,7 +389,7 @@ export function NyxContextBoard({
               className="inline-flex items-center gap-1.5 font-mono text-2xs text-muted-foreground"
               title={status.vault_root}
             >
-              <FolderOpen className="size-3 shrink-0 text-primary/80" />
+              <FolderOpen className="size-3 shrink-0 text-muted-foreground" />
               <span className="truncate">{status.vault_root}</span>
             </div>
           )}
@@ -417,11 +417,11 @@ export function NyxContextBoard({
           }}
         >
           <div className="relative flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-primary/75" />
+            <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <input
               id="nyx-search-input"
               type="search"
-              className="h-9 w-full rounded-xl border border-border bg-card pr-3 pl-9 text-xs text-foreground shadow-2xs outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+              className="h-8 w-full rounded-md border border-border/80 bg-transparent pr-3 pl-9 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
               placeholder={t("检索全部记忆便签与历史摘录（FTS5 + grep）…")}
               value={searchQuery}
               onChange={(e) => {
@@ -440,7 +440,7 @@ export function NyxContextBoard({
         </form>
 
         <nav
-          className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-border bg-secondary/70 p-1"
+          className="inline-flex flex-wrap items-center gap-1"
           role="tablist"
           aria-label={t("便签分类筛选")}
         >
@@ -463,10 +463,10 @@ export function NyxContextBoard({
                 data-nyx-tab={id}
                 data-active={active ? "true" : "false"}
                 className={cn(
-                  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-all",
+                  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs whitespace-nowrap transition-colors",
                   active
-                    ? "bg-card text-foreground shadow-2xs"
-                    : "text-muted-foreground hover:text-foreground",
+                    ? "bg-secondary text-foreground font-medium"
+                    : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground",
                 )}
                 onClick={() => {
                   setSearchSubmitted("");
@@ -476,7 +476,7 @@ export function NyxContextBoard({
                 }}
               >
                 <span>{label}</span>
-                <span className="font-mono text-3xs text-muted-foreground tabular-nums">
+                <span className="font-mono text-2xs text-muted-foreground tabular-nums">
                   {count}
                 </span>
               </button>
@@ -517,39 +517,37 @@ export function NyxContextBoard({
             </Button>
           </div>
           {searchHits.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-border bg-card/50 p-10 text-center text-sm text-muted-foreground">
+            <div className="rounded-lg border border-dashed border-border/80 bg-transparent p-10 text-center text-sm text-muted-foreground">
               {t("未找到匹配的记忆便签。")}
             </div>
           ) : (
             <div
               id="nyx-search-hits"
-              className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+              className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
             >
               {searchHits.map((hit, idx) => (
                 <button
                   key={`${hit.doc_id}-${idx}`}
                   type="button"
-                  className="nyx-hit-card group flex cursor-pointer flex-col justify-between gap-3 rounded-2xl border border-border bg-card p-4 text-left shadow-2xs transition-all hover:border-primary/50 hover:shadow-sm"
+                  className="nyx-hit-card group flex cursor-pointer flex-col justify-between gap-3 rounded-lg border border-border/70 bg-card p-4 text-left transition-colors hover:border-border hover:bg-secondary/35"
                   onClick={() => handleOpenHit(hit)}
                 >
                   <div className="flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-semibold text-foreground">
+                      <span className="truncate text-sm font-medium text-foreground">
                         {hit.title}
                       </span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {(hit.matched_modes ?? []).map((m) => (
-                          <UiBadge key={m} size="sm" variant="secondary">
-                            {m}
-                          </UiBadge>
-                        ))}
-                      </div>
+                      {(hit.matched_modes ?? []).length > 0 && (
+                        <span className="shrink-0 font-mono text-2xs text-muted-foreground">
+                          {(hit.matched_modes ?? []).join(" · ")}
+                        </span>
+                      )}
                     </div>
                     <p className="line-clamp-4 text-xs leading-relaxed text-muted-foreground">
                       {hit.snippet}
                     </p>
                   </div>
-                  <div className="truncate font-mono text-2xs text-muted-foreground">
+                  <div className="truncate border-t border-border/50 pt-2 font-mono text-2xs text-muted-foreground">
                     {hit.rel_path}
                   </div>
                 </button>
@@ -559,35 +557,41 @@ export function NyxContextBoard({
         </section>
       ) : filter === "history" ? (
         /* ── Dream & Overrides Audit View ── */
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2" id="nyx-panel-history">
-          <section className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-2xs">
-            <header className="flex items-center justify-between gap-2">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2" id="nyx-panel-history">
+          <section className="flex flex-col gap-2 border-t border-border/60 pt-3">
+            <header className="flex items-center justify-between gap-2 pb-1">
               <div className="flex items-center gap-2">
-                <Sparkles className="size-4 text-primary" />
-                <h2 className="text-sm font-semibold text-foreground">{t("裁决覆写记录")}</h2>
+                <Sparkles className="size-3.5 text-muted-foreground" />
+                <h2 className="text-sm font-medium text-foreground">{t("裁决覆写记录")}</h2>
               </div>
-              <UiBadge size="sm" variant="muted">
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
                 {overrides.length}
-              </UiBadge>
+              </span>
             </header>
             {overrides.length === 0 ? (
               <p className="py-6 text-center text-xs text-muted-foreground">
                 {t("暂无用户覆写记录。")}
               </p>
             ) : (
-              <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+              <ul className="m-0 flex list-none flex-col divide-y divide-border/60 border-t border-border/60 p-0">
                 {overrides.map((item) => (
                   <li
                     key={item.override_id}
-                    className="flex flex-col gap-1.5 rounded-xl border border-border/80 bg-background p-3 text-xs"
+                    className="flex flex-col gap-1 py-3 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-2xs text-muted-foreground">
                         {item.escalation_id}
                       </span>
-                      <UiBadge size="sm" variant={item.processed ? "success" : "warning"}>
-                        {item.processed ? t("已整理") : t("待吸收")}
-                      </UiBadge>
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1.5 text-2xs font-medium",
+                          item.processed ? "text-muted-foreground" : "text-warning-foreground",
+                        )}
+                      >
+                        <StatusDot tone={item.processed ? "ok" : "warn"} className="size-1.5" />
+                        <span>{item.processed ? t("已整理") : t("待吸收")}</span>
+                      </span>
                     </div>
                     <div className="font-medium text-foreground">{item.user_override}</div>
                     {item.reason && (
@@ -599,32 +603,32 @@ export function NyxContextBoard({
             )}
           </section>
 
-          <section className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-2xs">
-            <header className="flex items-center justify-between gap-2">
+          <section className="flex flex-col gap-2 border-t border-border/60 pt-3">
+            <header className="flex items-center justify-between gap-2 pb-1">
               <div className="flex items-center gap-2">
-                <MoonStar className="size-4 text-primary" />
-                <h2 className="text-sm font-semibold text-foreground">{t("近期 Nyx Dream 整理")}</h2>
+                <MoonStar className="size-3.5 text-muted-foreground" />
+                <h2 className="text-sm font-medium text-foreground">{t("近期 Nyx Dream 整理")}</h2>
               </div>
-              <UiBadge size="sm" variant="muted">
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
                 {status?.recent_dreams.length ?? 0}
-              </UiBadge>
+              </span>
             </header>
             {!status || status.recent_dreams.length === 0 ? (
               <p className="py-6 text-center text-xs text-muted-foreground">
                 {t("尚未运行 Dream 离线整理。")}
               </p>
             ) : (
-              <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+              <ul className="m-0 flex list-none flex-col divide-y divide-border/60 border-t border-border/60 p-0">
                 {status.recent_dreams.map((dream) => (
                   <li
                     key={dream.dream_id}
-                    className="flex flex-col gap-1 rounded-xl border border-border/80 bg-background p-3 text-xs"
+                    className="flex flex-col gap-1 py-3 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-2xs font-medium text-foreground">
                         {dream.dream_id}
                       </span>
-                      <span className="font-mono text-3xs text-muted-foreground">
+                      <span className="font-mono text-2xs text-muted-foreground tabular-nums">
                         +{dream.lessons_created} / ~{dream.lessons_updated}
                       </span>
                     </div>
@@ -636,26 +640,26 @@ export function NyxContextBoard({
           </section>
         </div>
       ) : loading && docs.length === 0 ? (
-        <div className="rounded-2xl border border-border bg-card/50 p-10 text-center text-sm text-muted-foreground">
+        <div className="rounded-lg border border-border/60 bg-transparent p-10 text-center text-sm text-muted-foreground">
           {t("正在展开 Nyx 记忆便签墙…")}
         </div>
       ) : (
-        /* ── Sticky-Notes Card Wall ── */
+        /* ── Neutral Memory Grid ── */
         <div
           id="nyx-sticky-grid"
-          className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+          className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
         >
-          {/* 1. Pinned Gold Note: Profile */}
+          {/* 1. Pinned Profile */}
           {showPinned && (
             <article
               data-note-kind="profile"
-              className="flex flex-col justify-between gap-3 rounded-2xl border border-note-gold-border bg-note-gold p-4 shadow-2xs transition-all"
+              className="flex flex-col justify-between gap-3 rounded-lg border border-border/70 bg-card p-4 transition-colors"
             >
               <div className="flex flex-col gap-2.5">
                 <header className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <Pin className="size-3.5 shrink-0 text-primary" />
-                    <span className="text-3xs font-semibold uppercase tracking-wider text-primary">
+                  <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+                    <Pin className="size-3.5 shrink-0" />
+                    <span className="text-2xs font-medium tracking-wide">
                       {t("个人偏好 · 置顶")}
                     </span>
                   </div>
@@ -664,7 +668,7 @@ export function NyxContextBoard({
                       <Button
                         type="button"
                         id="nyx-profile-edit"
-                        variant="outline"
+                        variant="ghost"
                         size="xs"
                         onClick={() => {
                           setProfileDraft(profileDoc?.content ?? "");
@@ -706,10 +710,10 @@ export function NyxContextBoard({
 
                 {profileSavedNotice && (
                   <div
-                    className="flex items-center gap-1.5 rounded-lg border border-success/25 bg-success-surface px-2.5 py-1 text-2xs text-success-foreground"
+                    className="flex items-center gap-1.5 text-2xs font-medium text-muted-foreground"
                     role="status"
                   >
-                    <Check className="size-3" />
+                    <StatusDot tone="ok" className="size-1.5" />
                     <span>{t("已保存 profile.md")}</span>
                   </div>
                 )}
@@ -718,49 +722,49 @@ export function NyxContextBoard({
                   <textarea
                     id="nyx-profile-editor"
                     rows={8}
-                    className="block w-full resize-y rounded-xl border border-border bg-card p-3 font-mono text-xs leading-relaxed text-foreground outline-none focus:border-ring focus:ring-2 focus:ring-ring/20"
+                    className="block w-full resize-y rounded-md border border-border bg-background p-3 font-mono text-xs leading-relaxed text-foreground outline-none focus:border-ring focus:ring-2 focus:ring-ring/20"
                     value={profileDraft}
                     onChange={(e) => setProfileDraft(e.currentTarget.value)}
                   />
                 ) : profileDoc?.content ? (
                   <pre
                     id="nyx-profile-content"
-                    className="m-0 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-note-gold-border/80 bg-card/70 p-3 font-mono text-xs leading-relaxed text-foreground/90"
+                    className="m-0 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/45 p-3 font-mono text-xs leading-relaxed text-foreground/90"
                   >
                     {profileDoc.content}
                   </pre>
                 ) : (
-                  <p className="rounded-xl border border-dashed border-note-gold-border bg-card/50 p-3 text-xs leading-relaxed text-muted-foreground">
+                  <p className="rounded-md bg-muted/35 p-3 text-xs leading-relaxed text-muted-foreground">
                     {t("尚未创建 profile.md，点击右上角「编辑」记下你的工作习惯，Zeus 每次对话都会记住。")}
                   </p>
                 )}
               </div>
 
-              <footer className="flex items-center justify-between gap-2 pt-1 font-mono text-3xs text-muted-foreground">
+              <footer className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 font-mono text-2xs text-muted-foreground tabular-nums">
                 <span className="truncate">context/profile.md</span>
                 <span>{formatUpdatedDate(profileDoc?.doc.updated_at)}</span>
               </footer>
             </article>
           )}
 
-          {/* 2. Sky Note: Handoff */}
+          {/* 2. Handoff */}
           {showPinned && (
             <article
               data-note-kind="handoff"
-              className="group flex cursor-pointer flex-col justify-between gap-3 rounded-2xl border border-note-sky-border bg-note-sky p-4 shadow-2xs transition-all hover:border-primary/40 hover:shadow-sm"
+              className="group flex cursor-pointer flex-col justify-between gap-3 rounded-lg border border-border/70 bg-card p-4 transition-colors hover:border-border hover:bg-secondary/30"
               onClick={() => void openFullDoc("handoff")}
             >
               <div className="flex flex-col gap-2.5">
                 <header className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <History className="size-3.5 text-primary" />
-                    <span className="text-3xs font-semibold uppercase tracking-wider text-info-foreground">
+                  <div className="flex items-center gap-1.5 text-muted-foreground">
+                    <History className="size-3.5" />
+                    <span className="text-2xs font-medium tracking-wide">
                       {t("阶段交接摘要")}
                     </span>
                   </div>
-                  <UiBadge size="sm" variant="muted">
+                  <span className="text-2xs text-muted-foreground">
                     {t("自动同步")}
-                  </UiBadge>
+                  </span>
                 </header>
 
                 <h2 className="font-display text-base font-medium text-foreground">
@@ -768,87 +772,90 @@ export function NyxContextBoard({
                 </h2>
 
                 {handoffDoc?.content ? (
-                  <pre className="m-0 max-h-56 overflow-hidden whitespace-pre-wrap break-words rounded-xl border border-note-sky-border/80 bg-card/70 p-3 font-mono text-xs leading-relaxed text-foreground/85">
+                  <pre className="m-0 max-h-56 overflow-hidden whitespace-pre-wrap break-words rounded-md bg-muted/45 p-3 font-mono text-xs leading-relaxed text-foreground/85">
                     {handoffDoc.content}
                   </pre>
                 ) : (
-                  <p className="rounded-xl border border-dashed border-note-sky-border bg-card/50 p-3 text-xs leading-relaxed text-muted-foreground">
+                  <p className="rounded-md bg-muted/35 p-3 text-xs leading-relaxed text-muted-foreground">
                     {t("尚无阶段交接摘要。当你在 Zeus 主流点击「阶段交接」时，接力上下文会自动沉淀于此。")}
                   </p>
                 )}
               </div>
 
-              <footer className="flex items-center justify-between gap-2 pt-1 font-mono text-3xs text-muted-foreground">
+              <footer className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 font-mono text-2xs text-muted-foreground tabular-nums">
                 <span className="truncate">context/handoff.md</span>
                 <span>{formatUpdatedDate(handoffDoc?.doc.updated_at)}</span>
               </footer>
             </article>
           )}
 
-          {/* 3. Sage Notes: Project Context Cards */}
+          {/* 3. Project Context Cards */}
           {showProjects &&
             projectDocs.map((doc) => (
               <article
                 key={`project:${doc.slug}`}
                 data-note-kind="project"
                 data-project-doc={doc.slug}
-                className="group flex cursor-pointer flex-col justify-between gap-3 rounded-2xl border border-note-sage-border bg-note-sage p-4 shadow-2xs transition-all hover:border-primary/40 hover:shadow-sm"
+                className="group flex cursor-pointer flex-col justify-between gap-3 rounded-lg border border-border/70 bg-card p-4 transition-colors hover:border-border hover:bg-secondary/30"
                 onClick={() => void openFullDoc("project", doc.slug)}
               >
                 <div className="flex flex-col gap-2">
                   <header className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <FolderOpen className="size-3.5 text-primary" />
-                      <span className="text-3xs font-semibold uppercase tracking-wider text-success-foreground">
+                    <div className="flex items-center gap-1.5 text-muted-foreground">
+                      <FolderOpen className="size-3.5" />
+                      <span className="text-2xs font-medium tracking-wide">
                         {t("项目记忆")}
                       </span>
                     </div>
-                    <UiBadge size="sm" variant="secondary">
+                    <span className="font-mono text-2xs text-muted-foreground">
                       @{doc.slug}
-                    </UiBadge>
+                    </span>
                   </header>
 
                   <h2 className="font-display text-base font-medium text-foreground">
                     {doc.title || doc.slug}
                   </h2>
 
-                  <p className="line-clamp-5 whitespace-pre-wrap text-xs leading-relaxed text-foreground/80">
+                  <p className="line-clamp-5 whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">
                     {doc.preview || t("点击查看或编辑该项目上下文文档…")}
                   </p>
                 </div>
 
-                <footer className="flex items-center justify-between gap-2 pt-1 font-mono text-3xs text-muted-foreground">
+                <footer className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 font-mono text-2xs text-muted-foreground tabular-nums">
                   <span className="truncate">{doc.rel_path}</span>
                   <span>{formatUpdatedDate(doc.updated_at)}</span>
                 </footer>
               </article>
             ))}
 
-          {/* 4. Warm Amber Notes: Lessons / Sticky Notes */}
+          {/* 4. Lessons */}
           {showLessons &&
             lessonDocs.map((doc) => (
               <article
                 key={`lesson:${doc.slug}`}
                 data-note-kind="lesson"
                 data-lesson-doc={doc.slug}
-                className="group flex cursor-pointer flex-col justify-between gap-3 rounded-2xl border border-note-amber-border bg-note-amber p-4 shadow-2xs transition-all hover:border-primary/40 hover:shadow-sm"
+                className="group flex cursor-pointer flex-col justify-between gap-3 rounded-lg border border-border/70 bg-card p-4 transition-colors hover:border-border hover:bg-secondary/30"
                 onClick={() => void openFullDoc("lesson", doc.slug)}
               >
                 <div className="flex flex-col gap-2">
                   <header className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <StickyNote className="size-3.5 text-primary" />
-                      <span className="text-3xs font-semibold uppercase tracking-wider text-warning-foreground">
+                    <div className="flex items-center gap-1.5 text-muted-foreground">
+                      <StickyNote className="size-3.5" />
+                      <span className="text-2xs font-medium tracking-wide">
                         {t("经验便签")}
                       </span>
                     </div>
-                    <UiBadge
-                      size="sm"
-                      variant={doc.status === "retired" ? "muted" : "success"}
+                    <span
+                      className="inline-flex items-center gap-1.5 text-2xs font-medium text-muted-foreground"
                       data-retired={doc.status === "retired" ? "true" : "false"}
                     >
-                      {doc.status === "retired" ? t("已退役") : t("活跃")}
-                    </UiBadge>
+                      <StatusDot
+                        tone={doc.status === "retired" ? "muted" : "ok"}
+                        className="size-1.5"
+                      />
+                      <span>{doc.status === "retired" ? t("已退役") : t("活跃")}</span>
+                    </span>
                   </header>
 
                   <h2 className="font-display text-base font-medium leading-snug text-foreground">
@@ -856,24 +863,21 @@ export function NyxContextBoard({
                   </h2>
 
                   {doc.trigger && (
-                    <div className="line-clamp-1 rounded-md border border-note-amber-border/70 bg-card/65 px-2 py-1 text-2xs text-muted-foreground">
-                      <span className="font-semibold text-foreground/80">{t("场景")}：</span>
+                    <div className="line-clamp-1 rounded-md bg-muted/45 px-2 py-1 text-2xs text-muted-foreground">
+                      <span className="font-medium text-foreground/80">{t("场景")}：</span>
                       {doc.trigger}
                     </div>
                   )}
 
-                  <p className="line-clamp-4 whitespace-pre-wrap text-xs leading-relaxed text-foreground/85">
+                  <p className="line-clamp-4 whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">
                     {doc.preview || doc.rule || t("点击展开完整便签内容…")}
                   </p>
 
                   {doc.tags && doc.tags.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5 font-mono text-2xs text-muted-foreground">
                       {doc.tags.slice(0, 4).map((tag) => (
-                        <span
-                          key={tag}
-                          className="inline-flex items-center gap-0.5 rounded-md border border-border/70 bg-card/75 px-1.5 py-0.5 font-mono text-3xs text-muted-foreground"
-                        >
-                          <Tag className="size-2.5" />
+                        <span key={tag} className="inline-flex items-center gap-0.5">
+                          <Tag className="size-2.5 opacity-60" />
                           {tag}
                         </span>
                       ))}
@@ -881,23 +885,21 @@ export function NyxContextBoard({
                   )}
                 </div>
 
-                <footer className="flex items-center justify-between gap-2 pt-1 font-mono text-3xs text-muted-foreground">
+                <footer className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 font-mono text-2xs text-muted-foreground tabular-nums">
                   <span className="truncate">{doc.slug}</span>
                   <span>{formatUpdatedDate(doc.updated_at)}</span>
                 </footer>
               </article>
             ))}
 
-          {/* Quick Add Sticky Note CTA Card */}
+          {/* Quick Add Note CTA */}
           {(filter === "all" || filter === "lessons") && (
             <button
               type="button"
-              className="flex min-h-[190px] cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border bg-card/40 p-6 text-center text-muted-foreground transition-all hover:border-primary/50 hover:bg-card hover:text-foreground"
+              className="flex min-h-[180px] cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/80 bg-transparent p-6 text-center text-muted-foreground transition-colors hover:border-border hover:bg-secondary/35 hover:text-foreground"
               onClick={openCreateNoteModal}
             >
-              <span className="inline-flex size-9 items-center justify-center rounded-xl border border-border bg-background text-primary">
-                <Plus className="size-4" />
-              </span>
+              <Plus className="size-4 text-muted-foreground" />
               <span className="text-xs font-medium">{t("贴一张新的记忆便签")}</span>
               <span className="max-w-[200px] text-2xs text-muted-foreground">
                 {t("记录坑点、架构约束或偏好规则，写入本地 Vault")}
@@ -918,15 +920,15 @@ export function NyxContextBoard({
             if (e.target === e.currentTarget) setActiveDoc(null);
           }}
         >
-          <div className="flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-popover">
-            <header className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+          <div className="flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-popover">
+            <header className="flex items-center justify-between gap-3 border-b border-border/70 px-5 py-3.5">
               <div className="flex min-w-0 items-center gap-2">
                 {activeDoc?.doc.kind === "project" ? (
-                  <FolderOpen className="size-4 shrink-0 text-success-foreground" />
+                  <FolderOpen className="size-4 shrink-0 text-muted-foreground" />
                 ) : activeDoc?.doc.kind === "lesson" ? (
-                  <BookOpen className="size-4 shrink-0 text-warning-foreground" />
+                  <BookOpen className="size-4 shrink-0 text-muted-foreground" />
                 ) : (
-                  <FileText className="size-4 shrink-0 text-primary" />
+                  <FileText className="size-4 shrink-0 text-muted-foreground" />
                 )}
                 <div className="min-w-0">
                   <h3 className="truncate font-display text-base font-medium text-foreground">
@@ -1022,7 +1024,7 @@ export function NyxContextBoard({
                         ? "nyx-lesson-content"
                         : "nyx-detail-content"
                   }
-                  className="m-0 whitespace-pre-wrap break-words rounded-xl border border-border/70 bg-muted/35 p-4 font-mono text-xs leading-relaxed text-foreground/90"
+                  className="m-0 whitespace-pre-wrap break-words rounded-lg bg-muted/40 p-4 font-mono text-xs leading-relaxed text-foreground/90"
                 >
                   {activeDoc.content || t("（空文档）")}
                 </pre>
@@ -1044,12 +1046,12 @@ export function NyxContextBoard({
           }}
         >
           <form
-            className="flex w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-popover"
+            className="flex w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-popover"
             onSubmit={(e) => void handleSubmitNote(e)}
           >
-            <header className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+            <header className="flex items-center justify-between gap-2 border-b border-border/70 px-5 py-3.5">
               <div className="flex items-center gap-2">
-                <StickyNote className="size-4 text-primary" />
+                <StickyNote className="size-4 text-muted-foreground" />
                 <h3 className="font-display text-base font-medium text-foreground">
                   {editingLessonId ? t("编辑记忆便签") : t("新建记忆便签")}
                 </h3>

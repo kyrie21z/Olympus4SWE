@@ -32,7 +32,6 @@ import type { AppRoute } from "../state/routes";
 import type { BoardModeFilter, Workbench, WorkbenchState } from "../state/workbench";
 import { RunComparison } from "./RunComparison";
 import type { NyxOpenRequest } from "./ZeusShell";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Separator } from "./ui/separator";
 import { Skeleton } from "./ui/skeleton";
@@ -69,22 +68,34 @@ function matchesProjectSlug(run: RunSummary, slug: string): boolean {
   return false;
 }
 
-function statusBadgeVariant(
-  variant: string,
-): "success" | "warning" | "error" | "info" | "muted" {
-  if (variant === "ok") return "success";
-  if (variant === "warn") return "warning";
-  if (variant === "bad") return "error";
-  if (variant === "live" || variant === "accent") return "info";
-  return "muted";
-}
-
 function statusDotTone(variant: string): "ok" | "warn" | "bad" | "live" | "muted" {
   if (variant === "ok") return "ok";
   if (variant === "warn") return "warn";
   if (variant === "bad") return "bad";
   if (variant === "live" || variant === "accent") return "live";
   return "muted";
+}
+
+function statusTextTone(variant: string): string {
+  if (variant === "bad") return "text-error-foreground";
+  if (variant === "warn") return "text-warning-foreground";
+  if (variant === "live" || variant === "accent") return "text-foreground";
+  return "text-muted-foreground";
+}
+
+function formatCompactTime(raw?: string | null): string {
+  if (!raw) return "";
+  const ts = Date.parse(raw);
+  if (Number.isNaN(ts)) return "";
+  const deltaSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (deltaSec < 60) return "<1m";
+  const deltaMin = Math.floor(deltaSec / 60);
+  if (deltaMin < 60) return `${deltaMin}m`;
+  const deltaHr = Math.floor(deltaMin / 60);
+  if (deltaHr < 24) return `${deltaHr}h`;
+  const deltaDay = Math.floor(deltaHr / 24);
+  if (deltaDay < 30) return `${deltaDay}d`;
+  return new Date(ts).toISOString().slice(0, 10);
 }
 
 const SKELETON_ROWS = [
@@ -101,21 +112,19 @@ function RunsListSkeleton({ label }: { label: string }) {
       role="status"
       aria-busy="true"
       aria-label={label}
-      className="flex flex-col divide-y divide-border overflow-hidden rounded-xl border border-border bg-card shadow-2xs"
+      className="flex flex-col divide-y divide-border/60 border-y border-border/60"
     >
       {SKELETON_ROWS.map((row, index) => (
         <div
           key={index}
-          className="flex items-center justify-between gap-4 px-4 py-3.5"
+          className="flex items-center justify-between gap-4 px-2 py-3.5"
         >
           <div className="flex min-w-0 flex-1 flex-col gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <Skeleton className="size-2 rounded-full" />
+              <Skeleton className="size-1.5 rounded-full" />
               <Skeleton className={cn("h-4", row.titleWidth)} />
-              <Skeleton className="h-5 w-14 rounded-full" />
-              <Skeleton className="h-5 w-16 rounded-full" />
             </div>
-            <div className="flex items-center gap-2 pl-4">
+            <div className="flex items-center gap-2 pl-3.5">
               <Skeleton className={cn("h-3", row.metaWidth)} />
             </div>
           </div>
@@ -241,50 +250,51 @@ export function RunsIndexView({
       className="flex h-dvh flex-col overflow-hidden bg-background text-foreground"
       id="runs-index-page"
     >
-      <header className="flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border bg-background/95 px-3 backdrop-blur-xs sm:px-4">
+      <header className="flex h-[var(--workspace-topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-background px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2">
           <Button
             type="button"
             id="btn-back-zeus"
             variant="ghost"
             size="compact"
-            className="gap-1.5 text-foreground"
+            className="gap-1.5 text-muted-foreground hover:text-foreground"
             onClick={() => onNavigate({ kind: "zeus" })}
           >
             <ArrowLeft className="size-3.5" />
             <span>{t("← 返回 Zeus").replace(/^←\s*/, "")}</span>
           </Button>
 
-          <Separator orientation="vertical" className="mx-0.5" />
+          <Separator orientation="vertical" className="mx-0.5 opacity-60" />
 
           <div className="flex min-w-0 items-center gap-2">
-            <Layers className="size-4 shrink-0 text-muted-foreground" />
-            <h1 className="truncate text-sm font-semibold tracking-tight text-foreground">
+            <Layers className="size-3.5 shrink-0 text-muted-foreground" />
+            <h1 className="truncate text-sm font-medium tracking-tight text-foreground">
               {t("全部运行列表")}
             </h1>
             {projectSlug && (
-              <UiBadge variant="info" size="default" className="gap-1">
-                <span>{t("筛选项目：{slug}", { slug: projectSlug })}</span>
+              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                <span className="text-muted-foreground/50" aria-hidden="true">/</span>
+                <span className="font-medium text-foreground">{t("筛选项目：{slug}", { slug: projectSlug })}</span>
                 <button
                   type="button"
-                  className="inline-flex size-3.5 cursor-pointer items-center justify-center rounded-sm hover:bg-foreground/10"
+                  className="inline-flex size-4 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:bg-secondary hover:text-foreground"
                   aria-label={t("清除项目筛选")}
                   onClick={() => onNavigate({ kind: "runs" })}
                 >
-                  <X className="size-2.5" />
+                  <X className="size-3" />
                 </button>
-              </UiBadge>
+              </span>
             )}
-            <UiBadge
+            <span
               id="run-connection"
-              variant="warning"
-              size="sm"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-warning-foreground"
               role="status"
               aria-live="polite"
               hidden={!connection}
             >
-              {connection}
-            </UiBadge>
+              <StatusDot tone="warn" className="size-1.5" />
+              <span>{connection}</span>
+            </span>
           </div>
         </div>
 
@@ -323,14 +333,14 @@ export function RunsIndexView({
         className="flex-1 overflow-y-auto px-4 py-6 sm:px-6"
         aria-label={t("全部运行列表")}
       >
-        <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
+        <div className="mx-auto flex w-full max-w-5xl flex-col gap-5">
           {/* Toolbar */}
-          <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-card px-3 py-2.5 shadow-2xs">
+          <div className="flex flex-col gap-3 border-b border-border/60 pb-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   id="workspace-switcher"
-                  className="h-7 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20"
+                  className="h-7 rounded-md border border-border/80 bg-transparent px-2.5 text-xs font-medium text-foreground outline-none transition-colors hover:border-border focus:border-ring focus:ring-2 focus:ring-ring/20"
                   aria-label={t("按工作区筛选")}
                   value={state.selectedWorkspaceId ?? ""}
                   onChange={(e) => workbench.selectWorkspace(e.currentTarget.value || null)}
@@ -344,7 +354,7 @@ export function RunsIndexView({
                 </select>
 
                 <div
-                  className="inline-flex items-center gap-0.5 rounded-lg bg-secondary/80 p-0.5"
+                  className="inline-flex items-center gap-0.5"
                   role="group"
                   aria-label={t("按工作区模式筛选")}
                 >
@@ -358,10 +368,10 @@ export function RunsIndexView({
                         aria-pressed={active}
                         onClick={() => workbench.setBoardModeFilter(filter.id)}
                         className={cn(
-                          "h-6 cursor-pointer rounded-md px-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          "h-7 cursor-pointer rounded-md px-2 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           active
-                            ? "bg-card text-foreground shadow-2xs"
-                            : "text-muted-foreground hover:text-foreground",
+                            ? "bg-secondary text-foreground font-medium"
+                            : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground",
                         )}
                       >
                         {t(filter.label)}
@@ -451,7 +461,7 @@ export function RunsIndexView({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-2">
+            <div className="flex flex-wrap items-center gap-2">
               <div className="relative flex min-w-0 flex-1 items-center">
                 <Search
                   className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
@@ -472,7 +482,7 @@ export function RunsIndexView({
                       setSearchQuery("");
                     }
                   }}
-                  className="h-8 w-full rounded-md border border-border bg-background pr-8 pl-8 text-xs text-foreground placeholder:text-muted-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20 [&::-webkit-search-cancel-button]:hidden"
+                  className="h-8 w-full rounded-md border border-border/80 bg-transparent pr-8 pl-8 text-xs text-foreground placeholder:text-muted-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20 [&::-webkit-search-cancel-button]:hidden"
                 />
                 {searchQuery && (
                   <button
@@ -543,24 +553,25 @@ export function RunsIndexView({
             </section>
           ) : (
             <ul
-              className="m-0 flex list-none flex-col divide-y divide-border overflow-hidden rounded-xl border border-border bg-card p-0 shadow-2xs"
+              className="m-0 flex list-none flex-col divide-y divide-border/60 border-b border-border/60 p-0"
               id="runs-list"
             >
               {visibleRuns.map((run) => {
                 const meta = statusMeta(run.status);
                 const modeLabel = t(MODE_LABELS[run.workspace_mode] ?? run.workspace_mode);
                 const selected = selectedIds.includes(run.run_id);
+                const compactTime = formatCompactTime(run.updated_at || run.created_at);
                 return (
                   <li
                     key={run.run_id}
-                    className="oracle-card flex items-center gap-3 transition-colors hover:bg-accent/50"
+                    className="oracle-card flex items-center gap-3 transition-colors hover:bg-secondary/45"
                     data-run-id={run.run_id}
                     data-status={run.status}
                     data-mode={run.workspace_mode}
                     data-workspace-mode={run.workspace_mode}
                   >
                     {pickingRuns && (
-                      <label className="compare-select inline-flex cursor-pointer items-center pl-4">
+                      <label className="compare-select inline-flex cursor-pointer items-center pl-2">
                         <input
                           type="checkbox"
                           className="size-4 rounded border-input accent-primary"
@@ -581,8 +592,8 @@ export function RunsIndexView({
                     <button
                       type="button"
                       className={cn(
-                        "oracle-card-trigger flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-4 py-3.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                        pickingRuns ? "pr-4 pl-1" : "px-4",
+                        "oracle-card-trigger flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-4 py-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                        pickingRuns ? "pr-2 pl-1" : "px-2",
                       )}
                       onClick={() =>
                         onNavigate({
@@ -593,39 +604,58 @@ export function RunsIndexView({
                       }
                     >
                       <div className="flex min-w-0 flex-col gap-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <StatusDot tone={statusDotTone(meta.variant)} />
-                          <strong className="truncate text-sm font-semibold tracking-tight text-foreground">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <StatusDot
+                            tone={statusDotTone(meta.variant)}
+                            pulse={meta.variant === "live"}
+                            className="size-1.5"
+                          />
+                          <strong className="truncate text-sm font-medium tracking-tight text-foreground">
                             {run.title}
                           </strong>
-                          <UiBadge size="sm" variant={statusBadgeVariant(meta.variant)}>
-                            {meta.label}
-                          </UiBadge>
-                          <UiBadge size="sm" variant="outline">
-                            {modeLabel}
-                          </UiBadge>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5 pl-4 text-xs text-muted-foreground">
-                          <span className="font-mono text-2xs">{run.run_id}</span>
-                          {run.workflow_name && <span>· {run.workflow_name}</span>}
-                          {run.workspace_name && <span>· {run.workspace_name}</span>}
-                          {run.worktree_branch && (
-                            <span className="inline-flex items-center gap-1 font-mono text-2xs">
-                              <span>·</span>
-                              <GitBranch className="size-3 shrink-0" aria-hidden="true" />
-                              <span>{run.worktree_branch}</span>
-                            </span>
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-3.5 text-xs text-muted-foreground tabular-nums">
+                          {run.workspace_name && (
+                            <>
+                              <span className="text-foreground/75">{run.workspace_name}</span>
+                              <span className="text-muted-foreground/45" aria-hidden="true">·</span>
+                            </>
                           )}
+                          <span>{modeLabel}</span>
+                          {run.workflow_name && (
+                            <>
+                              <span className="text-muted-foreground/45" aria-hidden="true">·</span>
+                              <span>{run.workflow_name}</span>
+                            </>
+                          )}
+                          {run.worktree_branch && (
+                            <>
+                              <span className="text-muted-foreground/45" aria-hidden="true">·</span>
+                              <span className="inline-flex items-center gap-1 font-mono text-2xs">
+                                <GitBranch className="size-3 shrink-0" aria-hidden="true" />
+                                <span>{run.worktree_branch}</span>
+                              </span>
+                            </>
+                          )}
+                          <span className="text-muted-foreground/45" aria-hidden="true">·</span>
+                          <span className="font-mono text-2xs">{run.run_id}</span>
                         </div>
                       </div>
 
-                      <span
-                        className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-muted-foreground"
-                        aria-hidden="true"
-                      >
-                        <span>{t("打开详情")}</span>
-                        <ArrowUpRight className="size-3.5" />
-                      </span>
+                      <div className="flex shrink-0 items-center gap-3 text-xs tabular-nums">
+                        <span className={cn("font-medium", statusTextTone(meta.variant))}>
+                          {meta.label}
+                        </span>
+                        {compactTime && (
+                          <span className="font-mono text-2xs text-muted-foreground">
+                            {compactTime}
+                          </span>
+                        )}
+                        <ArrowUpRight
+                          className="size-3.5 text-muted-foreground/70"
+                          aria-hidden="true"
+                        />
+                      </div>
                     </button>
                   </li>
                 );

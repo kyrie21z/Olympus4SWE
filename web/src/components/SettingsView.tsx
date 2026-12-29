@@ -48,7 +48,6 @@ import {
 } from "../state/preferences";
 import { formatModelSlotSummary, ModelSlotPicker } from "./ModelSlotPicker";
 import { OlympusMark } from "./OlympusMark";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Kbd } from "./ui/kbd";
 import { Separator } from "./ui/separator";
@@ -354,13 +353,13 @@ export function SettingsView({
       </header>
 
       {/* ── Appearance: Theme & Accent ── */}
-      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs">
-        <div className="flex items-center gap-2 border-b border-border/80 px-5 py-3.5">
-          <Palette className="size-4 text-primary" />
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">{t("主题与强调色")}</h2>
+      <section className="flex flex-col gap-5 border-t border-border/60 pt-5">
+        <div className="flex items-center gap-2">
+          <Palette className="size-4 text-muted-foreground" />
+          <h2 className="text-sm font-medium tracking-tight text-foreground">{t("主题与强调色")}</h2>
         </div>
 
-        <div className="flex flex-col gap-5 p-5">
+        <div className="flex flex-col gap-5">
           {/* Light / Dark */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -370,7 +369,7 @@ export function SettingsView({
               </div>
             </div>
             <div
-              className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/70 p-1"
+              className="inline-flex items-center gap-1 rounded-lg border border-border/80 bg-secondary/45 p-0.5"
               role="radiogroup"
               aria-label={t("外观模式")}
             >
@@ -380,9 +379,9 @@ export function SettingsView({
                 aria-checked={theme === "light"}
                 data-settings-theme="light"
                 className={cn(
-                  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-all",
+                  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors",
                   theme === "light"
-                    ? "bg-card text-foreground shadow-2xs"
+                    ? "bg-card text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
                 onClick={() => onSetTheme("light")}
@@ -396,9 +395,9 @@ export function SettingsView({
                 aria-checked={theme === "dark"}
                 data-settings-theme="dark"
                 className={cn(
-                  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-all",
+                  "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors",
                   theme === "dark"
-                    ? "bg-card text-foreground shadow-2xs"
+                    ? "bg-card text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
                 onClick={() => onSetTheme("dark")}
@@ -434,25 +433,25 @@ export function SettingsView({
                     aria-checked={active}
                     data-settings-accent={opt.id}
                     className={cn(
-                      "flex cursor-pointer flex-col items-start gap-2 rounded-xl border p-3 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "flex cursor-pointer flex-col items-start gap-2 rounded-lg border p-3 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
-                        ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
-                        : "border-border bg-background hover:border-input hover:bg-accent/50",
+                        ? "border-foreground/45 bg-secondary/50"
+                        : "border-border/70 bg-transparent hover:border-border hover:bg-secondary/30",
                     )}
                     onClick={() => updatePreferences({ accent: opt.id })}
                   >
                     <div className="flex w-full items-center justify-between">
                       <span
                         className={cn(
-                          "inline-block size-5 rounded-full border border-border/70 shadow-2xs",
+                          "inline-block size-4 rounded-full border border-border/70",
                           opt.swatchClass,
                         )}
                       />
-                      {active && <Check className="size-3.5 text-primary" />}
+                      {active && <Check className="size-3.5 text-foreground" />}
                     </div>
                     <div className="flex flex-col gap-0.5">
-                      <span className="text-xs font-semibold text-foreground">{t(opt.label)}</span>
-                      <span className="text-3xs leading-tight text-muted-foreground">
+                      <span className="text-xs font-medium text-foreground">{t(opt.label)}</span>
+                      <span className="text-2xs leading-tight text-muted-foreground">
                         {t(opt.subtitle)}
                       </span>
                     </div>
@@ -467,7 +466,7 @@ export function SettingsView({
           {/* Language */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <Globe className="size-4 text-primary" />
+              <Globe className="size-4 text-muted-foreground" />
               <div>
                 <div className="text-sm font-medium text-foreground">{t("界面语言")}</div>
                 <div className="text-xs text-muted-foreground">
@@ -475,14 +474,14 @@ export function SettingsView({
                 </div>
               </div>
             </div>
-            <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/70 p-1">
+            <div className="inline-flex items-center gap-1 rounded-lg border border-border/80 bg-secondary/45 p-0.5">
               <button
                 type="button"
                 data-settings-locale="zh"
                 className={cn(
-                  "h-7 cursor-pointer rounded-md px-3 text-xs font-medium transition-all",
+                  "h-7 cursor-pointer rounded-md px-3 text-xs font-medium transition-colors",
                   locale === "zh"
-                    ? "bg-card text-foreground shadow-2xs"
+                    ? "bg-card text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
                 onClick={() => setLocale("zh")}
@@ -493,9 +492,9 @@ export function SettingsView({
                 type="button"
                 data-settings-locale="en"
                 className={cn(
-                  "h-7 cursor-pointer rounded-md px-3 text-xs font-medium transition-all",
+                  "h-7 cursor-pointer rounded-md px-3 text-xs font-medium transition-colors",
                   locale === "en"
-                    ? "bg-card text-foreground shadow-2xs"
+                    ? "bg-card text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
                 onClick={() => setLocale("en")}
@@ -508,13 +507,13 @@ export function SettingsView({
       </section>
 
       {/* ── Typography (Claude-inspired Font Pairing & Size) ── */}
-      <section className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs">
-        <div className="flex items-center gap-2 border-b border-border/80 px-5 py-3.5">
-          <Type className="size-4 text-primary" />
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">{t("字体与字号")}</h2>
+      <section className="flex flex-col gap-5 border-t border-border/60 pt-5">
+        <div className="flex items-center gap-2">
+          <Type className="size-4 text-muted-foreground" />
+          <h2 className="text-sm font-medium tracking-tight text-foreground">{t("字体与字号")}</h2>
         </div>
 
-        <div className="flex flex-col gap-5 p-5">
+        <div className="flex flex-col gap-5">
           <div
             className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
             role="radiogroup"
@@ -530,10 +529,10 @@ export function SettingsView({
                   aria-checked={active}
                   data-settings-font={opt.id}
                   className={cn(
-                    "flex cursor-pointer flex-col gap-2 rounded-xl border p-3.5 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    "flex cursor-pointer flex-col gap-2 rounded-lg border p-3.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     active
-                      ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
-                      : "border-border bg-background hover:border-input hover:bg-accent/50",
+                      ? "border-foreground/45 bg-secondary/50"
+                      : "border-border/70 bg-transparent hover:border-border hover:bg-secondary/30",
                   )}
                   onClick={() => updatePreferences({ fontPreset: opt.id })}
                 >
@@ -542,8 +541,8 @@ export function SettingsView({
                       {opt.sampleText}
                     </span>
                     <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-semibold text-foreground">{t(opt.label)}</span>
-                      {active && <Check className="size-3.5 text-primary" />}
+                      <span className="text-xs font-medium text-foreground">{t(opt.label)}</span>
+                      {active && <Check className="size-3.5 text-foreground" />}
                     </div>
                   </div>
                   <p className="text-xs leading-relaxed text-muted-foreground">{t(opt.desc)}</p>
@@ -562,7 +561,7 @@ export function SettingsView({
               </div>
             </div>
             <div
-              className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary/70 p-1"
+              className="inline-flex items-center gap-1 rounded-lg border border-border/80 bg-secondary/45 p-0.5"
               role="radiogroup"
               aria-label={t("文字大小")}
             >
@@ -576,15 +575,15 @@ export function SettingsView({
                     aria-checked={active}
                     data-settings-size={opt.id}
                     className={cn(
-                      "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-all",
+                      "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 text-xs font-medium transition-colors",
                       active
-                        ? "bg-card text-foreground shadow-2xs"
+                        ? "bg-card text-foreground"
                         : "text-muted-foreground hover:text-foreground",
                     )}
                     onClick={() => updatePreferences({ fontSize: opt.id })}
                   >
                     <span>{t(opt.label)}</span>
-                    <span className="font-mono text-3xs text-muted-foreground">{opt.scale}</span>
+                    <span className="font-mono text-2xs text-muted-foreground">{opt.scale}</span>
                   </button>
                 );
               })}
@@ -592,7 +591,7 @@ export function SettingsView({
           </div>
 
           {/* Live Typography Preview */}
-          <div className="rounded-xl border border-border/80 bg-background p-4">
+          <div className="rounded-lg bg-secondary/35 p-4">
             <div className="mb-2 flex items-center gap-2">
               <OlympusMark size={20} />
               <span className="font-display text-lg font-medium tracking-tight text-foreground">
@@ -611,16 +610,16 @@ export function SettingsView({
       {/* ── Composer & Keyboard Shortcuts ── */}
       <section
         id="settings-shortcuts-section"
-        className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs"
+        className="flex flex-col gap-4 border-t border-border/60 pt-5"
       >
-        <div className="flex items-center gap-2 border-b border-border/80 px-5 py-3.5">
-          <Keyboard className="size-4 text-primary" />
-          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+        <div className="flex items-center gap-2">
+          <Keyboard className="size-4 text-muted-foreground" />
+          <h2 className="text-sm font-medium tracking-tight text-foreground">
             {t("输入与快捷键")}
           </h2>
         </div>
 
-        <div className="flex flex-col gap-4 p-5">
+        <div className="flex flex-col gap-4">
           <div>
             <div className="text-sm font-medium text-foreground">{t("消息发送快捷键")}</div>
             <div className="text-xs text-muted-foreground">
@@ -660,18 +659,18 @@ export function SettingsView({
                   aria-checked={active}
                   data-settings-send-shortcut={opt.id}
                   className={cn(
-                    "flex cursor-pointer flex-col gap-2 rounded-xl border p-3.5 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    "flex cursor-pointer flex-col gap-2 rounded-lg border p-3.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     active
-                      ? "border-primary bg-primary/[0.06] ring-1 ring-primary"
-                      : "border-border bg-background hover:border-input hover:bg-accent/50",
+                      ? "border-foreground/45 bg-secondary/50"
+                      : "border-border/70 bg-transparent hover:border-border hover:bg-secondary/30",
                   )}
                   onClick={() => setSendShortcut(opt.id)}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">{t(opt.label)}</span>
+                    <span className="text-xs font-medium text-foreground">{t(opt.label)}</span>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      <Kbd className="shrink-0 text-3xs">{opt.kbd}</Kbd>
-                      {active && <Check className="size-3.5 text-primary" />}
+                      <Kbd className="shrink-0 text-2xs">{opt.kbd}</Kbd>
+                      {active && <Check className="size-3.5 text-foreground" />}
                     </div>
                   </div>
                   <p className="m-0 text-xs leading-relaxed text-muted-foreground">{t(opt.desc)}</p>
@@ -680,19 +679,19 @@ export function SettingsView({
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-border/70 bg-background/70 px-3.5 py-2.5 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg bg-secondary/35 px-3.5 py-2.5 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
-              <Kbd className="text-3xs">↑</Kbd>
-              <Kbd className="text-3xs">↓</Kbd>
+              <Kbd className="text-2xs">↑</Kbd>
+              <Kbd className="text-2xs">↓</Kbd>
               <span>{t("回溯已发送历史（首/末行触发）")}</span>
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <Kbd className="text-3xs">Shift+↑</Kbd>
-              <Kbd className="text-3xs">Shift+↓</Kbd>
+              <Kbd className="text-2xs">Shift+↑</Kbd>
+              <Kbd className="text-2xs">Shift+↓</Kbd>
               <span>{t("在对话消息间快速跳转")}</span>
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <Kbd className="text-3xs">Esc</Kbd>
+              <Kbd className="text-2xs">Esc</Kbd>
               <span>{t("历史态下还原草稿")}</span>
             </span>
           </div>
@@ -702,17 +701,17 @@ export function SettingsView({
       {/* ── Models & External Harnesses (Dual-Tier Role Defaults) ── */}
       <section
         id="settings-models-section"
-        className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs"
+        className="flex flex-col gap-5 border-t border-border/60 pt-5"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Cpu className="size-4 text-primary" />
-            <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            <Cpu className="size-4 text-muted-foreground" />
+            <h2 className="text-sm font-medium tracking-tight text-foreground">
               {t("默认模型与外部驱动")}
             </h2>
             {savedDefaultsNotice && (
-              <span className="inline-flex items-center gap-1 text-2xs font-medium text-primary">
-                <Check className="size-3" />
+              <span className="inline-flex items-center gap-1 text-2xs font-medium text-muted-foreground">
+                <StatusDot tone="ok" className="size-1.5" />
                 {t("已持久化")}
               </span>
             )}
@@ -743,7 +742,7 @@ export function SettingsView({
           </div>
         </div>
 
-        <div className="flex flex-col gap-5 p-5">
+        <div className="flex flex-col gap-5">
           <p className="text-xs leading-relaxed text-muted-foreground">
             {t(
               "按角色配置双档默认模型（驱动/提供方 → 模型列表 → 思考档位），持久化保存于 $OLYMPUS_HOME/model_defaults.json，不污染业务仓库；新建 Run、Zeus 与 Hermes 默认继承，且允许单次内联覆盖。",
@@ -753,7 +752,7 @@ export function SettingsView({
           {defaultsError && (
             <div
               role="alert"
-              className="rounded-xl border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
+              className="rounded-lg border border-error/30 bg-error-surface px-3.5 py-2.5 text-xs text-error-foreground"
             >
               {defaultsError}
             </div>
@@ -762,32 +761,34 @@ export function SettingsView({
           {/* Tier 1: Primary (Orchestration / Planning / Design / Review) */}
           <div
             id="settings-tier-primary"
-            className="flex flex-col gap-3.5 rounded-xl border border-border bg-background/40 p-4"
+            className="flex flex-col gap-3.5"
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary">
-                  <Layers className="size-3.5" />
-                </span>
+                <Layers className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                 <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <h3 className="text-sm font-semibold text-foreground">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-medium text-foreground">
                       {t("高级模型（主控 / 规划 / 审校）")}
                     </h3>
-                    <UiBadge size="sm" variant="muted">
+                    <span className="font-mono text-2xs text-muted-foreground">
                       stage · reviewer · Zeus
-                    </UiBadge>
+                    </span>
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">
                     {t("用于需求对齐、架构设计、代码审校以及 Zeus / Hermes 主控推理")}
                   </p>
                 </div>
               </div>
-              <UiBadge size="sm" variant={primarySlot.kind === "auto" ? "muted" : "success"}>
-                <span className="max-w-[380px] truncate font-mono">
+              <span className="inline-flex max-w-[380px] items-center gap-1.5 font-mono text-xs text-muted-foreground tabular-nums">
+                <StatusDot
+                  tone={primarySlot.kind === "auto" ? "muted" : "ok"}
+                  className="size-1.5"
+                />
+                <span className="truncate">
                   {formatModelSlotSummary(primarySlot, t("自动选择"))}
                 </span>
-              </UiBadge>
+              </span>
             </div>
 
             <ModelSlotPicker
@@ -799,35 +800,39 @@ export function SettingsView({
             />
           </div>
 
+          <Separator />
+
           {/* Tier 2: Worker (Execution / Coding Worker) */}
           <div
             id="settings-tier-worker"
-            className="flex flex-col gap-3.5 rounded-xl border border-border bg-background/40 p-4"
+            className="flex flex-col gap-3.5"
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-secondary text-foreground">
-                  <Wrench className="size-3.5" />
-                </span>
+                <Wrench className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                 <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <h3 className="text-sm font-semibold text-foreground">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-medium text-foreground">
                       {t("执行模型（低级 / 编码 Worker）")}
                     </h3>
-                    <UiBadge size="sm" variant="muted">
+                    <span className="font-mono text-2xs text-muted-foreground">
                       worker_driver
-                    </UiBadge>
+                    </span>
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">
                     {t("用于隔离 Worktree 中的编码实现、单测修复与高频执行 Worker")}
                   </p>
                 </div>
               </div>
-              <UiBadge size="sm" variant={workerSlot.kind === "auto" ? "muted" : "success"}>
-                <span className="max-w-[380px] truncate font-mono">
+              <span className="inline-flex max-w-[380px] items-center gap-1.5 font-mono text-xs text-muted-foreground tabular-nums">
+                <StatusDot
+                  tone={workerSlot.kind === "auto" ? "muted" : "ok"}
+                  className="size-1.5"
+                />
+                <span className="truncate">
                   {formatModelSlotSummary(workerSlot, t("自动选择"))}
                 </span>
-              </UiBadge>
+              </span>
             </div>
 
             <ModelSlotPicker
@@ -849,7 +854,7 @@ export function SettingsView({
                 </div>
                 <div className="flex items-center gap-3 font-mono text-xs text-foreground tabular-nums">
                   <span className="inline-flex items-center gap-1.5">
-                    <Wallet className="size-3.5 text-primary" />
+                    <Wallet className="size-3.5 text-muted-foreground" />
                     {t("总运行")} {engine.budget.total_runs}
                   </span>
                   <span className="text-muted-foreground">·</span>
@@ -866,24 +871,24 @@ export function SettingsView({
       {/* ── Smart Context Distillation & Voice-Friendly Project Routing ── */}
       <section
         id="settings-context-routing-section"
-        className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xs"
+        className="flex flex-col gap-5 border-t border-border/60 pt-5"
       >
-        <div className="flex items-center justify-between gap-2 border-b border-border/80 px-5 py-3.5">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Clock className="size-4 text-primary" />
-            <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            <Clock className="size-4 text-muted-foreground" />
+            <h2 className="text-sm font-medium tracking-tight text-foreground">
               {t("智能上下文与项目路由")}
             </h2>
           </div>
           {savedRuntimeNotice && (
-            <span className="inline-flex items-center gap-1 text-2xs font-medium text-primary">
-              <Check className="size-3" />
+            <span className="inline-flex items-center gap-1 text-2xs font-medium text-muted-foreground">
+              <StatusDot tone="ok" className="size-1.5" />
               {t("已保存")}
             </span>
           )}
         </div>
 
-        <div className="flex flex-col gap-5 p-5">
+        <div className="flex flex-col gap-5">
           {/* Idle Auto-Distillation Threshold */}
           <div className="flex flex-col gap-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -904,7 +909,7 @@ export function SettingsView({
                   disabled={distillingNow}
                   onClick={() => void handleDistillNow()}
                 >
-                  <Sparkles className="size-3 text-primary" />
+                  <Sparkles className="size-3 text-muted-foreground" />
                   <span>{distillingNow ? t("提炼中…") : t("立即提炼当前对话")}</span>
                 </Button>
               )}
@@ -926,10 +931,10 @@ export function SettingsView({
                     data-settings-idle-minutes={opt.minutes}
                     disabled={savingRuntime}
                     className={cn(
-                      "flex cursor-pointer flex-col items-center justify-center rounded-xl border px-2 py-2.5 text-center text-xs font-medium transition-all",
+                      "flex cursor-pointer flex-col items-center justify-center rounded-lg border px-2 py-2 text-center text-xs font-medium transition-colors",
                       active
-                        ? "border-primary bg-primary/[0.06] text-foreground ring-1 ring-primary/30"
-                        : "border-border bg-background text-muted-foreground hover:border-border-strong hover:text-foreground",
+                        ? "border-foreground/45 bg-secondary/50 text-foreground"
+                        : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:text-foreground",
                     )}
                     onClick={() => void patchRuntime({ idle_distill_minutes: opt.minutes })}
                   >
@@ -940,7 +945,7 @@ export function SettingsView({
             </div>
 
             {distillFeedback && (
-              <p className="m-0 rounded-lg border border-border/80 bg-secondary/50 px-3 py-2 text-xs text-foreground">
+              <p className="m-0 rounded-md bg-secondary/45 px-3 py-2 text-xs text-foreground">
                 {distillFeedback}
               </p>
             )}
@@ -952,7 +957,7 @@ export function SettingsView({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-                <PanelRightOpen className="size-3.5 text-primary" />
+                <PanelRightOpen className="size-3.5 text-muted-foreground" />
                 <span>{t("同项目历史问答自动侧拉")}</span>
               </div>
               <div className="text-xs text-muted-foreground">
@@ -966,10 +971,10 @@ export function SettingsView({
               aria-checked={runtimeCfg.auto_pull_project_drawer}
               disabled={savingRuntime}
               className={cn(
-                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors",
+                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors",
                 runtimeCfg.auto_pull_project_drawer
-                  ? "border-primary bg-primary text-primary-foreground"
-                  : "border-border bg-secondary text-muted-foreground hover:text-foreground",
+                  ? "border-foreground/45 bg-secondary/60 text-foreground"
+                  : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:text-foreground",
               )}
               onClick={() =>
                 void patchRuntime({
@@ -977,6 +982,10 @@ export function SettingsView({
                 })
               }
             >
+              <StatusDot
+                tone={runtimeCfg.auto_pull_project_drawer ? "ok" : "muted"}
+                className="size-1.5"
+              />
               <span>{runtimeCfg.auto_pull_project_drawer ? t("已开启") : t("已关闭")}</span>
             </button>
           </div>
@@ -1000,14 +1009,14 @@ export function SettingsView({
                 data-settings-router-provider="auto"
                 disabled={savingRuntime}
                 className={cn(
-                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-all",
+                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-xs font-medium transition-colors",
                   !runtimeCfg.router_provider
-                    ? "border-primary bg-primary/[0.06] text-foreground ring-1 ring-primary/30"
-                    : "border-border bg-background text-muted-foreground hover:text-foreground",
+                    ? "border-foreground/45 bg-secondary/50 text-foreground"
+                    : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:text-foreground",
                 )}
                 onClick={() => void patchRuntime({ clear_router: true })}
               >
-                <Sparkles className="size-3 text-primary" />
+                <Sparkles className="size-3 text-muted-foreground" />
                 <span>{t("自动（主模型工具判定）")}</span>
               </button>
               {apiProviders.map((provider) => {
@@ -1020,10 +1029,10 @@ export function SettingsView({
                     data-settings-router-provider={provider.id}
                     disabled={savingRuntime}
                     className={cn(
-                      "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 font-mono text-xs transition-all",
+                      "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-3 font-mono text-xs transition-colors",
                       active
-                        ? "border-primary bg-primary/[0.06] text-foreground ring-1 ring-primary/30"
-                        : "border-border bg-background text-muted-foreground hover:text-foreground",
+                        ? "border-foreground/45 bg-secondary/50 text-foreground"
+                        : "border-border/70 bg-transparent text-muted-foreground hover:border-border hover:text-foreground",
                     )}
                     onClick={() =>
                       void patchRuntime({

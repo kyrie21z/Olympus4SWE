@@ -13,7 +13,7 @@ import {
 } from "../lib/eventKeyboardNav";
 import { eventLink } from "../lib/eventLink";
 import type { Workbench } from "../state/workbench";
-import { Badge, Notice } from "./ui";
+import { Notice } from "./ui";
 import "../styles/event-browser.css";
 
 const PAGE_SIZE = 12;
@@ -207,7 +207,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
   return <section ref={sectionRef} id="view-events" className="view event-browser" aria-labelledby="events-title">
     <header className="view-head">
       <h2 className="view-title" id="events-title">{t("运行事件")}</h2>
-      {history && <Badge>{t("已读取至事件 #{n}", { n: history.through })}</Badge>}
+      {history && <span className="event-browser-through">{t("已读取至事件 #{n}", { n: history.through })}</span>}
     </header>
     <div className="event-browser-tools">
       <div className="event-browser-search">
@@ -288,7 +288,12 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
               <span className="event-browser-main"><strong>{label ? t(label) : record.event_type ?? t("事件类型未显示")}</strong>
                 {metadata && <small>{metadata}</small>}
               </span>
-              {category && <Badge variant={category === "故障" ? "warn" : "muted"}>{t(category)}</Badge>}
+              {category && (
+                <span className="event-browser-category" data-variant={category === "故障" ? "warn" : "muted"}>
+                  <span className="event-browser-category-dot" aria-hidden="true" />
+                  <span>{t(category)}</span>
+                </span>
+              )}
               {record.created_at && <time dateTime={record.created_at}>{dateFormat.format(new Date(record.created_at))}</time>}
               <button
                 type="button"

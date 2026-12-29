@@ -6,7 +6,7 @@ import { resolveEffectiveRunStatus } from "../lib/verificationTrustFlow";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { statusMeta, VIEWS, type View } from "../lib/labels";
 import { highlightProgress } from "../lib/readingPosition";
-import { Badge, StatCells } from "./ui";
+import { StatCells } from "./ui";
 
 const VIEW_LABELS: Record<View, string> = localized({
   topology: "工作流",
@@ -127,15 +127,35 @@ export function StageHeader({ workbench, state, onReplay }: {
           <h1 className="stage-title" id="run-title">
             {projection?.title || t("Ariadne 研发编排控制台")}
           </h1>
-          <span className="badge" data-variant={runMeta?.variant || "muted"} id="run-kicker">
-            {budgetHold ? `◷ ${t("预算暂停")}`
-              : runMeta ? `${runMeta.glyph} ${runMeta.label}` : t("准备就绪")}
+          <span
+            className="stage-status-inline"
+            data-variant={budgetHold ? "warn" : runMeta?.variant || "muted"}
+            id="run-kicker"
+          >
+            <span className="stage-status-dot" aria-hidden="true" />
+            <span>
+              {budgetHold
+                ? t("预算暂停")
+                : runMeta
+                  ? runMeta.label
+                  : t("准备就绪")}
+            </span>
           </span>
           {hasFailedDeliveryCriteria && (
-            <Badge variant="bad" id="run-delivery-outcome">{t("✕ 交付未通过")}</Badge>
+            <span className="stage-status-inline" data-variant="bad" id="run-delivery-outcome">
+              <span className="stage-status-dot" aria-hidden="true" />
+              <span>{t("✕ 交付未通过")}</span>
+            </span>
           )}
-          <span className="badge" data-variant="warn" id="run-connection" role="status" hidden={!connection}>
-            {connection}
+          <span
+            className="stage-status-inline"
+            data-variant="warn"
+            id="run-connection"
+            role="status"
+            hidden={!connection}
+          >
+            <span className="stage-status-dot" aria-hidden="true" />
+            <span>{connection}</span>
           </span>
         </div>
         <nav className="view-switcher" aria-label={t("视图切换")}>
@@ -157,11 +177,11 @@ export function StageHeader({ workbench, state, onReplay }: {
         </nav>
         <div className="stage-actions">
           {projection && projection.run_id === state.runId && (
-            <button className="btn" type="button" onClick={onReplay}>{t("故障复盘")}</button>
+            <button className="btn btn-quiet" type="button" onClick={onReplay}>{t("故障复盘")}</button>
           )}
           <button
             type="button"
-            className="btn"
+            className="btn btn-quiet"
             id="btn-reopen-run"
             hidden={!canReopen}
             onClick={() => workbench.openReopenRun()}
@@ -170,7 +190,7 @@ export function StageHeader({ workbench, state, onReplay }: {
           </button>
           <button
             type="button"
-            className="btn"
+            className="btn btn-quiet"
             id="btn-dock-open"
             hidden={state.dockOpen}
             onClick={() => workbench.setDockOpen(true, true)}
@@ -179,7 +199,7 @@ export function StageHeader({ workbench, state, onReplay }: {
           </button>
           <button
             type="button"
-            className={paused ? "btn btn-primary" : "btn btn-danger"}
+            className={paused ? "btn btn-quiet" : "btn btn-danger"}
             id="btn-toggle-pause"
             hidden={!showPause}
             disabled={workbench.recoveryPending()}
@@ -206,14 +226,16 @@ export function StageHeader({ workbench, state, onReplay }: {
                   disabled={!destination || projection?.run_id !== state.runId}
                   title={`${label} · ${status}`} aria-label={`${label} · ${status}`}
                   onClick={() => jumpToStage(stage.id, stage.status)}>
-                  {destination && <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"
-                    fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <path d={destination.icon} />
-                  </svg>}
-                  {label}
-                  <span className="stage-step-status" aria-hidden="true">{status[0]}</span>
+                  {stage.status === "done" || stage.status === "blocked" ? (
+                    <span className="stage-step-status" aria-hidden="true">
+                      {stage.status === "done" ? "✓" : "✕"}
+                    </span>
+                  ) : (
+                    <span className="stage-step-dot" aria-hidden="true" />
+                  )}
+                  <span className="stage-step-label">{label}</span>
                 </button>
-                {index < stages.length - 1 ? <span className="stage-step-arrow" aria-hidden="true">→</span> : null}
+                {index < stages.length - 1 ? <span className="stage-step-arrow" aria-hidden="true">/</span> : null}
               </Fragment>
             );
           })}

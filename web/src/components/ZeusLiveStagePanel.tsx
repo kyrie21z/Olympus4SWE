@@ -1,7 +1,6 @@
 import {
   ArrowUpRight,
   ChevronDown,
-  GitBranch,
   MessageSquareText,
   X,
 } from "lucide-react";
@@ -18,7 +17,7 @@ import {
 } from "../lib/deliberationPlayback";
 import type { View } from "../lib/labels";
 import { DeliberationTheater } from "./DeliberationTheater";
-import { DynamicExecutionGraph } from "./DynamicExecutionGraph";
+import { VerticalPulseRail } from "./VerticalPulseRail";
 import { StatusDot } from "./ui/status-dot";
 import "../styles/deliberation-theater.css";
 
@@ -162,6 +161,18 @@ export function ZeusLiveStagePanel({
     }
   };
 
+  const headerTitle =
+    effectiveTab === "theater"
+      ? t("Olympus Council · 议事席")
+      : topologyProjection?.run_id || t("执行脉冲");
+
+  const headerTooltip =
+    effectiveTab === "theater"
+      ? t("Olympus Council · 议事席")
+      : topologyProjection
+        ? `${topologyProjection.run_id}${topologyProjection.title ? ` · ${topologyProjection.title}` : ""}`
+        : t("执行脉冲");
+
   const renderStageInner = (mode: "floating" | "drawer") => (
     <>
       <header className="zeus-live-stage-header">
@@ -170,23 +181,26 @@ export function ZeusLiveStagePanel({
             tone={selection.isLiveActivity ? "live" : "ok"}
             pulse={selection.isLiveActivity}
           />
-          <h2 className="zeus-live-stage-title">
-            {effectiveTab === "theater" ? t("Olympus Council · 议事席") : t("实时执行拓扑")}
+          <h2
+            className="zeus-live-stage-title"
+            data-variant={effectiveTab === "topology" ? "mono" : "editorial"}
+            title={headerTooltip}
+          >
+            {headerTitle}
           </h2>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="zeus-live-stage-header-actions">
           {activeRunId && (
             <button
               type="button"
               data-testid="live-stage-open-l2-header"
-              className="dtheater-ctrl-btn"
-              data-primary="true"
+              className="zeus-live-stage-l2-btn"
               onClick={() => openRunDetail(activeRunId, "topology")}
               title={t("进入完整 L2 详情视图")}
             >
-              <span>{t("进入详情")}</span>
-              <ArrowUpRight className="size-3" aria-hidden="true" />
+              <span>{t("L2 详情")}</span>
+              <ArrowUpRight className="size-3 shrink-0" aria-hidden="true" />
             </button>
           )}
 
@@ -196,7 +210,7 @@ export function ZeusLiveStagePanel({
             data-testid={
               mode === "floating" ? "live-stage-collapse-btn" : "live-stage-drawer-close"
             }
-            className="dtheater-ctrl-btn"
+            className="zeus-live-stage-close-btn"
             onClick={onClose}
             aria-label={mode === "floating" ? t("收起实时舞台悬浮窗") : t("关闭实时舞台抽屉")}
             title={t("收起 (Esc)")}
@@ -236,11 +250,6 @@ export function ZeusLiveStagePanel({
               {t("执行进度")}
             </button>
           </div>
-          {activeRunId && (
-            <span className="zeus-live-stage-run-tag" title={activeRunId}>
-              {activeRunId}
-            </span>
-          )}
         </div>
       )}
 
@@ -283,64 +292,24 @@ export function ZeusLiveStagePanel({
         </div>
       )}
 
-      <div className="zeus-live-stage-body">
+      <div
+        className="zeus-live-stage-body"
+        data-mode={effectiveTab === "topology" ? "pulse" : "theater"}
+      >
         {effectiveTab === "theater" && theater && theaterRunId ? (
-          <>
-            <DeliberationTheater
-              key={theaterRunId}
-              theater={theater}
-              onOpenRunDetail={() => openRunDetail(theaterRunId, "topology")}
-            />
-            <button
-              type="button"
-              data-testid="live-stage-open-l2-theater"
-              className="zeus-live-stage-detail-strip"
-              onClick={() => openRunDetail(theaterRunId, "topology")}
-            >
-              <span className="truncate">{t("进入完整 L2 多体讨论与证据详情")}</span>
-              <ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />
-            </button>
-          </>
+          <DeliberationTheater key={theaterRunId} theater={theater} />
         ) : effectiveTab === "topology" && topologyGraph && topologyProjection ? (
           <div className="live-stage-topology-host" data-testid="live-stage-topology-view">
-            <div className="live-stage-topology-meta">
-              <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                <GitBranch className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                <span className="truncate font-mono text-[11px]">
-                  {topologyProjection.run_id}
-                </span>
-              </span>
-              <button
-                type="button"
-                data-testid="live-stage-open-l2-topology"
-                className="dtheater-ctrl-btn"
-                onClick={() => openRunDetail(topologyProjection.run_id, "topology")}
-              >
-                <span>{t("L2 详情")}</span>
-                <ArrowUpRight className="size-3" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="live-stage-topology-scroll">
-              <DynamicExecutionGraph
-                key={topologyProjection.run_id}
-                graph={topologyGraph}
-                onJumpEvent={() => openRunDetail(topologyProjection.run_id, "events")}
-              />
-            </div>
-
-            <button
-              type="button"
-              data-testid="live-stage-topology-detail-cta"
-              className="zeus-live-stage-detail-strip"
-              onClick={() => openRunDetail(topologyProjection.run_id, "topology")}
-            >
-              <span className="truncate">{t("点击展开 L2 完整拓扑与事件追踪")}</span>
-              <ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />
-            </button>
+            <VerticalPulseRail
+              key={topologyProjection.run_id}
+              graph={topologyGraph}
+              runId={topologyProjection.run_id}
+              nowMs={nowMs}
+              onOpenDetail={(view) => openRunDetail(topologyProjection.run_id, view)}
+            />
           </div>
         ) : (
-          <div className="dtheater-assignment-card flex items-center gap-2 text-muted-foreground">
+          <div className="vpulse-empty flex items-center gap-2">
             <MessageSquareText className="size-4 shrink-0" aria-hidden="true" />
             <span>{t("当前线程暂无活跃讨论或执行拓扑。")}</span>
           </div>
@@ -500,7 +469,7 @@ export function ZeusLiveStagePanel({
                 />
               </button>
 
-              {activeRunId && (
+              {!expanded && activeRunId && (
                 <>
                   <span className="zeus-live-stage-capsule-divider" aria-hidden="true" />
                   <button

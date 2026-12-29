@@ -22,61 +22,60 @@
 
 ---
 
-## 你能得到什么
-
-- **开工前多视角挑刺**：先由四位评审角色并行拆解需求并交叉质疑，把边界与验收标准谈透再写代码。
-- **一个对话框管多个项目**：在同一个 Zeus 界面同时推进多个仓库，各跑各的隔离工作区，互不干扰。
-- **平时安静，按需下钻**：日常只看简洁对话与待拍板事项，需要排查时一键展开完整任务拓扑与日志。
-- **独立冷启动验货**：写代码与验货彼此隔离，由独立进程拉起真实服务与浏览器逐项核验并附带截图证据。
-- **经验跨轮自动生效**：个人偏好、项目摘要与踩过的坑都存成本地 Markdown，下一轮需求对齐自动带入。
-
----
-
 ## 核心亮点
 
 <table>
   <tr>
-    <td width="46%" valign="middle">
-      <h3>开工前多视角对齐（Olympus Council）</h3>
-      <p>写第一行代码之前，主持、调研、逻辑与反方四位角色围桌并行拆解需求，并针对遗漏边界发起交叉挑刺。</p>
-      <p>只有当你确认冻结验收标准，任务才会进入隔离开发，从源头减少返工。</p>
+    <td width="34%" valign="middle">
+      <h3>开工前多视角对齐<br />（Olympus Council）</h3>
+      <p>写代码前，主持、调研、逻辑与反方四位角色围桌并行拆解需求，针对遗漏边界交叉挑刺。</p>
+      <p>待你确认冻结验收标准后再进入隔离开发，从源头减少返工。</p>
       <p><a href="docs/ARCHITECTURE.md">了解架构与对齐机制 →</a></p>
     </td>
-    <td width="54%" valign="middle">
-      <img src="docs/assets/v0.6.0/feature-council-theater.png" width="100%" alt="Olympus Council 四方圆桌讨论与交叉挑刺" />
+    <td width="66%" valign="middle">
+      <img src="docs/assets/v0.6.0/feature-council-theater.webp" width="100%" alt="Olympus Council 四方圆桌讨论与交叉挑刺动图" />
     </td>
   </tr>
+</table>
+
+<table>
   <tr>
-    <td width="46%" valign="middle">
-      <h3>安静并发，按需下钻的工程驾驶舱</h3>
-      <p>多个项目共享同一个 Zeus 主控界面，却在独立工作区与分片状态库中并行推进，彼此不抢锁、不串上下文。</p>
-      <p>平时保持克制留白，点开任意任务卡片即可下钻到四列动态执行拓扑，实时查看已完成事实、后续计划与必过验货护栏。</p>
+    <td width="66%" valign="middle">
+      <img src="docs/assets/v0.6.0/feature-l2-cockpit.webp" width="100%" alt="按需下钻的四列动态执行拓扑与实时任务驾驶舱动图" />
+    </td>
+    <td width="34%" valign="middle">
+      <h3>安静并发，按需下钻<br />（工程驾驶舱）</h3>
+      <p>多项目共享同一个 Zeus 主控界面，在独立工作区与分片状态库中并行推进，不抢锁、不串上下文。</p>
+      <p>平时保持克制留白，点开任务卡片即可展开四列动态执行拓扑与验货护栏。</p>
       <p><a href="docs/GUIDE.md">查看多项目并发与技术手册 →</a></p>
     </td>
-    <td width="54%" valign="middle">
-      <img src="docs/assets/v0.6.0/feature-l2-cockpit.png" width="100%" alt="按需下钻的四列动态执行拓扑与实时任务驾驶舱" />
-    </td>
   </tr>
+</table>
+
+<table>
   <tr>
-    <td width="46%" valign="middle">
-      <h3>冷启动独立验货与零点击交付清单</h3>
-      <p>干活的代理不给自己打分：独立验货进程在隔离环境重新启动真实服务与浏览器，逐条核对验收项、隐蔽用例和冷重启持久化。</p>
-      <p>通过后直接在对话流里呈现逐条打勾的交付清单与真实截图画廊；连续两轮未过自动止损，交由人类拍板。</p>
+    <td width="34%" valign="middle">
+      <h3>冷启动独立验货与<br />零点击交付清单</h3>
+      <p>写代码与验货彼此隔离：独立进程冷启动真实服务与浏览器，逐项核验验收标准、隐蔽边界与冷重启持久化。</p>
+      <p>通过后直接回传打勾清单与真实截图画廊；连续两轮未过自动止损，交由人类拍板。</p>
       <p><a href="docs/releases/v0.6.0/README.md">查看 v0.6.0 实机验收报告 →</a></p>
     </td>
-    <td width="54%" valign="middle">
-      <img src="docs/assets/v0.6.0/feature-verify-evidence.png" width="100%" alt="独立验货完整证据包与真实截图画廊" />
+    <td width="66%" valign="middle">
+      <img src="docs/assets/v0.6.0/feature-verify-evidence.webp" width="100%" alt="独立验货完整证据包与真实截图画廊动图" />
     </td>
   </tr>
+</table>
+
+<table>
   <tr>
-    <td width="46%" valign="middle">
-      <h3>跨轮上下文进化（Nyx 上下文系统）</h3>
-      <p>每次通过验货的项目进展与返工中暴露的真实教训，都会自动写入本地可读、可编辑的 Markdown 资产库。</p>
-      <p>下一轮开工时系统按上限自动召回相关项目摘要与避坑规则，同类问题在设计阶段就能被拦截。</p>
-      <p><a href="docs/releases/v0.6.0/architecture-v06.html">查看 v0.6.0 离线架构全览 →</a></p>
+    <td width="66%" valign="middle">
+      <img src="docs/assets/v0.6.0/feature-nyx-evolve.webp" width="100%" alt="Nyx 上下文系统本地 Markdown 经验面板动图" />
     </td>
-    <td width="54%" valign="middle">
-      <img src="docs/assets/v0.6.0/feature-nyx-evolve.png" width="100%" alt="Nyx 本地 Markdown 上下文与跨轮经验面板" />
+    <td width="34%" valign="middle">
+      <h3>跨轮上下文进化<br />（Nyx 上下文系统）</h3>
+      <p>每次通过验货的项目进展与返工中暴露的真实教训，自动沉淀到本地可读、可编辑的 Markdown 资产库。</p>
+      <p>下一轮开工按上限自动召回相关项目摘要与避坑规则，同类问题在设计阶段即被拦截。</p>
+      <p><a href="docs/releases/v0.6.0/architecture-v06.html">查看 v0.6.0 离线架构全览 →</a></p>
     </td>
   </tr>
 </table>

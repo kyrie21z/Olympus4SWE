@@ -4249,6 +4249,10 @@ export function ZeusShell({
                     renderedChapters.map((entry) => entry.chapter),
                     trustFlow.receiptsByProject,
                     2,
+                    {
+                      currentSessionId: targetThreadId,
+                      matchedRunIdsByDelegation: trustFlow.matchedRunIdsByDelegation,
+                    },
                   );
                   return renderedChapters.map(({ chapter, items }, chapterIdx) => {
                   const displayTitle = chapterDisplayTitle(chapter, t("对话片段"));

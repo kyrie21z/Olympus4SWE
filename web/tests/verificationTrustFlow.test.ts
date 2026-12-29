@@ -1580,3 +1580,326 @@ test("formatDualLayerPlanProgress and resolveHandoffExecutionViewModel surface s
   assert.equal(vm.planProgressSummary, "已完成 1 · 进行中 1 · 计划剩余 3（含独立验货）");
   assert.equal(vm.planProgress?.next_step_label, "补齐契约测试");
 });
+
+test("planChapterReceiptOwnership blocks cross-session historical receipts older than first chapter start", () => {
+  const stalePrevSessionReceipt = makeReceipt({
+    receipt_id: "rcpt-auth-old",
+    run_id: "orch-auth-old",
+    project_slug: "blacknote-v2",
+    verdict: "pass_with_advisories",
+    advisory_count: 1,
+    summary: "Auth modal displays duplicated validation error message",
+    created_at: "2026-12-29T08:30:00Z",
+  });
+
+  const newTaskChapter = {
+    thread: { thread_id: "th-f6-session", created_at: "2026-12-29T10:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T10:00:05Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T10:01:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-f6",
+        zeus_thread_id: "th-f6-session",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Implement F6 in-app notification center",
+        status: "running" as const,
+        dispatched_run_ids: ["run-f6-align"],
+        created_at: "2026-12-29T10:00:10Z",
+        updated_at: "2026-12-29T10:00:50Z",
+      },
+    ],
+    escalations: [],
+  };
+
+  const plan = planChapterReceiptOwnership(
+    [newTaskChapter],
+    { "blacknote-v2": [stalePrevSessionReceipt] },
+    2,
+    { currentSessionId: "th-f6-session" },
+  );
+
+  assert.equal(plan.unattachedReceiptsByChapterIdx.size, 0);
+  assert.equal(plan.deliveryReceiptsByChapterIdx.size, 0);
+  assert.equal(plan.assignedReceiptIds.size, 0);
+});
+
+test("planChapterReceiptOwnership rejects foreign session_id or delegation_id without starving valid receipts", () => {
+  const foreignSessionReceipt = {
+    ...makeReceipt({
+      receipt_id: "rcpt-foreign-sess",
+      run_id: "orch-foreign-sess",
+      project_slug: "blacknote-v2",
+      created_at: "2026-12-29T10:05:00Z",
+    }),
+    zeus_session_id: "sess-other",
+  } as VerificationReceiptView;
+
+  const foreignDelegationReceipt = makeReceipt({
+    receipt_id: "rcpt-foreign-del",
+    run_id: "orch-foreign-del",
+    project_slug: "blacknote-v2",
+    delegation_id: "del-other-thread",
+    created_at: "2026-12-29T10:06:00Z",
+  });
+
+  const validInSessionReceipt = {
+    ...makeReceipt({
+      receipt_id: "rcpt-valid-current",
+      run_id: "orch-valid-current",
+      project_slug: "blacknote-v2",
+      created_at: "2026-12-29T10:07:00Z",
+    }),
+    zeus_session_id: "sess-current",
+  } as VerificationReceiptView;
+
+  const chapter = {
+    thread: { thread_id: "th-current", created_at: "2026-12-29T10:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T10:00:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [],
+    escalations: [],
+  };
+
+  const plan = planChapterReceiptOwnership(
+    [chapter],
+    {
+      "blacknote-v2": [
+        foreignSessionReceipt,
+        foreignDelegationReceipt,
+        validInSessionReceipt,
+      ],
+    },
+    1,
+    { currentSessionId: "sess-current" },
+  );
+
+  assert.deepEqual(
+    (plan.unattachedReceiptsByChapterIdx.get(0) ?? []).map((r) => r.receipt_id),
+    ["rcpt-valid-current"],
+  );
+  assert.equal(plan.assignedReceiptIds.has("rcpt-foreign-sess"), false);
+  assert.equal(plan.assignedReceiptIds.has("rcpt-foreign-del"), false);
+});
+
+test("planChapterReceiptOwnership anchors same-session unattached receipts to historical chapter instead of teleporting to newer task chapter", () => {
+  const receiptTaskA = makeReceipt({
+    receipt_id: "rcpt-task-a",
+    run_id: "orch-task-a",
+    project_slug: "blacknote-v2",
+    verdict: "pass_with_advisories",
+    advisory_count: 1,
+    summary: "Auth modal displays duplicated validation error message",
+    created_at: "2026-12-29T09:20:00Z",
+  });
+  const receiptTaskB = makeReceipt({
+    receipt_id: "rcpt-task-b",
+    run_id: "orch-task-b",
+    project_slug: "blacknote-v2",
+    verdict: "pass",
+    summary: "F6 notification center verified",
+    created_at: "2026-12-29T10:25:00Z",
+  });
+
+  const chapterTaskA = {
+    thread: { thread_id: "th-task-a", created_at: "2026-12-29T09:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T09:00:00Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T09:21:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-task-a",
+        zeus_thread_id: "th-task-a",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Fix auth modal validation",
+        status: "completed" as const,
+        dispatched_run_ids: ["run-align-a"],
+        created_at: "2026-12-29T09:00:10Z",
+        updated_at: "2026-12-29T09:20:30Z",
+      },
+    ],
+    escalations: [],
+  };
+
+  const chapterTaskB = {
+    thread: { thread_id: "th-task-b", created_at: "2026-12-29T10:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T10:00:00Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T10:01:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-task-b",
+        zeus_thread_id: "th-task-b",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Implement F6 notification center",
+        status: "running" as const,
+        dispatched_run_ids: ["run-align-b"],
+        created_at: "2026-12-29T10:00:10Z",
+        updated_at: "2026-12-29T10:00:50Z",
+      },
+    ],
+    escalations: [],
+  };
+
+  // While Task B is still running (no Task B receipt yet), Task A's receipt stays on chapter 0.
+  const planWhileBRunning = planChapterReceiptOwnership(
+    [chapterTaskA, chapterTaskB],
+    { "blacknote-v2": [receiptTaskA] },
+    2,
+    { currentSessionId: "th-task-b" },
+  );
+  assert.deepEqual(
+    (planWhileBRunning.unattachedReceiptsByChapterIdx.get(0) ?? []).map((r) => r.receipt_id),
+    ["rcpt-task-a"],
+  );
+  assert.equal(planWhileBRunning.unattachedReceiptsByChapterIdx.has(1), false);
+
+  // Once Task B finishes and emits a receipt >= chapter 1 start, chapter 1 shows Task B's receipt.
+  const planAfterBDone = planChapterReceiptOwnership(
+    [chapterTaskA, chapterTaskB],
+    { "blacknote-v2": [receiptTaskB, receiptTaskA] },
+    2,
+    { currentSessionId: "th-task-b" },
+  );
+  assert.deepEqual(
+    (planAfterBDone.unattachedReceiptsByChapterIdx.get(0) ?? []).map((r) => r.receipt_id),
+    ["rcpt-task-a"],
+  );
+  assert.deepEqual(
+    (planAfterBDone.unattachedReceiptsByChapterIdx.get(1) ?? []).map((r) => r.receipt_id),
+    ["rcpt-task-b"],
+  );
+});
+
+test("planChapterReceiptOwnership prevents older same-chapter task receipt from floating below a newer task", () => {
+  const receiptA = makeReceipt({
+    receipt_id: "rcpt-same-ch-a",
+    run_id: "run-impl-a",
+    project_slug: "blacknote-v2",
+    delegation_id: "del-same-ch-a",
+    created_at: "2026-12-29T09:15:00Z",
+  });
+  const unattachedOldA = makeReceipt({
+    receipt_id: "rcpt-same-ch-unattached-a",
+    run_id: "orch-unattached-a",
+    project_slug: "blacknote-v2",
+    created_at: "2026-12-29T09:16:00Z",
+  });
+
+  const singleChapterTwoTasks = {
+    thread: { thread_id: "th-shared", created_at: "2026-12-29T09:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T09:00:00Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T09:17:00Z", project_slug: "blacknote-v2" },
+      { role: "user", created_at: "2026-12-29T10:00:00Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T10:01:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-same-ch-a",
+        zeus_thread_id: "th-shared",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Fix auth modal",
+        status: "completed" as const,
+        dispatched_run_ids: ["run-impl-a"],
+        created_at: "2026-12-29T09:00:10Z",
+        updated_at: "2026-12-29T09:16:30Z",
+      },
+      {
+        delegation_id: "del-same-ch-b",
+        zeus_thread_id: "th-shared",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Implement F6 notification center",
+        status: "running" as const,
+        dispatched_run_ids: ["run-align-b"],
+        created_at: "2026-12-29T10:00:10Z",
+        updated_at: "2026-12-29T10:00:40Z",
+      },
+    ],
+    escalations: [],
+  };
+
+  const plan = planChapterReceiptOwnership(
+    [singleChapterTwoTasks],
+    { "blacknote-v2": [unattachedOldA, receiptA] },
+    2,
+    { currentSessionId: "th-shared" },
+  );
+
+  // Task A's explicitly matched receipt stays inline with del-same-ch-a, not promoted under Task B.
+  assert.equal(plan.receiptByDelegationId.get("del-same-ch-a")?.receipt_id, "rcpt-same-ch-a");
+  assert.equal(plan.deliveryReceiptsByChapterIdx.size, 0);
+  // Pre-Task-B unattached receipt is not dumped below Task B's active delegation.
+  assert.equal(plan.unattachedReceiptsByChapterIdx.size, 0);
+});
+
+test("planChapterReceiptOwnership honors matchedRunIdsByDelegation and ignores pre-project chapter idle timestamps", () => {
+  const preProjectReceipt = makeReceipt({
+    receipt_id: "rcpt-pre-mention",
+    run_id: "orch-pre-mention",
+    project_slug: "blacknote-v2",
+    created_at: "2026-12-29T08:30:00Z",
+  });
+  const matchedRound2 = makeReceipt({
+    receipt_id: "rcpt-f6-r2",
+    run_id: "orch-f6-live",
+    project_slug: "blacknote-v2",
+    delivery_group_key: "orch-f6-live",
+    round_index: 2,
+    created_at: "2026-12-29T10:12:00Z",
+  });
+  const matchedRound1 = makeReceipt({
+    receipt_id: "rcpt-f6-r1",
+    run_id: "orch-f6-live",
+    project_slug: "blacknote-v2",
+    delivery_group_key: "orch-f6-live",
+    round_index: 1,
+    created_at: "2026-12-29T10:08:00Z",
+  });
+
+  const chapter = {
+    thread: { thread_id: "th-idle", created_at: "2026-12-29T08:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T08:05:00Z", project_slug: null },
+      { role: "user", created_at: "2026-12-29T10:00:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-f6-live",
+        zeus_thread_id: "th-idle",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Ship F6 notifications",
+        status: "running" as const,
+        dispatched_run_ids: ["run-align-f6"],
+        created_at: "2026-12-29T10:00:10Z",
+        updated_at: "2026-12-29T10:10:00Z",
+      },
+    ],
+    escalations: [],
+  };
+
+  const plan = planChapterReceiptOwnership(
+    [chapter],
+    { "blacknote-v2": [matchedRound2, matchedRound1, preProjectReceipt] },
+    2,
+    {
+      currentSessionId: "th-idle",
+      matchedRunIdsByDelegation: { "del-f6-live": ["orch-f6-live"] },
+    },
+  );
+
+  assert.equal(plan.receiptByDelegationId.get("del-f6-live")?.receipt_id, "rcpt-f6-r2");
+  assert.equal(plan.unattachedReceiptsByChapterIdx.size, 0);
+  assert.equal(plan.assignedReceiptIds.has("rcpt-pre-mention"), false);
+  assert.equal(plan.assignedReceiptIds.has("rcpt-f6-r1"), false);
+});

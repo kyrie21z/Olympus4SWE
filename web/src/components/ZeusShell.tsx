@@ -4089,7 +4089,6 @@ export function ZeusShell({
                     id="zeus-project-rail-topbar-toggle"
                     data-testid="zeus-project-rail-topbar-toggle"
                     aria-expanded={projectRailEmptyOpen}
-                    aria-pressed={projectRailEmptyOpen}
                     aria-label={t("展开项目侧边栏")}
                     title={t("展开项目侧边栏")}
                     className={cn(

@@ -885,6 +885,7 @@ def test_settings_gold_default_model_switcher_and_continuous_zeus_handoff(
         page.locator("#zeus-sidebar-toggle").click()
         page.locator("#zeus-nav-agent").click()
         page.locator("#zeus-engine-pill").click()
+        page.locator("#model-picker-custom-toggle").click()
         page.locator("#model-picker-custom").fill("custom-gold-model")
         page.locator("#zeus-engine-popover").get_by_role("button", name="Apply").click()
         expect(page.locator("#zeus-engine-pill")).to_contain_text("custom-gold-model")

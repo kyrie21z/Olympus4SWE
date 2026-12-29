@@ -232,8 +232,9 @@
   --note-amber-bg: #fffcf5;
   --note-amber-border: #efe2c6;
 
-  --app-scrollbar-thumb: rgb(212 212 216);
-  --app-scrollbar-thumb-hover: rgb(161 161 170);
+  --app-scrollbar-thumb-idle: rgb(28 25 23 / 11%);
+  --app-scrollbar-thumb: rgb(28 25 23 / 20%);
+  --app-scrollbar-thumb-hover: rgb(28 25 23 / 32%);
   --composer-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 6px 20px -12px rgb(0 0 0 / 12%);
   --popover-shadow: 0 10px 30px -10px rgb(0 0 0 / 16%), 0 2px 8px -2px rgb(0 0 0 / 8%);
   --sheet-shadow: -16px 0 40px -16px rgb(0 0 0 / 18%);
@@ -295,7 +296,9 @@
   --syntax-addition: #15803d;
   --syntax-deletion: #b91c1c;
 
+  --scrollbar-thumb-idle: var(--app-scrollbar-thumb-idle);
   --scrollbar-thumb: var(--app-scrollbar-thumb);
+  --scrollbar-thumb-hover: var(--app-scrollbar-thumb-hover);
   --scrollbar-track: transparent;
 
   /* ── Default Claude-Inspired Editorial Font Pairing (Serif display + clean Sans body) ── */
@@ -405,8 +408,9 @@
   --note-amber-bg: #161410;
   --note-amber-border: rgba(251, 191, 36, 0.22);
 
-  --app-scrollbar-thumb: rgb(255 255 255 / 24%);
-  --app-scrollbar-thumb-hover: rgb(255 255 255 / 38%);
+  --app-scrollbar-thumb-idle: rgb(255 255 255 / 11%);
+  --app-scrollbar-thumb: rgb(255 255 255 / 20%);
+  --app-scrollbar-thumb-hover: rgb(255 255 255 / 32%);
   --composer-shadow: 0 14px 32px -18px rgb(0 0 0 / 85%), inset 0 1px 0 rgb(255 255 255 / 4%);
   --popover-shadow: 0 20px 48px -16px rgb(0 0 0 / 85%), inset 0 1px 0 rgb(255 255 255 / 5%);
   --sheet-shadow: -20px 0 48px -16px rgb(0 0 0 / 85%);
@@ -458,7 +462,9 @@
   --syntax-addition: #4ade80;
   --syntax-deletion: #f87171;
 
+  --scrollbar-thumb-idle: var(--app-scrollbar-thumb-idle);
   --scrollbar-thumb: var(--app-scrollbar-thumb);
+  --scrollbar-thumb-hover: var(--app-scrollbar-thumb-hover);
   --scrollbar-track: transparent;
   --shadow-md: 0 22px 48px -20px rgba(0, 0, 0, 0.78);
 }

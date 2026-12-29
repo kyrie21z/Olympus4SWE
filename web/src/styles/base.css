@@ -55,23 +55,63 @@ a {
   color: var(--text-ink);
 }
 
-.scroller {
-  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
-  scrollbar-width: thin;
+/*
+ * Global subtle scrollbar governance (DESIGN.md Invariant 3):
+ * - Chromium/WebKit: 5px transparent track across both axes (html, body, *), zero native ▲▼◀▶ arrows,
+ *   whisper-light neutral thumb that softly surfaces on container/thumb hover.
+ * - Firefox/standard fallback: isolated behind `@supports not selector(::-webkit-scrollbar)`
+ *   so Chromium 121+ never lets `scrollbar-width: thin` override `::-webkit-scrollbar`.
+ */
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+*::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+  background: transparent;
 }
 
-@supports not (scrollbar-color: auto) {
-  .scroller::-webkit-scrollbar {
-    inline-size: 10px;
-    block-size: 10px;
-  }
+html::-webkit-scrollbar-button,
+body::-webkit-scrollbar-button,
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
 
-  .scroller::-webkit-scrollbar-thumb {
-    background: var(--scrollbar-thumb);
-    border-radius: var(--shape-circle);
-  }
+html::-webkit-scrollbar-track,
+body::-webkit-scrollbar-track,
+*::-webkit-scrollbar-track,
+html::-webkit-scrollbar-corner,
+body::-webkit-scrollbar-corner,
+*::-webkit-scrollbar-corner {
+  background: var(--scrollbar-track);
+}
 
-  .scroller::-webkit-scrollbar-track {
-    background: var(--scrollbar-track);
+html::-webkit-scrollbar-thumb,
+body::-webkit-scrollbar-thumb,
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb-idle);
+  border-radius: var(--shape-pill);
+}
+
+html:hover::-webkit-scrollbar-thumb,
+body:hover::-webkit-scrollbar-thumb,
+*:hover::-webkit-scrollbar-thumb,
+*:focus-within::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+}
+
+html::-webkit-scrollbar-thumb:hover,
+body::-webkit-scrollbar-thumb:hover,
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  html,
+  body,
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb-idle) var(--scrollbar-track);
   }
 }

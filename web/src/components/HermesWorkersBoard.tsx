@@ -6,6 +6,7 @@ import { eventEvidence } from "../lib/eventEvidence";
 import { resolveWorkerCardBadgeVisibility } from "../lib/hermesStageStrip";
 import { formatTokens, WORKFLOW_LABELS } from "../lib/labels";
 import { DynamicExecutionGraph } from "./DynamicExecutionGraph";
+import { findPrimaryInterruptedHermesWorker, isTopHitlBannerActive } from "./HitlBanner";
 
 const STALE_ACTIVITY_SECONDS = 90;
 
@@ -333,16 +334,16 @@ export function HermesWorkersBoard({
   const completedCount = workers.filter((w) => w.status === "completed").length;
   const failedCount = workers.filter((w) => w.status === "failed" || w.status === "timed_out").length;
   const cancelledCount = workers.filter((w) => w.status === "cancelled").length;
-  const latestInterrupted =
-    runningCount === 0
-      ? workers.find((w) => w.status === "cancelled" || w.status === "failed" || w.status === "timed_out")
-      : undefined;
+  const latestInterrupted = findPrimaryInterruptedHermesWorker(projection);
+  const hasTopAlertBanner = isTopHitlBannerActive(projection);
+  const showInlineAlert = Boolean(latestInterrupted && !hasTopAlertBanner);
 
   return (
     <div
       className="wf-board wf-hermes-board"
       id="workflow-graph"
       data-workflow-view="hermes"
+      data-has-graph={dynamicGraph ? "true" : "false"}
       data-worker-count={workers.length}
       role="region"
       aria-label={t("Hermes 实时编排 Worker 看板")}
@@ -379,7 +380,7 @@ export function HermesWorkersBoard({
         </div>
       </header>
 
-      {latestInterrupted ? (
+      {showInlineAlert && latestInterrupted ? (
         <div
           className="wf-hermes-alert"
           role="alert"

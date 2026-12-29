@@ -238,30 +238,17 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
       : progressText(recent);
     return (
       <section
-        className="stage-live-panel card"
+        className="stage-live-panel stage-live-panel-compact"
         id="stage-live-panel"
         aria-labelledby="run-progress-title"
-        style={{ padding: "8px 12px" }}
       >
-        <div className="card-head" style={{ marginBottom: 0, gap: "10px", flexWrap: "wrap" }}>
-          <div
-            id="run-current-stage"
-            role="status"
-            style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flex: "1 1 auto" }}
-          >
-            <h2 className="card-title" id="run-progress-title" style={{ whiteSpace: "nowrap" }}>
+        <div className="stage-live-bar">
+          <div id="run-current-stage" className="stage-live-primary" role="status">
+            <h2 className="stage-live-title" id="run-progress-title">
               {t("当前阶段 · {stage}", { stage: stage.label })}
             </h2>
             {activeNode ? (
-              <span
-                style={{
-                  fontSize: "var(--text-xs)",
-                  color: "var(--muted-foreground)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
+              <span className="stage-live-node">
                 {activeNode.god}: {activeNode.title} · {liveStepText}
               </span>
             ) : (
@@ -270,8 +257,8 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
               </span>
             )}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexShrink: 0 }}>
-            <span id="run-recent-progress" className="run-progress-note" style={{ margin: 0 }}>
+          <div className="stage-live-meta">
+            <span id="run-recent-progress" className="run-progress-note">
               {t("最近确认 · {progress}", { progress: progressText(recent) })}{" "}
               <time id="run-progress-time" dateTime={stamp}>
                 {stamp ? new Date(stamp).toLocaleString(locale === "zh" ? "zh-CN" : "en-US") : ""}
@@ -299,9 +286,9 @@ function StageLivePanel({ workbench, state, projection }: { workbench: Workbench
     );
   }
   return (
-    <section className="stage-live-panel card" id="stage-live-panel" aria-labelledby="run-progress-title">
+    <section className="stage-live-panel" id="stage-live-panel" aria-labelledby="run-progress-title">
       <div className="card-head">
-        <h2 className="card-title" id="run-progress-title">
+        <h2 className="stage-live-title" id="run-progress-title">
           {t("运行进展")}
         </h2>
         <details className="run-detail">

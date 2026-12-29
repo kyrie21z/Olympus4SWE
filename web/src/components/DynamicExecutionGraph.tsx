@@ -263,7 +263,19 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
               {ghost && node.subtitle ? ` · ${node.subtitle.split("·").pop()?.trim() ?? ""}` : ""}
             </span>
           </span>
-          <span className="dg-node-badge" data-tone={tone}>
+          <span
+            className="dg-node-badge"
+            data-tone={tone}
+            data-prominent={
+              node.kind === "argus" ||
+              tone === "live" ||
+              tone === "warn" ||
+              tone === "bad" ||
+              tone === "fence"
+                ? "true"
+                : "false"
+            }
+          >
             {statusBadgeLabel(node, t)}
           </span>
         </div>
@@ -343,7 +355,7 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
         <div className="dg-header-pills">
           {planProgressLabel ? (
             <span
-              className="dg-pill"
+              className="dg-metric-item"
               data-testid="dg-plan-progress-pill"
               data-tone={
                 (planProgress?.running_facts ?? 0) > 0
@@ -357,10 +369,10 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
               {planProgressLabel}
             </span>
           ) : null}
-          <span className="dg-pill">
+          <span className="dg-metric-item">
             {t("工具调用 {count}", { count: graph.total_tool_calls ?? 0 })}
           </span>
-          <span className="dg-pill">
+          <span className="dg-metric-item">
             {t("总 Token {count}", { count: formatNum(graph.total_tokens ?? 0) })}
           </span>
           {verdictPill ? (
@@ -569,25 +581,25 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
                 {statusBadgeLabel(selected, t)}
               </span>
               {selected.plan_step_id && !isGhostNode(selected) ? (
-                <span className="dg-pill" data-tone="ok">
+                <span className="dg-metric-item" data-tone="ok">
                   {t("计划原地兑现 · {id}", { id: selected.plan_step_id })}
                 </span>
               ) : null}
               {!isGhostNode(selected) ? (
                 <>
                   {selected.duration_ms != null && selected.duration_ms > 0 ? (
-                    <span className="dg-pill">
+                    <span className="dg-metric-item">
                       {t("耗时")} {formatDurationMs(selected.duration_ms)}
                     </span>
                   ) : null}
-                  <span className="dg-pill">
+                  <span className="dg-metric-item">
                     Token {formatNum(selected.total_tokens ?? 0)}
                     {(selected.input_tokens ?? 0) > 0 || (selected.output_tokens ?? 0) > 0
                       ? ` (${formatNum(selected.input_tokens ?? 0)} in / ${formatNum(selected.output_tokens ?? 0)} out)`
                       : ""}
                   </span>
                   {(selected.step_count ?? 0) > 0 ? (
-                    <span className="dg-pill">
+                    <span className="dg-metric-item">
                       {t("步数")} {selected.step_count}
                     </span>
                   ) : null}

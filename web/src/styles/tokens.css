@@ -255,6 +255,11 @@
   --surface-paper: var(--card);
   --surface-raised: var(--card);
   --surface-sunk: var(--secondary);
+  --surface-layer-0: var(--surface-sunk);
+  --surface-layer-1: var(--surface-bg);
+  --surface-layer-2: var(--surface-paper);
+  --surface-layer-3: var(--surface-raised);
+  --hairline: var(--edge-border);
   --scrim: var(--backdrop-scrim);
 
   --text-ink: var(--foreground);
@@ -318,7 +323,9 @@
   --space-7: 40px;
   --space-8: 56px;
 
-  --motion-fast: 140ms ease;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --motion-fast: 140ms var(--ease-out);
   --shadow-md: 0 18px 40px -18px rgba(9, 9, 11, 0.24);
 }
 

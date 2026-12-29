@@ -7,8 +7,10 @@ Verifies on an isolated backend + Chromium browser (light & dark themes, 1440x90
      Zeus decision conversation area.
 2. Round 2 cross-critique directed SVG edges (`from_agent -> to_agent`) + peer handoff line
    + critique bubble.
-3. Seamless auto-switch to Execute topology (`DynamicExecutionGraph` mounted unmodified
-   inside `.live-stage-topology-host`) with `放大 L2 详情` action and tab pill switcher.
+3. Seamless auto-switch to Execute Vertical Pulse Rail (`VerticalPulseRail` inside
+   `.live-stage-topology-host`, never mounting the horizontal 4-lane `DynamicExecutionGraph`
+   in the narrow <=400px overlay) with a single header `L2 详情` action, zero horizontal
+   overflow, and tab pill switcher.
 4. One-click collapse of left stage to spacious widescreen conversation mode and reopen.
 5. Zero console errors, zero page errors, zero HTTP >= 400 responses.
 """
@@ -645,14 +647,47 @@ def test_v042_deliberation_theater_and_dual_zone_stage_browser(
             page.wait_for_selector('[data-testid="live-stage-floating-capsule"]', timeout=10000)
             assert page.locator('[data-testid="zeus-live-stage"]').count() == 0
 
-            # Click floating trigger -> auto-switches to Topology mode with tabs & L2 CTAs
+            # Click floating trigger -> auto-switches to Vertical Pulse Rail mode with single L2 CTA
             page.click('[data-testid="live-stage-floating-trigger"]')
             page.wait_for_selector('[data-testid="live-stage-topology-view"]', timeout=10000)
-            page.wait_for_selector('[data-testid="dynamic-execution-graph"]', timeout=10000)
+            page.wait_for_selector('[data-testid="vertical-pulse-rail"]', timeout=10000)
+            assert (
+                page.locator(
+                    '[data-testid="zeus-live-stage"] [data-testid="dynamic-execution-graph"]'
+                ).count()
+                == 0
+            )
+            assert page.locator('[data-testid="vertical-pulse-stage-zeus"]').is_visible()
+            assert page.locator('[data-testid="vertical-pulse-stage-hermes"]').is_visible()
+            assert page.locator('[data-testid="vertical-pulse-stage-hephaestus"]').is_visible()
+            assert page.locator('[data-testid="vertical-pulse-stage-argus"]').is_visible()
+            assert page.locator('[data-testid="vertical-pulse-metrics"]').is_visible()
+            assert page.locator('[data-testid="vertical-pulse-actions"]').is_visible()
             assert page.locator('[data-testid="live-stage-tab-theater"]').is_visible()
             assert page.locator('[data-testid="live-stage-tab-topology"]').is_visible()
             assert page.locator('[data-testid="live-stage-open-l2-header"]').is_visible()
-            assert page.locator('[data-testid="live-stage-open-l2-topology"]').is_visible()
+            # Single-CTA invariant: expanded host exposes only 1 L2 detail jump button
+            assert page.locator('[data-testid="live-stage-open-l2-topology"]').count() == 0
+            assert page.locator('[data-testid="live-stage-topology-detail-cta"]').count() == 0
+            assert page.locator('[data-testid="live-stage-trigger-open-l2"]').count() == 0
+            # Zero horizontal overflow inside narrow floating carrier (DESIGN.md Invariant 2)
+            overflow = page.evaluate(
+                """() => {
+                    const panel = document.querySelector('[data-testid="zeus-live-stage"]');
+                    const rail = document.querySelector('[data-testid="vertical-pulse-rail"]');
+                    if (!panel || !rail) return { ok: false, reason: "missing" };
+                    const panelOk = panel.scrollWidth <= panel.clientWidth;
+                    const railOk = rail.scrollWidth <= rail.clientWidth;
+                    return {
+                        ok: panelOk && railOk,
+                        panelScroll: panel.scrollWidth,
+                        panelClient: panel.clientWidth,
+                        railScroll: rail.scrollWidth,
+                        railClient: rail.clientWidth,
+                    };
+                }"""
+            )
+            assert overflow["ok"], f"Horizontal overflow in narrow floating rail: {overflow}"
             if out_dir:
                 page.wait_for_timeout(220)
                 page.screenshot(

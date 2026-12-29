@@ -40,7 +40,6 @@ import {
   partitionVerificationArtifacts,
   resolveVerdictPresentation,
 } from "../lib/verificationTrustFlow";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 
 export interface VerificationEvidenceModalProps {
@@ -73,7 +72,7 @@ function renderInlineCodeNodes(text: string, keyPrefix: string) {
     tok.kind === "code" ? (
       <code
         key={`${keyPrefix}-c-${idx}`}
-        className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
+        className="mx-0.5 inline rounded bg-muted/70 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
       >
         {tok.value}
       </code>
@@ -98,7 +97,7 @@ function InlineEvidenceMarkdown({ text }: { text: string }) {
           return (
             <code
               key={idx}
-              className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
+              className="mx-0.5 inline rounded bg-muted/70 px-1 py-0.5 font-mono text-[0.88em] font-medium text-foreground [box-decoration-break:clone]"
             >
               {tok.value}
             </code>
@@ -305,19 +304,29 @@ export function VerificationEvidenceModal({
       <div
         key={finding.finding_id}
         className={cn(
-          "verification-finding-card flex flex-col gap-2 rounded-lg border p-3 text-xs",
-          isBlocking
-            ? "border-error/35 bg-error-surface/45"
-            : "border-warning/35 bg-warning-surface/45",
+          "verification-finding-card flex flex-col gap-2 border-b border-border/50 border-l-2 py-2.5 pl-3 text-xs last:border-b-0",
+          isBlocking ? "border-l-error/75" : "border-l-warning/75",
         )}
         data-finding-id={finding.finding_id}
         data-severity={finding.severity}
       >
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-            <UiBadge variant={isBlocking ? "error" : "warning"} size="sm">
-              {isBlocking ? t("红牌阻塞") : t("黄牌建议")}
-            </UiBadge>
+            <span
+              className={cn(
+                "inline-flex shrink-0 items-center gap-1 text-2xs font-medium",
+                isBlocking ? "text-error-foreground" : "text-warning-foreground",
+              )}
+            >
+              <span
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  isBlocking ? "bg-error" : "bg-warning",
+                )}
+                aria-hidden="true"
+              />
+              <span>{isBlocking ? t("红牌阻塞") : t("黄牌建议")}</span>
+            </span>
             <span className="font-medium text-foreground">
               <InlineEvidenceMarkdown text={finding.title} />
             </span>
@@ -325,7 +334,7 @@ export function VerificationEvidenceModal({
           {finding.evidence_url && (
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               size="xs"
               onClick={() => handleOpenEvidenceUrl(finding.evidence_url)}
             >
@@ -334,12 +343,12 @@ export function VerificationEvidenceModal({
           )}
         </div>
         {finding.description && (
-          <p className="m-0 leading-relaxed text-foreground/90">
+          <p className="m-0 leading-relaxed text-muted-foreground">
             <InlineEvidenceMarkdown text={finding.description} />
           </p>
         )}
         {(finding.repro_steps?.length ?? 0) > 0 && (
-          <div className="flex flex-col gap-1 rounded-md border border-border/60 bg-card/85 px-2.5 py-2">
+          <div className="flex flex-col gap-1 border-l border-border/70 pl-2.5">
             <span className="text-2xs font-medium text-muted-foreground">
               {t("复现步骤")}
             </span>
@@ -353,7 +362,7 @@ export function VerificationEvidenceModal({
           </div>
         )}
         {finding.remediation_hint && (
-          <div className="rounded-md border border-border/60 bg-card/75 px-2.5 py-1.5 text-xs text-muted-foreground">
+          <div className="border-t border-border/50 pt-1.5 text-xs text-muted-foreground">
             <span className="font-medium text-foreground">{t("修复建议：")}</span>
             <span>
               <InlineEvidenceMarkdown text={finding.remediation_hint} />
@@ -379,20 +388,35 @@ export function VerificationEvidenceModal({
         <header className="flex flex-col gap-3 border-b border-border bg-card px-5 py-4">
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <UiBadge variant={verdict.tone} size="default" className="gap-1">
+              <div className="flex flex-wrap items-center gap-2 text-2xs">
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1.5 font-medium",
+                    verdict.tone === "success"
+                      ? "text-success-foreground"
+                      : verdict.tone === "warning"
+                        ? "text-warning-foreground"
+                        : "text-error-foreground",
+                  )}
+                >
                   <VerdictIcon className="size-3.5 shrink-0" aria-hidden="true" />
                   <span>{verdict.badgeText}</span>
-                </UiBadge>
-                <UiBadge variant="outline" size="sm" className="font-mono">
+                </span>
+                <span className="text-border" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-mono text-muted-foreground">
                   {receipt.project_slug}
-                </UiBadge>
-                <UiBadge variant="secondary" size="sm" className="font-mono">
+                </span>
+                <span className="text-border" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-mono text-muted-foreground tabular-nums">
                   {t("第 {round}/{max} 轮", {
                     round: metrics.roundIndex,
                     max: metrics.maxRounds,
                   })}
-                </UiBadge>
+                </span>
               </div>
               <h2
                 id="verification-evidence-title"
@@ -416,31 +440,45 @@ export function VerificationEvidenceModal({
             </Button>
           </div>
 
-          {/* Quantitative strip + instant section filter pills */}
+          {/* Flat quantitative strip + section switcher */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-2xs tabular-nums">
-              <UiBadge variant="secondary" size="sm">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-2xs tabular-nums text-muted-foreground">
+              <span>
                 {t("验收项 {p}/{t}", {
                   p: metrics.acceptancePassed,
                   t: metrics.acceptanceTotal,
                 })}
-              </UiBadge>
-              <UiBadge variant="secondary" size="sm">
+              </span>
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
+              <span>
                 {t("保底项 {p}/{t}", {
                   p: metrics.holdoutPassed,
                   t: metrics.holdoutTotal,
                 })}
-              </UiBadge>
-              <UiBadge variant={metrics.blockingCount > 0 ? "error" : "muted"} size="sm">
+              </span>
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
+              <span className={cn(metrics.blockingCount > 0 && "font-medium text-error-foreground")}>
                 {t("红牌 {n}", { n: metrics.blockingCount })}
-              </UiBadge>
-              <UiBadge variant={metrics.advisoryCount > 0 ? "warning" : "muted"} size="sm">
+              </span>
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
+              <span className={cn(metrics.advisoryCount > 0 && "font-medium text-warning-foreground")}>
                 {t("黄牌 {n}", { n: metrics.advisoryCount })}
-              </UiBadge>
+              </span>
               {metrics.unverifiedCount > 0 && (
-                <UiBadge variant="error" size="sm">
-                  {t("未验证 {n}", { n: metrics.unverifiedCount })}
-                </UiBadge>
+                <>
+                  <span className="text-border" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-medium text-error-foreground">
+                    {t("未验证 {n}", { n: metrics.unverifiedCount })}
+                  </span>
+                </>
               )}
             </div>
 
@@ -484,18 +522,19 @@ export function VerificationEvidenceModal({
           {/* Unverified external dependencies banner (if any) */}
           {(receipt.unverified_dependencies?.length ?? 0) > 0 && (
             <section
-              className="flex flex-col gap-1.5 rounded-lg border border-error/35 bg-error-surface/50 px-3.5 py-2.5 text-xs"
+              className="flex flex-col gap-1.5 border-l-2 border-l-error/75 py-1 pl-3 text-xs"
               aria-label={t("缺失外部依赖")}
             >
               <div className="flex items-center gap-1.5 font-medium text-error-foreground">
                 <ShieldAlert className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>{t("缺失外部依赖，部分或全部验收未真跑，严禁按绿灯放行")}</span>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(receipt.unverified_dependencies ?? []).map((dep) => (
-                  <UiBadge key={dep} variant="error" size="sm" className="font-mono">
+              <div className="flex flex-wrap items-center gap-2 font-mono text-2xs text-error-foreground">
+                {(receipt.unverified_dependencies ?? []).map((dep, idx) => (
+                  <span key={dep}>
+                    {idx > 0 ? "· " : ""}
                     {dep}
-                  </UiBadge>
+                  </span>
                 ))}
               </div>
             </section>
@@ -538,7 +577,7 @@ export function VerificationEvidenceModal({
                   {itemGroups.map((group) => (
                     <div
                       key={group.source}
-                      className="verification-item-group flex flex-col gap-2 rounded-xl border border-border/80 bg-background/45 p-3"
+                      className="verification-item-group flex flex-col gap-2 border-t border-border/60 pt-3 first:border-t-0 first:pt-0"
                       data-item-source={group.source}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -546,9 +585,9 @@ export function VerificationEvidenceModal({
                           <span className="text-xs font-medium text-foreground">
                             {group.label}
                           </span>
-                          <UiBadge variant="outline" size="sm" className="font-mono">
+                          <span className="font-mono text-2xs text-muted-foreground">
                             {group.source}
-                          </UiBadge>
+                          </span>
                         </div>
                         <span className="font-mono text-2xs text-muted-foreground tabular-nums">
                           {t("通过 {p} · 失败 {f} · 未验 {u}", {
@@ -559,28 +598,45 @@ export function VerificationEvidenceModal({
                         </span>
                       </div>
 
-                      <div className="flex flex-col gap-1.5">
+                      <div className="flex flex-col divide-y divide-border/50 border-t border-border/50">
                         {group.items.map((item) => {
                           const badge = itemStatusBadge(item.status, t);
+                          const statusToneClass =
+                            badge.variant === "success"
+                              ? "text-success-foreground"
+                              : badge.variant === "error"
+                                ? "text-error-foreground"
+                                : badge.variant === "warning"
+                                  ? "text-warning-foreground"
+                                  : "text-muted-foreground";
+                          const dotClass =
+                            badge.variant === "success"
+                              ? "bg-success"
+                              : badge.variant === "error"
+                                ? "bg-error"
+                                : badge.variant === "warning"
+                                  ? "bg-warning"
+                                  : "bg-muted-foreground/50";
                           return (
                             <div
                               key={item.item_id}
-                              className="verification-item-row flex flex-col gap-1 rounded-lg border border-border/70 bg-card px-3 py-2 text-xs"
+                              className="verification-item-row flex flex-col gap-1 py-2 text-xs"
                               data-item-id={item.item_id}
                               data-item-status={item.status}
                             >
                               <div className="flex flex-wrap items-start justify-between gap-2">
-                                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                                  <UiBadge variant={badge.variant} size="sm">
-                                    {badge.label}
-                                  </UiBadge>
+                                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                                  <span className={cn("inline-flex shrink-0 items-center gap-1 text-2xs font-medium", statusToneClass)}>
+                                    <span className={cn("size-1.5 shrink-0 rounded-full", dotClass)} aria-hidden="true" />
+                                    <span>{badge.label}</span>
+                                  </span>
                                   <span className="font-medium text-foreground">
                                     <InlineEvidenceMarkdown text={item.title} />
                                   </span>
                                   {item.external_dep_name && (
-                                    <UiBadge variant="outline" size="sm" className="font-mono">
+                                    <span className="font-mono text-2xs text-muted-foreground">
                                       {item.external_dep_name}
-                                    </UiBadge>
+                                    </span>
                                   )}
                                 </div>
                                 {item.evidence_url && (
@@ -601,7 +657,7 @@ export function VerificationEvidenceModal({
                                 </p>
                               )}
                               {item.unverified_reason && (
-                                <p className="m-0 rounded-md border border-error/25 bg-error-surface/40 px-2 py-1 text-2xs leading-relaxed text-error-foreground">
+                                <p className="m-0 border-l-2 border-l-error/75 py-0.5 pl-2.5 text-2xs leading-relaxed text-error-foreground">
                                   <InlineEvidenceMarkdown
                                     text={t("未验证原因：{reason}", {
                                       reason: item.unverified_reason,
@@ -652,7 +708,7 @@ export function VerificationEvidenceModal({
                             loading="lazy"
                             className="h-full w-full object-cover"
                           />
-                          <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-full border border-border/80 bg-card/90 px-2 py-0.5 text-3xs font-medium text-foreground">
+                          <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-card/90 px-1.5 py-0.5 text-3xs font-medium text-foreground">
                             <ZoomIn className="size-3" aria-hidden="true" />
                             <span>{t("放大")}</span>
                           </span>

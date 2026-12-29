@@ -238,10 +238,10 @@
 }
 .delib-grok-decided-pill {
   display: inline-flex; align-items: center; gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  background: var(--surface-sunk);
-  border-left: 3px solid var(--ok);
-  border-radius: var(--radius);
+  padding: var(--space-1) 0 var(--space-1) var(--space-2);
+  background: transparent;
+  border-left: 2px solid var(--ok);
+  border-radius: 0;
   font-size: var(--text-sm);
   color: var(--text-ink);
 }
@@ -272,15 +272,16 @@
 .delib-grok-actor-pill,
 .delib-grok-target-pill {
   display: inline-flex; align-items: center; gap: var(--space-1);
-  padding: var(--space-1) var(--space-2);
-  border-radius: var(--radius);
+  padding: 0;
+  border-radius: 0;
   font-size: var(--text-sm);
   font-weight: var(--font-weight-medium);
   color: var(--text-ink);
-  border: 1px solid var(--rule);
-  background: var(--surface-sunk);
+  border: none;
+  background: transparent;
 }
-.delib-grok-actor-pill { border-color: var(--live); }
+.delib-grok-actor-pill { color: var(--text-ink); }
+.delib-grok-target-pill { color: var(--text-secondary); }
 .delib-grok-route-arrow {
   display: inline-flex; align-items: center; gap: var(--space-1);
   font-size: var(--text-xs);

@@ -20,7 +20,6 @@ import type { FourAgentSpecPreview } from "../api/zeusClient";
 import { useT } from "../i18n";
 import { cn } from "../lib/cn";
 import { InlineCodeText } from "./InlineCodeText";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 
 const DEFAULT_VISIBLE_ACCEPTANCE_ITEMS = 4;
@@ -79,27 +78,25 @@ export function FourAgentSpecPreviewCard({
 
   return (
     <div
-      className="four-agent-spec-preview flex min-w-0 flex-col gap-2.5 rounded-lg border border-border/85 bg-muted/25 p-3"
+      className="four-agent-spec-preview flex min-w-0 flex-col gap-2.5 border-t border-border/60 pt-2.5"
       data-run-id={preview.run_id}
       data-round-index={preview.round_index ?? 0}
       data-can-handoff={canHandoff ? "true" : "false"}
     >
       {/* 1. Header strip */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <UiBadge
-            variant="info"
-            size="sm"
-            className="four-agent-round-badge shrink-0 font-semibold tabular-nums"
-          >
-            <ClipboardCheck className="size-3 shrink-0" aria-hidden="true" />
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-2xs">
+          <span className="four-agent-round-badge inline-flex shrink-0 items-center gap-1 font-medium text-foreground tabular-nums">
+            <ClipboardCheck className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <span>{t("第 {round} 轮四角色验货单", { round: roundNumber })}</span>
-          </UiBadge>
-
+          </span>
+          <span className="text-border" aria-hidden="true">
+            ·
+          </span>
           {canToggleConflicts ? (
             <button
               type="button"
-              className="four-agent-conflicts-toggle inline-flex cursor-pointer items-center gap-1 rounded-full border border-border bg-card px-2 py-0.5 text-2xs font-medium text-muted-foreground transition-colors hover:border-input hover:text-foreground"
+              className="four-agent-conflicts-toggle inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-2xs font-medium text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
               aria-expanded={conflictsOpen}
               onClick={() => setConflictsOpen((prev) => !prev)}
             >
@@ -112,14 +109,10 @@ export function FourAgentSpecPreviewCard({
               )}
             </button>
           ) : (
-            <UiBadge
-              variant="secondary"
-              size="sm"
-              className="four-agent-conflicts-pill shrink-0 tabular-nums"
-            >
+            <span className="four-agent-conflicts-pill inline-flex shrink-0 items-center gap-1 text-2xs text-muted-foreground tabular-nums">
               <CheckCircle2 className="size-3 shrink-0 text-success" aria-hidden="true" />
               <span>{t("已内部消解 {count} 项争议", { count: resolvedCount })}</span>
-            </UiBadge>
+            </span>
           )}
         </div>
 
@@ -127,7 +120,7 @@ export function FourAgentSpecPreviewCard({
           type="button"
           variant="ghost"
           size="xs"
-          className="four-agent-open-debate shrink-0 text-primary hover:text-primary"
+          className="four-agent-open-debate shrink-0 text-muted-foreground hover:text-foreground"
           onClick={onOpenAriadneDebate}
         >
           <span>{t("查看四角色完整辩论")}</span>
@@ -137,7 +130,7 @@ export function FourAgentSpecPreviewCard({
 
       {conflictsOpen && resolvedSummaries.length > 0 && (
         <ul
-          className="four-agent-conflicts-list m-0 flex flex-col gap-1 rounded-md border border-border/75 bg-card/90 px-3 py-2 text-xs text-muted-foreground"
+          className="four-agent-conflicts-list m-0 flex flex-col gap-1 border-l border-border/70 pl-3 py-1 text-xs text-muted-foreground"
           aria-label={t("已内部消解的争议")}
         >
           {resolvedSummaries.map((item, idx) => (
@@ -154,7 +147,7 @@ export function FourAgentSpecPreviewCard({
       {/* 4. Workspace guard banner */}
       {!canHandoff && (
         <div
-          className="four-agent-handoff-guard flex items-start gap-2 rounded-lg border border-warning/35 bg-warning-surface px-3 py-2 text-xs text-warning-foreground"
+          className="four-agent-handoff-guard flex items-start gap-2 border-l-2 border-l-warning/75 py-1 pl-2.5 text-xs text-warning-foreground"
           role="alert"
           data-handoff-blocked="true"
         >
@@ -165,8 +158,8 @@ export function FourAgentSpecPreviewCard({
         </div>
       )}
 
-      {/* 2. Readable Acceptance Checklist */}
-      <div className="four-agent-checklist flex min-w-0 flex-col gap-2 rounded-lg border border-border/80 bg-card px-3 py-2.5">
+      {/* 2. Readable Acceptance Checklist (flat hairline section, zero nested outer box) */}
+      <div className="four-agent-checklist flex min-w-0 flex-col gap-2 border-t border-border/60 pt-2.5">
         {goalSummary && (
           <div className="flex flex-col gap-1">
             <div className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -203,21 +196,21 @@ export function FourAgentSpecPreviewCard({
               )}
             </div>
 
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col divide-y divide-border/50 border-t border-border/50">
               {visibleItems.map((item) => (
                 <div
                   key={item.id}
-                  className="four-agent-acceptance-item flex min-w-0 flex-col gap-1 rounded-md border border-border/70 bg-background/70 px-2.5 py-2"
+                  className="four-agent-acceptance-item flex min-w-0 flex-col gap-1 py-2"
                   data-acceptance-id={item.id}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-semibold text-foreground">
+                    <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-medium text-foreground">
                       <InlineCodeText text={item.title} />
                     </span>
                     {item.actor && item.actor.trim() && (
-                      <UiBadge variant="secondary" size="sm" className="shrink-0">
+                      <span className="shrink-0 text-2xs text-muted-foreground">
                         {item.actor.trim()}
-                      </UiBadge>
+                      </span>
                     )}
                   </div>
                   {(item.criteria ?? []).length > 0 && (
@@ -251,32 +244,28 @@ export function FourAgentSpecPreviewCard({
         {(outOfScope.length > 0 || observableSurfaces.length > 0) && (
           <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2">
             {outOfScope.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+              <div className="flex flex-wrap items-baseline gap-1.5 text-2xs text-muted-foreground">
+                <span className="text-3xs font-medium uppercase tracking-wider text-muted-foreground/80">
                   {t("不做范围")}
                 </span>
                 {outOfScope.map((entry, idx) => (
-                  <span
-                    key={idx}
-                    className="rounded-md border border-border/60 bg-muted/50 px-1.5 py-0.5 text-2xs text-muted-foreground"
-                  >
+                  <span key={idx} className="inline-flex items-baseline gap-1.5">
+                    {idx > 0 && <span aria-hidden="true">·</span>}
                     <InlineCodeText text={entry} />
                   </span>
                 ))}
               </div>
             )}
             {observableSurfaces.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+              <div className="flex flex-wrap items-baseline gap-1.5 text-2xs">
+                <span className="text-3xs font-medium uppercase tracking-wider text-muted-foreground/80">
                   {t("可观测入口")}
                 </span>
                 {observableSurfaces.map((surface, idx) => (
-                  <code
-                    key={idx}
-                    className="rounded-md border border-border/75 bg-secondary/75 px-1.5 py-0.5 font-mono text-2xs text-foreground/90"
-                  >
-                    {surface}
-                  </code>
+                  <span key={idx} className="inline-flex items-baseline gap-1.5 font-mono text-foreground/85">
+                    {idx > 0 && <span className="text-border" aria-hidden="true">·</span>}
+                    <code>{surface}</code>
+                  </span>
                 ))}
               </div>
             )}
@@ -288,7 +277,7 @@ export function FourAgentSpecPreviewCard({
       {decisionForks.length === 0 &&
         ((preview.round_index ?? 0) > 0 || (preview.spec_version ?? 1) > 1) && (
           <div
-            className="four-agent-zero-forks-banner flex items-center gap-2 rounded-lg border border-success/35 bg-success/[0.06] px-2.5 py-2 text-xs text-foreground"
+            className="four-agent-zero-forks-banner flex items-center gap-2 border-l-2 border-l-success/75 py-1 pl-2.5 text-xs text-foreground"
             data-spec-version={preview.spec_version ?? 1}
           >
             <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
@@ -301,13 +290,13 @@ export function FourAgentSpecPreviewCard({
         )}
 
       {decisionForks.length > 0 && (
-        <div className="four-agent-forks flex min-w-0 flex-col gap-2">
-          <div className="flex items-center gap-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+        <div className="four-agent-forks flex min-w-0 flex-col gap-2 border-t border-border/60 pt-2.5">
+          <div className="flex items-center gap-1.5 text-3xs font-medium uppercase tracking-wider text-muted-foreground">
             <GitFork className="size-3 shrink-0" aria-hidden="true" />
             <span>{t("需你拍板的分歧点")} ({decisionForks.length})</span>
           </div>
 
-          {decisionForks.map((fork) => {
+          {decisionForks.map((fork, forkIdx) => {
             const selectedForkOptionId =
               forkRulings[fork.decision_id] ?? fork.chosen_option_id ?? null;
             const customSelected = isCustomForkValue(selectedForkOptionId);
@@ -318,10 +307,9 @@ export function FourAgentSpecPreviewCard({
               <div
                 key={fork.decision_id}
                 className={cn(
-                  "four-agent-fork-card flex min-w-0 flex-col gap-2 rounded-lg border p-2.5 transition-colors",
-                  isMissingHighlight
-                    ? "border-error bg-error-surface/35 ring-1 ring-error/50"
-                    : "border-border/85 bg-card",
+                  "four-agent-fork-card flex min-w-0 flex-col gap-2 py-2 transition-colors",
+                  forkIdx > 0 && "border-t border-border/50",
+                  isMissingHighlight && "border-l-2 border-l-error/80 pl-2.5",
                 )}
                 data-decision-id={fork.decision_id}
                 data-blocking={fork.blocking ? "true" : "false"}
@@ -331,18 +319,19 @@ export function FourAgentSpecPreviewCard({
                   <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-semibold text-foreground">
                     <InlineCodeText text={fork.topic} />
                   </span>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-2 text-2xs">
                     {fork.blocking && (
-                      <UiBadge variant="warning" size="sm">
-                        {t("阻断项")}
-                      </UiBadge>
+                      <span className="inline-flex items-center gap-1 font-medium text-warning-foreground">
+                        <span className="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+                        <span>{t("阻断项")}</span>
+                      </span>
                     )}
                     {selectedForkOptionId && (
-                      <UiBadge variant="success" size="sm" className="font-mono">
+                      <span className="font-mono text-success-foreground tabular-nums">
                         {customSelected
                           ? t("已选 自定义")
                           : `${t("已选")} ${selectedForkOptionId}`}
-                      </UiBadge>
+                      </span>
                     )}
                   </div>
                 </div>
@@ -404,20 +393,18 @@ export function FourAgentSpecPreviewCard({
                               </span>
                               <span
                                 className={cn(
-                                  "rounded px-1 py-0.5 font-mono text-3xs font-semibold leading-none",
-                                  isSelected
-                                    ? "bg-primary text-primary-foreground"
-                                    : "border border-border bg-secondary text-foreground",
+                                  "font-mono text-2xs font-medium leading-none tabular-nums",
+                                  isSelected ? "text-foreground" : "text-muted-foreground",
                                 )}
                               >
                                 {opt.option_id}
                               </span>
                             </span>
                             {opt.is_recommended && (
-                              <UiBadge variant="info" size="sm" className="shrink-0">
+                              <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-medium text-primary">
                                 <Sparkles className="size-2.5 shrink-0" aria-hidden="true" />
                                 <span>{t("建议")}</span>
-                              </UiBadge>
+                              </span>
                             )}
                           </div>
                           <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-semibold leading-snug text-foreground">

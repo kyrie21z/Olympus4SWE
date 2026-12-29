@@ -118,7 +118,7 @@ export function EscalationLiveProgressStrip({
   return (
     <div
       className={cn(
-        "esc-live-progress-strip flex flex-wrap items-center justify-between gap-2 rounded-lg border border-success/30 bg-success/[0.06] px-3 py-2 text-xs text-foreground",
+        "esc-live-progress-strip flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/75 bg-card px-3 py-2 text-xs text-foreground",
         className,
       )}
       role="status"
@@ -133,14 +133,17 @@ export function EscalationLiveProgressStrip({
           {headline}
         </span>
       </div>
-      <div className="flex shrink-0 items-center gap-2 font-mono text-3xs text-muted-foreground tabular-nums">
+      <div className="flex shrink-0 items-center gap-1.5 font-mono text-3xs text-muted-foreground tabular-nums">
         {progress && phaseLabel && (
-          <span className="esc-live-progress-phase rounded-full border border-border/80 bg-card/80 px-2 py-0.5 text-foreground/85">
-            {t("第 {round} 轮 · {phase}", {
-              round: (progress.round_index ?? 0) + 1,
-              phase: phaseLabel,
-            })}
-          </span>
+          <>
+            <span className="esc-live-progress-phase text-muted-foreground">
+              {t("第 {round} 轮 · {phase}", {
+                round: (progress.round_index ?? 0) + 1,
+                phase: phaseLabel,
+              })}
+            </span>
+            <span aria-hidden="true">·</span>
+          </>
         )}
         <span className="esc-live-progress-elapsed">
           {formatElapsedSeconds(elapsedSec)}

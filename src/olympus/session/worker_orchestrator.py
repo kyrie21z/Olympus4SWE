@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from olympus.core.contracts import (
+    DEFAULT_WORKER_TIMEOUT_S,
     BudgetLedger,
     BudgetPolicy,
     HermesPlanPayload,
@@ -245,7 +246,7 @@ class WorkerOrchestratorConfig:
     max_concurrent_workers: int = 3
     max_orchestration_depth: int = 1
     current_depth: int | None = None
-    default_timeout_s: int = 600
+    default_timeout_s: int = DEFAULT_WORKER_TIMEOUT_S
     max_wait_s: float = 120.0
     budget_policy: BudgetPolicy = field(
         default_factory=lambda: BudgetPolicy(
@@ -708,7 +709,8 @@ class WorkerOrchestrator:
         ]
         if spec.read_only:
             lines.append(
-                "READ-ONLY MODE: inspect and report findings only; do NOT modify any files."
+                "READ-ONLY MODE: inspect and report findings only using read/grep/find/ls; "
+                "no bash/shell tool is available and do NOT modify any files."
             )
         elif normalized_scope:
             lines.append(
@@ -832,7 +834,11 @@ class WorkerOrchestrator:
         )
         target_run_id = run_id or self._ensure_backing_run(thread_id)
         worker_id = new_id("wrk")
-        timeout_s = spec.timeout_s or self.config.default_timeout_s
+        timeout_s = (
+            spec.timeout_s
+            if spec.timeout_s is not None
+            else max(5, min(int(self.config.default_timeout_s), 3600))
+        )
 
         # 3. Atomic concurrency, write-scope mutual exclusion, driver resolution & budget lock
         # Lock hierarchy invariant: ALWAYS acquire _promotion_lock before _lock.

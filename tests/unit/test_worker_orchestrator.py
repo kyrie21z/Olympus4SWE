@@ -963,3 +963,77 @@ def test_verifier_routes_to_reviewer_slot_without_forcing_read_only(
         assert ro_driver.name == "pi"
     finally:
         orch.shutdown()
+
+
+def test_worker_default_timeout_uses_high_watermark_and_honors_explicit_spec_override(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.contracts import DEFAULT_WORKER_TIMEOUT_S
+
+    captured: list[DriverTurnRequest] = []
+
+    def _capture(req: DriverTurnRequest, _cancelled: threading.Event) -> TurnOutcome:
+        captured.append(req)
+        return TurnOutcome(
+            completed=True,
+            stop_reason="final_response",
+            final_content="ok",
+            steps_taken=1,
+            driver_name="fake_ext",
+        )
+
+    assert WorkerOrchestratorConfig().default_timeout_s == DEFAULT_WORKER_TIMEOUT_S
+    assert DEFAULT_WORKER_TIMEOUT_S >= 1800
+
+    # 1. Omitted WorkerSpec.timeout_s defers to default_timeout_s (1800s default).
+    spec_default = WorkerSpec(
+        title="Inspect files",
+        prompt="Read README",
+        worker_role="explorer",
+        workspace_isolation="shared",
+        read_only=True,
+    )
+    assert spec_default.timeout_s is None
+
+    driver = _FakeDriver(_capture)
+    _repo, _store, orch = _make_orchestrator(tmp_path / "default_cfg", driver)
+    try:
+        w_default = orch.spawn_worker(spec_default, thread_id="thr-timeout")
+        assert w_default.timeout_s == DEFAULT_WORKER_TIMEOUT_S
+
+        # Explicit Python API timeout_s is still honored.
+        w_explicit = orch.spawn_worker(
+            WorkerSpec(
+                title="Explicit short timeout",
+                prompt="Fast probe",
+                worker_role="ops",
+                workspace_isolation="shared",
+                read_only=False,
+                timeout_s=60,
+            ),
+            thread_id="thr-timeout",
+        )
+        assert w_explicit.timeout_s == 60
+        orch.check_workers(thread_id="thr-timeout", wait=True, wait_for="all", wait_timeout_s=5.0)
+    finally:
+        orch.shutdown()
+
+    assert captured
+    ro_prompt = captured[0].system_prompt.lower()
+    assert "read/grep/find/ls" in ro_prompt
+    assert "no bash/shell" in ro_prompt
+
+    # 2. Custom WorkerOrchestratorConfig.default_timeout_s is no longer masked by WorkerSpec.
+    _repo2, _store2, orch_custom = _make_orchestrator(
+        tmp_path / "custom_cfg",
+        _FakeDriver(_capture),
+        config=WorkerOrchestratorConfig(default_timeout_s=900),
+    )
+    try:
+        w_custom = orch_custom.spawn_worker(spec_default, thread_id="thr-custom")
+        assert w_custom.timeout_s == 900
+        orch_custom.check_workers(
+            thread_id="thr-custom", wait=True, wait_for="all", wait_timeout_s=5.0
+        )
+    finally:
+        orch_custom.shutdown()

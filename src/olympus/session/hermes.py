@@ -225,10 +225,11 @@ physical primitives) as the PRIMARY default execution path, paired with first-cl
      to static workflows, and NEVER claim an action succeeded (commit SHA, PID, running server,
      dispatched workflow) without calling an execution tool and reporting its real output.
    - **Read-Only Workers Have NO Bash/Shell Tool**: `read_only=True` (and `worker_role="explorer"`)
-     has filesystem read/grep tools ONLY and NO bash/shell execution tool. Therefore, ANY
-     command-based probe (checking `node`/`python`/`uv`/`pnpm` versions, `git status`, running
-     tests, checking ports) MUST use `worker_role="ops"`, `workspace_isolation="shared"`,
-     `read_only=False` (NEVER `worker_role="explorer"` or `read_only=True`).
+     exposes read-only file inspection tools (`read`/`grep`/`find`/`ls`) ONLY and NO bash/shell
+     execution tool. Therefore, ANY command-based probe (`git status`, `node -v`, `python`/`uv`/
+     `pnpm` versions, `pytest`, `npm run check`, checking ports) MUST use `worker_role="ops"`,
+     `workspace_isolation="shared"`, `read_only=False` (optionally with `write_scope=[]` and
+     read-only prompt constraints; NEVER `worker_role="explorer"` or `read_only=True`).
 4. **Independent Verification & 2-Round Stop-Loss** (`prepare_acceptance_spec`,
    `run_local_fast_checks`, `run_independent_verification`):
    - Before coding high-risk clear/localized tasks (money/concurrency, auth/permissions, DB
@@ -1241,6 +1242,9 @@ def _extract_receipt_evidence(snap: Mapping[str, Any], events: Sequence[Any]) ->
     }
 
 
+_SPAWN_WORKER_IGNORED_LLM_KEYS: frozenset[str] = frozenset({"timeout_s", "max_steps"})
+
+
 class HermesToolkit:
     """Read-only workspace tools composed with Hermes's 4 deterministic control tools."""
 
@@ -1557,8 +1561,13 @@ class HermesToolkit:
                     "or shared workspace for local ops, narrow skill-guided chores, or parallel "
                     "execution after scope/TaskPlan alignment. Do NOT spawn a builder directly "
                     "for 0-to-1 greenfield or unsettled multi-module requirements—dispatch a "
-                    "blueprint/SDLC workflow first. Enforces deterministic concurrency, recursion, "
-                    "write-scope mutual exclusion, and monotonic budget guardrails."
+                    "blueprint/SDLC workflow first. Note: read_only=true exposes read-only file "
+                    "inspection tools (read/grep/find/ls) ONLY with NO bash/shell; for any "
+                    "command-based probe (git status, node -v, pytest, npm run check), set "
+                    "read_only=false (e.g. worker_role='ops', workspace_isolation='shared', "
+                    "optionally write_scope=[] with read-only instructions). Enforces "
+                    "deterministic concurrency, recursion, write-scope mutual exclusion, "
+                    "orchestrator-managed timeouts, and monotonic budget guardrails."
                 ),
                 parameters={
                     "type": "object",
@@ -1579,12 +1588,14 @@ class HermesToolkit:
                             "enum": ["builder", "explorer", "verifier", "ops"],
                             "description": (
                                 "Worker role (default 'builder'). 'explorer' (and any worker "
-                                "with read_only=true) has filesystem read/grep tools ONLY and "
-                                "NO bash/shell execution tool. For ANY command-based probe "
-                                "(checking node/python/uv/pnpm versions, git status, running "
-                                "tests, checking ports), git commits, dev server start/probe, "
-                                "or local diagnostics, MUST use worker_role='ops' with "
-                                "workspace_isolation='shared' and read_only=false."
+                                "with read_only=true) exposes read-only file tools "
+                                "(read/grep/find/ls) ONLY and NO bash/shell execution tool. "
+                                "For ANY command-based probe (git status, node -v, "
+                                "python/uv/pnpm versions, pytest, npm run check, checking "
+                                "ports), git commits, dev server start/probe, or local "
+                                "diagnostics, MUST use worker_role='ops' with "
+                                "workspace_isolation='shared' and read_only=false "
+                                "(optionally write_scope=[] with read-only instructions)."
                             ),
                         },
                         "workspace_isolation": {
@@ -1595,11 +1606,15 @@ class HermesToolkit:
                         "read_only": {
                             "type": "boolean",
                             "description": (
-                                "When true, worker has filesystem read/grep tools ONLY and NO "
-                                "bash/shell execution tool (cannot execute commands). Any "
-                                "command-based probe (node/python/uv/pnpm versions, git status, "
-                                "running tests, checking ports) MUST use worker_role='ops', "
-                                "workspace_isolation='shared', read_only=false."
+                                "When true, worker exposes read-only file inspection tools "
+                                "(read/grep/find/ls) ONLY and NO bash/shell execution tool "
+                                "(cannot run shell commands). If the task needs read-only "
+                                "command probes (git status, node -v, pytest, npm run check, "
+                                "checking ports), you MUST set read_only=false (e.g. "
+                                "worker_role='ops', workspace_isolation='shared', "
+                                "read_only=false, optionally with write_scope=[] and "
+                                "read-only prompt constraints) so the worker does not spin "
+                                "without a shell."
                             ),
                         },
                         "write_scope": {
@@ -1639,17 +1654,6 @@ class HermesToolkit:
                                 "Optional project skill paths or names from the L0 skills index "
                                 "to inject into the worker's system prompt."
                             ),
-                        },
-                        "timeout_s": {
-                            "type": "integer",
-                            "minimum": 5,
-                            "maximum": 3600,
-                            "description": "Wall-clock timeout in seconds (default 600).",
-                        },
-                        "max_steps": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "description": "Optional step cap for the external worker.",
                         },
                         "base_ref": {
                             "type": "string",
@@ -2818,7 +2822,16 @@ class HermesToolkit:
         return json.dumps(receipt, ensure_ascii=False, indent=2)
 
     def _exec_spawn_worker(self, arguments: Mapping[str, Any]) -> str:
-        arg_err = self._validate_control_arguments("spawn_worker", arguments)
+        sanitized_args: Mapping[str, Any] = (
+            {
+                k: v
+                for k, v in arguments.items()
+                if k not in _SPAWN_WORKER_IGNORED_LLM_KEYS
+            }
+            if isinstance(arguments, Mapping)
+            else arguments
+        )
+        arg_err = self._validate_control_arguments("spawn_worker", sanitized_args)
         if arg_err is not None:
             err = f"Error: {arg_err}"
             self._record_trace("spawn_worker", arguments, ok=False, summary=err)
@@ -2831,7 +2844,7 @@ class HermesToolkit:
         if self._freshness_check is not None:
             self._freshness_check()
 
-        raw_spec = dict(arguments)
+        raw_spec = dict(sanitized_args)
         is_read_only = bool(raw_spec.get("read_only", False))
         if self.default_workspace_mode == "spec_only" and not is_read_only:
             err = (

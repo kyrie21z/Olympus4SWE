@@ -686,6 +686,14 @@ def test_driver_prefixed_provider_not_short_circuited_by_provider_builder(
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
+    fake_agy = tmp_path / "fake-agy"
+    fake_agy.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+    fake_cb = tmp_path / "fake-codebuddy"
+    fake_cb.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_cb.chmod(0o755)
+    monkeypatch.setenv("OLYMPUS_ANTIGRAVITY_BIN", str(fake_agy))
+    monkeypatch.setenv("OLYMPUS_CODEBUDDY_BIN", str(fake_cb))
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_available", lambda: True)
     monkeypatch.setattr(
         "olympus.harness.antigravity.antigravity_capabilities",
@@ -807,6 +815,10 @@ def test_resolve_control_plane_provider_auto_falls_back_to_available_driver(
     def _no_api_key(**_kwargs: Any) -> Any:
         raise ProviderError("No API key configured")
 
+    fake_cb = tmp_path / "fake-codebuddy"
+    fake_cb.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_cb.chmod(0o755)
+    monkeypatch.setenv("OLYMPUS_CODEBUDDY_BIN", str(fake_cb))
     monkeypatch.setattr("olympus.harness.pi.pi_available", lambda: False)
     monkeypatch.setattr("olympus.harness.opencode.opencode_available", lambda: False)
     monkeypatch.setattr("olympus.harness.antigravity.antigravity_acp_available", lambda: False)

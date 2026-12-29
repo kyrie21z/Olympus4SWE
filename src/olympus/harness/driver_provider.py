@@ -151,7 +151,7 @@ def _auto_detect_control_plane_driver(
                 target=DriverTarget(driver=driver_name),
                 workspace_root=workspace_root,
             )
-        except ExternalDriverUnavailableError:
+        except (ExternalDriverUnavailableError, RuntimeError):
             continue
     return None
 

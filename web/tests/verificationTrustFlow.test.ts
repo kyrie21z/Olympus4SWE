@@ -1903,3 +1903,262 @@ test("planChapterReceiptOwnership honors matchedRunIdsByDelegation and ignores p
   assert.equal(plan.assignedReceiptIds.has("rcpt-pre-mention"), false);
   assert.equal(plan.assignedReceiptIds.has("rcpt-f6-r1"), false);
 });
+
+test("planChapterReceiptOwnership and matchLatestReceiptForRunIds guard heuristic shared orch-* runs against stale and foreign receipts", () => {
+  const staleSharedOrchReceipt = {
+    ...makeReceipt({
+      receipt_id: "rcpt-shared-old",
+      run_id: "orch-shared",
+      project_slug: "blacknote-v2",
+      created_at: "2026-12-29T08:30:00Z",
+    }),
+    zeus_session_id: "",
+    session_id: "sess-prev",
+  } as VerificationReceiptView;
+
+  const foreignLaterSharedOrchReceipt = {
+    ...makeReceipt({
+      receipt_id: "rcpt-shared-foreign-later",
+      run_id: "orch-shared",
+      project_slug: "blacknote-v2",
+      created_at: "2026-12-29T10:15:00Z",
+    }),
+    zeus_session_id: "",
+    session_id: "sess-other",
+  } as VerificationReceiptView;
+
+  const freshCurrentSharedOrchReceipt = makeReceipt({
+    receipt_id: "rcpt-shared-fresh",
+    run_id: "orch-shared",
+    project_slug: "blacknote-v2",
+    created_at: "2026-12-29T10:20:00Z",
+  });
+
+  const newChapter = {
+    thread: { thread_id: "th-f6-session", created_at: "2026-12-29T10:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T10:00:05Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T10:01:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-f6",
+        zeus_thread_id: "th-f6-session",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Implement F6 notifications",
+        status: "running" as const,
+        dispatched_run_ids: ["run-f6-align"],
+        created_at: "2026-12-29T10:00:10Z",
+        updated_at: "2026-12-29T10:00:50Z",
+      },
+    ],
+    escalations: [],
+  };
+
+  // Cross-session stale or foreign receipts on shared orch-* must never bind to running del-f6.
+  const planBlocked = planChapterReceiptOwnership(
+    [newChapter],
+    { "blacknote-v2": [foreignLaterSharedOrchReceipt, staleSharedOrchReceipt] },
+    2,
+    {
+      currentSessionId: "th-f6-session",
+      matchedRunIdsByDelegation: { "del-f6": ["orch-shared"] },
+    },
+  );
+  assert.equal(planBlocked.receiptByDelegationId.size, 0);
+  assert.equal(planBlocked.deliveryReceiptsByChapterIdx.size, 0);
+  assert.equal(planBlocked.unattachedReceiptsByChapterIdx.size, 0);
+
+  // Direct matchLatestReceiptForRunIds enforces the same guard for delLatestReceipt / escLatestReceipt.
+  assert.equal(
+    matchLatestReceiptForRunIds(
+      [foreignLaterSharedOrchReceipt, staleSharedOrchReceipt],
+      ["run-f6-align"],
+      "del-f6",
+      {
+        heuristicRunIds: ["orch-shared"],
+        minReceiptCreatedAt: "2026-12-29T10:00:10Z",
+        allowedSessionIds: new Set(["th-f6-session"]),
+      },
+    ),
+    null,
+  );
+  assert.equal(
+    matchLatestReceiptForRunIds(
+      [freshCurrentSharedOrchReceipt, staleSharedOrchReceipt],
+      ["run-f6-align"],
+      "del-f6",
+      {
+        heuristicRunIds: ["orch-shared"],
+        minReceiptCreatedAt: "2026-12-29T10:00:10Z",
+        allowedSessionIds: new Set(["th-f6-session"]),
+      },
+    )?.receipt_id,
+    "rcpt-shared-fresh",
+  );
+
+  // In a two-chapter same-session view, del-task-b's heuristic shared orch-* must not steal chapter 0's older receipt.
+  const ch0Receipt = makeReceipt({
+    receipt_id: "rcpt-ch0-shared",
+    run_id: "orch-shared",
+    project_slug: "blacknote-v2",
+    created_at: "2026-12-29T09:20:00Z",
+  });
+  const ch0 = {
+    thread: { thread_id: "th-ch0", created_at: "2026-12-29T09:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T09:00:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-ch0",
+        zeus_thread_id: "th-ch0",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Old task",
+        status: "completed" as const,
+        dispatched_run_ids: ["run-align-0"],
+        created_at: "2026-12-29T09:00:10Z",
+        updated_at: "2026-12-29T09:20:30Z",
+      },
+    ],
+    escalations: [],
+  };
+  const planTwoChapters = planChapterReceiptOwnership(
+    [ch0, newChapter],
+    { "blacknote-v2": [ch0Receipt] },
+    2,
+    {
+      currentSessionId: "th-f6-session",
+      matchedRunIdsByDelegation: { "del-f6": ["orch-shared"] },
+    },
+  );
+  assert.equal(planTwoChapters.receiptByDelegationId.has("del-f6"), false);
+  assert.equal(planTwoChapters.deliveryReceiptsByChapterIdx.has(1), false);
+  assert.equal(planTwoChapters.unattachedReceiptsByChapterIdx.has(1), false);
+  assert.deepEqual(
+    (planTwoChapters.unattachedReceiptsByChapterIdx.get(0) ?? []).map((r) => r.receipt_id),
+    ["rcpt-ch0-shared"],
+  );
+});
+
+test("planChapterReceiptOwnership keeps late-arriving receipt of older overlapping task inline instead of promoting below newer task or user turn", () => {
+  const lateReceiptA = makeReceipt({
+    receipt_id: "rcpt-overlap-a",
+    run_id: "run-overlap-a",
+    delegation_id: "del-overlap-a",
+    project_slug: "blacknote-v2",
+    created_at: "2026-12-29T09:20:00Z",
+  });
+
+  // Case 1: del-overlap-b starts at 09:05:10 while del-overlap-a is still running; rcpt-overlap-a lands at 09:20:00.
+  const overlappingDelegationsChapter = {
+    thread: { thread_id: "th-overlap", created_at: "2026-12-29T09:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T09:00:00Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T09:00:15Z", project_slug: "blacknote-v2" },
+      { role: "user", created_at: "2026-12-29T09:05:00Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T09:05:15Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [
+      {
+        delegation_id: "del-overlap-a",
+        zeus_thread_id: "th-overlap",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Task A",
+        status: "completed" as const,
+        dispatched_run_ids: ["run-overlap-a"],
+        created_at: "2026-12-29T09:00:10Z",
+        updated_at: "2026-12-29T09:20:00Z",
+      },
+      {
+        delegation_id: "del-overlap-b",
+        zeus_thread_id: "th-overlap",
+        project_slug: "blacknote-v2",
+        kind: "project_hermes" as const,
+        objective: "Task B",
+        status: "running" as const,
+        dispatched_run_ids: ["run-overlap-b"],
+        created_at: "2026-12-29T09:05:10Z",
+        updated_at: "2026-12-29T09:05:15Z",
+      },
+    ],
+    escalations: [],
+  };
+
+  const planOverlapDel = planChapterReceiptOwnership(
+    [overlappingDelegationsChapter],
+    { "blacknote-v2": [lateReceiptA] },
+    2,
+    { currentSessionId: "th-overlap" },
+  );
+  assert.equal(planOverlapDel.receiptByDelegationId.get("del-overlap-a")?.receipt_id, "rcpt-overlap-a");
+  assert.equal(planOverlapDel.deliveryReceiptsByChapterIdx.size, 0);
+
+  // Case 2: No second delegation yet, but user started a new turn at 09:18 before lateReceiptA landed at 09:20 with no post-09:20 delivery reply.
+  const overlappingUserTurnChapter = {
+    thread: { thread_id: "th-overlap-user", created_at: "2026-12-29T09:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T09:00:00Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T09:00:15Z", project_slug: "blacknote-v2" },
+      { role: "user", created_at: "2026-12-29T09:18:00Z", project_slug: "blacknote-v2" },
+      { role: "assistant", created_at: "2026-12-29T09:18:10Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [overlappingDelegationsChapter.delegations[0]],
+    escalations: [],
+  };
+  const planOverlapUser = planChapterReceiptOwnership(
+    [overlappingUserTurnChapter],
+    { "blacknote-v2": [lateReceiptA] },
+    2,
+    { currentSessionId: "th-overlap-user" },
+  );
+  assert.equal(planOverlapUser.receiptByDelegationId.get("del-overlap-a")?.receipt_id, "rcpt-overlap-a");
+  assert.equal(planOverlapUser.deliveryReceiptsByChapterIdx.size, 0);
+});
+
+test("planChapterReceiptOwnership does not let a foreign receipt starve a current-session receipt sharing delivery_group_key", () => {
+  const foreignSameGroup = {
+    ...makeReceipt({
+      receipt_id: "rcpt-group-foreign",
+      run_id: "orch-shared-group",
+      delivery_group_key: "orch-shared-group",
+      project_slug: "blacknote-v2",
+      created_at: "2026-12-29T10:12:00Z",
+    }),
+    zeus_session_id: "sess-foreign",
+  } as VerificationReceiptView;
+
+  const localSameGroup = {
+    ...makeReceipt({
+      receipt_id: "rcpt-group-local",
+      run_id: "orch-shared-group",
+      delivery_group_key: "orch-shared-group",
+      project_slug: "blacknote-v2",
+      created_at: "2026-12-29T10:10:00Z",
+    }),
+    zeus_session_id: "sess-local",
+  } as VerificationReceiptView;
+
+  const chapter = {
+    thread: { thread_id: "sess-local", created_at: "2026-12-29T10:00:00Z" },
+    messages: [
+      { role: "user", created_at: "2026-12-29T10:00:00Z", project_slug: "blacknote-v2" },
+    ],
+    delegations: [],
+    escalations: [],
+  };
+
+  const plan = planChapterReceiptOwnership(
+    [chapter],
+    { "blacknote-v2": [foreignSameGroup, localSameGroup] },
+    2,
+    { currentSessionId: "sess-local" },
+  );
+  assert.deepEqual(
+    (plan.unattachedReceiptsByChapterIdx.get(0) ?? []).map((r) => r.receipt_id),
+    ["rcpt-group-local"],
+  );
+});

@@ -4245,6 +4245,14 @@ export function ZeusShell({
                 )}
 
                 {(() => {
+                  const chapterSessionIds = new Set<string>(
+                    [
+                      targetThreadId,
+                      ...renderedChapters.map((entry) => entry.chapter.thread.thread_id),
+                    ]
+                      .map((id) => (id ?? "").trim())
+                      .filter(Boolean),
+                  );
                   const receiptOwnership = planChapterReceiptOwnership(
                     renderedChapters.map((entry) => entry.chapter),
                     trustFlow.receiptsByProject,
@@ -4660,8 +4668,13 @@ export function ZeusShell({
                             : [];
                           const delLatestReceipt = matchLatestReceiptForRunIds(
                             delProjectReceipts,
-                            delResolvedRunIds,
+                            del.dispatched_run_ids ?? [],
                             del.delegation_id,
+                            {
+                              heuristicRunIds: trustFlow.matchedRunIdsByDelegation[del.delegation_id],
+                              minReceiptCreatedAt: del.created_at,
+                              allowedSessionIds: chapterSessionIds,
+                            },
                           );
                           const matchedReceipt =
                             receiptOwnership.receiptByDelegationId.get(del.delegation_id) ??
@@ -5021,14 +5034,22 @@ export function ZeusShell({
                         const escProjectReceipts = escProjectSlug
                           ? trustFlow.receiptsByProject[escProjectSlug] ?? []
                           : [];
-                        const escRunIds = [
-                          ...linkedResolvedRunIds,
+                        const escExplicitRunIds = [
+                          ...(linkedDelegation?.dispatched_run_ids ?? []),
                           ...(item.data.run_id ? [item.data.run_id] : []),
                         ];
                         const escLatestReceipt = matchLatestReceiptForRunIds(
                           escProjectReceipts,
-                          escRunIds,
+                          escExplicitRunIds,
                           linkedDelegation?.delegation_id ?? item.data.delegation_id,
+                          {
+                            heuristicRunIds: linkedDelegation
+                              ? trustFlow.matchedRunIdsByDelegation[linkedDelegation.delegation_id]
+                              : undefined,
+                            minReceiptCreatedAt:
+                              linkedDelegation?.created_at ?? item.data.created_at,
+                            allowedSessionIds: chapterSessionIds,
+                          },
                         );
                         const escOwnedReceipt =
                           receiptOwnership.receiptByEscalationId.get(

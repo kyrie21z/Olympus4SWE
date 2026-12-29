@@ -1,5 +1,6 @@
 import type { components } from "./schema";
 import { ApiError } from "./client";
+import { activeLocale } from "../i18n/locale";
 import { tr } from "../i18n/translate";
 
 type Schemas = components["schemas"];
@@ -281,7 +282,12 @@ export async function sendZeusMessage(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: "", record_only: false, ...body }),
+      body: JSON.stringify({
+        message: "",
+        record_only: false,
+        locale: activeLocale(),
+        ...body,
+      }),
     },
   );
   return parseResponse<ZeusTurnAcceptedResponse>(res, tr("发送消息给 Zeus 失败"));
@@ -303,7 +309,12 @@ export async function steerZeusThread(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: "", record_only: false, ...body }),
+      body: JSON.stringify({
+        message: "",
+        record_only: false,
+        locale: activeLocale(),
+        ...body,
+      }),
     },
   );
   return parseResponse<ZeusSteerResponse>(res, tr("中途插话或排队失败"));
@@ -384,7 +395,7 @@ export async function resolveEscalation(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ locale: activeLocale(), ...body }),
     },
   );
   return parseResponse<EscalationResolveResponse>(res, tr("提交裁决失败"));

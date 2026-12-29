@@ -96,6 +96,7 @@ from olympus.core.global_store import (
     resolve_olympus_home,
 )
 from olympus.core.host_exec_policy import redact_secrets as redact_host_secrets
+from olympus.core.locale import build_assistant_locale_hint, normalize_locale
 from olympus.core.provisioning_rules import ProvisioningValidationError
 from olympus.core.store import NotFoundError, RunStore
 from olympus.core.verification_contracts import AcceptanceSpec
@@ -1009,13 +1010,30 @@ class ProjectHermesBridgeRunner:
         else:
             resolved_thread_id = thread_id
 
+        delegated_locale: str | None = None
+        active_del_id = _ACTIVE_HERMES_DELEGATION_ID.get()
+        if active_del_id:
+            with contextlib.suppress(Exception):
+                gstore = self._resolve_global_store()
+                if gstore is not None:
+                    del_rec = gstore.find_delegation(active_del_id)
+                    if del_rec is not None and del_rec.zeus_thread_id:
+                        z_thread = gstore.find_zeus_thread(del_rec.zeus_thread_id)
+                        if z_thread is not None:
+                            delegated_locale = normalize_locale(z_thread.locale)
+
         dispatcher = None
         if not self._config.record_only:
-            align_nyx_meta = _build_align_nyx_metadata(
-                self._config.olympus_home,
-                project_slug=project.slug,
-                query=objective,
+            align_nyx_meta = dict(
+                _build_align_nyx_metadata(
+                    self._config.olympus_home,
+                    project_slug=project.slug,
+                    query=objective,
+                )
+                or {}
             )
+            if delegated_locale is not None:
+                align_nyx_meta["locale"] = delegated_locale
             base_session_cfg = SessionConfig(
                 workspace_root=project_root,
                 state_dir=project_state_dir,
@@ -1028,6 +1046,7 @@ class ProjectHermesBridgeRunner:
                 thinking_level=self._config.thinking_level,
                 execution_drivers=self._config.execution_drivers,
                 metadata=align_nyx_meta,
+                locale=delegated_locale,
                 provider_builder=lambda **_kwargs: self._provider,
             )
             dispatcher = executor.as_dispatcher(
@@ -1065,11 +1084,13 @@ class ProjectHermesBridgeRunner:
             execution_tracker=executor,
         )
         try:
-            turn, _ = hermes.send_message(
-                objective,
-                thread_id=resolved_thread_id,
-                constraints=constraints,
-            )
+            send_kwargs: dict[str, Any] = {
+                "thread_id": resolved_thread_id,
+                "constraints": constraints,
+            }
+            if delegated_locale is not None:
+                send_kwargs["locale"] = delegated_locale
+            turn, _ = hermes.send_message(objective, **send_kwargs)
         finally:
             hermes.close()
             executor.shutdown(wait=wait)
@@ -1538,6 +1559,7 @@ def _handoff_approved_spec_to_hermes(
     project_state_dir: Path,
     provider: LLMProvider,
     config: ZeusConfig,
+    locale: str | None = None,
 ) -> ZeusEscalationResumeResult:
     """Deterministically freeze AcceptanceSpec and idempotently wake project Hermes."""
     run_id = packet.run_id or ""
@@ -1678,13 +1700,19 @@ def _handoff_approved_spec_to_hermes(
         mode="thread" if wait else "subprocess",
         state_dir=project_state_dir,
     )
+    norm_locale = normalize_locale(locale)
     dispatcher = None
     if not config.record_only:
-        align_nyx_meta = _build_align_nyx_metadata(
-            config.olympus_home,
-            project_slug=project.slug,
-            query=final_spec.goal,
+        align_nyx_meta = dict(
+            _build_align_nyx_metadata(
+                config.olympus_home,
+                project_slug=project.slug,
+                query=final_spec.goal,
+            )
+            or {}
         )
+        if norm_locale is not None:
+            align_nyx_meta["locale"] = norm_locale
         base_session_cfg = SessionConfig(
             workspace_root=project_root,
             state_dir=project_state_dir,
@@ -1697,6 +1725,7 @@ def _handoff_approved_spec_to_hermes(
             thinking_level=config.thinking_level,
             execution_drivers=config.execution_drivers,
             metadata=align_nyx_meta,
+            locale=norm_locale,
             provider_builder=lambda **_kwargs: provider,
         )
         dispatcher = executor.as_dispatcher(
@@ -1735,10 +1764,10 @@ def _handoff_approved_spec_to_hermes(
     )
     try:
         with active_delegation_scope(packet.delegation_id):
-            turn, _ = hermes.send_message(
-                handoff_message,
-                thread_id=target_hermes_thread_id,
-            )
+            handoff_kwargs: dict[str, Any] = {"thread_id": target_hermes_thread_id}
+            if norm_locale is not None:
+                handoff_kwargs["locale"] = norm_locale
+            turn, _ = hermes.send_message(handoff_message, **handoff_kwargs)
     except Exception as exc:  # noqa: BLE001 - preserve frozen spec and record retryable failure
         err_text = str(exc).strip() or type(exc).__name__
         run_store.append_event(
@@ -1892,6 +1921,14 @@ def build_default_escalation_resume_bridge(
         run_store = RunStore(project_state_dir / "olympus.db")
 
         effective_ruling_text = build_effective_ruling_message(packet, ruling)
+        thread_locale: str | None = None
+        if packet.zeus_thread_id:
+            with contextlib.suppress(Exception):
+                global_db = resolve_olympus_home(config.olympus_home) / "global.db"
+                if global_db.is_file():
+                    z_thread = GlobalStore(global_db).find_zeus_thread(packet.zeus_thread_id)
+                    if z_thread is not None:
+                        thread_locale = normalize_locale(z_thread.locale)
 
         is_hermes_level_escalation = bool(
             packet.hermes_thread_id
@@ -1955,6 +1992,7 @@ def build_default_escalation_resume_bridge(
                                 project_state_dir=project_state_dir,
                                 provider=provider,
                                 config=config,
+                                locale=thread_locale,
                             )
 
             session_cfg = SessionConfig(
@@ -1969,6 +2007,7 @@ def build_default_escalation_resume_bridge(
                 pi_provider=config.pi_provider,
                 thinking_level=config.thinking_level,
                 execution_drivers=config.execution_drivers,
+                locale=thread_locale,
                 provider_builder=lambda **_kwargs: provider,
             )
             runner = SessionRunner(session_cfg)
@@ -2007,6 +2046,7 @@ def build_default_escalation_resume_bridge(
                     project_state_dir=project_state_dir,
                     provider=provider,
                     config=config,
+                    locale=thread_locale,
                 )
 
             next_esc = extract_run_pause_snapshot(run_store, packet.run_id)
@@ -2065,11 +2105,16 @@ def build_default_escalation_resume_bridge(
             )
             dispatcher = None
             if not config.record_only:
-                align_nyx_meta = _build_align_nyx_metadata(
-                    config.olympus_home,
-                    project_slug=project.slug,
-                    query=f"{packet.question_summary}\n{effective_ruling_text}",
+                align_nyx_meta = dict(
+                    _build_align_nyx_metadata(
+                        config.olympus_home,
+                        project_slug=project.slug,
+                        query=f"{packet.question_summary}\n{effective_ruling_text}",
+                    )
+                    or {}
                 )
+                if thread_locale is not None:
+                    align_nyx_meta["locale"] = thread_locale
                 base_session_cfg = SessionConfig(
                     workspace_root=project_root,
                     state_dir=project_state_dir,
@@ -2082,6 +2127,7 @@ def build_default_escalation_resume_bridge(
                     thinking_level=config.thinking_level,
                     execution_drivers=config.execution_drivers,
                     metadata=align_nyx_meta,
+                    locale=thread_locale,
                     provider_builder=lambda **_kwargs: provider,
                 )
                 dispatcher = executor.as_dispatcher(
@@ -2129,15 +2175,20 @@ def build_default_escalation_resume_bridge(
                 )
             try:
                 with active_delegation_scope(packet.delegation_id):
-                    outcome, turn = hermes.apply_escalation_ruling(
-                        thread_id=target_hermes_thread_id,
-                        expected_artifact_hash=(
+                    apply_kwargs: dict[str, Any] = {
+                        "thread_id": target_hermes_thread_id,
+                        "expected_artifact_hash": (
                             ""
                             if (ruling.action == "bounce_hermes" and packet.run_id)
                             else packet.artifact_hash
                         ),
-                        ruling_message=bounce_prompt,
-                        approve_gate=ruling.approve_gate,
+                        "ruling_message": bounce_prompt,
+                        "approve_gate": ruling.approve_gate,
+                    }
+                    if thread_locale is not None:
+                        apply_kwargs["locale"] = thread_locale
+                    outcome, turn = hermes.apply_escalation_ruling(
+                        **apply_kwargs,
                         selected_option_id=ruling.selected_option_id,
                         is_bounce=(ruling.action == "bounce_hermes"),
                         grant_key=ruling.ruling_request_id or packet.escalation_id,
@@ -5572,6 +5623,7 @@ class ZeusService:
         persist_profile_rule: str | None = None,
         apply_suggested_rule: bool = False,
         on_state_changed: Callable[[], None] | None = None,
+        locale: str | None = None,
     ) -> dict[str, Any]:
         """Apply a User ruling to an awaiting_user escalation and optionally update profile.md."""
         req_id = (ruling_request_id or "").strip() or new_id("ureq")
@@ -5591,6 +5643,10 @@ class ZeusService:
             }
 
         packet = self.store.get_escalation(escalation_id)
+        explicit_locale = normalize_locale(locale)
+        if explicit_locale is not None and packet.zeus_thread_id:
+            with contextlib.suppress(Exception):
+                self.store.update_zeus_thread_locale(packet.zeus_thread_id, explicit_locale)
         if packet.status in ("applied", "fenced", "superseded"):
             return {
                 "ok": False,
@@ -5858,6 +5914,7 @@ class ZeusService:
         history: Sequence[ZeusMessage],
         user_message: str,
         resolved_project: ProjectRecord | None = None,
+        locale: str | None = None,
     ) -> list[ChatMessage]:
         preamble = self._build_context_preamble(
             thread=thread,
@@ -5865,6 +5922,9 @@ class ZeusService:
             resolved_project=resolved_project,
         )
         system_content = f"{_ZEUS_SYSTEM_PROMPT.strip()}\n\n{preamble}"
+        locale_hint = build_assistant_locale_hint(locale)
+        if locale_hint is not None:
+            system_content = f"{system_content}\n\n{locale_hint}"
 
         raw_recent = (
             list(history[-self.config.history_limit :])
@@ -6468,6 +6528,7 @@ class ZeusService:
         on_project_bound: ProjectBoundCallback | None = None,
         on_handle: Callable[[ActiveTurnHandle], None] | None = None,
         cancel_event: threading.Event | None = None,
+        locale: str | None = None,
     ) -> ZeusTurnResult:
         """Process one conversational turn through Global Zeus and persist receipts."""
         clean_message = message.strip()
@@ -6479,6 +6540,13 @@ class ZeusService:
             if thread_id is not None
             else self.store.get_or_create_zeus_thread()
         )
+        explicit_locale = normalize_locale(locale)
+        if explicit_locale is not None:
+            updated_thread = self.store.update_zeus_thread_locale(
+                thread.thread_id, explicit_locale
+            )
+            if updated_thread is not None:
+                thread = updated_thread
         claimed_attachments: list[ZeusAttachment] = []
         driver_images: list[DriverImage] = []
         if attachments:
@@ -6556,6 +6624,7 @@ class ZeusService:
             history=prior_history,
             user_message=prompt_user_text,
             resolved_project=initial_project,
+            locale=explicit_locale,
         )
         resolved_host = self._resolve_host_driver()
         if resolved_host is not None:

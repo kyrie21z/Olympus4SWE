@@ -52,6 +52,7 @@ from olympus.core.global_contracts import (
     classify_escalation_risk_and_category,
 )
 from olympus.core.global_store import GlobalStore, open_sqlite_readonly, resolve_olympus_home
+from olympus.core.locale import normalize_locale
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.engine import END, run_graph
 from olympus.graph.loader import (
@@ -190,6 +191,7 @@ class SessionConfig:
     extra_provider_kwargs: dict[str, Any] = field(default_factory=dict)
     hillclimb_config: dict[str, Any] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    locale: str | None = None
 
 
 def _assert_state_outside_workspace(
@@ -526,6 +528,11 @@ class SessionRunner:
                 "hermes_rationale": req.rationale,
                 "scope_enforcement": effective_enforcement,
             }
+            effective_hermes_locale = normalize_locale(
+                merged_meta.get("locale")
+            ) or normalize_locale(self.config.locale)
+            if effective_hermes_locale is not None:
+                merged_meta["locale"] = effective_hermes_locale
             run_id, definition, clean_goal = self._create_run_record(
                 workflow=req.workflow_name,
                 goal=req.raw_input,
@@ -573,12 +580,17 @@ class SessionRunner:
             ),
             run_dispatcher=_dispatch_and_create,
         )
-        turn, _ = hermes.send_message(
-            goal,
-            thread_id=resolved_thread.thread_id,
-            constraints=list(constraints or []),
-            hillclimb_config=effective_caller_hc,
-        )
+        hermes_locale = normalize_locale(
+            (metadata or {}).get("locale")
+        ) or normalize_locale(self.config.locale)
+        hermes_send_kwargs: dict[str, Any] = {
+            "thread_id": resolved_thread.thread_id,
+            "constraints": list(constraints or []),
+            "hillclimb_config": effective_caller_hc,
+        }
+        if hermes_locale is not None:
+            hermes_send_kwargs["locale"] = hermes_locale
+        turn, _ = hermes.send_message(goal, **hermes_send_kwargs)
         hermes_usage = TokenUsageSummary(
             llm_calls=turn.steps_taken,
             input_tokens=turn.input_tokens,
@@ -655,6 +667,11 @@ class SessionRunner:
             **dict(self.config.metadata),
             **explicit_meta,
         }
+        effective_locale = normalize_locale(
+            merged_metadata.get("locale")
+        ) or normalize_locale(self.config.locale)
+        if effective_locale is not None:
+            merged_metadata["locale"] = effective_locale
         effective_hillclimb_cfg = (
             dict(hillclimb_config)
             if hillclimb_config is not None
@@ -726,6 +743,8 @@ class SessionRunner:
         }
         if effective_hillclimb_cfg is not None:
             started_payload["hillclimb_config"] = effective_hillclimb_cfg
+        if effective_locale is not None:
+            started_payload["locale"] = effective_locale
         if merged_metadata:
             started_payload["metadata"] = merged_metadata
         self.store.append_event(

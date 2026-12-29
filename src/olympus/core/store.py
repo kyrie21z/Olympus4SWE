@@ -41,6 +41,7 @@ from olympus.core.contracts import (
     new_id,
     utc_now,
 )
+from olympus.core.locale import normalize_locale
 
 
 class StoreError(RuntimeError):
@@ -154,6 +155,7 @@ CREATE TABLE IF NOT EXISTS hermes_threads (
     pinned INTEGER NOT NULL DEFAULT 1,
     generation INTEGER NOT NULL DEFAULT 0,
     pending_session_context_json TEXT,
+    locale TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -372,6 +374,7 @@ class RunStore:
             "pending_session_context_json": "pending_session_context_json TEXT",
             "status": "status TEXT NOT NULL DEFAULT 'idle'",
             "reconcile_reason": "reconcile_reason TEXT",
+            "locale": "locale TEXT",
         }
         for column, ddl in additions.items():
             if column in existing:
@@ -1959,6 +1962,7 @@ class RunStore:
 
     @staticmethod
     def _hermes_thread_from_row(row: sqlite3.Row) -> HermesThread:
+        keys = set(row.keys())
         return HermesThread(
             thread_id=str(row["thread_id"]),
             workspace_id=row["workspace_id"],
@@ -1967,6 +1971,7 @@ class RunStore:
             pinned=bool(row["pinned"]),
             generation=int(row["generation"]),
             message_count=int(row["message_count"]),
+            locale=normalize_locale(row["locale"]) if "locale" in keys else None,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -2079,6 +2084,34 @@ class RunStore:
             return self._hermes_thread_from_row(row) if row is not None else None
         finally:
             conn.close()
+
+    def update_hermes_thread_locale(
+        self, thread_id: str, locale: str | None
+    ) -> HermesThread | None:
+        """Persist the latest normalized UI locale on an existing Hermes thread."""
+        normalized = normalize_locale(locale)
+        if normalized is None:
+            return self.get_hermes_thread(thread_id)
+        now = utc_now().isoformat()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                UPDATE hermes_threads
+                SET locale = ?, updated_at = ?
+                WHERE thread_id = ?
+                """,
+                (normalized, now, thread_id),
+            )
+            row = conn.execute(
+                """
+                SELECT t.*, (SELECT COUNT(*) FROM hermes_messages m WHERE m.thread_id = t.thread_id)
+                       AS message_count
+                FROM hermes_threads AS t
+                WHERE t.thread_id = ?
+                """,
+                (thread_id,),
+            ).fetchone()
+            return self._hermes_thread_from_row(row) if row is not None else None
 
     def list_hermes_threads(
         self,

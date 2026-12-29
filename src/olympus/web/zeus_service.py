@@ -182,6 +182,7 @@ class _QueuedTurnEntry:
     router_provider: str | None = None
     router_model: str | None = None
     idle_distill_minutes: int | None = None
+    locale: Literal["zh", "en"] | None = None
 
     def to_view(self) -> ZeusQueuedMessageView:
         return ZeusQueuedMessageView(
@@ -1761,6 +1762,7 @@ class ZeusWebBridge:
                 router_provider=req.router_provider,
                 router_model=req.router_model,
                 idle_distill_minutes=req.idle_distill_minutes,
+                locale=req.locale,
             )
             self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
             self._spawn_turn_worker(
@@ -1809,6 +1811,7 @@ class ZeusWebBridge:
             router_provider=req.router_provider,
             router_model=req.router_model,
             idle_distill_minutes=req.idle_distill_minutes,
+            locale=req.locale,
         )
 
         candidate_handle: ActiveTurnHandle | None = None
@@ -2153,6 +2156,8 @@ class ZeusWebBridge:
                 send_kwargs["on_handle"] = _handle_turn_handle
             if "cancel_event" in send_params:
                 send_kwargs["cancel_event"] = cancel_event
+            if ("locale" in send_params or accepts_var_kw) and entry.locale is not None:
+                send_kwargs["locale"] = entry.locale
             result = zeus.send_message(entry.message, **send_kwargs)
             delegation_ids = [d.delegation_id for d in result.delegations]
             delegation_id_set = set(delegation_ids)
@@ -2676,20 +2681,22 @@ class ZeusWebBridge:
                     self._resolving_delegations.add(target_delegation_id)
             try:
                 zeus = self._build_zeus_service(control_plane=True)
-                res = zeus.resolve_user_escalation(
-                    escalation_id,
-                    ruling_message=req.ruling_message,
-                    ruling_request_id=req_id,
-                    selected_option_id=req.selected_option_id,
-                    approve_gate=req.approve_gate,
-                    fork_rulings=dict(req.fork_rulings) if req.fork_rulings else None,
-                    post_approve_action=req.post_approve_action,
-                    accept_risk=req.accept_risk,
-                    risk_reason=req.risk_reason,
-                    persist_profile_rule=persist_profile_rule,
-                    apply_suggested_rule=apply_suggested_rule,
-                    on_state_changed=self._bump_version,
-                )
+                resolve_kwargs: dict[str, Any] = {
+                    "ruling_message": req.ruling_message,
+                    "ruling_request_id": req_id,
+                    "selected_option_id": req.selected_option_id,
+                    "approve_gate": req.approve_gate,
+                    "fork_rulings": dict(req.fork_rulings) if req.fork_rulings else None,
+                    "post_approve_action": req.post_approve_action,
+                    "accept_risk": req.accept_risk,
+                    "risk_reason": req.risk_reason,
+                    "persist_profile_rule": persist_profile_rule,
+                    "apply_suggested_rule": apply_suggested_rule,
+                    "on_state_changed": self._bump_version,
+                }
+                if req.locale is not None:
+                    resolve_kwargs["locale"] = req.locale
+                res = zeus.resolve_user_escalation(escalation_id, **resolve_kwargs)
             except (EscalationNotFoundError, ProjectNotFoundError) as exc:
                 raise NotFoundError(str(exc)) from exc
             except EscalationConflictError as exc:

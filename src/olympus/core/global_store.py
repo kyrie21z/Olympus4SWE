@@ -36,6 +36,7 @@ from olympus.core.global_contracts import (
     SymmetricOption,
     sanitize_reframed_question_summary,
 )
+from olympus.core.locale import normalize_locale
 from olympus.core.store import _get_db_path_lock, _run_sqlite_retry
 
 
@@ -91,6 +92,7 @@ CREATE TABLE IF NOT EXISTS zeus_threads (
     title TEXT NOT NULL,
     pinned INTEGER NOT NULL DEFAULT 1,
     generation INTEGER NOT NULL DEFAULT 0,
+    locale TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -273,6 +275,7 @@ class GlobalStore:
             try:
                 self._migrate_legacy_tables(conn)
                 conn.executescript(_GLOBAL_SCHEMA_SQL)
+                self._migrate_zeus_threads_columns(conn)
                 self._migrate_zeus_messages_columns(conn)
                 self._migrate_projects_columns(conn)
                 self._migrate_delegations_columns(conn)
@@ -440,6 +443,15 @@ class GlobalStore:
         return "generation" in cls._table_columns(conn, "zeus_messages")
 
     @classmethod
+    def _migrate_zeus_threads_columns(cls, conn: sqlite3.Connection) -> None:
+        existing = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(zeus_threads)").fetchall()
+        }
+        if "locale" not in existing:
+            conn.execute("ALTER TABLE zeus_threads ADD COLUMN locale TEXT")
+
+    @classmethod
     def _migrate_zeus_messages_columns(cls, conn: sqlite3.Connection) -> None:
         """Idempotently add generation/project columns to pre-existing zeus_messages tables."""
         cols = cls._table_columns(conn, "zeus_messages")
@@ -579,12 +591,14 @@ class GlobalStore:
 
     @staticmethod
     def _zeus_thread_from_row(row: sqlite3.Row, message_count: int) -> ZeusThread:
+        keys = set(row.keys())
         return ZeusThread(
             thread_id=str(row["thread_id"]),
             title=str(row["title"]),
             pinned=bool(row["pinned"]),
             generation=int(row["generation"]),
             message_count=message_count,
+            locale=normalize_locale(row["locale"]) if "locale" in keys else None,
             created_at=datetime.fromisoformat(str(row["created_at"])),
             updated_at=datetime.fromisoformat(str(row["updated_at"])),
         )
@@ -1005,6 +1019,35 @@ class GlobalStore:
                 (thread_id,),
             ).fetchone()
             assert updated is not None
+            return self._zeus_thread_from_row(
+                updated, self._thread_message_count(conn, thread_id)
+            )
+
+    def update_zeus_thread_locale(
+        self, thread_id: str, locale: str | None
+    ) -> ZeusThread | None:
+        """Persist the latest normalized UI locale on an existing Zeus thread."""
+        normalized = normalize_locale(locale)
+        if normalized is None:
+            return self.find_zeus_thread(thread_id)
+        now = utc_now().isoformat()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE zeus_threads SET locale = ?, updated_at = ? WHERE thread_id = ?",
+                (normalized, now, thread_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if updated is None:
+                return None
             return self._zeus_thread_from_row(
                 updated, self._thread_message_count(conn, thread_id)
             )

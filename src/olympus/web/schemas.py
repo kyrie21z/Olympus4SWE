@@ -39,6 +39,7 @@ from olympus.core.contracts import (
     TaskPlan,
     UnresolvedBlockerInfo,
 )
+from olympus.core.locale import UiLocale
 from olympus.harness.catalog import (
     ModelCatalogItem,
     ModelOptionSpec,
@@ -298,6 +299,7 @@ class CreateRunRequest(StrictModel):
     scope_paths: list[str] | None = None
     hillclimb_config: dict[str, Any] | None = None
     init_git: bool = False
+    locale: UiLocale | None = None
 
 
 class WorkflowRunResult(StrictModel):

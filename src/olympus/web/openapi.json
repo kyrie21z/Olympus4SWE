@@ -1384,6 +1384,21 @@
             "title": "Init Git",
             "type": "boolean"
           },
+          "locale": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zh",
+                  "en"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locale"
+          },
           "pi_provider": {
             "anyOf": [
               {
@@ -8357,6 +8372,21 @@
             "title": "Fork Rulings",
             "type": "object"
           },
+          "locale": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zh",
+                  "en"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locale"
+          },
           "post_approve_action": {
             "anyOf": [
               {
@@ -9916,6 +9946,21 @@
             ],
             "title": "Idle Distill Minutes"
           },
+          "locale": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zh",
+                  "en"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locale"
+          },
           "message": {
             "default": "",
             "title": "Message",
@@ -10130,6 +10175,21 @@
               }
             ],
             "title": "Idle Distill Minutes"
+          },
+          "locale": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zh",
+                  "en"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locale"
           },
           "message": {
             "default": "",

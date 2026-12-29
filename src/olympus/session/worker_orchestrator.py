@@ -38,6 +38,7 @@ from olympus.core.contracts import (
     utc_now,
 )
 from olympus.core.host_exec_policy import redact_secrets
+from olympus.core.locale import normalize_locale
 from olympus.core.provisioning_rules import validate_project_slug
 from olympus.core.scope_paths import normalize_scope_path, scopes_overlap
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
@@ -2247,6 +2248,7 @@ class WorkerOrchestrator:
         driver: str | None = None,
         model: str | None = None,
         timeout_s: int = 600,
+        locale: str | None = None,
     ) -> dict[str, Any]:
         """Run fresh-context independent verification with deterministic 2-round stop-loss."""
         if self._closed:
@@ -2410,6 +2412,21 @@ class WorkerOrchestrator:
             artifacts_dir=artifacts_dir,
             env_root=self.workspace_root,
         )
+        resolved_locale = normalize_locale(locale)
+        latest_user_request: str | None = None
+        try:
+            if resolved_locale is None:
+                thread_record = self.store.get_hermes_thread(thread_id)
+                if thread_record is not None:
+                    resolved_locale = normalize_locale(thread_record.locale)
+            thread_messages = self.store.list_hermes_messages(thread_id)
+            for msg in reversed(thread_messages):
+                if msg.role == "user" and msg.content.strip():
+                    latest_user_request = msg.content.strip()
+                    break
+        except Exception:  # noqa: BLE001 - verification still falls back to acceptance_spec
+            pass
+
         sys_prompt, usr_prompt = build_verifier_prompts(
             project_slug=self.project_slug,
             run_id=run_id,
@@ -2422,6 +2439,8 @@ class WorkerOrchestrator:
             changed_files=changed_files,
             deterministic_holdout_items=det_items,
             test_diff_audit=test_diff_audit_payload,
+            locale=resolved_locale,
+            user_request=latest_user_request,
         )
 
         verifier_actor = f"hermes_verifier:round_{next_round}"

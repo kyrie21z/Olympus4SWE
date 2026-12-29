@@ -49,6 +49,11 @@ from olympus.core.dag import (
     validate_plan,
 )
 from olympus.core.host_exec_policy import redact_secrets
+from olympus.core.locale import (
+    build_verifier_language_directive,
+    extract_locale_from_events,
+    normalize_locale,
+)
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.harness.activity import LiveActivity, milestone_fields
 from olympus.harness.delivery import DELIVERY_EVENT, run_delivery_checks
@@ -1366,6 +1371,7 @@ class OrchestrateStage:
         on_driver_event: DriverEvent | None = None,
         on_driver_handle: Callable[[ActiveTurnHandle], None] | None = None,
         live_activity: LiveActivity | None = None,
+        locale: str | None = None,
     ) -> None:
         self.store = store
         self.provider = provider
@@ -1375,6 +1381,7 @@ class OrchestrateStage:
         self.on_driver_event = on_driver_event
         self.on_driver_handle = on_driver_handle
         self.live_activity = live_activity
+        self.locale = normalize_locale(locale)
         self.workspace_root = Path(workspace_root).resolve()
         self.artifacts_root = (
             artifacts_root
@@ -1386,6 +1393,37 @@ class OrchestrateStage:
 
     def _run_dir(self, run_id: str) -> Path:
         return self.artifacts_root / run_id
+
+    def _reviewer_language_directive(
+        self,
+        *,
+        run_id: str,
+        spec: GoalSpec,
+        locale: str | None = None,
+    ) -> str:
+        event_locale: str | None = None
+        event_raw_inputs: list[str] = []
+        try:
+            events = self.store.list_events(run_id)
+            event_locale, event_raw_inputs = extract_locale_from_events(events)
+        except Exception:  # noqa: BLE001 - fall back to spec/default locale if events unreadable
+            pass
+        effective_locale = normalize_locale(locale) or self.locale or event_locale
+        samples: list[str] = []
+        if spec.goal:
+            samples.append(spec.goal)
+        for req in spec.requirements:
+            if req.description:
+                samples.append(req.description)
+            samples.extend(req.acceptance_criteria)
+        samples.extend(spec.constraints)
+        samples.extend(spec.out_of_scope)
+        samples.extend(event_raw_inputs)
+        return build_verifier_language_directive(
+            locale=effective_locale,
+            text_samples=samples,
+            scope="argus_reviewer",
+        )
 
     def _require_confirmed_spec(self, run_id: str) -> GoalSpec:
         snap = self.store.get_run(run_id)
@@ -1734,7 +1772,13 @@ class OrchestrateStage:
         design: DesignSpec | None = None,
         advisory_out_of_scope: Sequence[str] = (),
         resolved_repro_commands: Sequence[str] = (),
+        locale: str | None = None,
     ) -> ReviewVerdict:
+        language_directive = self._reviewer_language_directive(
+            run_id=run_id,
+            spec=spec,
+            locale=locale,
+        )
         relevant_reqs = [r for r in spec.requirements if r.id in task.requirement_refs]
         schema_json = json.dumps(ReviewVerdict.model_json_schema(), ensure_ascii=False)
         incremental = task.review_cycle > 0 or bool(resolved_repro_commands)
@@ -1799,13 +1843,14 @@ class OrchestrateStage:
             f"{diff_ctx}\n"
             f"Set task_id='{task.task_id}', attempt={task.attempt}, "
             f"incremental_only={str(incremental).lower()}.\n"
+            f"{language_directive}\n"
             f"Return ReviewVerdict JSON matching schema:\n{schema_json}"
         )
         driver, model = reviewer
         request = DriverTurnRequest(
             workspace_path=sandbox.workspace_path,
             env_root=sandbox.workspace_path,
-            system_prompt=_REVIEWER_SYSTEM_PROMPT,
+            system_prompt=f"{_REVIEWER_SYSTEM_PROMPT}\n7. {language_directive}",
             user_prompt=user_prompt,
             actor=f"argus:{task.task_id}",
             task_id=task.task_id,
@@ -3396,8 +3441,14 @@ class OrchestrateStage:
         reviewer: tuple[AgentDriver, str | None],
         run_dir: Path,
         repair_round: int,
+        locale: str | None = None,
     ) -> tuple[ReviewVerdict, Path]:
         """One cold-start Argus review over the whole composed delivery."""
+        language_directive = self._reviewer_language_directive(
+            run_id=run_id,
+            spec=spec,
+            locale=locale,
+        )
         art_dir = run_dir / "artifacts" / "post_dag" / f"round-{repair_round + 1}"
         art_dir.mkdir(parents=True, exist_ok=True)
         sandbox = create_sandbox(
@@ -3451,6 +3502,7 @@ class OrchestrateStage:
                     f"The complete diff is saved at: {diff_file}\n"
                 )
             user_prompt += (
+                f"{language_directive}\n"
                 "Set task_id='post-dag'. Return ReviewVerdict JSON matching schema:\n"
                 f"{json.dumps(ReviewVerdict.model_json_schema(), ensure_ascii=False)}"
             )
@@ -3458,7 +3510,7 @@ class OrchestrateStage:
             request = DriverTurnRequest(
                 workspace_path=sandbox.workspace_path,
                 env_root=sandbox.workspace_path,
-                system_prompt=_GLOBAL_REVIEWER_SYSTEM_PROMPT,
+                system_prompt=f"{_GLOBAL_REVIEWER_SYSTEM_PROMPT}\n7. {language_directive}",
                 user_prompt=user_prompt,
                 actor="argus:post-dag",
                 read_only=True,

@@ -2229,6 +2229,7 @@ def create_fastapi_app(
             base_ref=scope.base_ref,
             scope_paths=scope.scope_paths,
             hillclimb_config=validated_hillclimb,
+            locale=payload.locale,
         )
         return {"ok": True, **started}
 

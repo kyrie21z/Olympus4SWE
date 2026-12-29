@@ -30,6 +30,7 @@ import type {
   WorkspaceResponse,
 } from "./types";
 
+import { activeLocale } from "../i18n/locale";
 import { tr } from "../i18n/translate";
 
 export class ApiError extends Error {
@@ -182,10 +183,11 @@ export function requireEventPrefix(events: readonly RunEvent[], runId: string, t
 }
 
 export async function createRun(body: CreateRunBody): Promise<CreateRunResponse> {
+  const payload = body.locale !== undefined ? body : { ...body, locale: activeLocale() };
   const response = await fetch("/api/runs", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
   });
   const data = await json<CreateRunResponse | ErrorResponse>(response);
   if (!data.ok || !data.run_id) throw new ApiError(data.error || tr("未知错误"), response.status);

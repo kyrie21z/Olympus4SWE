@@ -23,6 +23,7 @@ from olympus.core.contracts import (
 )
 from olympus.core.control import RunControl, has_unfulfilled_revision, latest_revision_event_seq
 from olympus.core.global_store import GlobalStore
+from olympus.core.locale import normalize_locale
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.graph import (
     GraphPaused,
@@ -1320,6 +1321,7 @@ class RunSupervisor:
         base_ref: str | None = None,
         scope_paths: list[str] | None = None,
         hillclimb_config: dict[str, Any] | None = None,
+        locale: str | None = None,
     ) -> dict[str, Any]:
         """Create a run and drive its workflow until a human gate or completion."""
         definition = load_workflow(workflow_name)
@@ -1400,6 +1402,9 @@ class RunSupervisor:
         }
         if validated_hc is not None:
             input_payload["hillclimb_config"] = validated_hc
+        norm_locale = normalize_locale(locale)
+        if norm_locale is not None:
+            input_payload["locale"] = norm_locale
         self.store.append_event(
             run_id=run_id,
             stage="graph",

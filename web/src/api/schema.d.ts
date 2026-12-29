@@ -1481,6 +1481,8 @@ export interface components {
              * @default false
              */
             init_git: boolean;
+            /** Locale */
+            locale?: ("zh" | "en") | null;
             /** Pi Provider */
             pi_provider?: string | null;
             provider_config?: components["schemas"]["ProviderConfig"];
@@ -4188,6 +4190,8 @@ export interface components {
             fork_rulings?: {
                 [key: string]: string;
             };
+            /** Locale */
+            locale?: ("zh" | "en") | null;
             /** Post Approve Action */
             post_approve_action?: ("handoff_hermes" | "promote_design" | "revise_only") | null;
             /** Profile Rule Text */
@@ -4709,6 +4713,8 @@ export interface components {
             base_url?: string | null;
             /** Idle Distill Minutes */
             idle_distill_minutes?: number | null;
+            /** Locale */
+            locale?: ("zh" | "en") | null;
             /**
              * Message
              * @default
@@ -4779,6 +4785,8 @@ export interface components {
             base_url?: string | null;
             /** Idle Distill Minutes */
             idle_distill_minutes?: number | null;
+            /** Locale */
+            locale?: ("zh" | "en") | null;
             /**
              * Message
              * @default

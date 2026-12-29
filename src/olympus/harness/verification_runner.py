@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from olympus.core.locale import build_verifier_language_directive
 from olympus.core.verification_contracts import (
     MAX_VERIFICATION_ROUNDS,
     AcceptanceSpec,
@@ -303,6 +304,31 @@ def run_deterministic_holdout_commands(
 
 
 
+def _collect_verifier_text_samples(
+    *,
+    acceptance_spec: AcceptanceSpec | None,
+    holdout_cases: Sequence[HoldoutCase],
+    user_request: str | None = None,
+) -> list[str]:
+    samples: list[str] = []
+    if acceptance_spec is not None:
+        if acceptance_spec.task_summary:
+            samples.append(acceptance_spec.task_summary)
+        for criterion in acceptance_spec.criteria:
+            if criterion.title:
+                samples.append(criterion.title)
+            if criterion.description:
+                samples.append(criterion.description)
+    if user_request and user_request.strip():
+        samples.append(user_request.strip())
+    for case in holdout_cases:
+        if case.title:
+            samples.append(case.title)
+        samples.extend(step for step in case.steps if step)
+        samples.extend(assertion for assertion in case.expected_assertions if assertion)
+    return samples
+
+
 def build_verifier_prompts(
     *,
     project_slug: str,
@@ -316,8 +342,19 @@ def build_verifier_prompts(
     changed_files: Sequence[str] = (),
     deterministic_holdout_items: Sequence[VerificationItemResult] = (),
     test_diff_audit: Mapping[str, Any] | None = None,
+    locale: str | None = None,
+    user_request: str | None = None,
 ) -> tuple[str, str]:
     """Build fresh-context system and user prompts for the external Independent Verifier."""
+    language_directive = build_verifier_language_directive(
+        locale=locale,
+        text_samples=_collect_verifier_text_samples(
+            acceptance_spec=acceptance_spec,
+            holdout_cases=holdout_cases,
+            user_request=user_request,
+        ),
+        scope="independent_verifier",
+    )
     system_prompt = (
         "You are an INDEPENDENT VERIFIER running with a completely fresh context. "
         "You did NOT write the candidate code and must NOT trust any claim that it works.\n"
@@ -346,7 +383,8 @@ def build_verifier_prompts(
         "a green build — REJECT with a `blocking` (red card) finding citing the exact file, "
         "removed/altered assertions, and concrete `repro_steps`.\n"
         "6. OUTPUT FORMAT: End your turn with a single ```json ... ``` block matching the "
-        "requested VerificationReceipt schema."
+        "requested VerificationReceipt schema.\n"
+        f"7. {language_directive}"
     )
 
     payload: dict[str, Any] = {
@@ -407,7 +445,8 @@ def build_verifier_prompts(
         f"```json\n{json.dumps(output_schema_hint, indent=2, ensure_ascii=False)}\n```\n"
         "Run the real software (web browser/Playwright screenshots, HTTP/API concurrency & edge "
         "requests, or CLI artifact checks as applicable), save raw evidence files into "
-        f"{artifacts_dir}, and return the final JSON receipt."
+        f"{artifacts_dir}, and return the final JSON receipt.\n"
+        f"{language_directive}"
     )
     return system_prompt, user_prompt
 

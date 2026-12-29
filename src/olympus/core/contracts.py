@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from pydantic.json_schema import SkipJsonSchema
 
 from olympus.core.fingerprint import content_hash
+from olympus.core.locale import UiLocale
 
 
 def utc_now() -> datetime:
@@ -1942,6 +1943,7 @@ class HermesThread(StrictModel):
     pinned: bool = True
     generation: int = Field(default=0, ge=0)
     message_count: int = Field(default=0, ge=0)
+    locale: UiLocale | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -2043,6 +2045,7 @@ class ZeusThread(StrictModel):
     pinned: bool = True
     generation: int = Field(default=0, ge=0)
     message_count: int = Field(default=0, ge=0)
+    locale: UiLocale | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 

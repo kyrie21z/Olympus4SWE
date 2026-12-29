@@ -28,6 +28,7 @@ from olympus.core.global_contracts import (
     FourAgentSpecPreview,
     PostApproveAction,
 )
+from olympus.core.locale import UiLocale
 
 ZeusThreadState = Literal["idle", "running", "awaiting_user"]
 ZeusTurnState = Literal["running", "completed", "failed", "cancelled"]
@@ -115,6 +116,7 @@ class ResolveEscalationRequest(StrictModel):
     risk_reason: str = ""
     save_profile_rule: bool = False
     profile_rule_text: str | None = None
+    locale: UiLocale | None = None
 
 
 class EscalationResolveResponse(StrictModel):
@@ -332,6 +334,7 @@ class SendZeusMessageRequest(StrictModel):
     router_provider: str | None = None
     router_model: str | None = None
     idle_distill_minutes: int | None = None
+    locale: UiLocale | None = None
 
 
 class SteerZeusThreadRequest(StrictModel):
@@ -346,6 +349,7 @@ class SteerZeusThreadRequest(StrictModel):
     router_provider: str | None = None
     router_model: str | None = None
     idle_distill_minutes: int | None = None
+    locale: UiLocale | None = None
 
 
 class ZeusSteerResponse(StrictModel):

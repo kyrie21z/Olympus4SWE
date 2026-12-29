@@ -4,6 +4,33 @@ All notable changes to Olympus4SWE are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-29
+
+Patch release consolidating post-`v0.6.0` (`d28b3d28` → `cf8e7dd6`) multi-driver harness compatibility fixes, Argus locale enforcement, canonical six-entity & T3 Code zero-pill visual unification, Orca-style animated `README.md` / demo updates, and submission methodology notes (`#650`, `#658`–`#660`, `#663`, `#665`–`#666`, `#670`, `#672`–`#673`, `#675`, `#682`, `#684`, `#686`–`#687`, `#689`, `#691`, `#693`, `#695`).
+
+### Fixed
+
+- **Multi-driver P0/P1 compatibility, accounting, routing, and catalog gaps (`#693`, closes `#692`).**
+  - Hardened external `AgentDriver` compatibility, streaming chunk settlement, token/budget accounting, model fallback routing, and catalog discovery across `codebuddy`, `opencode`, `codex`, `antigravity`, `claude_code`, and `pi` (`src/olympus/harness/{codebuddy,opencode,codex,driver,driver_provider,catalog}.py`, `src/olympus/providers/factory.py`, `src/olympus/session/{router,runner}.py`, `src/olympus/cli/{hermes_cmd,session_cmd}.py`), plus clean-PATH fake CLI stubs in unit tests.
+  - Added the 3-tier external driver verification matrix to `docs/GUIDE.md` (**Tier 1**: `pi` / `antigravity` full end-to-end live verification; **Tier 2**: `codebuddy` / `opencode` isolated sandbox verification; **Tier 3**: `codex` / `claude_code` / `zcode` / third-party contract and unit test coverage).
+- **Argus language lock and UI locale propagation (`#659`, closes `#655`).**
+  - Enforced Argus verifier language lock and persisted mid-run and live-steer UI locale propagation across `verifier`, `session`, and `web`.
+- **Official provider brand SVG assets (`#670`).**
+  - Replaced hand-drawn `ProviderIcon` SVGs with official provider brand SVG assets.
+
+### Changed
+
+- **Six-entity canonical terminology, B1 mineral-ink medallions, and T3 Code zero-pill minimalism (`#658`, `#660`, `#663`, `#665`, `#666`, `#672`, `#673`, `#684`, `#686`).**
+  - Aligned canonical six-entity terminology (`Zeus`, `Olympus Council`, `Hermes`, `Hephaestus`, `Argus`, `Nyx`) across architecture docs, glossary, CLI, and web workbench (`#684`, `#686`), unified the 5 collaboration role badges with B1 mineral-ink copperplate medallions, and cleaned up P0 legacy UI remnants.
+  - Formalized `DESIGN.md` invariants (`#660`) and applied T3 Code zero-pill flat typography across L0/L2 surfaces: Carbon-layered L2 Run Detail & `DynamicExecutionGraph` (`#658`), Vertical Pulse Rail & project-identity Live Stage (`#660`, `#666`), seamless L0 topbar with recallable right project rail (`#665`), Composer model/thinking switcher (`#663`), and zero-pill styling across L0 cards, theater, L2 cockpit, runs index, Nyx, and settings (`#672`, `#673`).
+- **Orca-style animated `README.md`, deterministic demo pipeline, and pre-defense deck (`#650`, `#675`, `#682`, `#687`, `#689`, `#691`).**
+  - Redesigned `README.md` with a zero-badge hero layout and four animated WebP feature highlights (`#682`, `#689`), powered by the deterministic 1080p Vision QA demo studio pipeline and decoupled content-first H1–H4 camera focus reshoots (`#675`, `#687`, `#691`).
+  - Upgraded the 12-minute pre-defense presentation to reflect the `v0.6.0` T3 UI and unified six-entity architecture (`#650`).
+- **Engineering methodology notes (`#695`, closes `#694`).**
+  - Refactored submission engineering notes into 5 `v0.6.0` methodology notes and synchronized `送审/README.md`.
+- **Package, frontend, runtime, and OpenAPI version metadata.**
+  - Updated `pyproject.toml`, `uv.lock`, `olympus.__version__`, `web/package.json`, `/healthz`, FastAPI OpenAPI (`src/olympus/web/openapi.json`), `web/src/api/schema.d.ts`, and `src/olympus/web/static/*` from `0.6.0` to `0.6.1`.
+
 ## [0.6.0] - 2026-12-28
 
 Cross-round self-improving context & restrained workbench milestone (**"Nyx Cross-Round Context Loop, Olympus Council B1 Theater & L0 Symmetric Floating Restraint"**), spanning `#637`, `#639`, `#641`, `#643`, `#647`, `#649`, and `#652` on `main` (`v0.5.0` → `ea82ecf`), backed by a two-round live end-to-end BlackNote v2 campaign proving deterministic cross-round lesson reuse (`Round 1 FAIL 13/16 → 16/16 PASS` to `Round 2 first-pass 13/13 PASS`, zero layout rework).

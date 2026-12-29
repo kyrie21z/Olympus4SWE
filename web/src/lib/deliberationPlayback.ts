@@ -1,5 +1,7 @@
 import type {
   DeliberationTheaterProjection,
+  DynamicExecutionGraph,
+  DynamicGraphNode,
   RunProjection,
   TheaterCritiqueEdge,
   TheaterUtterance,
@@ -65,6 +67,7 @@ export interface LiveStageProjectEntry {
   latestUpdatedAtMs: number;
   hasAwaitingUser?: boolean;
   hasFailedDelegation?: boolean;
+  hasCompletedDelegation?: boolean;
 }
 
 export interface LiveStageTriggerSummary {
@@ -87,6 +90,31 @@ export interface LiveStageProjectLiveness {
   stageLabel: string;
   heartbeatLabel: string;
   ageSeconds: number | null;
+}
+
+export type LiveStageMonochromeDotTone = "live" | "warn" | "bad" | "muted";
+
+export interface LiveStageHeaderModel {
+  title: string;
+  subtitle: string;
+  subtitleVariant: "mono" | "editorial";
+  tooltip: string;
+  dotTone: LiveStageMonochromeDotTone;
+  dotPulse: boolean;
+  targetRunId: string | null;
+}
+
+export interface LiveStageProjectRowSummary {
+  state: LiveStageLivenessState;
+  dotTone: LiveStageMonochromeDotTone;
+  pulse: boolean;
+  progressRatio: number;
+  completedStages: number;
+  totalStages: number;
+  statusText: string;
+  statusTone: "neutral" | "warn" | "bad";
+  stageLabel: string;
+  targetRunId: string | null;
 }
 
 export const EMPTY_LIVE_STAGE_SELECTION: LiveStageSelection = {
@@ -917,6 +945,9 @@ export function buildLiveStageProjectEntries(args: {
     const hasFailedDelegation =
       bucket.latestDelegationStatus !== null &&
       FAILED_RUN_STATUSES.has(bucket.latestDelegationStatus);
+    const hasCompletedDelegation =
+      bucket.latestDelegationStatus !== null &&
+      COMPLETED_RUN_STATUSES.has(bucket.latestDelegationStatus);
 
     entries.push({
       projectKey: bucket.projectKey,
@@ -928,6 +959,7 @@ export function buildLiveStageProjectEntries(args: {
       latestUpdatedAtMs,
       hasAwaitingUser: bucket.hasAwaitingUser,
       hasFailedDelegation,
+      hasCompletedDelegation,
     });
   }
 
@@ -1049,6 +1081,28 @@ export function resolveProjectEntryTargetRunId(
   return entry.selection.topologyRunId ?? entry.selection.theaterRunId;
 }
 
+function hasProjectionFailure(proj: RunProjection | null): boolean {
+  const summary = proj?.failure_summary as
+    | { failure_count?: number }
+    | string
+    | null
+    | undefined;
+  if (!summary) return false;
+  if (typeof summary === "object") {
+    return Number(summary.failure_count ?? 0) > 0;
+  }
+  return Boolean(summary);
+}
+
+function hasActivePauseBlocked(proj: RunProjection | null): boolean {
+  const summary = proj?.failure_summary as
+    | { active_pause_blocked?: boolean }
+    | string
+    | null
+    | undefined;
+  return Boolean(summary && typeof summary === "object" && summary.active_pause_blocked);
+}
+
 /**
  * Compute calm macro-stage + 3-state external liveness signal for collapsed left-margin rows:
  * - awaiting (pending user ruling / pause) -> amber dot + "待拍板"
@@ -1060,7 +1114,12 @@ export function resolveProjectEntryTargetRunId(
 export function deriveLiveStageProjectLiveness(
   entry: Pick<
     LiveStageProjectEntry,
-    "selection" | "statusLabel" | "latestUpdatedAtMs" | "hasAwaitingUser" | "hasFailedDelegation"
+    | "selection"
+    | "statusLabel"
+    | "latestUpdatedAtMs"
+    | "hasAwaitingUser"
+    | "hasFailedDelegation"
+    | "hasCompletedDelegation"
   >,
   nowMs: number = Date.now(),
   stallThresholdMs: number = LIVE_STAGE_STALL_THRESHOLD_MS,
@@ -1092,11 +1151,20 @@ export function deriveLiveStageProjectLiveness(
     };
   }
 
+  const isCompletedHealthy =
+    !selection.isLiveActivity &&
+    !Boolean(entry.hasFailedDelegation) &&
+    !Boolean(entry.hasAwaitingUser) &&
+    !Boolean(primaryProj?.workflow?.failed_node) &&
+    !hasActivePauseBlocked(primaryProj) &&
+    (COMPLETED_RUN_STATUSES.has(rawStatus) || isProjectEntryCompleted(entry));
+
   if (
     FAILED_RUN_STATUSES.has(rawStatus) ||
     primaryProj?.deliberation_theater?.phase === "failed" ||
     (!selection.isLiveActivity &&
-      (Boolean(primaryProj?.failure_summary) || Boolean(entry.hasFailedDelegation)))
+      (Boolean(entry.hasFailedDelegation) ||
+        (!isCompletedHealthy && hasProjectionFailure(primaryProj))))
   ) {
     return {
       state: "failed",
@@ -1144,5 +1212,275 @@ export function deriveLiveStageProjectLiveness(
     stageLabel: statusLabel,
     heartbeatLabel: "可回放",
     ageSeconds,
+  };
+}
+
+const COMPLETED_RUN_STATUSES = new Set([
+  "completed",
+  "passed",
+  "succeeded",
+  "done",
+  "verified",
+]);
+
+function isGraphNodePlanned(node: DynamicGraphNode): boolean {
+  return (
+    Boolean(node.is_planned) ||
+    node.node_state === "planned" ||
+    node.node_state === "fence_pending"
+  );
+}
+
+function isGraphNodeDone(node: DynamicGraphNode): boolean {
+  return (
+    node.status === "completed" ||
+    node.status === "passed" ||
+    node.verdict === "pass"
+  );
+}
+
+function isGraphNodeFailed(node: DynamicGraphNode): boolean {
+  return (
+    node.status === "failed" ||
+    node.verdict === "fail" ||
+    node.verdict === "stop_loss"
+  );
+}
+
+function isGraphNodeWarn(node: DynamicGraphNode): boolean {
+  return (
+    node.status === "paused" ||
+    node.status === "warning" ||
+    node.status === "cancelled" ||
+    node.verdict === "partial" ||
+    node.verdict === "unverified_only"
+  );
+}
+
+function summarizeGraphStageBuckets(graph: DynamicExecutionGraph): {
+  doneStages: number;
+  activeStages: number;
+  warnOrBadStages: number;
+} {
+  const nodes = graph.nodes ?? [];
+  const buckets: readonly (readonly DynamicGraphNode[])[] = [
+    nodes.filter((n) => n.kind === "zeus"),
+    nodes.filter((n) => n.kind === "hermes"),
+    nodes.filter((n) => n.kind === "worker"),
+    nodes.filter((n) => n.kind === "argus" || n.kind === "delivery"),
+  ];
+
+  let doneStages = 0;
+  let activeStages = 0;
+  let warnOrBadStages = 0;
+
+  for (const bucket of buckets) {
+    const actual = bucket.filter((n) => !isGraphNodePlanned(n));
+    if (actual.length === 0) continue;
+    if (actual.some((n) => n.status === "running")) {
+      activeStages += 1;
+    } else if (actual.some(isGraphNodeFailed) || actual.some(isGraphNodeWarn)) {
+      warnOrBadStages += 1;
+    } else if (actual.every(isGraphNodeDone)) {
+      doneStages += 1;
+    }
+  }
+
+  return { doneStages, activeStages, warnOrBadStages };
+}
+
+function isProjectEntryCompleted(
+  entry: Pick<
+    LiveStageProjectEntry,
+    "selection" | "hasAwaitingUser" | "hasFailedDelegation" | "hasCompletedDelegation"
+  >,
+): boolean {
+  if (
+    entry.selection.isLiveActivity ||
+    Boolean(entry.hasFailedDelegation) ||
+    Boolean(entry.hasAwaitingUser)
+  ) {
+    return false;
+  }
+  if (Boolean(entry.hasCompletedDelegation)) {
+    return true;
+  }
+  const primaryProj =
+    entry.selection.recommendedTab === "theater"
+      ? (entry.selection.theaterProjection ?? entry.selection.topologyProjection)
+      : (entry.selection.topologyProjection ?? entry.selection.theaterProjection);
+  const rawStatus = (primaryProj?.status ?? "").trim().toLowerCase();
+  if (COMPLETED_RUN_STATUSES.has(rawStatus)) return true;
+  if (primaryProj?.deliberation_theater?.phase === "completed") return true;
+  const graph = entry.selection.topologyProjection?.dynamic_execution_graph;
+  if (graph) {
+    const { doneStages } = summarizeGraphStageBuckets(graph);
+    if (doneStages >= 4) return true;
+  }
+  return false;
+}
+
+function toMonochromeDotTone(
+  liveness: Pick<LiveStageProjectLiveness, "state" | "dotTone">,
+): LiveStageMonochromeDotTone {
+  if (liveness.state === "idle" || liveness.dotTone === "ok") return "muted";
+  return liveness.dotTone;
+}
+
+/**
+ * Derive unified project-identity header copy and monochrome liveness dot for
+ * the expanded L0 floating Live Stage Panel (single and multi-project).
+ */
+export function deriveLiveStageHeaderModel(args: {
+  activeProjectEntry: LiveStageProjectEntry | null;
+  selection: LiveStageSelection;
+  effectiveTab: LiveStageTab;
+  nowMs?: number;
+}): LiveStageHeaderModel {
+  const { activeProjectEntry, selection, effectiveTab, nowMs = Date.now() } = args;
+  const targetRunId =
+    effectiveTab === "theater"
+      ? (selection.theaterRunId ?? selection.topologyRunId)
+      : (selection.topologyRunId ?? selection.theaterRunId);
+
+  let dotTone: LiveStageMonochromeDotTone = selection.isLiveActivity ? "live" : "muted";
+  let dotPulse = selection.isLiveActivity;
+  if (activeProjectEntry) {
+    const liveness = deriveLiveStageProjectLiveness(activeProjectEntry, nowMs);
+    dotTone = toMonochromeDotTone(liveness);
+    dotPulse = liveness.pulse;
+  }
+
+  const projectName = activeProjectEntry?.label?.trim() || "";
+  const topologyProj = selection.topologyProjection;
+
+  if (projectName) {
+    if (effectiveTab === "theater") {
+      return {
+        title: projectName,
+        subtitle: "Olympus Council · 议事席",
+        subtitleVariant: "editorial",
+        tooltip: targetRunId ? `${projectName} · ${targetRunId}` : projectName,
+        dotTone,
+        dotPulse,
+        targetRunId,
+      };
+    }
+
+    const runSubtitle = topologyProj?.run_id || targetRunId || "执行脉冲";
+    const hasMonoRun = Boolean(topologyProj?.run_id || targetRunId);
+    const detailSuffix = topologyProj?.title ? ` · ${topologyProj.title}` : "";
+    return {
+      title: projectName,
+      subtitle: runSubtitle,
+      subtitleVariant: hasMonoRun ? "mono" : "editorial",
+      tooltip: hasMonoRun
+        ? `${projectName} · ${runSubtitle}${detailSuffix}`
+        : projectName,
+      dotTone,
+      dotPulse,
+      targetRunId,
+    };
+  }
+
+  if (effectiveTab === "theater") {
+    return {
+      title: "Olympus Council · 议事席",
+      subtitle: targetRunId ?? "",
+      subtitleVariant: targetRunId ? "mono" : "editorial",
+      tooltip: targetRunId
+        ? `Olympus Council · 议事席 · ${targetRunId}`
+        : "Olympus Council · 议事席",
+      dotTone,
+      dotPulse,
+      targetRunId,
+    };
+  }
+
+  const fallbackTitle = topologyProj?.run_id || "执行脉冲";
+  return {
+    title: fallbackTitle,
+    subtitle: topologyProj?.title?.trim() || "",
+    subtitleVariant: "editorial",
+    tooltip: topologyProj
+      ? `${topologyProj.run_id}${topologyProj.title ? ` · ${topologyProj.title}` : ""}`
+      : "执行脉冲",
+    dotTone,
+    dotPulse,
+    targetRunId,
+  };
+}
+
+/**
+ * Derive T3 Code-style monochrome row summary (tiny semantic dot, ultra-thin
+ * 4-stage macro progress ratio, and quiet tabular status/heartbeat text) for
+ * the expanded multi-project concurrent list.
+ */
+export function deriveLiveStageProjectRowSummary(
+  entry: LiveStageProjectEntry,
+  nowMs: number = Date.now(),
+  stallThresholdMs: number = LIVE_STAGE_STALL_THRESHOLD_MS,
+): LiveStageProjectRowSummary {
+  const liveness = deriveLiveStageProjectLiveness(entry, nowMs, stallThresholdMs);
+  const dotTone = toMonochromeDotTone(liveness);
+  const statusTone: "neutral" | "warn" | "bad" =
+    liveness.state === "awaiting" || liveness.state === "stalled"
+      ? "warn"
+      : liveness.state === "failed"
+        ? "bad"
+        : "neutral";
+
+  const completed = liveness.state === "idle" && isProjectEntryCompleted(entry);
+  const statusText =
+    liveness.state === "idle"
+      ? completed
+        ? "已完成"
+        : "可回放"
+      : liveness.heartbeatLabel;
+
+  const totalStages = 4;
+  let completedStages = 0;
+  let progressRatio = 0.25;
+
+  const topoProj = entry.selection.topologyProjection;
+  const graph = topoProj?.dynamic_execution_graph;
+  if (graph) {
+    const { doneStages, activeStages, warnOrBadStages } =
+      summarizeGraphStageBuckets(graph);
+    completedStages = doneStages;
+    if (doneStages >= totalStages || completed) {
+      completedStages = totalStages;
+      progressRatio = 1;
+    } else if (doneStages === 0 && activeStages === 0 && warnOrBadStages === 0) {
+      progressRatio = liveness.state === "idle" ? 1 : 0.15;
+    } else {
+      const fractional = doneStages + activeStages * 0.5 + warnOrBadStages * 0.35;
+      progressRatio = Math.min(0.95, Math.max(0.15, fractional / totalStages));
+    }
+  } else if (entry.selection.theaterProjection?.deliberation_theater) {
+    const phase = entry.selection.theaterProjection.deliberation_theater.phase;
+    if (completed || (liveness.state === "idle" && phase === "completed")) {
+      completedStages = 1;
+      progressRatio = 1;
+    } else {
+      completedStages = phase === "completed" ? 1 : 0;
+      progressRatio = phase === "completed" ? 0.3 : 0.22;
+    }
+  } else if (completed) {
+    completedStages = totalStages;
+    progressRatio = 1;
+  }
+
+  return {
+    state: liveness.state,
+    dotTone,
+    pulse: liveness.pulse,
+    progressRatio: Number(progressRatio.toFixed(2)),
+    completedStages,
+    totalStages,
+    statusText,
+    statusTone,
+    stageLabel: liveness.stageLabel,
+    targetRunId: resolveProjectEntryTargetRunId(entry),
   };
 }

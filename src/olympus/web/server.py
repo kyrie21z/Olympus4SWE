@@ -2209,28 +2209,30 @@ def create_fastapi_app(
             scope_paths=payload.scope_paths,
             init_git=payload.init_git,
         )
-        started = service.supervisor.start_run(
-            title=str(payload.title or default_title),
-            raw_input=raw_input,
-            workflow_name=resolved_workflow,
-            provider_config=payload.provider_config.model_dump(exclude_none=True),
-            stage_driver=payload.stage_driver,
-            worker_driver=payload.worker_driver,
-            reviewer_driver=payload.reviewer_driver,
-            thinking_level=payload.thinking_level,
-            pi_provider=payload.pi_provider,
-            auto_approve=payload.auto_approve,
-            sync=payload.sync,
-            constraints=constraints,
-            workspace_root=scope.workspace_root,
-            workspace_id=scope.workspace_id,
-            workspace_mode=scope.workspace_mode,
-            task_type=scope.task_type,
-            base_ref=scope.base_ref,
-            scope_paths=scope.scope_paths,
-            hillclimb_config=validated_hillclimb,
-            locale=payload.locale,
-        )
+        start_kwargs: dict[str, Any] = {
+            "title": str(payload.title or default_title),
+            "raw_input": raw_input,
+            "workflow_name": resolved_workflow,
+            "provider_config": payload.provider_config.model_dump(exclude_none=True),
+            "stage_driver": payload.stage_driver,
+            "worker_driver": payload.worker_driver,
+            "reviewer_driver": payload.reviewer_driver,
+            "thinking_level": payload.thinking_level,
+            "pi_provider": payload.pi_provider,
+            "auto_approve": payload.auto_approve,
+            "sync": payload.sync,
+            "constraints": constraints,
+            "workspace_root": scope.workspace_root,
+            "workspace_id": scope.workspace_id,
+            "workspace_mode": scope.workspace_mode,
+            "task_type": scope.task_type,
+            "base_ref": scope.base_ref,
+            "scope_paths": scope.scope_paths,
+            "hillclimb_config": validated_hillclimb,
+        }
+        if payload.locale is not None:
+            start_kwargs["locale"] = payload.locale
+        started = service.supervisor.start_run(**start_kwargs)
         return {"ok": True, **started}
 
     @api.post(

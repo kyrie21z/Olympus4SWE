@@ -46,6 +46,7 @@ from olympus.stages.orchestrate import OrchestrateStage
 from olympus.web.schemas import CreateRunRequest
 from olympus.web.server import AriadneApp, create_fastapi_app
 from olympus.web.zeus_schemas import (
+    CreateZeusThreadRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
     SteerZeusThreadRequest,
@@ -622,3 +623,264 @@ def test_zeus_service_persists_locale_and_web_api_accepts_optional_locale(
         json={"message": "Follow up without locale", "mode": "queue", "record_only": True},
     )
     assert sent_compat.status_code == 200, sent_compat.text
+
+
+def test_mid_run_locale_switch_persists_session_locale_updated_for_stage2_argus(
+    tmp_path: Path,
+) -> None:
+    """P1-1 regression: resuming a paused run under a new UI locale updates Argus lock."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    state_dir = tmp_path / "state"
+    runner_en = SessionRunner(
+        SessionConfig(
+            workspace_root=repo,
+            state_dir=state_dir,
+            provider="mock",
+            locale="en",
+        )
+    )
+    run_id, definition, raw_input = runner_en.create_run(goal="Implement REST endpoint")
+    store = runner_en.store
+
+    # Simulate resuming/driving the same run after user switched UI locale to "zh".
+    runner_zh = SessionRunner(
+        SessionConfig(
+            workspace_root=repo,
+            state_dir=state_dir,
+            provider="mock",
+            locale="zh",
+        )
+    )
+    runner_zh._drive(
+        run_id=run_id,
+        raw_input=raw_input,
+        start_from=None,
+        definition=definition,
+    )
+    locale_events = [
+        ev for ev in store.list_events(run_id) if ev.event_type == "session.locale_updated"
+    ]
+    assert len(locale_events) == 1
+    assert locale_events[0].payload.get("locale") == "zh"
+
+    # Idempotency: driving again with the same locale does not emit a duplicate event.
+    runner_zh._drive(
+        run_id=run_id,
+        raw_input=raw_input,
+        start_from=None,
+        definition=definition,
+    )
+    assert (
+        len([ev for ev in store.list_events(run_id) if ev.event_type == "session.locale_updated"])
+        == 1
+    )
+
+    en_goal_spec = GoalSpec(
+        goal="Implement REST endpoint",
+        requirements=[
+            RequirementItem(
+                id="REQ-1",
+                description="Return HTTP 200 on /ping",
+                acceptance_criteria=["GET /ping returns 200"],
+            )
+        ],
+    )
+    task = TaskNode(
+        task_id="T1",
+        title="Add endpoint",
+        objective="Implement /ping",
+        requirement_refs=["REQ-1"],
+        write_scope=["README.md"],
+        deliverables=["README.md"],
+        acceptance_checks=[
+            AcceptanceCheck(
+                id="CHK-1",
+                kind=CheckKind.INDEPENDENT_REVIEW,
+                description="Independent Argus review",
+            )
+        ],
+    )
+    plan = TaskPlan(
+        spec_id=en_goal_spec.spec_id,
+        spec_hash=en_goal_spec.content_hash,
+        tasks=[task],
+    )
+    stage = OrchestrateStage(
+        store=store,
+        provider=MockLLMProvider(),
+        workspace_root=repo,
+        sandbox_root=tmp_path / "sandboxes",
+    )
+    from olympus.harness.worktree import SandboxHandle
+
+    sandbox = SandboxHandle(
+        repo_root=repo,
+        workspace_path=repo,
+        base_commit="HEAD",
+        is_git_worktree=False,
+    )
+    art_dir = tmp_path / "art"
+    art_dir.mkdir()
+    diff_path = art_dir / "diff.patch"
+    diff_path.write_text("", encoding="utf-8")
+
+    verdict_json = ReviewVerdict(
+        task_id="T1", attempt=1, passed=True, summary="通过。", findings=[]
+    ).model_dump_json()
+    global_verdict_json = ReviewVerdict(
+        task_id="post-dag", attempt=1, passed=True, summary="通过。", findings=[]
+    ).model_dump_json()
+
+    driver_single = _CapturingVerifierDriver(verdict_json)
+    stage._run_independent_review(
+        run_id=run_id,
+        spec=en_goal_spec,
+        task=task,
+        sandbox=sandbox,
+        diff_text="",
+        diff_path=diff_path,
+        check_summary="ok",
+        art_dir=art_dir,
+        reviewer=(driver_single, None),
+    )
+    assert "Simplified Chinese (简体中文)" in driver_single.requests[0].system_prompt
+
+    run_dir = tmp_path / "run_dir"
+    (run_dir / "accepted_overlay").mkdir(parents=True)
+    driver_global = _CapturingVerifierDriver(global_verdict_json)
+    stage._review_composed_delivery(
+        run_id=run_id,
+        spec=en_goal_spec,
+        plan=plan,
+        reviewer=(driver_global, None),
+        run_dir=run_dir,
+        repair_round=0,
+    )
+    assert "Simplified Chinese (简体中文)" in driver_global.requests[0].system_prompt
+
+
+def test_live_in_flight_steer_persists_updated_zeus_thread_locale(tmp_path: Path) -> None:
+    """P1-2 regression: live native steer immediately updates zeus_threads.locale."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    olympus_home = tmp_path / "olympus_home"
+    run_store = RunStore(tmp_path / "web" / "olympus.db")
+    app = AriadneApp(
+        store=run_store,
+        workspace_root=repo,
+        olympus_home=olympus_home,
+    )
+    bridge = app.zeus_bridge
+    created = bridge.create_thread(CreateZeusThreadRequest())
+    tid = created.thread.thread_id
+    gstore = GlobalStore(olympus_home / "global.db")
+    gstore.update_zeus_thread_locale(tid, "en")
+    assert gstore.get_zeus_thread(tid).locale == "en"
+
+    class _FakeSteerHandle:
+        supports_steer = True
+
+        def __init__(self) -> None:
+            self.steered_messages: list[str] = []
+
+        def steer(self, text: str, *, source: str = "user_web") -> bool:
+            del source
+            self.steered_messages.append(text)
+            return True
+
+        def cancel(self, *, reason: str = "cancelled") -> None:
+            del reason
+
+    handle = _FakeSteerHandle()
+    with bridge._lock:
+        turn, _ = bridge._reserve_turn_locked(tid)
+        bridge._active_handle_by_thread[tid] = (turn.turn_id, handle)  # type: ignore[assignment]
+
+    resp = bridge.steer_thread(
+        tid,
+        SteerZeusThreadRequest(
+            message="请用简体中文完成验收",
+            mode="steer",
+            locale="zh",
+        ),
+    )
+    assert resp.action == "steered"
+    assert handle.steered_messages == ["请用简体中文完成验收"]
+    assert gstore.get_zeus_thread(tid).locale == "zh"
+
+
+def test_worker_orchestrator_cjk_fallback_survives_trailing_ascii_message(
+    tmp_path: Path,
+) -> None:
+    """Nit-2 regression: trailing 'ok' after Chinese prompt still locks Simplified Chinese."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_hermes_thread(workspace_root=repo)
+    store.append_hermes_message(
+        thread.thread_id, role="user", content="请帮我实现极简黑白卡片流并验收"
+    )
+    store.append_hermes_message(thread.thread_id, role="assistant", content="好的")
+    store.append_hermes_message(thread.thread_id, role="user", content="ok")
+
+    vault = HoldoutVault(olympus_home=olympus_home, project_slug="demo-cli")
+    vault.ensure_layout()
+    vault.save_launch_card(LaunchCard(project_slug="demo-cli", app_kind="cli"))
+    vault.save_holdout_case(
+        HoldoutCase(
+            case_id="smoke-check",
+            title="CLI smoke test",
+            domain="core",
+            kind="browser",
+            steps=["Check output"],
+        )
+    )
+    en_spec = AcceptanceSpec(
+        project_slug="demo-cli",
+        task_summary="English-only spec",
+        criteria=[
+            AcceptanceCriterion(
+                criterion_id="REQ-1",
+                title="English criterion",
+                description="Output must be valid.",
+            )
+        ],
+    )
+    vault.save_acceptance_spec(en_spec)
+
+    receipt_json = json.dumps(
+        {
+            "summary": "已完成验证。",
+            "items": [],
+            "findings": [],
+            "artifact_paths": [],
+            "unverified_dependencies": [],
+        },
+        ensure_ascii=False,
+    )
+    fake_driver = _CapturingVerifierDriver(f"```json\n{receipt_json}\n```")
+    from olympus.harness.driver import DriverRegistry
+
+    orchestrator = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        provider=MockLLMProvider(),
+        project_slug="demo-cli",
+        olympus_home=olympus_home,
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+        driver_registry=DriverRegistry(factories={"fake_verifier": lambda: fake_driver}),
+    )
+    try:
+        orchestrator.run_independent_verification(
+            thread.thread_id,
+            acceptance_spec_hash=en_spec.content_hash,
+            driver="fake_verifier",
+        )
+    finally:
+        orchestrator.shutdown(wait=False)
+
+    assert len(fake_driver.requests) == 1
+    assert "Simplified Chinese (简体中文)" in fake_driver.requests[0].system_prompt

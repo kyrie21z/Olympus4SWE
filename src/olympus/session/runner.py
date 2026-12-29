@@ -52,7 +52,7 @@ from olympus.core.global_contracts import (
     classify_escalation_risk_and_category,
 )
 from olympus.core.global_store import GlobalStore, open_sqlite_readonly, resolve_olympus_home
-from olympus.core.locale import normalize_locale
+from olympus.core.locale import extract_locale_from_events, normalize_locale
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.engine import END, run_graph
 from olympus.graph.loader import (
@@ -1374,7 +1374,19 @@ class SessionRunner:
         # over self.config defaults so explicit start() overrides stay consistent across resume.
         started_meta: dict[str, Any] = {}
         started_hc: dict[str, Any] | None = None
-        for event in self.store.list_events(run_id):
+        run_events = self.store.list_events(run_id)
+        norm_cfg_locale = normalize_locale(self.config.locale)
+        if norm_cfg_locale is not None:
+            latest_event_locale, _ = extract_locale_from_events(run_events)
+            if latest_event_locale != norm_cfg_locale:
+                self.store.append_event(
+                    run_id=run_id,
+                    stage="session",
+                    event_type="session.locale_updated",
+                    actor="session",
+                    payload={"locale": norm_cfg_locale},
+                )
+        for event in run_events:
             if event.event_type != "session.started":
                 continue
             ev_meta = event.payload.get("metadata")

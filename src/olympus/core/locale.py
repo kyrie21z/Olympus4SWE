@@ -141,16 +141,21 @@ def extract_locale_from_events(events: Sequence[Any]) -> tuple[UiLocale | None, 
             raw_in = payload.get("raw_input")
             if isinstance(raw_in, str) and raw_in.strip():
                 raw_inputs.append(raw_in.strip())
-            if found_locale is None:
-                direct = normalize_locale(payload.get("locale"))
-                if direct is not None:
-                    found_locale = direct
-                else:
-                    metadata = payload.get("metadata")
-                    if isinstance(metadata, Mapping):
-                        meta_loc = normalize_locale(metadata.get("locale"))
-                        if meta_loc is not None:
-                            found_locale = meta_loc
+        if event_type in (
+            "session.started",
+            "session.continued",
+            "session.locale_updated",
+            "graph.input_recorded",
+        ) and found_locale is None:
+            direct = normalize_locale(payload.get("locale"))
+            if direct is not None:
+                found_locale = direct
+            else:
+                metadata = payload.get("metadata")
+                if isinstance(metadata, Mapping):
+                    meta_loc = normalize_locale(metadata.get("locale"))
+                    if meta_loc is not None:
+                        found_locale = meta_loc
     return found_locale, raw_inputs
 
 

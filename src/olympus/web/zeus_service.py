@@ -1878,6 +1878,8 @@ class ZeusWebBridge:
                         )
                 if steered:
                     wstore = self._writable_store()
+                    if req.locale is not None:
+                        wstore.update_zeus_thread_locale(thread_id, req.locale)
                     latest_thread = wstore.get_zeus_thread(thread_id)
                     with self._lock:
                         cur = self._turns.get(existing_turn_id)

@@ -3220,24 +3220,30 @@ class HermesToolkit:
         if orchestrator is None or self.thread_id is None:
             return "Error: Worker orchestrator is not enabled for run_independent_verification."
         try:
-            result = orchestrator.run_independent_verification(
-                self.thread_id,
-                worker_id=(
+            verify_kwargs: dict[str, Any] = {
+                "worker_id": (
                     str(arguments["worker_id"]).strip()
                     if arguments.get("worker_id")
                     else None
                 ),
-                risk_tier=arguments.get("risk_tier"),
-                focus_domains=arguments.get("focus_domains") or (),
-                acceptance_spec_hash=(
+                "risk_tier": arguments.get("risk_tier"),
+                "focus_domains": arguments.get("focus_domains") or (),
+                "acceptance_spec_hash": (
                     str(arguments["acceptance_spec_hash"]).strip()
                     if arguments.get("acceptance_spec_hash")
                     else None
                 ),
-                driver=(str(arguments["driver"]).strip() if arguments.get("driver") else None),
-                model=(str(arguments["model"]).strip() if arguments.get("model") else None),
-                timeout_s=int(arguments.get("timeout_s") or 600),
-                locale=self.locale,
+                "driver": (
+                    str(arguments["driver"]).strip() if arguments.get("driver") else None
+                ),
+                "model": (str(arguments["model"]).strip() if arguments.get("model") else None),
+                "timeout_s": int(arguments.get("timeout_s") or 600),
+            }
+            if self.locale is not None:
+                verify_kwargs["locale"] = self.locale
+            result = orchestrator.run_independent_verification(
+                self.thread_id,
+                **verify_kwargs,
             )
         except (WorkerGuardrailError, ValueError, OSError) as exc:
             err = f"Error: {exc}"

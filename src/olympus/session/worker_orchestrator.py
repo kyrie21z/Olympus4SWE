@@ -2413,17 +2413,20 @@ class WorkerOrchestrator:
             env_root=self.workspace_root,
         )
         resolved_locale = normalize_locale(locale)
-        latest_user_request: str | None = None
+        user_request_text: str | None = None
         try:
             if resolved_locale is None:
                 thread_record = self.store.get_hermes_thread(thread_id)
                 if thread_record is not None:
                     resolved_locale = normalize_locale(thread_record.locale)
             thread_messages = self.store.list_hermes_messages(thread_id)
-            for msg in reversed(thread_messages):
-                if msg.role == "user" and msg.content.strip():
-                    latest_user_request = msg.content.strip()
-                    break
+            user_texts = [
+                msg.content.strip()
+                for msg in thread_messages
+                if msg.role == "user" and msg.content.strip()
+            ]
+            if user_texts:
+                user_request_text = "\n".join(user_texts[-10:])
         except Exception:  # noqa: BLE001 - verification still falls back to acceptance_spec
             pass
 
@@ -2440,7 +2443,7 @@ class WorkerOrchestrator:
             deterministic_holdout_items=det_items,
             test_diff_audit=test_diff_audit_payload,
             locale=resolved_locale,
-            user_request=latest_user_request,
+            user_request=user_request_text,
         )
 
         verifier_actor = f"hermes_verifier:round_{next_round}"

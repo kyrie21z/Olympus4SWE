@@ -247,6 +247,14 @@ export const EN: Record<string, string> = {
   "筛选提供方或模型名…": "Filter provider or model…",
   "正在探测模型提供方与外部驱动…": "Detecting model providers & external drivers…",
   "自定义模型 ID": "Custom Model ID",
+  "自定义模型 ID…": "Custom model ID…",
+  "搜索模型或引擎…": "Search models or providers…",
+  "清空搜索": "Clear search",
+  "引擎与模型提供方": "Engines & model providers",
+  "跨引擎搜索结果": "Matching models across providers",
+  "可选模型列表": "Available models",
+  "没有匹配的模型，请调整关键词。": "No matching models. Try another keyword.",
+  "切换思考档位": "Switch thinking level",
   "例如 claude-sonnet-4-5": "e.g. claude-sonnet-4-5",
   "应用": "Apply",
   "未配置": "Unconfigured",
@@ -842,6 +850,13 @@ export const EN: Record<string, string> = {
   "等待执行事件…": "Waiting for execution events…",
   "刚刚": "now",
   "{m}分前": "{m}m",
+  "展开项目侧边栏": "Open project sidebar",
+  "收起项目侧边栏": "Collapse project sidebar",
+  "展开项目侧边栏 ({name})": "Open project sidebar ({name})",
+  "项目侧边栏": "Project sidebar",
+  "当前工作台暂无关联项目。发送包含 @项目 的对话或在左侧绑定项目后，可在此一键展开同项目历史上下文。":
+    "No linked project context yet. Mention @project in chat or bind a project in the left sidebar to recall it here.",
+  "打开左侧项目列表": "Open project list",
 };
 
 export const ZH: Record<string, string> = {};

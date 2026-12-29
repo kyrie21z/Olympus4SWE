@@ -83,7 +83,11 @@ body[data-rail="collapsed"] .thread-list,
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  padding: var(--space-4) var(--space-6) 0;
+  padding: var(--space-3) var(--space-6) 0;
+}
+
+.stage-inline:not(:has(> :not([hidden]))) {
+  display: none;
 }
 
 .intent-card {
@@ -137,7 +141,63 @@ body[data-rail="collapsed"] .thread-list,
   color: var(--text-secondary);
 }
 
-.stage-live-panel,
+.stage-live-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  padding: 0 0 var(--space-3);
+  border: 0;
+  border-block-end: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+}
+
+.stage-live-bar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  flex-wrap: wrap;
+}
+
+.stage-live-primary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  min-inline-size: 0;
+  flex: 1 1 320px;
+}
+
+.stage-live-title {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--text-ink);
+  white-space: nowrap;
+}
+
+.stage-live-node {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-live-meta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-live-meta .run-progress-note {
+  font-size: var(--text-xs);
+}
+
 .task-dag-section {
   display: flex;
   flex-direction: column;
@@ -152,9 +212,9 @@ body[data-rail="collapsed"] .thread-list,
   gap: var(--space-3);
   margin: 0;
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--rule);
+  border: 0;
   border-radius: var(--radius);
-  background: var(--surface-raised);
+  background: var(--surface-sunk);
   font-size: var(--text-sm);
 }
 

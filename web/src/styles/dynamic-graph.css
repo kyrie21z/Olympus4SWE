@@ -7,22 +7,23 @@
   .dg-shell {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    border-radius: var(--radius-lg);
-    border: 1px solid var(--border);
-    background: var(--card);
+    gap: var(--space-4);
+    padding: 0;
+    border-radius: 0;
+    border: 0;
+    background: transparent;
   }
 
   .dg-benchmark-strip {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
     border-radius: var(--radius);
-    border: 1px solid color-mix(in srgb, var(--info) 30%, var(--border));
-    background: color-mix(in srgb, var(--info-surface) 45%, var(--card));
+    border: 0;
+    border-inline-start: 3px solid var(--info);
+    background: color-mix(in srgb, var(--info-surface) 55%, var(--surface-bg));
     font-size: var(--text-xs);
     color: var(--foreground);
   }
@@ -59,31 +60,32 @@
   }
 
   .dg-lane-nodes {
-    max-height: 196px;
+    max-height: 260px;
     overflow-y: auto;
   }
 
   .dg-header {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--border);
+    gap: var(--space-2) var(--space-4);
+    padding-bottom: 0;
+    border-bottom: 0;
   }
 
   .dg-header-title {
     display: flex;
-    align-items: center;
-    gap: 8px;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--space-2);
     min-width: 0;
   }
 
   .dg-kicker {
     font-size: var(--text-sm);
     font-weight: 500;
-    letter-spacing: 0.02em;
+    letter-spacing: 0.01em;
     color: var(--foreground);
   }
 
@@ -96,19 +98,64 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: var(--space-2) var(--space-4);
+  }
+
+  .dg-metric-item {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    font-family: var(--face-mono);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+
+  .dg-metric-item[data-tone="ok"],
+  .dg-metric-item[data-tone="live"],
+  .dg-metric-item[data-tone="warn"],
+  .dg-metric-item[data-tone="bad"] {
+    color: var(--foreground);
+  }
+
+  .dg-metric-item[data-tone="ok"]::before,
+  .dg-metric-item[data-tone="live"]::before,
+  .dg-metric-item[data-tone="warn"]::before,
+  .dg-metric-item[data-tone="bad"]::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: var(--shape-circle);
+    flex-shrink: 0;
+  }
+
+  .dg-metric-item[data-tone="ok"]::before {
+    background: var(--success);
+  }
+
+  .dg-metric-item[data-tone="live"]::before {
+    background: var(--info);
+  }
+
+  .dg-metric-item[data-tone="warn"]::before {
+    background: var(--warning);
+  }
+
+  .dg-metric-item[data-tone="bad"]::before {
+    background: var(--error);
   }
 
   .dg-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 3px 9px;
+    gap: var(--space-1);
+    padding: 2px var(--space-2);
     border-radius: var(--shape-chip);
     font-size: var(--text-xs);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
-    border: 1px solid var(--border);
+    border: 0;
     background: var(--secondary);
     color: var(--foreground);
   }
@@ -116,37 +163,33 @@
   .dg-pill[data-tone="ok"] {
     background: var(--success-surface);
     color: var(--success-foreground);
-    border-color: color-mix(in srgb, var(--success) 38%, transparent);
   }
 
   .dg-pill[data-tone="warn"] {
     background: var(--warning-surface);
     color: var(--warning-foreground);
-    border-color: color-mix(in srgb, var(--warning) 42%, transparent);
   }
 
   .dg-pill[data-tone="bad"] {
     background: var(--error-surface);
     color: var(--error-foreground);
-    border-color: color-mix(in srgb, var(--error) 42%, transparent);
   }
 
   .dg-pill[data-tone="live"] {
     background: var(--info-surface);
     color: var(--info-foreground);
-    border-color: color-mix(in srgb, var(--info) 42%, transparent);
   }
 
   .dg-pill[data-tone="planned"] {
-    background: color-mix(in srgb, var(--secondary) 68%, var(--card));
+    background: color-mix(in srgb, var(--secondary) 75%, var(--surface-bg));
     color: var(--muted-foreground);
-    border: 1.5px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
+    border: 1px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
   }
 
   .dg-pill[data-tone="fence"] {
-    background: color-mix(in srgb, var(--warning-surface) 58%, var(--card));
+    background: color-mix(in srgb, var(--warning-surface) 60%, var(--surface-bg));
     color: var(--warning-foreground);
-    border: 1.5px dashed color-mix(in srgb, var(--warning) 58%, var(--border));
+    border: 1px dashed color-mix(in srgb, var(--warning) 55%, var(--border));
   }
 
   .dg-flow {
@@ -216,19 +259,21 @@
   .dg-lane {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: var(--space-2);
     min-width: 0;
-    padding: 8px;
+    padding: var(--space-3);
     border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: color-mix(in srgb, var(--secondary) 55%, var(--card));
+    border: 0;
+    background: color-mix(in srgb, var(--secondary) 88%, var(--border));
   }
 
   .dg-lane-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: var(--space-2);
+    padding-bottom: var(--space-2);
+    border-bottom: 1px solid var(--rule);
     font-size: var(--text-xs);
     font-weight: 500;
     text-transform: uppercase;
@@ -239,17 +284,19 @@
   .dg-lane-count {
     font-family: var(--face-mono);
     font-variant-numeric: tabular-nums;
-    padding: 1px 6px;
-    border-radius: var(--shape-chip);
-    background: var(--card);
-    border: 1px solid var(--border);
-    color: var(--foreground);
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    border: 0;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .dg-lane-nodes {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: var(--space-2);
     min-width: 0;
   }
 
@@ -283,10 +330,10 @@
   }
 
   .dg-connector[data-planned="true"] .dg-connector-label {
-    padding: 1px 6px;
-    border-radius: var(--shape-chip);
-    border: 1px dashed color-mix(in srgb, var(--muted-foreground) 48%, var(--border));
-    background: color-mix(in srgb, var(--secondary) 45%, transparent);
+    padding: 0;
+    border-radius: 0;
+    border: 0;
+    background: transparent;
   }
 
   .dg-inline-edge {
@@ -334,22 +381,22 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: var(--space-1);
     width: 100%;
     text-align: left;
-    padding: 7px 9px;
+    padding: var(--space-2) var(--space-3);
     border-radius: var(--radius);
-    border: 1px solid var(--border);
+    border: 1px solid var(--rule);
     border-left-width: 3px;
-    background: var(--card);
+    background: var(--surface-raised);
     color: var(--foreground);
     cursor: pointer;
     transition: border-color var(--motion-fast), background-color var(--motion-fast);
   }
 
   .dg-node:hover {
-    border-color: color-mix(in srgb, var(--primary) 65%, var(--border));
-    background: color-mix(in srgb, var(--primary) 4%, var(--card));
+    border-color: color-mix(in srgb, var(--primary) 65%, var(--rule));
+    background: var(--surface-raised);
   }
 
   .dg-node:focus-visible {
@@ -359,9 +406,9 @@
 
   .dg-node[data-selected="true"] {
     border-color: var(--primary);
-    outline: 2px solid color-mix(in srgb, var(--primary) 30%, transparent);
+    outline: 2px solid color-mix(in srgb, var(--primary) 26%, transparent);
     outline-offset: 0;
-    background: color-mix(in srgb, var(--primary) 6%, var(--card));
+    background: var(--surface-raised);
   }
 
   .dg-node[data-tone="ok"] {
@@ -422,6 +469,13 @@
     font-weight: 500;
     color: var(--muted-foreground);
     min-width: 0;
+    overflow: hidden;
+  }
+
+  .dg-node-god > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .dg-dot {
@@ -462,7 +516,7 @@
   .dg-node-badge {
     display: inline-flex;
     align-items: center;
-    padding: 1px 6px;
+    padding: 1px var(--space-2);
     border-radius: var(--shape-chip);
     font-size: var(--text-xs);
     font-weight: 500;
@@ -470,6 +524,19 @@
     flex-shrink: 0;
     background: var(--secondary);
     color: var(--foreground);
+  }
+
+  .dg-node-badge[data-prominent="false"] {
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted-foreground);
+    font-weight: 400;
+  }
+
+  .dg-node-badge[data-prominent="false"][data-tone="ok"] {
+    background: transparent;
+    color: var(--success-foreground);
   }
 
   .dg-node-badge[data-tone="ok"] {
@@ -493,24 +560,25 @@
   }
 
   .dg-node-badge[data-tone="planned"] {
-    background: color-mix(in srgb, var(--secondary) 75%, var(--card));
+    background: transparent;
     color: var(--muted-foreground);
-    border: 1px dashed color-mix(in srgb, var(--muted-foreground) 48%, var(--border));
+    border: 0;
+    padding: 0;
   }
 
   .dg-node-badge[data-tone="fence"] {
-    background: color-mix(in srgb, var(--warning-surface) 75%, var(--card));
+    background: var(--warning-surface);
     color: var(--warning-foreground);
-    border: 1px dashed color-mix(in srgb, var(--warning) 55%, var(--border));
+    border: 0;
   }
 
   .dg-materialized-chip {
     display: inline-flex;
     align-items: center;
-    padding: 0 5px;
+    padding: 0 var(--space-1);
     border-radius: var(--shape-chip);
-    border: 1px solid color-mix(in srgb, var(--success) 35%, var(--border));
-    background: color-mix(in srgb, var(--success-surface) 60%, var(--card));
+    border: 0;
+    background: var(--success-surface);
     color: var(--success-foreground);
   }
 
@@ -535,11 +603,12 @@
     margin: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 8px 10px;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
     border-radius: var(--radius);
-    border: 1.5px dashed color-mix(in srgb, var(--muted-foreground) 40%, var(--border));
-    background: color-mix(in srgb, var(--secondary) 32%, var(--card));
+    border: 0;
+    border-inline-start: 2px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
     font-size: var(--text-xs);
   }
 
@@ -608,25 +677,26 @@
   .dg-inspector {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: color-mix(in srgb, var(--secondary) 45%, var(--card));
+    gap: var(--space-3);
+    padding: var(--space-4) 0 0;
+    border-radius: 0;
+    border: 0;
+    border-top: 1px solid var(--rule);
+    background: transparent;
   }
 
   .dg-inspector-head {
     display: flex;
     flex-wrap: wrap;
-    align-items: flex-start;
+    align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
+    gap: var(--space-2) var(--space-4);
   }
 
   .dg-inspector-title {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: var(--space-1);
     min-width: 0;
   }
 
@@ -646,17 +716,19 @@
   .dg-inspector-stats {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
   }
 
   .dg-inspector-summary {
     margin: 0;
-    padding: 8px 10px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--card);
+    padding: var(--space-1) 0 var(--space-1) var(--space-3);
+    border-radius: 0;
+    border: 0;
+    border-inline-start: 2px solid var(--rule-hard);
+    background: transparent;
     font-size: var(--text-xs);
-    line-height: 1.5;
+    line-height: 1.55;
     color: var(--foreground);
     overflow-wrap: anywhere;
   }
@@ -675,8 +747,8 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    max-height: 220px;
+    gap: 0;
+    max-height: 240px;
     overflow-y: auto;
   }
 
@@ -684,12 +756,17 @@
     display: flex;
     align-items: baseline;
     flex-wrap: wrap;
-    gap: 6px 8px;
-    padding: 6px 9px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--card);
+    gap: var(--space-1) var(--space-2);
+    padding: var(--space-2) 0;
+    border-radius: 0;
+    border: 0;
+    border-bottom: 1px solid var(--rule);
+    background: transparent;
     font-size: var(--text-xs);
+  }
+
+  .dg-action-row:last-child {
+    border-bottom: 0;
   }
 
   .dg-action-mark {
@@ -718,11 +795,11 @@
   .dg-action-tool {
     font-family: var(--face-mono);
     font-size: var(--text-xs);
-    padding: 1px 6px;
+    padding: 1px var(--space-2);
     border-radius: var(--radius);
     background: var(--secondary);
     color: var(--foreground);
-    border: 1px solid var(--border);
+    border: 0;
   }
 
   .dg-action-label {
@@ -754,25 +831,25 @@
   .dg-breakdown {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border);
+    gap: var(--space-2);
+    padding-top: var(--space-3);
+    border-top: 1px solid var(--rule);
   }
 
   .dg-breakdown-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-    gap: 8px;
+    gap: var(--space-2);
   }
 
   .dg-role-cell {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 8px 10px;
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-3);
     border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: color-mix(in srgb, var(--secondary) 35%, var(--card));
+    border: 0;
+    background: color-mix(in srgb, var(--secondary) 85%, var(--surface-bg));
   }
 
   .dg-role-top {

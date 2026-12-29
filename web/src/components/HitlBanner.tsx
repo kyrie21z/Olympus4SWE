@@ -420,11 +420,34 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
     const eventSeq = nonClarificationPause.eventSeq;
     const reasonText =
       nonClarificationPause.reason || localized || t("工作流节点已暂停，未附带详细原因");
+    const hermesWorkers = projection.hermes_workers ?? [];
+    const hasActiveHermesWorker = hermesWorkers.some(
+      (w) => w.status === "running" || w.status === "queued",
+    );
+    const interruptedWorker = !hasActiveHermesWorker
+      ? hermesWorkers.find(
+          (w) => w.status === "cancelled" || w.status === "failed" || w.status === "timed_out",
+        )
+      : undefined;
+    const interruptedSummary =
+      interruptedWorker &&
+      (!interruptedWorker.stop_reason || !reasonText.includes(interruptedWorker.stop_reason))
+        ? [
+            interruptedWorker.status === "cancelled"
+              ? t("⚠ 执行已中断（已取消） · {role}", { role: interruptedWorker.role })
+              : interruptedWorker.status === "timed_out"
+                ? t("✕ 执行已中断（超时） · {role}", { role: interruptedWorker.role })
+                : t("✕ 执行已中断（失败） · {role}", { role: interruptedWorker.role }),
+            interruptedWorker.stop_reason,
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : null;
     return (
       <section
         className="hitl-banner pause-reason-card"
         id="hitl-banner"
-        data-tone="warn"
+        data-tone={interruptedWorker && interruptedWorker.status !== "cancelled" ? "danger" : "warn"}
         data-kind={gateBanner?.kind || "stage_paused"}
         data-pause-kind={nonClarificationPause.pauseKind}
         aria-live="polite"
@@ -436,31 +459,44 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
               <span>{t("运行已暂停 · 阶段受阻")}</span>
             </p>
             <div className="pause-reason-meta">
-              <Badge variant="warn" id="pause-reason-stage">
+              <span className="pause-reason-meta-item" id="pause-reason-stage">
                 {t("阶段 / 节点：{node}", {
                   node: nodeLabel !== rawNode ? `${nodeLabel} (${rawNode})` : rawNode,
                 })}
-              </Badge>
-              <Badge variant="muted" id="pause-reason-kind">
+              </span>
+              <span className="pause-reason-meta-sep" aria-hidden="true">·</span>
+              <span className="pause-reason-meta-item" id="pause-reason-kind">
                 {showRawKind ? `${kindLabel} (${nonClarificationPause.pauseKind})` : kindLabel}
-              </Badge>
+              </span>
               {eventSeq !== undefined && (
-                <button
-                  type="button"
-                  className="pause-reason-event-link"
-                  id="pause-reason-event-ref"
-                  onClick={() =>
-                    workbench.openOracleTab(projection.run_id, { view: "events", eventSeq })
-                  }
-                >
-                  #{eventSeq} ↗
-                </button>
+                <>
+                  <span className="pause-reason-meta-sep" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    className="pause-reason-event-link"
+                    id="pause-reason-event-ref"
+                    onClick={() =>
+                      workbench.openOracleTab(projection.run_id, { view: "events", eventSeq })
+                    }
+                  >
+                    #{eventSeq} ↗
+                  </button>
+                </>
               )}
             </div>
           </div>
           <p className="pause-reason-message" id="pause-reason-message">
             {reasonText}
           </p>
+          {interruptedSummary && interruptedWorker && (
+            <p
+              className="pause-reason-worker-note"
+              data-testid="pause-reason-worker-note"
+              data-tone={interruptedWorker.status === "cancelled" ? "warn" : "bad"}
+            >
+              {interruptedSummary}
+            </p>
+          )}
           <p className="hitl-detail" id="hitl-detail">
             {t("请先排查上述阻塞原因，修复后可从当前断点重试，或在事件浏览器中查看完整上下文。")}
           </p>

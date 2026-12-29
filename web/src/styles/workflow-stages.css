@@ -490,16 +490,25 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .wf-hermes-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: var(--space-2);
+  gap: var(--space-2) var(--space-4);
   padding-block-end: var(--space-2);
   border-block-end: 1px solid var(--rule);
+}
+
+.wf-hermes-board[data-has-graph="true"] .wf-hermes-head {
+  padding-block-end: 0;
+  border-block-end: 0;
 }
 
 .wf-hermes-head-main {
@@ -524,44 +533,66 @@
 .wf-hermes-summary {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-1);
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
 }
 
 .wf-hermes-count {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
-  border: 1px solid var(--rule);
-  border-radius: var(--shape-pill);
-  background: var(--surface-sunk);
-  color: var(--text-secondary);
+  gap: var(--space-1);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
   font-family: var(--face-mono);
   font-size: var(--text-xs);
-  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.wf-hermes-count[data-tone="live"]::before,
+.wf-hermes-count[data-tone="ok"]::before,
+.wf-hermes-count[data-tone="warn"]::before,
+.wf-hermes-count[data-tone="bad"]::before {
+  content: "";
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: var(--shape-circle);
+  flex: none;
 }
 
 .wf-hermes-count[data-tone="live"] {
-  border-color: var(--live);
-  background: var(--live-soft);
-  color: var(--live);
+  color: var(--text-ink);
+}
+
+.wf-hermes-count[data-tone="live"]::before {
+  background: var(--live);
 }
 
 .wf-hermes-count[data-tone="ok"] {
-  border-color: var(--ok);
-  background: var(--ok-soft);
-  color: var(--ok);
+  color: var(--text-secondary);
+}
+
+.wf-hermes-count[data-tone="ok"]::before {
+  background: var(--ok);
 }
 
 .wf-hermes-count[data-tone="warn"] {
-  border-color: var(--warn);
-  background: var(--warn-soft);
   color: var(--warn);
 }
 
+.wf-hermes-count[data-tone="warn"]::before {
+  background: var(--warn);
+}
+
 .wf-hermes-count[data-tone="bad"] {
-  border-color: var(--bad);
-  background: var(--bad-soft);
   color: var(--bad);
+}
+
+.wf-hermes-count[data-tone="bad"]::before {
+  background: var(--bad);
 }
 
 .wf-hermes-alert {
@@ -570,12 +601,13 @@
   align-items: baseline;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--warn);
+  border: 0;
+  border-inline-start: 3px solid var(--warn);
   border-radius: var(--radius);
   background: var(--warn-soft);
   color: var(--text-ink);
   font-size: var(--text-xs);
-  line-height: 1.45;
+  line-height: 1.5;
 }
 
 .wf-hermes-alert strong {
@@ -584,7 +616,7 @@
 }
 
 .wf-hermes-alert[data-tone="bad"] {
-  border-color: var(--bad);
+  border-inline-start-color: var(--bad);
   background: var(--bad-soft);
 }
 
@@ -644,9 +676,9 @@
 
 .wf-hermes-role {
   flex: none;
-  padding: 2px 8px;
-  border: 1px solid var(--rule-hard);
-  border-radius: var(--shape-pill);
+  padding: 2px var(--space-2);
+  border: 0;
+  border-radius: var(--radius);
   background: var(--surface-sunk);
   color: var(--text-ink);
   font-family: var(--face-mono);
@@ -669,10 +701,10 @@
 .wf-hermes-status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1);
   flex: 0 1 auto;
-  padding: 2px 8px;
-  border: 1px solid var(--rule);
+  padding: 2px var(--space-2);
+  border: 0;
   border-radius: var(--shape-pill);
   background: var(--surface-sunk);
   color: var(--text-secondary);
@@ -682,25 +714,21 @@
 }
 
 .wf-hermes-status[data-tone="live"] {
-  border-color: var(--live);
   background: var(--live-soft);
   color: var(--live);
 }
 
 .wf-hermes-status[data-tone="ok"] {
-  border-color: var(--ok);
   background: var(--ok-soft);
   color: var(--ok);
 }
 
 .wf-hermes-status[data-tone="warn"] {
-  border-color: var(--warn);
   background: var(--warn-soft);
   color: var(--warn);
 }
 
 .wf-hermes-status[data-tone="bad"] {
-  border-color: var(--bad);
   background: var(--bad-soft);
   color: var(--bad);
 }
@@ -732,8 +760,8 @@
 .wf-hermes-chip {
   display: inline-flex;
   align-items: center;
-  padding: 1px 7px;
-  border: 1px solid var(--rule);
+  padding: 1px var(--space-2);
+  border: 0;
   border-radius: var(--radius);
   background: var(--surface-sunk);
   color: var(--text-secondary);
@@ -746,7 +774,6 @@
 }
 
 .wf-hermes-chip[data-tone="ok"] {
-  border-color: var(--ok);
   background: var(--ok-soft);
   color: var(--ok);
 }

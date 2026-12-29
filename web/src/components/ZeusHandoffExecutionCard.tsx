@@ -21,7 +21,6 @@ import {
   resolveHandoffDetailTarget,
   resolveHandoffExecutionViewModel,
 } from "../lib/verificationTrustFlow";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { StatusDot } from "./ui/status-dot";
 
@@ -105,23 +104,14 @@ export function ZeusHandoffExecutionCard({
         (detailTarget.kind === "runs" && onOpenRuns)),
   );
 
-  const phaseTone =
+  const phaseTextClass =
     vm.phase === "repairing"
-      ? "warning"
+      ? "text-warning-foreground"
       : vm.phase === "failed"
-        ? "error"
+        ? "text-error-foreground"
         : vm.phase === "verifying"
-          ? "info"
-          : "success";
-
-  const surfaceClass =
-    vm.phase === "repairing"
-      ? "border-warning/35 bg-warning-surface/55"
-      : vm.phase === "failed"
-        ? "border-error/35 bg-error-surface/55"
-        : vm.phase === "verifying"
-          ? "border-info/35 bg-info-surface/55"
-          : "border-success/30 bg-success/[0.06]";
+          ? "text-foreground"
+          : "text-success-foreground";
 
   const showVerificationStepper =
     vm.isSpecHandoff ||
@@ -145,8 +135,7 @@ export function ZeusHandoffExecutionCard({
   return (
     <div
       className={cn(
-        "esc-live-progress-strip zeus-handoff-execution-card flex flex-col gap-2.5 rounded-xl border px-3.5 py-3 text-xs text-foreground",
-        surfaceClass,
+        "esc-live-progress-strip zeus-handoff-execution-card flex flex-col gap-2.5 rounded-xl border border-border bg-card px-3.5 py-3 text-xs text-foreground",
         className,
       )}
       role="status"
@@ -173,10 +162,18 @@ export function ZeusHandoffExecutionCard({
           />
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <UiBadge variant={phaseTone} size="sm" className="gap-1">
+              <span
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-1 text-xs font-medium",
+                  phaseTextClass,
+                )}
+              >
                 <PhaseIcon className="size-3 shrink-0" aria-hidden="true" />
                 <span>{vm.phaseBadge}</span>
-              </UiBadge>
+              </span>
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
               <span className="esc-live-progress-text min-w-0 break-words [overflow-wrap:anywhere] font-medium leading-snug text-foreground">
                 {vm.headline}
               </span>
@@ -193,9 +190,9 @@ export function ZeusHandoffExecutionCard({
           {canOpenDetail && detailTarget && (
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               size="xs"
-              className="zeus-handoff-open-detail shrink-0 gap-1 whitespace-nowrap border-border/80 bg-card/85 text-foreground hover:bg-accent hover:text-accent-foreground"
+              className="zeus-handoff-open-detail shrink-0 gap-1 whitespace-nowrap text-muted-foreground hover:text-foreground"
               onClick={() => {
                 if (detailTarget.kind === "run" && onOpenRun) {
                   onOpenRun(detailTarget.runId, "topology");
@@ -213,10 +210,10 @@ export function ZeusHandoffExecutionCard({
         </div>
       </div>
 
-      {/* Continuous 3-step trust micro-stepper (only for spec handoff / verification flows) */}
+      {/* Continuous 3-step trust micro-stepper (flat hairline typography, zero pills) */}
       {showVerificationStepper && (
       <div
-        className="zeus-handoff-stepper flex flex-wrap items-center gap-1.5 text-2xs"
+        className="zeus-handoff-stepper flex flex-wrap items-center gap-2 border-t border-border/50 pt-2 text-2xs"
         aria-label={t("连续交付阶段")}
       >
         {steps.map((step, idx) => {
@@ -225,27 +222,25 @@ export function ZeusHandoffExecutionCard({
           const isCurrent =
             vm.phase === "completed" ? false : idx === vm.activeStepIndex;
           const activeStepClass =
-            step.key === "verify"
-              ? vm.phase === "repairing"
-                ? "border-warning/45 bg-warning-surface/85 text-warning-foreground"
-                : "border-info/45 bg-info-surface/85 text-info-foreground"
-              : "border-foreground/25 bg-card text-foreground";
+            step.key === "verify" && vm.phase === "repairing"
+              ? "font-medium text-warning-foreground"
+              : "font-medium text-foreground";
           return (
-            <div key={step.key} className="inline-flex items-center gap-1.5">
+            <div key={step.key} className="inline-flex items-center gap-2">
               <span
                 className={cn(
-                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium",
+                  "inline-flex items-center gap-1.5",
                   isDone
-                    ? "border-success/35 bg-card/80 text-success-foreground"
+                    ? "text-success-foreground"
                     : isCurrent
                       ? activeStepClass
-                      : "border-border/70 bg-card/45 text-muted-foreground",
+                      : "text-muted-foreground",
                 )}
                 data-step-key={step.key}
                 data-step-state={isDone ? "done" : isCurrent ? "active" : "pending"}
               >
                 {isDone ? (
-                  <Check className="size-2.5 shrink-0 text-success" aria-hidden="true" />
+                  <Check className="size-3 shrink-0 text-success" aria-hidden="true" />
                 ) : isCurrent ? (
                   <StatusDot
                     tone={vm.phase === "repairing" ? "warn" : "live"}
@@ -261,7 +256,7 @@ export function ZeusHandoffExecutionCard({
                 <span>{step.label}</span>
               </span>
               {idx < steps.length - 1 && (
-                <span className="text-muted-foreground/60" aria-hidden="true">
+                <span className="text-muted-foreground/50" aria-hidden="true">
                   →
                 </span>
               )}
@@ -271,10 +266,10 @@ export function ZeusHandoffExecutionCard({
       </div>
       )}
 
-      {/* Same-source dual-layer progress summary (facts vs dynamic plan & fences) */}
+      {/* Same-source dual-layer progress summary (flat hairline row) */}
       {vm.planProgressSummary && (
         <div
-          className="zeus-handoff-plan-progress flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border/85 bg-card/75 px-2.5 py-1.5 text-2xs"
+          className="zeus-handoff-plan-progress flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2 text-2xs"
           data-testid="zeus-plan-progress-summary"
           data-has-soft-plan={vm.planProgress?.has_soft_plan ? "true" : "false"}
           data-includes-verify-fence={vm.planProgress?.includes_verify_fence ? "true" : "false"}
@@ -284,7 +279,7 @@ export function ZeusHandoffExecutionCard({
           </span>
           {vm.planProgress?.next_step_label ? (
             <span
-              className="max-w-[320px] truncate rounded-full border border-dashed border-border/80 bg-secondary/50 px-2 py-0.5 text-3xs text-muted-foreground"
+              className="max-w-[320px] truncate text-3xs text-muted-foreground"
               title={vm.planProgress.next_step_label}
               data-testid="zeus-plan-next-step"
             >
@@ -294,10 +289,10 @@ export function ZeusHandoffExecutionCard({
         </div>
       )}
 
-      {/* Live Hermes worker dispatch roster */}
+      {/* Live Hermes worker dispatch roster (flat hairline-divided list, zero nested boxes) */}
       {vm.totalWorkers > 0 ? (
         <div
-          className="zeus-handoff-workers flex flex-col gap-1.5 rounded-lg border border-border/75 bg-card/85 px-2.5 py-2"
+          className="zeus-handoff-workers flex flex-col gap-1.5 border-t border-border/60 pt-2"
           data-hermes-workers-count={vm.totalWorkers}
         >
           <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-muted-foreground">
@@ -322,15 +317,15 @@ export function ZeusHandoffExecutionCard({
                 : ""}
             </span>
           </div>
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-col divide-y divide-border/50">
             {vm.workers.map((worker) => (
               <div
                 key={worker.workerId}
-                className="zeus-handoff-worker-row flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-background/70 px-2 py-1.5 text-2xs"
+                className="zeus-handoff-worker-row flex flex-wrap items-center justify-between gap-2 py-1.5 text-2xs first:pt-0.5 last:pb-0"
                 data-worker-id={worker.workerId}
                 data-worker-status={worker.status}
               >
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
                   <StatusDot
                     tone={worker.tone}
                     pulse={worker.status === "running"}
@@ -339,20 +334,20 @@ export function ZeusHandoffExecutionCard({
                   <span className="shrink-0 font-medium text-foreground">
                     {worker.title}
                   </span>
-                  <UiBadge
-                    size="sm"
-                    variant={
+                  <span
+                    className={cn(
+                      "shrink-0 text-3xs font-medium",
                       worker.tone === "ok"
-                        ? "success"
+                        ? "text-success-foreground"
                         : worker.tone === "bad"
-                          ? "error"
+                          ? "text-error-foreground"
                           : worker.tone === "warn"
-                            ? "warning"
-                            : "info"
-                    }
+                            ? "text-warning-foreground"
+                            : "text-muted-foreground",
+                    )}
                   >
                     {worker.statusLabel}
-                  </UiBadge>
+                  </span>
                   <span
                     className="min-w-0 flex-1 truncate text-muted-foreground"
                     title={worker.currentTask}

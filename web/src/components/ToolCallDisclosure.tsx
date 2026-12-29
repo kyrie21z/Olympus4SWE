@@ -61,9 +61,9 @@ export function ToolCallDisclosure({ call, index }: ToolCallDisclosureProps) {
       data-tool-call-index={index}
       data-tool-call-name={formatted.name}
       data-tool-call-expanded={expanded ? "true" : "false"}
-      className="zeus-tool-call-item overflow-hidden rounded-lg border border-border/70 bg-background/60"
+      className="zeus-tool-call-item border-b border-border/50 last:border-b-0"
     >
-      <div className="flex min-w-0 items-center gap-1 px-2 py-1">
+      <div className="flex min-w-0 items-center gap-1 py-1">
         <button
           type="button"
           aria-expanded={expanded}
@@ -92,10 +92,10 @@ export function ToolCallDisclosure({ call, index }: ToolCallDisclosureProps) {
           {statusLabel && (
             <span
               className={cn(
-                "shrink-0 rounded px-1 py-0.5 font-sans text-3xs",
+                "shrink-0 font-sans text-3xs",
                 formatted.status === "ok"
-                  ? "bg-success-surface text-success-foreground"
-                  : "bg-error-surface text-error-foreground",
+                  ? "text-muted-foreground"
+                  : "text-error-foreground",
               )}
             >
               {statusLabel}
@@ -111,10 +111,10 @@ export function ToolCallDisclosure({ call, index }: ToolCallDisclosureProps) {
           aria-label={copied ? t("已复制") : t("复制工具调用")}
           title={copied ? t("已复制") : t("复制工具调用 JSON")}
           className={cn(
-            "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 font-sans text-3xs font-medium transition-colors active:scale-[0.97]",
+            "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-sans text-3xs font-medium transition-colors active:scale-[0.97]",
             copied
-              ? "border-success/25 bg-success-surface text-success-foreground"
-              : "text-muted-foreground hover:border-border/70 hover:bg-accent hover:text-foreground",
+              ? "text-success-foreground"
+              : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
           )}
         >
           {copied ? (
@@ -132,7 +132,7 @@ export function ToolCallDisclosure({ call, index }: ToolCallDisclosureProps) {
       </div>
 
       {expanded && (
-        <div className="zeus-tool-call-details flex flex-col gap-2 border-t border-border/60 bg-secondary/35 px-2.5 py-2">
+        <div className="zeus-tool-call-details flex flex-col gap-2 border-t border-border/50 bg-muted/20 px-2.5 py-2">
           {formatted.args && (
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between gap-2 font-sans text-3xs font-medium text-muted-foreground">
@@ -145,7 +145,7 @@ export function ToolCallDisclosure({ call, index }: ToolCallDisclosureProps) {
               </div>
               <pre
                 data-tool-call-section="args"
-                className="m-0 max-h-64 overflow-auto rounded-md border border-border/60 bg-background/85 p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-words text-foreground"
+                className="m-0 max-h-64 overflow-auto rounded-md bg-muted/40 p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-words text-foreground"
               >
                 {formatted.args.text}
               </pre>
@@ -164,7 +164,7 @@ export function ToolCallDisclosure({ call, index }: ToolCallDisclosureProps) {
               </div>
               <pre
                 data-tool-call-section="result"
-                className="m-0 max-h-64 overflow-auto rounded-md border border-border/60 bg-background/85 p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-words text-foreground"
+                className="m-0 max-h-64 overflow-auto rounded-md bg-muted/40 p-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-words text-foreground"
               >
                 {formatted.result.text}
               </pre>

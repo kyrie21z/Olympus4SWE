@@ -23,9 +23,7 @@ import {
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
 import { tokenizeInlineCode, tokenizeInlineMarkdown } from "../lib/inlineCode";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { Separator } from "./ui/separator";
 
 interface QAPair {
   key: string;
@@ -107,7 +105,7 @@ function renderInlineCodeNodes(text: string, keyPrefix: string) {
     tok.kind === "code" ? (
       <code
         key={`${keyPrefix}-c-${idx}`}
-        className="mx-0.5 inline rounded border border-border/65 bg-secondary/75 px-1 py-0.5 font-mono text-[0.9em] font-medium text-foreground [box-decoration-break:clone]"
+        className="mx-0.5 inline rounded bg-muted/70 px-1 py-0.5 font-mono text-[0.9em] font-medium text-foreground [box-decoration-break:clone]"
       >
         {tok.value}
       </code>
@@ -343,19 +341,19 @@ export function ProjectContextRail({
           <div className="flex items-start justify-between gap-2 border-b border-border/60 px-4 py-3">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <History className="size-3.5 shrink-0 text-primary/85" aria-hidden="true" />
+                <History className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                 <h2 className="truncate font-display text-sm font-medium tracking-tight text-foreground">
                   {displayTitle}
                 </h2>
               </div>
-              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground/80">
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
                 <span className="tabular-nums">
                   {t("同项目问答")} · {pairs.length} {t("轮")}
                 </span>
                 {autoPulled && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="text-primary/85">{t("自动召回")}</span>
+                    <span>{t("自动召回")}</span>
                   </>
                 )}
               </div>
@@ -446,50 +444,51 @@ export function ProjectContextRail({
           )}
 
           {savedNotice && (
-            <div className="flex items-center gap-1.5 border-b border-border/60 bg-primary/[0.06] px-4 py-1.5 text-2xs text-primary">
-              <Check className="size-3" />
+            <div className="flex items-center gap-1.5 border-b border-border/60 px-4 py-1.5 text-2xs text-success-foreground">
+              <Check className="size-3 shrink-0 text-success" />
               <span>{t("已保存项目语音别名")}</span>
             </div>
           )}
 
-          {/* Compact project summary + alias chips (filters raw Slug/Root path metadata) */}
+          {/* Compact project summary + flat alias list (zero pill badges) */}
           {(visibleSummaryExcerpt || hasVisibleAliases) && (
-            <div className="border-b border-border/50 px-4 py-2.5 text-2xs text-muted-foreground">
+            <div className="border-b border-border/60 px-4 py-2.5 text-2xs text-muted-foreground">
               {visibleSummaryExcerpt && (
                 <p className="m-0 line-clamp-2 leading-relaxed">{visibleSummaryExcerpt}</p>
               )}
               {hasVisibleAliases && (
-                <div className={cn("flex flex-wrap items-center gap-1", visibleSummaryExcerpt && "mt-1.5")}>
-                  <span className="text-3xs text-muted-foreground/75">{t("别名")}:</span>
-                  {data!.project.aliases!.map((alias) => (
-                    <UiBadge key={alias} size="sm" variant="muted" className="text-3xs">
-                      {alias}
-                    </UiBadge>
-                  ))}
+                <div className={cn("flex flex-wrap items-center gap-1.5", visibleSummaryExcerpt && "mt-1.5")}>
+                  <span className="text-3xs text-muted-foreground/75">{t("别名")}</span>
+                  <span className="text-border" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-mono text-3xs text-foreground/85">
+                    {data!.project.aliases!.join(" · ")}
+                  </span>
                 </div>
               )}
             </div>
           )}
 
-          {/* Chronological Q&A Stream */}
-          <div className="flex-1 overflow-y-auto px-3.5 py-3">
+          {/* Chronological Q&A Stream — T3 Code flat hairline-divided rows (zero nested boxes) */}
+          <div className="flex-1 overflow-y-auto">
             {loading && !data ? (
-              <div className="py-8 text-center text-xs text-muted-foreground">
+              <div className="px-4 py-8 text-center text-xs text-muted-foreground">
                 {t("正在拉取同项目历史问答…")}
               </div>
             ) : error ? (
-              <div className="rounded-lg border border-error/30 bg-error-surface p-3 text-xs text-error-foreground">
+              <div className="mx-4 my-3 border-l-2 border-l-error/75 pl-2.5 py-1 text-xs text-error-foreground">
                 {error}
               </div>
             ) : pairs.length === 0 ? (
-              <div className="flex flex-col items-center gap-2 py-10 text-center text-xs text-muted-foreground">
-                <MessageSquare className="size-5 text-muted-foreground/60" />
+              <div className="flex flex-col items-center gap-2 px-4 py-10 text-center text-xs text-muted-foreground">
+                <MessageSquare className="size-4 text-muted-foreground/60" />
                 <p className="m-0 max-w-[240px] leading-relaxed">
                   {t("该项目尚无历史问答记录。后续对话提及项目名称或口语别名时，问答将自动归集到此处。")}
                 </p>
               </div>
             ) : (
-              <div className="flex flex-col gap-2.5">
+              <div className="flex flex-col divide-y divide-border/50">
                 {pairs.map((pair, idx) => {
                   const isLatest = idx === pairs.length - 1;
                   return (
@@ -498,41 +497,37 @@ export function ProjectContextRail({
                       type="button"
                       data-rail-qa-anchor={pair.anchorMessageId}
                       onClick={() => onFocusMessage(pair.anchorMessageId, pair.threadId)}
-                      className={cn(
-                        "group flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3 text-left transition-colors active:scale-[0.99]",
-                        isLatest
-                          ? "border-primary/30 bg-primary/[0.035] hover:border-primary/45"
-                          : "border-border/55 bg-background/70 hover:border-border hover:bg-secondary/35",
-                      )}
+                      className="group flex w-full cursor-pointer flex-col gap-1 px-4 py-2.5 text-left transition-colors hover:bg-muted/45 active:bg-muted/65"
                     >
-                      <div className="flex items-center justify-between gap-2 font-mono text-3xs text-muted-foreground/75">
-                        <span>
-                          #{idx + 1} · {formatShortTime(pair.createdAt)}
+                      <div className="flex items-center justify-between gap-2 font-mono text-3xs tabular-nums text-muted-foreground">
+                        <span className="inline-flex items-center gap-1.5">
+                          {isLatest && (
+                            <span
+                              className="size-1.5 shrink-0 rounded-full bg-foreground/70"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span>
+                            #{idx + 1} · {formatShortTime(pair.createdAt)}
+                          </span>
                         </span>
-                        <span className={cn(isLatest && "font-medium text-primary")}>
+                        <span className={cn(isLatest ? "font-medium text-foreground" : "text-muted-foreground/80")}>
                           {isLatest ? t("最新轮次") : `gen#${pair.generation}`}
                         </span>
                       </div>
 
                       {pair.user && (
-                        <div className="text-xs font-medium leading-[1.6] text-foreground">
+                        <div className="line-clamp-2 whitespace-pre-wrap break-words text-xs font-medium leading-[1.55] text-foreground">
                           <span className="mr-1 font-normal text-muted-foreground">{t("问")}：</span>
-                          <span className="line-clamp-3 whitespace-pre-wrap break-words">
-                            <InlinePreviewMarkdown text={pair.user.content} />
-                          </span>
+                          <InlinePreviewMarkdown text={pair.user.content} />
                         </div>
                       )}
 
                       {pair.assistant && (
-                        <>
-                          <Separator className="my-0.5 opacity-45" />
-                          <div className="text-2xs leading-[1.65] text-muted-foreground">
-                            <span className="mr-1 text-muted-foreground/80">{t("答")}：</span>
-                            <span className="line-clamp-4 whitespace-pre-wrap break-words">
-                              <InlinePreviewMarkdown text={pair.assistant.content} />
-                            </span>
-                          </div>
-                        </>
+                        <div className="line-clamp-3 whitespace-pre-wrap break-words text-2xs leading-[1.6] text-muted-foreground">
+                          <span className="mr-1 text-muted-foreground/80">{t("答")}：</span>
+                          <InlinePreviewMarkdown text={pair.assistant.content} />
+                        </div>
                       )}
                     </button>
                   );
@@ -541,17 +536,17 @@ export function ProjectContextRail({
             )}
           </div>
 
-          {/* Quiet Footer */}
-          <div className="border-t border-border/60 px-3.5 py-2.5">
+          {/* Quiet Borderless Footer Action (aligned with T3 Code right rail action rows) */}
+          <div className="border-t border-border/60 px-2.5 py-2">
             <Button
               type="button"
               variant="ghost"
               size="sm"
-              className="w-full justify-center border border-border/65 bg-background/60 text-xs text-foreground hover:border-primary/35 hover:bg-background"
+              className="w-full justify-start gap-2 px-2 text-xs text-muted-foreground hover:bg-muted/50 hover:text-foreground"
               onClick={() => onContinueProject(projectSlug)}
             >
-              <MessageSquare className="size-3.5 text-primary/85" />
-              <span>{t("锚定 @{slug} 继续提问", { slug: projectSlug })}</span>
+              <MessageSquare className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate">{t("锚定 @{slug} 继续提问", { slug: projectSlug })}</span>
             </Button>
           </div>
         </aside>

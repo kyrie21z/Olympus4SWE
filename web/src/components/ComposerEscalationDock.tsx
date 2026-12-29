@@ -39,7 +39,6 @@ import {
   type EscalationRulingDraft,
 } from "./EscalationRulingCard";
 import { InlineCodeText } from "./InlineCodeText";
-import { UiBadge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { StatusDot } from "./ui/status-dot";
 
@@ -308,8 +307,8 @@ export function ComposerEscalationDock({
         data-testid={variant === "dock" ? "dock-project-filter-bar" : "zoom-project-filter-bar"}
         data-project-count={projectGroups.length}
         className={cn(
-          "flex items-center gap-1.5 overflow-x-auto border-b border-border/75 bg-muted/35",
-          variant === "dock" ? "px-3.5 py-1.5" : "px-5 py-2",
+          "flex items-center gap-3 overflow-x-auto border-b border-border/60 bg-card",
+          variant === "dock" ? "px-3.5" : "px-5",
         )}
       >
         <button
@@ -320,14 +319,14 @@ export function ComposerEscalationDock({
           data-testid={variant === "dock" ? "dock-project-filter-all" : "zoom-project-filter-all"}
           onClick={() => handleSelectProjectFilter("all")}
           className={cn(
-            "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap transition-colors",
+            "inline-flex shrink-0 cursor-pointer items-center gap-1 border-b-2 py-2 text-xs whitespace-nowrap transition-colors",
             effectiveProjectKey === "all"
-              ? "border-primary bg-primary/10 text-foreground"
-              : "border-border/80 bg-card text-muted-foreground hover:border-border hover:text-foreground",
+              ? "border-foreground font-medium text-foreground"
+              : "border-transparent text-muted-foreground hover:text-foreground",
           )}
         >
           <span>{t("全部")}</span>
-          <span className="font-mono text-2xs tabular-nums opacity-80">({total})</span>
+          <span className="font-mono text-2xs tabular-nums text-muted-foreground">({total})</span>
         </button>
 
         {projectGroups.map((group) => {
@@ -350,17 +349,17 @@ export function ComposerEscalationDock({
               }
               onClick={() => handleSelectProjectFilter(group.projectKey)}
               className={cn(
-                "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap transition-colors",
+                "inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 py-2 text-xs whitespace-nowrap transition-colors",
                 isSelected
                   ? group.hasStopLoss
-                    ? "border-error bg-error-surface text-error-foreground"
-                    : "border-primary bg-primary/10 text-foreground"
-                  : "border-border/80 bg-card text-muted-foreground hover:border-border hover:text-foreground",
+                    ? "border-error font-medium text-error-foreground"
+                    : "border-foreground font-medium text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
               )}
             >
               {group.hasStopLoss && <StatusDot tone="bad" pulse />}
               <span className="font-mono">{group.label}</span>
-              <span className="font-mono text-2xs tabular-nums opacity-80">({group.count})</span>
+              <span className="font-mono text-2xs tabular-nums text-muted-foreground">({group.count})</span>
             </button>
           );
         })}
@@ -382,13 +381,9 @@ export function ComposerEscalationDock({
         data-active-project-id={active.project_id ?? ""}
         data-pause-kind={active.pause_kind}
         className={cn(
-          "flex min-w-0 items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2 text-xs shadow-2xs transition-[border-color,box-shadow,background-color] duration-150",
-          otherOnly
-            ? "border-border/90 bg-card/95"
-            : isStopLoss
-              ? "border-error/45 bg-error-surface/55"
-              : "border-warning/45 bg-warning-surface/55",
-          highlighted && (isStopLoss ? "ring-2 ring-error/60" : "ring-2 ring-warning/60"),
+          "flex min-w-0 items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs transition-[border-color,background-color] duration-150",
+          !otherOnly && (isStopLoss ? "border-l-2 border-l-error/80" : "border-l-2 border-l-warning/80"),
+          highlighted && (isStopLoss ? "ring-2 ring-error/50" : "ring-2 ring-warning/50"),
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -398,12 +393,13 @@ export function ComposerEscalationDock({
               {t("其他对话有 {count} 项待裁决", { count: total })}
             </span>
           ) : (
-            <UiBadge
-              variant={isStopLoss ? "error" : "warning"}
-              size="sm"
-              className="shrink-0 tabular-nums"
+            <span
+              className={cn(
+                "inline-flex shrink-0 items-center gap-1 font-medium tabular-nums",
+                isStopLoss ? "text-error-foreground" : "text-warning-foreground",
+              )}
             >
-              <Scale className="size-3" aria-hidden="true" />
+              <Scale className="size-3 shrink-0" aria-hidden="true" />
               <span>
                 {!isCurrentThread
                   ? filteredTotal > 1
@@ -418,27 +414,31 @@ export function ComposerEscalationDock({
                       ? t("待裁决 {index}/{total}", { index: activeIndex + 1, total: filteredTotal })
                       : t("待裁决 {count}", { count: total })}
               </span>
-            </UiBadge>
+            </span>
           )}
           {(active.project_slug || isMultiProject) && (
-            <UiBadge
-              variant="secondary"
-              size="sm"
-              className="hidden shrink-0 font-mono sm:inline-flex"
-              data-project-id={active.project_id ?? ""}
-              data-project-slug={active.project_slug ?? ""}
-            >
-              {activeProjectLabel}
-            </UiBadge>
+            <>
+              <span className="hidden text-border sm:inline" aria-hidden="true">
+                ·
+              </span>
+              <span
+                className="hidden shrink-0 font-mono text-2xs text-muted-foreground sm:inline"
+                data-project-id={active.project_id ?? ""}
+                data-project-slug={active.project_slug ?? ""}
+              >
+                {activeProjectLabel}
+              </span>
+            </>
           )}
-          <UiBadge
-            variant={stageBadge.tone}
-            size="sm"
-            className="hidden shrink-0 sm:inline-flex"
+          <span className="hidden text-border sm:inline" aria-hidden="true">
+            ·
+          </span>
+          <span
+            className="hidden shrink-0 text-2xs text-muted-foreground sm:inline"
             data-stage-code={stageBadge.code}
           >
             {t(stageBadge.label)}
-          </UiBadge>
+          </span>
           <button
             type="button"
             onClick={() => onToggleExpanded(true)}
@@ -516,21 +516,20 @@ export function ComposerEscalationDock({
       data-active-project-slug={active.project_slug ?? ""}
       data-pause-kind={active.pause_kind}
       className={cn(
-        "flex min-w-0 flex-col overflow-hidden rounded-2xl border bg-card shadow-composer transition-[border-color,box-shadow] duration-150",
-        isStopLoss ? "border-error/45" : "border-warning/45",
-        highlighted && (isStopLoss ? "ring-2 ring-error/60" : "ring-2 ring-warning/60"),
+        "flex min-w-0 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-composer transition-[border-color,box-shadow] duration-150",
+        highlighted && (isStopLoss ? "ring-2 ring-error/50" : "ring-2 ring-warning/50"),
       )}
     >
       {renderProjectFilterBar("dock")}
-      <header
-        className={cn(
-          "flex flex-wrap items-center justify-between gap-2 border-b border-border/75 px-3.5 py-2",
-          isStopLoss ? "bg-error-surface/50" : "bg-warning-surface/50",
-        )}
-      >
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <UiBadge variant={isStopLoss ? "error" : "warning"} size="default" className="shrink-0">
-            <Scale className="size-3" aria-hidden="true" />
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-card px-3.5 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1.5 font-medium",
+              isStopLoss ? "text-error-foreground" : "text-warning-foreground",
+            )}
+          >
+            <StatusDot tone={isStopLoss ? "bad" : "warn"} pulse />
             <span>
               {!isCurrentThread
                 ? t("其他对话待裁决")
@@ -541,36 +540,40 @@ export function ComposerEscalationDock({
                     })
                   : t("待裁决")}
             </span>
-          </UiBadge>
+          </span>
           {(active.project_slug || isMultiProject) && (
-            <UiBadge
-              variant="secondary"
-              size="default"
-              className="shrink-0 font-mono"
-              data-testid="dock-active-project-badge"
-              data-project-id={active.project_id ?? ""}
-              data-project-slug={active.project_slug ?? ""}
-            >
-              {activeProjectLabel}
-            </UiBadge>
+            <>
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
+              <span
+                className="shrink-0 font-mono text-2xs text-foreground"
+                data-testid="dock-active-project-badge"
+                data-project-id={active.project_id ?? ""}
+                data-project-slug={active.project_slug ?? ""}
+              >
+                {activeProjectLabel}
+              </span>
+            </>
           )}
-          <UiBadge
-            variant={stageBadge.tone}
-            size="default"
-            className="shrink-0"
+          <span className="text-border" aria-hidden="true">
+            ·
+          </span>
+          <span
+            className="shrink-0 text-2xs text-muted-foreground"
             data-testid="dock-active-stage-badge"
             data-stage-code={stageBadge.code}
           >
             {t(stageBadge.label)}
-          </UiBadge>
-          <span className="hidden font-mono text-2xs text-muted-foreground tabular-nums sm:inline">
-            {active.escalation_id} · {active.risk_tier}
+          </span>
+          <span className="hidden font-mono text-2xs text-muted-foreground/80 tabular-nums sm:inline">
+            · {active.escalation_id} · {active.risk_tier}
           </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
           {filteredTotal > 1 && (
-            <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/75 bg-background/80 px-1 py-0.5">
+            <div className="inline-flex items-center gap-0.5">
               <Button
                 type="button"
                 variant="ghost"
@@ -581,7 +584,7 @@ export function ComposerEscalationDock({
               >
                 <ChevronLeft className="size-3.5" />
               </Button>
-              <span className="esc-dock-counter px-1 font-mono text-2xs font-medium tabular-nums text-foreground">
+              <span className="esc-dock-counter px-1 font-mono text-2xs font-medium tabular-nums text-muted-foreground">
                 {activeIndex + 1} / {filteredTotal}
               </span>
               <Button
@@ -691,36 +694,49 @@ export function ComposerEscalationDock({
               aria-labelledby="zeus-escalation-zoom-title"
               data-escalation-id={active.escalation_id}
               data-project-id={active.project_id ?? ""}
-              className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-warning/45 bg-card text-card-foreground shadow-lg"
+              className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-lg"
             >
               {renderProjectFilterBar("zoom")}
-              <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-warning-surface/50 px-5 py-3">
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <UiBadge variant={isStopLoss ? "error" : "warning"} size="default" className="shrink-0">
-                    <Scale className="size-3" aria-hidden="true" />
+              <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-card px-5 py-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                  <span
+                    className={cn(
+                      "inline-flex shrink-0 items-center gap-1.5 font-medium",
+                      isStopLoss ? "text-error-foreground" : "text-warning-foreground",
+                    )}
+                  >
+                    <StatusDot tone={isStopLoss ? "bad" : "warn"} pulse />
                     <span>
                       {isCurrentThread ? t("待裁决") : t("其他对话待裁决")}
                     </span>
-                  </UiBadge>
+                  </span>
                   {(active.project_slug || isMultiProject) && (
-                    <UiBadge variant="secondary" size="default" className="shrink-0 font-mono">
-                      {activeProjectLabel}
-                    </UiBadge>
+                    <>
+                      <span className="text-border" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="shrink-0 font-mono text-2xs text-foreground">
+                        {activeProjectLabel}
+                      </span>
+                    </>
                   )}
-                  <UiBadge variant={stageBadge.tone} size="default" className="shrink-0">
+                  <span className="text-border" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="shrink-0 text-2xs text-muted-foreground">
                     {t(stageBadge.label)}
-                  </UiBadge>
+                  </span>
                   <span
                     id="zeus-escalation-zoom-title"
-                    className="font-mono text-2xs text-muted-foreground tabular-nums"
+                    className="font-mono text-2xs text-muted-foreground/80 tabular-nums"
                   >
-                    {active.escalation_id} · {active.risk_tier}
+                    · {active.escalation_id} · {active.risk_tier}
                   </span>
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
                   {filteredTotal > 1 && (
-                    <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/75 bg-background/80 px-1 py-0.5">
+                    <div className="inline-flex items-center gap-0.5">
                       <Button
                         type="button"
                         variant="ghost"
@@ -731,7 +747,7 @@ export function ComposerEscalationDock({
                       >
                         <ChevronLeft className="size-3.5" />
                       </Button>
-                      <span className="px-1 font-mono text-2xs font-medium tabular-nums text-foreground">
+                      <span className="px-1 font-mono text-2xs font-medium tabular-nums text-muted-foreground">
                         {activeIndex + 1} / {filteredTotal}
                       </span>
                       <Button

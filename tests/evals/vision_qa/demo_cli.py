@@ -75,6 +75,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--width", type=int, default=1920)
     p_ver.add_argument("--height", type=int, default=1080)
     p_ver.add_argument("--no-intro-card", action="store_true")
+    p_ver.add_argument("--intro-card-s", type=float, default=2.0)
     p_ver.add_argument("--has-outro-card", action="store_true")
     p_ver.add_argument("--forensic-errors", type=int, default=0)
 
@@ -104,6 +105,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_promo.add_argument("--outro-title", default="Verified End-to-End")
     p_promo.add_argument(
         "--outro-subtitle", default="Deterministic Control Plane · Independent Verification"
+    )
+    p_promo.add_argument(
+        "--chapter-title",
+        action="append",
+        default=[],
+        help="Optional per-clip chapter card as 'Title|Subtitle' (repeatable).",
     )
     p_promo.add_argument("--webp", action="store_true")
 
@@ -206,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_width=ns.width,
             expected_height=ns.height,
             has_intro_card=not ns.no_intro_card,
+            intro_card_s=ns.intro_card_s,
             has_outro_card=ns.has_outro_card,
             forensic_errors_count=ns.forensic_errors,
         )
@@ -266,6 +274,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if qa.status == "PASS" else 1
 
     if ns.command == "assemble-promo":
+        chapters_parsed: list[tuple[str, str]] | None = None
+        if ns.chapter_title:
+            chapters_parsed = []
+            for raw in ns.chapter_title:
+                if "|" in raw:
+                    ct, cs = raw.split("|", 1)
+                    chapters_parsed.append((ct.strip(), cs.strip()))
+                else:
+                    chapters_parsed.append((raw.strip(), ""))
         res = assemble_promo(
             [Path(c) for c in ns.clips],
             Path(ns.out),
@@ -273,6 +290,7 @@ def main(argv: list[str] | None = None) -> int:
             intro_subtitle=ns.intro_subtitle,
             outro_title=ns.outro_title,
             outro_subtitle=ns.outro_subtitle,
+            chapter_titles=chapters_parsed,
             export_webp=ns.webp,
         )
         print(res.model_dump_json(indent=2))

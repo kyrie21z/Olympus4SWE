@@ -925,12 +925,73 @@ def render_title_card(cfg_path):
     )
 
 
+def render_readme_loop(cfg_path):
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    src = Image.open(cfg["input_image"]).convert("RGB")
+    crop = cfg.get("source_crop")
+    if crop:
+        src = src.crop((int(crop[0]), int(crop[1]), int(crop[2]), int(crop[3])))
+    cw, ch = int(cfg["canvas_w"]), int(cfg["canvas_h"])
+    fx, fy, fw, fh = [int(v) for v in cfg["frame_rect"]]
+    bg, mask = build_stage_assets(
+        cw,
+        ch,
+        fx,
+        fy,
+        fw,
+        fh,
+        int(cfg["corner_radius"]),
+        tuple(cfg["bg_center_rgb"]),
+        tuple(cfg["bg_edge_rgb"]),
+        tuple(cfg["border_rgb"]),
+    )
+    poses = cfg["poses"]
+    fps = max(1, int(cfg["fps"]))
+    frame_ms = max(20, int(round(1000.0 / fps)))
+    frames = []
+    for x0, y0, x1, y1 in poses:
+        cropped = src.crop((float(x0), float(y0), float(x1), float(y1)))
+        resized = cropped.resize((fw, fh), resample=Image.Resampling.LANCZOS)
+        canvas = bg.copy()
+        canvas.paste(resized, (fx, fy), mask)
+        frames.append(canvas)
+
+    # Deduplicate consecutive static frames into extended frame durations so WebP stays
+    # razor-sharp and ultra-compact (well under 1.8 MB) without losing timing fidelity.
+    dedup_frames = []
+    durations = []
+    prev_pose = None
+    for pose, frame in zip(poses, frames):
+        rounded = tuple(round(float(v), 2) for v in pose)
+        if prev_pose is not None and rounded == prev_pose and durations:
+            durations[-1] += frame_ms
+        else:
+            dedup_frames.append(frame)
+            durations.append(frame_ms)
+            prev_pose = rounded
+
+    dedup_frames[0].save(
+        cfg["output_webp"],
+        format="WEBP",
+        save_all=True,
+        append_images=dedup_frames[1:],
+        duration=durations,
+        loop=0,
+        lossless=False,
+        quality=int(cfg.get("quality", 75)),
+        method=int(cfg.get("compression_level", 6)),
+        minimize_size=True,
+    )
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "studio":
         render_main(sys.argv[2])
     elif mode == "card":
         render_title_card(sys.argv[2])
+    elif mode == "readme_loop":
+        render_readme_loop(sys.argv[2])
     else:
         raise SystemExit(f"Unknown mode: {mode}")
 """
@@ -1503,3 +1564,164 @@ def assemble_promo(
         zoom_segments_count=len(clip_paths),
         chapters_count=chapters_count,
     )
+
+
+@dataclass(frozen=True)
+class FocusWaypoint:
+    """Normalized focus keybeat for seamless Orca-style README focus-pan WebP loops.
+
+    ``t_s`` is the timestamp in seconds; ``fx``/``fy`` are normalized coordinates
+    in ``[0.0, 1.0]`` inside the (cropped) UI frame; ``zoom >= 1.0`` is the target zoom.
+    """
+
+    t_s: float
+    fx: float = 0.5
+    fy: float = 0.5
+    zoom: float = 1.0
+
+
+def evaluate_focus_loop_poses(
+    waypoints: list[FocusWaypoint],
+    *,
+    src_w: int,
+    src_h: int,
+    duration_s: float,
+    fps: int = 14,
+) -> list[list[float]]:
+    """Evaluate 240Hz damped-spring camera crop rectangles for a seamless focus loop."""
+    if len(waypoints) < 2:
+        raise ValueError("waypoints must contain at least 2 entries")
+    ordered = sorted(waypoints, key=lambda w: w.t_s)
+    total_frames = max(2, int(round(duration_s * fps)))
+    poses: list[list[float]] = []
+
+    for frame_idx in range(total_frames):
+        t = (frame_idx / float(total_frames)) * duration_s
+        if t <= ordered[0].t_s:
+            fx, fy, zoom = ordered[0].fx, ordered[0].fy, ordered[0].zoom
+        elif t >= ordered[-1].t_s:
+            fx, fy, zoom = ordered[-1].fx, ordered[-1].fy, ordered[-1].zoom
+        else:
+            prev_w = ordered[0]
+            next_w = ordered[-1]
+            for a, b in zip(ordered, ordered[1:], strict=False):
+                if a.t_s <= t <= b.t_s:
+                    prev_w, next_w = a, b
+                    break
+            span = max(1e-6, next_w.t_s - prev_w.t_s)
+            p = (t - prev_w.t_s) / span
+            eased = sample_spring_ease(p, duration_s=min(0.85, span))
+            fx = prev_w.fx + (next_w.fx - prev_w.fx) * eased
+            fy = prev_w.fy + (next_w.fy - prev_w.fy) * eased
+            zoom = prev_w.zoom + (next_w.zoom - prev_w.zoom) * eased
+
+        _, _, x0, y0, x1, y1 = _clamp_crop(fx * src_w, fy * src_h, max(1.0, zoom), src_w, src_h)
+        poses.append([x0, y0, x1, y1])
+    return poses
+
+
+def render_readme_loop_webp(
+    source_image: Path,
+    output_webp: Path,
+    *,
+    waypoints: list[FocusWaypoint],
+    duration_s: float = 7.0,
+    fps: int = 14,
+    canvas_width: int = 1000,
+    margin_px: int = 16,
+    corner_radius: int = 12,
+    source_crop: tuple[int, int, int, int] | None = None,
+    quality: int = 75,
+    max_bytes: int = 1_800_000,
+    style: StudioStyle | None = None,
+) -> dict[str, Any]:
+    """Render an Orca-style seamless focus-pan WebP loop (Frame 1 = real UI, zero title cards)."""
+    source_image = source_image.resolve()
+    if not source_image.exists():
+        raise FileNotFoundError(f"Source image not found: {source_image}")
+    output_webp = output_webp.resolve()
+    output_webp.parent.mkdir(parents=True, exist_ok=True)
+    pil_py = _find_pillow_python()
+    if pil_py is None:
+        raise RuntimeError("Pillow-capable Python is required for render_readme_loop_webp")
+
+    st = style or StudioStyle()
+    # Probe source dimensions using Pillow helper so crop geometry is exact.
+    dim_out = subprocess.check_output(
+        [
+            pil_py,
+            "-c",
+            (
+                "import json, sys; from PIL import Image; "
+                "im = Image.open(sys.argv[1]); print(json.dumps(list(im.size)))"
+            ),
+            str(source_image),
+        ],
+        text=True,
+    )
+    orig_w, orig_h = json.loads(dim_out)
+    if source_crop is not None:
+        cx0, cy0, cx1, cy1 = source_crop
+        src_w, src_h = max(16, cx1 - cx0), max(16, cy1 - cy0)
+    else:
+        src_w, src_h = int(orig_w), int(orig_h)
+
+    fw = max(64, (canvas_width - 2 * margin_px) // 2 * 2)
+    fh = max(64, int(round(fw * (src_h / float(src_w)))) // 2 * 2)
+    canvas_w = fw + 2 * margin_px
+    canvas_h = fh + 2 * margin_px
+    frame_rect = [margin_px, margin_px, fw, fh]
+    poses = evaluate_focus_loop_poses(
+        waypoints,
+        src_w=src_w,
+        src_h=src_h,
+        duration_s=duration_s,
+        fps=fps,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="o4s_readme_loop_") as tmp:
+        tmp_dir = Path(tmp)
+        worker_py = tmp_dir / "pil_studio_worker.py"
+        worker_py.write_text(_PIL_STUDIO_WORKER, encoding="utf-8")
+        cfg_path = tmp_dir / "loop_cfg.json"
+
+        chosen_q = quality
+        for q_try in (quality, 70, 64, 58, 50, 42):
+            chosen_q = q_try
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "input_image": str(source_image),
+                        "source_crop": list(source_crop) if source_crop is not None else None,
+                        "output_webp": str(output_webp),
+                        "canvas_w": canvas_w,
+                        "canvas_h": canvas_h,
+                        "frame_rect": frame_rect,
+                        "corner_radius": corner_radius,
+                        "bg_center_rgb": list(st.bg_center_rgb),
+                        "bg_edge_rgb": list(st.bg_edge_rgb),
+                        "border_rgb": list(st.border_rgb),
+                        "fps": fps,
+                        "quality": q_try,
+                        "compression_level": 6,
+                        "poses": poses,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run([pil_py, str(worker_py), "readme_loop", str(cfg_path)], check=True)
+            if output_webp.stat().st_size <= max_bytes:
+                break
+
+    size_bytes = output_webp.stat().st_size
+    return {
+        "webp_path": str(output_webp),
+        "width": canvas_w,
+        "height": canvas_h,
+        "fps": fps,
+        "duration_s": round(len(poses) / float(fps), 2),
+        "frames": len(poses),
+        "quality": chosen_q,
+        "file_size_bytes": size_bytes,
+        "within_limit": size_bytes <= max_bytes,
+    }

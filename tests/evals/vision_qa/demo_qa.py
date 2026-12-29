@@ -387,6 +387,7 @@ def verify_demo_video(
     expected_height: int = 1080,
     min_duration_s: float = 3.0,
     has_intro_card: bool = True,
+    intro_card_s: float = 2.0,
     has_outro_card: bool = False,
     forensic_errors_count: int = 0,
 ) -> DemoQAReport:
@@ -413,6 +414,7 @@ def verify_demo_video(
     sample_points = select_qa_sample_points(
         probe.duration_s,
         camera_track,
+        intro_card_s=intro_card_s,
         has_intro_card=has_intro_card,
         has_outro_card=has_outro_card,
     )

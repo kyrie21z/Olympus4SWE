@@ -11,14 +11,17 @@ import pytest
 from pydantic import ValidationError
 
 from tests.evals.vision_qa.demo_cinematographer import (
+    FocusWaypoint,
     StudioStyle,
     assemble_promo,
     build_spring_profile,
     detect_idle_intervals,
     evaluate_camera_pose,
+    evaluate_focus_loop_poses,
     plan_zoom_segments,
     remap_camera_track_for_speedup,
     render_demo_video,
+    render_readme_loop_webp,
     sample_spring_ease,
 )
 from tests.evals.vision_qa.demo_cli import _build_parser
@@ -392,6 +395,14 @@ def test_presets_and_cli_parser_coverage() -> None:
     for pid in ids:
         s = build_preset_script(pid)
         assert s.steps and s.steps[0].action == "open"
+        assert "记忆系统" not in f"{s.title} {s.subtitle}"
+
+    assert (
+        build_preset_script("H3_verification_attention").script_id == "H3_verification_trust"
+    )
+    assert (
+        build_preset_script("H4_nyx_context_evolve").script_id == "H4_nyx_cross_round_evolve"
+    )
 
     parser = _build_parser()
     assert parser.parse_args(["list-presets"]).command == "list-presets"
@@ -401,16 +412,73 @@ def test_presets_and_cli_parser_coverage() -> None:
         ).command
         == "run-all"
     )
-    assert (
-        parser.parse_args(["assemble-promo", "--clips", "a.mp4", "b.mp4", "--out", "p.mp4"]).command
-        == "assemble-promo"
+    promo_ns = parser.parse_args(
+        [
+            "assemble-promo",
+            "--clips",
+            "a.mp4",
+            "b.mp4",
+            "--chapter-title",
+            "01 · Council|Multi-agent consensus",
+            "--out",
+            "p.mp4",
+        ]
     )
+    assert promo_ns.command == "assemble-promo"
+    assert promo_ns.chapter_title == ["01 · Council|Multi-agent consensus"]
     assert (
         parser.parse_args(
             ["recordly-replay", "--preset", "H1_council_deliberation", "--dry-run"]
         ).command
         == "recordly-replay"
     )
+
+
+def test_evaluate_focus_loop_poses_and_render_readme_loop(tmp_path: Path) -> None:
+    """Seamless focus-pan loop evaluates bounded poses and renders compact animated WebP."""
+    wps = [
+        FocusWaypoint(t_s=0.0, fx=0.5, fy=0.5, zoom=1.0),
+        FocusWaypoint(t_s=0.8, fx=0.35, fy=0.45, zoom=1.8),
+        FocusWaypoint(t_s=1.4, fx=0.65, fy=0.55, zoom=1.8),
+        FocusWaypoint(t_s=2.0, fx=0.5, fy=0.5, zoom=1.0),
+    ]
+    poses = evaluate_focus_loop_poses(wps, src_w=1600, src_h=1000, duration_s=2.0, fps=10)
+    assert len(poses) == 20
+    assert poses[0] == [0.0, 0.0, 1600.0, 1000.0]
+    assert (poses[8][2] - poses[8][0]) < 1100.0
+
+    src_png = tmp_path / "ui.png"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x400:rate=1",
+            "-frames:v",
+            "1",
+            str(src_png),
+        ],
+        check=True,
+    )
+    out_webp = tmp_path / "loop.webp"
+    res = render_readme_loop_webp(
+        src_png,
+        out_webp,
+        waypoints=wps,
+        duration_s=1.5,
+        fps=10,
+        canvas_width=480,
+        source_crop=(20, 20, 620, 380),
+        max_bytes=1_800_000,
+    )
+    assert out_webp.exists()
+    assert res["within_limit"] is True
+    assert res["width"] == 480
+    assert res["frames"] == 15
 
 
 def test_rgb_quality_analyzer_and_qa_sample_points() -> None:

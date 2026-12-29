@@ -5,6 +5,7 @@ import type {
   ApprovalReview,
   DesignSpec,
   GoalSpec,
+  HermesWorkerView,
   ReviewArtifact,
   ReviewEntry,
   ReviewSection,
@@ -337,6 +338,60 @@ export function ApprovalReviewCard({
 
 const TONE_GLYPHS: Record<string, string> = { ok: "✓", warn: "⚠", info: "◷" };
 
+export function findPrimaryInterruptedHermesWorker(
+  projection: RunProjection,
+): HermesWorkerView | undefined {
+  const workers = projection.hermes_workers ?? [];
+  const hasActiveWorker = workers.some(
+    (w) => w.status === "running" || w.status === "queued",
+  );
+  if (hasActiveWorker) return undefined;
+  return (
+    workers.find((w) => w.status === "failed" || w.status === "timed_out") ??
+    workers.find((w) => w.status === "cancelled")
+  );
+}
+
+export function isTopHitlBannerActive(projection: RunProjection): boolean {
+  const gateBanner = projection.hitl_banner;
+  const nodeStatuses = projection.workflow?.node_statuses ?? {};
+  const activeDebateNode = ["critic", "deliberate", "deliberate_design"].some((nid) => {
+    const st = String(nodeStatuses[nid] ?? "").trim().toLowerCase();
+    return st === "running" || st === "active";
+  });
+  const promoteGate = gateBanner?.kind === "blueprint_completed";
+  const runFailed = gateBanner?.kind === "run_failed";
+  const budgetHold = gateBanner?.kind === "budget_exhausted";
+  const readyToResume = gateBanner?.kind === "ready_to_resume";
+  const activelyDeliberating =
+    activeDebateNode &&
+    (projection.status === "aligning" || projection.status === "designing") &&
+    !runFailed &&
+    !budgetHold &&
+    !readyToResume &&
+    !promoteGate;
+  if (activelyDeliberating) return false;
+  return Boolean(gateBanner || activeNonClarificationPause(projection));
+}
+
+function formatInterruptedWorkerNote(
+  worker: HermesWorkerView | undefined,
+  existingText: string,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string | null {
+  if (!worker) return null;
+  if (worker.stop_reason && existingText.includes(worker.stop_reason)) {
+    return null;
+  }
+  const heading =
+    worker.status === "cancelled"
+      ? t("⚠ 执行已中断（已取消） · {role}", { role: worker.role })
+      : worker.status === "timed_out"
+        ? t("✕ 执行已中断（超时） · {role}", { role: worker.role })
+        : t("✕ 执行已中断（失败） · {role}", { role: worker.role });
+  return [heading, worker.stop_reason].filter(Boolean).join(" · ");
+}
+
 export function HitlBanner({ workbench, state }: { workbench: Workbench; state: WorkbenchState }) {
   const t = useT();
   const projection = state.projection;
@@ -397,6 +452,7 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
     .replace(/\s*\n+\s*/g, t("，"))
     .trim();
   const localized = blocker ? cleanDetail : localizeError(cleanDetail);
+  const interruptedWorker = findPrimaryInterruptedHermesWorker(projection);
   const nonClarificationPause =
     !blocker &&
     reviews.size === 0 &&
@@ -420,29 +476,7 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
     const eventSeq = nonClarificationPause.eventSeq;
     const reasonText =
       nonClarificationPause.reason || localized || t("工作流节点已暂停，未附带详细原因");
-    const hermesWorkers = projection.hermes_workers ?? [];
-    const hasActiveHermesWorker = hermesWorkers.some(
-      (w) => w.status === "running" || w.status === "queued",
-    );
-    const interruptedWorker = !hasActiveHermesWorker
-      ? hermesWorkers.find(
-          (w) => w.status === "cancelled" || w.status === "failed" || w.status === "timed_out",
-        )
-      : undefined;
-    const interruptedSummary =
-      interruptedWorker &&
-      (!interruptedWorker.stop_reason || !reasonText.includes(interruptedWorker.stop_reason))
-        ? [
-            interruptedWorker.status === "cancelled"
-              ? t("⚠ 执行已中断（已取消） · {role}", { role: interruptedWorker.role })
-              : interruptedWorker.status === "timed_out"
-                ? t("✕ 执行已中断（超时） · {role}", { role: interruptedWorker.role })
-                : t("✕ 执行已中断（失败） · {role}", { role: interruptedWorker.role }),
-            interruptedWorker.stop_reason,
-          ]
-            .filter(Boolean)
-            .join(" · ")
-        : null;
+    const interruptedSummary = formatInterruptedWorkerNote(interruptedWorker, reasonText, t);
     return (
       <section
         className="hitl-banner pause-reason-card"
@@ -540,23 +574,43 @@ export function HitlBanner({ workbench, state }: { workbench: Workbench; state: 
     );
   }
 
+  const generalInterruptedSummary = !hidden
+    ? formatInterruptedWorkerNote(interruptedWorker, `${headline} ${localized}`, t)
+    : null;
+  const effectiveTone =
+    tone === "info" && interruptedWorker
+      ? interruptedWorker.status === "cancelled"
+        ? "warn"
+        : "danger"
+      : tone;
+  const effectiveGlyph = TONE_GLYPHS[effectiveTone] || glyph;
+
   return (
     <section
       className="hitl-banner"
       id="hitl-banner"
-      data-tone={tone}
+      data-tone={effectiveTone}
       data-kind={banner && "kind" in banner ? banner.kind : undefined}
       aria-live="polite"
       hidden={hidden}
     >
       <div className="hitl-copy">
         <p className="hitl-headline" id="hitl-headline">
-          <span aria-hidden="true">{glyph}</span>
+          <span aria-hidden="true">{effectiveGlyph}</span>
           <span>{headline}</span>
         </p>
         <p className="hitl-detail" id="hitl-detail" hidden={!localized}>
           {localized}
         </p>
+        {generalInterruptedSummary && interruptedWorker && (
+          <p
+            className="pause-reason-worker-note"
+            data-testid="pause-reason-worker-note"
+            data-tone={interruptedWorker.status === "cancelled" ? "warn" : "bad"}
+          >
+            {generalInterruptedSummary}
+          </p>
+        )}
       </div>
       <div className="hitl-actions" id="hitl-task-actions" hidden={!blocker}>
         <button type="button" className="btn btn-primary" id="btn-banner-hint"

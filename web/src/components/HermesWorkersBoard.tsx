@@ -5,8 +5,8 @@ import { useI18n } from "../i18n";
 import { eventEvidence } from "../lib/eventEvidence";
 import { resolveWorkerCardBadgeVisibility } from "../lib/hermesStageStrip";
 import { formatTokens, WORKFLOW_LABELS } from "../lib/labels";
-import { activeNonClarificationPause } from "../lib/pauseDetails";
 import { DynamicExecutionGraph } from "./DynamicExecutionGraph";
+import { findPrimaryInterruptedHermesWorker, isTopHitlBannerActive } from "./HitlBanner";
 
 const STALE_ACTIVITY_SECONDS = 90;
 
@@ -334,13 +334,8 @@ export function HermesWorkersBoard({
   const completedCount = workers.filter((w) => w.status === "completed").length;
   const failedCount = workers.filter((w) => w.status === "failed" || w.status === "timed_out").length;
   const cancelledCount = workers.filter((w) => w.status === "cancelled").length;
-  const latestInterrupted =
-    runningCount === 0
-      ? workers.find((w) => w.status === "cancelled" || w.status === "failed" || w.status === "timed_out")
-      : undefined;
-  const hasTopAlertBanner = Boolean(
-    projection.hitl_banner || activeNonClarificationPause(projection),
-  );
+  const latestInterrupted = findPrimaryInterruptedHermesWorker(projection);
+  const hasTopAlertBanner = isTopHitlBannerActive(projection);
   const showInlineAlert = Boolean(latestInterrupted && !hasTopAlertBanner);
 
   return (

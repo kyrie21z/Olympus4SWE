@@ -510,12 +510,12 @@ def cmd_serve(
     workspace: WorkspaceOpt = None,
     db: DbOpt = None,
 ) -> None:
-    """M4 Ariadne: Launch the event-sourced Web Console and HITL control server."""
+    """Launch the event-sourced Olympus Web Console and HITL control server."""
     from olympus.web.server import serve_ariadne
 
     ws = _resolve_workspace(workspace)
     store = RunStore(_resolve_db(ws, db))
-    typer.echo(f"Ariadne Web Console listening on http://{host}:{port}")
+    typer.echo(f"Olympus Web Console listening on http://{host}:{port}")
     serve_ariadne(
         store=store,
         workspace_root=ws,

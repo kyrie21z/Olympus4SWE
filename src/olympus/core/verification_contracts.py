@@ -395,6 +395,162 @@ class VerificationReceipt(FingerprintedModel):
         }
 
 
+_HTTP_STATUS_RE = re.compile(r"\b([45]\d{2})\b")
+_CHROMIUM_4XX_CONSOLE_RE = re.compile(
+    r"^Failed to load resource: the server responded with a status of (4\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_forensic_http_status(
+    detail: Mapping[str, Any],
+    summary: str,
+) -> int | None:
+    raw_status = detail.get("status")
+    if isinstance(raw_status, int):
+        return raw_status
+    if isinstance(raw_status, str) and raw_status.strip().isdigit():
+        return int(raw_status.strip())
+    match = _HTTP_STATUS_RE.search(summary)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def evaluate_forensic_events(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    evidence_ref: str = "",
+) -> tuple[list[VerificationFinding], list[str]]:
+    """Deterministically adjudicate Vision QA sidecar forensic events.
+
+    - ``pageerror``, ``console_error``, and ``http_error`` with HTTP status >= 500
+      produce ``blocking`` findings so receipts cannot silently pass.
+    - ``http_error`` with HTTP 4xx produces a consolidated ``advisory`` finding
+      preserving audit context without falsely blocking intentional negative/auth tests.
+    """
+    blocking_buckets: dict[tuple[str, str], list[int]] = {}
+    advisory_4xx: dict[str, list[int]] = {}
+
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        kind = str(ev.get("kind") or "").strip().lower()
+        summary = str(ev.get("summary") or "").strip()
+        raw_step = ev.get("step")
+        step_num = raw_step if isinstance(raw_step, int) and raw_step >= 0 else 0
+        raw_detail = ev.get("detail")
+        detail: Mapping[str, Any] = raw_detail if isinstance(raw_detail, Mapping) else {}
+
+        if kind == "pageerror":
+            key = ("pageerror", summary or "Unspecified pageerror")
+            blocking_buckets.setdefault(key, []).append(step_num)
+        elif kind == "console_error":
+            if _CHROMIUM_4XX_CONSOLE_RE.match(summary):
+                advisory_4xx.setdefault(summary, []).append(step_num)
+            else:
+                key = ("console_error", summary or "Unspecified console_error")
+                blocking_buckets.setdefault(key, []).append(step_num)
+        elif kind == "http_error":
+            status = _extract_forensic_http_status(detail, summary)
+            if status is not None and status >= 500:
+                key = ("http_5xx", summary or f"HTTP {status}")
+                blocking_buckets.setdefault(key, []).append(step_num)
+            elif status is not None and 400 <= status < 500:
+                label = summary or f"HTTP {status}"
+                advisory_4xx.setdefault(label, []).append(step_num)
+
+    findings: list[VerificationFinding] = []
+    warnings: list[str] = []
+
+    title_map = {
+        "pageerror": "Vision QA sidecar detected uncaught pageerror",
+        "console_error": "Vision QA sidecar detected browser console_error",
+        "http_5xx": "Vision QA sidecar detected HTTP 5xx server error",
+    }
+    hint_map = {
+        "pageerror": (
+            "Fix the uncaught frontend runtime exception captured in sidecar_forensics.json "
+            "and re-verify with Vision QA."
+        ),
+        "console_error": (
+            "Resolve the runtime browser console.error captured in sidecar_forensics.json "
+            "and confirm clean execution."
+        ),
+        "http_5xx": (
+            "Fix the backend/API 5xx failure captured in sidecar_forensics.json and confirm "
+            "the request succeeds cleanly."
+        ),
+    }
+
+    for (category, summary), steps in blocking_buckets.items():
+        unique_steps = sorted(set(steps))
+        step_label = ", ".join(str(s) for s in unique_steps[:5])
+        count_note = f" (x{len(steps)} at step(s) {step_label})" if steps else ""
+        title = title_map[category]
+        findings.append(
+            VerificationFinding(
+                severity="blocking",
+                title=f"{title}: {summary[:96]}",
+                description=(
+                    f"Deterministic Vision QA sidecar forensics recorded {category}{count_note}: "
+                    f"{summary}"
+                ),
+                repro_steps=[
+                    f"Inspect Vision QA sidecar forensics artifact: {evidence_ref}"
+                    if evidence_ref
+                    else "Inspect Vision QA sidecar_forensics.json artifact.",
+                    f"Reproduce step(s) {step_label} where `{category}` occurred.",
+                ],
+                remediation_hint=hint_map[category],
+                evidence_ref=evidence_ref,
+            )
+        )
+        warnings.append(
+            f"Deterministic Vision QA forensics gate attached blocking finding for "
+            f"{category}{count_note}: {summary[:120]}"
+        )
+
+    if advisory_4xx:
+        samples = [
+            f"{label} (step(s) {', '.join(str(s) for s in sorted(set(steps))[:4])})"
+            for label, steps in list(advisory_4xx.items())[:8]
+        ]
+        extra_note = (
+            f" (+{len(advisory_4xx) - 8} more unique 4xx signatures)"
+            if len(advisory_4xx) > 8
+            else ""
+        )
+        findings.append(
+            VerificationFinding(
+                severity="advisory",
+                title=(
+                    f"Vision QA sidecar observed {len(advisory_4xx)} HTTP 4xx "
+                    "response signature(s) (non-blocking)"
+                ),
+                description=(
+                    "Observed HTTP 4xx response(s) during Vision QA exploration: "
+                    + "; ".join(samples)
+                    + extra_note
+                    + ". Retained as non-blocking advisory context so expected negative/auth "
+                    "checks (e.g. 401/403/404) do not cause false-positive blocks."
+                ),
+                repro_steps=[
+                    f"Review HTTP 4xx entries in {evidence_ref}"
+                    if evidence_ref
+                    else "Review HTTP 4xx entries in sidecar_forensics.json."
+                ],
+                remediation_hint=(
+                    "Confirm whether each 4xx response was triggered intentionally by "
+                    "negative/auth verification cases; fix any unintended client error."
+                ),
+                evidence_ref=evidence_ref,
+            )
+        )
+
+    return findings, warnings
+
+
 def validate_and_normalize_receipt(
     receipt: VerificationReceipt,
     *,
@@ -403,6 +559,7 @@ def validate_and_normalize_receipt(
     required_holdout_cases: Sequence[HoldoutCase] = (),
     unavailable_dep_names: Sequence[str] = (),
     existing_artifact_paths: Sequence[str] | None = None,
+    sidecar_forensics_bundles: Sequence[tuple[str, Sequence[Mapping[str, Any]]]] = (),
 ) -> tuple[VerificationReceipt, list[str]]:
     """Deterministically enforce anti-hallucination and strict coverage verdict rules.
 
@@ -604,8 +761,24 @@ def validate_and_normalize_receipt(
         else min(receipt.holdout_failed, max(0, holdout_total - holdout_passed))
     )
 
+    normalized_findings: list[VerificationFinding] = list(receipt.findings)
+    seen_finding_keys = {
+        (f.severity, f.title, f.evidence_ref) for f in normalized_findings
+    }
+    for evidence_ref, events in sidecar_forensics_bundles:
+        forensic_findings, forensic_warnings = evaluate_forensic_events(
+            events,
+            evidence_ref=evidence_ref,
+        )
+        warnings.extend(forensic_warnings)
+        for finding in forensic_findings:
+            finding_key = (finding.severity, finding.title, finding.evidence_ref)
+            if finding_key not in seen_finding_keys:
+                seen_finding_keys.add(finding_key)
+                normalized_findings.append(finding)
+
     has_blocking = (
-        any(f.severity == "blocking" for f in receipt.findings)
+        any(f.severity == "blocking" for f in normalized_findings)
         or any(i.status == "failed" for i in normalized_items)
         or holdout_failed > 0
     )
@@ -655,6 +828,7 @@ def validate_and_normalize_receipt(
     normalized = receipt.model_copy(
         update={
             "items": normalized_items,
+            "findings": normalized_findings,
             "artifact_paths": filtered_artifacts,
             "acceptance_total": acceptance_total,
             "acceptance_passed": acceptance_passed,

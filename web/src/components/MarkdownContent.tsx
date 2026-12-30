@@ -1,5 +1,6 @@
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, ExternalLink, X } from "lucide-react";
 import {
+  Children,
   isValidElement,
   memo,
   useCallback,
@@ -13,6 +14,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
@@ -20,6 +22,15 @@ import remarkGfm from "remark-gfm";
 import { useT } from "../i18n";
 import { copyTextToClipboard, looksLikeCopyableFilePath } from "../lib/clipboard";
 import { cn } from "../lib/cn";
+import {
+  countMediaOnlyParagraphImages,
+  isExternalHref,
+  safeImageSrc,
+  safeUrlTransform,
+  type HastLikeNode,
+} from "../lib/markdownMedia";
+
+export { safeImageSrc, safeUrlTransform };
 
 export interface MarkdownContentProps {
   content: string;
@@ -32,38 +43,88 @@ const REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
 
-const HTTP_URL_RE = /^https?:\/\/[^\s\\]/i;
-const MAILTO_URL_RE = /^mailto:[^\s]+$/i;
-const LEADING_UNSAFE_SLASH_RE = /^(?:\\|\/[\\/])/;
-const SCHEME_PREFIX_RE = /^[^/?#]*:/;
 const LANGUAGE_CLASS_RE = /\blanguage-([\w#+.-]+)/i;
 
-/**
- * Strip ASCII control characters before checking URL scheme/prefix so obfuscated
- * schemes (`java\tscript:`, `https:\t//`) and backslash-relative URLs (`/\evil.com`)
- * cannot bypass the allowlist or external-link isolation.
- */
-export function safeUrlTransform(url: string): string {
-  const cleaned = url.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
-  if (!cleaned) return "";
-  if (HTTP_URL_RE.test(cleaned) || MAILTO_URL_RE.test(cleaned)) {
-    return cleaned;
-  }
-  if (LEADING_UNSAFE_SLASH_RE.test(cleaned) || SCHEME_PREFIX_RE.test(cleaned)) {
-    return "";
-  }
-  return cleaned;
+interface PreviewImageState {
+  src: string;
+  alt: string;
+  title?: string;
 }
 
-function isExternalHref(href: string): boolean {
-  return HTTP_URL_RE.test(href);
-}
+function ImageLightbox({
+  image,
+  onClose,
+}: {
+  image: PreviewImageState;
+  onClose: () => void;
+}) {
+  const t = useT();
+  const closeRef = useRef<HTMLButtonElement | null>(null);
 
-function safeImageSrc(src: string | undefined): string {
-  if (typeof src !== "string") return "";
-  const safe = safeUrlTransform(src);
-  if (!safe || MAILTO_URL_RE.test(safe)) return "";
-  return safe;
+  useEffect(() => {
+    closeRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  if (typeof document === "undefined") return null;
+  const caption = image.alt || image.title || t("验货截图");
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={caption}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/85 p-4 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        className="flex max-h-[92vh] max-w-[94vw] flex-col overflow-hidden rounded-xl border border-border bg-card shadow-md"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-border/70 px-4 py-2.5">
+          <span className="min-w-0 truncate text-xs font-medium text-foreground">
+            {caption}
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <a
+              href={image.src}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <ExternalLink className="size-3.5" />
+              <span>{t("新标签页打开")}</span>
+            </a>
+            <button
+              ref={closeRef}
+              type="button"
+              onClick={onClose}
+              aria-label={t("关闭图片预览")}
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground active:scale-[0.97]"
+            >
+              <X className="size-4" />
+            </button>
+          </div>
+        </div>
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-secondary/35 p-3">
+          <img
+            src={image.src}
+            alt={image.alt}
+            title={image.title}
+            className="max-h-[78vh] max-w-full rounded-md object-contain"
+          />
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
 }
 
 function pickTextAlign(style?: CSSProperties): CSSProperties | undefined {
@@ -251,7 +312,12 @@ function CodeBlock({
   );
 }
 
-function buildMarkdownComponents(compact: boolean, taskItemLabel: string): Components {
+function buildMarkdownComponents(
+  compact: boolean,
+  taskItemLabel: string,
+  openPreviewLabel: string,
+  onPreviewImage: (image: PreviewImageState) => void,
+): Components {
   return {
     h1({ children }) {
       return (
@@ -315,7 +381,37 @@ function buildMarkdownComponents(compact: boolean, taskItemLabel: string): Compo
         </h6>
       );
     },
-    p({ children }) {
+    p({ children, node }) {
+      const imageCount = countMediaOnlyParagraphImages(node as HastLikeNode | undefined);
+      if (imageCount > 0) {
+        const items = Children.toArray(children).filter((child) => {
+          if (typeof child === "string") return child.trim().length > 0;
+          if (isValidElement(child) && child.type === "br") return false;
+          return true;
+        });
+        if (imageCount >= 2) {
+          return (
+            <div
+              className={cn(
+                "zeus-md-media-grid grid min-w-0 max-w-full grid-cols-1 gap-2 sm:grid-cols-2",
+                compact ? "my-2" : "my-3",
+              )}
+            >
+              {items}
+            </div>
+          );
+        }
+        return (
+          <div
+            className={cn(
+              "zeus-md-media-single min-w-0 max-w-full",
+              compact ? "my-2" : "my-3",
+            )}
+          >
+            {items}
+          </div>
+        );
+      }
       return <p className={cn("leading-relaxed", compact ? "my-1.5" : "my-2")}>{children}</p>;
     },
     hr() {
@@ -414,14 +510,33 @@ function buildMarkdownComponents(compact: boolean, taskItemLabel: string): Compo
           <span className="text-xs text-muted-foreground">[{alt}]</span>
         ) : null;
       }
+      const altText = (alt ?? "").trim();
+      const label = altText || title || openPreviewLabel;
       return (
-        <img
-          src={safeSrc}
-          alt={alt ?? ""}
-          title={title}
-          loading="lazy"
-          className="my-2 max-w-full rounded-lg border border-border/70"
-        />
+        <figure className="zeus-md-figure m-0 flex min-w-0 max-w-full flex-col gap-1.5">
+          <button
+            type="button"
+            onClick={() => onPreviewImage({ src: safeSrc, alt: altText, title })}
+            aria-label={`${openPreviewLabel}: ${label}`}
+            className="zeus-md-image-trigger group block w-full max-w-full cursor-zoom-in overflow-hidden rounded-lg border border-border/70 bg-secondary/35 p-0 text-left transition-colors hover:border-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring active:scale-[0.99]"
+          >
+            <img
+              src={safeSrc}
+              alt={altText}
+              title={title}
+              loading="lazy"
+              className={cn(
+                "zeus-md-image block w-full max-w-full object-contain",
+                compact ? "max-h-56" : "max-h-80",
+              )}
+            />
+          </button>
+          {altText && (
+            <figcaption className="min-w-0 truncate text-xs text-muted-foreground">
+              {altText}
+            </figcaption>
+          )}
+        </figure>
       );
     },
     strong({ children }) {
@@ -531,9 +646,12 @@ export const MarkdownContent = memo(function MarkdownContent({
 }: MarkdownContentProps) {
   const t = useT();
   const taskItemLabel = t("任务项");
+  const openPreviewLabel = t("查看大图");
+  const [previewImage, setPreviewImage] = useState<PreviewImageState | null>(null);
+  const handleClosePreview = useCallback(() => setPreviewImage(null), []);
   const components = useMemo(
-    () => buildMarkdownComponents(compact, taskItemLabel),
-    [compact, taskItemLabel],
+    () => buildMarkdownComponents(compact, taskItemLabel, openPreviewLabel, setPreviewImage),
+    [compact, taskItemLabel, openPreviewLabel],
   );
 
   return (
@@ -551,6 +669,9 @@ export const MarkdownContent = memo(function MarkdownContent({
       >
         {content}
       </ReactMarkdown>
+      {previewImage && (
+        <ImageLightbox image={previewImage} onClose={handleClosePreview} />
+      )}
     </div>
   );
 });

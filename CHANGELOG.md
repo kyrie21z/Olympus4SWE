@@ -4,6 +4,37 @@ All notable changes to Olympus4SWE are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-30
+
+Patch release consolidating post-`v0.6.1` (`32727a9b` → `96492413`) core monolith modularization, `/tmp` portability and non-`bwrap` security hardening, live dogfood bugfixes verified on `blacknote-v2`, and finalized pre-defense submission materials (`#699`, `#703`, `#705`, `#711`–`#715`, `#717`).
+
+### Changed
+
+- **Architecture & Modularization (`#711`, `#712`, `#713`, `#714`).**
+  - Decomposed four core monolith files into cohesive submodules with a maximum file size of `<= 1,611` lines while preserving existing entrypoints and runtime behavior:
+    - `src/olympus/web/projection.py` → 7 submodules (`#711`).
+    - `src/olympus/session/hermes.py` → 9 submodules (`#712`).
+    - `src/olympus/session/zeus.py` → 9 submodules (`#713`).
+    - `web/src/components/ZeusShell.tsx` → 17 submodules (`#714`, zero circular dependencies, zero `any`, light/dark real-browser verified).
+- **Submission Package (`#705`, `#717`).**
+  - Finalized `送审/` contribution allocation CSV, 6-member cover names, and 1080p promo video (`#705`), and aligned pre-defense dates across the presentation deck and submission documents to `2026-12-31` (`#717`, closes `#716`).
+- **Package, frontend, runtime, and OpenAPI version metadata.**
+  - Updated `pyproject.toml`, `uv.lock`, `olympus.__version__`, `web/package.json`, `/healthz`, FastAPI OpenAPI (`src/olympus/web/openapi.json`), `web/src/api/schema.d.ts`, and `src/olympus/web/static/*` from `0.6.1` to `0.6.2`.
+
+### Fixed
+
+- **Security, Portability & Verification Hardening (`#715`).**
+  - Resolved path-sensitivity failures when running tests from an isolated `/tmp` checkout by validating parent directories via `lstat` (blocking symlinks, world-writable directories, and mismatched owners), eliminating all 55 unit-test failures while keeping sandbox/host/tmp boundary guards intact.
+  - Hardened the non-`bwrap` `policy_plus_integrity` holdout contract with explicit isolation guarantees, residual-risk metadata, warning logs, environment-variable leak prevention, and documentation in `docs/delivery-guards.md`.
+- **Live Dogfood Bugfixes (`#699`, `#703`).**
+  - Anchored verification receipts to their originating Zeus chapter and session so newly opened chapters in the same project no longer display stale receipts (`#699`, closes `#698`).
+  - Raised the low default timeout on Hermes `spawn_worker` that caused premature 60s kills and clarified the `read_only=true` no-shell tool boundary (`#703`).
+
+### Verified Live Acceptance Highlights
+
+- **BlackNote v2 `F9` live dogfood verification (live server on `b3f74b57`):**
+  - Completed full-pipeline `F9` (light/dark dual theme, long-article TOC, and syntax highlighting) verification with `173/173` unit tests passing, `0` `spawn_worker` timeouts, `0` stale verification receipt cross-talk, and `0` backend 5xx or traceback errors.
+
 ## [0.6.1] - 2026-12-29
 
 Patch release consolidating post-`v0.6.0` (`d28b3d28` → `cf8e7dd6`) multi-driver harness compatibility fixes, Argus locale enforcement, canonical six-entity & T3 Code zero-pill visual unification, Orca-style animated `README.md` / demo updates, and submission methodology notes (`#650`, `#658`–`#660`, `#663`, `#665`–`#666`, `#670`, `#672`–`#673`, `#675`, `#682`, `#684`, `#686`–`#687`, `#689`, `#691`, `#693`, `#695`).

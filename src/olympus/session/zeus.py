@@ -81,6 +81,7 @@ from olympus.session.zeus_contracts import (
     _CANCELLED_STOP_REASONS,
     _COLD_RECONCILE_REASON,
     ZEUS_TOOL_NAMES,
+    AsyncBridgeCompletionCallback,
     EscalationResumeBridge,
     ProjectBoundCallback,
     ProjectHermesBridge,
@@ -159,6 +160,7 @@ class ZeusService(_ZeusEscalationMixin, _ZeusRuntimeMixin):
         embedding_provider: EmbeddingProvider | None = None,
         host_driver: AgentDriver | None = None,
         approval_broker: HostApprovalBroker | None = None,
+        on_delegation_completion: AsyncBridgeCompletionCallback | None = None,
     ) -> None:
         self.provider = provider
         self.router_provider = router_provider
@@ -166,6 +168,7 @@ class ZeusService(_ZeusEscalationMixin, _ZeusRuntimeMixin):
         self.extra_run_stores: tuple[RunStore, ...] = tuple(self.config.extra_run_stores)
         self.host_driver = host_driver
         self.approval_broker = approval_broker or get_host_approval_broker()
+        self._on_delegation_completion = on_delegation_completion
         if provisioner is not None:
             self.provisioner = provisioner
             self.olympus_home = provisioner.olympus_home
@@ -190,6 +193,7 @@ class ZeusService(_ZeusEscalationMixin, _ZeusRuntimeMixin):
                 config=self.config,
                 store=self.store,
                 on_escalation=self._handle_async_bridge_escalation,
+                on_completion=self._on_delegation_completion,
             )
         )
         self.escalation_resume_bridge: EscalationResumeBridge = (

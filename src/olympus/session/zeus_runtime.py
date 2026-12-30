@@ -1249,3 +1249,127 @@ class _ZeusRuntimeMixin:
                     total_input_tokens=total_in,
                     total_output_tokens=total_out,
                 )
+
+    def run_readonly_completion_summary(
+        self,
+        *,
+        prompt: str,
+        system_instructions: str,
+        project: ProjectRecord | None = None,
+        cancel_event: threading.Event | None = None,
+        timeout_seconds: float = 45.0,
+    ) -> str:
+        """Run a strictly read-only, tool-disabled Zeus summary turn via the active driver/LLM.
+
+        Hard anti-recursion fence:
+        - Does NOT persist any ``role="user"`` message to ``GlobalStore``.
+        - Does NOT attach ``ZeusMcpBridge`` or expose ``delegate_to_project``,
+          ``create_project``, ``manage_project``, ``run_general_task``,
+          ``resolve_escalation``, ``update_global_context``, or ``host_exec``.
+        - Runs statelessly (``session_dir=None``, ``session_id=None``) so persistent user
+          CLI sessions are never mutated or corrupted.
+        """
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Completion report cancelled before execution")
+
+        resolved_host = self._resolve_host_driver()
+        result_box: dict[str, Any] = {}
+        error_box: dict[str, BaseException] = {}
+        handle_lock = threading.Lock()
+        active_handle: list[ActiveTurnHandle] = []
+        done_event = threading.Event()
+
+        def _capture_handle(handle: ActiveTurnHandle) -> None:
+            with handle_lock:
+                active_handle.append(handle)
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(Exception):
+                    handle.cancel(reason="completion_report_cancelled")
+
+        def _worker() -> None:
+            try:
+                if resolved_host is not None:
+                    driver, driver_opts = resolved_host
+                    workspace_cwd = (
+                        Path(project.root_path).resolve()
+                        if project is not None and Path(project.root_path).is_dir()
+                        else (
+                            Path.home().resolve()
+                            if Path.home().is_dir()
+                            else self.olympus_home.resolve()
+                        )
+                    )
+                    request = DriverTurnRequest(
+                        workspace_path=workspace_cwd,
+                        env_root=workspace_cwd,
+                        system_prompt=system_instructions,
+                        user_prompt=prompt,
+                        actor="zeus",
+                        read_only=True,
+                        disable_tools=True,
+                        strict_scope=True,
+                        write_scope=[],
+                        max_steps=1,
+                        isolation_profile="native",
+                        session_dir=None,
+                        session_id=None,
+                        mcp_servers=[],
+                        extra_env={},
+                        host_exec_mode=False,
+                        model=driver_opts.get("model"),
+                        pi_provider=driver_opts.get("pi_provider"),
+                        thinking_level=driver_opts.get("thinking_level"),
+                        context_window=driver_opts.get("context_window"),
+                    )
+                    if _driver_accepts_on_handle(driver):
+                        turn_outcome = driver.run_turn(request, on_handle=_capture_handle)
+                    else:
+                        turn_outcome = driver.run_turn(request)
+                    if not turn_outcome.completed:
+                        raise RuntimeError(
+                            f"External Zeus driver did not complete summary turn "
+                            f"({turn_outcome.stop_reason or 'unknown'})"
+                        )
+                    text = redact_host_secrets(turn_outcome.final_content or "").strip()
+                    if not text:
+                        raise RuntimeError("External Zeus driver returned empty completion summary")
+                    result_box["content"] = text
+                else:
+                    response = self.provider.complete(
+                        messages=[
+                            ChatMessage(role="system", content=system_instructions),
+                            ChatMessage(role="user", content=prompt),
+                        ],
+                        tools=[],
+                        temperature=self.config.temperature,
+                    )
+                    text = redact_host_secrets(response.content or "").strip()
+                    if not text:
+                        raise RuntimeError("Zeus provider returned empty completion summary")
+                    result_box["content"] = text
+            except BaseException as exc:  # noqa: BLE001 - capture for deterministic fallback
+                error_box["exc"] = exc
+            finally:
+                done_event.set()
+
+        worker = threading.Thread(
+            target=_worker,
+            name="zeus-completion-summary",
+            daemon=True,
+        )
+        worker.start()
+
+        effective_timeout = max(0.5, float(timeout_seconds))
+        finished = done_event.wait(timeout=effective_timeout)
+        if not finished:
+            with handle_lock:
+                handles = list(active_handle)
+            for h in handles:
+                with contextlib.suppress(Exception):
+                    h.cancel(reason="completion_report_timeout")
+            raise TimeoutError(
+                f"Zeus readonly completion summary timed out after {effective_timeout:.1f}s"
+            )
+        if "exc" in error_box:
+            raise error_box["exc"]
+        return str(result_box.get("content", "")).strip()

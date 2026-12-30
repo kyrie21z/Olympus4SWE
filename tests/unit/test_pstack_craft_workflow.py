@@ -2762,3 +2762,119 @@ def test_craft_blocks_node_cli_flags_and_classifies_node_exit_9_as_env_error(
         ["node", "--test"], 1, output="not ok 1 - fail"
     )
     assert proven_red is True
+
+
+def test_craft_repro_accepts_tmp_venv_sys_executable_without_weakening_security(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #710: exact sys.executable under /tmp venv is accepted while spoofs stay blocked."""
+    from olympus.stages import craft as craft_mod
+
+    repo = (tmp_path / "host_repo").resolve()
+    sandbox = (tmp_path / "sandbox_wt").resolve()
+    repo.mkdir()
+    sandbox.mkdir()
+
+    # Simulate Olympus running from a repo copied into /tmp/blindrun/.../.venv/bin/python.
+    tmp_venv_bin = (tmp_path / "blindrun_checkout" / ".venv" / "bin").resolve()
+    tmp_venv_bin.mkdir(parents=True)
+    (tmp_venv_bin.parent / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    tmp_sys_python = tmp_venv_bin / "python"
+    tmp_sys_python.symlink_to(Path(sys.executable).resolve())
+    tmp_venv_ruff = tmp_venv_bin / "ruff"
+    tmp_venv_ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    tmp_venv_ruff.chmod(0o755)
+
+    # Malicious symlinks & binaries under sandbox, host, and unrelated /tmp dirs.
+    sandbox_fake_bin = sandbox / "fake_venv" / "bin"
+    sandbox_fake_bin.mkdir(parents=True)
+    (sandbox / "fake_venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    sandbox_python = sandbox_fake_bin / "python"
+    sandbox_python.symlink_to(tmp_sys_python)
+
+    host_fake_bin = repo / "fake_venv" / "bin"
+    host_fake_bin.mkdir(parents=True)
+    host_python = host_fake_bin / "python"
+    host_python.symlink_to(tmp_sys_python)
+
+    evil_tmp_bin = (tmp_path / "evil_tmp_bin").resolve()
+    evil_tmp_bin.mkdir()
+    evil_python_link = evil_tmp_bin / "python"
+    evil_python_link.symlink_to(tmp_sys_python)
+    evil_pytest = evil_tmp_bin / "pytest"
+    evil_pytest.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    evil_pytest.chmod(0o755)
+    escaping_venv_link = tmp_venv_bin / "pytest"
+    escaping_venv_link.symlink_to(evil_pytest)
+
+    monkeypatch.setattr(sys, "executable", str(tmp_sys_python))
+
+    # 1. Exact sys.executable, its resolved target, and verified sibling venv tools are accepted.
+    for exact_py in (str(tmp_sys_python), str(tmp_sys_python.resolve())):
+        argv, err = craft_mod._parse_sandboxed_repro_argv(
+            f"{exact_py} -m unittest test_demo.py",
+            host_root=repo,
+            sandbox_root=sandbox,
+        )
+        assert err is None, (exact_py, err)
+        assert argv == [exact_py, "-m", "unittest", "test_demo.py"]
+
+    ruff_argv, ruff_err = craft_mod._parse_sandboxed_repro_argv(
+        f"{tmp_venv_ruff} check calc.py",
+        host_root=repo,
+        sandbox_root=sandbox,
+    )
+    assert ruff_err is None and ruff_argv == [str(tmp_venv_ruff), "check", "calc.py"]
+
+    # 2. Disallowed invocations on exact sys.executable remain blocked.
+    for bad_py_cmd in (
+        f"{tmp_sys_python} -c 'print(1)'",
+        f"{tmp_sys_python} -m compileall .",
+    ):
+        bad_argv, bad_err = craft_mod._parse_sandboxed_repro_argv(
+            bad_py_cmd,
+            host_root=repo,
+            sandbox_root=sandbox,
+        )
+        assert bad_argv is None and bad_err is not None, bad_py_cmd
+
+    # 3. Symlinks to sys.executable in sandbox/host/tmp, escaping venv links, traversals,
+    #    and unrelated /tmp scripts stay blocked.
+    traversal_py = f"{tmp_venv_bin}/../bin/python"
+    for untrusted_exe in (
+        str(sandbox_python),
+        str(host_python),
+        str(evil_python_link),
+        str(evil_pytest),
+        str(escaping_venv_link),
+        traversal_py,
+    ):
+        resolved, err = craft_mod._resolve_trusted_executable(
+            untrusted_exe,
+            host_root=repo,
+            sandbox_root=sandbox,
+        )
+        assert resolved is None and err is not None, f"Should have rejected: {untrusted_exe}"
+
+    # 4. World-writable checkout ancestor below /tmp invalidates venv trust for sibling tools.
+    ww_checkout = (tmp_path / "ww_checkout").resolve()
+    ww_venv_bin = ww_checkout / ".venv" / "bin"
+    ww_venv_bin.mkdir(parents=True)
+    (ww_venv_bin.parent / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    ww_python = ww_venv_bin / "python"
+    ww_python.symlink_to(Path(sys.executable).resolve())
+    ww_ruff = ww_venv_bin / "ruff"
+    ww_ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ww_ruff.chmod(0o755)
+    ww_checkout.chmod(0o777)
+    try:
+        monkeypatch.setattr(sys, "executable", str(ww_python))
+        ww_resolved, ww_err = craft_mod._resolve_trusted_executable(
+            str(ww_ruff),
+            host_root=repo,
+            sandbox_root=sandbox,
+        )
+        assert ww_resolved is None and ww_err is not None
+    finally:
+        ww_checkout.chmod(0o755)

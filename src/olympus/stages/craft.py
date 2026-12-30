@@ -398,6 +398,7 @@ def _trusted_bin_dirs(
         host_root=host_root,
         sandbox_root=sandbox_root,
         extra_untrusted=_UNTRUSTED_PATH_PREFIXES,
+        allow_tmp_sys_venv=True,
     )
 
 
@@ -422,29 +423,75 @@ def _resolve_trusted_executable(
     standard_set = {d for d in _TRUSTED_SYSTEM_BIN_DIRS} | {
         d.resolve(strict=False) for d in _TRUSTED_SYSTEM_BIN_DIRS
     }
-    untrusted_roots = (
-        host_resolved,
-        sandbox_resolved,
+    workspace_untrusted = (host_resolved, sandbox_resolved)
+    tmp_untrusted = (
         *_UNTRUSTED_PATH_PREFIXES,
+        *(p.resolve(strict=False) for p in _UNTRUSTED_PATH_PREFIXES),
         Path(tempfile.gettempdir()).resolve(),
     )
+    untrusted_roots = (*workspace_untrusted, *tmp_untrusted)
+    sys_exe = Path(sys.executable) if sys.executable else None
+    sys_exe_resolved = sys_exe.resolve(strict=False) if sys_exe is not None else None
+    exact_sys_exes = {
+        p for p in (sys_exe, sys_exe_resolved) if p is not None and p.is_absolute()
+    }
+    sys_venv_bins = _aci.trusted_sys_venv_bin_dirs(
+        host_root=host_root,
+        sandbox_root=sandbox_root,
+        allow_under_tmp=True,
+    )
+    sys_venv_bin_set = set(sys_venv_bins) | {d.resolve(strict=False) for d in sys_venv_bins}
+
+    def _is_trusted_sys_venv_exe(raw_path: Path, resolved: Path) -> bool:
+        if raw_path.parent not in sys_venv_bin_set:
+            return False
+        if any(
+            raw_path == bad
+            or raw_path.is_relative_to(bad)
+            or resolved == bad
+            or resolved.is_relative_to(bad)
+            for bad in workspace_untrusted
+        ):
+            return False
+        venv_root = raw_path.parent.parent.resolve(strict=False)
+        if raw_path.is_symlink() and not resolved.is_relative_to(venv_root):
+            if any(resolved == bad or resolved.is_relative_to(bad) for bad in tmp_untrusted):
+                return False
+            target_in_trusted = resolved == sys_exe_resolved or resolved.parent in trusted_set
+            if not target_in_trusted:
+                return False
+            if (
+                resolved != sys_exe_resolved
+                and resolved.parent not in standard_set
+                and resolved.exists()
+                and _aci._has_world_writable_ancestor(resolved)
+            ):
+                return False
+        try:
+            st = raw_path.stat()
+        except OSError:
+            return False
+        if st.st_mode & stat.S_IWOTH:
+            return False
+        return not (hasattr(os, "getuid") and st.st_uid not in {os.getuid(), 0})
 
     def _validate_candidate(raw_path: Path, label: str) -> tuple[str | None, str | None]:
         if not raw_path.is_absolute() or ".." in raw_path.parts:
             return None, f"relative or traversal executable path is forbidden: {label!r}"
         resolved = raw_path.resolve(strict=False)
-        for bad in untrusted_roots:
-            if (
-                raw_path == bad
-                or raw_path.is_relative_to(bad)
-                or resolved == bad
-                or resolved.is_relative_to(bad)
-            ):
-                return None, f"executable inside untrusted directory is forbidden: {label!r}"
-        sys_exe = Path(sys.executable)
-        sys_exe_resolved = sys_exe.resolve()
-        raw_trusted = raw_path == sys_exe or raw_path.parent in trusted_set
-        resolved_trusted = resolved == sys_exe_resolved or resolved.parent in trusted_set
+        is_exact_sys_exe = raw_path in exact_sys_exes
+        is_sys_venv_exe = not is_exact_sys_exe and _is_trusted_sys_venv_exe(raw_path, resolved)
+        if not is_exact_sys_exe and not is_sys_venv_exe:
+            for bad in untrusted_roots:
+                if (
+                    raw_path == bad
+                    or raw_path.is_relative_to(bad)
+                    or resolved == bad
+                    or resolved.is_relative_to(bad)
+                ):
+                    return None, f"executable inside untrusted directory is forbidden: {label!r}"
+        raw_trusted = is_exact_sys_exe or is_sys_venv_exe or raw_path.parent in trusted_set
+        resolved_trusted = is_exact_sys_exe or is_sys_venv_exe or resolved.parent in trusted_set
         if not resolved_trusted and raw_path.parent in trusted_set:
             raw_dir_resolved = raw_path.parent.resolve(strict=False)
             home = Path.home()
@@ -486,7 +533,8 @@ def _resolve_trusted_executable(
             and any(resolved.is_relative_to(sys_root) for sys_root in standard_sys_roots)
         )
         if (
-            resolved != sys_exe_resolved
+            not is_exact_sys_exe
+            and not is_sys_venv_exe
             and not in_standard_sys_root
             and resolved.exists()
             and _aci._has_world_writable_ancestor(resolved)

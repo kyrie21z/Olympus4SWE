@@ -64,10 +64,16 @@ def remap_sandbox_pythonpath(
     return os.pathsep.join(python_roots)
 
 
-def _has_world_writable_ancestor(path: Path) -> bool:
-    """Return True if path or any existing ancestor directory is world-writable (o+w)."""
+def _has_world_writable_ancestor(
+    path: Path,
+    *,
+    stop_at: frozenset[Path] = frozenset(),
+) -> bool:
+    """Return True if path or any existing ancestor (above ``stop_at``) is world-writable (o+w)."""
     current = path
     while True:
+        if current in stop_at:
+            return False
         try:
             mode = current.stat().st_mode
         except OSError:
@@ -79,12 +85,97 @@ def _has_world_writable_ancestor(path: Path) -> bool:
         current = current.parent
 
 
+def _temp_root_set() -> frozenset[Path]:
+    raw_roots = (*_UNTRUSTED_BIN_PREFIXES, Path(tempfile.gettempdir()))
+    return frozenset({*raw_roots, *(p.resolve(strict=False) for p in raw_roots)})
+
+
+def trusted_sys_venv_bin_dirs(
+    *,
+    host_root: Path | None = None,
+    sandbox_root: Path | None = None,
+    allow_under_tmp: bool = False,
+) -> tuple[Path, ...]:
+    """Return Olympus's own runtime virtualenv bin dir(s) when verified safe.
+
+    When ``allow_under_tmp=True``, permits the running process's own virtualenv ``bin``
+    directory even if the checkout lives under a system temp root (e.g. ``/tmp/blindrun/.venv``),
+    provided it is a non-symlink directory with a non-symlink sibling ``pyvenv.cfg``,
+    owned by the current user (or root), has no world-writable ancestor below the temp root,
+    and lies strictly outside ``host_root`` and ``sandbox_root``.
+    """
+    if not sys.executable:
+        return ()
+    sys_exe = Path(sys.executable)
+    standard_set = set(_STANDARD_SYSTEM_BINS) | {
+        d.resolve(strict=False) for d in _STANDARD_SYSTEM_BINS
+    }
+    workspace_blocked: list[Path] = []
+    if host_root is not None:
+        workspace_blocked.append(host_root.resolve())
+    if sandbox_root is not None:
+        workspace_blocked.append(sandbox_root.resolve())
+    tmp_roots = _temp_root_set()
+
+    verified: list[Path] = []
+    for cand in (sys_exe.parent, sys_exe.resolve(strict=False).parent):
+        if not cand.is_absolute() or cand in standard_set or cand in verified:
+            continue
+        resolved = cand.resolve(strict=False)
+        if any(
+            cand == bad
+            or cand.is_relative_to(bad)
+            or resolved == bad
+            or resolved.is_relative_to(bad)
+            for bad in workspace_blocked
+        ):
+            continue
+        in_tmp = any(
+            cand == t or cand.is_relative_to(t) or resolved == t or resolved.is_relative_to(t)
+            for t in tmp_roots
+        )
+        if not in_tmp:
+            verified.append(cand)
+            continue
+        if not allow_under_tmp:
+            continue
+        if cand in tmp_roots or resolved in tmp_roots:
+            continue
+        if cand.is_symlink() or not cand.is_dir():
+            continue
+        pyvenv_cfg = cand.parent / "pyvenv.cfg"
+        if pyvenv_cfg.is_symlink() or not pyvenv_cfg.is_file():
+            continue
+        if _has_world_writable_ancestor(cand, stop_at=tmp_roots):
+            continue
+        if hasattr(os, "getuid"):
+            allowed_uids = {os.getuid(), 0}
+            cur = cand
+            uid_ok = True
+            while cur not in tmp_roots:
+                try:
+                    if cur.stat().st_uid not in allowed_uids:
+                        uid_ok = False
+                        break
+                except OSError:
+                    uid_ok = False
+                    break
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+            if not uid_ok:
+                continue
+        verified.append(cand)
+    return tuple(verified)
+
+
 def trusted_system_bin_dirs(
     *,
     host_root: Path | None = None,
     sandbox_root: Path | None = None,
     extra_untrusted: Sequence[Path] = (),
     include_sys_executable: bool = True,
+    allow_tmp_sys_venv: bool = False,
 ) -> list[Path]:
     """Return ordered trusted executable directories, prioritizing target env over Olympus's venv.
 
@@ -211,7 +302,37 @@ def trusted_system_bin_dirs(
         _try_add(user_dir, require_existing=False, check_world_writable=True)
 
     # 3. Lowest-priority fallback: Olympus's own runtime venv (keeps explicit sys.executable valid).
+    verified_tmp_venvs = (
+        set(
+            trusted_sys_venv_bin_dirs(
+                host_root=host_root,
+                sandbox_root=sandbox_root,
+                allow_under_tmp=True,
+            )
+        )
+        if include_sys_executable and allow_tmp_sys_venv
+        else set()
+    )
+    tmp_roots = _temp_root_set()
+    extra_non_tmp = [
+        p.resolve(strict=False)
+        for p in extra_untrusted
+        if p not in tmp_roots and p.resolve(strict=False) not in tmp_roots
+    ]
     for venv_dir in sys_venv_dirs:
+        if venv_dir in verified_tmp_venvs:
+            resolved_venv = venv_dir.resolve(strict=False)
+            if not any(
+                venv_dir == bad
+                or venv_dir.is_relative_to(bad)
+                or resolved_venv == bad
+                or resolved_venv.is_relative_to(bad)
+                for bad in extra_non_tmp
+            ):
+                if venv_dir not in seen:
+                    seen.add(venv_dir)
+                    trusted.append(venv_dir)
+                continue
         _try_add(venv_dir, require_existing=False, check_world_writable=False)
 
     return trusted

@@ -90,6 +90,32 @@ def _temp_root_set() -> frozenset[Path]:
     return frozenset({*raw_roots, *(p.resolve(strict=False) for p in raw_roots)})
 
 
+def _has_untrusted_ancestor_lstat(
+    path: Path,
+    *,
+    stop_at: frozenset[Path] = frozenset(),
+    forbid_symlinks: bool = False,
+    allowed_uids: frozenset[int] | None = None,
+) -> bool:
+    """Walk lexical ancestors with ``lstat`` and reject symlinks, o+w dirs, or foreign UIDs."""
+    cur = path
+    while cur not in stop_at:
+        try:
+            st = cur.lstat()
+        except OSError:
+            return True
+        if forbid_symlinks and stat.S_ISLNK(st.st_mode):
+            return True
+        if not stat.S_ISLNK(st.st_mode) and (st.st_mode & stat.S_IWOTH):
+            return True
+        if allowed_uids is not None and st.st_uid not in allowed_uids:
+            return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
 def trusted_sys_venv_bin_dirs(
     *,
     host_root: Path | None = None,
@@ -100,9 +126,10 @@ def trusted_sys_venv_bin_dirs(
 
     When ``allow_under_tmp=True``, permits the running process's own virtualenv ``bin``
     directory even if the checkout lives under a system temp root (e.g. ``/tmp/blindrun/.venv``),
-    provided it is a non-symlink directory with a non-symlink sibling ``pyvenv.cfg``,
-    owned by the current user (or root), has no world-writable ancestor below the temp root,
-    and lies strictly outside ``host_root`` and ``sandbox_root``.
+    provided every ancestor below the temp root (both lexical and resolved) is a non-symlink
+    directory owned by the current user (or root) with no world-writable bits, sibling
+    ``pyvenv.cfg`` is a regular non-world-writable file owned by the current user (or root),
+    and the directory lies strictly outside ``host_root`` and ``sandbox_root``.
     """
     if not sys.executable:
         return ()
@@ -116,6 +143,7 @@ def trusted_sys_venv_bin_dirs(
     if sandbox_root is not None:
         workspace_blocked.append(sandbox_root.resolve())
     tmp_roots = _temp_root_set()
+    allowed_uids = frozenset({os.getuid(), 0}) if hasattr(os, "getuid") else None
 
     verified: list[Path] = []
     for cand in (sys_exe.parent, sys_exe.resolve(strict=False).parent):
@@ -135,36 +163,49 @@ def trusted_sys_venv_bin_dirs(
             for t in tmp_roots
         )
         if not in_tmp:
+            if (cand.exists() and _has_world_writable_ancestor(cand)) or (
+                resolved.exists() and _has_world_writable_ancestor(resolved)
+            ):
+                continue
             verified.append(cand)
             continue
         if not allow_under_tmp:
             continue
         if cand in tmp_roots or resolved in tmp_roots:
             continue
-        if cand.is_symlink() or not cand.is_dir():
+        if not cand.is_dir() or not resolved.is_dir():
+            continue
+        if _has_untrusted_ancestor_lstat(
+            cand,
+            stop_at=tmp_roots,
+            forbid_symlinks=True,
+            allowed_uids=allowed_uids,
+        ):
+            continue
+        resolved_stop = (
+            tmp_roots
+            if any(resolved == t or resolved.is_relative_to(t) for t in tmp_roots)
+            else frozenset()
+        )
+        if _has_untrusted_ancestor_lstat(
+            resolved,
+            stop_at=resolved_stop,
+            forbid_symlinks=bool(resolved_stop),
+            allowed_uids=allowed_uids,
+        ):
             continue
         pyvenv_cfg = cand.parent / "pyvenv.cfg"
-        if pyvenv_cfg.is_symlink() or not pyvenv_cfg.is_file():
+        try:
+            cfg_st = pyvenv_cfg.lstat()
+        except OSError:
             continue
-        if _has_world_writable_ancestor(cand, stop_at=tmp_roots):
+        if (
+            stat.S_ISLNK(cfg_st.st_mode)
+            or not stat.S_ISREG(cfg_st.st_mode)
+            or (cfg_st.st_mode & stat.S_IWOTH)
+            or (allowed_uids is not None and cfg_st.st_uid not in allowed_uids)
+        ):
             continue
-        if hasattr(os, "getuid"):
-            allowed_uids = {os.getuid(), 0}
-            cur = cand
-            uid_ok = True
-            while cur not in tmp_roots:
-                try:
-                    if cur.stat().st_uid not in allowed_uids:
-                        uid_ok = False
-                        break
-                except OSError:
-                    uid_ok = False
-                    break
-                if cur.parent == cur:
-                    break
-                cur = cur.parent
-            if not uid_ok:
-                continue
         verified.append(cand)
     return tuple(verified)
 

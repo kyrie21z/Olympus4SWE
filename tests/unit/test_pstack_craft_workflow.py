@@ -2857,7 +2857,7 @@ def test_craft_repro_accepts_tmp_venv_sys_executable_without_weakening_security(
         )
         assert resolved is None and err is not None, f"Should have rejected: {untrusted_exe}"
 
-    # 4. World-writable checkout ancestor below /tmp invalidates venv trust for sibling tools.
+    # 4. World-writable checkout ancestor below /tmp invalidates BOTH sys.executable and siblings.
     ww_checkout = (tmp_path / "ww_checkout").resolve()
     ww_venv_bin = ww_checkout / ".venv" / "bin"
     ww_venv_bin.mkdir(parents=True)
@@ -2870,11 +2870,64 @@ def test_craft_repro_accepts_tmp_venv_sys_executable_without_weakening_security(
     ww_checkout.chmod(0o777)
     try:
         monkeypatch.setattr(sys, "executable", str(ww_python))
-        ww_resolved, ww_err = craft_mod._resolve_trusted_executable(
-            str(ww_ruff),
+        for ww_exe in (str(ww_python), str(ww_ruff)):
+            ww_resolved, ww_err = craft_mod._resolve_trusted_executable(
+                ww_exe,
+                host_root=repo,
+                sandbox_root=sandbox,
+            )
+            assert ww_resolved is None and ww_err is not None, ww_exe
+    finally:
+        ww_checkout.chmod(0o755)
+
+    # 5. Symlinked .venv directory under /tmp pointing into a 0o777 parent cannot bypass checks.
+    from olympus.tools import aci as aci_mod
+
+    ww_parent = (tmp_path / "ww_parent").resolve()
+    real_venv_bin = ww_parent / "sub" / "real_venv" / "bin"
+    real_venv_bin.mkdir(parents=True)
+    (real_venv_bin.parent / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    real_py = real_venv_bin / "python"
+    real_py.symlink_to(Path(sys.executable).resolve())
+    real_ruff = real_venv_bin / "ruff"
+    real_ruff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    real_ruff.chmod(0o755)
+    facade_checkout = (tmp_path / "facade_checkout").resolve()
+    facade_checkout.mkdir()
+    (facade_checkout / ".venv").symlink_to(real_venv_bin.parent)
+    facade_python = facade_checkout / ".venv" / "bin" / "python"
+    facade_ruff = facade_checkout / ".venv" / "bin" / "ruff"
+    ww_parent.chmod(0o777)
+    try:
+        monkeypatch.setattr(sys, "executable", str(facade_python))
+        assert (
+            facade_python.parent
+            not in aci_mod.trusted_sys_venv_bin_dirs(
+                host_root=repo,
+                sandbox_root=sandbox,
+                allow_under_tmp=True,
+            )
+        )
+        for facade_exe in (str(facade_python), str(facade_ruff)):
+            f_res, f_err = craft_mod._resolve_trusted_executable(
+                facade_exe,
+                host_root=repo,
+                sandbox_root=sandbox,
+            )
+            assert f_res is None and f_err is not None, facade_exe
+    finally:
+        ww_parent.chmod(0o755)
+
+    # 6. sys.executable inside sandbox/host or unverified /tmp dir (no pyvenv.cfg) stays rejected.
+    no_cfg_bin = (tmp_path / "no_cfg_dir" / "bin").resolve()
+    no_cfg_bin.mkdir(parents=True)
+    no_cfg_py = no_cfg_bin / "python"
+    no_cfg_py.symlink_to(Path(sys.executable).resolve())
+    for forbidden_sys_py in (sandbox_python, host_python, no_cfg_py):
+        monkeypatch.setattr(sys, "executable", str(forbidden_sys_py))
+        bad_res, bad_err = craft_mod._resolve_trusted_executable(
+            str(forbidden_sys_py),
             host_root=repo,
             sandbox_root=sandbox,
         )
-        assert ww_resolved is None and ww_err is not None
-    finally:
-        ww_checkout.chmod(0o755)
+        assert bad_res is None and bad_err is not None, forbidden_sys_py

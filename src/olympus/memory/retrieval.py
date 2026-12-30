@@ -12,7 +12,7 @@ import sqlite3
 import struct
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +21,7 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 
 from olympus.core.global_context import extract_fresh_project_context
-from olympus.core.global_store import open_sqlite_readonly
+from olympus.core.global_store import GlobalStore, GlobalStoreError, open_sqlite_readonly
 from olympus.core.provisioning_rules import (
     ProvisioningValidationError,
     validate_project_slug,
@@ -31,7 +31,10 @@ from olympus.memory.contracts import (
     ALIGN_NYX_DEFAULT_MAX_LESSONS,
     ALIGN_NYX_PROFILE_DEFAULT_MAX_CHARS,
     RECALL_DEFAULT_MAX_CHARS,
+    WORKER_NYX_DEFAULT_MAX_CHARS,
+    WORKER_NYX_DEFAULT_MAX_LESSONS,
     AlignNyxContextBundle,
+    LessonLayerClass,
     LessonRecord,
     MemoryDocumentKind,
     MemorySearchHit,
@@ -40,6 +43,7 @@ from olympus.memory.contracts import (
     RetrievalGateDecision,
     RetrievalMode,
     RetrievalSource,
+    WorkerNyxContextBundle,
     redact_secrets,
 )
 from olympus.memory.index import (
@@ -2139,6 +2143,258 @@ def build_gated_recall_bundle(
 
 _FIRST_SENTENCE_SPLIT_RE = re.compile(r"[。！？.!?](?:\s|$)")
 
+_COUNCIL_PRESERVE_TAGS: frozenset[str] = frozenset(
+    {
+        "override",
+        "ruling",
+        "user_ruling",
+        "user-ruling",
+        "product",
+        "ux",
+        "ui",
+        "requirement",
+        "requirements",
+        "spec",
+        "goalspec",
+        "goal-spec",
+        "business",
+        "business-rule",
+        "business_rule",
+        "domain",
+        "policy",
+        "redline",
+        "product-redline",
+        "architecture-redline",
+        "preference",
+        "user_preference",
+        "user-preference",
+        "workflow-policy",
+    }
+)
+
+_COUNCIL_PRESERVE_TEXT_RE = re.compile(
+    r"(?:"
+    r"\b(?:user\s+override|user\s+ruling|human\s+ruling|"
+    r"product\s+redline|architecture\s+redline)\b"
+    r"|用户裁决|产品红线|架构红线"
+    r")",
+    re.IGNORECASE,
+)
+
+_COUNCIL_BRIEF_PRESERVE_MARKER_RE = re.compile(
+    r"\[(?:override|ruling|user[_-]ruling|product[_-]redline|architecture[_-]redline)\]",
+    re.IGNORECASE,
+)
+
+_CODING_TOOLCHAIN_TAGS: frozenset[str] = frozenset(
+    {
+        "coding",
+        "code",
+        "toolchain",
+        "harness",
+        "git",
+        "worktree",
+        "diff_gate",
+        "diff-gate",
+        "sqlite",
+        "build",
+        "build-script",
+        "build_script",
+        "test-runner",
+        "test_runner",
+        "pytest",
+        "ruff",
+        "mypy",
+        "pnpm",
+        "npm",
+        "vite",
+        "eslint",
+        "tsc",
+        "sandbox",
+        "bwrap",
+        "shell",
+        "cli",
+        "ci",
+        "docker",
+        "uv",
+        "pip",
+        "argus",
+        "red-to-green",
+        "red_to_green",
+        "implementation",
+        "impl",
+        "refactor",
+        "lint",
+        "typecheck",
+        "packaging",
+        "env",
+        "runtime",
+    }
+)
+
+_CODING_TOOLCHAIN_TEXT_RE = re.compile(
+    r"(?:"
+    r"\b(?:"
+    r"pytest|ruff|mypy|pnpm|npm|vite|eslint|tsc|uv\s+run|"
+    r"git\s+worktree|worktree|diff_gate|diff-gate|bwrap|bubblewrap|"
+    r"sqlite3?|wal\s+mode|pragma|subprocess|traceback|"
+    r"dockerfile|makefile|pyproject\.toml|package\.json|tsconfig\.json|"
+    r"test[- ]runner|build[- ]script|sandbox|harness|symlink|monkeypatch|"
+    r"circular\s+import|import\s+cycle"
+    r")\b"
+    r"|工具链|构建脚本|测试运行器|沙盒隔离|工作树|单元测试|类型检查|导入循环|编译报错|打包脚本"
+    r")",
+    re.IGNORECASE,
+)
+
+_COUNCIL_LESSONS_HEADING = "### Project Active Lessons"
+_COUNCIL_BRIEF_LESSON_LINE_RE = re.compile(r"^\s*-\s*\[(L-[A-Za-z0-9-]+)\]\s*(.*)$")
+
+_WORKER_GENERIC_FILLER_TOKENS: frozenset[str] = _STOPWORDS | frozenset(
+    {
+        "fix",
+        "add",
+        "update",
+        "change",
+        "code",
+        "file",
+        "files",
+        "task",
+        "implement",
+        "make",
+        "run",
+        "check",
+        "test",
+        "tests",
+        "work",
+        "use",
+        "using",
+        "please",
+        "modify",
+        "edit",
+        "src",
+        "lib",
+        "app",
+        "index",
+        "main",
+        "init",
+        "utils",
+        "common",
+        "py",
+        "ts",
+        "tsx",
+        "js",
+        "md",
+        "json",
+        "yaml",
+        "yml",
+    }
+)
+
+
+def classify_lesson_layer(record: LessonRecord) -> LessonLayerClass:
+    """Deterministically classify a lesson into product/ruling, coding/toolchain, or general.
+
+    Explicit user rulings, overrides, and product/architecture redlines take highest
+    precedence so they are never stripped from Olympus Council even when mentioning
+    technical terms.
+    """
+    normalized_tags = {tag.strip().lower() for tag in record.tags if tag.strip()}
+    combined_text = f"{record.title}\n{record.trigger}\n{record.rule}"
+
+    if (
+        normalized_tags & _COUNCIL_PRESERVE_TAGS
+        or any(ref.strip().lower().startswith("override:") for ref in record.grounding_refs)
+        or _COUNCIL_PRESERVE_TEXT_RE.search(combined_text)
+    ):
+        return "product_or_ruling"
+
+    if (
+        normalized_tags & _CODING_TOOLCHAIN_TAGS
+        or record.source == "argus_red_to_green"
+        or _CODING_TOOLCHAIN_TEXT_RE.search(combined_text)
+    ):
+        return "coding_or_toolchain"
+
+    return "general"
+
+
+def is_council_eligible_lesson(record: LessonRecord) -> bool:
+    """Return True when a lesson is safe to inject into L1.5 Olympus Council (100% WHAT)."""
+    return classify_lesson_layer(record) != "coding_or_toolchain"
+
+
+def filter_council_rendered_brief(brief: str) -> tuple[str, list[str]]:
+    """Sanitize a pre-rendered Council Nyx brief by dropping coding/toolchain lesson lines.
+
+    Preserves explicit override/ruling/redline markers and non-coding lessons. Drops the
+    ``### Project Active Lessons`` heading if every lesson line under it is filtered out.
+    """
+    stripped = (brief or "").strip()
+    if not stripped:
+        return "", []
+
+    lines = stripped.splitlines()
+    out_lines: list[str] = []
+    removed_ids: list[str] = []
+
+    in_lessons = False
+    section_heading = ""
+    section_lines: list[str] = []
+    section_removed_any = False
+
+    def _flush_lessons_section() -> None:
+        nonlocal in_lessons, section_heading, section_lines, section_removed_any
+        if not in_lessons:
+            return
+        has_content = any(line.strip() for line in section_lines)
+        if has_content or not section_removed_any:
+            out_lines.append(section_heading)
+            out_lines.extend(section_lines)
+        in_lessons = False
+        section_heading = ""
+        section_lines = []
+        section_removed_any = False
+
+    for line in lines:
+        if line.strip().startswith("### "):
+            _flush_lessons_section()
+            if line.strip() == _COUNCIL_LESSONS_HEADING:
+                in_lessons = True
+                section_heading = line
+                section_lines = []
+                section_removed_any = False
+            else:
+                out_lines.append(line)
+            continue
+
+        if in_lessons:
+            match = _COUNCIL_BRIEF_LESSON_LINE_RE.match(line)
+            if match is not None:
+                lesson_id = match.group(1)
+                rest = match.group(2)
+                if _COUNCIL_PRESERVE_TEXT_RE.search(
+                    rest
+                ) or _COUNCIL_BRIEF_PRESERVE_MARKER_RE.search(rest):
+                    section_lines.append(line)
+                elif _CODING_TOOLCHAIN_TEXT_RE.search(rest):
+                    removed_ids.append(lesson_id)
+                    section_removed_any = True
+                else:
+                    section_lines.append(line)
+            else:
+                section_lines.append(line)
+        else:
+            out_lines.append(line)
+
+    _flush_lessons_section()
+
+    if not removed_ids:
+        return stripped, []
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
+    return cleaned, removed_ids
+
 
 def _one_sentence_rule(text: str, *, max_chars: int = 160) -> str:
     cleaned = " ".join(text.split()).strip()
@@ -2186,7 +2442,7 @@ def build_align_nyx_context(
     truncated = False
 
     # 1. Current-project-only active lessons (strictly include_global=False; no other projects)
-    candidate_lessons = (
+    raw_candidate_lessons = (
         vault.list_lessons(
             status="active",
             project_slug=normalized_slug,
@@ -2195,6 +2451,13 @@ def build_align_nyx_context(
         if max_lessons > 0
         else []
     )
+    candidate_lessons: list[LessonRecord] = []
+    filtered_out_lesson_ids: list[str] = []
+    for item in raw_candidate_lessons:
+        if is_council_eligible_lesson(item):
+            candidate_lessons.append(item)
+        else:
+            filtered_out_lesson_ids.append(item.lesson_id)
     if candidate_lessons and query.strip():
         q_tokens = {
             tok for tok in tokenize_for_index(query) if len(tok) >= 2 and tok not in _STOPWORDS
@@ -2220,11 +2483,19 @@ def build_align_nyx_context(
     for item in selected_lessons:
         clean_title = " ".join(item.title.split()).strip()[:90]
         core_rule = _one_sentence_rule(item.rule or item.trigger, max_chars=150)
-        line = (
-            f"- [{item.lesson_id}] {clean_title}: {core_rule}"
-            if core_rule
-            else f"- [{item.lesson_id}] {clean_title}"
-        )
+        summary = f"{clean_title}: {core_rule}" if core_rule else clean_title
+        marker = ""
+        if (
+            classify_lesson_layer(item) == "product_or_ruling"
+            and _CODING_TOOLCHAIN_TEXT_RE.search(summary)
+            and not _COUNCIL_PRESERVE_TEXT_RE.search(summary)
+            and not _COUNCIL_BRIEF_PRESERVE_MARKER_RE.search(summary)
+        ):
+            has_override_ref = any(
+                ref.strip().lower().startswith("override:") for ref in item.grounding_refs
+            )
+            marker = "[override] " if has_override_ref else "[ruling] "
+        line = f"- [{item.lesson_id}] {marker}{summary}"
         lesson_items.append((item.lesson_id, line))
 
     # 2. Compact global user preferences (profile.md, <= profile_max_chars; skipped if empty)
@@ -2337,6 +2608,283 @@ def build_align_nyx_context(
         profile_excerpt=profile_excerpt,
         lesson_ids=kept_lesson_ids,
         lesson_lines=kept_lesson_lines,
+        filtered_out_lesson_ids=filtered_out_lesson_ids,
+        rendered_brief=rendered_brief,
+        total_chars=len(rendered_brief),
+        truncated=truncated,
+    )
+
+
+# ---- Scoped Read-Only Coding Lessons for L2 Hephaestus Workers ------------
+
+_WORKER_NYX_HEADER = "### Scoped Project Coding Lessons (Read-Only, Nyx)\n"
+
+
+def _meaningful_worker_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in tokenize_for_index(text)
+        if len(tok) >= 2 and tok not in _WORKER_GENERIC_FILLER_TOKENS
+    }
+
+
+def _contains_boundary_term(term: str, haystack_lower: str) -> bool:
+    if not term or not haystack_lower:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])", haystack_lower))
+
+
+def _extract_worker_scope_signals(
+    write_scope: Sequence[str],
+    *,
+    project_slug: str,
+) -> tuple[set[str], set[str]]:
+    """Extract high-precision path/stem signals and meaningful tokens from write_scope."""
+    scope_paths: set[str] = set()
+    scope_tokens: set[str] = set()
+    slug_low = project_slug.lower()
+
+    for raw_scope in write_scope:
+        norm = raw_scope.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.strip("/")
+        if not norm:
+            continue
+
+        norm_low = norm.lower()
+        clean_path = norm_low.rstrip("/*")
+        if len(clean_path) >= 3 and clean_path not in _WORKER_GENERIC_FILLER_TOKENS:
+            scope_paths.add(clean_path)
+
+        parts = [p for p in norm.split("/") if p and p not in {".", "..", "*", "**"}]
+        if not parts:
+            continue
+
+        leaf = parts[-1].lower()
+        leaf_stem = Path(leaf).stem.lower()
+        has_suffix = "." in leaf and not leaf.startswith(".")
+        if (
+            leaf_stem
+            and len(leaf_stem) >= 3
+            and leaf_stem not in _WORKER_GENERIC_FILLER_TOKENS
+            and leaf_stem != slug_low
+            and "*" not in leaf
+        ):
+            scope_paths.add(leaf)
+            if has_suffix:
+                scope_paths.add(leaf_stem)
+            scope_tokens.update(_meaningful_worker_tokens(leaf_stem))
+
+        for seg in parts[:-1]:
+            seg_low = seg.lower()
+            if (
+                len(seg_low) >= 3
+                and seg_low not in _WORKER_GENERIC_FILLER_TOKENS
+                and seg_low != slug_low
+                and "*" not in seg_low
+            ):
+                scope_tokens.update(_meaningful_worker_tokens(seg_low))
+
+    return scope_paths, scope_tokens
+
+
+def _extract_worker_skill_signals(skill_refs: Sequence[str]) -> tuple[set[str], set[str]]:
+    """Extract normalized skill names and meaningful tokens from worker skill_refs."""
+    skill_names: set[str] = set()
+    skill_tokens: set[str] = set()
+
+    for raw_ref in skill_refs:
+        norm = raw_ref.strip().replace("\\", "/").strip("/")
+        if not norm:
+            continue
+        parts = [p for p in norm.split("/") if p and p not in {".", ".."}]
+        if not parts:
+            continue
+        if parts[-1].lower() == "skill.md" and len(parts) >= 2:
+            candidate = parts[-2].lower()
+        else:
+            candidate = Path(parts[-1]).stem.lower()
+        if len(candidate) >= 3 and candidate not in _WORKER_GENERIC_FILLER_TOKENS:
+            skill_names.add(candidate)
+        skill_tokens.update(_meaningful_worker_tokens(candidate))
+
+    return skill_names, skill_tokens
+
+
+def build_worker_nyx_context(
+    vault: NyxVault,
+    *,
+    project_slug: str,
+    task_prompt: str,
+    task_title: str = "",
+    write_scope: Sequence[str] = (),
+    skill_refs: Sequence[str] = (),
+    excluded_project_slugs: Collection[str] | None = None,
+    max_lessons: int = WORKER_NYX_DEFAULT_MAX_LESSONS,
+    max_chars: int = WORKER_NYX_DEFAULT_MAX_CHARS,
+) -> WorkerNyxContextBundle:
+    """Assemble strictly read-only, precision-scoped project coding lessons for an L2 worker.
+
+    Zero LLM calls, zero disk writes, zero SQLite index rebuilds.
+    Strictly includes ONLY active lessons scoped to ``project_slug`` (``include_global=False``)
+    that pass deterministic relevance gating. Strictly excludes ``profile.md``, ``handoff.md``,
+    ``projects/<slug>.md``, global/other-project/retired lessons, archived projects, and
+    raw transcripts.
+    """
+    if max_chars < 1:
+        raise NyxMemoryError("max_chars must be >= 1.")
+    if max_lessons < 0:
+        raise NyxMemoryError("max_lessons must be >= 0.")
+
+    try:
+        normalized_slug = validate_project_slug(project_slug)
+    except ProvisioningValidationError as exc:
+        raise NyxMemoryError(str(exc)) from exc
+
+    if vault.context_dir.exists():
+        vault._assert_no_symlinks(vault.context_dir)
+
+    if max_lessons == 0 or not vault.lessons_dir.is_dir():
+        return WorkerNyxContextBundle(project_slug=normalized_slug)
+
+    excluded = _normalize_excluded_project_slugs(excluded_project_slugs)
+    if normalized_slug in excluded:
+        return WorkerNyxContextBundle(project_slug=normalized_slug)
+
+    global_db = vault.olympus_home / "global.db"
+    if global_db.is_file() and not global_db.is_symlink():
+        try:
+            global_store = GlobalStore(global_db, read_only=True)
+            project_rec = global_store.find_project(normalized_slug)
+            if project_rec is not None and project_rec.status == "archived":
+                return WorkerNyxContextBundle(project_slug=normalized_slug)
+        except (GlobalStoreError, OSError, sqlite3.Error, ValueError):
+            pass
+
+    candidate_lessons = vault.list_lessons(
+        status="active",
+        project_slug=normalized_slug,
+        include_global=False,
+    )
+    if not candidate_lessons:
+        return WorkerNyxContextBundle(project_slug=normalized_slug)
+
+    scope_paths, scope_tokens = _extract_worker_scope_signals(
+        write_scope, project_slug=normalized_slug
+    )
+    skill_names, skill_tokens = _extract_worker_skill_signals(skill_refs)
+    task_tokens = _meaningful_worker_tokens(f"{task_title}\n{task_prompt}")
+    query_tokens = task_tokens | scope_tokens | skill_tokens
+    query_text_lower = (
+        f"{task_title}\n{task_prompt}\n{' '.join(write_scope)}\n{' '.join(skill_refs)}"
+    ).lower()
+
+    if not scope_paths and not skill_names and not query_tokens:
+        return WorkerNyxContextBundle(project_slug=normalized_slug)
+
+    scored: list[tuple[int, int, LessonRecord]] = []
+    for idx, lesson in enumerate(candidate_lessons):
+        searchable_text = (
+            f"{lesson.title}\n{lesson.trigger}\n{lesson.rule}\n"
+            f"{' '.join(lesson.tags)}\n{' '.join(lesson.grounding_refs)}"
+        ).lower()
+        lesson_tokens = _meaningful_worker_tokens(searchable_text)
+        lesson_tags = {tag.strip().lower() for tag in lesson.tags if tag.strip()}
+
+        scope_hits = sum(
+            1 for sp in scope_paths if _contains_boundary_term(sp, searchable_text)
+        )
+        matched_skill_names = {
+            sn
+            for sn in skill_names
+            if sn in lesson_tags or _contains_boundary_term(sn, searchable_text)
+        }
+        matched_skill_tag_tokens = {
+            st
+            for st in skill_tokens
+            if st in lesson_tags and st not in matched_skill_names
+        }
+        skill_hits = len(matched_skill_names) + len(matched_skill_tag_tokens)
+
+        tag_hits = sum(
+            1
+            for tag in lesson_tags
+            if len(tag) >= 2
+            and tag not in _WORKER_GENERIC_FILLER_TOKENS
+            and (tag in query_tokens or _contains_boundary_term(tag, query_text_lower))
+        )
+        token_overlap = len(query_tokens.intersection(lesson_tokens))
+        is_coding = classify_lesson_layer(lesson) == "coding_or_toolchain"
+
+        qualifies = (
+            scope_hits >= 1
+            or skill_hits >= 1
+            or (tag_hits >= 1 and (token_overlap >= 2 or is_coding))
+            or token_overlap >= 2
+        )
+        if not qualifies:
+            continue
+
+        score = (
+            scope_hits * 6
+            + skill_hits * 5
+            + tag_hits * 4
+            + token_overlap * 2
+            + (3 if is_coding else 0)
+        )
+        scored.append((-score, idx, lesson))
+
+    if not scored:
+        return WorkerNyxContextBundle(project_slug=normalized_slug)
+
+    scored.sort(key=lambda entry: (entry[0], entry[1]))
+    selected = [entry[2] for entry in scored[:max_lessons]]
+    truncated = len(scored) > len(selected)
+
+    if len(_WORKER_NYX_HEADER) >= max_chars:
+        return WorkerNyxContextBundle(
+            project_slug=normalized_slug,
+            truncated=True,
+        )
+
+    kept_ids: list[str] = []
+    kept_lines: list[str] = []
+    used = len(_WORKER_NYX_HEADER)
+    for lesson in selected:
+        clean_title = " ".join(lesson.title.split()).strip()[:90]
+        core_rule = _one_sentence_rule(lesson.rule or lesson.trigger, max_chars=220)
+        line = (
+            f"- [{lesson.lesson_id}] {clean_title}: {core_rule}"
+            if core_rule
+            else f"- [{lesson.lesson_id}] {clean_title}"
+        )
+        sep = 1 if kept_lines else 0
+        if used + sep + len(line) <= max_chars:
+            kept_ids.append(lesson.lesson_id)
+            kept_lines.append(line)
+            used += sep + len(line)
+        elif not kept_lines:
+            avail = max_chars - len(_WORKER_NYX_HEADER)
+            if avail > 3:
+                trimmed = line[: avail - 3].rstrip() + "..."
+                kept_ids.append(lesson.lesson_id)
+                kept_lines.append(trimmed)
+            truncated = True
+            break
+        else:
+            truncated = True
+            break
+
+    rendered_brief = _WORKER_NYX_HEADER + "\n".join(kept_lines) if kept_lines else ""
+    if len(rendered_brief) > max_chars:
+        rendered_brief = rendered_brief[:max_chars].rstrip()
+        truncated = True
+
+    return WorkerNyxContextBundle(
+        project_slug=normalized_slug,
+        lesson_ids=kept_ids,
+        lesson_lines=kept_lines,
         rendered_brief=rendered_brief,
         total_chars=len(rendered_brief),
         truncated=truncated,

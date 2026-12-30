@@ -18,6 +18,7 @@ from olympus.core.provisioning_rules import (
 
 LessonStatus = Literal["active", "retired"]
 LessonScope = Literal["global", "project"]
+LessonLayerClass = Literal["product_or_ruling", "coding_or_toolchain", "general"]
 LessonSource = Literal[
     "user_feedback",
     "zeus_hotpath",
@@ -63,6 +64,8 @@ MAX_RULING_PREFERENCES = 5
 ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS = 2_000
 ALIGN_NYX_PROFILE_DEFAULT_MAX_CHARS = 600
 ALIGN_NYX_DEFAULT_MAX_LESSONS = 3
+WORKER_NYX_DEFAULT_MAX_LESSONS = 2
+WORKER_NYX_DEFAULT_MAX_CHARS = 800
 
 LESSON_ID_RE = re.compile(r"^L-\d{8}-[a-z0-9][a-z0-9-]{1,62}$")
 DREAM_ID_RE = re.compile(r"^dream-[a-z0-9][a-z0-9-]{1,62}$")
@@ -396,6 +399,7 @@ class AlignNyxContextBundle(StrictModel):
     profile_excerpt: str = ""
     lesson_ids: list[str] = Field(default_factory=list)
     lesson_lines: list[str] = Field(default_factory=list)
+    filtered_out_lesson_ids: list[str] = Field(default_factory=list)
     rendered_brief: str = ""
     total_chars: int = Field(default=0, ge=0)
     truncated: bool = False
@@ -407,8 +411,30 @@ class AlignNyxContextBundle(StrictModel):
             "nyx_context_injected": bool(self.rendered_brief),
             "nyx_context_chars": len(self.rendered_brief),
             "nyx_lesson_ids": list(self.lesson_ids),
+            "filtered_out_lesson_ids": list(self.filtered_out_lesson_ids),
             "has_project_context": bool(self.project_context),
             "has_profile_excerpt": bool(self.profile_excerpt),
+            "truncated": self.truncated,
+        }
+
+
+class WorkerNyxContextBundle(StrictModel):
+    """Read-only, precision-scoped project coding lessons bundle for L2 Hephaestus workers."""
+
+    project_slug: str
+    lesson_ids: list[str] = Field(default_factory=list)
+    lesson_lines: list[str] = Field(default_factory=list)
+    rendered_brief: str = ""
+    total_chars: int = Field(default=0, ge=0)
+    truncated: bool = False
+
+    def to_meta(self) -> dict[str, Any]:
+        """Return observable audit metadata for worker spawn events and telemetry."""
+        return {
+            "project_slug": self.project_slug,
+            "nyx_worker_context_injected": bool(self.rendered_brief),
+            "nyx_worker_context_chars": len(self.rendered_brief),
+            "nyx_worker_lesson_ids": list(self.lesson_ids),
             "truncated": self.truncated,
         }
 

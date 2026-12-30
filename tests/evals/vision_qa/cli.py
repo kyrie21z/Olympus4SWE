@@ -1,178 +1,32 @@
-"""Thin CLI client for the pure-vision black-box QA harness."""
+"""Backward-compatible ``python -m tests.evals.vision_qa`` CLI wrapper.
+
+Delegates all runtime operations to ``olympus.harness.vision_qa.client``.
+"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
-import shutil
-import socket
-import subprocess
-import sys
-import time
 from pathlib import Path
 from typing import Any
 
-from tests.evals.vision_qa.daemon import socket_path_for_session
-from tests.evals.vision_qa.schemas import SessionConfig
+from olympus.harness.vision_qa.client import (
+    _send_rpc,
+    _try_launch_systemd_user,
+    send_rpc,
+    start_session,
+)
+from olympus.harness.vision_qa.daemon import socket_path_for_session
 
-
-def _send_rpc(
-    session_dir: Path,
-    payload: dict[str, Any],
-    *,
-    timeout: float = 180.0,
-) -> dict[str, Any]:
-    runtime_path = session_dir / "session_runtime.json"
-    if runtime_path.exists():
-        runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
-        sock_path = Path(runtime["socket_path"])
-    else:
-        sock_path = socket_path_for_session(session_dir)
-
-    if not sock_path.exists():
-        raise RuntimeError(
-            f"Vision QA daemon socket not found at {sock_path}. Is the session running?"
-        )
-
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(timeout)
-        client.connect(str(sock_path))
-        client.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        buf = bytearray()
-        while True:
-            chunk = client.recv(65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if b"\n" in chunk:
-                break
-    raw = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-    if not raw:
-        raise RuntimeError("Empty response from Vision QA daemon.")
-    return dict(json.loads(raw))
-
-
-def _try_launch_systemd_user(
-    cmd: list[str],
-    *,
-    session_dir: Path,
-    log_path: Path,
-) -> str | None:
-    """Launch daemon in an isolated systemd --user transient unit if available.
-
-    Survives parent shell / IDE / ACP server restarts cleanly. Falls back to
-    standard ``subprocess.Popen`` on systems without user systemd (e.g. CI).
-    """
-    if os.environ.get("VISION_QA_NO_SYSTEMD") == "1" or not shutil.which("systemd-run"):
-        return None
-    digest = hashlib.sha1(str(session_dir).encode("utf-8")).hexdigest()[:12]
-    unit = f"o4s-vqa-{digest}"
-    subprocess.run(
-        ["systemctl", "--user", "stop", unit],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    subprocess.run(
-        ["systemctl", "--user", "reset-failed", unit],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    res = subprocess.run(
-        [
-            "systemd-run",
-            "--user",
-            f"--unit={unit}",
-            f"--working-directory={Path.cwd()}",
-            f"--property=StandardOutput=append:{log_path}",
-            f"--property=StandardError=append:{log_path}",
-            "--",
-            *cmd,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return unit if res.returncode == 0 else None
-
-
-def start_session(
-    *,
-    url: str,
-    out_dir: Path,
-    journey_id: str,
-    width: int = 1440,
-    height: int = 900,
-    headed: bool = False,
-    startup_timeout_s: float = 30.0,
-) -> dict[str, Any]:
-    """Spawn a detached Vision QA daemon and wait until the initial frame is ready."""
-    session_dir = out_dir.resolve()
-    session_dir.mkdir(parents=True, exist_ok=True)
-    config = SessionConfig(
-        journey_id=journey_id,
-        url=url,
-        out_dir=str(session_dir),
-        width=width,
-        height=height,
-        headed=headed,
-    )
-    launch_cfg = session_dir / "launch_config.json"
-    launch_cfg.write_text(config.model_dump_json(indent=2), encoding="utf-8")
-
-    log_path = session_dir / "daemon.log"
-    daemon_cmd = [sys.executable, "-m", "tests.evals.vision_qa.daemon", str(launch_cfg)]
-    unit_name = _try_launch_systemd_user(daemon_cmd, session_dir=session_dir, log_path=log_path)
-    proc: subprocess.Popen[bytes] | None = None
-    if unit_name is None:
-        with log_path.open("wb") as log_fh:
-            proc = subprocess.Popen(
-                daemon_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-
-    sock_path = socket_path_for_session(session_dir)
-    runtime_path = session_dir / "session_runtime.json"
-    deadline = time.monotonic() + startup_timeout_s
-    while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
-            log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
-            raise RuntimeError(
-                f"Vision QA daemon exited early (rc={proc.returncode}):\n{log_tail}"
-            )
-        if sock_path.exists():
-            try:
-                ping = _send_rpc(session_dir, {"cmd": "ping"}, timeout=5.0)
-                if ping.get("ok"):
-                    pid = proc.pid if proc is not None else 0
-                    if runtime_path.exists():
-                        rt_data = json.loads(runtime_path.read_text(encoding="utf-8"))
-                        pid = int(rt_data.get("pid", pid))
-                    return {
-                        "ok": True,
-                        "session_dir": str(session_dir),
-                        "pid": pid,
-                        "systemd_unit": unit_name,
-                        "step": ping["step"],
-                        "actor_image": ping["actor_image"],
-                        "viewport": ping["viewport"],
-                    }
-            except OSError:
-                pass
-        time.sleep(0.25)
-
-    log_tail = (
-        log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
-        if log_path.exists()
-        else ""
-    )
-    raise TimeoutError(f"Timed out waiting for Vision QA daemon startup.\n{log_tail}")
+__all__ = [
+    "_build_parser",
+    "_send_rpc",
+    "_try_launch_systemd_user",
+    "main",
+    "send_rpc",
+    "socket_path_for_session",
+    "start_session",
+]
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -282,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             headed=ns.headed,
         )
         print(json.dumps(res, ensure_ascii=False))
-        return 0
+        return 0 if res.get("ok") else 1
 
     session_dir = Path(ns.session).resolve()
     cmd_map: dict[str, dict[str, Any]] = {
@@ -358,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     payload = cmd_map[ns.command]
     timeout = float(payload.get("max_wait_s", 0)) + 60.0 if ns.command == "wait-change" else 180.0
-    res = _send_rpc(session_dir, payload, timeout=timeout)
+    res = send_rpc(session_dir, payload, timeout=timeout)
     print(json.dumps(res, ensure_ascii=False))
     return 0 if res.get("ok") else 1
 

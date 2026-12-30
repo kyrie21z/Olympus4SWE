@@ -55,6 +55,7 @@ from olympus.core.four_agent_bridge import (
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.harness.driver import AgentDriver
 from olympus.harness.structured import run_structured_turn
+from olympus.memory.retrieval import filter_council_rendered_brief
 from olympus.stages.common import format_workspace_inventory
 from olympus.tools.aci import WorkspaceToolkit
 
@@ -808,17 +809,23 @@ def run_four_agent_round(
         if resolved_nyx_meta is None:
             resolved_nyx_meta = persisted_meta
     effective_nyx_brief = (resolved_nyx_brief or "").strip()
+    effective_nyx_brief, removed_lesson_ids = filter_council_rendered_brief(effective_nyx_brief)
     if len(effective_nyx_brief) > _NYX_ALIGN_BRIEF_MAX_CHARS:
         effective_nyx_brief = effective_nyx_brief[:_NYX_ALIGN_BRIEF_MAX_CHARS].rstrip()
     nyx_context_injected = bool(effective_nyx_brief)
     nyx_context_chars = len(effective_nyx_brief)
+    removed_lesson_id_set = set(removed_lesson_ids)
     raw_lesson_ids = (
         (resolved_nyx_meta or {}).get("nyx_lesson_ids")
         if nyx_context_injected
         else []
     )
     nyx_lesson_ids: list[str] = (
-        [str(item).strip() for item in raw_lesson_ids if str(item).strip()]
+        [
+            str(item).strip()
+            for item in raw_lesson_ids
+            if str(item).strip() and str(item).strip() not in removed_lesson_id_set
+        ]
         if isinstance(raw_lesson_ids, list)
         else []
     )

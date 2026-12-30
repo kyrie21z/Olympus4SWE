@@ -774,21 +774,30 @@ class ZeusWebBridge:
                         and post_del is not None
                         and post_del.project_id
                     ):
-                        proj = post_store.find_project(post_del.project_id)
-                        if proj is not None:
-                            self.enqueue_delegation_completion_report(
-                                AsyncDelegationCompletionEvent(
-                                    project=proj,
-                                    delegation_id=post_del.delegation_id,
-                                    zeus_thread_id=post_del.zeus_thread_id,
-                                    status="completed" if new_status == "completed" else "failed",
-                                    objective=post_del.objective,
-                                    assistant_reply=post_del.summary,
-                                    summary=post_del.summary,
-                                    hermes_thread_id=post_del.target_hermes_thread_id,
-                                    merged_run_ids=tuple(post_del.dispatched_run_ids),
-                                )
+                        has_active_esc = any(
+                            e.status in ("open", "awaiting_user")
+                            for e in post_store.list_escalations(
+                                delegation_id=post_del.delegation_id
                             )
+                        )
+                        if not has_active_esc:
+                            proj = post_store.find_project(post_del.project_id)
+                            if proj is not None:
+                                self.enqueue_delegation_completion_report(
+                                    AsyncDelegationCompletionEvent(
+                                        project=proj,
+                                        delegation_id=post_del.delegation_id,
+                                        zeus_thread_id=post_del.zeus_thread_id,
+                                        status=(
+                                            "completed" if new_status == "completed" else "failed"
+                                        ),
+                                        objective=post_del.objective,
+                                        assistant_reply=post_del.summary,
+                                        summary=post_del.summary,
+                                        hermes_thread_id=post_del.target_hermes_thread_id,
+                                        merged_run_ids=tuple(post_del.dispatched_run_ids),
+                                    )
+                                )
             finally:
                 del_lock.release()
 
@@ -3074,6 +3083,41 @@ class ZeusWebBridge:
             downstream_applied = packet.status == "applied"
             if not idempotent_replay:
                 self._distill_pending_overrides_safe(trigger="resolve_escalation")
+                if (
+                    downstream_applied
+                    and res.get("next_escalation") is None
+                    and target_delegation_id
+                ):
+                    post_del = store.find_delegation(target_delegation_id)
+                    if (
+                        post_del is not None
+                        and post_del.status in ("completed", "failed")
+                        and post_del.project_id
+                    ):
+                        has_active_esc = any(
+                            e.status in ("open", "awaiting_user")
+                            for e in store.list_escalations(delegation_id=post_del.delegation_id)
+                        )
+                        if not has_active_esc:
+                            proj = store.find_project(post_del.project_id)
+                            if proj is not None:
+                                self.enqueue_delegation_completion_report(
+                                    AsyncDelegationCompletionEvent(
+                                        project=proj,
+                                        delegation_id=post_del.delegation_id,
+                                        zeus_thread_id=post_del.zeus_thread_id,
+                                        status=(
+                                            "completed"
+                                            if post_del.status == "completed"
+                                            else "failed"
+                                        ),
+                                        objective=post_del.objective,
+                                        assistant_reply=post_del.summary,
+                                        summary=post_del.summary,
+                                        hermes_thread_id=post_del.target_hermes_thread_id,
+                                        merged_run_ids=tuple(post_del.dispatched_run_ids),
+                                    )
+                                )
             return EscalationResolveResponse(
                 escalation=self._project_escalation(packet, slug_map),
                 idempotent_replay=idempotent_replay,

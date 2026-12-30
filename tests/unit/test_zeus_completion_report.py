@@ -15,6 +15,11 @@ from olympus.core.contracts import (
     RunMode,
     RunStatus,
 )
+from olympus.core.global_contracts import (
+    FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+    EscalationPacket,
+    SymmetricOption,
+)
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
 from olympus.core.verification_contracts import (
@@ -28,6 +33,7 @@ from olympus.session.zeus import ZeusConfig, ZeusService
 from olympus.session.zeus_bridges import ProjectHermesBridgeRunner
 from olympus.session.zeus_contracts import (
     AsyncDelegationCompletionEvent,
+    ZeusEscalationResumeResult,
     ZeusProjectDelegationResult,
 )
 from olympus.web.supervisor import RunSupervisor
@@ -37,7 +43,10 @@ from olympus.web.zeus_completion_report import (
     extract_completion_dossier,
     reconcile_completion_markdown,
 )
-from olympus.web.zeus_schemas import SendZeusMessageRequest
+from olympus.web.zeus_schemas import (
+    ResolveEscalationRequest,
+    SendZeusMessageRequest,
+)
 from olympus.web.zeus_service import ZeusWebBridge
 
 _TINY_PNG = base64.b64decode(
@@ -750,3 +759,242 @@ def test_sync_active_delegations_terminal_transition_triggers_completion_report(
     assert msgs[-1].message_id == completion_report_message_id(delegation_id)
     assert "Argus 验货通过" in msgs[-1].content
     assert "final_light.png" in msgs[-1].content
+
+
+def test_resolve_escalation_terminal_completion_triggers_zeus_report_with_screenshots(
+    tmp_path: Path,
+) -> None:
+    olympus_home, global_store, project, thread_id, delegation_id = _setup_project_with_receipt(
+        tmp_path
+    )
+    global_store.update_delegation(delegation_id, status="awaiting_human")
+    packet = global_store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation_id,
+            zeus_thread_id=thread_id,
+            project_id=project.project_id,
+            run_id="run_demo_001",
+            scope="user_inbox",
+            status="awaiting_user",
+            category="clarification",
+            risk_tier="high",
+            pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+            question_summary="请确认 Council 规格方案后继续交付",
+            options=[
+                SymmetricOption(
+                    option_id="approve",
+                    label="批准执行",
+                    summary="按当前规格继续交付并验货",
+                    failure_cost="需等待完整验货回合",
+                ),
+                SymmetricOption(
+                    option_id="cancel",
+                    label="暂不执行",
+                    summary="保持现状",
+                    failure_cost="本次需求不落地",
+                    is_do_nothing_baseline=True,
+                ),
+            ],
+        )
+    )
+    run_store = RunStore(tmp_path / "root_olympus.db")
+    supervisor = RunSupervisor(store=run_store, workspace_root=tmp_path)
+
+    def _completed_resume_bridge(
+        proj: ProjectRecord,
+        esc: EscalationPacket,
+        ruling: Any,
+    ) -> ZeusEscalationResumeResult:
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="completed",
+            handoff_status="dispatched",
+            summary="Council 拍板后 Hermes 已完成登录页交付并通过 Argus 验收。",
+            dispatched_run_ids=["run_demo_001"],
+            next_escalation=None,
+        )
+
+    class _SummaryProvider(MockLLMProvider):
+        def complete(
+            self,
+            messages: Any,
+            *,
+            tools: Any = None,
+            temperature: float = 0.0,
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            return LLMResponse(
+                content=(
+                    "**Demo App** 经 Council 拍板后已完成全部修复，Argus 验货通过。\n\n"
+                    "![亮色验货](/api/projects/demo-app/verification-artifacts/"
+                    "receipts/run_demo_001/artifacts/final_light.png)"
+                )
+            )
+
+    def _service_factory(**kw: Any) -> ZeusService:
+        svc = ZeusService(
+            provider=_SummaryProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=_completed_resume_bridge,
+            on_delegation_completion=kw.get("on_delegation_completion"),
+        )
+        svc._resolve_host_driver = lambda: None  # type: ignore[method-assign]
+        return svc
+
+    bridge = ZeusWebBridge(
+        olympus_home=olympus_home,
+        workspace_root=tmp_path,
+        store=run_store,
+        supervisor=supervisor,
+        zeus_service_factory=_service_factory,
+    )
+
+    resp = bridge.resolve_escalation(
+        packet.escalation_id,
+        ResolveEscalationRequest(
+            ruling_request_id="req_council_approve_001",
+            ruling_message="批准执行",
+            selected_option_id="approve",
+            approve_gate=True,
+        ),
+    )
+    assert resp.downstream_applied is True
+    assert bridge.wait_for_completion_reports(thread_id=thread_id, timeout=5.0)
+
+    msgs = global_store.list_zeus_messages(thread_id)
+    assert len([m for m in msgs if m.role == "user"]) == 1
+    assert msgs[-1].role == "assistant"
+    assert msgs[-1].message_id == completion_report_message_id(delegation_id)
+    assert "Council 拍板" in msgs[-1].content
+    assert (
+        "/api/projects/demo-app/verification-artifacts/"
+        "receipts/run_demo_001/artifacts/final_light.png"
+        in msgs[-1].content
+    )
+    assert (
+        "/api/projects/demo-app/verification-artifacts/"
+        "receipts/run_demo_001/artifacts/final_dark.png"
+        in msgs[-1].content
+    )
+
+    # Idempotent replay of the exact same ruling_request_id must not create a second report
+    replay = bridge.resolve_escalation(
+        packet.escalation_id,
+        ResolveEscalationRequest(
+            ruling_request_id="req_council_approve_001",
+            ruling_message="批准执行",
+            selected_option_id="approve",
+            approve_gate=True,
+        ),
+    )
+    assert replay.idempotent_replay is True
+    assert bridge.wait_for_completion_reports(thread_id=thread_id, timeout=5.0)
+    assert len(global_store.list_zeus_messages(thread_id)) == len(msgs)
+
+
+def test_resolve_escalation_retryable_failure_with_next_escalation_skips_completion_report(
+    tmp_path: Path,
+) -> None:
+    olympus_home, global_store, project, thread_id, delegation_id = _setup_project_with_receipt(
+        tmp_path,
+        verdict="fail",
+    )
+    global_store.update_delegation(delegation_id, status="awaiting_human")
+    packet = global_store.create_escalation(
+        EscalationPacket(
+            delegation_id=delegation_id,
+            zeus_thread_id=thread_id,
+            project_id=project.project_id,
+            run_id="run_demo_001",
+            scope="user_inbox",
+            status="awaiting_user",
+            category="clarification",
+            risk_tier="high",
+            pause_kind=FOUR_AGENT_SPEC_RULING_PAUSE_KIND,
+            question_summary="请确认 Council 规格方案",
+            options=[
+                SymmetricOption(
+                    option_id="approve",
+                    label="批准执行",
+                    summary="继续下发 Hermes",
+                    failure_cost="可能触发重试",
+                ),
+            ],
+        )
+    )
+    run_store = RunStore(tmp_path / "root_olympus.db")
+    supervisor = RunSupervisor(store=run_store, workspace_root=tmp_path)
+
+    def _retryable_failed_resume_bridge(
+        proj: ProjectRecord,
+        esc: EscalationPacket,
+        ruling: Any,
+    ) -> ZeusEscalationResumeResult:
+        # Mirrors zeus_escalation_bridge.py:506 where status="failed" is retryable
+        # because a follow-up retry escalation packet is attached.
+        return ZeusEscalationResumeResult(
+            outcome="applied",
+            status="failed",
+            handoff_status="failed",
+            summary="Hermes handoff failed (retryable): transient transport error",
+            dispatched_run_ids=["run_demo_001"],
+            next_escalation={
+                "category": "execution_failure",
+                "risk_tier": "high",
+                "pause_kind": "hermes_handoff_retry",
+                "question_summary": "Hermes 交接临时失败，是否重试下发？",
+                "symmetric_options": [
+                    {
+                        "option_id": "retry",
+                        "label": "重试下发",
+                        "summary": "重新将冻结规格下发给 Hermes",
+                        "failure_cost": "可能再次超时",
+                    },
+                    {
+                        "option_id": "abort",
+                        "label": "中止任务",
+                        "summary": "放弃本次委托",
+                        "failure_cost": "变更未交付",
+                        "is_do_nothing_baseline": True,
+                    },
+                ],
+            },
+        )
+
+    def _service_factory(**kw: Any) -> ZeusService:
+        svc = ZeusService(
+            provider=MockLLMProvider(),
+            config=ZeusConfig(olympus_home=olympus_home),
+            escalation_resume_bridge=_retryable_failed_resume_bridge,
+            on_delegation_completion=kw.get("on_delegation_completion"),
+        )
+        svc._resolve_host_driver = lambda: None  # type: ignore[method-assign]
+        return svc
+
+    bridge = ZeusWebBridge(
+        olympus_home=olympus_home,
+        workspace_root=tmp_path,
+        store=run_store,
+        supervisor=supervisor,
+        zeus_service_factory=_service_factory,
+    )
+
+    resp = bridge.resolve_escalation(
+        packet.escalation_id,
+        ResolveEscalationRequest(
+            ruling_request_id="req_council_retryable_fail",
+            ruling_message="批准执行",
+            selected_option_id="approve",
+            approve_gate=True,
+        ),
+    )
+    assert resp.downstream_applied is True
+    assert bridge.wait_for_completion_reports(thread_id=thread_id, timeout=5.0)
+
+    # A retry escalation must have been materialized, and NO completion report written.
+    escs = global_store.list_escalations(delegation_id=delegation_id)
+    assert any(e.status in ("open", "awaiting_user") for e in escs)
+    msgs = global_store.list_zeus_messages(thread_id)
+    assert all(m.message_id != completion_report_message_id(delegation_id) for m in msgs)
+    assert len(msgs) == 1
+

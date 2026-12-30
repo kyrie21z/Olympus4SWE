@@ -38,6 +38,7 @@ from olympus.core.contracts import (
     new_id,
     utc_now,
 )
+from olympus.core.global_context import GlobalContextError
 from olympus.core.host_exec_policy import redact_secrets
 from olympus.core.locale import normalize_locale
 from olympus.core.provisioning_rules import validate_project_slug
@@ -116,10 +117,12 @@ from olympus.harness.worktree import (
     snapshot_sandbox_state,
     sync_workspace_dirty_state_to_sandbox,
 )
+from olympus.memory.contracts import NyxMemoryError, WorkerNyxContextBundle
 from olympus.memory.harvester import (
     capture_verified_delivery,
     is_passing_verification_verdict,
 )
+from olympus.memory.retrieval import build_worker_nyx_context
 from olympus.memory.vault import NyxVault
 from olympus.providers.base import LLMProvider
 from olympus.session.skills import load_skill_ref_contents
@@ -693,6 +696,31 @@ class WorkerOrchestrator:
             with suppress(Exception):
                 self._on_worker_event(event_type, dict(payload))
 
+    def _resolve_worker_nyx_context(
+        self,
+        spec: WorkerSpec,
+        *,
+        normalized_scope: Sequence[str],
+    ) -> WorkerNyxContextBundle | None:
+        """Resolve read-only, project-scoped coding lessons for non-verifier workers."""
+        if spec.worker_role == "verifier":
+            return None
+        try:
+            vault = NyxVault(self.holdout_vault.olympus_home)
+            if not vault.lessons_dir.is_dir():
+                return None
+            bundle = build_worker_nyx_context(
+                vault,
+                project_slug=self.project_slug,
+                task_prompt=spec.prompt,
+                task_title=spec.title,
+                write_scope=normalized_scope,
+                skill_refs=spec.skill_refs,
+            )
+        except (NyxMemoryError, GlobalContextError, OSError):
+            return None
+        return bundle if bundle.rendered_brief else None
+
     def _build_worker_system_prompt(
         self,
         spec: WorkerSpec,
@@ -701,6 +729,7 @@ class WorkerOrchestrator:
         merged_forbidden: Sequence[str],
         loaded_skills: Sequence[tuple[str, str]],
         next_depth: int,
+        worker_nyx_brief: str = "",
     ) -> str:
         lines: list[str] = [
             f"You are an isolated external worker (role={spec.worker_role}) "
@@ -727,6 +756,8 @@ class WorkerOrchestrator:
             lines.append("\n--- Project Playbook / Skill Instructions ---")
             for display_path, content in loaded_skills:
                 lines.append(f"\n### Skill: {display_path}\n{content}")
+        if worker_nyx_brief.strip() and spec.worker_role != "verifier":
+            lines.append(f"\n{worker_nyx_brief.strip()}")
         return "\n".join(lines)
 
     def update_plan(
@@ -1004,6 +1035,10 @@ class WorkerOrchestrator:
                 worker_id=worker_id,
                 worker_role=spec.worker_role,
             )
+            worker_nyx_bundle = self._resolve_worker_nyx_context(
+                spec,
+                normalized_scope=normalized_scope,
+            )
             self._emit_event(
                 target_run_id,
                 event_type="hermes.worker_spawned",
@@ -1020,6 +1055,16 @@ class WorkerOrchestrator:
                     "write_scope": normalized_scope,
                     "depth": next_depth,
                     "plan_step_id": spec.plan_step_id,
+                    "nyx_worker_lesson_ids": (
+                        list(worker_nyx_bundle.lesson_ids)
+                        if worker_nyx_bundle is not None
+                        else []
+                    ),
+                    "nyx_worker_context_chars": (
+                        worker_nyx_bundle.total_chars
+                        if worker_nyx_bundle is not None
+                        else 0
+                    ),
                 },
             )
 
@@ -1047,6 +1092,11 @@ class WorkerOrchestrator:
                 merged_forbidden=merged_forbidden,
                 loaded_skills=loaded_skills,
                 next_depth=next_depth,
+                worker_nyx_brief=(
+                    worker_nyx_bundle.rendered_brief
+                    if worker_nyx_bundle is not None
+                    else ""
+                ),
             )
             if spec.worker_role not in ("verifier", "ops"):
                 if frozen_spec is not None:

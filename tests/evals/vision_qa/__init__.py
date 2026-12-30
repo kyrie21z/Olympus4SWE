@@ -1,7 +1,8 @@
-"""Pure-vision, zero-business-API black-box frontend QA harness.
+"""Evaluation-side Vision QA facade and Demo Studio recording pipeline.
 
-Strictly isolated under ``tests/evals/vision_qa/`` so production code under
-``src/olympus/`` never depends on evaluation tooling.
+Core black-box runtime modules live in ``olympus.harness.vision_qa`` and are
+re-exported here for backward compatibility; ``demo_*`` and ``journeys`` stay
+exclusively under ``tests/evals/vision_qa/``.
 """
 
 from __future__ import annotations

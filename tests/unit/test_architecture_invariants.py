@@ -581,3 +581,31 @@ def test_zeus_mcp_module_stays_isolated_from_tools_and_presentation() -> None:
         "Zeus MCP bridge must never import olympus.tools, web, CLI, or vendor SDKs:\n"
         + "\n".join(offenders)
     )
+
+
+def test_vision_qa_production_runtime_stays_deterministic_and_isolated() -> None:
+    """``olympus.harness.vision_qa`` must stay deterministic, CLI/web-free, and demo-free."""
+    vision_qa_dir = OLYMPUS_SRC / "harness" / "vision_qa"
+    assert vision_qa_dir.is_dir(), "expected src/olympus/harness/vision_qa/ to exist"
+
+    demo_leaks = sorted(p.name for p in vision_qa_dir.glob("demo_*.py"))
+    assert not demo_leaks, (
+        "Promo demo recorder modules must remain under tests/evals/vision_qa/, not src/olympus/: "
+        + ", ".join(demo_leaks)
+    )
+
+    forbidden_subpackages = frozenset({"providers", "web", "cli", "stages", "session"})
+    forbidden_top_levels = WEB_AND_CLI_FRAMEWORKS | VENDOR_LLM_SDKS | {"tests"}
+    violations = [
+        edge
+        for edge in _iter_package_imports(vision_qa_dir)
+        if (
+            edge.olympus_subpackage in forbidden_subpackages
+            or edge.top_level in forbidden_top_levels
+        )
+    ]
+    assert not violations, _format_violations(
+        violations,
+        "Keep olympus.harness.vision_qa deterministic with zero LLM/provider/CLI/web/tests "
+        "imports.",
+    )

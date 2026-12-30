@@ -33,11 +33,63 @@ from olympus.core.verification_contracts import (
     validate_and_normalize_receipt,
 )
 from olympus.harness.parsing import extract_json_payload
+from olympus.harness.vision_qa.client import reap_active_vision_qa_sessions
+from olympus.harness.vision_qa.forensics import load_sidecar_forensics_bundles
 from olympus.tools.aci import build_sandbox_env
 
 _MAX_EXCERPT_CHARS = 1800
 _NODE_ID_RE = re.compile(r"FAILED\s+([^\s]+)")
 _FILE_LINE_RE = re.compile(r"([A-Za-z0-9_./-]+\.py:\d+)")
+_WEB_UI_CRITERION_MARKERS: tuple[str, ...] = (
+    "web ui",
+    "frontend",
+    "webpage",
+    "browser",
+    "playwright",
+    "viewport",
+    "screenshot",
+    "visual qa",
+    "网页",
+    "前端界面",
+    "页面渲染",
+    "视觉验收",
+    "浏览器",
+)
+
+
+def should_guide_vision_qa(
+    *,
+    launch_card: LaunchCard | None,
+    acceptance_spec: AcceptanceSpec | None,
+    holdout_cases: Sequence[HoldoutCase] = (),
+) -> bool:
+    """Return True only when the verification target exposes a runnable Web UI surface.
+
+    Pure CLI, backend API, and library projects return False so Argus does not waste
+    steps launching Headless Chromium.
+    """
+    if launch_card is not None:
+        if launch_card.app_kind in {"web", "fullstack"}:
+            return True
+        if launch_card.browser_runtime in {"playwright", "chromium"}:
+            return True
+    if any(case.kind in {"browser", "hybrid"} for case in holdout_cases):
+        return True
+    if (
+        launch_card is not None
+        and launch_card.app_kind in {"cli", "library", "api"}
+        and launch_card.browser_runtime == "none"
+    ):
+        return False
+    if acceptance_spec is not None:
+        text_parts = [acceptance_spec.task_summary]
+        for criterion in acceptance_spec.criteria:
+            text_parts.append(criterion.title)
+            text_parts.append(criterion.description)
+        blob = " ".join(part for part in text_parts if part).lower()
+        if any(marker in blob for marker in _WEB_UI_CRITERION_MARKERS):
+            return True
+    return False
 
 
 def derive_remediation_hint(
@@ -355,6 +407,45 @@ def build_verifier_prompts(
         ),
         scope="independent_verifier",
     )
+    vision_qa_applicable = should_guide_vision_qa(
+        launch_card=launch_card,
+        acceptance_spec=acceptance_spec,
+        holdout_cases=holdout_cases,
+    )
+    vision_qa_dir = artifacts_dir / "vision_qa"
+    if vision_qa_applicable:
+        vision_qa_system_rule = (
+            "6. BLACK-BOX VISION QA (WEB UI ONLY): Because this target exposes a Web UI, "
+            "drive visual end-to-end exploration via deterministic `olympus vision-qa` CLI "
+            "commands instead of DOM scraping:\n"
+            f"   - Start: `olympus vision-qa start --url <url> --out-dir {vision_qa_dir}/<journey> "
+            "--journey <journey>`\n"
+            "   - Inspect returned `actor_image` PNGs and drive pixel actions (`click`, "
+            "`double-click`, `type`, `press`, `scroll`, `wait-change`, `finding`, `status`), "
+            "then close with `olympus vision-qa finish --session <dir> "
+            '--status <PASS|FAIL|STALLED> --summary "..."` so `steps/*.png`, '
+            "`sidecar_forensics.json`, and `report.md` persist under `artifacts_dir`.\n"
+            "   - Sidecar forensics (`pageerror`, `console_error`, `HTTP >= 500`) are enforced "
+            "deterministically after your turn; HTTP 4xx is recorded as non-blocking advisory "
+            "context for negative/auth tests.\n"
+            "   - If `olympus vision-qa start` returns `unavailable: true` (Playwright/Chromium "
+            "missing), do NOT crash or fake-pass: mark affected visual items "
+            "`status='unverified'` with `external_dep_name='playwright_chromium'` and cite "
+            "the returned `reason`.\n"
+            "7. OUTPUT FORMAT: End your turn with a single ```json ... ``` block matching the "
+            "requested VerificationReceipt schema.\n"
+            f"8. {language_directive}"
+        )
+    else:
+        vision_qa_system_rule = (
+            "6. NO UNNECESSARY BROWSER LAUNCH: This target is a non-Web-UI deliverable "
+            "(CLI/API/library). Do NOT invoke `olympus vision-qa` or launch Chromium; verify "
+            "directly via real CLI/HTTP/test commands.\n"
+            "7. OUTPUT FORMAT: End your turn with a single ```json ... ``` block matching the "
+            "requested VerificationReceipt schema.\n"
+            f"8. {language_directive}"
+        )
+
     system_prompt = (
         "You are an INDEPENDENT VERIFIER running with a completely fresh context. "
         "You did NOT write the candidate code and must NOT trust any claim that it works.\n"
@@ -382,9 +473,7 @@ def build_verifier_prompts(
         "loosened, `skip`/`xfail` markers were added, or existing tests were deleted to force "
         "a green build — REJECT with a `blocking` (red card) finding citing the exact file, "
         "removed/altered assertions, and concrete `repro_steps`.\n"
-        "6. OUTPUT FORMAT: End your turn with a single ```json ... ``` block matching the "
-        "requested VerificationReceipt schema.\n"
-        f"7. {language_directive}"
+        f"{vision_qa_system_rule}"
     )
 
     payload: dict[str, Any] = {
@@ -394,6 +483,7 @@ def build_verifier_prompts(
         "max_rounds": MAX_VERIFICATION_ROUNDS,
         "risk_tier": risk_tier,
         "artifacts_dir": str(artifacts_dir),
+        "vision_qa_applicable": vision_qa_applicable,
         "changed_files": list(changed_files),
         "launch_card": launch_card.model_dump(mode="json") if launch_card is not None else None,
         "acceptance_spec": (
@@ -404,6 +494,8 @@ def build_verifier_prompts(
             i.model_dump(mode="json") for i in deterministic_holdout_items
         ],
     }
+    if vision_qa_applicable:
+        payload["vision_qa_artifacts_dir"] = str(vision_qa_dir)
     if test_diff_audit is not None:
         payload["test_diff_audit"] = dict(test_diff_audit)
 
@@ -481,6 +573,7 @@ def parse_verifier_receipt_output(
     budget_ratio: float | None = None,
 ) -> tuple[VerificationReceipt, list[str]]:
     """Parse external verifier text output and enforce deterministic anti-hallucination rules."""
+    reap_warnings = reap_active_vision_qa_sessions(artifacts_dir)
     existing_artifacts = _collect_existing_artifacts(artifacts_dir) | set(
         deterministic_artifact_paths
     )
@@ -581,13 +674,17 @@ def parse_verifier_receipt_output(
         duration_ms=duration_ms,
         budget_ratio=budget_ratio,
     )
-    return validate_and_normalize_receipt(
+    forensics_bundles, forensics_errors = load_sidecar_forensics_bundles(artifacts_dir)
+    normalized, warnings = validate_and_normalize_receipt(
         raw_receipt,
         acceptance_spec=acceptance_spec,
         required_holdout_cases=required_holdout_cases,
         unavailable_dep_names=unavailable_dep_names,
         existing_artifact_paths=sorted(existing_artifacts),
+        sidecar_forensics_bundles=forensics_bundles,
+        sidecar_forensics_errors=forensics_errors,
     )
+    return normalized, [*reap_warnings, *warnings]
 
 
 def build_stop_loss_escalation_draft(

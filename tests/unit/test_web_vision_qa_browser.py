@@ -183,3 +183,107 @@ def test_vision_qa_blackbox_isolation_and_artifacts(tmp_path: Path) -> None:
         assert "video.webm" in report_text
     finally:
         server.shutdown()
+
+
+def test_vision_qa_unclosed_session_flushes_forensics_and_reaps_daemon(tmp_path: Path) -> None:
+    """Even when a Verifier skips `finish`, forensics are already on disk and daemon is reaped."""
+    from olympus.core.verification_contracts import AcceptanceCriterion, AcceptanceSpec
+    from olympus.harness.verification_runner import parse_verifier_receipt_output
+    from olympus.harness.vision_qa.client import _pid_alive
+
+    server = HTTPServer(("127.0.0.1", 0), _FixtureHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    artifacts_dir = tmp_path / "artifacts"
+    session_dir = artifacts_dir / "vision_qa" / "abandoned"
+    try:
+        started = start_session(
+            url=f"http://127.0.0.1:{port}/",
+            out_dir=session_dir,
+            journey_id="J_abandoned",
+            width=1280,
+            height=720,
+        )
+        assert started["ok"] is True
+        daemon_pid = int(started["pid"])
+        assert daemon_pid > 0
+
+        # Initial empty forensics file must already exist on startup.
+        forensics_path = session_dir / "sidecar_forensics.json"
+        assert forensics_path.is_file()
+        assert json.loads(forensics_path.read_text(encoding="utf-8")) == []
+
+        # Trigger console_error + HTTP 500 and intentionally DO NOT call `finish`.
+        r_fail = _send_rpc(
+            session_dir,
+            {
+                "cmd": "click",
+                "x": 400,
+                "y": 170,
+                "settle_ms": 500,
+                "note": "触发 500 但不调 finish",
+            },
+        )
+        assert r_fail["ok"] is True
+
+        flushed = json.loads(forensics_path.read_text(encoding="utf-8"))
+        assert any(ev.get("kind") == "console_error" for ev in flushed)
+        assert any(
+            ev.get("kind") == "http_error" and ev.get("detail", {}).get("status") == 500
+            for ev in flushed
+        )
+
+        # Fake verifier claims PASS citing the already-persisted PNG without calling finish.
+        spec = AcceptanceSpec(
+            project_slug="demo-abandoned",
+            task_summary="Check UI page",
+            criteria=[
+                AcceptanceCriterion(
+                    criterion_id="AC-1",
+                    title="Page works",
+                    description="No errors",
+                    must_verify=True,
+                )
+            ],
+        )
+        raw_json = json.dumps(
+            {
+                "summary": "Claiming pass without calling finish",
+                "items": [
+                    {
+                        "item_id": "AC-1",
+                        "source": "acceptance_spec",
+                        "title": "Page works",
+                        "status": "passed",
+                        "evidence_ref": str(Path(r_fail["actor_image"]).resolve()),
+                        "observed": "Screenshot saved",
+                    }
+                ],
+                "findings": [],
+                "artifact_paths": [str(Path(r_fail["actor_image"]).resolve())],
+                "unverified_dependencies": [],
+            }
+        )
+        receipt, warnings = parse_verifier_receipt_output(
+            f"```json\n{raw_json}\n```",
+            run_id="run-abandoned",
+            project_slug="demo-abandoned",
+            round_index=1,
+            risk_tier="standard",
+            acceptance_spec_hash=spec.content_hash,
+            holdout_manifest_hash="holdout-1",
+            isolation_level="os_bwrap",
+            verifier_driver="pi",
+            verifier_model="test",
+            unavailable_dep_names=[],
+            artifacts_dir=artifacts_dir,
+            acceptance_spec=spec,
+        )
+        assert receipt.verdict == "fail"
+        assert len(receipt.blocking_findings) >= 2
+        assert not _pid_alive(daemon_pid)
+        assert any("reaped lingering Vision QA session" in w for w in warnings)
+    finally:
+        server.shutdown()

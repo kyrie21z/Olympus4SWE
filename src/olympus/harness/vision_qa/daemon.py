@@ -302,9 +302,19 @@ class VisionQASession:
         self._forensics: list[ForensicEvent] = []
         self._closed = False
         self._launch_args = build_chromium_launch_args(no_sandbox=config.no_sandbox)
+        # Persist initial empty forensics file immediately so sidecar state is on disk
+        # even if the external verifier never calls `finish`.
+        self._flush_forensics_atomic()
 
         try:
-            self._pw = sync_playwright().start()
+            try:
+                self._pw = sync_playwright().start()
+            except Exception as exc:
+                raise VisionQAUnavailableError(
+                    f"Failed to start Playwright runtime ({type(exc).__name__}: {exc}). "
+                    "Mark visual verification items as 'unverified'."
+                ) from exc
+
             exec_path = str(self._pw.chromium.executable_path or "")
             if _resolve_chromium_executable(exec_path, headed=config.headed) is None:
                 raise VisionQAUnavailableError(
@@ -318,16 +328,11 @@ class VisionQASession:
                     args=self._launch_args,
                 )
             except Exception as exc:
-                msg = str(exc)
-                if (
-                    "Executable doesn't exist" in msg
-                    or "Failed to launch" in msg
-                    or "download new browsers" in msg
-                ):
-                    raise VisionQAUnavailableError(
-                        f"Playwright Chromium could not be launched: {msg}"
-                    ) from exc
-                raise
+                raise VisionQAUnavailableError(
+                    f"Playwright Chromium failed to launch ({type(exc).__name__}: {exc}). "
+                    "Check host shared libraries/browser installation or mark visual "
+                    "verification items as 'unverified'."
+                ) from exc
 
             self._compositor = VisualCompositor(
                 self._browser,
@@ -376,6 +381,23 @@ class VisionQASession:
                 self._pw.stop()
             self._pw = None
 
+    def _flush_forensics_atomic(self) -> None:
+        """Atomically persist the current sidecar forensics list to disk."""
+        payload = json.dumps(
+            [ev.model_dump() for ev in self._forensics],
+            ensure_ascii=False,
+            indent=2,
+        )
+        tmp_path = self.session_dir / f".sidecar_forensics.{os.getpid()}.tmp"
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, self.forensics_path)
+
+    def _record_forensic_event(self, event: ForensicEvent) -> None:
+        """Append one Observer-plane event and flush atomically to disk."""
+        self._forensics.append(event)
+        with contextlib.suppress(OSError):
+            self._flush_forensics_atomic()
+
     def _attach_page_listeners(self, page: Any) -> None:
         def on_console(msg: Any) -> None:
             msg_type = getattr(msg, "type", "")
@@ -386,7 +408,7 @@ class VisionQASession:
             )
             text = str(getattr(msg, "text", ""))
             location = str(getattr(msg, "location", ""))
-            self._forensics.append(
+            self._record_forensic_event(
                 ForensicEvent(
                     step=self._step,
                     kind=kind,
@@ -396,7 +418,7 @@ class VisionQASession:
             )
 
         def on_pageerror(err: Any) -> None:
-            self._forensics.append(
+            self._record_forensic_event(
                 ForensicEvent(
                     step=self._step,
                     kind="pageerror",
@@ -419,7 +441,7 @@ class VisionQASession:
             req_obj = getattr(resp, "request", None)
             method = str(getattr(req_obj, "method", "GET"))
             url = str(getattr(resp, "url", ""))
-            self._forensics.append(
+            self._record_forensic_event(
                 ForensicEvent(
                     step=self._step,
                     kind="http_error",
@@ -443,7 +465,7 @@ class VisionQASession:
         self._page = new_page
         with contextlib.suppress(Exception):
             new_page.wait_for_load_state("domcontentloaded", timeout=10_000)
-        self._forensics.append(
+        self._record_forensic_event(
             ForensicEvent(
                 step=self._step,
                 kind="tab_opened",
@@ -834,10 +856,7 @@ class VisionQASession:
                 shutil.move(str(extra), str(self.session_dir / f"video_tab{idx}.webm"))
         shutil.rmtree(self.video_tmp_dir, ignore_errors=True)
 
-        self.forensics_path.write_text(
-            json.dumps([ev.model_dump() for ev in self._forensics], ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        self._flush_forensics_atomic()
 
         finish = FinishSummary(
             journey_id=self.config.journey_id,
@@ -885,7 +904,8 @@ def run_daemon(config: SessionConfig) -> None:
     try:
         session = VisionQASession(config)
     except VisionQAUnavailableError as exc:
-        startup_err_path.write_text(
+        err_tmp = session_dir / f".startup_error.{os.getpid()}.tmp"
+        err_tmp.write_text(
             json.dumps(
                 {
                     "ok": False,
@@ -900,6 +920,7 @@ def run_daemon(config: SessionConfig) -> None:
             ),
             encoding="utf-8",
         )
+        os.replace(err_tmp, startup_err_path)
         raise
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

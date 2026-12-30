@@ -123,6 +123,53 @@ def _terminate_process_group(pid: int, *, grace_s: float = 3.0) -> None:
         os.killpg(pid, signal.SIGKILL)
 
 
+def _systemd_unit_exited(unit: str) -> tuple[bool, str]:
+    """Return ``(True, state)`` when a transient ``systemd --user`` unit has stopped/failed."""
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "ActiveState", "--value", unit],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, "unknown"
+    state = res.stdout.strip().lower()
+    if state in {"failed", "inactive", "dead"}:
+        return True, state
+    return False, state or "unknown"
+
+
+def _stop_systemd_unit(unit: str) -> None:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["systemctl", "--user", "stop", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+
+
+def _read_startup_error(startup_err_path: Path) -> dict[str, Any] | None:
+    if not startup_err_path.is_file():
+        return None
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+        err_data = json.loads(startup_err_path.read_text(encoding="utf-8"))
+        if isinstance(err_data, dict):
+            return err_data
+    return None
+
+
 def _wait_for_daemon_exit(
     *,
     pid: int,
@@ -130,24 +177,75 @@ def _wait_for_daemon_exit(
     grace_s: float = 4.0,
 ) -> None:
     """Wait briefly for a finished daemon to exit; clean up residual processes if needed."""
-    if pid <= 0:
-        return
-    deadline = time.monotonic() + grace_s
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid):
-            return
-        time.sleep(0.1)
+    if pid > 0:
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.1)
     if systemd_unit:
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                ["systemctl", "--user", "stop", systemd_unit],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-    else:
+        _stop_systemd_unit(systemd_unit)
+    if pid > 0 and _pid_alive(pid):
         _terminate_process_group(pid, grace_s=2.0)
+
+
+def reap_active_vision_qa_sessions(root_dir: Path) -> list[str]:
+    """Deterministically close and reap any unclosed Vision QA sessions under ``root_dir``.
+
+    Ensures external Verifiers that omit ``olympus vision-qa finish`` (or hit max_steps/abort)
+    cannot leak background daemon/Chromium processes or leave sidecar artifacts unflushed.
+    """
+    if not root_dir.is_dir():
+        return []
+
+    warnings: list[str] = []
+    for runtime_path in sorted(root_dir.rglob("session_runtime.json")):
+        if not runtime_path.is_file():
+            continue
+        session_dir = runtime_path.parent
+        runtime = _read_runtime_metadata(session_dir)
+        pid = int(runtime.get("pid") or 0)
+        unit_raw = runtime.get("systemd_unit")
+        unit = str(unit_raw).strip() if unit_raw else None
+        sock_path = (
+            Path(runtime["socket_path"])
+            if runtime.get("socket_path")
+            else socket_path_for_session(session_dir)
+        )
+        summary_exists = (session_dir / "summary.json").is_file()
+        unit_alive = unit is not None and not _systemd_unit_exited(unit)[0]
+        still_active = sock_path.exists() or _pid_alive(pid) or unit_alive
+        if summary_exists and not still_active:
+            continue
+
+        if sock_path.exists():
+            with contextlib.suppress(Exception):
+                send_rpc(
+                    session_dir,
+                    {
+                        "cmd": "finish",
+                        "status": "STALLED",
+                        "summary": (
+                            "Session auto-closed by deterministic Argus cleanup "
+                            "(verifier exited without calling `olympus vision-qa finish`)."
+                        ),
+                    },
+                    timeout=15.0,
+                )
+
+        if unit:
+            _stop_systemd_unit(unit)
+        if pid > 0 and _pid_alive(pid):
+            _terminate_process_group(pid, grace_s=2.0)
+        if sock_path.exists():
+            with contextlib.suppress(OSError):
+                sock_path.unlink()
+
+        warnings.append(
+            f"Deterministically closed/reaped lingering Vision QA session at {session_dir} "
+            f"(pid={pid or 'unknown'})."
+        )
+    return warnings
 
 
 def _read_runtime_metadata(session_dir: Path) -> dict[str, Any]:
@@ -257,6 +355,15 @@ def start_session(
     launch_cfg = session_dir / "launch_config.json"
     launch_cfg.write_text(config.model_dump_json(indent=2), encoding="utf-8")
 
+    sock_path = socket_path_for_session(session_dir)
+    runtime_path = session_dir / "session_runtime.json"
+    startup_err_path = session_dir / "startup_error.json"
+    # Clean stale startup/runtime markers before spawning a fresh daemon.
+    for stale_path in (startup_err_path, runtime_path, sock_path):
+        if stale_path.exists():
+            with contextlib.suppress(OSError):
+                stale_path.unlink()
+
     log_path = session_dir / "daemon.log"
     daemon_cmd = [sys.executable, "-m", DAEMON_MODULE, str(launch_cfg)]
     unit_name = _try_launch_systemd_user(daemon_cmd, session_dir=session_dir, log_path=log_path)
@@ -271,18 +378,19 @@ def start_session(
                 start_new_session=True,
             )
 
-    sock_path = socket_path_for_session(session_dir)
-    runtime_path = session_dir / "session_runtime.json"
-    startup_err_path = session_dir / "startup_error.json"
     deadline = time.monotonic() + startup_timeout_s
 
     while time.monotonic() < deadline:
+        startup_err = _read_startup_error(startup_err_path)
+        if startup_err is not None:
+            if unit_name is not None:
+                _stop_systemd_unit(unit_name)
+            return startup_err
+
         if proc is not None and proc.poll() is not None:
-            if startup_err_path.is_file():
-                with contextlib.suppress(OSError, json.JSONDecodeError):
-                    err_data = json.loads(startup_err_path.read_text(encoding="utf-8"))
-                    if isinstance(err_data, dict):
-                        return err_data
+            startup_err = _read_startup_error(startup_err_path)
+            if startup_err is not None:
+                return startup_err
             log_tail = (
                 log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
                 if log_path.exists()
@@ -291,6 +399,24 @@ def start_session(
             raise RuntimeError(
                 f"Vision QA daemon exited early (rc={proc.returncode}):\n{log_tail}"
             )
+
+        if unit_name is not None:
+            exited, unit_state = _systemd_unit_exited(unit_name)
+            if exited:
+                startup_err = _read_startup_error(startup_err_path)
+                if startup_err is not None:
+                    _stop_systemd_unit(unit_name)
+                    return startup_err
+                log_tail = (
+                    log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+                    if log_path.exists()
+                    else ""
+                )
+                raise RuntimeError(
+                    f"Vision QA systemd unit '{unit_name}' exited early "
+                    f"(state={unit_state}):\n{log_tail}"
+                )
+
         if sock_path.exists():
             try:
                 ping = send_rpc(session_dir, {"cmd": "ping"}, timeout=5.0)
@@ -324,14 +450,7 @@ def start_session(
         with contextlib.suppress(Exception):
             proc.wait(timeout=2.0)
     elif unit_name is not None:
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                ["systemctl", "--user", "stop", unit_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
+        _stop_systemd_unit(unit_name)
 
     log_tail = (
         log_path.read_text(encoding="utf-8", errors="replace")[-1000:]

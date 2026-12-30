@@ -100,6 +100,7 @@ from olympus.harness.verification_runner import (
 from olympus.harness.verification_runner import (
     run_local_fast_checks as execute_local_fast_checks,
 )
+from olympus.harness.vision_qa.client import reap_active_vision_qa_sessions
 from olympus.harness.worktree import (
     SandboxBaseline,
     SandboxHandle,
@@ -2524,6 +2525,7 @@ class WorkerOrchestrator:
             )
         finally:
             if staging_dir is not None:
+                reap_active_vision_qa_sessions(staging_dir)
                 _harvest_staged_verifier_artifacts(staging_dir, artifacts_dir)
                 if raw_output:
                     raw_output = _rewrite_staged_artifact_paths(
@@ -2538,6 +2540,7 @@ class WorkerOrchestrator:
                     staging_dir,
                     olympus_existed=olympus_dir_existed,
                 )
+            reap_active_vision_qa_sessions(artifacts_dir)
             if pre_workspace_snapshot is not None:
                 post_workspace_snapshot = _snapshot_verifier_workspace(target_ws)
                 if post_workspace_snapshot is not None:

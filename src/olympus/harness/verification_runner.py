@@ -33,6 +33,7 @@ from olympus.core.verification_contracts import (
     validate_and_normalize_receipt,
 )
 from olympus.harness.parsing import extract_json_payload
+from olympus.harness.vision_qa.client import reap_active_vision_qa_sessions
 from olympus.harness.vision_qa.forensics import load_sidecar_forensics_bundles
 from olympus.tools.aci import build_sandbox_env
 
@@ -572,6 +573,7 @@ def parse_verifier_receipt_output(
     budget_ratio: float | None = None,
 ) -> tuple[VerificationReceipt, list[str]]:
     """Parse external verifier text output and enforce deterministic anti-hallucination rules."""
+    reap_warnings = reap_active_vision_qa_sessions(artifacts_dir)
     existing_artifacts = _collect_existing_artifacts(artifacts_dir) | set(
         deterministic_artifact_paths
     )
@@ -672,7 +674,7 @@ def parse_verifier_receipt_output(
         duration_ms=duration_ms,
         budget_ratio=budget_ratio,
     )
-    forensics_bundles, forensics_load_warnings = load_sidecar_forensics_bundles(artifacts_dir)
+    forensics_bundles, forensics_errors = load_sidecar_forensics_bundles(artifacts_dir)
     normalized, warnings = validate_and_normalize_receipt(
         raw_receipt,
         acceptance_spec=acceptance_spec,
@@ -680,8 +682,9 @@ def parse_verifier_receipt_output(
         unavailable_dep_names=unavailable_dep_names,
         existing_artifact_paths=sorted(existing_artifacts),
         sidecar_forensics_bundles=forensics_bundles,
+        sidecar_forensics_errors=forensics_errors,
     )
-    return normalized, [*forensics_load_warnings, *warnings]
+    return normalized, [*reap_warnings, *warnings]
 
 
 def build_stop_loss_escalation_draft(

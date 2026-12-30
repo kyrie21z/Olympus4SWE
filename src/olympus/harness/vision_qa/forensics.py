@@ -1,4 +1,4 @@
-"""Disk discovery and loading for Vision QA ``sidecar_forensics.json`` bundles."""
+"""Disk discovery and fail-closed loading for Vision QA ``sidecar_forensics.json`` bundles."""
 
 from __future__ import annotations
 
@@ -22,26 +22,44 @@ def discover_forensics_files(artifacts_dir: Path) -> list[Path]:
 
 def load_sidecar_forensics_bundles(
     artifacts_dir: Path,
-) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[str]]:
-    """Read every ``sidecar_forensics.json`` under ``artifacts_dir`` into pure event bundles.
+) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[tuple[str, str]]]:
+    """Read every ``sidecar_forensics.json`` under ``artifacts_dir`` with fail-closed validation.
 
-    Returns ``(bundles, warnings)`` where each bundle is ``(evidence_ref, event_dicts)``
-    ready to be passed into ``olympus.core.verification_contracts.validate_and_normalize_receipt``.
+    Returns ``(bundles, integrity_errors)`` where:
+    - ``bundles`` contains valid ``(evidence_ref, event_dicts)`` pairs;
+    - ``integrity_errors`` contains ``(evidence_ref, error_reason)`` pairs for any
+      unreadable, malformed JSON, non-list, or non-object-element forensics file so
+      ``validate_and_normalize_receipt`` deterministically blocks silent ``pass``.
     """
     bundles: list[tuple[str, list[dict[str, Any]]]] = []
-    warnings: list[str] = []
+    integrity_errors: list[tuple[str, str]] = []
     for path in discover_forensics_files(artifacts_dir):
         ref = str(path)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            warnings.append(f"Failed to read Vision QA sidecar forensics at {ref}: {exc}")
-            continue
-        if not isinstance(raw, list):
-            warnings.append(
-                f"Vision QA sidecar forensics at {ref} is not a JSON list; ignored."
+            integrity_errors.append(
+                (ref, f"Failed to read or parse Vision QA sidecar forensics JSON: {exc}")
             )
             continue
-        events = [entry for entry in raw if isinstance(entry, dict)]
-        bundles.append((ref, events))
-    return bundles, warnings
+        if not isinstance(raw, list):
+            integrity_errors.append(
+                (
+                    ref,
+                    "Vision QA sidecar forensics must be a JSON list of event objects "
+                    f"(got {type(raw).__name__}).",
+                )
+            )
+            continue
+        invalid_indices = [idx for idx, entry in enumerate(raw) if not isinstance(entry, dict)]
+        if invalid_indices:
+            integrity_errors.append(
+                (
+                    ref,
+                    "Vision QA sidecar forensics contains non-object entries at index(es) "
+                    f"{invalid_indices[:5]}.",
+                )
+            )
+            continue
+        bundles.append((ref, list(raw)))
+    return bundles, integrity_errors

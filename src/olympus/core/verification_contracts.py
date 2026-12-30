@@ -560,6 +560,7 @@ def validate_and_normalize_receipt(
     unavailable_dep_names: Sequence[str] = (),
     existing_artifact_paths: Sequence[str] | None = None,
     sidecar_forensics_bundles: Sequence[tuple[str, Sequence[Mapping[str, Any]]]] = (),
+    sidecar_forensics_errors: Sequence[tuple[str, str]] = (),
 ) -> tuple[VerificationReceipt, list[str]]:
     """Deterministically enforce anti-hallucination and strict coverage verdict rules.
 
@@ -776,6 +777,37 @@ def validate_and_normalize_receipt(
             if finding_key not in seen_finding_keys:
                 seen_finding_keys.add(finding_key)
                 normalized_findings.append(finding)
+
+    for evidence_ref, err_reason in sidecar_forensics_errors:
+        integrity_finding = VerificationFinding(
+            severity="blocking",
+            title="Vision QA sidecar forensics integrity failure",
+            description=(
+                "Deterministic Vision QA forensics gate failed closed because "
+                f"sidecar_forensics.json could not be validated: {err_reason}"
+            ),
+            repro_steps=[
+                f"Inspect Vision QA sidecar forensics file: {evidence_ref}"
+                if evidence_ref
+                else "Inspect Vision QA sidecar_forensics.json file."
+            ],
+            remediation_hint=(
+                "Re-run Vision QA to produce a valid JSON list in sidecar_forensics.json; "
+                "corrupted or malformed forensics artifacts cannot pass verification."
+            ),
+            evidence_ref=evidence_ref,
+        )
+        integrity_key = (
+            integrity_finding.severity,
+            integrity_finding.title,
+            integrity_finding.evidence_ref,
+        )
+        if integrity_key not in seen_finding_keys:
+            seen_finding_keys.add(integrity_key)
+            normalized_findings.append(integrity_finding)
+        warnings.append(
+            f"Deterministic Vision QA forensics gate failed closed on {evidence_ref}: {err_reason}"
+        )
 
     has_blocking = (
         any(f.severity == "blocking" for f in normalized_findings)

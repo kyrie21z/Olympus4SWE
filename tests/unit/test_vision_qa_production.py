@@ -465,3 +465,268 @@ def test_olympus_vision_qa_cli_help_exposes_expected_commands() -> None:
         "finish",
     ):
         assert subcmd in res.stdout
+
+
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        "{not valid json",
+        '{"unexpected": "object"}',
+        '["not-an-event-dict"]',
+    ],
+)
+def test_corrupted_sidecar_forensics_fails_closed(tmp_path: Path, bad_content: str) -> None:
+    artifacts_dir = tmp_path / "artifacts"
+    vqa_dir = artifacts_dir / "vision_qa" / "corrupt_case"
+    steps_dir = vqa_dir / "steps"
+    steps_dir.mkdir(parents=True, exist_ok=True)
+    shot = steps_dir / "000_actor.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    forensics_file = vqa_dir / "sidecar_forensics.json"
+    forensics_file.write_text(bad_content, encoding="utf-8")
+
+    receipt, warnings = parse_verifier_receipt_output(
+        _make_passed_verifier_json(str(shot.resolve())),
+        run_id="run-corrupt",
+        project_slug="demo-web",
+        round_index=1,
+        risk_tier="standard",
+        acceptance_spec_hash="hash-1",
+        holdout_manifest_hash="holdout-1",
+        isolation_level="os_bwrap",
+        verifier_driver="pi",
+        verifier_model="test",
+        unavailable_dep_names=[],
+        artifacts_dir=artifacts_dir,
+        acceptance_spec=_make_acceptance_spec(),
+    )
+    assert receipt.verdict == "fail"
+    assert len(receipt.blocking_findings) == 1
+    assert "integrity failure" in receipt.blocking_findings[0].title.lower()
+    assert receipt.blocking_findings[0].evidence_ref == str(forensics_file.resolve())
+    assert any("failed closed" in w for w in warnings)
+
+
+def test_unclosed_vision_qa_session_is_reaped_and_blocks_on_flushed_forensics(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    from olympus.harness.vision_qa.client import _pid_alive
+
+    artifacts_dir = tmp_path / "artifacts"
+    vqa_dir = artifacts_dir / "vision_qa" / "unclosed"
+    steps_dir = vqa_dir / "steps"
+    steps_dir.mkdir(parents=True, exist_ok=True)
+    shot = steps_dir / "000_actor.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    # Simulate an unclosed background daemon process whose sidecar forensics already flushed.
+    lingering = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    try:
+        (vqa_dir / "session_runtime.json").write_text(
+            json.dumps(
+                {
+                    "pid": lingering.pid,
+                    "socket_path": str(vqa_dir / "missing.sock"),
+                    "session_dir": str(vqa_dir),
+                }
+            ),
+            encoding="utf-8",
+        )
+        (vqa_dir / "sidecar_forensics.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "step": 1,
+                        "kind": "pageerror",
+                        "summary": "ReferenceError: leaked without finish",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        receipt, warnings = parse_verifier_receipt_output(
+            _make_passed_verifier_json(str(shot.resolve())),
+            run_id="run-unclosed",
+            project_slug="demo-web",
+            round_index=1,
+            risk_tier="standard",
+            acceptance_spec_hash="hash-1",
+            holdout_manifest_hash="holdout-1",
+            isolation_level="os_bwrap",
+            verifier_driver="pi",
+            verifier_model="test",
+            unavailable_dep_names=[],
+            artifacts_dir=artifacts_dir,
+            acceptance_spec=_make_acceptance_spec(),
+        )
+        lingering.wait(timeout=3.0)
+        assert not _pid_alive(lingering.pid)
+        assert receipt.verdict == "fail"
+        assert any("pageerror" in f.title for f in receipt.blocking_findings)
+        assert any("reaped lingering Vision QA session" in w for w in warnings)
+    finally:
+        if lingering.poll() is None:
+            lingering.kill()
+            lingering.wait(timeout=2.0)
+
+
+def test_chromium_launch_missing_shared_lib_converts_to_unavailable_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from olympus.harness.vision_qa.daemon import VisionQAUnavailableError, run_daemon
+    from olympus.harness.vision_qa.schemas import SessionConfig
+
+    fake_bin = tmp_path / "chrome-headless-shell"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    class _FakeChromium:
+        executable_path = str(fake_bin)
+
+        def launch(self, **_kwargs: Any) -> Any:
+            raise RuntimeError(
+                "BrowserType.launch: error while loading shared libraries: "
+                "libnss3.so: cannot open shared object file"
+            )
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        def stop(self) -> None:
+            return None
+
+    class _FakeSyncPW:
+        def start(self) -> _FakePW:
+            return _FakePW()
+
+    monkeypatch.setattr(
+        "olympus.harness.vision_qa.daemon._import_sync_playwright",
+        lambda: _FakeSyncPW,
+    )
+    cfg = SessionConfig(
+        journey_id="missing-so",
+        url="http://127.0.0.1:8080/",
+        out_dir=str(tmp_path / "sess"),
+    )
+    with pytest.raises(VisionQAUnavailableError, match="libnss3.so"):
+        run_daemon(cfg)
+
+    err_file = tmp_path / "sess" / "startup_error.json"
+    assert err_file.is_file()
+    err_data = json.loads(err_file.read_text(encoding="utf-8"))
+    assert err_data["ok"] is False
+    assert err_data["unavailable"] is True
+    assert err_data["status"] == "unverified"
+    assert "libnss3.so" in err_data["reason"]
+
+
+def test_systemd_mode_fast_returns_unverified_and_cleans_stale_startup_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    session_dir = tmp_path / "systemd_sess"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    stale_err = session_dir / "startup_error.json"
+    stale_err.write_text(json.dumps({"ok": False, "stale": True}), encoding="utf-8")
+
+    monkeypatch.setattr(
+        "olympus.harness.vision_qa.client.probe_playwright_chromium",
+        lambda **_kwargs: RuntimeAvailability(
+            available=True,
+            playwright_installed=True,
+            chromium_executable="/usr/bin/chromium",
+        ),
+    )
+
+    stopped_units: list[str] = []
+    monkeypatch.setattr(
+        "olympus.harness.vision_qa.client._stop_systemd_unit",
+        lambda unit: stopped_units.append(unit),
+    )
+
+    def _fake_systemd_launch(
+        _cmd: list[str],
+        *,
+        session_dir: Path,
+        log_path: Path,
+    ) -> str:
+        # Stale startup_error.json must already be cleaned before launching unit.
+        assert not (session_dir / "startup_error.json").exists()
+        # Simulate daemon writing fresh startup_error.json on missing shared lib.
+        (session_dir / "startup_error.json").write_text(
+            json.dumps(
+                {
+                    "ok": False,
+                    "unavailable": True,
+                    "status": "unverified",
+                    "error_code": "playwright_unavailable",
+                    "reason": "libnss3.so missing in host",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return "o4s-vqa-testunit"
+
+    monkeypatch.setattr(
+        "olympus.harness.vision_qa.client._try_launch_systemd_user",
+        _fake_systemd_launch,
+    )
+
+    t0 = time.monotonic()
+    res = start_session(
+        url="http://127.0.0.1:8080/",
+        out_dir=session_dir,
+        journey_id="systemd-missing-lib",
+        startup_timeout_s=15.0,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0
+    assert res["ok"] is False
+    assert res["unavailable"] is True
+    assert res["status"] == "unverified"
+    assert "libnss3.so" in res["reason"]
+    assert stopped_units == ["o4s-vqa-testunit"]
+
+
+def test_systemd_mode_exited_unit_without_startup_error_fails_fast(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    session_dir = tmp_path / "systemd_crash"
+    monkeypatch.setattr(
+        "olympus.harness.vision_qa.client.probe_playwright_chromium",
+        lambda **_kwargs: RuntimeAvailability(
+            available=True,
+            playwright_installed=True,
+            chromium_executable="/usr/bin/chromium",
+        ),
+    )
+    monkeypatch.setattr(
+        "olympus.harness.vision_qa.client._try_launch_systemd_user",
+        lambda _cmd, *, session_dir, log_path: "o4s-vqa-dead",
+    )
+    monkeypatch.setattr(
+        "olympus.harness.vision_qa.client._systemd_unit_exited",
+        lambda _unit: (True, "failed"),
+    )
+
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="o4s-vqa-dead"):
+        start_session(
+            url="http://127.0.0.1:8080/",
+            out_dir=session_dir,
+            journey_id="systemd-crash",
+            startup_timeout_s=15.0,
+        )
+    assert (time.monotonic() - t0) < 3.0

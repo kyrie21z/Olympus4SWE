@@ -41,12 +41,12 @@
 <table>
   <tr>
     <td width="66%" valign="middle">
-      <img src="docs/assets/v0.6.0/feature-l2-cockpit.webp" width="100%" alt="按需下钻的四列动态执行拓扑与实时任务驾驶舱动图" />
+      <img src="docs/assets/v0.6.0/feature-l2-cockpit.webp" width="100%" alt="按需下钻的动态波次执行拓扑与实时任务驾驶舱动图" />
     </td>
     <td width="34%" valign="middle">
-      <h3>安静并发，按需下钻<br />（工程驾驶舱）</h3>
+      <h3>安静并发，按需下钻<br />（Zeus &amp; Hermes）</h3>
       <p>多项目共享同一个 Zeus 主控界面，在独立工作区与分片状态库中并行推进，不抢锁、不串上下文。</p>
-      <p>平时保持克制留白，点开任务卡片即可展开四列动态执行拓扑与验货护栏。</p>
+      <p>平时保持克制留白，点开任务卡片即可展开动态波次执行拓扑与 Argus 验货护栏。</p>
       <p><a href="docs/GUIDE.md">查看多项目并发与技术手册 →</a></p>
     </td>
   </tr>
@@ -55,9 +55,9 @@
 <table>
   <tr>
     <td width="34%" valign="middle">
-      <h3>冷启动独立验货与<br />零点击交付清单</h3>
-      <p>写代码与验货彼此隔离：独立进程冷启动真实服务与浏览器，逐项核验验收标准、隐蔽边界与冷重启持久化。</p>
-      <p>通过后直接回传打勾清单与真实截图画廊；连续两轮未过自动止损，交由人类拍板。</p>
+      <h3>冷启动独立验货与交付<br />（Argus）</h3>
+      <p>写代码与验货彼此隔离：独立进程冷启动真实服务，结合 VisionQA 纯视觉核验验收标准、隐蔽边界与冷重启持久化。</p>
+      <p>完工后自动向主控区带图汇报并附上打勾清单与截图画廊；连续两轮未过自动止损，交由人类拍板。</p>
       <p><a href="docs/releases/v0.6.0/README.md">查看 v0.6.0 实机验收报告 →</a></p>
     </td>
     <td width="66%" valign="middle">
@@ -72,9 +72,9 @@
       <img src="docs/assets/v0.6.0/feature-nyx-evolve.webp" width="100%" alt="Nyx 上下文系统本地 Markdown 经验面板动图" />
     </td>
     <td width="34%" valign="middle">
-      <h3>跨轮上下文进化<br />（Nyx 上下文系统）</h3>
-      <p>每次通过验货的项目进展与返工中暴露的真实教训，自动沉淀到本地可读、可编辑的 Markdown 资产库。</p>
-      <p>下一轮开工按上限自动召回相关项目摘要与避坑规则，同类问题在设计阶段即被拦截。</p>
+      <h3>跨轮上下文进化<br />（Nyx）</h3>
+      <p>采用本地可读 Markdown 提炼层与 SQLite 原始对话底账双轨存储，自动沉淀验收进展与返工教训。</p>
+      <p>下一轮开工按层级权限隔离并按上限自动召回项目摘要与避坑规则，同类问题在设计阶段即被拦截。</p>
       <p><a href="docs/releases/v0.6.0/architecture-v06.html">查看 v0.6.0 离线架构全览 →</a></p>
     </td>
   </tr>

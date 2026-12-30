@@ -1,5 +1,6 @@
 /*
- * L2 Dynamic Execution Graph (Zeus -> Hermes -> Hephaestus -> Argus)
+ * L2 Wave-Based Dynamic Execution Graph
+ * Top compact context breadcrumb (Zeus -> Hermes) + 100% dynamic execution waves.
  * Consumes design-system tokens from tokens.css for light & dark themes.
  */
 
@@ -7,62 +8,15 @@
   .dg-shell {
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
+    gap: var(--space-3);
     padding: 0;
     border-radius: 0;
     border: 0;
     background: transparent;
+    min-width: 0;
   }
 
-  .dg-benchmark-strip {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    border-radius: var(--radius);
-    border: 0;
-    border-inline-start: 3px solid var(--info);
-    background: color-mix(in srgb, var(--info-surface) 55%, var(--surface-bg));
-    font-size: var(--text-xs);
-    color: var(--foreground);
-  }
-
-  .dg-bench-metric {
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-
-  .dg-bench-hyp {
-    color: var(--muted-foreground);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 440px;
-  }
-
-  .dg-node-live-action {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    margin-top: 2px;
-    padding-top: 4px;
-    border-top: 1px dashed var(--border);
-    font-size: var(--text-xs);
-    color: var(--muted-foreground);
-    overflow: hidden;
-  }
-
-  .dg-node-live-action > span:last-child {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .dg-lane-nodes {
-    max-height: 260px;
-    overflow-y: auto;
-  }
+  /* ── Header ─────────────────────────────────────────────── */
 
   .dg-header {
     display: flex;
@@ -70,8 +24,6 @@
     align-items: baseline;
     justify-content: space-between;
     gap: var(--space-2) var(--space-4);
-    padding-bottom: 0;
-    border-bottom: 0;
   }
 
   .dg-header-title {
@@ -94,7 +46,7 @@
     color: var(--muted-foreground);
   }
 
-  .dg-header-pills {
+  .dg-header-metrics {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -146,219 +98,333 @@
     background: var(--error);
   }
 
-  .dg-pill {
+  .dg-verdict-status,
+  .dg-inspector-status,
+  .dg-bench-status {
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    padding: 2px var(--space-2);
-    border-radius: var(--shape-chip);
     font-size: var(--text-xs);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
-    border: 0;
-    background: var(--secondary);
     color: var(--foreground);
+    white-space: nowrap;
   }
 
-  .dg-pill[data-tone="ok"] {
-    background: var(--success-surface);
+  .dg-verdict-status[data-tone="ok"],
+  .dg-inspector-status[data-tone="ok"],
+  .dg-bench-status[data-tone="ok"] {
     color: var(--success-foreground);
   }
 
-  .dg-pill[data-tone="warn"] {
-    background: var(--warning-surface);
+  .dg-verdict-status[data-tone="warn"],
+  .dg-inspector-status[data-tone="warn"],
+  .dg-bench-status[data-tone="warn"],
+  .dg-inspector-status[data-tone="fence"] {
     color: var(--warning-foreground);
   }
 
-  .dg-pill[data-tone="bad"] {
-    background: var(--error-surface);
+  .dg-verdict-status[data-tone="bad"],
+  .dg-inspector-status[data-tone="bad"] {
     color: var(--error-foreground);
   }
 
-  .dg-pill[data-tone="live"] {
-    background: var(--info-surface);
+  .dg-verdict-status[data-tone="live"],
+  .dg-inspector-status[data-tone="live"],
+  .dg-bench-status[data-tone="live"] {
     color: var(--info-foreground);
   }
 
-  .dg-pill[data-tone="planned"] {
-    background: color-mix(in srgb, var(--secondary) 75%, var(--surface-bg));
+  .dg-inspector-status[data-tone="planned"] {
     color: var(--muted-foreground);
-    border: 1px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
   }
 
-  .dg-pill[data-tone="fence"] {
-    background: color-mix(in srgb, var(--warning-surface) 60%, var(--surface-bg));
-    color: var(--warning-foreground);
-    border: 1px dashed color-mix(in srgb, var(--warning) 55%, var(--border));
-  }
+  /* ── Top Compact Context Breadcrumb Bar (Zeus -> Hermes) ── */
 
-  .dg-flow {
-    display: grid;
-    grid-template-columns: minmax(160px, 0.85fr) auto minmax(175px, 0.95fr) auto minmax(220px, 1.35fr) auto minmax(220px, 1.2fr);
-    gap: 8px;
-    align-items: stretch;
-    overflow-x: auto;
-    padding-bottom: 4px;
-  }
-
-  .dg-flow[data-dual-worker="true"] {
-    grid-template-columns: minmax(140px, 0.72fr) auto minmax(158px, 0.82fr) auto minmax(380px, 2.08fr) auto minmax(225px, 1.15fr);
-  }
-
-  .dg-worker-split {
-    display: grid;
-    grid-template-columns: minmax(0, 1.12fr) auto minmax(0, 0.92fr);
-    gap: 7px;
-    align-items: start;
+  .dg-context-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-3);
+    min-height: 38px;
+    padding: var(--space-1) var(--space-3);
+    border-radius: var(--radius);
+    border: 0;
+    border-bottom: 1px solid var(--rule);
+    background: var(--surface-sunk);
     min-width: 0;
   }
 
-  .dg-split-connector {
+  .dg-context-trail {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .dg-context-segment {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .dg-context-sep {
+    color: var(--muted-foreground);
+    opacity: 0.7;
+  }
+
+  .dg-crumb-node {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--foreground);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    min-width: 0;
+    max-width: 100%;
+    transition: border-color var(--motion-fast), background-color var(--motion-fast), color var(--motion-fast);
+  }
+
+  .dg-crumb-node:hover {
+    background: var(--surface-raised);
+    border-color: var(--rule);
+  }
+
+  .dg-crumb-node:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  .dg-crumb-node[data-selected="true"] {
+    background: var(--surface-raised);
+    border-color: var(--primary);
+    color: var(--foreground);
+  }
+
+  .dg-crumb-name {
+    font-weight: 500;
+    color: var(--foreground);
+    white-space: nowrap;
+  }
+
+  .dg-crumb-meta {
+    font-family: var(--face-mono);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dg-context-hint {
+    font-size: var(--text-xs);
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+
+  .dg-context-hint[data-active="true"] {
+    color: var(--primary);
+    font-weight: 500;
+  }
+
+  /* ── Benchmark Strip ────────────────────────────────────── */
+
+  .dg-benchmark-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius);
+    border: 0;
+    border-inline-start: 3px solid var(--info);
+    background: color-mix(in srgb, var(--info-surface) 55%, var(--surface-bg));
+    font-size: var(--text-xs);
+    color: var(--foreground);
+  }
+
+  .dg-bench-metric {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .dg-bench-hyp {
+    color: var(--muted-foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 440px;
+  }
+
+  /* ── 100% Dynamic Wave DAG Canvas ───────────────────────── */
+
+  .dg-wave-canvas {
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    overflow-x: auto;
+    padding: 2px 2px var(--space-2);
+    min-width: 0;
+  }
+
+  .dg-wave-track {
+    display: flex;
+    align-items: stretch;
+    flex: 1 0 auto;
+  }
+
+  .dg-wave-connector {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 2px;
-    align-self: center;
+    gap: var(--space-1);
+    padding: 0 var(--space-2);
+    flex-shrink: 0;
     color: var(--muted-foreground);
     user-select: none;
   }
 
-  .dg-split-arrow {
-    font-size: var(--text-sm);
-    line-height: 1;
-    opacity: 0.8;
+  .dg-wave-connector-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--primary);
   }
 
-  .dg-split-label {
+  .dg-wave-connector-label {
     font-size: var(--text-xs);
-    padding: 0 4px;
-    border-radius: var(--shape-chip);
-    border: 1px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
+    font-weight: 400;
     white-space: nowrap;
+    color: var(--muted-foreground);
   }
 
-  @media (max-width: 1180px) {
-    .dg-flow,
-    .dg-flow[data-dual-worker="true"] {
-      grid-template-columns: 1fr;
-    }
-
-    .dg-worker-split {
-      grid-template-columns: 1fr;
-    }
-
-    .dg-split-connector,
-    .dg-connector {
-      justify-self: center;
-      transform: rotate(90deg);
-      padding: 2px 0;
-    }
+  .dg-wave-connector[data-connector-kind="retry"] .dg-wave-connector-icon,
+  .dg-wave-connector[data-connector-kind="retry"] .dg-wave-connector-label {
+    color: var(--error-foreground);
+    font-weight: 500;
   }
 
-  .dg-lane {
+  .dg-wave-connector[data-planned="true"] .dg-wave-connector-icon {
+    color: var(--muted-foreground);
+    opacity: 0.78;
+  }
+
+  .dg-wave-col {
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-    min-width: 0;
+    flex: 1 0 228px;
+    min-width: 228px;
     padding: var(--space-3);
     border-radius: var(--radius);
     border: 0;
-    background: color-mix(in srgb, var(--secondary) 88%, var(--border));
+    background: color-mix(in srgb, var(--secondary) 74%, var(--surface-bg));
   }
 
-  .dg-lane-head {
+  .dg-wave-canvas[data-dense="true"] .dg-wave-col {
+    flex: 1 0 220px;
+    min-width: 220px;
+    width: 224px;
+    max-width: 260px;
+  }
+
+  .dg-wave-col[data-wave-kind="spec"] {
+    border-top: 2px solid var(--primary);
+  }
+
+  .dg-wave-col[data-wave-kind="fix"] {
+    border-top: 2px solid var(--warning);
+  }
+
+  .dg-wave-col[data-wave-kind="argus"][data-wave-tone="bad"] {
+    border-top: 2px solid var(--error);
+  }
+
+  .dg-wave-col[data-wave-kind="argus"][data-wave-tone="warn"] {
+    border-top: 2px solid var(--warning);
+  }
+
+  .dg-wave-col[data-final-pass="true"] {
+    border-top: 2px solid var(--success);
+    background: color-mix(in srgb, var(--success-surface) 22%, var(--secondary));
+  }
+
+  .dg-wave-col[data-wave-kind="planned"],
+  .dg-wave-col[data-wave-kind="fence"] {
+    background: color-mix(in srgb, var(--secondary) 52%, var(--surface-bg));
+    border-top: 1.5px dashed var(--rule-hard);
+  }
+
+  .dg-wave-head {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
     gap: var(--space-2);
     padding-bottom: var(--space-2);
     border-bottom: 1px solid var(--rule);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted-foreground);
+    min-width: 0;
   }
 
-  .dg-lane-count {
+  .dg-wave-title {
+    font-size: var(--text-xs);
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    color: var(--foreground);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dg-wave-meta {
     font-family: var(--face-mono);
+    font-size: var(--text-xs);
+    font-weight: 500;
     font-variant-numeric: tabular-nums;
-    padding: 0;
-    border-radius: 0;
-    background: transparent;
-    border: 0;
     color: var(--muted-foreground);
     white-space: nowrap;
     flex-shrink: 0;
   }
 
-  .dg-lane-nodes {
+  .dg-wave-meta[data-tone="ok"] {
+    color: var(--success-foreground);
+  }
+
+  .dg-wave-meta[data-tone="bad"] {
+    color: var(--error-foreground);
+  }
+
+  .dg-wave-meta[data-tone="warn"],
+  .dg-wave-meta[data-tone="fence"] {
+    color: var(--warning-foreground);
+  }
+
+  .dg-wave-meta[data-tone="live"] {
+    color: var(--info-foreground);
+  }
+
+  .dg-wave-nodes {
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
     min-width: 0;
-  }
-
-  .dg-connector {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 3px;
-    color: var(--muted-foreground);
-    user-select: none;
-    padding: 0 2px;
-  }
-
-  .dg-connector-arrow {
-    font-size: var(--text-base);
-    line-height: 1;
-    color: var(--primary);
-    font-weight: 500;
-  }
-
-  .dg-connector-label {
-    font-size: var(--text-xs);
-    white-space: nowrap;
-    color: var(--muted-foreground);
-  }
-
-  .dg-connector[data-planned="true"] .dg-connector-arrow {
-    color: var(--muted-foreground);
-    opacity: 0.85;
-  }
-
-  .dg-connector[data-planned="true"] .dg-connector-label {
-    padding: 0;
-    border-radius: 0;
-    border: 0;
-    background: transparent;
-  }
-
-  .dg-inline-edge {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 2px 0;
-    color: var(--muted-foreground);
-    font-size: var(--text-xs);
-  }
-
-  .dg-inline-edge-line {
-    flex: 1;
-    border-top: 1.5px dashed color-mix(in srgb, var(--muted-foreground) 42%, var(--border));
-  }
-
-  .dg-inline-edge-label {
-    white-space: nowrap;
-    letter-spacing: 0.02em;
+    max-height: 360px;
+    overflow-y: auto;
   }
 
   .dg-planned-stack-item {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: var(--space-1);
     min-width: 0;
   }
 
@@ -366,7 +432,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: var(--space-1);
     font-size: var(--text-xs);
     color: var(--muted-foreground);
     line-height: 1.1;
@@ -376,6 +442,45 @@
     font-weight: 500;
     opacity: 0.8;
   }
+
+  /* ── Responsive Narrow Viewport Stacking (Zero Overflow) ── */
+
+  @media (max-width: 960px) {
+    .dg-wave-canvas {
+      flex-direction: column;
+      overflow-x: hidden;
+    }
+
+    .dg-wave-track {
+      flex-direction: column;
+      flex: 0 0 auto;
+      width: 100%;
+      min-width: 0;
+    }
+
+    .dg-wave-col,
+    .dg-wave-canvas[data-dense="true"] .dg-wave-col {
+      flex: 0 0 auto;
+      min-width: 0;
+      max-width: none;
+      width: 100%;
+    }
+
+    .dg-wave-connector {
+      flex-direction: row;
+      padding: var(--space-1) 0;
+    }
+
+    .dg-wave-connector-icon {
+      transform: rotate(90deg);
+    }
+
+    .dg-context-bar {
+      padding: var(--space-2);
+    }
+  }
+
+  /* ── Interactive Graph Node Cards (Level 1 Border) ─────── */
 
   .dg-node {
     position: relative;
@@ -457,14 +562,14 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: var(--space-2);
     min-width: 0;
   }
 
   .dg-node-god {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: var(--space-1);
     font-size: var(--text-xs);
     font-weight: 500;
     color: var(--muted-foreground);
@@ -479,8 +584,8 @@
   }
 
   .dg-dot {
-    width: 8px;
-    height: 8px;
+    width: 6px;
+    height: 6px;
     border-radius: var(--shape-circle);
     flex-shrink: 0;
     background: var(--muted-foreground);
@@ -513,73 +618,78 @@
     border: 1.5px dashed var(--warning);
   }
 
+  /* Flat typography status badges (Zero-Pill Discipline) */
   .dg-node-badge {
     display: inline-flex;
     align-items: center;
-    padding: 1px var(--space-2);
-    border-radius: var(--shape-chip);
+    padding: 0;
+    border-radius: 0;
+    border: 0;
+    background: transparent;
     font-size: var(--text-xs);
     font-weight: 500;
     letter-spacing: 0.02em;
     flex-shrink: 0;
-    background: var(--secondary);
-    color: var(--foreground);
+    color: var(--muted-foreground);
   }
 
   .dg-node-badge[data-prominent="false"] {
-    padding: 0;
-    border-radius: 0;
-    background: transparent;
-    color: var(--muted-foreground);
     font-weight: 400;
-  }
-
-  .dg-node-badge[data-prominent="false"][data-tone="ok"] {
-    background: transparent;
-    color: var(--success-foreground);
+    color: var(--muted-foreground);
   }
 
   .dg-node-badge[data-tone="ok"] {
-    background: var(--success-surface);
     color: var(--success-foreground);
   }
 
   .dg-node-badge[data-tone="live"] {
-    background: var(--info-surface);
     color: var(--info-foreground);
   }
 
-  .dg-node-badge[data-tone="warn"] {
-    background: var(--warning-surface);
+  .dg-node-badge[data-tone="warn"],
+  .dg-node-badge[data-tone="fence"] {
     color: var(--warning-foreground);
   }
 
   .dg-node-badge[data-tone="bad"] {
-    background: var(--error-surface);
     color: var(--error-foreground);
   }
 
   .dg-node-badge[data-tone="planned"] {
-    background: transparent;
     color: var(--muted-foreground);
-    border: 0;
-    padding: 0;
   }
 
-  .dg-node-badge[data-tone="fence"] {
-    background: var(--warning-surface);
-    color: var(--warning-foreground);
-    border: 0;
+  .dg-node-title {
+    font-size: var(--text-xs);
+    font-weight: 500;
+    line-height: 1.35;
+    color: var(--foreground);
+    overflow-wrap: anywhere;
   }
 
-  .dg-materialized-chip {
-    display: inline-flex;
-    align-items: center;
-    padding: 0 var(--space-1);
-    border-radius: var(--shape-chip);
-    border: 0;
-    background: var(--success-surface);
+  .dg-node-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+    font-size: var(--text-xs);
+    font-family: var(--face-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--muted-foreground);
+  }
+
+  .dg-materialized-tag {
     color: var(--success-foreground);
+    font-weight: 500;
+  }
+
+  .dg-node-cards-count[data-tone="bad"] {
+    color: var(--error-foreground);
+    font-weight: 500;
+  }
+
+  .dg-node-cards-count[data-tone="warn"] {
+    color: var(--warning-foreground);
+    font-weight: 500;
   }
 
   .dg-node-ghost-meta {
@@ -599,80 +709,48 @@
     overflow: hidden;
   }
 
-  .dg-plan-meta {
-    margin: 0;
+  .dg-node-live-action {
     display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    border-radius: var(--radius);
-    border: 0;
-    border-inline-start: 2px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
-    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    align-items: center;
+    gap: var(--space-1);
+    margin-top: 2px;
+    padding-top: var(--space-1);
+    border-top: 1px dashed var(--border);
     font-size: var(--text-xs);
-  }
-
-  .dg-plan-meta-row {
-    display: grid;
-    grid-template-columns: 68px 1fr;
-    gap: 8px;
-    align-items: baseline;
-  }
-
-  .dg-plan-meta-row dt {
-    margin: 0;
     color: var(--muted-foreground);
-    font-weight: 500;
+    overflow: hidden;
   }
 
-  .dg-plan-meta-row dd {
-    margin: 0;
-    color: var(--foreground);
-    line-height: 1.45;
-    overflow-wrap: anywhere;
-  }
-
-  .dg-node-title {
-    font-size: var(--text-xs);
-    font-weight: 500;
-    line-height: 1.35;
-    color: var(--foreground);
-    overflow-wrap: anywhere;
-  }
-
-  .dg-node-metrics {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 10px;
-    font-size: var(--text-xs);
-    font-family: var(--face-mono);
-    font-variant-numeric: tabular-nums;
-    color: var(--muted-foreground);
+  .dg-node-live-action > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .dg-escalate-tag {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: var(--space-1);
     margin-top: 2px;
-    padding: 2px 7px;
-    border-radius: var(--radius);
+    padding-inline-start: var(--space-2);
+    border-inline-start: 2px solid var(--error);
     font-size: var(--text-xs);
     font-weight: 500;
-    background: var(--error-surface);
     color: var(--error-foreground);
-    border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
     align-self: flex-start;
   }
 
   .dg-empty-slot {
-    padding: 12px 10px;
+    width: 100%;
+    padding: var(--space-4) var(--space-3);
     border-radius: var(--radius);
     border: 1px dashed var(--border);
     font-size: var(--text-xs);
     color: var(--muted-foreground);
     text-align: center;
   }
+
+  /* ── White-Box Node Inspector ───────────────────────────── */
 
   .dg-inspector {
     display: flex;
@@ -730,6 +808,39 @@
     font-size: var(--text-xs);
     line-height: 1.55;
     color: var(--foreground);
+    overflow-wrap: anywhere;
+  }
+
+  .dg-plan-meta {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius);
+    border: 0;
+    border-inline-start: 2px dashed color-mix(in srgb, var(--muted-foreground) 45%, var(--border));
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    font-size: var(--text-xs);
+  }
+
+  .dg-plan-meta-row {
+    display: grid;
+    grid-template-columns: 68px 1fr;
+    gap: var(--space-2);
+    align-items: baseline;
+  }
+
+  .dg-plan-meta-row dt {
+    margin: 0;
+    color: var(--muted-foreground);
+    font-weight: 500;
+  }
+
+  .dg-plan-meta-row dd {
+    margin: 0;
+    color: var(--foreground);
+    line-height: 1.45;
     overflow-wrap: anywhere;
   }
 
@@ -828,6 +939,8 @@
     text-decoration: underline;
   }
 
+  /* ── Role Token & Duration Breakdown ────────────────────── */
+
   .dg-breakdown {
     display: flex;
     flex-direction: column;
@@ -856,7 +969,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: var(--space-1);
     font-size: var(--text-xs);
   }
 
@@ -874,7 +987,7 @@
 
   .dg-role-bar {
     height: 4px;
-    border-radius: var(--shape-chip);
+    border-radius: var(--radius);
     background: var(--secondary);
     overflow: hidden;
   }
@@ -882,7 +995,7 @@
   .dg-role-bar-fill {
     display: block;
     height: 100%;
-    border-radius: var(--shape-chip);
+    border-radius: var(--radius);
     background: var(--primary);
   }
 

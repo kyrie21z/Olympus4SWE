@@ -351,26 +351,39 @@ def test_l2_dynamic_execution_graph_and_analysis_zero_unclassified(
             assert verify_step.get_attribute("data-status") == "done"
 
             graph = page.locator('[data-testid="dynamic-execution-graph"]')
-            assert graph.locator('.dg-node[data-node-id="zeus"]').is_visible()
-            assert graph.locator('.dg-node[data-node-id="hermes"]').is_visible()
-            assert graph.locator('.dg-node[data-node-id="worker:wrk-api-1"]').is_visible()
-            assert graph.locator('.dg-node[data-node-id="worker:wrk-ui-2"]').is_visible()
-            assert graph.locator('.dg-node[data-node-id="argus:round-3"]').is_visible()
+            # Zeus & Hermes live in the compact top context breadcrumb (zero column waste)
+            breadcrumb = graph.locator('[data-testid="dg-context-breadcrumb"]')
+            assert breadcrumb.is_visible()
+            assert breadcrumb.locator('.dg-crumb-node[data-node-id="zeus"]').is_visible()
+            assert breadcrumb.locator('.dg-crumb-node[data-node-id="hermes"]').is_visible()
+            assert graph.locator('[data-lane="zeus"]').count() == 0
+            assert graph.locator('[data-lane="hermes"]').count() == 0
+
+            # Dynamic wave canvas owns 100% of horizontal width: concurrent workers + Argus R1..R3
+            wave_canvas = graph.locator('[data-testid="dg-wave-canvas"]')
+            assert wave_canvas.is_visible()
+            assert wave_canvas.locator('.dg-node[data-node-id="worker:wrk-api-1"]').is_visible()
+            assert wave_canvas.locator('.dg-node[data-node-id="worker:wrk-ui-2"]').is_visible()
+            assert wave_canvas.locator('.dg-node[data-node-id="argus:round-3"]').is_visible()
             assert "PASS" in graph.locator('[data-testid="dg-verdict-pill"]').inner_text()
 
-            # Click Hermes node -> inspector shows Hermes tool calls
-            graph.locator('.dg-node[data-node-id="hermes"]').click()
+            # Click Hermes breadcrumb -> inspector shows Hermes tool calls
+            breadcrumb.locator('.dg-crumb-node[data-node-id="hermes"]').click()
             inspector = page.locator('[data-testid="dynamic-node-inspector"]')
             assert inspector.get_attribute("data-selected-node-id") == "hermes"
             assert "spawn_worker" in inspector.inner_text()
 
+            # Click Zeus breadcrumb -> inspector shows Zeus dispatch details
+            breadcrumb.locator('.dg-crumb-node[data-node-id="zeus"]').click()
+            assert inspector.get_attribute("data-selected-node-id") == "zeus"
+
             # Click builder worker node -> inspector shows worker summary & tokens
-            graph.locator('.dg-node[data-node-id="worker:wrk-api-1"]').click()
+            wave_canvas.locator('.dg-node[data-node-id="worker:wrk-api-1"]').click()
             assert inspector.get_attribute("data-selected-node-id") == "worker:wrk-api-1"
             assert "8,500" in inspector.inner_text()
 
             # Click Argus Round 3 node -> inspector shows PASS verdict summary & round tokens
-            graph.locator('.dg-node[data-node-id="argus:round-3"]').click()
+            wave_canvas.locator('.dg-node[data-node-id="argus:round-3"]').click()
             assert inspector.get_attribute("data-selected-node-id") == "argus:round-3"
             inspector_text = inspector.inner_text()
             assert "4/4" in inspector_text

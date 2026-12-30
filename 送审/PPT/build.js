@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Olympus4SWE 2026-12-30 Pre-Defense Presentation Deck Builder (12 slides / 12 min)
+ * Olympus4SWE 2026-12-31 Pre-Defense Presentation Deck Builder (12 slides / 12 min)
  *
  * Design System: Warm Editorial Stone
  *   - Canvas: #FBF9F4 | Soft Card: #EFEAE0 | Subtle Mat: #F5F1E8 | Border: #DDD4C5
@@ -485,7 +485,7 @@ function addPainCard(s, x, y, w, h, title, body) {
     fill: PAL.card,
     border: PAL.border,
   });
-  s.addText("汇报团队：张琰翔 · 何承泽 · 章家齐 · 罗愉博 · 张翔 · 胡钰杰    ·    2026-12-30", {
+  s.addText("汇报团队：张琰翔 · 何承泽 · 章家齐 · 罗愉博 · 张翔 · 胡钰杰    ·    2026-12-31", {
     x: (SLIDE_W - teamCardW) / 2,
     y: 5.76,
     w: teamCardW,

@@ -10,14 +10,20 @@ import pytest
 
 from olympus.harness.diff_gate import SYMLINK_ESCAPE_REASON, detect_escaping_symlinks
 from olympus.harness.holdout_isolation import (
+    DEFAULT_STRIP_ENV_VARS,
     HoldoutIsolationError,
+    HoldoutIsolationPlan,
     build_holdout_isolation_plan,
+    describe_holdout_isolation,
     probe_bwrap_tmpfs,
+    sanitize_holdout_env,
     wrap_command_with_holdout_isolation,
 )
 
 
-def test_isolation_plan_option_a_fallback_and_fail_closed(tmp_path: Path) -> None:
+def test_isolation_plan_option_a_fallback_and_fail_closed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     verif_dir = tmp_path / "verification"
 
     # Without bwrap: 'full' risk tier fails closed by default.
@@ -29,16 +35,33 @@ def test_isolation_plan_option_a_fallback_and_fail_closed(tmp_path: Path) -> Non
             use_probe=False,
         )
 
-    # Without bwrap: 'standard' / 'light' degrade cleanly to policy_plus_integrity.
-    plan_std = build_holdout_isolation_plan(
-        verif_dir,
-        risk_tier="standard",
-        require_os_isolation_for_full=True,
-        use_probe=False,
-    )
+    # Without bwrap: 'standard' / 'light' degrade cleanly to policy_plus_integrity
+    # with explicit trust-boundary metadata and warning log.
+    with caplog.at_level("WARNING", logger="olympus.harness.holdout_isolation"):
+        plan_std = build_holdout_isolation_plan(
+            verif_dir,
+            risk_tier="standard",
+            require_os_isolation_for_full=True,
+            use_probe=False,
+        )
     assert plan_std.isolation_level == "policy_plus_integrity"
     assert plan_std.bwrap_bin is None
+    assert plan_std.is_degraded is True
     assert str(verif_dir.resolve()) in plan_std.masked_paths
+    assert "post-hoc" in plan_std.isolation_guarantee.lower()
+    assert "not provide kernel-level" in plan_std.isolation_guarantee.lower()
+    assert plan_std.residual_risk is not None
+    assert "bwrap" in plan_std.residual_risk
+    assert "risk_tier='full'" in plan_std.residual_risk
+    assert any("policy_plus_integrity" in rec.message for rec in caplog.records)
+
+    meta = plan_std.to_receipt_metadata()
+    assert meta == {
+        "isolation_level": "policy_plus_integrity",
+        "degraded": True,
+        "isolation_guarantee": plan_std.isolation_guarantee,
+        "residual_risk": plan_std.residual_risk,
+    }
 
     # Explicit opt-out allows 'full' to run degraded when user configures launch_card.
     plan_full_opt_out = build_holdout_isolation_plan(
@@ -48,6 +71,102 @@ def test_isolation_plan_option_a_fallback_and_fail_closed(tmp_path: Path) -> Non
         use_probe=False,
     )
     assert plan_full_opt_out.isolation_level == "policy_plus_integrity"
+    assert plan_full_opt_out.is_degraded is True
+    assert plan_full_opt_out.residual_risk is not None
+
+    # Active bwrap plan reports kernel-level guarantee and no degraded residual risk.
+    plan_os = build_holdout_isolation_plan(
+        verif_dir,
+        risk_tier="full",
+        require_os_isolation_for_full=True,
+        bwrap_bin_override="/usr/bin/bwrap",
+        use_probe=False,
+    )
+    assert plan_os.isolation_level == "os_bwrap"
+    assert plan_os.is_degraded is False
+    assert plan_os.residual_risk is None
+    assert "bwrap" in plan_os.isolation_guarantee
+    assert plan_os.to_receipt_metadata()["degraded"] is False
+
+    # Direct degraded dataclass construction still auto-populates contract metadata.
+    direct = HoldoutIsolationPlan(
+        isolation_level="policy_plus_integrity",
+        masked_paths=(str(verif_dir.resolve()),),
+        bwrap_bin=None,
+    )
+    expected_guarantee, expected_risk = describe_holdout_isolation("policy_plus_integrity")
+    assert direct.isolation_guarantee == expected_guarantee
+    assert direct.residual_risk == expected_risk
+
+
+def test_holdout_env_sanitization_prevents_path_leakage(tmp_path: Path) -> None:
+    olympus_home = tmp_path / "olympus_home"
+    verif_dir = olympus_home / "projects" / "shop" / "verification"
+    verif_dir.mkdir(parents=True)
+    alias_dir = tmp_path / "vault_alias"
+    alias_dir.symlink_to(verif_dir)
+    sibling_public = olympus_home / "projects" / "shop" / "verification_public"
+    sibling_public.mkdir(parents=True)
+
+    plan = build_holdout_isolation_plan(
+        alias_dir,
+        risk_tier="standard",
+        use_probe=False,
+    )
+    raw_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "OLYMPUS_HOME": str(olympus_home),
+        "olympus_home": str(olympus_home),
+        "OLYMPUS_VERIFICATION_ROOT": str(verif_dir),
+        "OLYMPUS_HOLDOUT_DIR": str(verif_dir / "holdout"),
+        "OLYMPUS_VAULT_ROOT": str(alias_dir),
+        "CUSTOM_ABS_LEAK": str(verif_dir / "holdout" / "cases" / "secret.yaml"),
+        "CUSTOM_ALIAS_LEAK": str(alias_dir / "holdout"),
+        "CUSTOM_COLON_LIST": f"/usr/local/bin:{verif_dir}:/opt/bin",
+        "CUSTOM_JSON_LEAK": f'["{verif_dir}"]',
+        "CUSTOM_FILE_URL_LEAK": f"file://{verif_dir}/secret.yaml",
+        "SAFE_SIBLING_PREFIX": str(sibling_public),
+        "COOPERATIVE_POLICY_HINT": f'["{verif_dir}"]',
+    }
+
+    cleaned = plan.sanitize_env(raw_env)
+    for stripped_key in (
+        "OLYMPUS_HOME",
+        "olympus_home",
+        "OLYMPUS_VERIFICATION_ROOT",
+        "OLYMPUS_HOLDOUT_DIR",
+        "OLYMPUS_VAULT_ROOT",
+        "CUSTOM_ABS_LEAK",
+        "CUSTOM_ALIAS_LEAK",
+        "CUSTOM_COLON_LIST",
+        "CUSTOM_JSON_LEAK",
+        "CUSTOM_FILE_URL_LEAK",
+        "COOPERATIVE_POLICY_HINT",
+    ):
+        assert stripped_key not in cleaned, f"Expected {stripped_key} to be stripped"
+    assert cleaned["PATH"] == "/usr/bin:/bin"
+    assert cleaned["HOME"] == str(tmp_path)
+    assert cleaned["SAFE_SIBLING_PREFIX"] == str(sibling_public)
+
+    # allow_env_vars can preserve an explicit cooperative hint, but never OLYMPUS_HOME.
+    cleaned_with_allow = sanitize_holdout_env(
+        raw_env,
+        masked_paths=plan.masked_paths,
+        allow_env_vars=("COOPERATIVE_POLICY_HINT", "OLYMPUS_HOME"),
+    )
+    assert "COOPERATIVE_POLICY_HINT" in cleaned_with_allow
+    assert "OLYMPUS_HOME" not in cleaned_with_allow
+
+    # bwrap wrapper also unsets every default vault env var.
+    wrapped = wrap_command_with_holdout_isolation(
+        ["python3", "-c", "print(1)"],
+        plan.masked_paths,
+        bwrap_bin="/usr/bin/bwrap",
+    )
+    for var_name in DEFAULT_STRIP_ENV_VARS:
+        idx = wrapped.index(var_name)
+        assert idx > 0 and wrapped[idx - 1] == "--unsetenv"
 
 
 @pytest.mark.skipif(probe_bwrap_tmpfs() is None, reason="bubblewrap (bwrap) unavailable on host")

@@ -82,29 +82,31 @@ function getAssetMeta(filename) {
 
 // ---------- Speaker Notes (Natural spoken Chinese, 10m presentation script separated from lean slides) ----------
 const NOTES = {
-  1: `各位老师、同学好，今天汇报我们的项目 Olympus4SWE，当前版本 v0.6.0。
-其实大模型写代码现在已经很强了，我们这次想解决的是下一个更实际的问题：怎么让一个人只守着一个对话框，就能同时放心推进好几个真实项目？
-整个系统的想法就两句话：第一，界面尽量克制，别让人在七八个终端窗口之间来回切屏当监工；第二，把底线交给物理隔离和冷启动独立验货，人只做关键拍板。
-接下来 12 分钟，我直接结合实机循环演示，沿着需求对齐、多项目并发、独立验货和跨轮演进这条线讲清楚。`,
+  1: `各位老师、同学好，今天汇报我们的项目 Olympus4SWE，当前版本 v0.6.2。
+现在大模型写代码已经很强了，但我们想解决一个更核心的问题：怎么把工程师宝贵的注意力，还给 AI 做不到的事——定需求、磨体验、做拍板。
+要让人真的敢撒手，只守 1 个对话框就能同时托管多个真实项目，靠两根支柱：第一根是架构与前端降噪，不让人在十几个终端和日志墙里来回切屏；第二根是工程级 Build Trust，把底线交给物理隔离和冷启动独立验货。
+接下来 12 分钟，我结合实机循环演示，把这套双支柱设计从头到尾讲清楚。`,
 
-  2: `先说一句大实话：一个有经验的工程师，全天候盯着单个 Coding Agent，其实也能写出很不错的软件，但代价是人得一直当保姆。
-一旦你想同时推进两三个真实项目，单任务和长托管之间的断层马上就会炸出来：
-第一，一个人提需求很容易漏边界，让模型去演 PM 或架构师，它又忍不住提前扯框架画表结构；
-第二，开几个窗口并行，后台一跑就容易锁数据库、审批点错项目，强杀还会留一堆僵尸进程；
-第三，让写代码的 Agent 自己给自己验货，天生容易放水，甚至悄悄删断言凑全绿；
-第四，日常盯进度也很煎熬，日志全铺太吵、全藏起来又怕卡死，这次踩过的坑下一轮还得从头交代。`,
+  2: `很多老师可能会问，现在大模型写代码已经这么强了，人为什么还是不敢撒手？
+按第一性原理看，人和 AI 的分工其实非常清楚：AI 很会写代码、跑回归，但它天生没有「体验」的能力。比如做游戏时，AI 写得出完美的伤害公式，却不懂什么叫打击感「爽」；做产品时，AI 写得出规范的前端代码，却不懂什么叫交互「顺手」。所以工程师最稀缺的注意力，本来该留给定需求、磨体验和做拍板。
+但现实刚好倒挂——因为四个环节的「不信任」，人还是被死死困在盯代码上：
+第一，开工前不敢信，怕模型理解跑偏白干一小时，只能全程微操；
+第二，并行时不敢信，怕多任务互踩文件、锁数据库，只能开一堆窗口来回切屏盯盘；
+第三，交付时不敢信，写代码的 Agent 自己给自己验货天生容易放水，最后还得人肉看 diff、手点页面；
+第四，过程和跨轮都不敢信，刷屏日志太吵、全藏起来又发慌，昨天踩过的坑下一轮还得从头交代。
+后面几页，我们就把这四个信任断点一个一个拆掉。`,
 
-  3: `为了让一个人真的敢放手，我们没有造一个包打天下的大一统 Agent，而是把后台拆成六个边界清楚的实体，前台只留 Zeus 一个对话框入口。
-开工前，Olympus Council 四位议事角色先把需求挑刺收口；确认后交给 Hermes 按项目分车道异步调度；
-真正动手写代码的 Hephaestus 走外部成熟 CLI，被关在独立的 git worktree、write_scope 白名单和 DiffGate 三道物理围栏里施工；
-写完之后由全新沙箱冷启动的 Argus 独立验货，通过了直接交一张干干净净的绿灯收据；底层的 Nyx 把项目摘要和真实踩坑落成本地 Markdown，下一轮开工自动带进去。`,
+  3: `为了把前面说的四个信任断点彻底兜住，我们没有造一个大一统的黑盒 Agent，而是设计了一棵清晰的正树状架构。
+整个架构有两个方向：向下是指挥扇出，从 1 到 N 再到 2N——最顶层工程师只守着 Zeus 这一个主控入口；开工前 Zeus 先和左侧的 Olympus Council 双向挑刺锁死规格；拍板之后，Zeus 向下按项目分出独立的 Hermes 车道，每个项目独享分片 SQLite，横向扩展到 N 个项目也零锁冲突；再往下每个项目硬切分成两条分支，左边 Hephaestus 在独立 worktree 里写代码，右边 Argus 在全新沙箱里冷启动独立盲审，中间一道物理红线隔开，写代码的人绝不自评，连续两轮不过自动止损交人拍板；最底层 Nyx 只在 Argus 真实踩坑后记下本地 Markdown 教训，通过左侧绿色虚线自动回流注入下一轮 Council。
+向上看右边的漏斗，是信息量逐层衰减：底层 100% 的工具调用、diff 和实机截图默认沉底按需下钻，L1 压缩成 15% 的项目摘要，传到人眼前的 L0 只剩 5% 的拍板信号。
+右下方这两根支柱缺一不可：只有架构降噪没有独立验货，人还是不敢撒手；只有工程护栏不做前端降噪，人还是会被噪音淹没。`,
 
-  4: `先看需求怎么聊透。右边的循环演示是 v0.6.0 的真实画面。
+  4: `先看需求怎么聊透。右边的循环演示是 v0.6.2 的真实画面。
 我们在实测里踩过一个很有意思的坑：只要给模型贴上“架构师”标签，需求还没聊清楚，它就开始选数据库、画接口了。
 所以我们干脆拿掉岗位头衔，只保留四种讨论视角——Captain 盯目标收口，Researcher 补用户场景，Logician 查边界和并发冲突，Critic 专门打隐含假设。
 你看右边左侧冒泡剧场里，四枚铜版圆章轮流发言交叉挑刺，还会自动把上一轮 Nyx 记下的窄屏排版教训带进来；人只要一改需求，过期争议自动划掉，右半边主对话框始终保持干干净净。`,
 
-  5: `需求拍板以后进入并发执行。这一页上面是 v0.6.0 的 L2 动态拓扑实机循环演示，从左到右四列分别是 Zeus 派单、Hermes 总管编排、Hephaestus 多工兵施工，以及最右侧的 Argus 独立验货护栏。
+  5: `需求拍板以后进入并发执行。这一页上面是 v0.6.2 的 L2 动态拓扑实机循环演示，从左到右四列分别是 Zeus 派单、Hermes 总管编排、Hephaestus 多工兵施工，以及最右侧的 Argus 独立验货护栏。
 这套调度守住三条底线：第一，前台始终只有 1 个入口，Zeus 派完单立刻返回，聊天框绝不卡死；第二，每个项目都有独立的 Hermes 车道、SQLite 分库写锁和独立 git worktree 围栏；第三，实测双项目真正并行重叠了 484 秒，锁冲突和串台都是 0，哪怕中途强杀重启，系统冷对账也能把孤儿进程清零、切回项目草稿不丢。`,
 
   6: `代码写完怎么让人放心？我们的原则就一条红线：干活的人绝不能自己给自己打满分。
@@ -114,7 +116,7 @@ const NOTES = {
 
   7: `后台跑得再稳，界面把人看晕了照样不敢放手。我们在界面上踩出一个很实在的体会：要把“放心”和“活着”拆开看。
 以前日志全吐、满屏彩色胶囊，人根本扫不过来；可全收起来，后台安静两分钟心里又发慌。
-所以左图是我们 v0.6.0 的 L0 极简主台：无边界顶栏、左侧三项目运行脉冲，交付完成直接给一张干净的零胶囊绿灯收据，平时扫一眼就知道它活着而且过了独立验货。
+所以左图是我们 v0.6.2 的 L0 极简主台：无边界顶栏、左侧三项目运行脉冲，交付完成直接给一张干净的零胶囊绿灯收据，平时扫一眼就知道它活着而且过了独立验货。
 真想细查的时候，像右边这样一键展开完整验货证据包看逐条清单和真机截图，或者点微条跳进 L2 拓扑，绝不在主界面抢戏。`,
 
   8: `单次交付闭环跑顺了，下一步是让系统越用越顺手——也就是 Nyx 跨轮演进上下文系统。
@@ -137,8 +139,9 @@ const NOTES = {
 我们的做法是把通用 Computer-Use 狠心裁剪成最稳的一套黑盒验货：不读 DOM、不调业务接口，只看带 100 像素坐标标尺的截屏（右图），像真人一样定位坐标下发纯鼠标点击并画上红点准星自动录屏取证（左图）。
 它跑通了 8 支完整端到端实录，把人工手点页面的注意力彻底省了下来——也正靠这套自动护栏加黑盒验收，我们主线最近 3 天一口气稳稳合入了 119 个 PR，既跑得快又心里有底。`,
 
-  12: `最后用一页收尾。Olympus4SWE v0.6.0 做的事情其实很朴素：把原本靠人肉盯的底线交给物理围栏、冷启动独立验货和本地上下文演进，让一个人只守着一个对话框，就能同时放心交付多个真实项目。
-四条主线能力——四席对齐、单框并行、独立验货、跨轮演进——已经全部打通；团队按三条互不干扰的开发线并行协作，全套代码、工程笔记和验收实录都已归档仓库。
+  12: `最后用一页首尾呼应。Olympus4SWE v0.6.2 想做的事情其实很聚焦：把工程师宝贵的注意力，还给 AI 做不到的事——定需求、磨体验、做拍板。
+支撑这件事的两根支柱已经全部落地：左侧是架构与前端降噪，Zeus 唯一入口、Hermes 分车道并发、L0 极简专注，把海量过程细节稳稳压在底层；右侧是工程级 Build Trust，从 Council 先对齐、worktree 物理围栏、Argus 冷启动独立验货，到 Nyx 跨轮避坑，让每个关键节点都有实证兜底。
+下一步也很明确：我们会把前面分享过、在研发期已经验证大幅提效的 VisionQA 正式接入 Argus 生产验货链路，补齐纯视觉黑盒验货平面。
 汇报到此结束，欢迎各位老师批评指正、随时提问！`,
 };
 
@@ -148,7 +151,7 @@ pres.layout = "LAYOUT_WIDE"; // 13.333 x 7.5 in
 pres.author = "Olympus4SWE Team";
 pres.company = "Olympus4SWE";
 pres.title = "Olympus4SWE 课程预答辩（12 分钟）";
-pres.subject = "只守 1 个对话框，同时放心托管多个真实项目";
+pres.subject = "把注意力还给 AI 做不到的事：架构与前端降噪 × 工程级 Build Trust";
 pres.theme = { headFontFace: FONT_ZH, bodyFontFace: FONT_ZH };
 
 const SH = pres.shapes;
@@ -240,7 +243,7 @@ function addFooter(s, num) {
     w: 0.22,
     h: 0.22,
   });
-  s.addText("Olympus4SWE · v0.6.0 课程预答辩", {
+  s.addText("Olympus4SWE · v0.6.2 课程预答辩", {
     x: MX + 0.3,
     y: 7.02,
     w: 6.0,
@@ -363,7 +366,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 
   addHLine(s, MX, 0.56, CW, PAL.amber, 0.028);
 
-  s.addText("课程预答辩   ·   12 分钟   ·   v0.6.0", {
+  s.addText("课程预答辩   ·   12 分钟   ·   v0.6.2", {
     x: MX,
     y: 1.48,
     w: CW,
@@ -386,13 +389,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     data: mark.dataUri,
     altText: "OlympusMark",
     x: startX,
-    y: 2.26,
+    y: 2.24,
     w: logoSize,
     h: logoSize,
   });
   s.addText("Olympus4SWE", {
     x: startX + logoSize + 0.26,
-    y: 2.22,
+    y: 2.2,
     w: wordW,
     h: 1.12,
     fontFace: FONT_EN,
@@ -403,13 +406,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     margin: 0,
   });
 
-  s.addText("只守 1 个对话框，同时放心托管多个真实项目", {
+  s.addText("把注意力还给 AI 做不到的事", {
     x: MX,
-    y: 3.68,
+    y: 3.64,
     w: CW,
-    h: 0.62,
+    h: 0.66,
     fontFace: FONT_ZH,
-    fontSize: 24,
+    fontSize: 28,
     bold: true,
     color: PAL.text,
     align: "center",
@@ -418,21 +421,30 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     lang: "zh-CN",
   });
 
-  addHLine(s, (SLIDE_W - 1.8) / 2, 4.5, 1.8, PAL.amber, 0.032);
+  addHLine(s, (SLIDE_W - 1.8) / 2, 4.48, 1.8, PAL.amber, 0.032);
 
-  s.addText("四视角对齐   ·   多项目并发   ·   冷启动独立验货   ·   跨轮演进上下文", {
-    x: MX,
-    y: 4.82,
-    w: CW,
-    h: 0.42,
-    fontFace: FONT_ZH,
-    fontSize: 16,
-    color: PAL.muted,
-    align: "center",
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
+  s.addText(
+    [
+      {
+        text: "架构与前端降噪 × 工程级 Build Trust",
+        options: { fontFace: FONT_ZH, fontSize: 16.5, bold: true, color: PAL.amberDeep },
+      },
+      {
+        text: "  ·  只守 1 个对话框托管多个真实项目",
+        options: { fontFace: FONT_ZH, fontSize: 16, color: PAL.muted },
+      },
+    ],
+    {
+      x: MX,
+      y: 4.78,
+      w: CW,
+      h: 0.44,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    }
+  );
 
   addHLine(s, MX + 1.8, 5.76, CW - 3.6, PAL.hairline, 0.012);
   s.addText("汇报团队：张琰翔 · 何承泽 · 章家齐 · 罗愉博 · 张翔 · 胡钰杰      2026-12-31", {
@@ -451,16 +463,16 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 }
 
 // ============================================================================
-// P2 · 挑战 — Asymmetric Visual Contrast (Left Premise Block + Right Hairline F-List)
+// P2 · 痛点与分工 — First-Principles Division + 4 Trust Breakpoints (P4-P8 Preview)
 // ============================================================================
 {
   const s = newSlide(2);
-  addHeader(s, 2, "01 · PROBLEM STATEMENT", "单 Agent 写代码已很强，多项目长托管仍有断层");
+  addHeader(s, 2, "01 · PROBLEM STATEMENT", "模型已经够强，人为什么还是不敢撒手？");
 
-  // Left 37%: Calm tinted premise anchor (single focal anchor on left)
-  const leftW = 4.35;
-  const rightX = MX + leftW + 0.56;
-  const rightW = CW - leftW - 0.56; // 7.06
+  // Left 38%: Calm high-contrast cognitive anchor (zero nested boxes)
+  const leftW = 4.55;
+  const rightX = MX + leftW + 0.5;
+  const rightW = CW - leftW - 0.5; // 6.923
 
   s.addShape(SH.RECTANGLE, {
     x: MX,
@@ -472,94 +484,115 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   });
   addVLine(s, MX, 1.56, 5.06, PAL.amber, 0.06);
 
-  s.addText("单任务现状", {
-    x: MX + 0.42,
-    y: 1.94,
-    w: leftW - 0.72,
-    h: 0.34,
+  s.addText("第一性分工", {
+    x: MX + 0.38,
+    y: 1.82,
+    w: leftW - 0.68,
+    h: 0.32,
     fontFace: FONT_ZH,
-    fontSize: 14,
-    bold: true,
-    color: PAL.muted,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
-  s.addText("人肉盯 1 个 Agent", {
-    x: MX + 0.42,
-    y: 2.34,
-    w: leftW - 0.72,
-    h: 0.52,
-    fontFace: FONT_ZH,
-    fontSize: 22,
-    bold: true,
-    color: PAL.text,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
-  s.addText("已能写出好产品，但人要全天候当保姆", {
-    x: MX + 0.42,
-    y: 2.88,
-    w: leftW - 0.72,
-    h: 0.42,
-    fontFace: FONT_ZH,
-    fontSize: 14.5,
-    color: PAL.muted,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
-
-  // Dramatic typographic fracture separator
-  addHLine(s, MX + 0.42, 3.66, leftW - 0.84, PAL.amber, 0.025);
-
-  s.addText("真正缺的", {
-    x: MX + 0.42,
-    y: 3.96,
-    w: leftW - 0.72,
-    h: 0.34,
-    fontFace: FONT_ZH,
-    fontSize: 14,
+    fontSize: 13.5,
     bold: true,
     color: PAL.amber,
     valign: "middle",
     margin: 0,
     lang: "zh-CN",
   });
-  s.addText("1 个对话框\n同时管 N 个项目", {
-    x: MX + 0.42,
-    y: 4.38,
-    w: leftW - 0.72,
-    h: 1.18,
+  s.addText("AI 很会写代码，\n但没有「体验」的能力", {
+    x: MX + 0.38,
+    y: 2.2,
+    w: leftW - 0.68,
+    h: 1.02,
     fontFace: FONT_ZH,
-    fontSize: 28,
+    fontSize: 22.5,
     bold: true,
-    color: PAL.amberDeep,
-    lineSpacingMultiple: 1.24,
+    color: PAL.text,
+    lineSpacingMultiple: 1.28,
     valign: "top",
     margin: 0,
     lang: "zh-CN",
   });
-  s.addText("底线交给隔离与独立验货，人只做拍板", {
-    x: MX + 0.42,
-    y: 5.72,
-    w: leftW - 0.72,
-    h: 0.42,
+
+  addHLine(s, MX + 0.38, 3.38, leftW - 0.76, PAL.hairline, 0.014);
+
+  // Two clean division rows
+  s.addText("人该做的", {
+    x: MX + 0.38,
+    y: 3.58,
+    w: leftW - 0.68,
+    h: 0.28,
     fontFace: FONT_ZH,
-    fontSize: 14.5,
+    fontSize: 13,
+    bold: true,
+    color: PAL.amber,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("定需求 · 磨体验 · 做拍板", {
+    x: MX + 0.38,
+    y: 3.86,
+    w: leftW - 0.68,
+    h: 0.38,
+    fontFace: FONT_ZH,
+    fontSize: 17.5,
+    bold: true,
     color: PAL.text,
     valign: "middle",
     margin: 0,
     lang: "zh-CN",
   });
 
-  // Right 59%: Open canvas F-pattern typographic rows (ZERO boxes, ZERO pills!)
+  s.addText("AI 已胜任", {
+    x: MX + 0.38,
+    y: 4.34,
+    w: leftW - 0.68,
+    h: 0.28,
+    fontFace: FONT_ZH,
+    fontSize: 13,
+    bold: true,
+    color: PAL.muted,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("写代码 · 并行跑 · 验回归", {
+    x: MX + 0.38,
+    y: 4.62,
+    w: leftW - 0.68,
+    h: 0.38,
+    fontFace: FONT_ZH,
+    fontSize: 17.5,
+    bold: true,
+    color: PAL.muted,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // Amber fracture line + inverted reality punchline
+  addHLine(s, MX + 0.38, 5.18, leftW - 0.76, PAL.amber, 0.024);
+
+  s.addText("现实却倒挂：因为「不信任」，\n注意力仍被困在盯代码", {
+    x: MX + 0.38,
+    y: 5.38,
+    w: leftW - 0.68,
+    h: 0.96,
+    fontFace: FONT_ZH,
+    fontSize: 16.5,
+    bold: true,
+    color: PAL.amberDeep,
+    lineSpacingMultiple: 1.32,
+    valign: "top",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // Right 58%: Open canvas F-pattern hairline list (ZERO boxes, 1:1 preview of P4-P8)
   const rows = [
-    { num: "01", title: "需求漏边界 · 聊跑偏", sub: "扮演岗位总提前扯架构" },
-    { num: "02", title: "多窗切屏 · 锁库串台", sub: "并行抢写、审批点错、强杀留僵尸" },
-    { num: "03", title: "自写自审 · 假绿灯", sub: "编码者自己验货易放水或弱化断言" },
-    { num: "04", title: "刷屏失控 · 踩坑白踩", sub: "全铺太吵全藏发慌，教训留不到下轮" },
+    { num: "01", title: "开工前不敢信", sub: "怕理解跑偏白干一小时，被迫全程微操" },
+    { num: "02", title: "并行时不敢信", sub: "怕多任务互踩文件与环境，被迫多窗切屏盯盘" },
+    { num: "03", title: "交付时不敢信", sub: "编码者自写自审易放水，仍得人工看 diff 点页面" },
+    { num: "04", title: "过程与跨轮不敢信", sub: "刷屏太吵全藏发慌，昨天踩的坑下轮还得重交代" },
   ];
 
   const rowH = 1.26;
@@ -610,57 +643,711 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 }
 
 // ============================================================================
-// P3 · 六实体架构 — Full-Width Hero Diagram + 3 Bare Open Bottom Columns
+// P3 · 全局架构树 — Native Vector Top-Down Hierarchy + Right Attenuation Funnel
 // ============================================================================
 {
   const s = newSlide(3);
-  addHeader(s, 3, "02 · ARCHITECTURE OVERVIEW", "整体设计：前台只留 1 个入口，后台六实体各守边界");
+  addHeader(s, 3, "02 · ARCHITECTURE TREE", "全局架构树：Zeus 居顶统领，信息自底向上逐层衰减");
 
-  // Dominant full-width architecture visual (zero heavy outer card)
-  addCleanMedia(s, "architecture-v06-overview.png", MX, 1.42, CW, 4.44, {
-    pad: 0.04,
-    borderPt: 0.75,
+  // Helper for orthogonal vector connectors
+  const addLineSeg = (x1, y1, x2, y2, opts = {}) => {
+    const x = Math.min(x1, x2);
+    const y = Math.min(y1, y2);
+    const w = Math.abs(x2 - x1);
+    const h = Math.abs(y2 - y1);
+    const line = {
+      color: opts.color || PAL.amber,
+      pt: opts.pt ?? 1.4,
+    };
+    if (opts.dash) line.dashType = opts.dash;
+    if (opts.beginArrow) line.beginArrowType = opts.beginArrow;
+    if (opts.endArrow) line.endArrowType = opts.endArrow;
+    s.addShape(SH.LINE, {
+      x,
+      y,
+      w,
+      h,
+      flipH: x2 < x1,
+      flipV: y2 < y1,
+      line,
+    });
+  };
+
+  // Layout geometry:
+  //   Left Main Tree (~77% CW): x = 0.68 .. 9.88 (w = 9.20)
+  //     - Far-left level labels: x = 0.68 .. 1.92 (w = 1.24)
+  //     - Dedicated Nyx green dashed return channel: x = 2.08 (100% clear of all text)
+  //     - Tree nodes canvas: x = 2.26 .. 9.88 (w = 7.62)
+  //   Vertical divider: x = 10.00
+  //   Right Attenuation Axis (~21% CW): x = 10.12 .. 12.65 (w = 2.53)
+  const labelX = MX;
+  const labelW = 1.24;
+  const nyxLaneX = 2.08;
+  const treeX = 2.26;
+  const treeEnd = 9.88;
+  const treeW = treeEnd - treeX; // 7.62
+
+  // Subtle horizontal dashed level guides across left tree region (aligned with bus lines)
+  [2.95, 4.14, 6.06].forEach((gy) => {
+    addLineSeg(labelX, gy, labelX + labelW, gy, { color: PAL.hairline, pt: 0.75, dash: "dash" });
+    addLineSeg(treeX, gy, treeEnd, gy, { color: PAL.hairline, pt: 0.75, dash: "dash" });
   });
 
-  // Bare open 3-column summary separated ONLY by 1px vertical hairlines
-  const cols = [
-    { en: "Zeus + Council", zh: "单入口 · 四席挑刺收口", col: PAL.amber },
-    { en: "Hermes + Hephaestus", zh: "分车道 · worktree 围栏", col: PAL.amber },
-    { en: "Argus + Nyx", zh: "冷启动验货 · 本地 Markdown", col: PAL.green },
+  // Far-left minimal level labels
+  const levelLabels = [
+    { y: 1.96, h: 0.72, title: "L0 · 主控顶层", sub: "只守 1 个框", col: PAL.amberDeep },
+    { y: 3.22, h: 0.7, title: "L1 · 项目分枝", sub: "独立车道并发", col: PAL.text },
+    { y: 4.56, h: 0.76, title: "L2 · 隔离执行", sub: "干活 ⊥ 验货", col: PAL.text },
+    { y: 6.22, h: 0.52, title: "跨轮演进底座", sub: "", col: PAL.green },
   ];
-  const colW = CW / 3;
-  const baseY = 6.02;
-  cols.forEach((c, i) => {
-    const cx = MX + i * colW;
-    if (i > 0) {
-      addVLine(s, cx, baseY + 0.08, 0.64, PAL.hairline, 0.014);
-    }
-    const padL = i === 0 ? 0.04 : 0.28;
-    s.addText(c.en, {
-      x: cx + padL,
-      y: baseY + 0.02,
-      w: colW - padL - 0.16,
-      h: 0.3,
-      fontFace: FONT_EN,
-      fontSize: 14,
-      bold: true,
-      color: c.col,
-      valign: "middle",
-      margin: 0,
-    });
-    s.addText(c.zh, {
-      x: cx + padL,
-      y: baseY + 0.36,
-      w: colW - padL - 0.16,
-      h: 0.36,
+  levelLabels.forEach((lv) => {
+    s.addText(lv.title, {
+      x: labelX,
+      y: lv.y,
+      w: labelW,
+      h: lv.sub ? 0.34 : lv.h,
       fontFace: FONT_ZH,
-      fontSize: 16,
+      fontSize: 10.5,
       bold: true,
-      color: PAL.text,
+      color: lv.col,
       valign: "middle",
       margin: 0,
       lang: "zh-CN",
     });
+    if (lv.sub) {
+      s.addText(lv.sub, {
+        x: labelX,
+        y: lv.y + 0.34,
+        w: labelW,
+        h: 0.3,
+        fontFace: FONT_ZH,
+        fontSize: 9,
+        color: PAL.muted,
+        valign: "middle",
+        margin: 0,
+        lang: "zh-CN",
+      });
+    }
+  });
+
+  // ---- L0: Engineer Capsule -> Zeus Master Node <-> Olympus Council ----
+  const councilX = treeX;
+  const councilW = 2.34;
+  const l0Y = 1.94;
+  const l0H = 0.78;
+
+  const zeusX = 5.14;
+  const zeusW = 3.38;
+  const zeusCx = zeusX + zeusW / 2; // 6.83
+
+  // Engineer top capsule centered over Zeus
+  const engW = 1.72;
+  const engX = zeusCx - engW / 2;
+  s.addShape(SH.ROUNDED_RECTANGLE, {
+    x: engX,
+    y: 1.38,
+    w: engW,
+    h: 0.32,
+    rectRadius: 0.16,
+    fill: { color: PAL.surface },
+    line: { color: PAL.amber, pt: 0.9 },
+  });
+  s.addText("工程师（拍板）", {
+    x: engX,
+    y: 1.38,
+    w: engW,
+    h: 0.32,
+    fontFace: FONT_ZH,
+    fontSize: 10,
+    bold: true,
+    color: PAL.text,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  // Arrow: Engineer -> Zeus
+  addLineSeg(zeusCx, 1.71, zeusCx, l0Y - 0.02, {
+    color: PAL.amber,
+    pt: 1.5,
+    endArrow: "triangle",
+  });
+
+  // Olympus Council (left wing of L0)
+  s.addShape(SH.ROUNDED_RECTANGLE, {
+    x: councilX,
+    y: l0Y,
+    w: councilW,
+    h: l0H,
+    rectRadius: 0.06,
+    fill: { color: "FFFFFF" },
+    line: { color: PAL.amber, pt: 1.15 },
+  });
+  s.addText("Olympus Council", {
+    x: councilX + 0.08,
+    y: l0Y + 0.08,
+    w: councilW - 0.16,
+    h: 0.32,
+    fontFace: FONT_EN,
+    fontSize: 11.5,
+    bold: true,
+    color: PAL.amberDeep,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+  });
+  s.addText("开工闸门 · 四视角挑刺锁规格", {
+    x: councilX + 0.06,
+    y: l0Y + 0.41,
+    w: councilW - 0.12,
+    h: 0.28,
+    fontFace: FONT_ZH,
+    fontSize: 9,
+    color: PAL.muted,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // Bidirectional amber arrow: Olympus Council <-> Zeus
+  const l0MidY = l0Y + l0H / 2;
+  addLineSeg(councilX + councilW + 0.05, l0MidY, zeusX - 0.05, l0MidY, {
+    color: PAL.amber,
+    pt: 1.7,
+    beginArrow: "triangle",
+    endArrow: "triangle",
+  });
+
+  // Zeus Master Node (amber-bordered focal node at apex)
+  s.addShape(SH.ROUNDED_RECTANGLE, {
+    x: zeusX,
+    y: l0Y,
+    w: zeusW,
+    h: l0H,
+    rectRadius: 0.07,
+    fill: { color: "FFF9EF" },
+    line: { color: PAL.amber, pt: 1.85 },
+  });
+  s.addText("Zeus · 全局主控入口", {
+    x: zeusX + 0.1,
+    y: l0Y + 0.08,
+    w: zeusW - 0.2,
+    h: 0.34,
+    fontFace: FONT_ZH,
+    fontSize: 13,
+    bold: true,
+    color: PAL.text,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("单对话统管 N 项目 · L0 极简脉搏与裁决", {
+    x: zeusX + 0.08,
+    y: l0Y + 0.43,
+    w: zeusW - 0.16,
+    h: 0.26,
+    fontFace: FONT_ZH,
+    fontSize: 9.5,
+    bold: true,
+    color: PAL.amberDeep,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // ---- L1: Orthogonal Tree Branches from Zeus -> Hermes A / Hermes B / Project N ----
+  const projA = { x: treeX, w: 3.16, cx: treeX + 1.58 }; // 2.26 .. 5.42, cx = 3.84
+  const projB = { x: 5.62, w: 3.16, cx: 5.62 + 1.58 }; // 5.62 .. 8.78, cx = 7.20
+  const projN = { x: 8.94, w: 0.94, cx: 8.94 + 0.47 }; // 8.94 .. 9.88, cx = 9.41
+
+  const l1Y = 3.18;
+  const l1H = 0.76;
+  const bus1Y = 2.95;
+
+  // Trunk from Zeus -> horizontal bus -> 3 drops
+  addLineSeg(zeusCx, l0Y + l0H, zeusCx, bus1Y, { color: PAL.amber, pt: 1.5 });
+  addLineSeg(projA.cx, bus1Y, projB.cx, bus1Y, { color: PAL.amber, pt: 1.5 });
+  addLineSeg(projB.cx, bus1Y, projN.cx, bus1Y, { color: PAL.faint, pt: 1.25, dash: "dash" });
+  addLineSeg(projA.cx, bus1Y, projA.cx, l1Y - 0.02, {
+    color: PAL.amber,
+    pt: 1.5,
+    endArrow: "triangle",
+  });
+  addLineSeg(projB.cx, bus1Y, projB.cx, l1Y - 0.02, {
+    color: PAL.amber,
+    pt: 1.5,
+    endArrow: "triangle",
+  });
+  addLineSeg(projN.cx, bus1Y, projN.cx, l1Y - 0.02, {
+    color: PAL.faint,
+    pt: 1.25,
+    dash: "dash",
+    endArrow: "triangle",
+  });
+
+  // Render Hermes Project A & Project B + L2 Hephaestus | Red Wall | Argus pairs
+  const l2Y = 4.38;
+  const l2H = 1.12;
+  const bus2Y = 4.14;
+  const childW = 1.48;
+  const wallGap = 0.2; // 1.48 + 0.20 + 1.48 = 3.16
+
+  [
+    { p: projA, title: "Hermes · 项目 A (BlackNote)" },
+    { p: projB, title: "Hermes · 项目 B (Atlas API)" },
+  ].forEach(({ p, title }) => {
+    const hBoxX = p.x + 0.1;
+    const hBoxW = p.w - 0.2;
+
+    // L1 Hermes Box
+    s.addShape(SH.ROUNDED_RECTANGLE, {
+      x: hBoxX,
+      y: l1Y,
+      w: hBoxW,
+      h: l1H,
+      rectRadius: 0.06,
+      fill: { color: "FFFFFF" },
+      line: { color: PAL.muted, pt: 1.0 },
+    });
+    s.addText(title, {
+      x: hBoxX + 0.06,
+      y: l1Y + 0.08,
+      w: hBoxW - 0.12,
+      h: 0.32,
+      fontFace: FONT_ZH,
+      fontSize: 11,
+      bold: true,
+      color: PAL.text,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
+    s.addText("独立异步车道 · 分片 SQLite 零锁冲突", {
+      x: hBoxX + 0.06,
+      y: l1Y + 0.42,
+      w: hBoxW - 0.12,
+      h: 0.26,
+      fontFace: FONT_ZH,
+      fontSize: 8.8,
+      color: PAL.muted,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
+
+    // L1 -> L2 orthogonal fork
+    const hephX = p.x;
+    const hephCx = hephX + childW / 2;
+    const argusX = p.x + childW + wallGap;
+    const argusCx = argusX + childW / 2;
+    const wallX = p.x + childW + wallGap / 2;
+
+    addLineSeg(p.cx, l1Y + l1H, p.cx, bus2Y, { color: PAL.muted, pt: 1.3 });
+    addLineSeg(hephCx, bus2Y, p.cx, bus2Y, { color: PAL.muted, pt: 1.3 });
+    addLineSeg(p.cx, bus2Y, argusCx, bus2Y, { color: PAL.green, pt: 1.3 });
+    addLineSeg(hephCx, bus2Y, hephCx, l2Y - 0.02, {
+      color: PAL.muted,
+      pt: 1.3,
+      endArrow: "triangle",
+    });
+    addLineSeg(argusCx, bus2Y, argusCx, l2Y - 0.02, {
+      color: PAL.green,
+      pt: 1.3,
+      endArrow: "triangle",
+    });
+
+    // L2 Left Child: Hephaestus (Coding inside worktree fence)
+    s.addShape(SH.ROUNDED_RECTANGLE, {
+      x: hephX,
+      y: l2Y,
+      w: childW,
+      h: l2H,
+      rectRadius: 0.06,
+      fill: { color: "FFFFFF" },
+      line: { color: PAL.hairline, pt: 1.1 },
+    });
+    s.addText("Hephaestus", {
+      x: hephX + 0.04,
+      y: l2Y + 0.1,
+      w: childW - 0.08,
+      h: 0.3,
+      fontFace: FONT_EN,
+      fontSize: 11,
+      bold: true,
+      color: PAL.text,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+    });
+    s.addText("worktree 围栏干活", {
+      x: hephX + 0.04,
+      y: l2Y + 0.42,
+      w: childW - 0.08,
+      h: 0.28,
+      fontFace: FONT_ZH,
+      fontSize: 9,
+      bold: true,
+      color: PAL.amberDeep,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
+    s.addText("pi · opencode · DiffGate", {
+      x: hephX + 0.04,
+      y: l2Y + 0.74,
+      w: childW - 0.08,
+      h: 0.26,
+      fontFace: FONT_EN,
+      fontSize: 8.2,
+      color: PAL.muted,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+    });
+
+    // Vertical Red Dashed Physical Firewall between Hephaestus and Argus
+    addLineSeg(wallX, l2Y - 0.06, wallX, l2Y + l2H + 0.06, {
+      color: PAL.red,
+      pt: 2.1,
+      dash: "dash",
+    });
+
+    // L2 Right Child: Argus Independent Verification (NO VisionQA!)
+    s.addShape(SH.ROUNDED_RECTANGLE, {
+      x: argusX,
+      y: l2Y,
+      w: childW,
+      h: l2H,
+      rectRadius: 0.06,
+      fill: { color: PAL.greenSoft },
+      line: { color: PAL.green, pt: 1.25 },
+    });
+    s.addText("Argus 验货", {
+      x: argusX + 0.04,
+      y: l2Y + 0.1,
+      w: childW - 0.08,
+      h: 0.3,
+      fontFace: FONT_ZH,
+      fontSize: 11,
+      bold: true,
+      color: PAL.green,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
+    s.addText("冷启动独立盲审", {
+      x: argusX + 0.04,
+      y: l2Y + 0.42,
+      w: childW - 0.08,
+      h: 0.28,
+      fontFace: FONT_ZH,
+      fontSize: 9,
+      bold: true,
+      color: PAL.text,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
+    s.addText("Test-Diff · 浏览器证据包", {
+      x: argusX + 0.03,
+      y: l2Y + 0.74,
+      w: childW - 0.06,
+      h: 0.26,
+      fontFace: FONT_ZH,
+      fontSize: 8.2,
+      color: PAL.green,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
+  });
+
+  // L1 Right Dashed Extension Block: ··· 项目 N
+  s.addShape(SH.ROUNDED_RECTANGLE, {
+    x: projN.x,
+    y: l1Y,
+    w: projN.w,
+    h: l1H,
+    rectRadius: 0.06,
+    fill: { color: PAL.bg },
+    line: { color: PAL.faint, pt: 1.1, dashType: "dash" },
+  });
+  s.addText("··· 项目 N", {
+    x: projN.x + 0.03,
+    y: l1Y + 0.1,
+    w: projN.w - 0.06,
+    h: 0.3,
+    fontFace: FONT_ZH,
+    fontSize: 10,
+    bold: true,
+    color: PAL.muted,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("按需横向扩展", {
+    x: projN.x + 0.03,
+    y: l1Y + 0.43,
+    w: projN.w - 0.06,
+    h: 0.24,
+    fontFace: FONT_ZH,
+    fontSize: 8.2,
+    color: PAL.faint,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // L2 Centered Red Firewall Conclusion Line
+  s.addText("红线物理分权（os_bwrap 沙盒隔离）：写代码的人绝不自评，2 轮不过自动止损交人拍板", {
+    x: treeX,
+    y: 5.64,
+    w: treeW,
+    h: 0.34,
+    fontFace: FONT_ZH,
+    fontSize: 10.5,
+    bold: true,
+    color: PAL.red,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // ---- Bottom Full-Width Bar: Nyx Cross-Round Evolution Base ----
+  const nyxY = 6.18;
+  const nyxH = 0.6;
+  const nyxMidY = nyxY + nyxH / 2;
+  s.addShape(SH.ROUNDED_RECTANGLE, {
+    x: treeX,
+    y: nyxY,
+    w: treeW,
+    h: nyxH,
+    rectRadius: 0.06,
+    fill: { color: PAL.greenSoft },
+    line: { color: PAL.green, pt: 1.25 },
+  });
+  s.addText(
+    [
+      {
+        text: "Nyx 跨轮演进底座   ",
+        options: { fontFace: FONT_ZH, fontSize: 11.5, bold: true, color: PAL.green },
+      },
+      {
+        text: "纯本地 Markdown · 仅在 Argus 真实踩坑后记教训 · 下轮自动注入 Council",
+        options: { fontFace: FONT_ZH, fontSize: 9.8, color: PAL.text },
+      },
+    ],
+    {
+      x: treeX + 0.14,
+      y: nyxY,
+      w: treeW - 0.28,
+      h: nyxH,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    }
+  );
+
+  // Left Green Dashed Polyline Return Arrow: Nyx left edge -> up dedicated lane -> Olympus Council left edge
+  addLineSeg(treeX, nyxMidY, nyxLaneX, nyxMidY, { color: PAL.green, pt: 1.6, dash: "dash" });
+  addLineSeg(nyxLaneX, nyxMidY, nyxLaneX, l0MidY, { color: PAL.green, pt: 1.6, dash: "dash" });
+  addLineSeg(nyxLaneX, l0MidY, councilX - 0.03, l0MidY, {
+    color: PAL.green,
+    pt: 1.6,
+    dash: "dash",
+    endArrow: "triangle",
+  });
+
+  // ---- Rightmost Vertical Axis (~21% CW): Information Attenuation Funnel ----
+  const axisDivX = 10.0;
+  const axisX = 10.12;
+  const axisW = MX + CW - axisX; // 2.533
+  addVLine(s, axisDivX, 1.4, 5.4, PAL.hairline, 0.014);
+
+  s.addText("信息量逐层衰减", {
+    x: axisX,
+    y: 1.38,
+    w: axisW,
+    h: 0.34,
+    fontFace: FONT_ZH,
+    fontSize: 12,
+    bold: true,
+    color: PAL.amberDeep,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // Funnel column on left of axis (ZERO text inside x = 10.12 .. 10.78)
+  const funnelX = axisX;
+  const funnelW = 0.62;
+  const funnelTopY = 1.88;
+  const funnelH = 3.64;
+  const funnelCx = funnelX + funnelW / 2; // 10.43
+
+  // Upward-narrowing trapezoid (wide at L2 bottom, narrow at L0 top)
+  s.addShape(SH.TRAPEZOID, {
+    x: funnelX,
+    y: funnelTopY,
+    w: funnelW,
+    h: funnelH,
+    fill: { color: PAL.surfaceWarm },
+    line: { color: PAL.amber, pt: 0.6, transparency: 55 },
+  });
+  // Centered upward amber arrow inside trapezoid
+  addLineSeg(funnelCx, funnelTopY + funnelH - 0.12, funnelCx, funnelTopY + 0.1, {
+    color: PAL.amber,
+    pt: 2.2,
+    endArrow: "triangle",
+  });
+
+  // 3 Left-Aligned Attenuation Tiers (strictly right of funnel, zero overlap!)
+  const tierX = axisX + funnelW + 0.14; // 10.88
+  const tierW = MX + CW - tierX; // 1.773
+  const tiers = [
+    {
+      y: l0Y + 0.02,
+      head: "~5% 拍板信号",
+      headCol: PAL.amberDeep,
+      lines: ["1 句结论 · 绿/红牌"],
+    },
+    {
+      y: l1Y + 0.04,
+      head: "~15% 项目摘要",
+      headCol: PAL.text,
+      lines: ["脉冲进度 · 证据包"],
+    },
+    {
+      y: l2Y + 0.06,
+      head: "100% 原始细节",
+      headCol: PAL.text,
+      lines: ["工具/diff/实机截图", "默认沉底 · 按需下钻"],
+    },
+  ];
+  tiers.forEach((t) => {
+    s.addText(t.head, {
+      x: tierX,
+      y: t.y,
+      w: tierW,
+      h: 0.32,
+      fontFace: FONT_ZH,
+      fontSize: 12,
+      bold: true,
+      color: t.headCol,
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    });
+    t.lines.forEach((ln, idx) => {
+      s.addText(ln, {
+        x: tierX,
+        y: t.y + 0.34 + idx * 0.28,
+        w: tierW,
+        h: 0.26,
+        fontFace: FONT_ZH,
+        fontSize: idx === 0 ? 9.5 : 8.8,
+        color: idx === 0 ? PAL.muted : PAL.faint,
+        valign: "middle",
+        margin: 0,
+        lang: "zh-CN",
+      });
+    });
+  });
+
+  // Bottom-Right Dual-Pillar Legend Block (aligned with Nyx base)
+  const legY = 5.72;
+  const legH = 1.06;
+  s.addShape(SH.ROUNDED_RECTANGLE, {
+    x: axisX,
+    y: legY,
+    w: axisW,
+    h: legH,
+    rectRadius: 0.06,
+    fill: { color: PAL.surface },
+    line: { color: PAL.hairline, pt: 0.8 },
+  });
+
+  // Pillar 1 legend
+  s.addShape(SH.OVAL, {
+    x: axisX + 0.14,
+    y: legY + 0.16,
+    w: 0.1,
+    h: 0.1,
+    fill: { color: PAL.amber },
+    line: { type: "none" },
+  });
+  s.addText("支柱 1 · 架构降噪", {
+    x: axisX + 0.3,
+    y: legY + 0.08,
+    w: axisW - 0.38,
+    h: 0.24,
+    fontFace: FONT_ZH,
+    fontSize: 10,
+    bold: true,
+    color: PAL.amberDeep,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("自底向上压缩噪音", {
+    x: axisX + 0.3,
+    y: legY + 0.31,
+    w: axisW - 0.38,
+    h: 0.22,
+    fontFace: FONT_ZH,
+    fontSize: 8.8,
+    color: PAL.muted,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // Pillar 2 legend
+  s.addShape(SH.OVAL, {
+    x: axisX + 0.14,
+    y: legY + 0.65,
+    w: 0.1,
+    h: 0.1,
+    fill: { color: PAL.green },
+    line: { type: "none" },
+  });
+  s.addText("支柱 2 · 心理放松", {
+    x: axisX + 0.3,
+    y: legY + 0.57,
+    w: axisW - 0.38,
+    h: 0.24,
+    fontFace: FONT_ZH,
+    fontSize: 10,
+    bold: true,
+    color: PAL.green,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("红线分权 + 独立验货", {
+    x: axisX + 0.3,
+    y: legY + 0.8,
+    w: axisW - 0.38,
+    h: 0.22,
+    fontFace: FONT_ZH,
+    fontSize: 8.8,
+    color: PAL.muted,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
   });
 }
 
@@ -1444,84 +2131,114 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 }
 
 // ============================================================================
-// P12 · 总结与 Q&A — 4 Bare Hairline Columns + Quiet Open-Canvas Closing
+// P12 · 总结与 Q&A — Dual-Pillar Mirror + Next Step VisionQA Strip + Quiet Closing
 // ============================================================================
 {
   const s = newSlide(12);
-  addHeader(s, 12, "11 · SUMMARY & Q&A", "总结：少打扰人，靠隔离与独立验货交付软件");
+  addHeader(s, 12, "11 · SUMMARY & Q&A", "总结：把注意力还给 AI 做不到的事");
 
-  // Top: 4 bare open columns separated ONLY by 1px vertical hairlines (ZERO card grid!)
-  const pillars = [
-    { num: "01", title: "四席对齐需求", sub: "Council 挑刺收口", col: PAL.amber },
-    { num: "02", title: "单框隔离并行", sub: "Hermes 分车道 + 围栏", col: PAL.amber },
-    { num: "03", title: "独立防作弊验货", sub: "冷启动 Argus + Test-Diff", col: PAL.green },
-    { num: "04", title: "极简界面 + Nyx", sub: "L0 聚焦 + 本地 MD", col: PAL.green },
-  ];
-  const pw = CW / 4;
-  pillars.forEach((p, i) => {
-    const px = MX + i * pw;
-    if (i > 0) {
-      addVLine(s, px, 1.72, 1.38, PAL.hairline, 0.014);
-    }
-    const padL = i === 0 ? 0.02 : 0.28;
-    s.addText(p.num, {
-      x: px + padL,
-      y: 1.66,
-      w: pw - padL - 0.14,
-      h: 0.34,
-      fontFace: FONT_EN,
-      fontSize: 15,
-      bold: true,
-      color: p.col,
-      valign: "middle",
-      margin: 0,
-    });
-    s.addText(p.title, {
-      x: px + padL,
-      y: 2.06,
-      w: pw - padL - 0.14,
-      h: 0.44,
-      fontFace: FONT_ZH,
-      fontSize: 19,
-      bold: true,
-      color: PAL.text,
-      valign: "middle",
-      margin: 0,
-      lang: "zh-CN",
-    });
-    s.addText(p.sub, {
-      x: px + padL,
-      y: 2.58,
-      w: pw - padL - 0.14,
-      h: 0.36,
-      fontFace: FONT_ZH,
-      fontSize: 14.5,
-      color: PAL.muted,
-      valign: "middle",
-      margin: 0,
-      lang: "zh-CN",
-    });
+  // Top-Middle: Dual-Pillar Left/Right Open Columns (ZERO heavy cards, hairline + whitespace)
+  const midX = MX + CW / 2;
+  const colW = CW / 2 - 0.38;
+
+  // Left Pillar (Amber)
+  addHLine(s, MX, 1.72, 0.44, PAL.amber, 0.048);
+  s.addText("支柱 1 · 架构与前端降噪", {
+    x: MX,
+    y: 1.9,
+    w: colW,
+    h: 0.48,
+    fontFace: FONT_ZH,
+    fontSize: 22,
+    bold: true,
+    color: PAL.amberDeep,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("Zeus 唯一入口 · Hermes 分车道 · L0 极简专注，\n把海量细节压在底层", {
+    x: MX,
+    y: 2.48,
+    w: colW,
+    h: 0.88,
+    fontFace: FONT_ZH,
+    fontSize: 16,
+    color: PAL.text,
+    lineSpacingMultiple: 1.4,
+    valign: "top",
+    margin: 0,
+    lang: "zh-CN",
   });
 
-  // Single quiet horizontal hairline + 1-line team tracks
-  addHLine(s, MX, 3.44, CW, PAL.hairline, 0.014);
+  // Center Vertical Hairline
+  addVLine(s, midX, 1.74, 1.62, PAL.hairline, 0.014);
+
+  // Right Pillar (Argus Green)
+  const rightColX = midX + 0.38;
+  addHLine(s, rightColX, 1.72, 0.44, PAL.green, 0.048);
+  s.addText("支柱 2 · 工程级 Build Trust", {
+    x: rightColX,
+    y: 1.9,
+    w: colW,
+    h: 0.48,
+    fontFace: FONT_ZH,
+    fontSize: 22,
+    bold: true,
+    color: PAL.green,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("Council 先对齐 · worktree 围栏\nArgus 冷启动独立验货 · Nyx 跨轮避坑", {
+    x: rightColX,
+    y: 2.48,
+    w: colW,
+    h: 0.88,
+    fontFace: FONT_ZH,
+    fontSize: 16,
+    color: PAL.text,
+    lineSpacingMultiple: 1.4,
+    valign: "top",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // Middle Soft Strip: Next Step · VisionQA into Argus
+  s.addShape(SH.RECTANGLE, {
+    x: MX,
+    y: 3.72,
+    w: CW,
+    h: 0.66,
+    fill: { color: PAL.surface },
+    line: { type: "none" },
+  });
+  addVLine(s, MX, 3.72, 0.66, PAL.green, 0.055);
   s.addText(
     [
-      { text: "三条并行开发线   ", options: { fontFace: FONT_ZH, fontSize: 14.5, bold: true, color: PAL.amber } },
-      { text: "主线 A · 底座与调度     |     主线 B · 独立验货与评测     |     主线 C · 对齐剧场与工作台", options: { fontFace: FONT_ZH, fontSize: 14.5, color: PAL.muted } },
+      {
+        text: "Next Step · 下一轮迭代规划",
+        options: { fontFace: FONT_ZH, fontSize: 14.5, bold: true, color: PAL.green },
+      },
+      {
+        text: "     |     ",
+        options: { fontFace: FONT_EN, fontSize: 14.5, color: PAL.faint },
+      },
+      {
+        text: "将研发期验证提效的 VisionQA 正式接入 Argus，补齐纯视觉黑盒验货平面",
+        options: { fontFace: FONT_ZH, fontSize: 15, color: PAL.text },
+      },
     ],
     {
-      x: MX,
-      y: 3.64,
-      w: CW,
-      h: 0.44,
+      x: MX + 0.24,
+      y: 3.72,
+      w: CW - 0.36,
+      h: 0.66,
       align: "center",
       valign: "middle",
       margin: 0,
       lang: "zh-CN",
     }
   );
-  addHLine(s, MX, 4.26, CW, PAL.hairline, 0.014);
 
   // Calm open-canvas closing focal point (ZERO heavy box!)
   const mark = getAssetMeta("olympus-mark.png");
@@ -1533,13 +2250,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     data: mark.dataUri,
     altText: "OlympusMark",
     x: qStartX,
-    y: 4.92,
+    y: 5.0,
     w: qMark,
     h: qMark,
   });
   s.addText("Thank You & Q&A", {
     x: qStartX + qMark + 0.24,
-    y: 4.9,
+    y: 4.98,
     w: qTextW,
     h: 0.72,
     fontFace: FONT_EN,
@@ -1551,7 +2268,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   });
   s.addText("欢迎各位老师批评指正、随时提问  ·  全套代码、工程笔记与验收实录均已归档仓库", {
     x: MX,
-    y: 5.84,
+    y: 5.92,
     w: CW,
     h: 0.4,
     fontFace: FONT_ZH,

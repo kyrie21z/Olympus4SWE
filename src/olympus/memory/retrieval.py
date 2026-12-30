@@ -2174,8 +2174,8 @@ _COUNCIL_PRESERVE_TAGS: frozenset[str] = frozenset(
 
 _COUNCIL_PRESERVE_TEXT_RE = re.compile(
     r"(?:"
-    r"\b(?:user\s+override|user\s+ruling|human\s+ruling|"
-    r"product\s+redline|architecture\s+redline)\b"
+    r"(?<![a-z0-9_])(?:user\s+override|user\s+ruling|human\s+ruling|"
+    r"product\s+redline|architecture\s+redline)(?![a-z0-9_])"
     r"|用户裁决|产品红线|架构红线"
     r")",
     re.IGNORECASE,
@@ -2234,14 +2234,14 @@ _CODING_TOOLCHAIN_TAGS: frozenset[str] = frozenset(
 
 _CODING_TOOLCHAIN_TEXT_RE = re.compile(
     r"(?:"
-    r"\b(?:"
+    r"(?<![a-z0-9_])(?:"
     r"pytest|ruff|mypy|pnpm|npm|vite|eslint|tsc|uv\s+run|"
     r"git\s+worktree|worktree|diff_gate|diff-gate|bwrap|bubblewrap|"
     r"sqlite3?|wal\s+mode|pragma|subprocess|traceback|"
     r"dockerfile|makefile|pyproject\.toml|package\.json|tsconfig\.json|"
     r"test[- ]runner|build[- ]script|sandbox|harness|symlink|monkeypatch|"
     r"circular\s+import|import\s+cycle"
-    r")\b"
+    r")(?![a-z0-9_])"
     r"|工具链|构建脚本|测试运行器|沙盒隔离|工作树|单元测试|类型检查|导入循环|编译报错|打包脚本"
     r")",
     re.IGNORECASE,
@@ -2481,8 +2481,10 @@ def build_align_nyx_context(
 
     lesson_items: list[tuple[str, str]] = []
     for item in selected_lessons:
-        clean_title = " ".join(item.title.split()).strip()[:90]
-        core_rule = _one_sentence_rule(item.rule or item.trigger, max_chars=150)
+        clean_title = redact_secrets(" ".join(item.title.split()).strip())[:90]
+        core_rule = _one_sentence_rule(
+            redact_secrets(item.rule or item.trigger), max_chars=150
+        )
         summary = f"{clean_title}: {core_rule}" if core_rule else clean_title
         marker = ""
         if (
@@ -2661,8 +2663,10 @@ def _extract_worker_scope_signals(
         if not parts:
             continue
 
-        leaf = parts[-1].lower()
-        leaf_stem = Path(leaf).stem.lower()
+        leaf_raw = parts[-1]
+        leaf = leaf_raw.lower()
+        leaf_stem_raw = Path(leaf_raw).stem
+        leaf_stem = leaf_stem_raw.lower()
         has_suffix = "." in leaf and not leaf.startswith(".")
         if (
             leaf_stem
@@ -2674,7 +2678,7 @@ def _extract_worker_scope_signals(
             scope_paths.add(leaf)
             if has_suffix:
                 scope_paths.add(leaf_stem)
-            scope_tokens.update(_meaningful_worker_tokens(leaf_stem))
+            scope_tokens.update(_meaningful_worker_tokens(leaf_stem_raw))
 
         for seg in parts[:-1]:
             seg_low = seg.lower()
@@ -2684,7 +2688,7 @@ def _extract_worker_scope_signals(
                 and seg_low != slug_low
                 and "*" not in seg_low
             ):
-                scope_tokens.update(_meaningful_worker_tokens(seg_low))
+                scope_tokens.update(_meaningful_worker_tokens(seg))
 
     return scope_paths, scope_tokens
 
@@ -2702,12 +2706,13 @@ def _extract_worker_skill_signals(skill_refs: Sequence[str]) -> tuple[set[str], 
         if not parts:
             continue
         if parts[-1].lower() == "skill.md" and len(parts) >= 2:
-            candidate = parts[-2].lower()
+            candidate_raw = parts[-2]
         else:
-            candidate = Path(parts[-1]).stem.lower()
+            candidate_raw = Path(parts[-1]).stem
+        candidate = candidate_raw.lower()
         if len(candidate) >= 3 and candidate not in _WORKER_GENERIC_FILLER_TOKENS:
             skill_names.add(candidate)
-        skill_tokens.update(_meaningful_worker_tokens(candidate))
+        skill_tokens.update(_meaningful_worker_tokens(candidate_raw))
 
     return skill_names, skill_tokens
 
@@ -2785,11 +2790,12 @@ def build_worker_nyx_context(
 
     scored: list[tuple[int, int, LessonRecord]] = []
     for idx, lesson in enumerate(candidate_lessons):
-        searchable_text = (
+        searchable_raw = (
             f"{lesson.title}\n{lesson.trigger}\n{lesson.rule}\n"
             f"{' '.join(lesson.tags)}\n{' '.join(lesson.grounding_refs)}"
-        ).lower()
-        lesson_tokens = _meaningful_worker_tokens(searchable_text)
+        )
+        searchable_text = searchable_raw.lower()
+        lesson_tokens = _meaningful_worker_tokens(searchable_raw)
         lesson_tags = {tag.strip().lower() for tag in lesson.tags if tag.strip()}
 
         scope_hits = sum(
@@ -2852,8 +2858,10 @@ def build_worker_nyx_context(
     kept_lines: list[str] = []
     used = len(_WORKER_NYX_HEADER)
     for lesson in selected:
-        clean_title = " ".join(lesson.title.split()).strip()[:90]
-        core_rule = _one_sentence_rule(lesson.rule or lesson.trigger, max_chars=220)
+        clean_title = redact_secrets(" ".join(lesson.title.split()).strip())[:90]
+        core_rule = _one_sentence_rule(
+            redact_secrets(lesson.rule or lesson.trigger), max_chars=220
+        )
         line = (
             f"- [{lesson.lesson_id}] {clean_title}: {core_rule}"
             if core_rule

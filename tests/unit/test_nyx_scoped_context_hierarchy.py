@@ -1045,3 +1045,84 @@ def test_l25_argus_verifier_worker_stays_cold_start_zero_nyx_even_on_exact_match
         assert spawn_events[0].payload["nyx_worker_context_chars"] == 0
     finally:
         orch.shutdown()
+
+
+def test_l15_council_cjk_adjacent_ascii_boundaries_and_ruling_preservation(
+    tmp_path: Path,
+) -> None:
+    """CJK-adjacent English toolchain/ruling tokens must match without spaces."""
+    home = tmp_path / "olympus-home"
+    vault = NyxVault(home)
+
+    coding_zh, _ = vault.upsert_lesson(
+        title="回归门禁",
+        trigger="修复pyproject.toml依赖冲突后",
+        rule="提交前运行pytest检查并开启sqlite3配置",
+        project_slug="blacknote",
+        date_str="2026-12-29",
+    )
+    ruling_zh, _ = vault.upsert_lesson(
+        title="保存流程约束",
+        trigger="遵循user ruling要求处理保存动作",
+        rule="保存时禁止自动触发pnpm构建",
+        project_slug="blacknote",
+        tags=["pnpm"],
+        date_str="2026-12-29",
+    )
+
+    assert classify_lesson_layer(coding_zh) == "coding_or_toolchain"
+    assert not is_council_eligible_lesson(coding_zh)
+    assert classify_lesson_layer(ruling_zh) == "product_or_ruling"
+    assert is_council_eligible_lesson(ruling_zh)
+
+    bundle = build_align_nyx_context(vault, project_slug="blacknote", query="保存流程")
+    assert coding_zh.lesson_id in bundle.filtered_out_lesson_ids
+    assert coding_zh.lesson_id not in bundle.lesson_ids
+    assert ruling_zh.lesson_id in bundle.lesson_ids
+
+    pre_rendered = (
+        "### Project Active Lessons\n"
+        "- [L-20261229-zh-wal] 开启sqlite3的WAL并在worktree中执行pnpm与pytest检查\n"
+        "- [L-20261229-zh-ruling] 遵循user ruling要求，保存时禁止自动触发pnpm\n"
+    )
+    cleaned, removed = filter_council_rendered_brief(pre_rendered)
+    assert removed == ["L-20261229-zh-wal"]
+    assert "L-20261229-zh-wal" not in cleaned
+    assert "L-20261229-zh-ruling" in cleaned
+
+
+def test_l2_worker_camelcase_symmetry_and_read_side_secret_redaction(
+    tmp_path: Path,
+) -> None:
+    """CamelCase lessons match lowercase task descriptions; hand-edited secrets are redacted."""
+    home = tmp_path / "olympus-home"
+    vault = NyxVault(home)
+
+    camel_lesson, path = vault.upsert_lesson(
+        title="WalletController reconciliation lock",
+        trigger="Updating WalletController settlement batch",
+        rule="Guard WalletController mutations with an explicit idempotency key.",
+        project_slug="fintech",
+        tags=["coding"],
+        date_str="2026-12-29",
+    )
+
+    # Simulate manual disk edit introducing a secret token after upsert
+    raw_md = path.read_text(encoding="utf-8")
+    path.write_text(
+        raw_md.replace(
+            "idempotency key.",
+            "idempotency key sk-proj-abcdefghijklmnopqrstuvwxyz123456.",
+        ),
+        encoding="utf-8",
+    )
+
+    bundle = build_worker_nyx_context(
+        vault,
+        project_slug="fintech",
+        task_prompt="Fix wallet controller retry duplicate charge",
+    )
+    assert camel_lesson.lesson_id in bundle.lesson_ids
+    assert "sk-proj-abcdefghijklmnopqrstuvwxyz123456" not in bundle.rendered_brief
+    assert "[REDACTED_SECRET]" in bundle.rendered_brief
+    assert len(bundle.rendered_brief) <= 800

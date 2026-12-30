@@ -1001,6 +1001,11 @@ def run_daemon(config: SessionConfig) -> None:
         with contextlib.suppress(OSError):
             if sock_path.exists():
                 sock_path.unlink()
+        with contextlib.suppress(OSError):
+            closed_runtime = {**runtime_info, "closed": True}
+            rt_tmp = session_dir / f".session_runtime.{os.getpid()}.tmp"
+            rt_tmp.write_text(json.dumps(closed_runtime, indent=2), encoding="utf-8")
+            os.replace(rt_tmp, runtime_path)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -10,9 +10,11 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -27,6 +29,55 @@ from olympus.harness.vision_qa.daemon import (
 from olympus.harness.vision_qa.schemas import SessionConfig
 
 DAEMON_MODULE = "olympus.harness.vision_qa.daemon"
+_SYSTEMD_UNIT_RE = re.compile(r"^o4s-vqa-[0-9a-f]{12}$")
+
+
+def _expected_systemd_unit(session_dir: Path) -> str:
+    digest = hashlib.sha1(str(session_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+    return f"o4s-vqa-{digest}"
+
+
+def _validate_systemd_unit(unit_raw: Any, *, session_dir: Path) -> str | None:
+    """Accept only the strict hash-bound systemd unit derived from ``session_dir``."""
+    if not isinstance(unit_raw, str):
+        return None
+    candidate = unit_raw.strip()
+    if not _SYSTEMD_UNIT_RE.fullmatch(candidate):
+        return None
+    if candidate != _expected_systemd_unit(session_dir):
+        return None
+    return candidate
+
+
+def _parse_positive_pid(raw: Any) -> int:
+    """Parse a positive integer PID safely from untrusted metadata."""
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    if isinstance(raw, int):
+        return raw if raw > 0 else 0
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isdigit():
+            val = int(stripped)
+            return val if val > 0 else 0
+    return 0
+
+
+def _is_unix_socket_path(path: Path) -> bool:
+    """Return True only when ``path`` exists as a real AF_UNIX socket (never follows symlinks)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode)
+
+
+def _safe_unlink_session_socket(session_dir: Path) -> None:
+    """Unlink only the canonical AF_UNIX socket derived from ``session_dir``."""
+    expected_sock = socket_path_for_session(session_dir)
+    if _is_unix_socket_path(expected_sock):
+        with contextlib.suppress(OSError):
+            expected_sock.unlink()
 
 
 def _has_user_dbus() -> bool:
@@ -56,8 +107,7 @@ def _try_launch_systemd_user(
     if not shutil.which("systemd-run") or not _has_user_dbus():
         return None
 
-    digest = hashlib.sha1(str(session_dir).encode("utf-8")).hexdigest()[:12]
-    unit = f"o4s-vqa-{digest}"
+    unit = _expected_systemd_unit(session_dir)
     subprocess.run(
         ["systemctl", "--user", "stop", unit],
         stdout=subprocess.DEVNULL,
@@ -108,19 +158,74 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _terminate_process_group(pid: int, *, grace_s: float = 3.0) -> None:
-    """Deterministically terminate a detached daemon process group (SIGTERM -> SIGKILL)."""
-    if pid <= 0 or not _pid_alive(pid):
-        return
+def _is_expected_vision_qa_daemon(
+    pid: int,
+    *,
+    session_dir: Path | None = None,
+) -> bool:
+    """Verify ``pid`` is a detached Vision QA daemon process-group leader before signaling.
+
+    Guards against PID reuse and untrusted ``session_runtime.json`` poisoning:
+    1. Rejects PID <= 1 and current process / current process group.
+    2. Requires ``os.getpgid(pid) == pid`` (process-group leader created by ``start_new_session``).
+    3. On Linux, inspects ``/proc/<pid>/cmdline`` and requires ``olympus.harness.vision_qa.daemon``
+       plus matching ``session_dir`` / ``launch_config.json`` when ``session_dir`` is given.
+    """
+    if pid <= 1:
+        return False
+    if pid == os.getpid():
+        return False
+    if hasattr(os, "getpgrp"):
+        with contextlib.suppress(OSError):
+            if pid == os.getpgrp():
+                return False
+    if hasattr(os, "getpgid"):
+        try:
+            if os.getpgid(pid) != pid:
+                return False
+        except OSError:
+            return False
+
+    if sys.platform.startswith("linux"):
+        cmdline_path = Path(f"/proc/{pid}/cmdline")
+        try:
+            raw_cmd = cmdline_path.read_bytes()
+        except OSError:
+            return False
+        argv = [part.decode("utf-8", errors="ignore") for part in raw_cmd.split(b"\x00") if part]
+        if not any(DAEMON_MODULE in arg for arg in argv):
+            return False
+        if session_dir is not None:
+            resolved_dir = str(session_dir.resolve())
+            expected_cfg = str(session_dir.resolve() / "launch_config.json")
+            if not any(arg == expected_cfg or resolved_dir in arg for arg in argv):
+                return False
+
+    return True
+
+
+def _terminate_process_group(
+    pid: int,
+    *,
+    session_dir: Path | None = None,
+    grace_s: float = 3.0,
+) -> bool:
+    """Deterministically terminate a verified detached Vision QA daemon process group."""
+    if pid <= 1 or not _pid_alive(pid):
+        return False
+    if not _is_expected_vision_qa_daemon(pid, session_dir=session_dir):
+        return False
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pid, signal.SIGTERM)
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
         if not _pid_alive(pid):
-            return
+            return True
         time.sleep(0.1)
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pid, signal.SIGKILL)
+    if _is_expected_vision_qa_daemon(pid, session_dir=session_dir):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGKILL)
+    return not _pid_alive(pid)
 
 
 def _systemd_unit_exited(unit: str) -> tuple[bool, str]:
@@ -173,78 +278,92 @@ def _read_startup_error(startup_err_path: Path) -> dict[str, Any] | None:
 def _wait_for_daemon_exit(
     *,
     pid: int,
+    session_dir: Path | None = None,
     systemd_unit: str | None = None,
     grace_s: float = 4.0,
 ) -> None:
-    """Wait briefly for a finished daemon to exit; clean up residual processes if needed."""
-    if pid > 0:
+    """Wait briefly for a finished daemon to exit; clean up verified residual processes."""
+    if pid > 1:
         deadline = time.monotonic() + grace_s
         while time.monotonic() < deadline:
             if not _pid_alive(pid):
                 break
             time.sleep(0.1)
-    if systemd_unit:
+    if systemd_unit and (
+        session_dir is None
+        or _validate_systemd_unit(systemd_unit, session_dir=session_dir) is not None
+    ):
         _stop_systemd_unit(systemd_unit)
-    if pid > 0 and _pid_alive(pid):
-        _terminate_process_group(pid, grace_s=2.0)
+    if pid > 1 and _pid_alive(pid):
+        _terminate_process_group(pid, session_dir=session_dir, grace_s=2.0)
 
 
 def reap_active_vision_qa_sessions(root_dir: Path) -> list[str]:
     """Deterministically close and reap any unclosed Vision QA sessions under ``root_dir``.
 
-    Ensures external Verifiers that omit ``olympus vision-qa finish`` (or hit max_steps/abort)
-    cannot leak background daemon/Chromium processes or leave sidecar artifacts unflushed.
+    Hardened against untrusted ``staging_dir`` metadata:
+    - Never trusts arbitrary ``socket_path`` from ``session_runtime.json`` (derives canonical
+      socket path from ``session_dir`` and checks ``stat.S_ISSOCK`` without following symlinks).
+    - Never stops arbitrary ``systemd_unit`` names (requires strict hash match to ``session_dir``).
+    - Verifies PID/PGID and ``/proc/<pid>/cmdline`` daemon identity before any ``killpg``.
+    - Isolates malformed/hostile runtime JSON so cleanup never interrupts ``finally`` blocks.
     """
     if not root_dir.is_dir():
         return []
 
     warnings: list[str] = []
     for runtime_path in sorted(root_dir.rglob("session_runtime.json")):
-        if not runtime_path.is_file():
+        try:
+            if not runtime_path.is_file():
+                continue
+            session_dir = runtime_path.parent
+            runtime = _read_runtime_metadata(session_dir)
+            pid = _parse_positive_pid(runtime.get("pid"))
+            unit = _validate_systemd_unit(runtime.get("systemd_unit"), session_dir=session_dir)
+            expected_sock = socket_path_for_session(session_dir)
+            sock_is_live = _is_unix_socket_path(expected_sock)
+            daemon_alive = (
+                pid > 1
+                and _pid_alive(pid)
+                and _is_expected_vision_qa_daemon(pid, session_dir=session_dir)
+            )
+            unit_alive = unit is not None and not _systemd_unit_exited(unit)[0]
+            closed_flag = runtime.get("closed") is True
+            summary_exists = (session_dir / "summary.json").is_file()
+
+            still_active = sock_is_live or daemon_alive or unit_alive
+            if (closed_flag or summary_exists) and not still_active:
+                continue
+            if not still_active:
+                continue
+
+            if sock_is_live:
+                with contextlib.suppress(Exception):
+                    send_rpc(
+                        session_dir,
+                        {
+                            "cmd": "finish",
+                            "status": "STALLED",
+                            "summary": (
+                                "Session auto-closed by deterministic Argus cleanup "
+                                "(verifier exited without calling `olympus vision-qa finish`)."
+                            ),
+                        },
+                        timeout=15.0,
+                    )
+
+            if unit is not None:
+                _stop_systemd_unit(unit)
+            if pid > 1 and _pid_alive(pid):
+                _terminate_process_group(pid, session_dir=session_dir, grace_s=2.0)
+            _safe_unlink_session_socket(session_dir)
+
+            warnings.append(
+                f"Deterministically closed/reaped lingering Vision QA session at {session_dir} "
+                f"(pid={pid or 'unknown'})."
+            )
+        except (TypeError, ValueError, OSError):
             continue
-        session_dir = runtime_path.parent
-        runtime = _read_runtime_metadata(session_dir)
-        pid = int(runtime.get("pid") or 0)
-        unit_raw = runtime.get("systemd_unit")
-        unit = str(unit_raw).strip() if unit_raw else None
-        sock_path = (
-            Path(runtime["socket_path"])
-            if runtime.get("socket_path")
-            else socket_path_for_session(session_dir)
-        )
-        summary_exists = (session_dir / "summary.json").is_file()
-        unit_alive = unit is not None and not _systemd_unit_exited(unit)[0]
-        still_active = sock_path.exists() or _pid_alive(pid) or unit_alive
-        if summary_exists and not still_active:
-            continue
-
-        if sock_path.exists():
-            with contextlib.suppress(Exception):
-                send_rpc(
-                    session_dir,
-                    {
-                        "cmd": "finish",
-                        "status": "STALLED",
-                        "summary": (
-                            "Session auto-closed by deterministic Argus cleanup "
-                            "(verifier exited without calling `olympus vision-qa finish`)."
-                        ),
-                    },
-                    timeout=15.0,
-                )
-
-        if unit:
-            _stop_systemd_unit(unit)
-        if pid > 0 and _pid_alive(pid):
-            _terminate_process_group(pid, grace_s=2.0)
-        if sock_path.exists():
-            with contextlib.suppress(OSError):
-                sock_path.unlink()
-
-        warnings.append(
-            f"Deterministically closed/reaped lingering Vision QA session at {session_dir} "
-            f"(pid={pid or 'unknown'})."
-        )
     return warnings
 
 
@@ -268,13 +387,9 @@ def send_rpc(
     """Send a single JSON-line RPC request to a running Vision QA daemon."""
     resolved = session_dir.resolve()
     runtime = _read_runtime_metadata(resolved)
-    sock_path = (
-        Path(runtime["socket_path"])
-        if runtime.get("socket_path")
-        else socket_path_for_session(resolved)
-    )
+    sock_path = socket_path_for_session(resolved)
 
-    if not sock_path.exists():
+    if not _is_unix_socket_path(sock_path):
         raise RuntimeError(
             f"Vision QA daemon socket not found at {sock_path}. Is the session running?"
         )
@@ -297,11 +412,12 @@ def send_rpc(
     result = dict(json.loads(raw))
 
     if payload.get("cmd") == "finish" and result.get("ok"):
-        pid = int(runtime.get("pid") or 0)
-        unit = runtime.get("systemd_unit")
+        pid = _parse_positive_pid(runtime.get("pid"))
+        unit = _validate_systemd_unit(runtime.get("systemd_unit"), session_dir=resolved)
         _wait_for_daemon_exit(
             pid=pid,
-            systemd_unit=str(unit) if unit else None,
+            session_dir=resolved,
+            systemd_unit=unit,
         )
     return result
 
@@ -359,10 +475,11 @@ def start_session(
     runtime_path = session_dir / "session_runtime.json"
     startup_err_path = session_dir / "startup_error.json"
     # Clean stale startup/runtime markers before spawning a fresh daemon.
-    for stale_path in (startup_err_path, runtime_path, sock_path):
+    for stale_path in (startup_err_path, runtime_path):
         if stale_path.exists():
             with contextlib.suppress(OSError):
                 stale_path.unlink()
+    _safe_unlink_session_socket(session_dir)
 
     log_path = session_dir / "daemon.log"
     daemon_cmd = [sys.executable, "-m", DAEMON_MODULE, str(launch_cfg)]
@@ -446,7 +563,7 @@ def start_session(
 
     # Startup timed out: deterministically reap the spawned daemon & Chromium subtree.
     if proc is not None:
-        _terminate_process_group(proc.pid)
+        _terminate_process_group(proc.pid, session_dir=session_dir)
         with contextlib.suppress(Exception):
             proc.wait(timeout=2.0)
     elif unit_name is not None:
@@ -463,13 +580,8 @@ def start_session(
 def session_status(session_dir: Path) -> dict[str, Any]:
     """Inspect a Vision QA session's Actor-plane status without mutating state."""
     resolved = session_dir.resolve()
-    runtime = _read_runtime_metadata(resolved)
-    sock_path = (
-        Path(runtime["socket_path"])
-        if runtime.get("socket_path")
-        else socket_path_for_session(resolved)
-    )
-    if sock_path.exists():
+    sock_path = socket_path_for_session(resolved)
+    if _is_unix_socket_path(sock_path):
         try:
             return send_rpc(resolved, {"cmd": "status"}, timeout=10.0)
         except OSError:

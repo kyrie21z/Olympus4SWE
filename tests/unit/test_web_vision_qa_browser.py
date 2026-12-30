@@ -181,6 +181,10 @@ def test_vision_qa_blackbox_isolation_and_artifacts(tmp_path: Path) -> None:
         assert "SIDE_CAR_CONSOLE_ERR_MARKER" in report_text
         assert "/api/boom" in report_text
         assert "video.webm" in report_text
+        runtime_after = json.loads(
+            (session_dir / "session_runtime.json").read_text(encoding="utf-8")
+        )
+        assert runtime_after.get("closed") is True
     finally:
         server.shutdown()
 

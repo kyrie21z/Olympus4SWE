@@ -480,17 +480,18 @@ function addPainCard(s, x, y, w, h, title, body) {
     lang: "zh-CN",
   });
 
-  addCard(s, (SLIDE_W - 7.8) / 2, 5.76, 7.8, 0.78, {
+  const teamCardW = 9.8;
+  addCard(s, (SLIDE_W - teamCardW) / 2, 5.76, teamCardW, 0.78, {
     fill: PAL.card,
     border: PAL.border,
   });
-  s.addText("汇报团队：[待补成员姓名]      ·      2026-12-30", {
-    x: (SLIDE_W - 7.8) / 2,
+  s.addText("汇报团队：张琰翔 · 何承泽 · 章家齐 · 罗愉博 · 张翔 · 胡钰杰    ·    2026-12-30", {
+    x: (SLIDE_W - teamCardW) / 2,
     y: 5.76,
-    w: 7.8,
+    w: teamCardW,
     h: 0.78,
     fontFace: FONT_ZH,
-    fontSize: 15.5,
+    fontSize: 14.5,
     color: PAL.text,
     align: "center",
     valign: "middle",

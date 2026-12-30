@@ -997,4 +997,3 @@ def test_resolve_escalation_retryable_failure_with_next_escalation_skips_complet
     msgs = global_store.list_zeus_messages(thread_id)
     assert all(m.message_id != completion_report_message_id(delegation_id) for m in msgs)
     assert len(msgs) == 1
-

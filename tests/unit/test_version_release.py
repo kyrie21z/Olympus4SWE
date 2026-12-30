@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def test_package_version_matches_pyproject_and_changelog() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project_version = pyproject["project"]["version"]
-    assert project_version == "0.6.1"
+    assert project_version == "0.6.2"
     assert olympus.__version__ == project_version
 
     web_package = json.loads((REPO_ROOT / "web" / "package.json").read_text(encoding="utf-8"))

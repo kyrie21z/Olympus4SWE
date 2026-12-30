@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, Circle, Play, X } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  ChevronRight,
+  Circle,
+  Play,
+  RotateCcw,
+  X,
+} from "lucide-react";
 
 import type {
   DynamicExecutionGraph as DynamicExecutionGraphData,
@@ -9,47 +18,16 @@ import type {
 import { useI18n } from "../i18n";
 import { formatDurationMs } from "../lib/labels";
 import { formatDualLayerPlanProgress } from "../lib/verificationTrustFlow";
+import {
+  buildWaveExecutionPlan,
+  isGhostNode,
+  nodeTone,
+  type WaveColumn,
+  type WaveTone,
+} from "../lib/waveExecutionGraph";
 import "../styles/dynamic-graph.css";
 
-type Tone = "ok" | "live" | "warn" | "bad" | "muted" | "planned" | "fence";
-
-function isGhostNode(node: DynamicGraphNode): boolean {
-  return (
-    Boolean(node.is_planned) ||
-    node.node_state === "planned" ||
-    node.node_state === "fence_pending"
-  );
-}
-
-function nodeTone(node: DynamicGraphNode): Tone {
-  if (node.node_state === "fence_pending") {
-    return "fence";
-  }
-  if (isGhostNode(node)) {
-    return "planned";
-  }
-  if (node.verdict === "pass" || node.status === "passed" || node.status === "completed") {
-    return "ok";
-  }
-  if (node.verdict === "stop_loss" || node.verdict === "fail" || node.status === "failed") {
-    return "bad";
-  }
-  if (
-    node.verdict === "partial" ||
-    node.verdict === "unverified_only" ||
-    node.status === "warning" ||
-    node.status === "paused" ||
-    node.status === "cancelled"
-  ) {
-    return "warn";
-  }
-  if (node.status === "running") {
-    return "live";
-  }
-  return "muted";
-}
-
-function actionTone(status: DynamicGraphActionItem["status"]): Tone {
+function actionTone(status: DynamicGraphActionItem["status"]): WaveTone {
   switch (status) {
     case "ok":
       return "ok";
@@ -79,7 +57,10 @@ function ActionStatusIcon({ status }: { status: DynamicGraphActionItem["status"]
   }
 }
 
-function statusBadgeLabel(node: DynamicGraphNode, t: (k: string) => string): string {
+function statusBadgeLabel(
+  node: DynamicGraphNode,
+  t: (k: string, vars?: Record<string, string | number>) => string,
+): string {
   if (node.node_state === "fence_pending") return t("必过护栏");
   if (isGhostNode(node)) return t("计划步骤");
   if (node.verdict === "pass") return "PASS";
@@ -107,11 +88,11 @@ function statusBadgeLabel(node: DynamicGraphNode, t: (k: string) => string): str
   }
 }
 
-function verdictPillMeta(
+function verdictBannerMeta(
   verdict: DynamicExecutionGraphData["latest_verdict"],
   stopLoss: boolean,
   t: (k: string) => string,
-): { label: string; tone: Tone } | null {
+): { label: string; tone: WaveTone } | null {
   if (stopLoss || verdict === "stop_loss") {
     return { label: t("已触发 2 轮止损升级 Zeus"), tone: "bad" };
   }
@@ -130,21 +111,6 @@ function verdictPillMeta(
   return null;
 }
 
-function defaultSelectedNodeId(nodes: readonly DynamicGraphNode[]): string {
-  const actuals = nodes.filter((n) => !isGhostNode(n));
-  const runningArgus = [...actuals].reverse().find((n) => n.kind === "argus" && n.status === "running");
-  if (runningArgus) return runningArgus.node_id;
-  const runningWorker = [...actuals].reverse().find((n) => n.kind === "worker" && n.status === "running");
-  if (runningWorker) return runningWorker.node_id;
-  const runningAny = [...actuals].reverse().find((n) => n.status === "running");
-  if (runningAny) return runningAny.node_id;
-  const argus = [...actuals].reverse().find((n) => n.kind === "argus");
-  if (argus) return argus.node_id;
-  const worker = [...actuals].reverse().find((n) => n.kind === "worker");
-  if (worker) return worker.node_id;
-  return actuals.find((n) => n.kind === "hermes")?.node_id ?? nodes[0]?.node_id ?? "";
-}
-
 function latestActionPreview(node: DynamicGraphNode): string | null {
   const actions = node.actions ?? [];
   if (actions.length === 0) return null;
@@ -160,10 +126,73 @@ function latestActionPreview(node: DynamicGraphNode): string | null {
   return text ? (text.length > 76 ? `${text.slice(0, 75)}…` : text) : null;
 }
 
-function prioritizeLaneNodes(nodes: readonly DynamicGraphNode[]): DynamicGraphNode[] {
-  const running = nodes.filter((n) => n.status === "running").reverse();
-  const rest = nodes.filter((n) => n.status !== "running").reverse();
-  return [...running, ...rest];
+function formatContextMeta(
+  node: DynamicGraphNode,
+  formatNum: (n: number) => string,
+  t: (k: string, vars?: Record<string, string | number>) => string,
+): string {
+  const parts: string[] = [];
+  if ((node.step_count ?? 0) > 0) {
+    parts.push(t("{count} 步", { count: node.step_count }));
+  }
+  if (node.kind === "hermes" && (node.changed_files_count ?? 0) > 0) {
+    parts.push(t("{count} 文件", { count: node.changed_files_count }));
+  }
+  if (node.kind === "zeus" || node.status !== "completed" || parts.length === 0) {
+    parts.push(statusBadgeLabel(node, t));
+  }
+  if (parts.length <= 1 && (node.total_tokens ?? 0) > 0) {
+    parts.push(`${formatNum(node.total_tokens ?? 0)} tok`);
+  }
+  return parts.join(" · ");
+}
+
+function localizeColumnTitle(
+  col: WaveColumn,
+  t: (k: string, vars?: Record<string, string | number>) => string,
+): string {
+  if (col.kind === "wave" && col.waveIndex != null) {
+    return t("施工波次 {n}", { n: col.waveIndex });
+  }
+  if (col.kind === "fix") {
+    const arrowMatch = col.title.match(/R(\d+)→R(\d+)/);
+    if (arrowMatch) {
+      return t("返工修复 · R{from}→R{to}", {
+        from: arrowMatch[1],
+        to: arrowMatch[2],
+      });
+    }
+    if (col.roundIndex != null) {
+      return t("返工修复 · R{from}", { from: col.roundIndex });
+    }
+  }
+  if (col.kind === "planned") {
+    const numMatch = col.title.match(/(\d+)$/);
+    if (numMatch) {
+      return t("计划波次 {n}", { n: numMatch[1] });
+    }
+  }
+  return t(col.title);
+}
+
+function localizeColumnSubtitle(
+  col: WaveColumn,
+  t: (k: string, vars?: Record<string, string | number>) => string,
+): string | null {
+  if (!col.subtitle) return null;
+  const parallelMatch = col.subtitle.match(/^并发 (\d+)$/);
+  if (parallelMatch) {
+    return t("并发 {n}", { n: parallelMatch[1] });
+  }
+  const stepMatch = col.subtitle.match(/^(\d+) 步$/);
+  if (stepMatch) {
+    return t("{count} 步", { count: stepMatch[1] });
+  }
+  const gateMatch = col.subtitle.match(/^(\d+) 道$/);
+  if (gateMatch) {
+    return t("{n} 道", { n: gateMatch[1] });
+  }
+  return t(col.subtitle);
 }
 
 export interface DynamicExecutionGraphProps {
@@ -174,37 +203,21 @@ export interface DynamicExecutionGraphProps {
 export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGraphProps) {
   const { locale, t } = useI18n();
   const nodes = graph.nodes ?? [];
-  const [selectedNodeId, setSelectedNodeId] = useState<string>(() => defaultSelectedNodeId(nodes));
+  const plan = useMemo(() => buildWaveExecutionPlan(graph), [graph]);
+
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(() => plan.defaultFocusNodeId);
   const [userPinned, setUserPinned] = useState(false);
 
   useEffect(() => {
-    const autoTarget = defaultSelectedNodeId(nodes);
+    const autoTarget = plan.defaultFocusNodeId;
     if (!nodes.some((n) => n.node_id === selectedNodeId)) {
       setSelectedNodeId(autoTarget);
       setUserPinned(false);
     } else if (!userPinned && autoTarget && autoTarget !== selectedNodeId) {
       setSelectedNodeId(autoTarget);
     }
-  }, [nodes, selectedNodeId, userPinned]);
+  }, [nodes, plan.defaultFocusNodeId, selectedNodeId, userPinned]);
 
-  const zeusNodes = useMemo(() => nodes.filter((n) => n.kind === "zeus"), [nodes]);
-  const hermesNodes = useMemo(() => nodes.filter((n) => n.kind === "hermes"), [nodes]);
-  const actualWorkerNodes = useMemo(
-    () => prioritizeLaneNodes(nodes.filter((n) => n.kind === "worker" && !isGhostNode(n))),
-    [nodes],
-  );
-  const plannedWorkerNodes = useMemo(
-    () => nodes.filter((n) => n.kind === "worker" && isGhostNode(n)),
-    [nodes],
-  );
-  const actualArgusNodes = useMemo(
-    () => prioritizeLaneNodes(nodes.filter((n) => n.kind === "argus" && !isGhostNode(n))),
-    [nodes],
-  );
-  const fenceTailNodes = useMemo(
-    () => nodes.filter((n) => (n.kind === "argus" || n.kind === "delivery") && isGhostNode(n)),
-    [nodes],
-  );
   const nodeLabelByStepOrId = useMemo(() => {
     const map = new Map<string, string>();
     for (const n of nodes) {
@@ -215,12 +228,17 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
     }
     return map;
   }, [nodes]);
-  const selected = nodes.find((n) => n.node_id === selectedNodeId) ?? nodes[0] ?? null;
 
-  const hasDualWorkerColumns =
-    actualWorkerNodes.length > 0 && plannedWorkerNodes.length > 0;
+  const selected = nodes.find((n) => n.node_id === selectedNodeId) ?? nodes[0] ?? null;
+  const isContextSelected =
+    selected !== null && (selected.kind === "zeus" || selected.kind === "hermes");
+
   const formatNum = (n: number) => n.toLocaleString(locale);
-  const verdictPill = verdictPillMeta(graph.latest_verdict, Boolean(graph.stop_loss_triggered), t);
+  const verdictMeta = verdictBannerMeta(
+    graph.latest_verdict,
+    Boolean(graph.stop_loss_triggered),
+    t,
+  );
   const planProgress = graph.plan_progress ?? null;
   const planProgressLabel = formatDualLayerPlanProgress(planProgress, t);
   const bg = graph.benchmark_guard ?? null;
@@ -228,6 +246,11 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
   const maxRoleTokens = breakdown.reduce((m, b) => Math.max(m, b.total_tokens ?? 0), 0);
 
   const resolveDepLabel = (depKey: string) => nodeLabelByStepOrId.get(depKey) ?? depKey;
+
+  const selectNode = (nodeId: string) => {
+    setSelectedNodeId(nodeId);
+    setUserPinned(true);
+  };
 
   const renderNodeCard = (node: DynamicGraphNode) => {
     const tone = nodeTone(node);
@@ -237,6 +260,7 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
     const isEscalatedArgus = node.kind === "argus" && node.verdict === "stop_loss";
     const livePreview = ghost ? null : latestActionPreview(node);
     const depNames = (node.plan_depends_on ?? []).map(resolveDepLabel);
+
     return (
       <button
         key={node.node_id}
@@ -250,10 +274,7 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
         data-tone={tone}
         data-selected={isSelected ? "true" : "false"}
         aria-pressed={isSelected}
-        onClick={() => {
-          setSelectedNodeId(node.node_id);
-          setUserPinned(true);
-        }}
+        onClick={() => selectNode(node.node_id)}
       >
         <div className="dg-node-top">
           <span className="dg-node-god">
@@ -261,7 +282,9 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
             <span>
               {node.god}
               {node.kind === "worker" && !ghost ? ` · ${node.role}` : ""}
-              {ghost && node.subtitle ? ` · ${node.subtitle.split("·").pop()?.trim() ?? ""}` : ""}
+              {ghost && node.subtitle
+                ? ` · ${node.subtitle.split("·").pop()?.trim() ?? ""}`
+                : ""}
             </span>
           </span>
           <span
@@ -284,7 +307,10 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
         {!ghost ? (
           <div className="dg-node-metrics">
             {node.plan_step_id ? (
-              <span className="dg-materialized-chip" data-testid="dg-materialized-step-chip">
+              <span
+                className="dg-materialized-tag"
+                data-testid="dg-materialized-step-chip"
+              >
                 {t("兑现 {id}", { id: node.plan_step_id })}
               </span>
             ) : null}
@@ -300,15 +326,24 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
             {node.duration_ms != null && node.duration_ms > 0 ? (
               <span>{formatDurationMs(node.duration_ms)}</span>
             ) : null}
-            {(node.total_tokens ?? 0) > 0 ? <span>{formatNum(node.total_tokens ?? 0)} tok</span> : null}
+            {(node.total_tokens ?? 0) > 0 ? (
+              <span>{formatNum(node.total_tokens ?? 0)} tok</span>
+            ) : null}
             {(node.changed_files_count ?? 0) > 0 ? (
               <span>{t("{count} 文件", { count: node.changed_files_count ?? 0 })}</span>
             ) : null}
-            {node.kind === "argus" && ((node.blocking_count ?? 0) > 0 || (node.advisory_count ?? 0) > 0) ? (
-              <span>
-                {(node.blocking_count ?? 0) > 0 ? `${t("红牌")} ${node.blocking_count}` : ""}
-                {(node.blocking_count ?? 0) > 0 && (node.advisory_count ?? 0) > 0 ? " · " : ""}
-                {(node.advisory_count ?? 0) > 0 ? `${t("黄牌")} ${node.advisory_count}` : ""}
+            {node.kind === "argus" &&
+            ((node.blocking_count ?? 0) > 0 || (node.advisory_count ?? 0) > 0) ? (
+              <span className="dg-node-cards-count" data-tone={(node.blocking_count ?? 0) > 0 ? "bad" : "warn"}>
+                {(node.blocking_count ?? 0) > 0
+                  ? `${t("红牌")} ${node.blocking_count}`
+                  : ""}
+                {(node.blocking_count ?? 0) > 0 && (node.advisory_count ?? 0) > 0
+                  ? " · "
+                  : ""}
+                {(node.advisory_count ?? 0) > 0
+                  ? `${t("黄牌")} ${node.advisory_count}`
+                  : ""}
               </span>
             ) : null}
           </div>
@@ -326,7 +361,11 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
           </div>
         )}
         {livePreview ? (
-          <div className="dg-node-live-action" data-testid="dg-node-live-action" title={livePreview}>
+          <div
+            className="dg-node-live-action"
+            data-testid="dg-node-live-action"
+            title={livePreview}
+          >
             <span aria-hidden="true">{node.status === "running" ? "▶" : "•"}</span>
             <span>{livePreview}</span>
           </div>
@@ -350,10 +389,10 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
         <div className="dg-header-title">
           <span className="dg-kicker">{t("动态事件执行图")}</span>
           <span className="dg-sub">
-            {t("实线 MCP 事实 · 虚线动态计划与尾端必过护栏")}
+            {t("实线波次事实 · 虚线计划与必过护栏")}
           </span>
         </div>
-        <div className="dg-header-pills">
+        <div className="dg-header-metrics">
           {planProgressLabel ? (
             <span
               className="dg-metric-item"
@@ -376,18 +415,89 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
           <span className="dg-metric-item">
             {t("总 Token {count}", { count: formatNum(graph.total_tokens ?? 0) })}
           </span>
-          {verdictPill ? (
-            <span className="dg-pill" data-tone={verdictPill.tone} data-testid="dg-verdict-pill">
-              {verdictPill.label}
+          {verdictMeta ? (
+            <span
+              className="dg-verdict-status"
+              data-tone={verdictMeta.tone}
+              data-testid="dg-verdict-pill"
+            >
+              <span className="dg-dot" data-tone={verdictMeta.tone} aria-hidden="true" />
+              <span>{verdictMeta.label}</span>
             </span>
           ) : null}
         </div>
       </header>
 
+      {plan.context.nodes.length > 0 ? (
+        <nav
+          className="dg-context-bar"
+          data-testid="dg-context-breadcrumb"
+          aria-label={t("主控上下文")}
+        >
+          <div className="dg-context-trail">
+            {plan.context.nodes.map((ctxNode, idx) => {
+              const tone = nodeTone(ctxNode);
+              const isSelected = selected?.node_id === ctxNode.node_id;
+              const meta = formatContextMeta(ctxNode, formatNum, t);
+              return (
+                <div key={ctxNode.node_id} className="dg-context-segment">
+                  {idx > 0 ? (
+                    <ChevronRight
+                      className="dg-context-sep size-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <button
+                    type="button"
+                    className="dg-crumb-node"
+                    data-node-id={ctxNode.node_id}
+                    data-node-kind={ctxNode.kind}
+                    data-tone={tone}
+                    data-selected={isSelected ? "true" : "false"}
+                    aria-pressed={isSelected}
+                    onClick={() => selectNode(ctxNode.node_id)}
+                  >
+                    <span className="dg-dot" data-tone={tone} aria-hidden="true" />
+                    <span className="dg-crumb-name">{ctxNode.title}</span>
+                    {meta ? <span className="dg-crumb-meta">({meta})</span> : null}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <span
+            className="dg-context-hint"
+            data-active={isContextSelected ? "true" : "false"}
+          >
+            {isContextSelected ? t("正在查看主控白盒") : t("点击查看主控详情")}
+          </span>
+        </nav>
+      ) : null}
+
       {bg ? (
         <div className="dg-benchmark-strip" data-testid="dg-benchmark-guard">
-          <span className="dg-pill" data-tone={bg.latest_decision === "keep" ? "ok" : bg.latest_decision === "revert" ? "warn" : "live"}>
-            benchmark_guard · {bg.latest_decision || "frozen"}
+          <span
+            className="dg-bench-status"
+            data-tone={
+              bg.latest_decision === "keep"
+                ? "ok"
+                : bg.latest_decision === "revert"
+                  ? "warn"
+                  : "live"
+            }
+          >
+            <span
+              className="dg-dot"
+              data-tone={
+                bg.latest_decision === "keep"
+                  ? "ok"
+                  : bg.latest_decision === "revert"
+                    ? "warn"
+                    : "live"
+              }
+              aria-hidden="true"
+            />
+            <span>benchmark_guard · {bg.latest_decision || "frozen"}</span>
           </span>
           {bg.baseline != null ? (
             <span className="dg-bench-metric">
@@ -398,11 +508,14 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
                   {t("最佳")} <strong>{bg.best}</strong>
                 </>
               ) : null}
-              {bg.delta_pct != null ? ` (${bg.delta_pct > 0 ? "+" : ""}${bg.delta_pct.toFixed(2)}%)` : ""}
+              {bg.delta_pct != null
+                ? ` (${bg.delta_pct > 0 ? "+" : ""}${bg.delta_pct.toFixed(2)}%)`
+                : ""}
             </span>
           ) : null}
           <span className="dg-bench-metric">
-            {t("轮次")} {bg.rounds ?? 0} · keep {bg.kept_count ?? 0} / revert {bg.reverted_count ?? 0}
+            {t("轮次")} {bg.rounds ?? 0} · keep {bg.kept_count ?? 0} / revert{" "}
+            {bg.reverted_count ?? 0}
           </span>
           {bg.latest_hypothesis ? (
             <span className="dg-bench-hyp" title={bg.latest_hypothesis}>
@@ -413,149 +526,95 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
       ) : null}
 
       <div
-        className="dg-flow"
-        data-dual-worker={hasDualWorkerColumns ? "true" : "false"}
+        className="dg-wave-canvas"
+        data-testid="dg-wave-canvas"
+        data-col-count={plan.columns.length}
+        data-dense={plan.columns.length >= 4 ? "true" : "false"}
+        data-retry-loop={plan.hasRetryLoop ? "true" : "false"}
         role="group"
-        aria-label={t("动态角色拓扑流")}
+        aria-label={t("波次执行拓扑")}
       >
-        <div className="dg-lane" data-lane="zeus">
-          <div className="dg-lane-head">
-            <span>Zeus · {t("派单/裁决")}</span>
-            <span className="dg-lane-count">{zeusNodes.length}</span>
+        {plan.columns.length === 0 ? (
+          <div className="dg-empty-slot">
+            {t("等待 Hermes 派发首个施工波次…")}
           </div>
-          <div className="dg-lane-nodes">{zeusNodes.map(renderNodeCard)}</div>
-        </div>
-
-        <div className="dg-connector" aria-hidden="true">
-          <span className="dg-connector-arrow">→</span>
-          <span className="dg-connector-label">{t("派单")}</span>
-        </div>
-
-        <div className="dg-lane" data-lane="hermes">
-          <div className="dg-lane-head">
-            <span>Hermes · {t("总管编排")}</span>
-            <span className="dg-lane-count">{hermesNodes.length}</span>
-          </div>
-          <div className="dg-lane-nodes">{hermesNodes.map(renderNodeCard)}</div>
-        </div>
-
-        <div
-          className="dg-connector"
-          data-planned={actualWorkerNodes.length === 0 && plannedWorkerNodes.length > 0 ? "true" : "false"}
-          aria-hidden="true"
-        >
-          <span className="dg-connector-arrow">→</span>
-          <span className="dg-connector-label">
-            {actualWorkerNodes.length === 0 && plannedWorkerNodes.length > 0
-              ? t("计划路线")
-              : t("拆解派工")}
-          </span>
-        </div>
-
-        <div className="dg-lane" data-lane="worker">
-          <div className="dg-lane-head">
-            <span>Hephaestus · {t("执行与计划")}</span>
-            <span className="dg-lane-count">
-              {actualWorkerNodes.length}
-              {plannedWorkerNodes.length > 0 ? ` +${plannedWorkerNodes.length}` : ""}
-            </span>
-          </div>
-          {hasDualWorkerColumns ? (
-            <div className="dg-worker-split" data-testid="dg-worker-dual-split">
-              <div className="dg-lane-nodes">{actualWorkerNodes.map(renderNodeCard)}</div>
-              <div className="dg-split-connector" aria-hidden="true">
-                <span className="dg-split-arrow">⇢</span>
-                <span className="dg-split-label">{t("计划")}</span>
-              </div>
-              <div className="dg-lane-nodes">
-                {plannedWorkerNodes.map((pNode, idx) => (
-                  <div key={pNode.node_id} className="dg-planned-stack-item">
-                    {idx > 0 ? (
-                      <div className="dg-inline-edge-step" aria-hidden="true">
-                        <span className="dg-inline-edge-arrow">⇣</span>
-                        <span>
-                          {(pNode.plan_depends_on ?? []).length > 0 ? t("计划依赖") : t("顺序计划")}
-                        </span>
-                      </div>
-                    ) : null}
-                    {renderNodeCard(pNode)}
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <div className="dg-lane-nodes">
-              {actualWorkerNodes.map(renderNodeCard)}
-              {plannedWorkerNodes.length > 0 ? (
-                plannedWorkerNodes.map((pNode, idx) => (
-                  <div key={pNode.node_id} className="dg-planned-stack-item">
-                    {idx > 0 ? (
-                      <div className="dg-inline-edge-step" aria-hidden="true">
-                        <span className="dg-inline-edge-arrow">⇣</span>
-                        <span>
-                          {(pNode.plan_depends_on ?? []).length > 0 ? t("计划依赖") : t("顺序计划")}
-                        </span>
-                      </div>
-                    ) : null}
-                    {renderNodeCard(pNode)}
-                  </div>
-                ))
-              ) : actualWorkerNodes.length === 0 ? (
-                <div className="dg-empty-slot">{t("等待 Hermes 派发编码工兵…")}</div>
-              ) : null}
-            </div>
-          )}
-        </div>
-
-        <div
-          className="dg-connector"
-          data-planned={actualArgusNodes.length === 0 && fenceTailNodes.length > 0 ? "true" : "false"}
-          aria-hidden="true"
-        >
-          <span className="dg-connector-arrow">→</span>
-          <span className="dg-connector-label">
-            {actualArgusNodes.length === 0 && fenceTailNodes.length > 0
-              ? t("必过护栏")
-              : t("独立验货")}
-          </span>
-        </div>
-
-        <div className="dg-lane" data-lane="argus">
-          <div className="dg-lane-head">
-            <span>Argus · {t("验货与交付护栏")}</span>
-            <span className="dg-lane-count">
-              {actualArgusNodes.length}
-              {fenceTailNodes.length > 0 ? ` +${fenceTailNodes.length}` : ""}
-            </span>
-          </div>
-          <div className="dg-lane-nodes">
-            {actualArgusNodes.map(renderNodeCard)}
-            {fenceTailNodes.length > 0 ? (
-              <>
-                {actualArgusNodes.length > 0 ? (
-                  <div className="dg-inline-edge" data-testid="dg-fence-divider" aria-hidden="true">
-                    <span className="dg-inline-edge-line" />
-                    <span className="dg-inline-edge-label">{t("尾端交付护栏")}</span>
-                    <span className="dg-inline-edge-line" />
+        ) : (
+          plan.columns.map((col) => {
+            const conn = col.connectorBefore;
+            const colTitle = localizeColumnTitle(col, t);
+            const colSub = localizeColumnSubtitle(col, t);
+            return (
+              <div key={col.id} className="dg-wave-track">
+                {conn ? (
+                  <div
+                    className="dg-wave-connector"
+                    data-connector-kind={conn.kind}
+                    data-planned={conn.isPlanned ? "true" : "false"}
+                    aria-hidden="true"
+                  >
+                    <span className="dg-wave-connector-icon">
+                      {conn.kind === "retry" ? (
+                        <RotateCcw className="size-3.5 shrink-0" />
+                      ) : (
+                        <ArrowRight className="size-3.5 shrink-0" />
+                      )}
+                    </span>
+                    <span className="dg-wave-connector-label">{t(conn.label)}</span>
                   </div>
                 ) : null}
-                {fenceTailNodes.map((fNode, idx) => (
-                  <div key={fNode.node_id} className="dg-planned-stack-item">
-                    {idx > 0 ? (
-                      <div className="dg-inline-edge-step" aria-hidden="true">
-                        <span className="dg-inline-edge-arrow">⇣</span>
-                        <span>{t("验货通过后交付")}</span>
-                      </div>
-                    ) : null}
-                    {renderNodeCard(fNode)}
+
+                <div
+                  className="dg-wave-col"
+                  data-wave-col-id={col.id}
+                  data-wave-kind={col.kind}
+                  data-wave-tone={col.tone}
+                  data-final-pass={col.isFinalPass ? "true" : "false"}
+                  data-retry-loop={col.isRetryLoop ? "true" : "false"}
+                  data-parallel={col.isParallel ? "true" : "false"}
+                >
+                  <div className="dg-wave-head">
+                    <span className="dg-wave-title">{colTitle}</span>
+                    <span className="dg-wave-meta" data-tone={col.tone}>
+                      {colSub ?? col.nodes.length}
+                    </span>
                   </div>
-                ))}
-              </>
-            ) : actualArgusNodes.length === 0 ? (
-              <div className="dg-empty-slot">{t("尚未进入独立验货轮次")}</div>
-            ) : null}
-          </div>
-        </div>
+
+                  <div className="dg-wave-nodes">
+                    {col.kind === "planned"
+                      ? col.nodes.map((pNode, idx) => (
+                          <div key={pNode.node_id} className="dg-planned-stack-item">
+                            {idx > 0 && !col.isParallel ? (
+                              <div className="dg-inline-edge-step" aria-hidden="true">
+                                <span className="dg-inline-edge-arrow">⇣</span>
+                                <span>
+                                  {(pNode.plan_depends_on ?? []).length > 0
+                                    ? t("计划依赖")
+                                    : t("顺序计划")}
+                                </span>
+                              </div>
+                            ) : null}
+                            {renderNodeCard(pNode)}
+                          </div>
+                        ))
+                      : col.kind === "fence"
+                        ? col.nodes.map((fNode, idx) => (
+                            <div key={fNode.node_id} className="dg-planned-stack-item">
+                              {idx > 0 ? (
+                                <div className="dg-inline-edge-step" aria-hidden="true">
+                                  <span className="dg-inline-edge-arrow">⇣</span>
+                                  <span>{t("验货通过后交付")}</span>
+                                </div>
+                              ) : null}
+                              {renderNodeCard(fNode)}
+                            </div>
+                          ))
+                        : col.nodes.map(renderNodeCard)}
+                  </div>
+                </div>
+              </div>
+            );
+          })
+        )}
       </div>
 
       {selected ? (
@@ -578,8 +637,9 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
               </span>
             </div>
             <div className="dg-inspector-stats">
-              <span className="dg-pill" data-tone={nodeTone(selected)}>
-                {statusBadgeLabel(selected, t)}
+              <span className="dg-inspector-status" data-tone={nodeTone(selected)}>
+                <span className="dg-dot" data-tone={nodeTone(selected)} aria-hidden="true" />
+                <span>{statusBadgeLabel(selected, t)}</span>
               </span>
               {selected.plan_step_id && !isGhostNode(selected) ? (
                 <span className="dg-metric-item" data-tone="ok">
@@ -654,9 +714,13 @@ export function DynamicExecutionGraph({ graph, onJumpEvent }: DynamicExecutionGr
                         <span className="dg-action-mark" data-tone={aTone} aria-hidden="true">
                           <ActionStatusIcon status={act.status} />
                         </span>
-                        {act.tool_name ? <code className="dg-action-tool">{act.tool_name}</code> : null}
+                        {act.tool_name ? (
+                          <code className="dg-action-tool">{act.tool_name}</code>
+                        ) : null}
                         <span className="dg-action-label">{act.label}</span>
-                        {act.detail ? <span className="dg-action-detail">{act.detail}</span> : null}
+                        {act.detail ? (
+                          <span className="dg-action-detail">{act.detail}</span>
+                        ) : null}
                         {act.duration_ms != null && act.duration_ms > 0 ? (
                           <span className="dg-role-meta">{formatDurationMs(act.duration_ms)}</span>
                         ) : null}

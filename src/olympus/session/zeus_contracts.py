@@ -624,6 +624,29 @@ AsyncBridgeEscalationCallback = Callable[
 ]
 
 
+@dataclass(frozen=True)
+class AsyncDelegationCompletionEvent:
+    """Immutable terminal-state payload emitted when an async project delegation finishes."""
+
+    project: ProjectRecord
+    delegation_id: str
+    zeus_thread_id: str
+    status: Literal["completed", "failed"]
+    objective: str
+    assistant_reply: str
+    summary: str
+    hermes_thread_id: str | None = None
+    merged_run_ids: tuple[str, ...] = ()
+    result: ZeusProjectDelegationResult | None = None
+    error: str | None = None
+
+
+AsyncBridgeCompletionCallback = Callable[
+    [AsyncDelegationCompletionEvent],
+    None,
+]
+
+
 def _detect_registered_project_hijack(
     prompt: str,
     active_projects: Sequence[ProjectRecord],

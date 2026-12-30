@@ -501,6 +501,10 @@ export const EN: Record<string, string> = {
   "已复制": "Copied",
   "复制代码": "Copy code",
   "任务项": "Task item",
+  "验货截图": "Verification screenshot",
+  "新标签页打开": "Open in new tab",
+  "关闭图片预览": "Close image preview",
+  "查看大图": "View full image",
 
   // Running-turn Steer / Queue / Cancel & Composer Shortcuts
   "中途插话或排队失败": "Failed to steer or queue message",

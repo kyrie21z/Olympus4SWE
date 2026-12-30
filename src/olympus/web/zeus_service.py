@@ -79,7 +79,15 @@ from olympus.session.zeus import (
     ZeusTurnCancelledError,
     discover_hermes_orchestrator_run_ids_readonly,
 )
+from olympus.session.zeus_contracts import AsyncDelegationCompletionEvent
 from olympus.web.supervisor import RunSupervisor
+from olympus.web.zeus_completion_report import (
+    build_completion_summary_prompts,
+    build_deterministic_completion_report,
+    completion_report_message_id,
+    extract_completion_dossier,
+    reconcile_completion_markdown,
+)
 from olympus.web.zeus_schemas import (
     ArchiveProjectRequest,
     CancelZeusTurnRequest,
@@ -430,13 +438,18 @@ class ZeusWebBridge:
         store: RunStore,
         supervisor: RunSupervisor,
         zeus_service_factory: Callable[..., Any] | None = None,
+        completion_report_timeout_seconds: float = 45.0,
     ) -> None:
         self.olympus_home = Path(olympus_home).expanduser().resolve()
         self.workspace_root = Path(workspace_root).expanduser().resolve()
         self.run_store = store
         self.supervisor = supervisor
         self._zeus_service_factory = zeus_service_factory
+        self._completion_report_timeout_seconds = max(
+            0.5, float(completion_report_timeout_seconds)
+        )
         self._lock = threading.Lock()
+        self._thread_cond = threading.Condition(self._lock)
         self._runtime_config_lock = threading.Lock()
         self._delegation_sync_locks: weakref.WeakValueDictionary[str, _WeakLock] = (
             weakref.WeakValueDictionary()
@@ -455,6 +468,10 @@ class ZeusWebBridge:
         self._cancel_events_by_turn: dict[str, threading.Event] = {}
         self._cancel_reason_by_turn: dict[str, str] = {}
         self._queued_by_thread: dict[str, list[_QueuedTurnEntry]] = {}
+        self._pending_completions_by_thread: dict[str, list[AsyncDelegationCompletionEvent]] = {}
+        self._active_completion_threads: set[str] = set()
+        self._reported_completion_ids: set[str] = set()
+        self._thread_locale_by_thread: dict[str, str] = {}
         self._distilling_threads: set[str] = set()
         self._version = 0
         self._worker_threads: set[threading.Thread] = set()
@@ -751,6 +768,36 @@ class ZeusWebBridge:
                         post_run_ids,
                     ) != pre_state:
                         changed += 1
+                    if (
+                        pre_del.status not in ("completed", "failed")
+                        and new_status in ("completed", "failed")
+                        and post_del is not None
+                        and post_del.project_id
+                    ):
+                        has_active_esc = any(
+                            e.status in ("open", "awaiting_user")
+                            for e in post_store.list_escalations(
+                                delegation_id=post_del.delegation_id
+                            )
+                        )
+                        if not has_active_esc:
+                            proj = post_store.find_project(post_del.project_id)
+                            if proj is not None:
+                                self.enqueue_delegation_completion_report(
+                                    AsyncDelegationCompletionEvent(
+                                        project=proj,
+                                        delegation_id=post_del.delegation_id,
+                                        zeus_thread_id=post_del.zeus_thread_id,
+                                        status=(
+                                            "completed" if new_status == "completed" else "failed"
+                                        ),
+                                        objective=post_del.objective,
+                                        assistant_reply=post_del.summary,
+                                        summary=post_del.summary,
+                                        hermes_thread_id=post_del.target_hermes_thread_id,
+                                        merged_run_ids=tuple(post_del.dispatched_run_ids),
+                                    )
+                                )
             finally:
                 del_lock.release()
 
@@ -884,6 +931,7 @@ class ZeusWebBridge:
             "base_url": base_url,
             "record_only": record_only,
             "control_plane": control_plane,
+            "on_delegation_completion": self._handle_async_delegation_completion,
         }
         sig = inspect.signature(self._zeus_service_factory)
         params = sig.parameters
@@ -1004,6 +1052,7 @@ class ZeusWebBridge:
         return ZeusService(
             provider=llm_provider,
             router_provider=router_llm,
+            on_delegation_completion=self._handle_async_delegation_completion,
             config=ZeusConfig(
                 olympus_home=self.olympus_home,
                 record_only=record_only,
@@ -1765,6 +1814,9 @@ class ZeusWebBridge:
                 locale=req.locale,
             )
             self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
+            if req.locale:
+                with self._lock:
+                    self._thread_locale_by_thread[thread_id] = req.locale
             self._spawn_turn_worker(
                 turn_id=turn.turn_id,
                 entry=entry,
@@ -1845,6 +1897,9 @@ class ZeusWebBridge:
 
         if started_turn is not None:
             self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
+            if req.locale:
+                with self._lock:
+                    self._thread_locale_by_thread[thread_id] = req.locale
             self._spawn_turn_worker(
                 turn_id=started_turn[0].turn_id,
                 entry=entry,
@@ -1946,6 +2001,9 @@ class ZeusWebBridge:
 
         if started_fallback is not None:
             self._maybe_derive_thread_title(thread_id, existing_thread.title, title_seed)
+            if req.locale:
+                with self._lock:
+                    self._thread_locale_by_thread[thread_id] = req.locale
             self._spawn_turn_worker(
                 turn_id=started_fallback[0].turn_id,
                 entry=entry,
@@ -2023,11 +2081,18 @@ class ZeusWebBridge:
         cancel_event = initial_cancel_event
         try:
             while True:
+                with self._lock:
+                    while (
+                        thread_id in self._active_completion_threads
+                        and not cancel_event.is_set()
+                    ):
+                        self._thread_cond.wait(timeout=0.25)
                 update_fields = self._execute_single_turn(
                     turn_id=turn_id,
                     entry=entry,
                     cancel_event=cancel_event,
                 )
+                spawn_completion = False
                 with self._lock:
                     cur = self._turns.get(turn_id)
                     if cur is not None:
@@ -2050,9 +2115,19 @@ class ZeusWebBridge:
                     else:
                         if self._active_turn_by_thread.get(thread_id) == turn_id:
                             self._active_turn_by_thread.pop(thread_id, None)
+                        if (
+                            self._pending_completions_by_thread.get(thread_id)
+                            and thread_id not in self._active_completion_threads
+                        ):
+                            self._active_completion_threads.add(thread_id)
+                            spawn_completion = True
                         self._version += 1
+                        self._thread_cond.notify_all()
                         break
+            if spawn_completion:
+                self._spawn_completion_worker(thread_id)
         finally:
+            spawn_completion_finally = False
             with self._lock:
                 if self._active_turn_by_thread.get(thread_id) == turn_id:
                     cur = self._turns.get(turn_id)
@@ -2072,6 +2147,281 @@ class ZeusWebBridge:
                 self._cancel_events_by_turn.pop(turn_id, None)
                 self._cancel_reason_by_turn.pop(turn_id, None)
                 self._worker_threads.discard(threading.current_thread())
+                if (
+                    thread_id not in self._active_turn_by_thread
+                    and self._pending_completions_by_thread.get(thread_id)
+                    and thread_id not in self._active_completion_threads
+                ):
+                    self._active_completion_threads.add(thread_id)
+                    spawn_completion_finally = True
+                self._thread_cond.notify_all()
+            if spawn_completion_finally:
+                self._spawn_completion_worker(thread_id)
+
+    def _has_completion_report_message(self, delegation_id: str) -> bool:
+        if not self.global_db_path.is_file():
+            return False
+        msg_id = completion_report_message_id(delegation_id)
+        try:
+            with contextlib.closing(open_sqlite_readonly(self.global_db_path, timeout=2.0)) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM zeus_messages WHERE message_id = ? LIMIT 1",
+                    (msg_id,),
+                ).fetchone()
+                return row is not None
+        except (sqlite3.Error, OSError):
+            return False
+
+    def _handle_async_delegation_completion(
+        self,
+        event: AsyncDelegationCompletionEvent,
+    ) -> None:
+        self.enqueue_delegation_completion_report(event)
+
+    def enqueue_delegation_completion_report(
+        self,
+        event: AsyncDelegationCompletionEvent,
+    ) -> bool:
+        """Schedule a strictly idempotent, read-only Zeus completion report for ``event``.
+
+        Returns ``True`` when accepted for reporting and ``False`` when deduplicated,
+        non-terminal, or missing a target Zeus thread.
+        """
+        if event.status not in ("completed", "failed"):
+            return False
+        delegation_id = (event.delegation_id or "").strip()
+        if not delegation_id:
+            return False
+
+        thread_id = (event.zeus_thread_id or "").strip()
+        if not thread_id:
+            with contextlib.suppress(Exception):
+                delegation = self._readonly_store().find_delegation(delegation_id)
+                if delegation is not None:
+                    thread_id = delegation.zeus_thread_id.strip()
+        if not thread_id:
+            return False
+
+        try:
+            if self._readonly_store().find_zeus_thread(thread_id) is None:
+                return False
+        except Exception:  # noqa: BLE001 - defensive probe
+            return False
+
+        if self._has_completion_report_message(delegation_id):
+            with self._lock:
+                self._reported_completion_ids.add(delegation_id)
+            return False
+
+        normalized_event = (
+            event
+            if event.zeus_thread_id == thread_id
+            else AsyncDelegationCompletionEvent(
+                project=event.project,
+                delegation_id=delegation_id,
+                zeus_thread_id=thread_id,
+                status=event.status,
+                objective=event.objective,
+                assistant_reply=event.assistant_reply,
+                summary=event.summary,
+                hermes_thread_id=event.hermes_thread_id,
+                merged_run_ids=event.merged_run_ids,
+                result=event.result,
+                error=event.error,
+            )
+        )
+
+        spawn_now = False
+        with self._lock:
+            if delegation_id in self._reported_completion_ids:
+                return False
+            self._reported_completion_ids.add(delegation_id)
+            self._pending_completions_by_thread.setdefault(thread_id, []).append(
+                normalized_event
+            )
+            active_turn_id = self._active_turn_by_thread.get(thread_id)
+            active_turn = (
+                self._turns.get(active_turn_id) if active_turn_id is not None else None
+            )
+            user_turn_busy = active_turn is not None and active_turn.status == "running"
+            if not user_turn_busy and thread_id not in self._active_completion_threads:
+                self._active_completion_threads.add(thread_id)
+                spawn_now = True
+
+        if spawn_now:
+            self._spawn_completion_worker(thread_id)
+        return True
+
+    def _spawn_completion_worker(self, thread_id: str) -> None:
+        worker = threading.Thread(
+            target=self._run_completion_worker,
+            kwargs={"thread_id": thread_id},
+            name=f"zeus-completion-{thread_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._worker_threads.add(worker)
+        worker.start()
+
+    def _run_completion_worker(self, *, thread_id: str) -> None:
+        try:
+            while True:
+                with self._lock:
+                    queue = self._pending_completions_by_thread.get(thread_id)
+                    if not queue:
+                        self._pending_completions_by_thread.pop(thread_id, None)
+                        self._active_completion_threads.discard(thread_id)
+                        self._thread_cond.notify_all()
+                        return
+                    event = queue.pop(0)
+                    if not queue:
+                        self._pending_completions_by_thread.pop(thread_id, None)
+
+                try:
+                    self._execute_single_completion_report(thread_id=thread_id, event=event)
+                except Exception:  # noqa: BLE001 - never crash background completion worker
+                    logger.exception(
+                        "Unexpected failure generating Zeus completion report for %s",
+                        event.delegation_id,
+                    )
+
+                with self._lock:
+                    # If a user turn is waiting on this thread, yield cleanly before draining
+                    # any further queued completions; the turn worker will re-spawn us after.
+                    if thread_id in self._active_turn_by_thread:
+                        self._active_completion_threads.discard(thread_id)
+                        self._thread_cond.notify_all()
+                        return
+        finally:
+            with self._lock:
+                self._active_completion_threads.discard(thread_id)
+                self._worker_threads.discard(threading.current_thread())
+                self._thread_cond.notify_all()
+
+    def _detect_thread_locale(
+        self,
+        thread_id: str,
+        recent_history: Sequence[ZeusMessage],
+    ) -> str:
+        with self._lock:
+            cached = self._thread_locale_by_thread.get(thread_id)
+        if cached:
+            return cached
+        for msg in reversed(recent_history):
+            if msg.role == "user" and msg.content.strip():
+                has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in msg.content)
+                return "zh" if has_cjk else "en"
+        return "zh"
+
+    def _execute_single_completion_report(
+        self,
+        *,
+        thread_id: str,
+        event: AsyncDelegationCompletionEvent,
+    ) -> None:
+        if self._has_completion_report_message(event.delegation_id):
+            return
+        ro_store = self._readonly_store()
+        thread = ro_store.find_zeus_thread(thread_id)
+        if thread is None:
+            return
+        recent_history = ro_store.list_zeus_messages(
+            thread_id,
+            generation=thread.generation,
+        )[-6:]
+        locale = self._detect_thread_locale(thread_id, recent_history)
+
+        dossier = extract_completion_dossier(
+            olympus_home=self.olympus_home,
+            project=event.project,
+            delegation_id=event.delegation_id,
+            zeus_thread_id=thread_id,
+            status=event.status,
+            objective=event.objective,
+            assistant_reply=event.assistant_reply,
+            summary=event.summary,
+            merged_run_ids=event.merged_run_ids,
+            error=event.error,
+        )
+        system_instructions, user_prompt = build_completion_summary_prompts(
+            dossier,
+            recent_history=recent_history,
+            locale=locale,
+        )
+
+        report_markdown = ""
+        try:
+            zeus = self._build_zeus_service(control_plane=False)
+            summary_fn = getattr(zeus, "run_readonly_completion_summary", None)
+            if callable(summary_fn):
+                raw_text = str(
+                    summary_fn(
+                        prompt=user_prompt,
+                        system_instructions=system_instructions,
+                        project=event.project,
+                        timeout_seconds=self._completion_report_timeout_seconds,
+                    )
+                    or ""
+                )
+                report_markdown = reconcile_completion_markdown(raw_text, dossier)
+        except Exception as exc:  # noqa: BLE001 - deterministic fallback guarantees delivery
+            logger.warning(
+                "Zeus readonly completion summary failed for delegation %s (%s); "
+                "using deterministic fallback: %s",
+                event.delegation_id,
+                event.project.slug,
+                exc,
+            )
+            report_markdown = ""
+
+        if not report_markdown.strip():
+            report_markdown = build_deterministic_completion_report(
+                dossier,
+                locale=locale,
+            )
+
+        msg_id = completion_report_message_id(event.delegation_id)
+        try:
+            self._writable_store().append_zeus_message(
+                thread_id=thread_id,
+                role="assistant",
+                content=report_markdown,
+                message_id=msg_id,
+                generation=thread.generation,
+                project_id=event.project.project_id,
+                project_slug=event.project.slug,
+                delegations=(),
+                tool_trace=(),
+            )
+            self._bump_version()
+        except sqlite3.IntegrityError:
+            pass
+
+    def wait_for_completion_reports(
+        self,
+        *,
+        thread_id: str | None = None,
+        timeout: float = 10.0,
+    ) -> bool:
+        """Wait until pending/active completion reports finish (for tests/shutdown)."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._lock:
+            while True:
+                if thread_id is not None:
+                    busy = (
+                        thread_id in self._active_completion_threads
+                        or bool(self._pending_completions_by_thread.get(thread_id))
+                    )
+                else:
+                    busy = bool(self._active_completion_threads) or any(
+                        bool(q) for q in self._pending_completions_by_thread.values()
+                    )
+                if not busy:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._thread_cond.wait(timeout=min(0.25, remaining))
 
     def _execute_single_turn(
         self,
@@ -2733,6 +3083,41 @@ class ZeusWebBridge:
             downstream_applied = packet.status == "applied"
             if not idempotent_replay:
                 self._distill_pending_overrides_safe(trigger="resolve_escalation")
+                if (
+                    downstream_applied
+                    and res.get("next_escalation") is None
+                    and target_delegation_id
+                ):
+                    post_del = store.find_delegation(target_delegation_id)
+                    if (
+                        post_del is not None
+                        and post_del.status in ("completed", "failed")
+                        and post_del.project_id
+                    ):
+                        has_active_esc = any(
+                            e.status in ("open", "awaiting_user")
+                            for e in store.list_escalations(delegation_id=post_del.delegation_id)
+                        )
+                        if not has_active_esc:
+                            proj = store.find_project(post_del.project_id)
+                            if proj is not None:
+                                self.enqueue_delegation_completion_report(
+                                    AsyncDelegationCompletionEvent(
+                                        project=proj,
+                                        delegation_id=post_del.delegation_id,
+                                        zeus_thread_id=post_del.zeus_thread_id,
+                                        status=(
+                                            "completed"
+                                            if post_del.status == "completed"
+                                            else "failed"
+                                        ),
+                                        objective=post_del.objective,
+                                        assistant_reply=post_del.summary,
+                                        summary=post_del.summary,
+                                        hermes_thread_id=post_del.target_hermes_thread_id,
+                                        merged_run_ids=tuple(post_del.dispatched_run_ids),
+                                    )
+                                )
             return EscalationResolveResponse(
                 escalation=self._project_escalation(packet, slug_map),
                 idempotent_replay=idempotent_replay,

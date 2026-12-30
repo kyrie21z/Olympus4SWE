@@ -61,3 +61,11 @@
 .zeus-markdown .hljs-deletion {
   color: var(--syntax-deletion);
 }
+
+.zeus-markdown .zeus-md-media-grid > br {
+  display: none;
+}
+
+.zeus-markdown .zeus-md-media-grid .zeus-md-image {
+  max-height: 15rem;
+}

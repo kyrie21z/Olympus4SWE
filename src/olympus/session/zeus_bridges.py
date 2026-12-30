@@ -42,7 +42,9 @@ from olympus.session.stall_guard import (
     DEFAULT_SAFETY_MAX_STEPS,
 )
 from olympus.session.zeus_contracts import (
+    AsyncBridgeCompletionCallback,
     AsyncBridgeEscalationCallback,
+    AsyncDelegationCompletionEvent,
     ScratchDirectRunner,
     ZeusConfig,
     ZeusProjectDelegationResult,
@@ -200,18 +202,73 @@ class ProjectHermesBridgeRunner:
         config: ZeusConfig,
         store: GlobalStore | None = None,
         on_escalation: AsyncBridgeEscalationCallback | None = None,
+        on_completion: AsyncBridgeCompletionCallback | None = None,
     ) -> None:
         self._provider = provider
         self._config = config
         self._store = store
         self._on_escalation = on_escalation
+        self._on_completion = on_completion
         self._lock = threading.Lock()
         self._owned_futures: set[Future[ZeusProjectDelegationResult]] = set()
+        self._completion_notified_ids: set[str] = set()
         self._closed = False
         self._coordinator = _acquire_async_bridge_coordinator(
             config.olympus_home,
             runner_id=id(self),
         )
+
+    def _claim_completion_notification(self, delegation_id: str) -> bool:
+        """Atomically claim one-time terminal completion callback delivery per delegation_id."""
+        with self._lock:
+            if delegation_id in self._completion_notified_ids:
+                return False
+            self._completion_notified_ids.add(delegation_id)
+            return True
+
+    def _notify_completion(
+        self,
+        *,
+        project: ProjectRecord,
+        delegation_id: str,
+        zeus_thread_id: str,
+        status: str,
+        objective: str,
+        assistant_reply: str,
+        summary: str,
+        hermes_thread_id: str | None = None,
+        merged_run_ids: list[str] | tuple[str, ...] = (),
+        result: ZeusProjectDelegationResult | None = None,
+        error: str | None = None,
+    ) -> None:
+        if self._on_completion is None:
+            return
+        if status not in ("completed", "failed"):
+            return
+        if not self._claim_completion_notification(delegation_id):
+            return
+        event = AsyncDelegationCompletionEvent(
+            project=project,
+            delegation_id=delegation_id,
+            zeus_thread_id=zeus_thread_id,
+            status="completed" if status == "completed" else "failed",
+            objective=objective,
+            assistant_reply=assistant_reply,
+            summary=summary,
+            hermes_thread_id=hermes_thread_id,
+            merged_run_ids=tuple(merged_run_ids),
+            result=result,
+            error=error,
+        )
+        try:
+            self._on_completion(event)
+        except Exception as exc:  # noqa: BLE001 - never crash async bridge on callback failure
+            logger.exception(
+                "Failed to run async completion callback for delegation %s (%s): %s",
+                delegation_id,
+                project.slug,
+                exc,
+            )
 
     def _resolve_global_store(self) -> GlobalStore | None:
         if self._store is not None:
@@ -484,6 +541,20 @@ class ProjectHermesBridgeRunner:
                 objective=(existing.objective if existing is not None else "") or summary,
             )
 
+        if result.status in ("completed", "failed"):
+            self._notify_completion(
+                project=project,
+                delegation_id=delegation_id,
+                zeus_thread_id=existing.zeus_thread_id if existing is not None else "",
+                status=result.status,
+                objective=(existing.objective if existing is not None else "") or summary,
+                assistant_reply=(result.assistant_reply or "").strip(),
+                summary=summary,
+                hermes_thread_id=result.hermes_thread_id,
+                merged_run_ids=merged_run_ids,
+                result=result,
+            )
+
     def _persist_async_failure(
         self,
         *,
@@ -492,15 +563,19 @@ class ProjectHermesBridgeRunner:
         thread_id: str,
         project_slug: str,
         exc: BaseException,
+        project: ProjectRecord | None = None,
     ) -> None:
         if not delegation_id or target_store is None or target_store.read_only:
             return
+        failure_msg = f"Project Hermes bridge failed for '{project_slug}': {exc}"
+        existing = None
         try:
+            existing = target_store.find_delegation(delegation_id)
             target_store.update_delegation(
                 delegation_id,
                 status="failed",
                 target_hermes_thread_id=thread_id,
-                summary=f"Project Hermes bridge failed for '{project_slug}': {exc}"[:400],
+                summary=failure_msg[:400],
             )
         except Exception as persist_exc:  # noqa: BLE001 - log writeback failure
             logger.exception(
@@ -508,6 +583,22 @@ class ProjectHermesBridgeRunner:
                 delegation_id,
                 project_slug,
                 persist_exc,
+            )
+            return
+
+        if project is not None:
+            self._notify_completion(
+                project=project,
+                delegation_id=delegation_id,
+                zeus_thread_id=existing.zeus_thread_id if existing is not None else "",
+                status="failed",
+                objective=(existing.objective if existing is not None else "") or failure_msg[:400],
+                assistant_reply=failure_msg,
+                summary=failure_msg[:400],
+                hermes_thread_id=thread_id,
+                merged_run_ids=list(existing.dispatched_run_ids) if existing is not None else [],
+                result=None,
+                error=str(exc),
             )
 
     def __call__(
@@ -575,6 +666,7 @@ class ProjectHermesBridgeRunner:
                         thread_id=thread.thread_id,
                         project_slug=project.slug,
                         exc=exc,
+                        project=project,
                     )
                     raise
                 self._persist_async_result(
@@ -647,6 +739,7 @@ def build_default_project_hermes_bridge(
     config: ZeusConfig,
     store: GlobalStore | None = None,
     on_escalation: AsyncBridgeEscalationCallback | None = None,
+    on_completion: AsyncBridgeCompletionCallback | None = None,
 ) -> ProjectHermesBridgeRunner:
     """Build the default bridge forwarding Zeus objectives into a project's isolated Hermes."""
     return ProjectHermesBridgeRunner(
@@ -654,6 +747,7 @@ def build_default_project_hermes_bridge(
         config=config,
         store=store,
         on_escalation=on_escalation,
+        on_completion=on_completion,
     )
 
 

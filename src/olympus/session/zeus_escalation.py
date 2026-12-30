@@ -52,9 +52,12 @@ from olympus.session.hermes import (
     active_delegation_scope,
 )
 from olympus.session.zeus_contracts import (
+    AsyncBridgeCompletionCallback,
+    AsyncDelegationCompletionEvent,
     EscalationResumeBridge,
     ZeusProjectDelegationResult,
     _build_in_flight_ruling_summary,
+    logger,
 )
 from olympus.session.zeus_mcp import (
     HostApprovalBroker,
@@ -69,6 +72,7 @@ class _ZeusEscalationMixin:
         context_store: GlobalContextStore
         escalation_resume_bridge: EscalationResumeBridge
         memory_vault: NyxVault
+        _on_delegation_completion: AsyncBridgeCompletionCallback | None
 
         @property
         def store(self) -> GlobalStore: ...
@@ -366,6 +370,38 @@ class _ZeusEscalationMixin:
                 draft=resume_res.next_escalation,
                 round_index=packet.round_index + 1,
             )
+
+        if (
+            updated_delegation.status in ("completed", "failed")
+            and resume_res.next_escalation is None
+            and next_packet is None
+        ):
+            on_completion = getattr(self, "_on_delegation_completion", None)
+            if callable(on_completion):
+                reply_text = (resume_res.summary or updated_delegation.summary or "").strip()
+                completion_event = AsyncDelegationCompletionEvent(
+                    project=project,
+                    delegation_id=updated_delegation.delegation_id,
+                    zeus_thread_id=zeus_thread_id or updated_delegation.zeus_thread_id,
+                    status=(
+                        "completed" if updated_delegation.status == "completed" else "failed"
+                    ),
+                    objective=updated_delegation.objective,
+                    assistant_reply=reply_text,
+                    summary=(updated_delegation.summary or reply_text)[:400],
+                    hermes_thread_id=updated_delegation.target_hermes_thread_id,
+                    merged_run_ids=tuple(updated_delegation.dispatched_run_ids),
+                )
+                try:
+                    on_completion(completion_event)
+                except Exception as exc:  # noqa: BLE001 - never fail ruling on callback error
+                    logger.exception(
+                        "Failed to run completion callback after ruling resume for "
+                        "delegation %s (%s): %s",
+                        updated_delegation.delegation_id,
+                        project.slug,
+                        exc,
+                    )
 
         payload: dict[str, Any] = {
             "ok": True,

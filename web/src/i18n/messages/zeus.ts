@@ -870,7 +870,6 @@ export const EN: Record<string, string> = {
   "打开运行详情": "Open run detail",
   "运行操作": "Run actions",
   "已复制 Run ID": "Run ID copied",
-  "运行中": "Working",
   "已完工": "Done",
   "展开全部 ({count})": "Show all ({count})",
   "后台通知与提醒": "Background Notifications",

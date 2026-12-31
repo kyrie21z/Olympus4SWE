@@ -33,6 +33,7 @@ export interface ZeusShellProps {
   ) => void;
   pendingFocusEscalationDock?: boolean;
   onConsumeFocusEscalationDock?: () => void;
+  onToast?: (message: string) => void;
 }
 
 export type TimelineItem =

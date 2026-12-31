@@ -294,6 +294,57 @@ export interface paths {
         patch: operations["update_model_defaults_api_model_defaults_patch"];
         trace?: never;
     };
+    "/api/projects/{slug}/github/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run Project Github Action */
+        post: operations["run_project_github_action_api_projects__slug__github_actions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/github/pulls/{number}/checks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Project Pr Checks */
+        get: operations["get_project_pr_checks_api_projects__slug__github_pulls__number__checks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{slug}/github/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Project Github Status */
+        get: operations["get_project_github_status_api_projects__slug__github_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/verification-artifacts/{artifact_relpath}": {
         parameters: {
             query?: never;
@@ -3070,6 +3121,98 @@ export interface components {
             unresolved_blockers?: components["schemas"]["UnresolvedBlockerInfo"][];
         };
         /**
+         * GitHubActionRequest
+         * @description Validated payload for controlled Git/GitHub write operations.
+         */
+        GitHubActionRequest: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "commit" | "push" | "create_pr" | "merge_pr" | "rerun_failed_checks";
+            /** Commit Message */
+            commit_message?: string | null;
+            /**
+             * Confirm Default Branch
+             * @default false
+             */
+            confirm_default_branch: boolean;
+            /**
+             * Confirm Merge Override
+             * @default false
+             */
+            confirm_merge_override: boolean;
+            /**
+             * Draft
+             * @default false
+             */
+            draft: boolean;
+            /**
+             * Merge Method
+             * @default squash
+             * @enum {string}
+             */
+            merge_method: "squash" | "merge" | "rebase";
+            /** Pr Base */
+            pr_base?: string | null;
+            /** Pr Body */
+            pr_body?: string | null;
+            /** Pr Number */
+            pr_number?: number | null;
+            /** Pr Title */
+            pr_title?: string | null;
+        };
+        /**
+         * GitHubActionResponse
+         * @description Structured outcome of a controlled Git/GitHub write action.
+         */
+        GitHubActionResponse: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "commit" | "push" | "create_pr" | "merge_pr" | "rerun_failed_checks";
+            /** Branch */
+            branch?: string | null;
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /** Duration Ms */
+            duration_ms: number;
+            /** Message */
+            message: string;
+            /** Ok */
+            ok: boolean;
+            /** Pr Number */
+            pr_number?: number | null;
+            /** Pr Url */
+            pr_url?: string | null;
+            status?: components["schemas"]["ProjectGitHubStatus"] | null;
+            /**
+             * Stdout
+             * @default
+             */
+            stdout: string;
+        };
+        /**
+         * GitHubRepoInfo
+         * @description Resolved GitHub repository coordinates from git remotes.
+         */
+        GitHubRepoInfo: {
+            /** Full Name */
+            full_name: string;
+            /** Name */
+            name: string;
+            /** Owner */
+            owner: string;
+            /**
+             * Remote Name
+             * @default origin
+             */
+            remote_name: string;
+            /** Url */
+            url: string;
+        };
+        /**
          * GlobalInvariant
          * @description Cross-cutting rule locked before parallel or sequential module implementation.
          */
@@ -3835,6 +3978,65 @@ export interface components {
             /** Verified Tasks */
             verified_tasks: number;
         };
+        /**
+         * ProjectGitHubStatus
+         * @description Read-only Git & GitHub snapshot for a registered project.
+         */
+        ProjectGitHubStatus: {
+            /**
+             * Ahead
+             * @default 0
+             */
+            ahead: number;
+            /**
+             * Available
+             * @default false
+             */
+            available: boolean;
+            /**
+             * Behind
+             * @default 0
+             */
+            behind: number;
+            /** Branch */
+            branch?: string | null;
+            /**
+             * Cached
+             * @default false
+             */
+            cached: boolean;
+            current_pr?: components["schemas"]["PullRequestSummary"] | null;
+            /** Default Branch */
+            default_branch?: string | null;
+            /**
+             * Dirty Files Count
+             * @default 0
+             */
+            dirty_files_count: number;
+            /** Fetched At */
+            fetched_at: number;
+            /**
+             * Has Upstream
+             * @default false
+             */
+            has_upstream: boolean;
+            /**
+             * Is Default Branch
+             * @default false
+             */
+            is_default_branch: boolean;
+            /** Is Git Repo */
+            is_git_repo: boolean;
+            /** Project Slug */
+            project_slug: string;
+            /** Recent Open Prs */
+            recent_open_prs?: components["schemas"]["PullRequestSummary"][];
+            repo?: components["schemas"]["GitHubRepoInfo"] | null;
+            /** Unavailable Message */
+            unavailable_message?: string | null;
+            /** Unavailable Reason */
+            unavailable_reason?: ("not_a_git_repo" | "no_github_remote" | "gh_not_installed" | "gh_not_authenticated" | "gh_error") | null;
+        };
         /** PromoteToExecuteCommand */
         PromoteToExecuteCommand: {
             /**
@@ -3969,6 +4171,147 @@ export interface components {
             ok: true;
             /** Providers */
             providers: components["schemas"]["ProviderStatus"][];
+        };
+        /**
+         * PullRequestCheckItem
+         * @description Single normalized CI check row.
+         */
+        PullRequestCheckItem: {
+            /**
+             * Bucket
+             * @enum {string}
+             */
+            bucket: "pass" | "fail" | "pending" | "skipping" | "cancel";
+            /** Completed At */
+            completed_at?: string | null;
+            /** Conclusion */
+            conclusion?: string | null;
+            /** Description */
+            description?: string | null;
+            /**
+             * Group
+             * @enum {string}
+             */
+            group: "attention" | "running" | "completed";
+            /** Name */
+            name: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Url */
+            url?: string | null;
+            /** Workflow */
+            workflow?: string | null;
+        };
+        /**
+         * PullRequestChecksResponse
+         * @description Lazy-loaded detailed CI checks grouped like T3 Code's PullRequestChecksPopover.
+         */
+        PullRequestChecksResponse: {
+            /** Attention */
+            attention?: components["schemas"]["PullRequestCheckItem"][];
+            /**
+             * Available
+             * @default true
+             */
+            available: boolean;
+            /**
+             * Cached
+             * @default false
+             */
+            cached: boolean;
+            /** Completed */
+            completed?: components["schemas"]["PullRequestCheckItem"][];
+            /** Fetched At */
+            fetched_at: number;
+            /** Pr Number */
+            pr_number: number;
+            /** Project Slug */
+            project_slug: string;
+            repo?: components["schemas"]["GitHubRepoInfo"] | null;
+            /** Running */
+            running?: components["schemas"]["PullRequestCheckItem"][];
+            summary?: components["schemas"]["PullRequestChecksSummary"];
+            /** Unavailable Message */
+            unavailable_message?: string | null;
+            /** Unavailable Reason */
+            unavailable_reason?: ("not_a_git_repo" | "no_github_remote" | "gh_not_installed" | "gh_not_authenticated" | "gh_error") | null;
+        };
+        /**
+         * PullRequestChecksSummary
+         * @description Aggregated CI checks counts for a pull request.
+         */
+        PullRequestChecksSummary: {
+            /**
+             * Failed
+             * @default 0
+             */
+            failed: number;
+            /**
+             * Passed
+             * @default 0
+             */
+            passed: number;
+            /**
+             * Pending
+             * @default 0
+             */
+            pending: number;
+            /**
+             * State
+             * @default none
+             * @enum {string}
+             */
+            state: "passed" | "pending" | "failed" | "none";
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+        };
+        /**
+         * PullRequestSummary
+         * @description Compact pull request summary shown in the topbar and PR switcher.
+         */
+        PullRequestSummary: {
+            /**
+             * Base Ref
+             * @default
+             */
+            base_ref: string;
+            checks_summary?: components["schemas"]["PullRequestChecksSummary"];
+            /**
+             * Head Ref
+             * @default
+             */
+            head_ref: string;
+            /** Head Sha */
+            head_sha?: string | null;
+            /**
+             * Is Draft
+             * @default false
+             */
+            is_draft: boolean;
+            /**
+             * Mergeable
+             * @default UNKNOWN
+             * @enum {string}
+             */
+            mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+            /** Number */
+            number: number;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "open" | "draft" | "merged" | "closed";
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Url */
+            url: string;
         };
         /** QuickRoot */
         QuickRoot: {
@@ -7085,6 +7428,189 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    run_project_github_action_api_projects__slug__github_actions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GitHubActionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitHubActionResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_project_pr_checks_api_projects__slug__github_pulls__number__checks_get: {
+        parameters: {
+            query?: {
+                refresh?: boolean;
+            };
+            header?: never;
+            path: {
+                slug: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullRequestChecksResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_project_github_status_api_projects__slug__github_status_get: {
+        parameters: {
+            query?: {
+                refresh?: boolean;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectGitHubStatus"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

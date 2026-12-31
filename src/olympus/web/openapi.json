@@ -5445,6 +5445,245 @@
         "title": "FourAgentSpecPreview",
         "type": "object"
       },
+      "GitHubActionRequest": {
+        "additionalProperties": false,
+        "description": "Validated payload for controlled Git/GitHub write operations.",
+        "properties": {
+          "action": {
+            "enum": [
+              "commit",
+              "push",
+              "create_pr",
+              "merge_pr",
+              "rerun_failed_checks"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "commit_message": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Message"
+          },
+          "confirm_default_branch": {
+            "default": false,
+            "title": "Confirm Default Branch",
+            "type": "boolean"
+          },
+          "confirm_merge_override": {
+            "default": false,
+            "title": "Confirm Merge Override",
+            "type": "boolean"
+          },
+          "draft": {
+            "default": false,
+            "title": "Draft",
+            "type": "boolean"
+          },
+          "merge_method": {
+            "default": "squash",
+            "enum": [
+              "squash",
+              "merge",
+              "rebase"
+            ],
+            "title": "Merge Method",
+            "type": "string"
+          },
+          "pr_base": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Base"
+          },
+          "pr_body": {
+            "anyOf": [
+              {
+                "maxLength": 20000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Body"
+          },
+          "pr_number": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Number"
+          },
+          "pr_title": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Title"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "GitHubActionRequest",
+        "type": "object"
+      },
+      "GitHubActionResponse": {
+        "additionalProperties": false,
+        "description": "Structured outcome of a controlled Git/GitHub write action.",
+        "properties": {
+          "action": {
+            "enum": [
+              "commit",
+              "push",
+              "create_pr",
+              "merge_pr",
+              "rerun_failed_checks"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Sha"
+          },
+          "duration_ms": {
+            "minimum": 0.0,
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "pr_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Number"
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Url"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectGitHubStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stdout": {
+            "default": "",
+            "title": "Stdout",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "action",
+          "message",
+          "duration_ms"
+        ],
+        "title": "GitHubActionResponse",
+        "type": "object"
+      },
+      "GitHubRepoInfo": {
+        "additionalProperties": false,
+        "description": "Resolved GitHub repository coordinates from git remotes.",
+        "properties": {
+          "full_name": {
+            "title": "Full Name",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "owner": {
+            "title": "Owner",
+            "type": "string"
+          },
+          "remote_name": {
+            "default": "origin",
+            "title": "Remote Name",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "name",
+          "full_name",
+          "url"
+        ],
+        "title": "GitHubRepoInfo",
+        "type": "object"
+      },
       "GlobalInvariant": {
         "additionalProperties": false,
         "description": "Cross-cutting rule locked before parallel or sequential module implementation.",
@@ -7468,6 +7707,147 @@
         "title": "ProgressSummary",
         "type": "object"
       },
+      "ProjectGitHubStatus": {
+        "additionalProperties": false,
+        "description": "Read-only Git & GitHub snapshot for a registered project.",
+        "properties": {
+          "ahead": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Ahead",
+            "type": "integer"
+          },
+          "available": {
+            "default": false,
+            "title": "Available",
+            "type": "boolean"
+          },
+          "behind": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Behind",
+            "type": "integer"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "cached": {
+            "default": false,
+            "title": "Cached",
+            "type": "boolean"
+          },
+          "current_pr": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "default_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Branch"
+          },
+          "dirty_files_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Dirty Files Count",
+            "type": "integer"
+          },
+          "fetched_at": {
+            "title": "Fetched At",
+            "type": "number"
+          },
+          "has_upstream": {
+            "default": false,
+            "title": "Has Upstream",
+            "type": "boolean"
+          },
+          "is_default_branch": {
+            "default": false,
+            "title": "Is Default Branch",
+            "type": "boolean"
+          },
+          "is_git_repo": {
+            "title": "Is Git Repo",
+            "type": "boolean"
+          },
+          "project_slug": {
+            "title": "Project Slug",
+            "type": "string"
+          },
+          "recent_open_prs": {
+            "items": {
+              "$ref": "#/components/schemas/PullRequestSummary"
+            },
+            "title": "Recent Open Prs",
+            "type": "array"
+          },
+          "repo": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GitHubRepoInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unavailable_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailable Message"
+          },
+          "unavailable_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "not_a_git_repo",
+                  "no_github_remote",
+                  "gh_not_installed",
+                  "gh_not_authenticated",
+                  "gh_error"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailable Reason"
+          }
+        },
+        "required": [
+          "project_slug",
+          "is_git_repo",
+          "fetched_at"
+        ],
+        "title": "ProjectGitHubStatus",
+        "type": "object"
+      },
       "PromoteToExecuteCommand": {
         "additionalProperties": false,
         "properties": {
@@ -7812,6 +8192,343 @@
           "providers"
         ],
         "title": "ProvidersResponse",
+        "type": "object"
+      },
+      "PullRequestCheckItem": {
+        "additionalProperties": false,
+        "description": "Single normalized CI check row.",
+        "properties": {
+          "bucket": {
+            "enum": [
+              "pass",
+              "fail",
+              "pending",
+              "skipping",
+              "cancel"
+            ],
+            "title": "Bucket",
+            "type": "string"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "conclusion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conclusion"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "group": {
+            "enum": [
+              "attention",
+              "running",
+              "completed"
+            ],
+            "title": "Group",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "workflow": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow"
+          }
+        },
+        "required": [
+          "name",
+          "status",
+          "group",
+          "bucket"
+        ],
+        "title": "PullRequestCheckItem",
+        "type": "object"
+      },
+      "PullRequestChecksResponse": {
+        "additionalProperties": false,
+        "description": "Lazy-loaded detailed CI checks grouped like T3 Code's PullRequestChecksPopover.",
+        "properties": {
+          "attention": {
+            "items": {
+              "$ref": "#/components/schemas/PullRequestCheckItem"
+            },
+            "title": "Attention",
+            "type": "array"
+          },
+          "available": {
+            "default": true,
+            "title": "Available",
+            "type": "boolean"
+          },
+          "cached": {
+            "default": false,
+            "title": "Cached",
+            "type": "boolean"
+          },
+          "completed": {
+            "items": {
+              "$ref": "#/components/schemas/PullRequestCheckItem"
+            },
+            "title": "Completed",
+            "type": "array"
+          },
+          "fetched_at": {
+            "title": "Fetched At",
+            "type": "number"
+          },
+          "pr_number": {
+            "minimum": 1.0,
+            "title": "Pr Number",
+            "type": "integer"
+          },
+          "project_slug": {
+            "title": "Project Slug",
+            "type": "string"
+          },
+          "repo": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GitHubRepoInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "running": {
+            "items": {
+              "$ref": "#/components/schemas/PullRequestCheckItem"
+            },
+            "title": "Running",
+            "type": "array"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/PullRequestChecksSummary"
+          },
+          "unavailable_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailable Message"
+          },
+          "unavailable_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "not_a_git_repo",
+                  "no_github_remote",
+                  "gh_not_installed",
+                  "gh_not_authenticated",
+                  "gh_error"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unavailable Reason"
+          }
+        },
+        "required": [
+          "project_slug",
+          "pr_number",
+          "fetched_at"
+        ],
+        "title": "PullRequestChecksResponse",
+        "type": "object"
+      },
+      "PullRequestChecksSummary": {
+        "additionalProperties": false,
+        "description": "Aggregated CI checks counts for a pull request.",
+        "properties": {
+          "failed": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Failed",
+            "type": "integer"
+          },
+          "passed": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Passed",
+            "type": "integer"
+          },
+          "pending": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Pending",
+            "type": "integer"
+          },
+          "state": {
+            "default": "none",
+            "enum": [
+              "passed",
+              "pending",
+              "failed",
+              "none"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "total": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "title": "PullRequestChecksSummary",
+        "type": "object"
+      },
+      "PullRequestSummary": {
+        "additionalProperties": false,
+        "description": "Compact pull request summary shown in the topbar and PR switcher.",
+        "properties": {
+          "base_ref": {
+            "default": "",
+            "title": "Base Ref",
+            "type": "string"
+          },
+          "checks_summary": {
+            "$ref": "#/components/schemas/PullRequestChecksSummary"
+          },
+          "head_ref": {
+            "default": "",
+            "title": "Head Ref",
+            "type": "string"
+          },
+          "head_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Head Sha"
+          },
+          "is_draft": {
+            "default": false,
+            "title": "Is Draft",
+            "type": "boolean"
+          },
+          "mergeable": {
+            "default": "UNKNOWN",
+            "enum": [
+              "MERGEABLE",
+              "CONFLICTING",
+              "UNKNOWN"
+            ],
+            "title": "Mergeable",
+            "type": "string"
+          },
+          "number": {
+            "minimum": 1.0,
+            "title": "Number",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "open",
+              "draft",
+              "merged",
+              "closed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "url",
+          "state"
+        ],
+        "title": "PullRequestSummary",
         "type": "object"
       },
       "QuickRoot": {
@@ -15326,6 +16043,261 @@
           }
         },
         "summary": "Update Model Defaults"
+      }
+    },
+    "/api/projects/{slug}/github/actions": {
+      "post": {
+        "operationId": "run_project_github_action_api_projects__slug__github_actions_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitHubActionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Run Project Github Action",
+        "tags": [
+          "github"
+        ]
+      }
+    },
+    "/api/projects/{slug}/github/pulls/{number}/checks": {
+      "get": {
+        "operationId": "get_project_pr_checks_api_projects__slug__github_pulls__number__checks_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "title": "Number",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullRequestChecksResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Get Project Pr Checks",
+        "tags": [
+          "github"
+        ]
+      }
+    },
+    "/api/projects/{slug}/github/status": {
+      "get": {
+        "operationId": "get_project_github_status_api_projects__slug__github_status_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectGitHubStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "summary": "Get Project Github Status",
+        "tags": [
+          "github"
+        ]
       }
     },
     "/api/projects/{slug}/verification-artifacts/{artifact_relpath}": {

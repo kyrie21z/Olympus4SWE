@@ -213,6 +213,7 @@ export function App({ workbench }: { workbench: Workbench }) {
           onStreamSnapshotChange={handleZeusStreamSnapshot}
           pendingFocusEscalationDock={pendingFocusEscalationDock}
           onConsumeFocusEscalationDock={handleConsumeFocusEscalationDock}
+          onToast={(message) => workbench.toast(message)}
         />
       )}
 

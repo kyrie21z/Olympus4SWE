@@ -7468,6 +7468,158 @@
         "title": "ProgressSummary",
         "type": "object"
       },
+      "ProjectGitDiffFileView": {
+        "additionalProperties": false,
+        "properties": {
+          "additions": {
+            "default": 0,
+            "title": "Additions",
+            "type": "integer"
+          },
+          "deletions": {
+            "default": 0,
+            "title": "Deletions",
+            "type": "integer"
+          },
+          "diff": {
+            "default": "",
+            "title": "Diff",
+            "type": "string"
+          },
+          "is_binary": {
+            "default": false,
+            "title": "Is Binary",
+            "type": "boolean"
+          },
+          "old_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Old Path"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "staged": {
+            "default": false,
+            "title": "Staged",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "modified",
+              "added",
+              "deleted",
+              "renamed",
+              "untracked",
+              "copied",
+              "unmerged"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "unstaged": {
+            "default": false,
+            "title": "Unstaged",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "title": "ProjectGitDiffFileView",
+        "type": "object"
+      },
+      "ProjectGitDiffResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "clean": {
+            "title": "Clean",
+            "type": "boolean"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectGitDiffFileView"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "is_git_repo": {
+            "title": "Is Git Repo",
+            "type": "boolean"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "project_name": {
+            "title": "Project Name",
+            "type": "string"
+          },
+          "project_slug": {
+            "title": "Project Slug",
+            "type": "string"
+          },
+          "root_path": {
+            "title": "Root Path",
+            "type": "string"
+          },
+          "total_additions": {
+            "title": "Total Additions",
+            "type": "integer"
+          },
+          "total_deletions": {
+            "title": "Total Deletions",
+            "type": "integer"
+          },
+          "total_files": {
+            "title": "Total Files",
+            "type": "integer"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "project_slug",
+          "project_name",
+          "root_path",
+          "is_git_repo",
+          "clean",
+          "total_files",
+          "total_additions",
+          "total_deletions"
+        ],
+        "title": "ProjectGitDiffResponse",
+        "type": "object"
+      },
       "PromoteToExecuteCommand": {
         "additionalProperties": false,
         "properties": {
@@ -13888,6 +14040,189 @@
         "title": "ZeusRuntimeConfigResponse",
         "type": "object"
       },
+      "ZeusSideChatMessage": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "maxLength": 16000,
+            "minLength": 1,
+            "title": "Content",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "ZeusSideChatMessage",
+        "type": "object"
+      },
+      "ZeusSideChatRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
+          "locale": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zh",
+                  "en"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locale"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusSideChatMessage"
+            },
+            "maxItems": 24,
+            "minItems": 1,
+            "title": "Messages",
+            "type": "array"
+          },
+          "project_slug": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Slug"
+          },
+          "quoted_excerpt": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quoted Excerpt"
+          },
+          "quoted_message_id": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quoted Message Id"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "title": "ZeusSideChatRequest",
+        "type": "object"
+      },
+      "ZeusSideChatResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "ok": {
+            "const": true,
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "project_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Slug"
+          },
+          "reply": {
+            "title": "Reply",
+            "type": "string"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          }
+        },
+        "required": [
+          "reply"
+        ],
+        "title": "ZeusSideChatResponse",
+        "type": "object"
+      },
       "ZeusSteerResponse": {
         "additionalProperties": false,
         "properties": {
@@ -15257,6 +15592,55 @@
           }
         },
         "summary": "Update Model Defaults"
+      }
+    },
+    "/api/projects/{slug}/git/diff": {
+      "get": {
+        "operationId": "get_project_git_diff_api_projects__slug__git_diff_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectGitDiffResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Project Git Diff"
       }
     },
     "/api/projects/{slug}/verification-artifacts/{artifact_relpath}": {
@@ -17002,6 +17386,54 @@
           }
         },
         "summary": "Update Zeus Runtime Config"
+      }
+    },
+    "/api/zeus/side-chat": {
+      "post": {
+        "operationId": "run_zeus_side_chat_api_zeus_side_chat_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ZeusSideChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusSideChatResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Run Zeus Side Chat"
       }
     },
     "/api/zeus/stream": {

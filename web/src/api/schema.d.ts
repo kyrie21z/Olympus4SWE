@@ -294,6 +294,23 @@ export interface paths {
         patch: operations["update_model_defaults_api_model_defaults_patch"];
         trace?: never;
     };
+    "/api/projects/{slug}/git/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Project Git Diff */
+        get: operations["get_project_git_diff_api_projects__slug__git_diff_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{slug}/verification-artifacts/{artifact_relpath}": {
         parameters: {
             query?: never;
@@ -737,6 +754,23 @@ export interface paths {
         head?: never;
         /** Update Zeus Runtime Config */
         patch: operations["update_zeus_runtime_config_api_zeus_runtime_config_patch"];
+        trace?: never;
+    };
+    "/api/zeus/side-chat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run Zeus Side Chat */
+        post: operations["run_zeus_side_chat_api_zeus_side_chat_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/zeus/stream": {
@@ -3835,6 +3869,87 @@ export interface components {
             /** Verified Tasks */
             verified_tasks: number;
         };
+        /** ProjectGitDiffFileView */
+        ProjectGitDiffFileView: {
+            /**
+             * Additions
+             * @default 0
+             */
+            additions: number;
+            /**
+             * Deletions
+             * @default 0
+             */
+            deletions: number;
+            /**
+             * Diff
+             * @default
+             */
+            diff: string;
+            /**
+             * Is Binary
+             * @default false
+             */
+            is_binary: boolean;
+            /** Old Path */
+            old_path?: string | null;
+            /** Path */
+            path: string;
+            /**
+             * Staged
+             * @default false
+             */
+            staged: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "modified" | "added" | "deleted" | "renamed" | "untracked" | "copied" | "unmerged";
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+            /**
+             * Unstaged
+             * @default false
+             */
+            unstaged: boolean;
+        };
+        /** ProjectGitDiffResponse */
+        ProjectGitDiffResponse: {
+            /** Branch */
+            branch?: string | null;
+            /** Clean */
+            clean: boolean;
+            /** Files */
+            files?: components["schemas"]["ProjectGitDiffFileView"][];
+            /** Is Git Repo */
+            is_git_repo: boolean;
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Project Name */
+            project_name: string;
+            /** Project Slug */
+            project_slug: string;
+            /** Root Path */
+            root_path: string;
+            /** Total Additions */
+            total_additions: number;
+            /** Total Deletions */
+            total_deletions: number;
+            /** Total Files */
+            total_files: number;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
+        };
         /** PromoteToExecuteCommand */
         PromoteToExecuteCommand: {
             /**
@@ -6197,6 +6312,52 @@ export interface components {
              */
             ok: true;
         };
+        /** ZeusSideChatMessage */
+        ZeusSideChatMessage: {
+            /** Content */
+            content: string;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "user" | "assistant";
+        };
+        /** ZeusSideChatRequest */
+        ZeusSideChatRequest: {
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /** Locale */
+            locale?: ("zh" | "en") | null;
+            /** Messages */
+            messages: components["schemas"]["ZeusSideChatMessage"][];
+            /** Project Slug */
+            project_slug?: string | null;
+            /** Quoted Excerpt */
+            quoted_excerpt?: string | null;
+            /** Quoted Message Id */
+            quoted_message_id?: string | null;
+            /** Run Id */
+            run_id?: string | null;
+        };
+        /** ZeusSideChatResponse */
+        ZeusSideChatResponse: {
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+            /** Model */
+            model?: string | null;
+            /**
+             * Ok
+             * @default true
+             * @constant
+             */
+            ok: true;
+            /** Project Slug */
+            project_slug?: string | null;
+            /** Reply */
+            reply: string;
+            /** Run Id */
+            run_id?: string | null;
+        };
         /** ZeusSteerResponse */
         ZeusSteerResponse: {
             /**
@@ -7050,6 +7211,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    get_project_git_diff_api_projects__slug__git_diff_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectGitDiffResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -8252,6 +8453,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    run_zeus_side_chat_api_zeus_side_chat_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ZeusSideChatRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusSideChatResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

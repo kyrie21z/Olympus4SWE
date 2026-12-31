@@ -1373,3 +1373,173 @@ class _ZeusRuntimeMixin:
         if "exc" in error_box:
             raise error_box["exc"]
         return str(result_box.get("content", "")).strip()
+
+    @staticmethod
+    def _format_side_chat_user_prompt(
+        messages: Sequence[tuple[Literal["user", "assistant"], str]],
+    ) -> str:
+        """Render ephemeral multi-turn side-chat history into a single stateless prompt."""
+        if len(messages) == 1:
+            return messages[0][1].strip()
+        history_blocks = ["<side_chat_history>"]
+        for role, content in messages[:-1]:
+            label = "User" if role == "user" else "Assistant"
+            history_blocks.append(f"[{label}]\n{content.strip()}")
+        history_blocks.append("</side_chat_history>")
+        latest_question = messages[-1][1].strip()
+        return "\n\n".join(history_blocks) + f"\n\n[Latest User Question]\n{latest_question}"
+
+    def run_readonly_side_chat(
+        self,
+        *,
+        messages: Sequence[tuple[Literal["user", "assistant"], str]],
+        system_instructions: str,
+        project: ProjectRecord | None = None,
+        cancel_event: threading.Event | None = None,
+        timeout_seconds: float = 45.0,
+    ) -> tuple[str, str | None]:
+        """Run a strictly read-only, tool-disabled ephemeral side-chat turn.
+
+        Hard anti-mutation fence:
+        - Does NOT persist any messages/threads/delegations to ``GlobalStore``.
+        - Does NOT attach ``ZeusMcpBridge`` or expose any tools.
+        - Runs statelessly (``session_dir=None``, ``session_id=None``) so persistent CLI
+          sessions and Nyx memory are never mutated.
+        """
+        if not messages:
+            raise ValueError("Side chat requires at least one message.")
+        normalized: list[tuple[Literal["user", "assistant"], str]] = []
+        for role, content in messages:
+            if role not in ("user", "assistant"):
+                raise ValueError(f"Unsupported side chat role: {role!r}")
+            cleaned = str(content or "").strip()
+            if not cleaned:
+                raise ValueError("Side chat messages must be non-empty.")
+            normalized.append((role, cleaned))
+        if normalized[-1][0] != "user":
+            raise ValueError("The last side chat message must have role 'user'.")
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Side chat cancelled before execution")
+
+        resolved_host = self._resolve_host_driver()
+        result_box: dict[str, Any] = {}
+        error_box: dict[str, BaseException] = {}
+        handle_lock = threading.Lock()
+        active_handle: list[ActiveTurnHandle] = []
+        done_event = threading.Event()
+
+        def _capture_handle(handle: ActiveTurnHandle) -> None:
+            with handle_lock:
+                active_handle.append(handle)
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(Exception):
+                    handle.cancel(reason="side_chat_cancelled")
+
+        def _worker() -> None:
+            try:
+                if resolved_host is not None:
+                    driver, driver_opts = resolved_host
+                    workspace_cwd = (
+                        Path(project.root_path).resolve()
+                        if project is not None and Path(project.root_path).is_dir()
+                        else (
+                            Path.home().resolve()
+                            if Path.home().is_dir()
+                            else self.olympus_home.resolve()
+                        )
+                    )
+                    user_prompt = self._format_side_chat_user_prompt(normalized)
+                    request = DriverTurnRequest(
+                        workspace_path=workspace_cwd,
+                        env_root=workspace_cwd,
+                        system_prompt=system_instructions,
+                        user_prompt=user_prompt,
+                        actor="zeus",
+                        read_only=True,
+                        disable_tools=True,
+                        strict_scope=True,
+                        write_scope=[],
+                        max_steps=1,
+                        isolation_profile="native",
+                        session_dir=None,
+                        session_id=None,
+                        mcp_servers=[],
+                        extra_env={},
+                        host_exec_mode=False,
+                        model=driver_opts.get("model"),
+                        pi_provider=driver_opts.get("pi_provider"),
+                        thinking_level=driver_opts.get("thinking_level"),
+                        context_window=driver_opts.get("context_window"),
+                    )
+                    if _driver_accepts_on_handle(driver):
+                        turn_outcome = driver.run_turn(request, on_handle=_capture_handle)
+                    else:
+                        turn_outcome = driver.run_turn(request)
+                    if not turn_outcome.completed:
+                        raise RuntimeError(
+                            f"External Zeus driver did not complete side chat turn "
+                            f"({turn_outcome.stop_reason or 'unknown'})"
+                        )
+                    text = redact_host_secrets(turn_outcome.final_content or "").strip()
+                    if not text:
+                        raise RuntimeError("External Zeus driver returned empty side chat reply")
+                    receipt_model = (
+                        turn_outcome.receipt.get("model")
+                        if isinstance(turn_outcome.receipt, Mapping)
+                        else None
+                    )
+                    raw_model = (
+                        driver_opts.get("model")
+                        or (receipt_model if isinstance(receipt_model, str) else None)
+                        or turn_outcome.driver_name
+                        or getattr(driver, "name", None)
+                    )
+                    model_name = str(raw_model).strip() if raw_model else None
+                    result_box["content"] = text
+                    result_box["model"] = model_name
+                else:
+                    chat_messages = [
+                        ChatMessage(role="system", content=system_instructions),
+                        *[ChatMessage(role=role, content=content) for role, content in normalized],
+                    ]
+                    response = self.provider.complete(
+                        messages=chat_messages,
+                        tools=[],
+                        temperature=self.config.temperature,
+                    )
+                    text = redact_host_secrets(response.content or "").strip()
+                    if not text:
+                        raise RuntimeError("Zeus provider returned empty side chat reply")
+                    raw_model = response.raw_model or getattr(self.provider, "model_name", None)
+                    model_name = str(raw_model).strip() if raw_model else None
+                    result_box["content"] = text
+                    result_box["model"] = model_name
+            except BaseException as exc:  # noqa: BLE001 - propagate from daemon worker
+                error_box["exc"] = exc
+            finally:
+                done_event.set()
+
+        worker = threading.Thread(
+            target=_worker,
+            name="zeus-side-chat",
+            daemon=True,
+        )
+        worker.start()
+
+        effective_timeout = max(0.5, float(timeout_seconds))
+        finished = done_event.wait(timeout=effective_timeout)
+        if not finished:
+            with handle_lock:
+                handles = list(active_handle)
+            for h in handles:
+                with contextlib.suppress(Exception):
+                    h.cancel(reason="side_chat_timeout")
+            raise TimeoutError(
+                f"Zeus readonly side chat timed out after {effective_timeout:.1f}s"
+            )
+        if "exc" in error_box:
+            raise error_box["exc"]
+        reply = str(result_box.get("content", "")).strip()
+        model = result_box.get("model")
+        return reply, (str(model) if model else None)

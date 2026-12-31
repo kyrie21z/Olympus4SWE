@@ -109,6 +109,7 @@ from olympus.web.zeus_schemas import (
     NyxSearchRequest,
     NyxSearchResponse,
     OverrideEscalationRequest,
+    ProjectGitDiffResponse,
     RenameProjectRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
@@ -128,6 +129,8 @@ from olympus.web.zeus_schemas import (
     ZeusProjectMessagesResponse,
     ZeusProjectResponse,
     ZeusRuntimeConfigResponse,
+    ZeusSideChatRequest,
+    ZeusSideChatResponse,
     ZeusSteerResponse,
     ZeusStreamSnapshot,
     ZeusThreadDetailResponse,
@@ -2522,6 +2525,24 @@ def create_fastapi_app(
         payload: CancelZeusTurnRequest | None = None,
     ) -> ZeusTurnStatusResponse:
         return service.zeus_bridge.cancel_turn(turn_id, payload)
+
+    @api.post(
+        "/api/zeus/side-chat",
+        response_model=ZeusSideChatResponse,
+        responses=read_responses,
+    )
+    def run_zeus_side_chat(
+        payload: ZeusSideChatRequest,
+    ) -> ZeusSideChatResponse:
+        return service.zeus_bridge.run_side_chat(payload)
+
+    @api.get(
+        "/api/projects/{slug}/git/diff",
+        response_model=ProjectGitDiffResponse,
+        responses=read_responses,
+    )
+    def get_project_git_diff(slug: str) -> ProjectGitDiffResponse:
+        return service.zeus_bridge.get_project_git_diff(slug)
 
     @api.get(
         "/api/zeus/projects",

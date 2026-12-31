@@ -122,7 +122,7 @@ export function SideThreadPane({
             onClick={sideChat.clearQuote}
             aria-label={t("移除引用片段")}
             title={t("移除引用片段")}
-            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="hit-area-chip-close inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <X className="size-3" aria-hidden="true" />
           </button>
@@ -137,10 +137,10 @@ export function SideThreadPane({
               className="size-5 text-muted-foreground/60"
               aria-hidden="true"
             />
-            <p className="m-0 text-xs font-medium text-foreground">
+            <p className="m-0 text-xs font-medium text-balance text-foreground">
               {t("临时追问 · 零污染主线")}
             </p>
-            <p className="m-0 max-w-[260px] text-2xs leading-relaxed text-muted-foreground">
+            <p className="m-0 max-w-[260px] text-2xs leading-relaxed text-pretty text-muted-foreground">
               {t(
                 "按 Alt+/ 随时呼出，可针对代码、方案或选中段落快速追问；需要落盘执行时一键转入主对话框。",
               )}
@@ -237,7 +237,7 @@ export function SideThreadPane({
               onClick={sideChat.abort}
               aria-label={t("停止 Side Chat 生成")}
               title={t("停止生成")}
-              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-foreground text-background transition-transform active:scale-[0.97]"
+              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-foreground text-background motion-safe:transition-[scale] duration-150 motion-safe:active:scale-[0.97]"
             >
               <Square className="size-3 fill-current" aria-hidden="true" />
             </button>
@@ -249,7 +249,7 @@ export function SideThreadPane({
               onClick={() => void sideChat.sendMessage()}
               aria-label={t("发送 Side Chat 追问")}
               title={t("发送")}
-              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-transform active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40"
+              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground motion-safe:transition-[scale] duration-150 motion-safe:active:scale-[0.97] disabled:pointer-events-none disabled:opacity-40"
             >
               <ArrowUp className="size-3.5" aria-hidden="true" />
             </button>

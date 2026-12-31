@@ -21,7 +21,7 @@ export function ComposerCitationChip({
       data-testid="zeus-composer-citation-chip"
       data-citation-id={citation.id}
       data-citation-target={citation.messageId}
-      className="group flex max-w-full min-w-0 items-center gap-1.5 border-l-2 border-l-primary/70 bg-secondary/50 py-1 pr-1.5 pl-2 text-2xs text-foreground/90"
+      className="group flex max-w-full min-w-0 items-center gap-1.5 rounded-r-md border-l-2 border-l-primary/70 bg-secondary/50 py-1 pr-1.5 pl-2 text-2xs text-foreground/90"
     >
       <Quote className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
       {onFocusMessage ? (
@@ -44,7 +44,7 @@ export function ComposerCitationChip({
         onClick={() => onRemove(citation.id)}
         aria-label={t("移除引用")}
         title={t("移除引用")}
-        className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        className="hit-area-chip-close inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-[color,background-color,scale] duration-150 hover:bg-muted hover:text-foreground motion-safe:active:scale-[0.95]"
       >
         <X className="size-3" aria-hidden="true" />
       </button>
@@ -72,7 +72,7 @@ export function MessageCitationChip({
       onClick={() => onFocusMessage(citation.messageId)}
       title={t("定位到原消息：{excerpt}", { excerpt: citation.excerpt })}
       className={cn(
-        "flex w-full max-w-full min-w-0 cursor-pointer items-center gap-1.5 border-l-2 border-l-primary/70 bg-background/55 py-1 pr-2 pl-2 text-left text-2xs text-muted-foreground transition-colors hover:bg-background/85 hover:text-foreground",
+        "flex w-full max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-r-md border-l-2 border-l-primary/70 bg-background/55 py-1 pr-2 pl-2 text-left text-2xs text-muted-foreground transition-colors hover:bg-background/85 hover:text-foreground",
         className,
       )}
     >

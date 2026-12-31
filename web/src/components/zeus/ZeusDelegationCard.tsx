@@ -121,7 +121,7 @@ export function ZeusDelegationCard({
               tone={tone}
               pulse={del.status === "running" || del.status === "dispatched"}
             />
-            <span className="text-xs font-semibold text-foreground">
+            <span className="text-xs font-medium text-foreground">
               {del.project_slug ||
                 (del.kind === "general_scratch" ? t("临时任务") : t("项目委派"))}
             </span>

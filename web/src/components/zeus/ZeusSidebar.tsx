@@ -126,6 +126,7 @@ export function ZeusSidebar({
         id="zeus-sidebar"
         aria-label={t("工作台导航")}
         data-state={sidebarPinned ? "pinned" : isSidebarPeek ? "peek" : "closed"}
+        inert={!isSidebarVisible}
         onMouseEnter={onOpenHoverPeek}
         onMouseLeave={onScheduleCloseHoverPeek}
         className={cn(
@@ -299,7 +300,7 @@ export function ZeusSidebar({
                 <button
                   type="button"
                   id="zeus-chapters-toggle"
-                  className="inline-flex min-w-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded px-0.5 py-0.5 text-3xs font-semibold uppercase tracking-wide text-sidebar-muted-foreground hover:text-sidebar-foreground"
+                  className="inline-flex min-w-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded px-0.5 py-0.5 text-3xs font-medium uppercase tracking-wide text-sidebar-muted-foreground hover:text-sidebar-foreground"
                   onClick={onToggleChaptersOpen}
                 >
                   {chaptersOpen ? (
@@ -392,7 +393,7 @@ export function ZeusSidebar({
                                 </button>
                                 <button
                                   type="button"
-                                  className="mr-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground group-hover:opacity-100"
+                                  className="hover-reveal-opacity mr-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
                                   title={t("重命名章节")}
                                   aria-label={t("重命名章节")}
                                   onClick={() => onStartRename(th.thread_id, th.title)}

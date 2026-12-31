@@ -1,8 +1,10 @@
 import { Check, Copy, ExternalLink, FileText, X } from "lucide-react";
+import { useEffect, useRef } from "react";
 
 import type { VerificationReceiptView } from "../../api/zeusClient";
 import { useT } from "../../i18n";
 import { copyTextToClipboard } from "../../lib/clipboard";
+import { cn } from "../../lib/cn";
 import { formatPastedByteSize, type PastedTextItem } from "../../lib/composerUtils";
 import { CommandPalette, type CommandPaletteAction } from "../CommandPalette";
 import { ShortcutsDialog } from "../ShortcutsDialog";
@@ -44,6 +46,18 @@ export function ZeusOverlays({
   onCloseEvidenceReceipt,
 }: ZeusOverlaysProps) {
   const t = useT();
+  const previewCopyTimerRef = useRef<number | null>(null);
+  const previewCopyAttemptRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      previewCopyAttemptRef.current += 1;
+      if (previewCopyTimerRef.current !== null) {
+        window.clearTimeout(previewCopyTimerRef.current);
+        previewCopyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   return (
     <>
@@ -78,25 +92,50 @@ export function ZeusOverlays({
                 <button
                   type="button"
                   onClick={async () => {
-                    const ok = await copyTextToClipboard(previewPastedText.content);
-                    if (ok) {
-                      onSetPreviewCopied(true);
-                      window.setTimeout(() => onSetPreviewCopied(false), 1600);
+                    if (previewCopyTimerRef.current !== null) {
+                      window.clearTimeout(previewCopyTimerRef.current);
+                      previewCopyTimerRef.current = null;
                     }
+                    const attemptId = ++previewCopyAttemptRef.current;
+                    let ok = false;
+                    try {
+                      ok = await copyTextToClipboard(previewPastedText.content);
+                    } catch {
+                      ok = false;
+                    }
+                    if (!ok || attemptId !== previewCopyAttemptRef.current) return;
+                    onSetPreviewCopied(true);
+                    previewCopyTimerRef.current = window.setTimeout(() => {
+                      if (attemptId === previewCopyAttemptRef.current) {
+                        onSetPreviewCopied(false);
+                      }
+                      previewCopyTimerRef.current = null;
+                    }, 1600);
                   }}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border px-2 py-1 text-2xs font-medium text-foreground transition-colors hover:bg-accent active:scale-[0.97]"
+                  aria-label={t("复制全部")}
+                  className="inline-grid cursor-pointer place-items-center rounded-lg border border-border px-2 py-1 text-2xs font-medium text-foreground transition-[color,background-color,border-color,scale] duration-150 hover:bg-accent motion-safe:active:scale-[0.97]"
                 >
-                  {previewCopied ? (
-                    <>
-                      <Check className="size-3 text-success-foreground" aria-hidden="true" />
-                      <span>{t("已复制")}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="size-3" aria-hidden="true" />
-                      <span>{t("复制全部")}</span>
-                    </>
-                  )}
+                  <span
+                    aria-hidden={previewCopied ? "true" : undefined}
+                    className={cn(
+                      "inline-flex items-center justify-center gap-1 [grid-area:1/1]",
+                      previewCopied && "invisible",
+                    )}
+                  >
+                    <Copy className="size-3 shrink-0" aria-hidden="true" />
+                    <span>{t("复制全部")}</span>
+                  </span>
+                  <span
+                    aria-hidden={previewCopied ? undefined : "true"}
+                    aria-live="polite"
+                    className={cn(
+                      "inline-flex items-center justify-center gap-1 [grid-area:1/1]",
+                      !previewCopied && "invisible",
+                    )}
+                  >
+                    <Check className="size-3 shrink-0 text-success-foreground" aria-hidden="true" />
+                    <span>{t("已复制")}</span>
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -167,7 +206,7 @@ export function ZeusOverlays({
               <img
                 src={lightboxAttachment.url}
                 alt={lightboxAttachment.name}
-                className="max-h-[78vh] max-w-[86vw] rounded-lg object-contain"
+                className="media-inner-outline max-h-[78vh] max-w-[86vw] rounded-lg object-contain"
               />
             </div>
           </div>

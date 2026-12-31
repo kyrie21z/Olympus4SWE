@@ -151,7 +151,7 @@ export function ZeusComposer({
           id="zeus-slash-menu"
           role="listbox"
           aria-label={t("斜杠命令")}
-          className="absolute bottom-full left-3 z-30 mb-2 flex w-96 max-w-[calc(100%-1.5rem)] flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
+          className="floating-popover-enter absolute bottom-full left-3 z-30 mb-2 flex w-96 max-w-[calc(100%-1.5rem)] origin-bottom-left flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
         >
           {slashSuggestions.map((entry, idx) => {
             const isSelected = idx === safeSlashIndex;
@@ -176,7 +176,7 @@ export function ZeusComposer({
               >
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <div className="flex items-center gap-1.5">
-                    <span className="font-mono font-semibold">{entry.command}</span>
+                    <span className="font-mono font-medium">{entry.command}</span>
                     {entry.argsHintKey && (
                       <span className="font-mono text-3xs text-muted-foreground">
                         {t(entry.argsHintKey)}
@@ -201,7 +201,7 @@ export function ZeusComposer({
           id="zeus-mention-menu"
           role="listbox"
           aria-label={t("项目")}
-          className="absolute bottom-full left-3 z-30 mb-2 flex w-64 flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
+          className="floating-popover-enter absolute bottom-full left-3 z-30 mb-2 flex w-64 origin-bottom-left flex-col gap-0.5 rounded-xl border border-border bg-popover p-1 shadow-popover"
         >
           {mentionSuggestions.map((proj) => (
             <button
@@ -249,7 +249,7 @@ export function ZeusComposer({
 
         {isDraggingImages && (
           <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-2xl bg-background/75 backdrop-blur-[1px]">
-            <div className="inline-flex items-center gap-2 rounded-full border border-primary/40 bg-card px-3.5 py-1.5 text-xs font-medium text-primary shadow-sm">
+            <div className="inline-flex items-center gap-2 rounded-[var(--radius)] border border-primary/40 bg-card px-3.5 py-1.5 text-xs font-medium text-primary">
               <ImagePlus className="size-3.5" />
               <span>{t("松开鼠标以添加图片")}</span>
             </div>
@@ -292,7 +292,7 @@ export function ZeusComposer({
                         isError ? `${item.name} — ${item.error ?? t("上传图片失败")}` : item.name
                       }
                       className={cn(
-                        "group relative flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-xl border bg-secondary/50 transition-colors",
+                        "group relative flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-secondary/50 transition-colors",
                         isError
                           ? "border-error/70 ring-1 ring-error/30"
                           : "border-border/80 hover:border-ring/60",
@@ -321,7 +321,7 @@ export function ZeusComposer({
                           src={item.attachment?.url ?? item.previewUrl}
                           alt={item.name}
                           className={cn(
-                            "h-full w-full object-cover transition-opacity",
+                            "media-inner-outline h-full w-full object-cover transition-opacity",
                             isUploading && "opacity-55",
                             isError && "opacity-45",
                           )}
@@ -378,7 +378,7 @@ export function ZeusComposer({
                     key={item.id}
                     data-pasted-text-capsule={item.id}
                     data-pasted-text-name={item.name}
-                    className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-border/80 bg-secondary/60 px-2.5 py-1 text-2xs text-foreground transition-colors hover:border-ring/60"
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/80 bg-secondary/60 px-2.5 py-1 text-2xs text-foreground transition-colors hover:border-ring/60"
                   >
                     <button
                       type="button"
@@ -403,7 +403,7 @@ export function ZeusComposer({
                       aria-label={`${t("移除粘贴文本")}: ${item.name}`}
                       title={t("移除粘贴文本")}
                       onClick={() => onRemovePastedText(item.id)}
-                      className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-destructive hover:text-destructive-foreground active:scale-[0.95]"
+                      className="hit-area-chip-close inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-[color,background-color,scale] duration-150 hover:bg-destructive hover:text-destructive-foreground motion-safe:active:scale-[0.95]"
                     >
                       <X className="size-2.5" aria-hidden="true" />
                     </button>
@@ -633,8 +633,25 @@ export function ZeusComposer({
                   className="gap-1.5 text-muted-foreground hover:text-foreground"
                 >
                   <Square className="size-3 fill-current" />
-                  <span>
-                    {cancelling || activeTurn?.cancel_requested ? t("停止中…") : t("停止")}
+                  <span className="inline-grid place-items-center">
+                    <span
+                      aria-hidden={cancelling || Boolean(activeTurn?.cancel_requested) ? "true" : undefined}
+                      className={cn(
+                        "[grid-area:1/1]",
+                        (cancelling || activeTurn?.cancel_requested) && "invisible",
+                      )}
+                    >
+                      {t("停止")}
+                    </span>
+                    <span
+                      aria-hidden={cancelling || Boolean(activeTurn?.cancel_requested) ? undefined : "true"}
+                      className={cn(
+                        "[grid-area:1/1]",
+                        !(cancelling || activeTurn?.cancel_requested) && "invisible",
+                      )}
+                    >
+                      {t("停止中…")}
+                    </span>
                   </span>
                 </Button>
                 <Button

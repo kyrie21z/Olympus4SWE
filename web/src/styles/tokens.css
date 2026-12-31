@@ -105,6 +105,10 @@
   --color-note-amber: var(--note-amber-bg);
   --color-note-amber-border: var(--note-amber-border);
 
+  /* Concentric Tailwind v4 radius ladder (4 / 6 / 8 / 12 / 16px):
+   * Tailwind's `rounded-lg` is pinned to `var(--radius)` (8px) so `rounded-xl p-1` + `rounded-lg`
+   * preserves `outer = inner + padding` (12 = 8 + 4) on popovers and menus.
+   * Standalone CSS rules consume `:root { --radius-lg: 12px }` (matching `rounded-xl`, locked by DESIGN.md). */
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -195,6 +199,7 @@
   --ui-accent-foreground: #18181b;
   --border: #e4e4e7;
   --input: #d4d4d8;
+  --image-outline: rgb(0 0 0 / 10%);
 
   --sidebar: #f4f4f5;
   --sidebar-foreground: #18181b;
@@ -372,6 +377,7 @@
   --ui-accent-foreground: #fafafa;
   --border: rgba(255, 255, 255, 0.09);
   --input: rgba(255, 255, 255, 0.14);
+  --image-outline: rgb(255 255 255 / 10%);
 
   --sidebar: #0d0d10;
   --sidebar-foreground: #f4f4f5;

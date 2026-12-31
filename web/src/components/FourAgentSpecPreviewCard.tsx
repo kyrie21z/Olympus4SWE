@@ -162,7 +162,7 @@ export function FourAgentSpecPreviewCard({
       <div className="four-agent-checklist flex min-w-0 flex-col gap-2 border-t border-border/60 pt-2.5">
         {goalSummary && (
           <div className="flex flex-col gap-1">
-            <div className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <div className="text-3xs font-medium uppercase tracking-wider text-muted-foreground">
               {t("验货目标")}
             </div>
             <p className="m-0 min-w-0 break-words [overflow-wrap:anywhere] text-xs font-medium leading-relaxed text-foreground">
@@ -179,7 +179,7 @@ export function FourAgentSpecPreviewCard({
         {acceptanceItems.length > 0 && (
           <div className="flex min-w-0 flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+              <span className="text-3xs font-medium uppercase tracking-wider text-muted-foreground">
                 {t("验收清单")} ({acceptanceItems.length})
               </span>
               {acceptanceItems.length > DEFAULT_VISIBLE_ACCEPTANCE_ITEMS && (
@@ -316,7 +316,7 @@ export function FourAgentSpecPreviewCard({
                 data-missing-highlight={isMissingHighlight ? "true" : "false"}
               >
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-semibold text-foreground">
+                  <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-medium text-foreground">
                     <InlineCodeText text={fork.topic} />
                   </span>
                   <div className="flex shrink-0 items-center gap-2 text-2xs">
@@ -407,7 +407,7 @@ export function FourAgentSpecPreviewCard({
                               </span>
                             )}
                           </div>
-                          <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-semibold leading-snug text-foreground">
+                          <span className="min-w-0 break-words [overflow-wrap:anywhere] text-xs font-medium leading-snug text-foreground">
                             <InlineCodeText text={opt.label} />
                           </span>
                           {opt.summary && (
@@ -461,7 +461,7 @@ export function FourAgentSpecPreviewCard({
                             <span className="size-1.5 rounded-full bg-primary-foreground" />
                           )}
                         </span>
-                        <span className="text-xs font-semibold text-foreground">
+                        <span className="text-xs font-medium text-foreground">
                           {t("自定义答案（Other）")}
                         </span>
                         <span className="text-2xs text-muted-foreground">

@@ -371,7 +371,7 @@ export function VerificationReceiptCard({
               <div className="border-t border-border/50 pt-1">
                 <button
                   type="button"
-                  className="zeus-receipt-criteria-toggle inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-1 text-2xs font-medium text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground active:scale-[0.99]"
+                  className="zeus-receipt-criteria-toggle inline-flex w-full cursor-pointer items-center justify-center gap-1 rounded-md py-1 text-2xs font-medium text-muted-foreground transition-[color,background-color,scale] duration-150 hover:bg-muted/40 hover:text-foreground motion-safe:active:scale-[0.99]"
                   aria-expanded={criteriaExpanded}
                   onClick={() => setCriteriaExpanded((prev) => !prev)}
                 >
@@ -416,7 +416,7 @@ export function VerificationReceiptCard({
             type="button"
             variant={verdict.tone === "error" ? "destructive-outline" : "outline"}
             size="sm"
-            className="zeus-open-evidence-bundle-btn active:scale-[0.98]"
+            className="zeus-open-evidence-bundle-btn motion-safe:active:scale-[0.98]"
             onClick={() => onOpenEvidenceBundle(receipt)}
           >
             <span>{ctaLabel}</span>

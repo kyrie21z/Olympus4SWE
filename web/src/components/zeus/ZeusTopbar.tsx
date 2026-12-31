@@ -244,7 +244,7 @@ export function ZeusTopbar({
             aria-label={t("更多操作与偏好设置")}
             title={t("更多操作与偏好设置")}
             className={cn(
-              "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+              "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-[color,background-color,scale] duration-150 hover:bg-accent hover:text-foreground motion-safe:active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
               moreMenuOpen && "bg-accent text-foreground",
             )}
           >
@@ -272,7 +272,7 @@ export function ZeusTopbar({
                         onHandoffChapter();
                       }}
                       title={t("整理当前阶段写入 handoff.md，并在连续流中轻装继续")}
-                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent active:scale-[0.99] disabled:pointer-events-none disabled:opacity-45"
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-[color,background-color,scale] duration-150 hover:bg-accent motion-safe:active:scale-[0.99] disabled:pointer-events-none disabled:opacity-45"
                     >
                       <span className="inline-flex items-center gap-2.5">
                         <Sparkles className="size-3.5 text-primary/85" aria-hidden="true" />
@@ -290,7 +290,7 @@ export function ZeusTopbar({
                       }}
                       aria-label={t("导出 Markdown")}
                       title={t("导出当前章节为 Markdown 文件")}
-                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent active:scale-[0.99]"
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-[color,background-color,scale] duration-150 hover:bg-accent motion-safe:active:scale-[0.99]"
                     >
                       <span className="inline-flex items-center gap-2.5">
                         <Download className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -371,7 +371,7 @@ export function ZeusTopbar({
                 aria-label={t("打开快捷键速查表")}
                 title={t("快捷键速查表 (?)")}
                 onClick={onOpenShortcuts}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent active:scale-[0.99]"
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-[color,background-color,scale] duration-150 hover:bg-accent motion-safe:active:scale-[0.99]"
               >
                 <span className="inline-flex items-center gap-2.5">
                   <Keyboard className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -386,7 +386,7 @@ export function ZeusTopbar({
                   onMoreMenuOpenChange(false);
                   onNavigate({ kind: "settings" });
                 }}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-accent active:scale-[0.99]"
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-[color,background-color,scale] duration-150 hover:bg-accent motion-safe:active:scale-[0.99]"
               >
                 <span className="inline-flex items-center gap-2.5">
                   <Settings className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -409,7 +409,7 @@ export function ZeusTopbar({
             title={t("Side Chat (Alt+/)")}
             onClick={onToggleSideChat}
             className={cn(
-              "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+              "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-[color,background-color,scale] duration-150 hover:bg-accent hover:text-foreground motion-safe:active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
               isSideChatOpen && "bg-accent text-foreground",
             )}
           >
@@ -442,7 +442,7 @@ export function ZeusTopbar({
               }
               onClick={onToggleProjectRailFromTopbar}
               className={cn(
-                "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-[color,background-color,scale] duration-150 hover:bg-accent hover:text-foreground motion-safe:active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                 isProjectRailOpen && "bg-accent text-foreground",
               )}
             >
@@ -457,7 +457,7 @@ export function ZeusTopbar({
                 aria-label={t("展开项目侧边栏")}
                 title={t("展开项目侧边栏")}
                 className={cn(
-                  "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                  "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-[color,background-color,scale] duration-150 hover:bg-accent hover:text-foreground motion-safe:active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                   projectRailEmptyOpen && "bg-accent text-foreground",
                 )}
               >

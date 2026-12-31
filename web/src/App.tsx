@@ -161,6 +161,7 @@ export function App({ workbench }: { workbench: Workbench }) {
     <>
       <BackgroundNotificationCoordinator
         isZeusWorkspace={isZeusWorkspace}
+        activeRunId={route.kind === "run" ? route.runId : null}
         sse={workbench.sse}
         onNavigate={navigate}
         onFocusEscalationDock={handleFocusEscalationDock}

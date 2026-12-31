@@ -22,7 +22,10 @@ button {
   font-weight: var(--font-weight-medium);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color var(--motion-fast), border-color var(--motion-fast);
+  transition:
+    background-color var(--motion-fast),
+    border-color var(--motion-fast),
+    transform var(--motion-fast);
 }
 
 .btn:hover {
@@ -30,8 +33,10 @@ button {
   border-color: var(--text-muted);
 }
 
-.btn:active {
-  transform: translateY(1px);
+@media (prefers-reduced-motion: no-preference) {
+  .btn:not([disabled]):active {
+    transform: translateY(1px);
+  }
 }
 
 .btn:focus-visible {

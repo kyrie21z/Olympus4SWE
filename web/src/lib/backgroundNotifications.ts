@@ -118,6 +118,22 @@ export function shouldDeliverBackgroundAlert(env: {
   return true;
 }
 
+/**
+ * Decide whether a run completion event should mark the run unread in L1 sidebar
+ * or immediately clear/visit it because the user is actively viewing that run
+ * in the foreground on `/runs/<runId>/topology`.
+ */
+export function classifyRunCompletionUnreadAction(input: {
+  readonly eventRunId: string;
+  readonly activeRunId?: string | null;
+  readonly isBackground: boolean;
+}): "mark_read" | "mark_unread" {
+  if (!input.isBackground && input.activeRunId && input.activeRunId === input.eventRunId) {
+    return "mark_read";
+  }
+  return "mark_unread";
+}
+
 export interface BackgroundNotificationTrackerOptions {
   readonly now?: () => number;
 }

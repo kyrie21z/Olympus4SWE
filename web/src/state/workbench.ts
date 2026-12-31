@@ -1080,10 +1080,38 @@ export class Workbench {
     byId("architecture-detail-title")?.focus();
   }
 
+  private themeSwitchRaf: number | null = null;
+
   setTheme(theme: Theme): void {
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    const prevTheme = root?.dataset.theme;
+    const shouldSuppressTransitions = Boolean(root && prevTheme && prevTheme !== theme);
+    if (shouldSuppressTransitions && root) {
+      if (this.themeSwitchRaf !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(this.themeSwitchRaf);
+        this.themeSwitchRaf = null;
+      }
+      root.dataset.themeSwitching = "true";
+    }
     this.state.theme = theme;
-    document.documentElement.dataset.theme = theme;
-    window.requestAnimationFrame(() => syncFaviconFromTokens());
+    if (root) {
+      root.dataset.theme = theme;
+      if (shouldSuppressTransitions) {
+        // Force style flush while transitions are suppressed so all surfaces switch in the same frame.
+        void root.offsetHeight;
+        if (typeof window !== "undefined") {
+          this.themeSwitchRaf = window.requestAnimationFrame(() => {
+            delete root.dataset.themeSwitching;
+            this.themeSwitchRaf = null;
+          });
+        } else {
+          delete root.dataset.themeSwitching;
+        }
+      }
+    }
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => syncFaviconFromTokens());
+    }
     try {
       localStorage.setItem("olympus-theme", theme);
     } catch {

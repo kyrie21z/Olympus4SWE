@@ -111,7 +111,7 @@ export function ToolCallDisclosure({ call, index }: ToolCallDisclosureProps) {
           aria-label={copied ? t("已复制") : t("复制工具调用")}
           title={copied ? t("已复制") : t("复制工具调用 JSON")}
           className={cn(
-            "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-sans text-3xs font-medium transition-colors active:scale-[0.97]",
+            "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 font-sans text-3xs font-medium transition-[color,background-color,scale] duration-150 motion-safe:active:scale-[0.97]",
             copied
               ? "text-success-foreground"
               : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",

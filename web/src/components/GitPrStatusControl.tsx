@@ -384,7 +384,7 @@ export function GitPrStatusControl({
             : t("Git / PR 状态")
         }
         className={cn(
-          "inline-flex h-7 max-w-[116px] sm:max-w-[360px] lg:max-w-[460px] cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring tabular-nums",
+          "inline-flex h-7 max-w-[116px] sm:max-w-[360px] lg:max-w-[460px] cursor-pointer items-center gap-1.5 rounded-lg px-2 text-xs text-muted-foreground transition-[color,background-color,scale] duration-150 hover:bg-accent hover:text-foreground motion-safe:active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring tabular-nums",
           open && "bg-accent text-foreground",
           className,
         )}

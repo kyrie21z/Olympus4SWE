@@ -176,8 +176,8 @@ export function DiffPanel({
         className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-2 px-4 py-10 text-center text-xs text-muted-foreground"
       >
         <FileDiff className="size-5 text-muted-foreground/60" aria-hidden="true" />
-        <p className="m-0 font-medium text-foreground">{t("暂无可查看变更的项目")}</p>
-        <p className="m-0 max-w-[240px] text-2xs leading-relaxed text-muted-foreground">
+        <p className="m-0 font-medium text-balance text-foreground">{t("暂无可查看变更的项目")}</p>
+        <p className="m-0 max-w-[240px] text-2xs leading-relaxed text-pretty text-muted-foreground">
           {t("在左侧注册或关联本地 Git 仓库后，可在此实时检视工作区文件树与 Diff。")}
         </p>
       </div>
@@ -281,7 +281,7 @@ export function DiffPanel({
       ) : files.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-4 py-10 text-center text-xs text-muted-foreground">
           <Check className="size-4 text-[var(--ok)]" aria-hidden="true" />
-          <span className="font-medium text-foreground">{t("工作区干净，暂无未提交变更")}</span>
+          <span className="font-medium text-balance text-foreground">{t("工作区干净，暂无未提交变更")}</span>
         </div>
       ) : (
         <div

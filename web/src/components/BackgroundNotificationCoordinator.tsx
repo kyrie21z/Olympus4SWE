@@ -16,6 +16,7 @@ import { useZeusStream } from "../api/useZeusStream";
 import type { ZeusDelegationView, ZeusStreamSnapshot } from "../api/zeusClient";
 import { useT } from "../i18n";
 import {
+  classifyRunCompletionUnreadAction,
   createBackgroundNotificationTracker,
   shouldDeliverBackgroundAlert,
   type BackgroundNotificationEvent,
@@ -51,6 +52,8 @@ export function publishZeusNotificationFeed(
 export interface BackgroundNotificationCoordinatorProps {
   /** True while ZeusShell owns the active SSE stream; false on L2 /runs routes. */
   isZeusWorkspace: boolean;
+  /** Currently viewed L2 run ID when on `/runs/<runId>/topology`, else null. */
+  activeRunId?: string | null;
   sse: boolean;
   onNavigate: (route: AppRoute, options?: { replace?: boolean }) => void;
   onFocusEscalationDock?: () => void;
@@ -60,6 +63,7 @@ export interface BackgroundNotificationCoordinatorProps {
 
 export function BackgroundNotificationCoordinator({
   isZeusWorkspace,
+  activeRunId = null,
   sse,
   onNavigate,
   onFocusEscalationDock,
@@ -71,6 +75,8 @@ export function BackgroundNotificationCoordinator({
   const [feed, setFeed] = useState<ZeusFeedPayload>(() => latestFeedPayload);
   const trackerRef = useRef(createBackgroundNotificationTracker());
   const openNotificationsRef = useRef<Set<Notification>>(new Set());
+  const activeRunIdRef = useRef<string | null>(activeRunId);
+  activeRunIdRef.current = activeRunId;
 
   const callbacksRef = useRef({
     onNavigate,
@@ -192,18 +198,27 @@ export function BackgroundNotificationCoordinator({
 
     if (events.length === 0) return;
 
-    for (const event of events) {
-      if (event.kind === "completion" && event.runId) {
-        callbacksRef.current.onUnreadRunDetected?.(event.runId);
-      }
-    }
-
     const isBackground =
       typeof document !== "undefined" &&
       shouldDeliverBackgroundAlert({
         visibilityState: document.visibilityState,
         hasFocus: typeof document.hasFocus === "function" ? document.hasFocus() : true,
       });
+
+    for (const event of events) {
+      if (event.kind === "completion" && event.runId) {
+        const action = classifyRunCompletionUnreadAction({
+          eventRunId: event.runId,
+          activeRunId: activeRunIdRef.current,
+          isBackground,
+        });
+        if (action === "mark_read") {
+          callbacksRef.current.onMarkRunVisited?.(event.runId, event.runUpdatedAt);
+        } else {
+          callbacksRef.current.onUnreadRunDetected?.(event.runId);
+        }
+      }
+    }
 
     if (!isBackground) return;
 

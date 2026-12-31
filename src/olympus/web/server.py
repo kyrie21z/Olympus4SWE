@@ -1828,31 +1828,30 @@ class _AriadneFastAPI(FastAPI):
         return schema
 
 
-def create_fastapi_app(
-    app: AriadneApp,
-    *,
-    reconcile_on_startup: bool = False,
-) -> FastAPI:
-    """Create the ASGI application serving the Ariadne console over one service layer."""
-    service = app
-    shutdown_event = asyncio.Event()
-    shutdown_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
+_SHUTDOWN_SIGNAL_LOCK = threading.Lock()
+_SHUTDOWN_CALLBACKS: set[Callable[[], None]] = set()
+_ORIGINAL_SIGNAL_HANDLERS: dict[int, Any] = {}
 
-    def _trigger_shutdown() -> None:
-        loop = shutdown_loop_ref[0]
-        if loop is not None and not loop.is_closed():
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(shutdown_event.set)
-                return
-        shutdown_event.set()
 
-    @contextlib.asynccontextmanager
-    async def _lifespan(_api: FastAPI) -> AsyncIterator[None]:
-        shutdown_event.clear()
-        loop = asyncio.get_running_loop()
-        shutdown_loop_ref[0] = loop
-        prev_signal_handlers: dict[int, Any] = {}
-        if threading.current_thread() is threading.main_thread():
+def _dispatch_registered_shutdown_signal(signum: int, frame: Any) -> None:
+    with _SHUTDOWN_SIGNAL_LOCK:
+        callbacks = list(_SHUTDOWN_CALLBACKS)
+        orig = _ORIGINAL_SIGNAL_HANDLERS.get(signum)
+    for cb in callbacks:
+        with contextlib.suppress(Exception):
+            cb()
+    if callable(orig):
+        orig(signum, frame)
+
+
+def _register_shutdown_callback(callback: Callable[[], None]) -> bool:
+    """Register a main-thread shutdown callback, installing shared signal wrappers once."""
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    with _SHUTDOWN_SIGNAL_LOCK:
+        was_empty = not _SHUTDOWN_CALLBACKS
+        _SHUTDOWN_CALLBACKS.add(callback)
+        if was_empty:
             for sig_name in ("SIGINT", "SIGTERM"):
                 sig = getattr(signal, sig_name, None)
                 if sig is None:
@@ -1861,21 +1860,60 @@ def create_fastapi_app(
                     prev = signal.getsignal(sig)
                 except (ValueError, OSError):
                     continue
-                if not callable(prev):
+                if not callable(prev) or prev is _dispatch_registered_shutdown_signal:
                     continue
-
-                def _make_chained_handler(previous: Any) -> Any:
-                    def _on_signal(signum: int, frame: Any) -> None:
-                        _trigger_shutdown()
-                        previous(signum, frame)
-
-                    return _on_signal
-
                 try:
-                    signal.signal(sig, _make_chained_handler(prev))
-                    prev_signal_handlers[int(sig)] = prev
+                    signal.signal(sig, _dispatch_registered_shutdown_signal)
+                    _ORIGINAL_SIGNAL_HANDLERS[int(sig)] = prev
                 except (ValueError, OSError):
                     continue
+    return True
+
+
+def _unregister_shutdown_callback(callback: Callable[[], None]) -> None:
+    """Unregister a shutdown callback and restore original handlers when the last exits."""
+    with _SHUTDOWN_SIGNAL_LOCK:
+        _SHUTDOWN_CALLBACKS.discard(callback)
+        if _SHUTDOWN_CALLBACKS:
+            return
+        originals = list(_ORIGINAL_SIGNAL_HANDLERS.items())
+        _ORIGINAL_SIGNAL_HANDLERS.clear()
+    if threading.current_thread() is threading.main_thread():
+        for signum, prev in originals:
+            with contextlib.suppress(ValueError, OSError):
+                if signal.getsignal(signum) is _dispatch_registered_shutdown_signal:
+                    signal.signal(signum, prev)
+
+
+def create_fastapi_app(
+    app: AriadneApp,
+    *,
+    reconcile_on_startup: bool = False,
+) -> FastAPI:
+    """Create the ASGI application serving the Ariadne console over one service layer."""
+    service = app
+    shutdown_event_ref: list[asyncio.Event | None] = [None]
+    shutdown_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
+
+    def _trigger_shutdown() -> None:
+        ev = shutdown_event_ref[0]
+        if ev is None:
+            return
+        loop = shutdown_loop_ref[0]
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(ev.set)
+                return
+        ev.set()
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_api: FastAPI) -> AsyncIterator[None]:
+        active_event = asyncio.Event()
+        shutdown_event_ref[0] = active_event
+        _api.state.shutdown_event = active_event
+        loop = asyncio.get_running_loop()
+        shutdown_loop_ref[0] = loop
+        registered_signal = _register_shutdown_callback(_trigger_shutdown)
 
         if reconcile_on_startup:
             summary = service.supervisor.reconcile_startup_state()
@@ -1890,11 +1928,13 @@ def create_fastapi_app(
         try:
             yield
         finally:
-            shutdown_event.set()
-            shutdown_loop_ref[0] = None
-            for signum, prev in prev_signal_handlers.items():
-                with contextlib.suppress(ValueError, OSError):
-                    signal.signal(signum, prev)
+            active_event.set()
+            if shutdown_event_ref[0] is active_event:
+                shutdown_event_ref[0] = None
+            if shutdown_loop_ref[0] is loop:
+                shutdown_loop_ref[0] = None
+            if registered_signal:
+                _unregister_shutdown_callback(_trigger_shutdown)
             service.zeus_bridge.stop_idle_sweeper()
             service.shutdown_project_supervisors()
 
@@ -1905,7 +1945,7 @@ def create_fastapi_app(
         redirect_slashes=False,
         lifespan=_lifespan,
     )
-    api.state.shutdown_event = shutdown_event
+    api.state.shutdown_event = None
     api.state.trigger_shutdown = _trigger_shutdown
 
     @api.exception_handler(RequestValidationError)
@@ -2331,7 +2371,7 @@ def create_fastapi_app(
                 initial=initial,
                 after_seq=after_seq,
                 once=once == 1,
-                shutdown_event=shutdown_event,
+                shutdown_event=api.state.shutdown_event,
             ),
             headers={
                 "Content-Type": "text/event-stream; charset=utf-8",
@@ -2361,7 +2401,7 @@ def create_fastapi_app(
                 request,
                 workspace_id=workspace_id,
                 once=once == 1,
-                shutdown_event=shutdown_event,
+                shutdown_event=api.state.shutdown_event,
             ),
             headers={
                 "Content-Type": "text/event-stream; charset=utf-8",
@@ -2687,7 +2727,7 @@ def create_fastapi_app(
                 service,
                 request,
                 once=once == 1,
-                shutdown_event=shutdown_event,
+                shutdown_event=api.state.shutdown_event,
             ),
             headers={
                 "Content-Type": "text/event-stream; charset=utf-8",

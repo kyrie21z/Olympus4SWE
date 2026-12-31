@@ -231,7 +231,7 @@ class _HermesOrchestratorToolsMixin:
             self._record_trace("spawn_worker", arguments, ok=False, summary=err)
             return err
 
-        if not spec.read_only and spec.worker_role == "builder":
+        if not spec.read_only:
             self._last_passed_verification = None
 
         if record.run_id and not any(r.run_id == record.run_id for r in self.dispatched_runs):

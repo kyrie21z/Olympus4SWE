@@ -370,8 +370,9 @@ def test_sse_streams_exit_cleanly_on_lifespan_shutdown_under_one_second(tmp_path
     api = create_fastapi_app(app, reconcile_on_startup=False)
 
     async def _exercise() -> float:
-        shutdown_event: asyncio.Event = api.state.shutdown_event
         async with api.router.lifespan_context(api):
+            shutdown_event: asyncio.Event = api.state.shutdown_event
+            assert shutdown_event is not None
             assert not shutdown_event.is_set()
             req = _make_fake_request()
             initial = app.get_events_payload(run_id, after_seq=0)
@@ -618,3 +619,347 @@ def test_serve_ariadne_real_sigterm_exits_cleanly_with_active_sse(tmp_path: Path
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+def test_same_fastapi_app_survives_consecutive_lifespans_across_event_loops(
+    tmp_path: Path,
+) -> None:
+    """Reusing one FastAPI app across two distinct event loops must not raise cross-loop errors."""
+    root = tmp_path / "ws-reuse"
+    root.mkdir()
+    store = RunStore(root / ".olympus" / "olympus.db")
+    app = AriadneApp(store=store, workspace_root=root, olympus_home=tmp_path / "home")
+    api = create_fastapi_app(app, reconcile_on_startup=False)
+    seen_events: list[asyncio.Event] = []
+
+    async def _run_cycle() -> None:
+        async with api.router.lifespan_context(api):
+            ev = api.state.shutdown_event
+            assert isinstance(ev, asyncio.Event)
+            assert not ev.is_set()
+            seen_events.append(ev)
+
+            # Exercise the actual /api/zeus/stream ASGI route so dynamic lookup is verified.
+            transport = httpx.ASGITransport(app=api)
+            async with (
+                httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://testserver",
+                ) as client,
+                client.stream("GET", "/api/zeus/stream?once=1") as resp,
+            ):
+                assert resp.status_code == 200
+                body = (await resp.aread()).decode("utf-8")
+                assert "event: zeus" in body
+
+            # Also park a live SSE generator on this cycle's shutdown_event.
+            gen = _zeus_sse_stream(
+                app,
+                _make_fake_request(),
+                once=False,
+                shutdown_event=ev,
+            )
+            first = await anext(gen)
+            assert first.startswith("event: zeus\n")
+            drain = asyncio.create_task(_drain_async_gen(gen))
+            await asyncio.sleep(0.05)
+            assert not drain.done()
+        await asyncio.wait_for(drain, timeout=1.0)
+        assert ev.is_set()
+
+    async def _drain_async_gen(gen: Any) -> None:
+        async for _ in gen:
+            pass
+
+    try:
+        asyncio.run(_run_cycle())
+        asyncio.run(_run_cycle())
+        assert len(seen_events) == 2
+        assert seen_events[0] is not seen_events[1]
+        assert seen_events[0].is_set()
+        assert seen_events[1].is_set()
+    finally:
+        app.supervisor.shutdown()
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGTERM"), reason="SIGTERM unavailable on platform")
+def test_overlapping_non_lifo_lifespans_preserve_active_handlers_and_restore_original(
+    tmp_path: Path,
+) -> None:
+    """Non-LIFO teardown (api1 enter -> api2 enter -> api1 exit -> api2 exit) must not leak."""
+    import olympus.web.server as web_server
+
+    root1 = tmp_path / "ws-sig-1"
+    root2 = tmp_path / "ws-sig-2"
+    root1.mkdir()
+    root2.mkdir()
+    store1 = RunStore(root1 / ".olympus" / "olympus.db")
+    store2 = RunStore(root2 / ".olympus" / "olympus.db")
+    app1 = AriadneApp(store=store1, workspace_root=root1, olympus_home=tmp_path / "home1")
+    app2 = AriadneApp(store=store2, workspace_root=root2, olympus_home=tmp_path / "home2")
+    api1 = create_fastapi_app(app1, reconcile_on_startup=False)
+    api2 = create_fastapi_app(app2, reconcile_on_startup=False)
+
+    orig_calls: list[int] = []
+
+    def _sentinel_sigterm(signum: int, _frame: Any) -> None:
+        orig_calls.append(signum)
+
+    saved_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _sentinel_sigterm)
+
+    async def _exercise_non_lifo() -> None:
+        cm1 = api1.router.lifespan_context(api1)
+        cm2 = api2.router.lifespan_context(api2)
+        await cm1.__aenter__()
+        assert signal.getsignal(signal.SIGTERM) is web_server._dispatch_registered_shutdown_signal
+        assert len(web_server._SHUTDOWN_CALLBACKS) == 1
+
+        await cm2.__aenter__()
+        assert signal.getsignal(signal.SIGTERM) is web_server._dispatch_registered_shutdown_signal
+        assert len(web_server._SHUTDOWN_CALLBACKS) == 2
+
+        # Exit api1 FIRST (non-LIFO): api2 must keep its active shutdown callback.
+        await cm1.__aexit__(None, None, None)
+        assert api1.state.shutdown_event.is_set()
+        assert not api2.state.shutdown_event.is_set()
+        assert signal.getsignal(signal.SIGTERM) is web_server._dispatch_registered_shutdown_signal
+        assert len(web_server._SHUTDOWN_CALLBACKS) == 1
+
+        # Simulate SIGTERM while api2 is still active: api2 wakes and sentinel chains.
+        current_handler = signal.getsignal(signal.SIGTERM)
+        assert callable(current_handler)
+        current_handler(signal.SIGTERM, None)
+        await asyncio.sleep(0)
+        assert api2.state.shutdown_event.is_set()
+        assert orig_calls == [int(signal.SIGTERM)]
+
+        # Exit api2 LAST: original sentinel handler is restored cleanly with zero leaks.
+        await cm2.__aexit__(None, None, None)
+        assert signal.getsignal(signal.SIGTERM) is _sentinel_sigterm
+        assert not web_server._SHUTDOWN_CALLBACKS
+        assert not web_server._ORIGINAL_SIGNAL_HANDLERS
+
+    try:
+        asyncio.run(_exercise_non_lifo())
+    finally:
+        signal.signal(signal.SIGTERM, saved_sigterm)
+        app1.supervisor.shutdown()
+        app2.supervisor.shutdown()
+
+
+def test_guardrail_exempts_pre_pass_and_in_repo_paths_and_resets_on_writable_ops(
+    tmp_path: Path,
+) -> None:
+    """Verify no false-positive deflection pre-PASS, for in-repo paths, or after writable ops."""
+    repo = _init_git_repo(tmp_path / "biz-repo")
+    # Create genuine in-repo files including a business 'verification/receipts' module.
+    (repo / "verification" / "receipts").mkdir(parents=True)
+    (repo / "verification" / "receipts" / "parser.py").write_text(
+        "def parse_order_receipt(raw: str) -> str:\n    return raw.strip()\n",
+        encoding="utf-8",
+    )
+    (repo / "billing.py").write_text("TOTAL = 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add business receipts"], cwd=repo, check=True)
+
+    olympus_home = tmp_path / "olympus_home"
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    worker_driver = _RecordingDriver(
+        "worker_ext",
+        lambda _req: TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content="Done.",
+            steps_taken=1,
+            total_input_tokens=40,
+            total_output_tokens=20,
+            driver_name="worker_ext",
+        ),
+    )
+
+    def _verifier_pass(req: DriverTurnRequest) -> TurnOutcome:
+        marker = "--- Verification Context (JSON) ---\n"
+        end_marker = "\n\n--- Required Final Output JSON Shape ---"
+        ctx = json.loads(req.user_prompt.split(marker, 1)[1].split(end_marker, 1)[0])
+        art_dir = Path(ctx["artifacts_dir"])
+        art_dir.mkdir(parents=True, exist_ok=True)
+        ev = art_dir / "check.log"
+        ev.write_text("ok\n", encoding="utf-8")
+        payload = {
+            "summary": "Verified cleanly.",
+            "items": [
+                {
+                    "item_id": "ac-1",
+                    "source": "acceptance_spec",
+                    "title": "Parser works",
+                    "status": "passed",
+                    "evidence_ref": str(ev.resolve()),
+                    "observed": "ok",
+                }
+            ],
+            "findings": [],
+            "artifact_paths": [str(ev.resolve())],
+            "unverified_dependencies": [],
+        }
+        return TurnOutcome(
+            completed=True,
+            stop_reason="end_turn",
+            final_content=f"```json\n{json.dumps(payload)}\n```",
+            steps_taken=1,
+            total_input_tokens=40,
+            total_output_tokens=20,
+            driver_name="verifier_ext",
+        )
+
+    verifier_driver = _RecordingDriver("verifier_ext", _verifier_pass)
+    registry = DriverRegistry(
+        factories={
+            "worker_ext": lambda: worker_driver,
+            "verifier_ext": lambda: verifier_driver,
+        }
+    )
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=repo,
+        state_dir=tmp_path / "state",
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="worker_ext",
+            worker_driver="worker_ext",
+            reviewer_driver="verifier_ext",
+        ),
+        driver_registry=registry,
+        project_slug="biz-repo",
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+        olympus_home=olympus_home,
+    )
+    orch.holdout_vault.ensure_layout()
+    orch.holdout_vault.save_launch_card(
+        LaunchCard(
+            project_slug=orch.project_slug,
+            app_kind="cli",
+            require_os_holdout_isolation_for_full=False,
+        )
+    )
+    thread_id = "hermes-p1-regression-thread"
+    toolkit = HermesToolkit(
+        store=store,
+        catalog={},
+        run_dispatcher=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unused")),
+        workspace_root=repo,
+        thread_id=thread_id,
+        worker_orchestrator=orch,
+    )
+
+    try:
+        # (a) Before PASS: mentioning verification/receipts in-repo source is NEVER deflected.
+        pre_pass = json.loads(
+            toolkit.execute(
+                "spawn_worker",
+                {
+                    "title": "Inspect verification/receipts parser",
+                    "prompt": "Read verification/receipts/parser.py to understand parsing.",
+                    "worker_role": "explorer",
+                    "workspace_isolation": "shared",
+                    "read_only": True,
+                },
+            )
+        )
+        assert "worker_id" in pre_pass
+        assert pre_pass.get("skipped") is not True
+        orch.check_workers(thread_id=thread_id, wait=True, wait_timeout_s=10)
+
+        # Run Argus independent verification -> PASS
+        verify_out = json.loads(
+            toolkit.execute("run_independent_verification", {"driver": "verifier_ext"})
+        )
+        assert verify_out["verdict"] == "pass"
+        assert toolkit._last_passed_verification is not None
+
+        # (b1) Post-PASS: genuine in-repo file/dir (even named verification/receipts) is EXEMPT.
+        in_repo_after_pass = json.loads(
+            toolkit.execute(
+                "spawn_worker",
+                {
+                    "title": "Inspect business parser",
+                    "prompt": "Read verification/receipts/parser.py for edge cases.",
+                    "worker_role": "explorer",
+                    "workspace_isolation": "shared",
+                    "read_only": True,
+                },
+            )
+        )
+        assert "worker_id" in in_repo_after_pass
+        assert in_repo_after_pass.get("skipped") is not True
+        orch.check_workers(thread_id=thread_id, wait=True, wait_timeout_s=10)
+
+        # (b2) Post-PASS: broad business words like 'receipt' / '收据' / '复核' are NOT deflected.
+        biz_words = json.loads(
+            toolkit.execute(
+                "spawn_worker",
+                {
+                    "title": "复核订单收据金额",
+                    "prompt": "Inspect order receipt totals in billing module.",
+                    "worker_role": "explorer",
+                    "workspace_isolation": "shared",
+                    "read_only": True,
+                },
+            )
+        )
+        assert "worker_id" in biz_words
+        assert biz_words.get("skipped") is not True
+        orch.check_workers(thread_id=thread_id, wait=True, wait_timeout_s=10)
+
+        # (b3) Post-PASS: explicit literal host vault path IS still deflected!
+        host_vault_hit = json.loads(
+            toolkit.execute(
+                "spawn_worker",
+                {
+                    "title": "Inspect host vault receipts",
+                    "prompt": f"Read {orch.holdout_vault.receipts_dir} to verify Argus output.",
+                    "worker_role": "explorer",
+                    "workspace_isolation": "shared",
+                    "read_only": True,
+                },
+            )
+        )
+        assert host_vault_hit["skipped"] is True
+        assert host_vault_hit["reason"] == "masked_verification_receipts"
+
+        # (c) Writable ops worker (not read_only) succeeds AND resets _last_passed_verification.
+        ops_write = json.loads(
+            toolkit.execute(
+                "spawn_worker",
+                {
+                    "title": "Run post-delivery git commit",
+                    "prompt": "Run git status and commit billing.py changes.",
+                    "worker_role": "ops",
+                    "workspace_isolation": "shared",
+                    "read_only": False,
+                    "write_scope": [],
+                },
+            )
+        )
+        assert "worker_id" in ops_write
+        assert ops_write.get("skipped") is not True
+        assert toolkit._last_passed_verification is None
+        orch.check_workers(thread_id=thread_id, wait=True, wait_timeout_s=10)
+
+        # After writable ops reset, a subsequent explorer is no longer treated as stale post-PASS.
+        post_ops = json.loads(
+            toolkit.execute(
+                "spawn_worker",
+                {
+                    "title": "Check Argus holdout fixture docs",
+                    "prompt": "Inspect Argus integration notes before next feature.",
+                    "worker_role": "explorer",
+                    "workspace_isolation": "shared",
+                    "read_only": True,
+                },
+            )
+        )
+        assert "worker_id" in post_ops
+        assert post_ops.get("skipped") is not True
+        orch.check_workers(thread_id=thread_id, wait=True, wait_timeout_s=10)
+    finally:
+        orch.shutdown()

@@ -26,6 +26,7 @@ export interface ZeusShellProps {
   onSetTheme: (theme: Theme) => void;
   onNavigate: (route: AppRoute, options?: { replace?: boolean }) => void;
   onOpenNyx: (req?: NyxOpenRequest) => void;
+  onToast?: (message: string) => void;
 }
 
 export type TimelineItem =

@@ -41,7 +41,7 @@ import type { View } from "../lib/labels";
 import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
 import { computeUnifiedActiveCount } from "../lib/verificationTrustFlow";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
-import { BackgroundNotificationCoordinator } from "./BackgroundNotificationCoordinator";
+import { markRunReadAndVisited, useUnreadRunIds } from "../state/unreadRuns";
 import { ComposerEscalationDock } from "./ComposerEscalationDock";
 import { NyxContextBoard } from "./NyxContextBoard";
 import { OlympusMark } from "./OlympusMark";
@@ -78,6 +78,9 @@ export function ZeusShell({
   onSetTheme,
   onNavigate,
   onOpenNyx,
+  onStreamSnapshotChange,
+  pendingFocusEscalationDock,
+  onConsumeFocusEscalationDock,
 }: ZeusShellProps) {
   const { t } = useI18n();
   const prefs = usePreferences();
@@ -116,25 +119,7 @@ export function ZeusShell({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [expandedDigests, setExpandedDigests] = useState<Record<string, boolean>>({});
-  const [unreadRunIds, setUnreadRunIds] = useState<Set<string>>(() => new Set());
-
-  const handleUnreadRunDetected = useCallback((runId: string) => {
-    setUnreadRunIds((prev) => {
-      if (prev.has(runId)) return prev;
-      const next = new Set(prev);
-      next.add(runId);
-      return next;
-    });
-  }, []);
-
-  const handleMarkRunVisited = useCallback((runId: string) => {
-    setUnreadRunIds((prev) => {
-      if (!prev.has(runId)) return prev;
-      const next = new Set(prev);
-      next.delete(runId);
-      return next;
-    });
-  }, []);
+  const unreadRunIds = useUnreadRunIds();
 
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const historyCursorRef = useRef<number | null>(null);
@@ -178,6 +163,10 @@ export function ZeusShell({
     totalRenderedItems,
     allChronologicalMessages,
   } = stream;
+
+  useEffect(() => {
+    onStreamSnapshotChange?.(snapshot, activeDetail?.delegations);
+  }, [snapshot, activeDetail?.delegations, onStreamSnapshotChange]);
 
   const draftStorageKey = resolveDraftStorageKey(targetThreadId);
   currentDraftKeyRef.current = draftStorageKey;
@@ -307,6 +296,12 @@ export function ZeusShell({
     onNavigate,
     onOpenNyx,
   });
+
+  useEffect(() => {
+    if (!pendingFocusEscalationDock) return;
+    escalationDock.focusEscalationDock();
+    onConsumeFocusEscalationDock?.();
+  }, [pendingFocusEscalationDock, escalationDock, onConsumeFocusEscalationDock]);
 
   const scrollNav = useZeusScrollAndNavigation({
     activeMode,
@@ -766,13 +761,6 @@ export function ZeusShell({
       data-mode={activeMode}
       className="relative flex h-dvh w-full overflow-hidden bg-background text-foreground"
     >
-      <BackgroundNotificationCoordinator
-        snapshot={snapshot}
-        extraDelegations={activeDetail?.delegations}
-        onNavigate={onNavigate}
-        onFocusEscalationDock={() => escalationDock.focusEscalationDock()}
-        onUnreadRunDetected={handleUnreadRunDetected}
-      />
       <ZeusSidebar
         activeMode={activeMode}
         threadId={threadId}
@@ -801,7 +789,7 @@ export function ZeusShell({
         onInsertProjectMention={insertProjectMention}
         onOpenProjectRail={(slug) => projectRail.openProjectRail(slug, { autoPulled: false })}
         onProjectUpdated={mergeProjectIntoSnapshot}
-        onMarkRunVisited={handleMarkRunVisited}
+        onMarkRunVisited={markRunReadAndVisited}
         onProjectInteractionActiveChange={sidebar.handleProjectInteractionActiveChange}
         onToggleChaptersOpen={() => setChaptersOpen((prev) => !prev)}
         onHandoffChapter={() => void handleHandoffChapter()}

@@ -56,14 +56,13 @@ import {
 import {
   formatCompactRelativeTime,
   readExpandedProjects,
-  readVisitedRuns,
   resolveProjectExpandedState,
   SIDEBAR_RUN_PREVIEW_COUNT,
   sliceSidebarProjectRuns,
   sortSidebarProjectRuns,
   writeExpandedProjects,
-  writeVisitedRuns,
 } from "../lib/sidebarProjectTree";
+import { markRunReadAndVisited, useVisitedRuns } from "../state/unreadRuns";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
 
@@ -135,7 +134,7 @@ export function ProjectSidebarSection({
     readExpandedProjects(),
   );
   const [showAllRunsBySlug, setShowAllRunsBySlug] = useState<Record<string, boolean>>({});
-  const [visitedRuns, setVisitedRuns] = useState<Record<string, string>>(() => readVisitedRuns());
+  const visitedRuns = useVisitedRuns();
   const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -378,11 +377,7 @@ export function ProjectSidebarSection({
   const handleOpenRunRow = useCallback(
     (run: ZeusProjectRunSummary) => {
       const stamp = run.updated_at || new Date().toISOString();
-      setVisitedRuns((prev) => {
-        const next = { ...prev, [run.run_id]: stamp };
-        writeVisitedRuns(next);
-        return next;
-      });
+      markRunReadAndVisited(run.run_id, stamp);
       onMarkRunVisited?.(run.run_id, stamp);
       onOpenRun(run.run_id);
     },

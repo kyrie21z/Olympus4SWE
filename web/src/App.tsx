@@ -1,7 +1,10 @@
 import { Keyboard, Languages, Layers, MessageSquare, Moon, Settings, StickyNote, Sun } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 
+import { useZeusStream } from "./api/useZeusStream";
+import type { ZeusDelegationView, ZeusStreamSnapshot } from "./api/zeusClient";
 import { AriadneRunDetail } from "./components/AriadneRunDetail";
+import { BackgroundNotificationCoordinator } from "./components/BackgroundNotificationCoordinator";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { NewRunDialog, Toast } from "./components/Dialogs";
 import { RunsIndexView } from "./components/RunsIndexView";
@@ -12,6 +15,7 @@ import { ZeusShell, type NyxOpenRequest } from "./components/ZeusShell";
 import { useI18n } from "./i18n";
 import { isCommandPaletteTrigger, isShortcutsHelpTrigger } from "./lib/commandPalette";
 import { useAppRoute } from "./state/routes";
+import { markRunReadAndVisited, markRunUnread } from "./state/unreadRuns";
 import { useWorkbench, type Workbench } from "./state/workbench";
 
 export function App({ workbench }: { workbench: Workbench }) {
@@ -23,6 +27,27 @@ export function App({ workbench }: { workbench: Workbench }) {
   const [pendingNyxDocRef, setPendingNyxDocRef] = useState<string | undefined>(undefined);
   const [globalPaletteOpen, setGlobalPaletteOpen] = useState(false);
   const [globalShortcutsOpen, setGlobalShortcutsOpen] = useState(false);
+  const [zeusSnapshot, setZeusSnapshot] = useState<ZeusStreamSnapshot | null>(null);
+  const [zeusExtraDelegations, setZeusExtraDelegations] = useState<
+    readonly ZeusDelegationView[] | undefined
+  >(undefined);
+  const [pendingFocusEscalationDock, setPendingFocusEscalationDock] = useState(false);
+
+  const handleZeusStreamSnapshot = useCallback(
+    (snapshot: ZeusStreamSnapshot | null, extraDelegations?: readonly ZeusDelegationView[]) => {
+      if (snapshot) setZeusSnapshot(snapshot);
+      setZeusExtraDelegations(extraDelegations);
+    },
+    [],
+  );
+
+  const handleFocusEscalationDock = useCallback(() => {
+    setPendingFocusEscalationDock(true);
+  }, []);
+
+  const handleConsumeFocusEscalationDock = useCallback(() => {
+    setPendingFocusEscalationDock(false);
+  }, []);
 
   const openNyx = useCallback(
     (req?: NyxOpenRequest) => {
@@ -40,10 +65,26 @@ export function App({ workbench }: { workbench: Workbench }) {
 
   useEffect(() => {
     workbench.syncFromRoute(route);
+    if (route.kind === "run") {
+      markRunReadAndVisited(route.runId);
+    }
   }, [route, workbench]);
 
   const isZeusWorkspace =
     route.kind === "zeus" || route.kind === "context" || route.kind === "settings";
+
+  // Keep a single lightweight Zeus stream alive while viewing L2 (/runs or /runs/:id)
+  // so background completion & approval notifications remain active without duplicating
+  // the stream when ZeusShell is mounted.
+  useZeusStream(
+    {
+      apply: (snapshot) => {
+        setZeusSnapshot(snapshot);
+        setZeusExtraDelegations(undefined);
+      },
+    },
+    { enabled: !isZeusWorkspace, sse: workbench.sse },
+  );
 
   useEffect(() => {
     if (isZeusWorkspace) {
@@ -145,6 +186,15 @@ export function App({ workbench }: { workbench: Workbench }) {
 
   return (
     <>
+      <BackgroundNotificationCoordinator
+        snapshot={zeusSnapshot}
+        extraDelegations={zeusExtraDelegations}
+        onNavigate={navigate}
+        onFocusEscalationDock={handleFocusEscalationDock}
+        onUnreadRunDetected={markRunUnread}
+        onMarkRunVisited={markRunReadAndVisited}
+      />
+
       {isZeusWorkspace && (
         <ZeusShell
           activeMode={route.kind}
@@ -160,6 +210,9 @@ export function App({ workbench }: { workbench: Workbench }) {
           onSetTheme={(next) => workbench.setTheme(next)}
           onNavigate={navigate}
           onOpenNyx={openNyx}
+          onStreamSnapshotChange={handleZeusStreamSnapshot}
+          pendingFocusEscalationDock={pendingFocusEscalationDock}
+          onConsumeFocusEscalationDock={handleConsumeFocusEscalationDock}
         />
       )}
 

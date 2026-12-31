@@ -7,6 +7,7 @@
 export const SIDEBAR_RUN_PREVIEW_COUNT = 5;
 export const SIDEBAR_EXPANDED_STORAGE_KEY = "olympus.sidebar.projectExpanded.v1";
 export const SIDEBAR_VISITED_RUNS_STORAGE_KEY = "olympus.sidebar.visitedRuns.v1";
+export const SIDEBAR_UNREAD_RUNS_STORAGE_KEY = "olympus.sidebar.unreadRuns.v1";
 
 export type SidebarRunStatusKind = "working" | "approval" | "failed" | "unread" | "idle";
 
@@ -333,4 +334,122 @@ export function writeVisitedRuns(
   } catch {
     // Ignore storage quota or private mode failures.
   }
+}
+
+type StorageLike = Pick<Storage, "getItem" | "setItem">;
+
+function readUnreadIdsFromStorage(storage: StorageLike | null | undefined): Set<string> {
+  if (!storage) return new Set();
+  try {
+    const raw = storage.getItem(SIDEBAR_UNREAD_RUNS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return new Set();
+    const clean = new Set<string>();
+    for (const item of parsed) {
+      if (typeof item === "string" && item.trim()) {
+        clean.add(item.trim());
+      }
+    }
+    return clean;
+  } catch {
+    return new Set();
+  }
+}
+
+function writeUnreadIdsToStorage(
+  ids: ReadonlySet<string>,
+  storage: StorageLike | null | undefined,
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(
+      SIDEBAR_UNREAD_RUNS_STORAGE_KEY,
+      JSON.stringify(Array.from(ids).slice(-200)),
+    );
+  } catch {
+    // Ignore restricted storage / quota failures.
+  }
+}
+
+export interface UnreadRunsStore {
+  getUnreadRunIds(): ReadonlySet<string>;
+  getVisitedRuns(): Readonly<Record<string, string>>;
+  markRunUnread(runId: string): void;
+  markRunReadAndVisited(runId: string, updatedAtIso?: string): void;
+  subscribe(listener: () => void): () => void;
+}
+
+export function createUnreadRunsStore(
+  options: {
+    readonly sessionStorage?: StorageLike | null;
+    readonly localStorage?: StorageLike | null;
+    readonly nowIso?: () => string;
+  } = {},
+): UnreadRunsStore {
+  const sStore = options.sessionStorage ?? null;
+  const lStore = options.localStorage ?? null;
+  const nowIso = options.nowIso ?? (() => new Date().toISOString());
+
+  let unreadIds: ReadonlySet<string> = readUnreadIdsFromStorage(sStore);
+  let visitedRuns: Readonly<Record<string, string>> = readVisitedRuns(lStore);
+  const listeners = new Set<() => void>();
+
+  const emit = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  return {
+    getUnreadRunIds() {
+      return unreadIds;
+    },
+
+    getVisitedRuns() {
+      return visitedRuns;
+    },
+
+    markRunUnread(runId: string) {
+      const cleanId = runId.trim();
+      if (!cleanId || unreadIds.has(cleanId)) return;
+      const next = new Set(unreadIds);
+      next.add(cleanId);
+      unreadIds = next;
+      writeUnreadIdsToStorage(unreadIds, sStore);
+      emit();
+    },
+
+    markRunReadAndVisited(runId: string, updatedAtIso?: string) {
+      const cleanId = runId.trim();
+      if (!cleanId) return;
+      const stamp = updatedAtIso && updatedAtIso.trim() ? updatedAtIso.trim() : nowIso();
+      let changed = false;
+
+      if (unreadIds.has(cleanId)) {
+        const nextUnread = new Set(unreadIds);
+        nextUnread.delete(cleanId);
+        unreadIds = nextUnread;
+        writeUnreadIdsToStorage(unreadIds, sStore);
+        changed = true;
+      }
+
+      const prevStamp = visitedRuns[cleanId];
+      if (!prevStamp || stamp > prevStamp) {
+        const nextVisited = { ...visitedRuns, [cleanId]: stamp };
+        visitedRuns = nextVisited;
+        writeVisitedRuns(nextVisited, lStore);
+        changed = true;
+      }
+
+      if (changed) emit();
+    },
+
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
 }

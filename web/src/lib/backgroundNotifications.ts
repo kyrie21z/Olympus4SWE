@@ -22,6 +22,7 @@ export interface TrackedRunSnapshot {
   readonly project_slug?: string;
   readonly project_name?: string;
   readonly delegation_id?: string | null;
+  readonly is_archived?: boolean;
 }
 
 export interface TrackedDelegationSnapshot {
@@ -49,6 +50,8 @@ export interface BackgroundNotificationSnapshotInput {
   readonly runs: readonly TrackedRunSnapshot[];
   readonly delegations: readonly TrackedDelegationSnapshot[];
   readonly escalations: readonly TrackedEscalationSnapshot[];
+  /** Optional known project slugs in this snapshot (including archived) for baseline seeding. */
+  readonly projectSlugs?: readonly string[];
 }
 
 export interface BackgroundNotificationEvent {
@@ -61,6 +64,7 @@ export interface BackgroundNotificationEvent {
   readonly targetRoute: AppRoute;
   readonly focusEscalationDock?: boolean;
   readonly runId?: string;
+  readonly runUpdatedAt?: string;
 }
 
 const RESTING_RUN_STATUSES: ReadonlySet<string> = new Set([
@@ -114,29 +118,59 @@ export function shouldDeliverBackgroundAlert(env: {
   return true;
 }
 
+export interface BackgroundNotificationTrackerOptions {
+  readonly now?: () => number;
+}
+
 export interface BackgroundNotificationTracker {
   observe(snapshot: BackgroundNotificationSnapshotInput): BackgroundNotificationEvent[];
   readonly hydrated: boolean;
+  readonly hydratedAtMs: number;
 }
 
-export function createBackgroundNotificationTracker(): BackgroundNotificationTracker {
+export function createBackgroundNotificationTracker(
+  options: BackgroundNotificationTrackerOptions = {},
+): BackgroundNotificationTracker {
+  const now = options.now ?? (() => Date.now());
   let hydrated = false;
+  let hydratedAtMs = Number.NEGATIVE_INFINITY;
   const previousRuns = new Map<string, TrackedRunSnapshot>();
   const previousDelegations = new Map<string, TrackedDelegationSnapshot>();
+  const seenProjectSlugs = new Set<string>();
   const seenEscalations = new Set<string>();
   const announcedKeys = new Set<string>();
+
+  const collectProjectSlugs = (snapshot: BackgroundNotificationSnapshotInput): Set<string> => {
+    const slugs = new Set<string>();
+    for (const slug of snapshot.projectSlugs ?? []) {
+      if (slug) slugs.add(slug);
+    }
+    for (const run of snapshot.runs) {
+      if (run.project_slug) slugs.add(run.project_slug);
+    }
+    return slugs;
+  };
 
   return {
     get hydrated() {
       return hydrated;
     },
 
+    get hydratedAtMs() {
+      return hydratedAtMs;
+    },
+
     observe(snapshot: BackgroundNotificationSnapshotInput): BackgroundNotificationEvent[] {
       const events: BackgroundNotificationEvent[] = [];
       const announcedRunIdsThisWave = new Set<string>();
       const announcedDelegationIdsThisWave = new Set<string>();
+      const snapshotSlugs = collectProjectSlugs(snapshot);
 
       if (!hydrated) {
+        hydratedAtMs = now();
+        for (const slug of snapshotSlugs) {
+          seenProjectSlugs.add(slug);
+        }
         for (const run of snapshot.runs) {
           previousRuns.set(run.run_id, run);
         }
@@ -150,6 +184,13 @@ export function createBackgroundNotificationTracker(): BackgroundNotificationTra
         }
         hydrated = true;
         return events;
+      }
+
+      const newlyAddedProjectSlugs = new Set<string>();
+      for (const slug of snapshotSlugs) {
+        if (!seenProjectSlugs.has(slug)) {
+          newlyAddedProjectSlugs.add(slug);
+        }
       }
 
       // 1. New awaiting_user escalations (highest user urgency)
@@ -179,23 +220,35 @@ export function createBackgroundNotificationTracker(): BackgroundNotificationTra
       // 2. Run transitions into terminal completed / failed
       for (const run of snapshot.runs) {
         const prev = previousRuns.get(run.run_id);
+        // Always record baseline even for archived projects so unarchiving never replays history.
         previousRuns.set(run.run_id, run);
+
+        if (run.is_archived === true) continue;
 
         const nextStatus = (run.status || "").trim().toLowerCase();
         if (nextStatus !== "completed" && nextStatus !== "failed") continue;
 
-        const transitionedFromActive = prev !== undefined && !isRunAtRest(prev.status);
-        const newerRestingResult =
-          prev !== undefined &&
-          isRunAtRest(prev.status) &&
-          hasNewerResult(prev.updated_at, run.updated_at);
-        const appearedAlreadyFinished = prev === undefined;
+        const updatedMs = parseIsoTimestampMs(run.updated_at || run.created_at);
+        const isFreshAfterHydration =
+          Number.isFinite(updatedMs) && updatedMs > hydratedAtMs;
 
-        if (!transitionedFromActive && !newerRestingResult && !appearedAlreadyFinished) {
-          continue;
+        let shouldAnnounce = false;
+        if (prev !== undefined) {
+          const transitionedFromActive = !isRunAtRest(prev.status);
+          const newerRestingResult =
+            isRunAtRest(prev.status) &&
+            hasNewerResult(prev.updated_at, run.updated_at) &&
+            isFreshAfterHydration;
+          shouldAnnounce = transitionedFromActive || newerRestingResult;
+        } else {
+          // Brand-new project entering the workspace: seed historical runs silently on first frame.
+          const isNewProjectBaseline =
+            Boolean(run.project_slug) && newlyAddedProjectSlugs.has(run.project_slug ?? "");
+          shouldAnnounce = !isNewProjectBaseline && isFreshAfterHydration;
         }
-        // Only announce a brand-new run that jumped straight into terminal if it was not
-        // part of initial hydration (we already returned early when !hydrated).
+
+        if (!shouldAnnounce) continue;
+
         const dedupeKey = `run:${run.run_id}:${nextStatus}:${run.updated_at || ""}`;
         if (announcedKeys.has(dedupeKey)) continue;
         announcedKeys.add(dedupeKey);
@@ -218,6 +271,7 @@ export function createBackgroundNotificationTracker(): BackgroundNotificationTra
           body: `${projectPrefix}${run.title || run.run_id}`,
           targetRoute: { kind: "run", runId: run.run_id, view: "topology" },
           runId: run.run_id,
+          runUpdatedAt: run.updated_at || run.created_at,
         });
       }
 
@@ -229,11 +283,14 @@ export function createBackgroundNotificationTracker(): BackgroundNotificationTra
         const nextStatus = (del.status || "").trim().toLowerCase();
         if (nextStatus !== "completed" && nextStatus !== "failed") continue;
 
+        const updatedMs = parseIsoTimestampMs(del.updated_at);
         const transitionedFromActive = prev !== undefined && !isDelegationAtRest(prev.status);
         const newerRestingResult =
           prev !== undefined &&
           isDelegationAtRest(prev.status) &&
-          hasNewerResult(prev.updated_at, del.updated_at);
+          hasNewerResult(prev.updated_at, del.updated_at) &&
+          Number.isFinite(updatedMs) &&
+          updatedMs > hydratedAtMs;
         if (!transitionedFromActive && !newerRestingResult) continue;
 
         const linkedRunIds = del.dispatched_run_ids ?? [];
@@ -248,7 +305,8 @@ export function createBackgroundNotificationTracker(): BackgroundNotificationTra
         if (announcedKeys.has(dedupeKey)) continue;
         announcedKeys.add(dedupeKey);
 
-        const latestLinkedRun = linkedRunIds.length > 0 ? linkedRunIds[linkedRunIds.length - 1] : null;
+        const latestLinkedRun =
+          linkedRunIds.length > 0 ? linkedRunIds[linkedRunIds.length - 1] : null;
         const scopePrefix = del.project_slug ? `[${del.project_slug}] ` : "";
         events.push({
           kind: nextStatus === "failed" ? "failed" : "completion",
@@ -263,7 +321,12 @@ export function createBackgroundNotificationTracker(): BackgroundNotificationTra
               ? { kind: "zeus", threadId: del.zeus_thread_id }
               : { kind: "zeus" },
           runId: latestLinkedRun ?? undefined,
+          runUpdatedAt: del.updated_at,
         });
+      }
+
+      for (const slug of newlyAddedProjectSlugs) {
+        seenProjectSlugs.add(slug);
       }
 
       return events;

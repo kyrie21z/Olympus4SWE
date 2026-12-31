@@ -26,6 +26,7 @@ export interface BackgroundNotificationCoordinatorProps {
   onNavigate: (route: AppRoute, options?: { replace?: boolean }) => void;
   onFocusEscalationDock?: () => void;
   onUnreadRunDetected?: (runId: string) => void;
+  onMarkRunVisited?: (runId: string, updatedAt?: string) => void;
 }
 
 export function BackgroundNotificationCoordinator({
@@ -34,6 +35,7 @@ export function BackgroundNotificationCoordinator({
   onNavigate,
   onFocusEscalationDock,
   onUnreadRunDetected,
+  onMarkRunVisited,
 }: BackgroundNotificationCoordinatorProps) {
   const t = useT();
   const prefs = usePreferences();
@@ -44,12 +46,14 @@ export function BackgroundNotificationCoordinator({
     onNavigate,
     onFocusEscalationDock,
     onUnreadRunDetected,
+    onMarkRunVisited,
     t,
   });
   callbacksRef.current = {
     onNavigate,
     onFocusEscalationDock,
     onUnreadRunDetected,
+    onMarkRunVisited,
     t,
   };
 
@@ -95,8 +99,9 @@ export function BackgroundNotificationCoordinator({
     if (!snapshot) return;
 
     const runs: TrackedRunSnapshot[] = [];
+    const projectSlugs: string[] = [];
     for (const project of snapshot.projects ?? []) {
-      if (project.is_archived) continue;
+      projectSlugs.push(project.slug);
       for (const run of project.recent_runs ?? []) {
         runs.push({
           run_id: run.run_id,
@@ -107,6 +112,7 @@ export function BackgroundNotificationCoordinator({
           project_slug: project.slug,
           project_name: project.name,
           delegation_id: run.delegation_id,
+          is_archived: project.is_archived,
         });
       }
     }
@@ -126,6 +132,7 @@ export function BackgroundNotificationCoordinator({
       runs,
       delegations: Array.from(delegationMap.values()),
       escalations: snapshot.pending_escalations ?? [],
+      projectSlugs,
     });
 
     if (events.length === 0) return;
@@ -186,6 +193,9 @@ export function BackgroundNotificationCoordinator({
           }
           notification.close();
           openNotificationsRef.current.delete(notification);
+          if (event.runId && event.targetRoute.kind === "run") {
+            callbacksRef.current.onMarkRunVisited?.(event.runId, event.runUpdatedAt);
+          }
           callbacksRef.current.onNavigate(event.targetRoute);
           if (event.focusEscalationDock) {
             window.requestAnimationFrame(() => {

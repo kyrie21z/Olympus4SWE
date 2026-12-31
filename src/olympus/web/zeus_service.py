@@ -463,6 +463,10 @@ class ZeusWebBridge:
         self._escalation_locks: weakref.WeakValueDictionary[str, _WeakLock] = (
             weakref.WeakValueDictionary()
         )
+        self._project_db_cache_key: (
+            tuple[int, tuple[int, int] | None, tuple[int, int] | None] | None
+        ) = None
+        self._project_db_paths_cache: tuple[Path, ...] = ()
         self._turns: dict[str, ZeusTurnStatus] = {}
         self._active_turn_by_thread: dict[str, str] = {}
         self._active_handle_by_thread: dict[str, tuple[str, ActiveTurnHandle]] = {}
@@ -2999,8 +3003,41 @@ class ZeusWebBridge:
             running_delegation_count=running_delegation_count,
         )
 
+    def _active_project_db_paths(
+        self,
+        cache_key: tuple[int, tuple[int, int] | None, tuple[int, int] | None],
+        run_db_resolved: Path | None,
+    ) -> tuple[Path, ...]:
+        with self._lock:
+            if self._project_db_cache_key == cache_key:
+                return self._project_db_paths_cache
+
+        paths: list[Path] = []
+        seen: set[Path] = set()
+        if run_db_resolved is not None:
+            seen.add(run_db_resolved)
+
+        with contextlib.suppress(sqlite3.Error, OSError):
+            projects = self._readonly_store().list_projects(include_archived=False)
+            for project in projects:
+                candidate = Path(project.state_dir) / "olympus.db"
+                try:
+                    resolved = candidate.resolve()
+                except OSError:
+                    resolved = candidate
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                paths.append(candidate)
+
+        result = tuple(sorted(paths, key=str))
+        with self._lock:
+            self._project_db_cache_key = cache_key
+            self._project_db_paths_cache = result
+        return result
+
     def change_token(self) -> tuple[Any, ...]:
-        """Lightweight change marker for SSE polling (includes SQLite WAL & RunStore)."""
+        """Lightweight change marker for SSE polling (includes SQLite WAL & federated DBs)."""
         with self._lock:
             ver = self._version
 
@@ -3012,15 +3049,30 @@ class ZeusWebBridge:
                 return None
 
         wal_path = Path(f"{self.global_db_path}-wal")
+        global_stat = _stat_pair(self.global_db_path)
+        global_wal_stat = _stat_pair(wal_path)
         run_db_path = Path(self.run_store.db_path)
         run_wal_path = Path(f"{run_db_path}-wal")
+        try:
+            run_db_resolved: Path | None = run_db_path.resolve()
+        except OSError:
+            run_db_resolved = None
+        sub_db_paths = self._active_project_db_paths(
+            (ver, global_stat, global_wal_stat),
+            run_db_resolved,
+        )
+        sub_db_stats = tuple(
+            (str(sub_db), _stat_pair(sub_db), _stat_pair(Path(f"{sub_db}-wal")))
+            for sub_db in sub_db_paths
+        )
         vault = self._vault()
         return (
             ver,
-            _stat_pair(self.global_db_path),
-            _stat_pair(wal_path),
+            global_stat,
+            global_wal_stat,
             _stat_pair(run_db_path),
             _stat_pair(run_wal_path),
+            sub_db_stats,
             _stat_pair(vault.overrides_path),
             _stat_pair(vault.profile_path),
         )

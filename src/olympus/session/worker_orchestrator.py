@@ -142,6 +142,39 @@ _MAX_LAST_ACTION_CHARS = 160
 _TEXT_DELTA_BUFFER_CHARS = 512
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _TOOL_NAME_RE = re.compile(r"^[a-zA-Z][\w.-]{0,63}$", re.ASCII)
+_MASKED_RECEIPTS_PATH_RE = re.compile(r"verification[/\\]receipts\b", re.IGNORECASE)
+_WORKSPACE_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
+_POST_PASS_VERIFY_INSPECT_RE = re.compile(
+    r"(?:verification[/\\]receipts|"
+    r"verification[_ -]receipts?|"
+    r"verify[_ -]receipts?|"
+    r"run_independent_verification|"
+    r"independent[_ -]verif(?:y|ication)|"
+    r"\bargus\b|"
+    r"\bholdout\b|"
+    r"\bvision_qa\b|"
+    r"\bre-?verify\b|"
+    r"double[- ]check\s+(?:the\s+)?(?:verif(?:y|ication)|argus|pass(?:ed)?\s+verdict)|"
+    r"inspect\s+(?:the\s+)?(?:verif(?:y|ication)\s+(?:receipt|artifact|result|output)s?|argus)|"
+    r"验货(?:回执|收据|产物|结果)|"
+    r"复核(?:验货|argus|通过结果|独立验收))",
+    re.IGNORECASE,
+)
+
+
+def _references_existing_workspace_path(text: str, workspace_root: Path) -> bool:
+    """Return True if ``text`` names an existing relative file/directory inside workspace_root."""
+    ws_resolved = workspace_root.resolve()
+    for match in _WORKSPACE_PATH_TOKEN_RE.finditer(text):
+        token = match.group(0).strip("./")
+        if not token:
+            continue
+        candidate = (ws_resolved / token).resolve()
+        if candidate == ws_resolved or ws_resolved not in candidate.parents:
+            continue
+        if candidate.exists():
+            return True
+    return False
 _TOOL_ACTION_HINTS: dict[str, str] = {
     "read_file": "workspace file",
     "write_file": "workspace file",
@@ -419,6 +452,7 @@ class WorkerOrchestrator:
         self._thread_extra_rounds: dict[str, int] = {}
         self._thread_unlock_keys: dict[str, dict[str, int]] = {}
         self._thread_last_verdicts: dict[str, str] = {}
+        self._thread_last_passed_receipts: dict[str, dict[str, Any]] = {}
         self._thread_escalation_drafts: dict[str, dict[str, Any]] = {}
         self._worker_vault_baselines: dict[str, str] = {}
         self._benchmark_guards: dict[str, _ThreadBenchmarkGuard] = {}
@@ -442,6 +476,159 @@ class WorkerOrchestrator:
             else (self.state_dir / "worker_artifacts")
         )
         return root / worker_id
+
+    def latest_passed_verification_summary(self, thread_id: str) -> dict[str, Any] | None:
+        """Return the latest passing verification summary cached or persisted for ``thread_id``."""
+        with self._lock:
+            cached = self._thread_last_passed_receipts.get(thread_id)
+            if cached is not None:
+                return dict(cached)
+            self._hydrate_verification_state(thread_id)
+            if self._thread_last_verdicts.get(thread_id) != "pass":
+                return None
+            run_id = self._thread_runs.get(thread_id)
+        if not run_id:
+            return None
+        receipts = self.holdout_vault.list_receipts(run_id)
+        passing = [item for item in receipts if item.verdict == "pass"]
+        if not passing:
+            return None
+        latest = passing[-1]
+        receipt_file = (
+            self.holdout_vault.run_receipts_dir(run_id)
+            / f"round_{latest.round_index}_{latest.receipt_id}.json"
+        )
+        summary: dict[str, Any] = {
+            "round_index": latest.round_index,
+            "verdict": latest.verdict,
+            "receipt_path": str(receipt_file),
+            "receipt_hash": latest.content_hash,
+            "receipt_summary": latest.summary,
+            "artifact_paths": list(latest.artifact_paths),
+            "acceptance_passed": latest.acceptance_passed,
+            "acceptance_total": latest.acceptance_total,
+            "holdout_passed": latest.holdout_passed,
+            "holdout_total": latest.holdout_total,
+        }
+        with self._lock:
+            self._thread_last_passed_receipts[thread_id] = summary
+        return dict(summary)
+
+    def check_redundant_verification_inspect(
+        self,
+        spec: WorkerSpec,
+        *,
+        thread_id: str,
+        recent_passed_verification: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Deflect redundant post-PASS read-only inspect workers targeting verification receipts.
+
+        Only active when the current turn already has a passing independent verification
+        (``recent_passed_verification is not None``). Explicitly exempts legitimate in-repo
+        source inspections (existing workspace files/directories or explicit in-repo
+        ``write_scope``) so business paths and self-hosting repo checks are never false-positived.
+        """
+        if recent_passed_verification is None:
+            return None
+
+        is_inspect_like = bool(
+            spec.read_only
+            or spec.worker_role == "explorer"
+            or (spec.worker_role == "ops" and not spec.write_scope)
+        )
+        if not is_inspect_like:
+            return None
+
+        ws_resolved = self.workspace_root.resolve()
+        vault_root_resolved = self.holdout_vault.root.resolve()
+
+        # Explicit write_scope entries inside the workspace indicate targeted in-repo work.
+        if spec.write_scope:
+            all_in_workspace = True
+            for raw_entry in spec.write_scope:
+                entry = str(raw_entry).strip()
+                if not entry:
+                    continue
+                candidate = (
+                    Path(entry).expanduser().resolve()
+                    if Path(entry).is_absolute()
+                    else (ws_resolved / entry).resolve()
+                )
+                if candidate != ws_resolved and ws_resolved not in candidate.parents:
+                    all_in_workspace = False
+                    break
+            if all_in_workspace:
+                return None
+
+        latest_pass = dict(recent_passed_verification)
+        prompt_text = f"{spec.title}\n{spec.prompt}"
+        combined_text = "\n".join([spec.title, spec.prompt, *spec.write_scope])
+
+        masked_markers: list[str] = [
+            str(self.holdout_vault.receipts_dir),
+            str(self.holdout_vault.receipts_dir.resolve()),
+        ]
+        if not str(ws_resolved).startswith(str(vault_root_resolved)):
+            masked_markers.append(str(self.holdout_vault.root))
+            masked_markers.append(str(vault_root_resolved))
+        known_receipt_path = str(latest_pass.get("receipt_path") or "").strip()
+        if known_receipt_path:
+            masked_markers.append(known_receipt_path)
+
+        targets_host_vault_literal = any(
+            marker and marker in combined_text for marker in masked_markers
+        )
+        # Exempt genuine in-repo source/directory inspections unless they explicitly point at
+        # the out-of-repo masked holdout vault path.
+        if not targets_host_vault_literal and _references_existing_workspace_path(
+            prompt_text, ws_resolved
+        ):
+            return None
+
+        has_in_repo_receipts_dir = (ws_resolved / "verification" / "receipts").exists()
+        targets_masked_receipts = targets_host_vault_literal or (
+            bool(_MASKED_RECEIPTS_PATH_RE.search(combined_text))
+            and not has_in_repo_receipts_dir
+        )
+
+        reason: str | None = None
+        message: str | None = None
+        if targets_masked_receipts:
+            reason = "masked_verification_receipts"
+            message = (
+                "Skipped spawning redundant read-only inspect worker: host "
+                "'verification/receipts' (and the out-of-repo verification vault) is masked "
+                "by os_bwrap tmpfs inside worker sandboxes, so spawned workers cannot read it. "
+                "Use the authoritative receipt payload already returned by "
+                "run_independent_verification directly."
+            )
+        elif (
+            (spec.read_only or spec.worker_role == "explorer")
+            and _POST_PASS_VERIFY_INSPECT_RE.search(prompt_text)
+        ):
+            reason = "redundant_post_pass_inspect"
+            message = (
+                "Skipped spawning redundant post-PASS read-only inspect worker: "
+                "run_independent_verification already returned verdict='pass' with the "
+                "authoritative receipt summary and artifact paths in this turn. Spawning an "
+                "extra post-PASS worker would create a spurious Fix Wave on the L2 graph."
+            )
+
+        if reason is None or message is None:
+            return None
+
+        return {
+            "skipped": True,
+            "spawned": False,
+            "reason": reason,
+            "message": message,
+            "next_action": (
+                "Proceed directly to your final delivery summary using the authoritative "
+                "verification receipt already returned by run_independent_verification. "
+                "Do not spawn another worker to inspect verification/receipts."
+            ),
+            "latest_verification": latest_pass,
+        }
 
     def _list_persisted_run_ids(self, thread_id: str) -> list[str]:
         """Return all persisted backing ``hermes_orchestrator`` run IDs in chronological order."""
@@ -1003,6 +1190,8 @@ class WorkerOrchestrator:
                 if isinstance(delegation_id, str) and delegation_id.strip()
                 else None
             )
+            if not spec.read_only:
+                self._thread_last_passed_receipts.pop(thread_id, None)
             record = WorkerRecord(
                 worker_id=worker_id,
                 thread_id=thread_id,
@@ -2636,6 +2825,20 @@ class WorkerOrchestrator:
                 self._thread_failed_verification_rounds[thread_id] = 0
                 self._thread_extra_rounds[thread_id] = 0
                 self._thread_escalation_drafts.pop(thread_id, None)
+                self._thread_last_passed_receipts[thread_id] = {
+                    "round_index": next_round,
+                    "verdict": receipt.verdict,
+                    "receipt_path": str(receipt_path),
+                    "receipt_hash": receipt.content_hash,
+                    "receipt_summary": receipt.summary,
+                    "artifact_paths": list(receipt.artifact_paths),
+                    "acceptance_passed": receipt.acceptance_passed,
+                    "acceptance_total": receipt.acceptance_total,
+                    "holdout_passed": receipt.holdout_passed,
+                    "holdout_total": receipt.holdout_total,
+                }
+            else:
+                self._thread_last_passed_receipts.pop(thread_id, None)
 
         self._emit_event(
             run_id,
@@ -2723,6 +2926,10 @@ class WorkerOrchestrator:
             "max_rounds": max_allowed,
             "verdict": receipt.verdict,
             "needs_rework": receipt.verdict != "pass" and not stop_loss_triggered,
+            "verification_complete": receipt.verdict == "pass",
+            "receipt_summary": receipt.summary,
+            "receipt_hash": receipt.content_hash,
+            "artifact_paths": list(receipt.artifact_paths),
             "receipt": receipt.model_dump(mode="json"),
             "receipt_path": str(receipt_path),
             "warnings": warnings,

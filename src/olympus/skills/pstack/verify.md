@@ -3,6 +3,7 @@
 - Pair this cognitive checklist with the deterministic `independent_verify` primitive so verification executes cold-start against the real runnable artifact (tests, CLI, API, or browser surface), never a proxy or "it compiles".
 - Report exact command exit codes and observed output excerpts verbatim.
 - `inconclusive` NEVER counts as a pass; if 2 heavy verification rounds fail, stop and escalate to Zeus rather than looping.
+- **Authoritative PASS Finality**: Once `run_independent_verification` returns `verdict == "pass"`, its returned tool payload (`receipt`, `receipt_summary`, `receipt_path`, `artifact_paths`) is already the authoritative final evidence. **NEVER** call `spawn_worker` after `pass` to inspect `verification/receipts` (masked by `os_bwrap` tmpfs inside worker sandboxes) or to re-verify passed results—proceed directly to the final delivery summary.
 
 ## General Pitfall Checklist (apply selectively to the real task surface)
 - **Persistence & Cold Restart**: Verify writes survive a full reload/restart with zero stale state or cross-turn leakage.

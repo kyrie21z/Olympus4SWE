@@ -509,6 +509,15 @@ def cmd_serve(
         bool,
         typer.Option("--seed-demo", help="Seed walkthrough demo runs if missing."),
     ] = True,
+    timeout_graceful_shutdown: Annotated[
+        int,
+        typer.Option(
+            "--timeout-graceful-shutdown",
+            min=1,
+            max=300,
+            help="Maximum seconds to wait for active HTTP/SSE connections on shutdown.",
+        ),
+    ] = 5,
     workspace: WorkspaceOpt = None,
     db: DbOpt = None,
 ) -> None:
@@ -524,4 +533,5 @@ def cmd_serve(
         host=host,
         port=port,
         seed_demo=seed_demo,
+        timeout_graceful_shutdown=timeout_graceful_shutdown,
     )

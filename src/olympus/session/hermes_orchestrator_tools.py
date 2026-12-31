@@ -37,6 +37,7 @@ class _HermesOrchestratorToolsMixin:
         locale: str | None
         _worker_orchestrator: WorkerOrchestrator | None
         dispatched_runs: list[HermesDispatchedRun]
+        _last_passed_verification: dict[str, Any] | None
 
         def _record_trace(
             self,
@@ -205,6 +206,20 @@ class _HermesOrchestratorToolsMixin:
             return err
 
         thread_key = self.thread_id or "hermes-default"
+        skip_payload = orchestrator.check_redundant_verification_inspect(
+            spec,
+            thread_id=thread_key,
+            recent_passed_verification=self._last_passed_verification,
+        )
+        if skip_payload is not None:
+            self._record_trace(
+                "spawn_worker",
+                arguments,
+                ok=True,
+                summary=f"skipped redundant inspect worker ({skip_payload['reason']})",
+            )
+            return json.dumps(skip_payload, ensure_ascii=False, indent=2)
+
         try:
             record = orchestrator.spawn_worker(
                 spec,
@@ -215,6 +230,9 @@ class _HermesOrchestratorToolsMixin:
             err = f"Error: {exc}"
             self._record_trace("spawn_worker", arguments, ok=False, summary=err)
             return err
+
+        if not spec.read_only:
+            self._last_passed_verification = None
 
         if record.run_id and not any(r.run_id == record.run_id for r in self.dispatched_runs):
             self.dispatched_runs.append(
@@ -560,6 +578,25 @@ class _HermesOrchestratorToolsMixin:
             self._record_trace("run_independent_verification", arguments, ok=False, summary=err)
             return err
         verdict = str(result.get("verdict") or "fail")
+        if verdict == "pass":
+            raw_receipt = result.get("receipt")
+            receipt_obj = raw_receipt if isinstance(raw_receipt, Mapping) else {}
+            raw_artifacts = result.get("artifact_paths")
+            if not isinstance(raw_artifacts, list):
+                fallback_artifacts = receipt_obj.get("artifact_paths")
+                raw_artifacts = fallback_artifacts if isinstance(fallback_artifacts, list) else []
+            self._last_passed_verification = {
+                "round_index": result.get("round_index"),
+                "verdict": verdict,
+                "receipt_path": result.get("receipt_path"),
+                "receipt_hash": result.get("receipt_hash") or receipt_obj.get("content_hash"),
+                "receipt_summary": (
+                    result.get("receipt_summary") or receipt_obj.get("summary") or ""
+                ),
+                "artifact_paths": list(raw_artifacts),
+            }
+        else:
+            self._last_passed_verification = None
         self._record_trace(
             "run_independent_verification",
             arguments,

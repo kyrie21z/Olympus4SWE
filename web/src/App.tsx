@@ -2,6 +2,7 @@ import { Keyboard, Languages, Layers, MessageSquare, Moon, Settings, StickyNote,
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 
 import { AriadneRunDetail } from "./components/AriadneRunDetail";
+import { BackgroundNotificationCoordinator } from "./components/BackgroundNotificationCoordinator";
 import { CommandPalette, type CommandPaletteAction } from "./components/CommandPalette";
 import { NewRunDialog, Toast } from "./components/Dialogs";
 import { RunsIndexView } from "./components/RunsIndexView";
@@ -12,6 +13,7 @@ import { ZeusShell, type NyxOpenRequest } from "./components/ZeusShell";
 import { useI18n } from "./i18n";
 import { isCommandPaletteTrigger, isShortcutsHelpTrigger } from "./lib/commandPalette";
 import { useAppRoute } from "./state/routes";
+import { markRunReadAndVisited, markRunUnread } from "./state/unreadRuns";
 import { useWorkbench, type Workbench } from "./state/workbench";
 
 export function App({ workbench }: { workbench: Workbench }) {
@@ -23,6 +25,15 @@ export function App({ workbench }: { workbench: Workbench }) {
   const [pendingNyxDocRef, setPendingNyxDocRef] = useState<string | undefined>(undefined);
   const [globalPaletteOpen, setGlobalPaletteOpen] = useState(false);
   const [globalShortcutsOpen, setGlobalShortcutsOpen] = useState(false);
+  const [pendingFocusEscalationDock, setPendingFocusEscalationDock] = useState(false);
+
+  const handleFocusEscalationDock = useCallback(() => {
+    setPendingFocusEscalationDock(true);
+  }, []);
+
+  const handleConsumeFocusEscalationDock = useCallback(() => {
+    setPendingFocusEscalationDock(false);
+  }, []);
 
   const openNyx = useCallback(
     (req?: NyxOpenRequest) => {
@@ -40,6 +51,9 @@ export function App({ workbench }: { workbench: Workbench }) {
 
   useEffect(() => {
     workbench.syncFromRoute(route);
+    if (route.kind === "run") {
+      markRunReadAndVisited(route.runId);
+    }
   }, [route, workbench]);
 
   const isZeusWorkspace =
@@ -145,6 +159,15 @@ export function App({ workbench }: { workbench: Workbench }) {
 
   return (
     <>
+      <BackgroundNotificationCoordinator
+        isZeusWorkspace={isZeusWorkspace}
+        sse={workbench.sse}
+        onNavigate={navigate}
+        onFocusEscalationDock={handleFocusEscalationDock}
+        onUnreadRunDetected={markRunUnread}
+        onMarkRunVisited={markRunReadAndVisited}
+      />
+
       {isZeusWorkspace && (
         <ZeusShell
           activeMode={route.kind}
@@ -160,6 +183,8 @@ export function App({ workbench }: { workbench: Workbench }) {
           onSetTheme={(next) => workbench.setTheme(next)}
           onNavigate={navigate}
           onOpenNyx={openNyx}
+          pendingFocusEscalationDock={pendingFocusEscalationDock}
+          onConsumeFocusEscalationDock={handleConsumeFocusEscalationDock}
           onToast={(message) => workbench.toast(message)}
         />
       )}

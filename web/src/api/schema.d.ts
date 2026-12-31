@@ -6561,6 +6561,37 @@ export interface components {
             ok: true;
             project: components["schemas"]["ZeusProjectView"];
         };
+        /** ZeusProjectRunSummary */
+        ZeusProjectRunSummary: {
+            /**
+             * Created At
+             * @default
+             */
+            created_at: string;
+            /** Delegation Id */
+            delegation_id?: string | null;
+            /**
+             * Has Pending Escalation
+             * @default false
+             */
+            has_pending_escalation: boolean;
+            /** Run Id */
+            run_id: string;
+            /** Status */
+            status: string;
+            /** Title */
+            title: string;
+            /**
+             * Updated At
+             * @default
+             */
+            updated_at: string;
+            /**
+             * Workflow Name
+             * @default
+             */
+            workflow_name: string;
+        };
         /** ZeusProjectView */
         ZeusProjectView: {
             /**
@@ -6603,6 +6634,8 @@ export interface components {
             pending_escalation_count: number;
             /** Project Id */
             project_id: string;
+            /** Recent Runs */
+            recent_runs?: components["schemas"]["ZeusProjectRunSummary"][];
             /** Root Path */
             root_path: string;
             /** Slug */
@@ -6737,6 +6770,8 @@ export interface components {
             projects: components["schemas"]["ZeusProjectView"][];
             /** Queued Messages */
             queued_messages?: components["schemas"]["ZeusQueuedMessageView"][];
+            /** Recent Delegations */
+            recent_delegations?: components["schemas"]["ZeusDelegationView"][];
             /** Recent Digests */
             recent_digests?: components["schemas"]["ZeusDigestView"][];
             /** Running Delegation Count */

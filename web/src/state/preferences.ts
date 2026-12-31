@@ -81,6 +81,8 @@ export interface UserPreferences {
   fontSize: FontSizePreset;
   defaultProvider: string | null;
   defaultModel: string | null;
+  desktopNotifications: boolean;
+  notificationSound: boolean;
 }
 
 export const DEFAULT_PREFERENCES: UserPreferences = {
@@ -89,6 +91,8 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   fontSize: "md",
   defaultProvider: null,
   defaultModel: null,
+  desktopNotifications: true,
+  notificationSound: true,
 };
 
 const STORAGE_KEY = "olympus.preferences.v1";
@@ -117,7 +121,23 @@ function sanitize(raw: unknown): UserPreferences {
     typeof record.defaultModel === "string" && record.defaultModel.trim()
       ? record.defaultModel.trim()
       : null;
-  return { accent, fontPreset, fontSize, defaultProvider, defaultModel };
+  const desktopNotifications =
+    typeof record.desktopNotifications === "boolean"
+      ? record.desktopNotifications
+      : DEFAULT_PREFERENCES.desktopNotifications;
+  const notificationSound =
+    typeof record.notificationSound === "boolean"
+      ? record.notificationSound
+      : DEFAULT_PREFERENCES.notificationSound;
+  return {
+    accent,
+    fontPreset,
+    fontSize,
+    defaultProvider,
+    defaultModel,
+    desktopNotifications,
+    notificationSound,
+  };
 }
 
 function readStored(): UserPreferences {

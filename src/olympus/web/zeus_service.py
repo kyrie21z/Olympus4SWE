@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -139,6 +139,7 @@ from olympus.web.zeus_schemas import (
     ZeusProjectListResponse,
     ZeusProjectMessagesResponse,
     ZeusProjectResponse,
+    ZeusProjectRunSummary,
     ZeusProjectView,
     ZeusQueuedMessageView,
     ZeusRuntimeConfig,
@@ -472,6 +473,10 @@ class ZeusWebBridge:
         self._escalation_locks: weakref.WeakValueDictionary[str, _WeakLock] = (
             weakref.WeakValueDictionary()
         )
+        self._project_db_cache_key: (
+            tuple[int, tuple[int, int] | None, tuple[int, int] | None] | None
+        ) = None
+        self._project_db_paths_cache: tuple[Path, ...] = ()
         self._turns: dict[str, ZeusTurnStatus] = {}
         self._active_turn_by_thread: dict[str, str] = {}
         self._active_handle_by_thread: dict[str, tuple[str, ActiveTurnHandle]] = {}
@@ -1531,6 +1536,96 @@ class ZeusWebBridge:
                             active_run_ids.add(str(row["run_id"]))
         return len(active_run_ids)
 
+    def _collect_project_recent_runs(
+        self,
+        project: ProjectRecord,
+        *,
+        delegations: list[DelegationRecord],
+        escalations: list[EscalationPacket],
+        limit: int = 20,
+    ) -> list[ZeusProjectRunSummary]:
+        pending_esc_run_ids = {
+            e.run_id
+            for e in escalations
+            if e.run_id
+            and e.scope == "user_inbox"
+            and e.status == "awaiting_user"
+            and (e.project_id is None or e.project_id == project.project_id)
+        }
+        run_to_delegation: dict[str, str] = {}
+        for d in sorted(
+            (item for item in delegations if item.project_id == project.project_id),
+            key=lambda item: (item.updated_at, item.delegation_id),
+        ):
+            for rid in d.dispatched_run_ids:
+                if rid:
+                    run_to_delegation[rid] = d.delegation_id
+
+        by_run_id: dict[str, ZeusProjectRunSummary] = {}
+
+        def _ingest_row(row: Mapping[str, Any]) -> None:
+            run_id = str(row.get("run_id") or "").strip()
+            if not run_id:
+                return
+            status = str(row.get("status") or "").strip()
+            workflow_name = str(row.get("workflow_name") or "").strip()
+            if workflow_name == "hermes_orchestrator" and status == "created":
+                return
+            title = str(row.get("title") or "").strip() or run_id
+            updated_at = _iso(row.get("updated_at")) or _iso(row.get("created_at")) or ""
+            created_at = _iso(row.get("created_at")) or ""
+            candidate = ZeusProjectRunSummary(
+                run_id=run_id,
+                title=title,
+                status=status,
+                workflow_name=workflow_name,
+                updated_at=updated_at,
+                created_at=created_at,
+                has_pending_escalation=(run_id in pending_esc_run_ids),
+                delegation_id=run_to_delegation.get(run_id),
+            )
+            existing = by_run_id.get(run_id)
+            if existing is None or candidate.updated_at > existing.updated_at:
+                by_run_id[run_id] = candidate
+
+        with contextlib.suppress(Exception):
+            runs = self.run_store.list_runs(
+                workspace_root=project.root_path,
+                limit=max(limit * 2, 20),
+                include_archived=True,
+            )
+            for row in runs:
+                _ingest_row(row)
+
+        sub_db = Path(project.state_dir) / "olympus.db"
+        if sub_db.is_file():
+            same_db = False
+            with contextlib.suppress(OSError):
+                same_db = sub_db.resolve() == Path(self.run_store.db_path).resolve()
+            if not same_db:
+                with (
+                    contextlib.suppress(sqlite3.Error, OSError),
+                    contextlib.closing(open_sqlite_readonly(sub_db, timeout=2.0)) as conn,
+                ):
+                    rows = conn.execute(
+                        """
+                        SELECT run_id, title, status, workflow_name, created_at, updated_at
+                        FROM runs
+                        ORDER BY updated_at DESC, rowid DESC
+                        LIMIT ?
+                        """,
+                        (max(limit * 2, 20),),
+                    ).fetchall()
+                    for row in rows:
+                        _ingest_row(dict(row))
+
+        ordered = sorted(
+            by_run_id.values(),
+            key=lambda item: (item.updated_at, item.created_at, item.run_id),
+            reverse=True,
+        )
+        return ordered[:limit]
+
     def _project_project_view(
         self,
         project: ProjectRecord,
@@ -1553,6 +1648,11 @@ class ZeusWebBridge:
             and e.scope == "user_inbox"
             and e.status == "awaiting_user"
         )
+        recent_runs = self._collect_project_recent_runs(
+            project,
+            delegations=delegations,
+            escalations=escalations,
+        )
         latest_run_id: str | None = None
         proj_delegations = sorted(
             (d for d in delegations if d.project_id == project.project_id and d.dispatched_run_ids),
@@ -1561,15 +1661,8 @@ class ZeusWebBridge:
         )
         if proj_delegations:
             latest_run_id = proj_delegations[0].dispatched_run_ids[-1]
-        if latest_run_id is None:
-            with contextlib.suppress(Exception):
-                runs = self.run_store.list_runs(
-                    workspace_root=project.root_path,
-                    limit=1,
-                    include_archived=True,
-                )
-                if runs:
-                    latest_run_id = str(runs[0]["run_id"])
+        if latest_run_id is None and recent_runs:
+            latest_run_id = recent_runs[0].run_id
         return ZeusProjectView(
             project_id=project.project_id,
             slug=project.slug,
@@ -1585,6 +1678,7 @@ class ZeusWebBridge:
             active_run_count=active_run_count,
             pending_escalation_count=pending_esc_count,
             latest_run_id=latest_run_id,
+            recent_runs=recent_runs,
         )
 
     # ---- Zeus APIs ----------------------------------------------------------
@@ -3039,6 +3133,7 @@ class ZeusWebBridge:
         msg_counts = store.count_project_zeus_messages()
         recent_digests = store.list_zeus_digests(limit=6)
         slug_map = {p.project_id: p.slug for p in projects}
+        state_dir_map = {p.project_id: Path(p.state_dir) for p in projects}
 
         pending_escs = [
             e for e in escalations if e.scope == "user_inbox" and e.status == "awaiting_user"
@@ -3062,6 +3157,11 @@ class ZeusWebBridge:
         running_delegation_count = sum(
             1 for d in delegations if d.status in _ACTIVE_DELEGATION_STATUSES
         )
+        recent_delegations = sorted(
+            delegations,
+            key=lambda d: (d.updated_at, d.delegation_id),
+            reverse=True,
+        )[:25]
         return ZeusStreamSnapshot(
             threads=[
                 self._project_thread_summary(
@@ -3083,21 +3183,50 @@ class ZeusWebBridge:
             active_turns=active_turns,
             queued_messages=queued_messages,
             pending_escalations=[self._project_escalation(e, slug_map) for e in pending_escs],
+            recent_delegations=[
+                self._project_delegation(d, slug_map, state_dir_map)
+                for d in recent_delegations
+            ],
             recent_digests=[self._project_digest(d) for d in recent_digests],
             pending_escalation_count=len(pending_escs),
             running_delegation_count=running_delegation_count,
         )
 
-    def change_token(
+    def _active_project_db_paths(
         self,
-    ) -> tuple[
-        int,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-    ]:
-        """Lightweight change marker for SSE polling (includes SQLite WAL)."""
+        cache_key: tuple[int, tuple[int, int] | None, tuple[int, int] | None],
+        run_db_resolved: Path | None,
+    ) -> tuple[Path, ...]:
+        with self._lock:
+            if self._project_db_cache_key == cache_key:
+                return self._project_db_paths_cache
+
+        paths: list[Path] = []
+        seen: set[Path] = set()
+        if run_db_resolved is not None:
+            seen.add(run_db_resolved)
+
+        with contextlib.suppress(sqlite3.Error, OSError):
+            projects = self._readonly_store().list_projects(include_archived=False)
+            for project in projects:
+                candidate = Path(project.state_dir) / "olympus.db"
+                try:
+                    resolved = candidate.resolve()
+                except OSError:
+                    resolved = candidate
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                paths.append(candidate)
+
+        result = tuple(sorted(paths, key=str))
+        with self._lock:
+            self._project_db_cache_key = cache_key
+            self._project_db_paths_cache = result
+        return result
+
+    def change_token(self) -> tuple[Any, ...]:
+        """Lightweight change marker for SSE polling (includes SQLite WAL & federated DBs)."""
         with self._lock:
             ver = self._version
 
@@ -3109,11 +3238,30 @@ class ZeusWebBridge:
                 return None
 
         wal_path = Path(f"{self.global_db_path}-wal")
+        global_stat = _stat_pair(self.global_db_path)
+        global_wal_stat = _stat_pair(wal_path)
+        run_db_path = Path(self.run_store.db_path)
+        run_wal_path = Path(f"{run_db_path}-wal")
+        try:
+            run_db_resolved: Path | None = run_db_path.resolve()
+        except OSError:
+            run_db_resolved = None
+        sub_db_paths = self._active_project_db_paths(
+            (ver, global_stat, global_wal_stat),
+            run_db_resolved,
+        )
+        sub_db_stats = tuple(
+            (str(sub_db), _stat_pair(sub_db), _stat_pair(Path(f"{sub_db}-wal")))
+            for sub_db in sub_db_paths
+        )
         vault = self._vault()
         return (
             ver,
-            _stat_pair(self.global_db_path),
-            _stat_pair(wal_path),
+            global_stat,
+            global_wal_stat,
+            _stat_pair(run_db_path),
+            _stat_pair(run_wal_path),
+            sub_db_stats,
             _stat_pair(vault.overrides_path),
             _stat_pair(vault.profile_path),
         )

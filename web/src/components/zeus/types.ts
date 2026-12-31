@@ -26,6 +26,8 @@ export interface ZeusShellProps {
   onSetTheme: (theme: Theme) => void;
   onNavigate: (route: AppRoute, options?: { replace?: boolean }) => void;
   onOpenNyx: (req?: NyxOpenRequest) => void;
+  pendingFocusEscalationDock?: boolean;
+  onConsumeFocusEscalationDock?: () => void;
   onToast?: (message: string) => void;
 }
 

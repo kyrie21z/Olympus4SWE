@@ -46,6 +46,8 @@ import type { View } from "../lib/labels";
 import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
 import { computeUnifiedActiveCount } from "../lib/verificationTrustFlow";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
+import { markRunReadAndVisited, useUnreadRunIds } from "../state/unreadRuns";
+import { publishZeusNotificationFeed } from "./BackgroundNotificationCoordinator";
 import { ComposerEscalationDock } from "./ComposerEscalationDock";
 import { NyxContextBoard } from "./NyxContextBoard";
 import { OlympusMark } from "./OlympusMark";
@@ -84,6 +86,8 @@ export function ZeusShell({
   onSetTheme,
   onNavigate,
   onOpenNyx,
+  pendingFocusEscalationDock,
+  onConsumeFocusEscalationDock,
   onToast,
 }: ZeusShellProps) {
   const { t } = useI18n();
@@ -123,6 +127,7 @@ export function ZeusShell({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [expandedDigests, setExpandedDigests] = useState<Record<string, boolean>>({});
+  const unreadRunIds = useUnreadRunIds();
 
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const historyCursorRef = useRef<number | null>(null);
@@ -166,6 +171,10 @@ export function ZeusShell({
     totalRenderedItems,
     allChronologicalMessages,
   } = stream;
+
+  useEffect(() => {
+    publishZeusNotificationFeed(snapshot, activeDetail?.delegations);
+  }, [snapshot, activeDetail?.delegations]);
 
   const draftStorageKey = resolveDraftStorageKey(targetThreadId);
   currentDraftKeyRef.current = draftStorageKey;
@@ -368,6 +377,12 @@ export function ZeusShell({
     onNavigate,
     onOpenNyx,
   });
+
+  useEffect(() => {
+    if (!pendingFocusEscalationDock) return;
+    escalationDock.focusEscalationDock();
+    onConsumeFocusEscalationDock?.();
+  }, [pendingFocusEscalationDock, escalationDock, onConsumeFocusEscalationDock]);
 
   const scrollNav = useZeusScrollAndNavigation({
     activeMode,
@@ -847,6 +862,7 @@ export function ZeusShell({
         effectivePendingCount={escalationDock.effectivePendingCount}
         hasDockPendingEscalations={escalationDock.dockPendingEscalations.length > 0}
         projects={projects}
+        unreadRunIds={unreadRunIds}
         threads={threads}
         chaptersOpen={chaptersOpen}
         canHandoff={canHandoff}
@@ -862,6 +878,7 @@ export function ZeusShell({
         onInsertProjectMention={insertProjectMention}
         onOpenProjectRail={(slug) => projectRail.openProjectRail(slug, { autoPulled: false })}
         onProjectUpdated={mergeProjectIntoSnapshot}
+        onMarkRunVisited={markRunReadAndVisited}
         onProjectInteractionActiveChange={sidebar.handleProjectInteractionActiveChange}
         onToggleChaptersOpen={() => setChaptersOpen((prev) => !prev)}
         onHandoffChapter={() => void handleHandoffChapter()}

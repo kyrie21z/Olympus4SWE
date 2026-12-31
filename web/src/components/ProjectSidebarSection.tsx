@@ -1,6 +1,10 @@
 /*
- * Left-sidebar Projects section with T3-style hover/context actions,
- * inline rename (IME-safe), active-run archive guard, and collapsible archived group.
+ * Left-sidebar Projects section with T3-style flat expandable project run tree,
+ * hover/context actions, inline rename (IME-safe), active-run archive guard,
+ * and collapsible archived group.
+ *
+ * Interaction structure adapted from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
+ * Sidebar.tsx, SidebarThreadRow.tsx, threadActionMenu.logic.ts.
  */
 import {
   AlertTriangle,
@@ -10,7 +14,9 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   FolderGit2,
+  MessageSquarePlus,
   MoreHorizontal,
   PanelRightOpen,
   Pencil,
@@ -34,11 +40,30 @@ import {
   archiveZeusProject,
   renameZeusProject,
   unarchiveZeusProject,
+  type ZeusProjectRunSummary,
   type ZeusProjectView,
 } from "../api/zeusClient";
 import { useT } from "../i18n";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
 import { filterSidebarProjects, isImeComposingEvent } from "../lib/commandPalette";
+import {
+  buildProjectActionMenuItems,
+  buildRunActionMenuItems,
+  type ProjectMenuActionId,
+  type RunMenuActionId,
+} from "../lib/sidebarActionMenu";
+import {
+  formatCompactRelativeTime,
+  readExpandedProjects,
+  readVisitedRuns,
+  resolveProjectExpandedState,
+  SIDEBAR_RUN_PREVIEW_COUNT,
+  sliceSidebarProjectRuns,
+  sortSidebarProjectRuns,
+  writeExpandedProjects,
+  writeVisitedRuns,
+} from "../lib/sidebarProjectTree";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
 
@@ -49,23 +74,31 @@ type MenuAnchor =
 type ProjectRowInteraction =
   | { kind: "idle" }
   | { kind: "menu"; slug: string; anchor: MenuAnchor }
+  | { kind: "run_menu"; slug: string; runId: string; anchor: MenuAnchor }
   | { kind: "renaming"; slug: string; draft: string; submitting: boolean; error: string | null }
   | { kind: "confirm_archive"; slug: string; reason: string; submitting: boolean; error: string | null };
 
 export interface ProjectSidebarSectionProps {
   projects: ZeusProjectView[];
+  unreadRunIds?: ReadonlySet<string>;
   onMentionProject: (slug: string) => void;
   onOpenProjectRail: (slug: string) => void;
   onOpenProjectRuns: (slug: string) => void;
+  onOpenRun: (runId: string) => void;
+  onMarkRunVisited?: (runId: string, updatedAt?: string) => void;
   onProjectUpdated: (project: ZeusProjectView) => void;
   onInteractionActiveChange?: (active: boolean) => void;
 }
 
-function projectTone(project: ZeusProjectView): "warn" | "ok" | "muted" {
+function projectTone(project: ZeusProjectView): "warn" | "live" | "ok" | "muted" {
   if (project.is_archived) return "muted";
+  if ((project.active_run_count ?? 0) > 0 || project.active_delegation_count > 0) return "live";
   if (project.pending_escalation_count > 0) return "warn";
-  if ((project.active_run_count ?? 0) > 0 || project.active_delegation_count > 0) return "ok";
   return "muted";
+}
+
+function projectIsWorking(project: ZeusProjectView): boolean {
+  return !project.is_archived && ((project.active_run_count ?? 0) > 0 || project.active_delegation_count > 0);
 }
 
 function rootBasename(rootPath: string): string {
@@ -74,15 +107,18 @@ function rootBasename(rootPath: string): string {
   return parts[parts.length - 1] || normalized;
 }
 
-const MENU_ESTIMATED_WIDTH = 204;
-const MENU_ESTIMATED_HEIGHT = 188;
+const MENU_ESTIMATED_WIDTH = 212;
+const MENU_ESTIMATED_HEIGHT = 228;
 const VIEWPORT_PADDING = 8;
 
 export function ProjectSidebarSection({
   projects,
+  unreadRunIds,
   onMentionProject,
   onOpenProjectRail,
   onOpenProjectRuns,
+  onOpenRun,
+  onMarkRunVisited,
   onProjectUpdated,
   onInteractionActiveChange,
 }: ProjectSidebarSectionProps) {
@@ -95,14 +131,48 @@ export function ProjectSidebarSection({
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [rowError, setRowError] = useState<{ slug: string; message: string } | null>(null);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>(() =>
+    readExpandedProjects(),
+  );
+  const [showAllRunsBySlug, setShowAllRunsBySlug] = useState<Record<string, boolean>>({});
+  const [visitedRuns, setVisitedRuns] = useState<Record<string, string>>(() => readVisitedRuns());
+  const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const menuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const runTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const rowRefs = useRef<Record<string, HTMLElement | null>>({});
+  const runRowRefs = useRef<Record<string, HTMLElement | null>>({});
   const composingRef = useRef(false);
   const filterComposingRef = useRef(false);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashCopiedNotice = useCallback((label: string) => {
+    setCopiedNotice(label);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopiedNotice(null);
+    }, 1600);
+  }, []);
 
   const filteredProjects = useMemo(
     () => filterSidebarProjects(projects, projectQuery),
@@ -145,6 +215,17 @@ export function ProjectSidebarSection({
   const menuProject =
     interaction.kind === "menu" ? (projectBySlug.get(interaction.slug) ?? null) : null;
 
+  const menuRunContext = useMemo(() => {
+    if (interaction.kind !== "run_menu") return null;
+    const project = projectBySlug.get(interaction.slug);
+    if (!project) return null;
+    const run = (project.recent_runs ?? []).find((item) => item.run_id === interaction.runId);
+    if (!run) return null;
+    return { project, run };
+  }, [interaction, projectBySlug]);
+
+  const isAnyMenuOpen = interaction.kind === "menu" || interaction.kind === "run_menu";
+
   useEffect(() => {
     onInteractionActiveChange?.(
       interaction.kind !== "idle" || busySlug !== null || filterFocused,
@@ -157,20 +238,27 @@ export function ProjectSidebarSection({
     };
   }, [onInteractionActiveChange]);
 
-  const closeInteraction = useCallback((restoreFocusSlug?: string) => {
+  const closeInteraction = useCallback((restoreKey?: { kind: "project"; slug: string } | { kind: "run"; runId: string }) => {
     setInteraction({ kind: "idle" });
     setMenuPos(null);
-    if (restoreFocusSlug) {
+    if (restoreKey) {
       window.requestAnimationFrame(() => {
-        const target = triggerRefs.current[restoreFocusSlug] ?? rowRefs.current[restoreFocusSlug];
-        target?.focus();
+        if (restoreKey.kind === "project") {
+          const target =
+            triggerRefs.current[restoreKey.slug] ?? rowRefs.current[restoreKey.slug];
+          target?.focus();
+        } else {
+          const target =
+            runTriggerRefs.current[restoreKey.runId] ?? runRowRefs.current[restoreKey.runId];
+          target?.focus();
+        }
       });
     }
   }, []);
 
   // Position portal menu relative to pointer or trigger button, clamped inside viewport.
   useLayoutEffect(() => {
-    if (interaction.kind !== "menu") {
+    if (interaction.kind !== "menu" && interaction.kind !== "run_menu") {
       setMenuPos(null);
       return;
     }
@@ -186,7 +274,10 @@ export function ProjectSidebarSection({
       rawLeft = interaction.anchor.x;
       rawTop = interaction.anchor.y;
     } else {
-      const triggerEl = triggerRefs.current[interaction.slug] ?? rowRefs.current[interaction.slug];
+      const triggerEl =
+        interaction.kind === "menu"
+          ? (triggerRefs.current[interaction.slug] ?? rowRefs.current[interaction.slug])
+          : (runTriggerRefs.current[interaction.runId] ?? runRowRefs.current[interaction.runId]);
       const rect = triggerEl?.getBoundingClientRect();
       if (rect) {
         const rightCandidate = rect.right + 6;
@@ -220,30 +311,36 @@ export function ProjectSidebarSection({
 
   // Focus first menuitem when menu opens.
   useEffect(() => {
-    if (interaction.kind !== "menu") return;
+    if (!isAnyMenuOpen) return;
     const frame = window.requestAnimationFrame(() => {
       const firstItem = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
       firstItem?.focus();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [interaction]);
+  }, [interaction, isAnyMenuOpen]);
 
   // Dismiss menu on outside pointerdown, Escape, or viewport resize.
   useEffect(() => {
-    if (interaction.kind !== "menu") return;
-    const activeSlug = interaction.slug;
+    if (interaction.kind !== "menu" && interaction.kind !== "run_menu") return;
+    const restoreTarget =
+      interaction.kind === "menu"
+        ? ({ kind: "project", slug: interaction.slug } as const)
+        : ({ kind: "run", runId: interaction.runId } as const);
+    const activeTrigger =
+      interaction.kind === "menu"
+        ? triggerRefs.current[interaction.slug]
+        : runTriggerRefs.current[interaction.runId];
 
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && menuRef.current?.contains(target)) return;
-      const triggerEl = triggerRefs.current[activeSlug];
-      if (target && triggerEl?.contains(target)) return;
+      if (target && activeTrigger?.contains(target)) return;
       closeInteraction();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        closeInteraction(activeSlug);
+        closeInteraction(restoreTarget);
       }
     };
     const handleResize = () => closeInteraction();
@@ -267,6 +364,30 @@ export function ProjectSidebarSection({
       input.select();
     }
   }, [interaction.kind, interaction.kind === "renaming" ? interaction.slug : ""]);
+
+  const toggleProjectExpanded = useCallback((slug: string, isArchived: boolean) => {
+    if (isArchived) return;
+    setExpandedOverrides((prev) => {
+      const current = resolveProjectExpandedState(slug, prev, { isArchived });
+      const next = { ...prev, [slug]: !current };
+      writeExpandedProjects(next);
+      return next;
+    });
+  }, []);
+
+  const handleOpenRunRow = useCallback(
+    (run: ZeusProjectRunSummary) => {
+      const stamp = run.updated_at || new Date().toISOString();
+      setVisitedRuns((prev) => {
+        const next = { ...prev, [run.run_id]: stamp };
+        writeVisitedRuns(next);
+        return next;
+      });
+      onMarkRunVisited?.(run.run_id, stamp);
+      onOpenRun(run.run_id);
+    },
+    [onMarkRunVisited, onOpenRun],
+  );
 
   const describeActiveWork = useCallback(
     (project: ZeusProjectView): string => {
@@ -305,6 +426,20 @@ export function ProjectSidebarSection({
     setInteraction({ kind: "menu", slug, anchor: { mode: "point", x, y } });
   }, []);
 
+  const openRunMenuAtTrigger = useCallback((slug: string, runId: string) => {
+    setRowError(null);
+    setInteraction((prev) =>
+      prev.kind === "run_menu" && prev.runId === runId
+        ? { kind: "idle" }
+        : { kind: "run_menu", slug, runId, anchor: { mode: "trigger" } },
+    );
+  }, []);
+
+  const openRunMenuAtPoint = useCallback((slug: string, runId: string, x: number, y: number) => {
+    setRowError(null);
+    setInteraction({ kind: "run_menu", slug, runId, anchor: { mode: "point", x, y } });
+  }, []);
+
   const beginRename = useCallback((project: ZeusProjectView) => {
     setRowError(null);
     composingRef.current = false;
@@ -333,7 +468,7 @@ export function ProjectSidebarSection({
       return;
     }
     if (project && cleaned === project.name) {
-      closeInteraction(slug);
+      closeInteraction({ kind: "project", slug });
       return;
     }
 
@@ -347,7 +482,7 @@ export function ProjectSidebarSection({
     try {
       const response = await renameZeusProject(slug, cleaned);
       onProjectUpdated(response.project);
-      closeInteraction(slug);
+      closeInteraction({ kind: "project", slug });
     } catch (err) {
       setInteraction({
         kind: "renaming",
@@ -444,6 +579,83 @@ export function ProjectSidebarSection({
     [onProjectUpdated, t],
   );
 
+  const handleProjectMenuAction = useCallback(
+    (project: ZeusProjectView, actionId: ProjectMenuActionId) => {
+      switch (actionId) {
+        case "mention-project":
+          closeInteraction();
+          onMentionProject(project.slug);
+          return;
+        case "open-rail":
+          closeInteraction();
+          onOpenProjectRail(project.slug);
+          return;
+        case "open-runs":
+          closeInteraction();
+          onOpenProjectRuns(project.slug);
+          return;
+        case "copy-path":
+          closeInteraction({ kind: "project", slug: project.slug });
+          void copyTextToClipboard(project.root_path).then((ok) => {
+            if (ok) flashCopiedNotice(t("已复制路径"));
+          });
+          return;
+        case "rename":
+          beginRename(project);
+          return;
+        case "archive":
+          requestArchive(project);
+          return;
+        case "unarchive":
+          void executeUnarchive(project);
+          return;
+      }
+    },
+    [
+      beginRename,
+      closeInteraction,
+      executeUnarchive,
+      flashCopiedNotice,
+      onMentionProject,
+      onOpenProjectRail,
+      onOpenProjectRuns,
+      requestArchive,
+      t,
+    ],
+  );
+
+  const handleRunMenuAction = useCallback(
+    (project: ZeusProjectView, run: ZeusProjectRunSummary, actionId: RunMenuActionId) => {
+      switch (actionId) {
+        case "open-run":
+          closeInteraction();
+          handleOpenRunRow(run);
+          return;
+        case "copy-run-id":
+          closeInteraction({ kind: "run", runId: run.run_id });
+          void copyTextToClipboard(run.run_id).then((ok) => {
+            if (ok) flashCopiedNotice(t("已复制 Run ID"));
+          });
+          return;
+        case "copy-path":
+          closeInteraction({ kind: "run", runId: run.run_id });
+          void copyTextToClipboard(project.root_path).then((ok) => {
+            if (ok) flashCopiedNotice(t("已复制路径"));
+          });
+          return;
+        case "mention-project":
+          closeInteraction();
+          onMentionProject(project.slug);
+          return;
+        case "open-runs":
+          closeInteraction();
+          onOpenProjectRuns(project.slug);
+          return;
+      }
+    },
+    [closeInteraction, flashCopiedNotice, handleOpenRunRow, onMentionProject, onOpenProjectRuns, t],
+  );
+
   const handleRowContextMenu = useCallback(
     (event: ReactMouseEvent<HTMLElement>, slug: string) => {
       if (interaction.kind === "renaming" && interaction.slug === slug) return;
@@ -464,6 +676,26 @@ export function ProjectSidebarSection({
       }
     },
     [interaction, openMenuAtTrigger],
+  );
+
+  const handleRunRowContextMenu = useCallback(
+    (event: ReactMouseEvent<HTMLElement>, slug: string, runId: string) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openRunMenuAtPoint(slug, runId, event.clientX, event.clientY);
+    },
+    [openRunMenuAtPoint],
+  );
+
+  const handleRunRowKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>, slug: string, runId: string) => {
+      if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
+        event.preventDefault();
+        event.stopPropagation();
+        openRunMenuAtTrigger(slug, runId);
+      }
+    },
+    [openRunMenuAtTrigger],
   );
 
   const handleMenuKeyDown = useCallback(
@@ -489,11 +721,48 @@ export function ProjectSidebarSection({
         items[items.length - 1]?.focus();
       } else if (event.key === "Escape") {
         event.preventDefault();
-        if (interaction.kind === "menu") closeInteraction(interaction.slug);
+        if (interaction.kind === "menu") {
+          closeInteraction({ kind: "project", slug: interaction.slug });
+        } else if (interaction.kind === "run_menu") {
+          closeInteraction({ kind: "run", runId: interaction.runId });
+        }
       }
     },
     [interaction, closeInteraction],
   );
+
+  const renderProjectActionIcon = (id: ProjectMenuActionId) => {
+    switch (id) {
+      case "mention-project":
+        return <MessageSquarePlus className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "open-rail":
+        return <PanelRightOpen className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "open-runs":
+        return <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "copy-path":
+        return <Copy className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "rename":
+        return <Pencil className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "archive":
+        return <Archive className="size-3.5 shrink-0 text-warning" />;
+      case "unarchive":
+        return <ArchiveRestore className="size-3.5 shrink-0" />;
+    }
+  };
+
+  const renderRunActionIcon = (id: RunMenuActionId) => {
+    switch (id) {
+      case "open-run":
+        return <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "copy-run-id":
+      case "copy-path":
+        return <Copy className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "mention-project":
+        return <MessageSquarePlus className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "open-runs":
+        return <FolderGit2 className="size-3.5 shrink-0 text-muted-foreground" />;
+    }
+  };
 
   const renderProjectRow = (proj: ZeusProjectView, archived: boolean) => {
     const isMenuOpen = interaction.kind === "menu" && interaction.slug === proj.slug;
@@ -505,8 +774,8 @@ export function ProjectSidebarSection({
 
     if (isRenaming) {
       return (
-        <li key={proj.project_id} className="flex flex-col gap-1 rounded-lg px-1.5 py-1">
-          <div className="flex w-full items-center gap-1">
+        <li key={proj.project_id} className="flex min-w-0 flex-col gap-1 rounded-lg px-1.5 py-1">
+          <div className="flex w-full min-w-0 items-center gap-1">
             <input
               ref={renameInputRef}
               type="text"
@@ -538,7 +807,7 @@ export function ProjectSidebarSection({
                   void commitRename();
                 } else if (e.key === "Escape") {
                   e.preventDefault();
-                  closeInteraction(proj.slug);
+                  closeInteraction({ kind: "project", slug: proj.slug });
                 }
               }}
             />
@@ -560,7 +829,7 @@ export function ProjectSidebarSection({
               className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground disabled:opacity-50"
               title={t("取消")}
               aria-label={t("取消")}
-              onClick={() => closeInteraction(proj.slug)}
+              onClick={() => closeInteraction({ kind: "project", slug: proj.slug })}
             >
               <X className="size-3" />
             </button>
@@ -579,11 +848,11 @@ export function ProjectSidebarSection({
         <li
           key={proj.project_id}
           data-project-archive-confirm={proj.slug}
-          className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning-surface/70 p-2 text-xs text-warning-foreground"
+          className="flex min-w-0 flex-col gap-2 rounded-lg border border-warning/40 bg-warning-surface/70 p-2 text-xs text-warning-foreground"
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               e.preventDefault();
-              closeInteraction(proj.slug);
+              closeInteraction({ kind: "project", slug: proj.slug });
             }
           }}
         >
@@ -606,7 +875,7 @@ export function ProjectSidebarSection({
               type="button"
               disabled={interaction.submitting}
               className="cursor-pointer rounded-md px-2 py-1 text-3xs font-medium text-sidebar-foreground transition-colors hover:bg-sidebar-row-selected disabled:opacity-50"
-              onClick={() => closeInteraction(proj.slug)}
+              onClick={() => closeInteraction({ kind: "project", slug: proj.slug })}
             >
               {t("取消")}
             </button>
@@ -624,31 +893,71 @@ export function ProjectSidebarSection({
       );
     }
 
+    const recentRuns = proj.recent_runs ?? [];
+    const sortedRuns = archived
+      ? []
+      : sortSidebarProjectRuns(recentRuns, { visitedRuns, unreadRunIds });
+    const isExpanded = resolveProjectExpandedState(proj.slug, expandedOverrides, {
+      isArchived: archived,
+    });
+    const showAllRuns = showAllRunsBySlug[proj.slug] === true;
+    const slicedRuns = sliceSidebarProjectRuns(
+      sortedRuns,
+      showAllRuns,
+      SIDEBAR_RUN_PREVIEW_COUNT,
+    );
+
     return (
       <li
         key={proj.project_id}
-        data-project-row={proj.slug}
-        data-archived={archived ? "true" : "false"}
-        data-menu-open={isMenuOpen ? "true" : "false"}
-        className="flex flex-col"
-        onContextMenu={(e) => handleRowContextMenu(e, proj.slug)}
-        onKeyDown={(e) => handleRowKeyDown(e, proj.slug)}
+        data-project-group={proj.slug}
+        data-expanded={isExpanded ? "true" : "false"}
+        className="flex min-w-0 flex-col"
       >
         <div
+          data-project-row={proj.slug}
+          data-archived={archived ? "true" : "false"}
+          data-menu-open={isMenuOpen ? "true" : "false"}
+          onContextMenu={(e) => handleRowContextMenu(e, proj.slug)}
+          onKeyDown={(e) => handleRowKeyDown(e, proj.slug)}
           className={cn(
-            "group flex items-center gap-0.5 rounded-lg transition-colors",
+            "group flex min-w-0 items-center gap-0.5 rounded-lg transition-colors",
             isMenuOpen ? "bg-sidebar-row-selected" : "hover:bg-sidebar-row-hover",
             archived && "opacity-75 hover:opacity-100",
             isBusy && "pointer-events-none opacity-55",
           )}
         >
+          {!archived && (
+            <button
+              type="button"
+              data-project-toggle={proj.slug}
+              aria-expanded={isExpanded}
+              aria-label={isExpanded ? `${t("折叠项目")} ${proj.name}` : `${t("展开项目")} ${proj.name}`}
+              title={isExpanded ? t("折叠项目运行列表") : t("展开项目运行列表")}
+              className="ml-1 inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleProjectExpanded(proj.slug, archived);
+              }}
+            >
+              {isExpanded ? (
+                <ChevronDown className="size-3 shrink-0" />
+              ) : (
+                <ChevronRight className="size-3 shrink-0" />
+              )}
+            </button>
+          )}
+
           <button
             ref={(el) => {
               rowRefs.current[proj.slug] = el;
             }}
             type="button"
             data-project-slug={proj.slug}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-1.5 pr-1 pl-2.5 text-left text-xs text-sidebar-foreground"
+            className={cn(
+              "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 py-1.5 pr-1 text-left text-xs text-sidebar-foreground",
+              archived ? "pl-2.5" : "pl-0.5",
+            )}
             onClick={() => {
               if (archived) {
                 onOpenProjectRuns(proj.slug);
@@ -658,17 +967,28 @@ export function ProjectSidebarSection({
             }}
             title={`@${proj.slug}`}
           >
-            <StatusDot tone={projectTone(proj)} />
+            <StatusDot
+              tone={projectTone(proj)}
+              pulse={projectIsWorking(proj)}
+              className="size-1.5"
+            />
             <FolderGit2
               className={cn(
                 "size-3.5 shrink-0",
-                archived ? "text-sidebar-muted-foreground" : "text-primary/80",
+                archived ? "text-sidebar-muted-foreground" : "text-sidebar-muted-foreground/90",
               )}
             />
-            <span className="truncate font-medium">{proj.name}</span>
-            {!archived && (proj.message_count ?? 0) > 0 && (
-              <span className="ml-auto shrink-0 font-mono text-3xs text-sidebar-muted-foreground">
-                {Math.ceil((proj.message_count ?? 0) / 2)}
+            <span className="min-w-0 flex-1 truncate font-medium">{proj.name}</span>
+            {!archived && sortedRuns.length > 0 && (
+              <span
+                className={cn(
+                  "shrink-0 font-mono text-3xs tabular-nums text-sidebar-muted-foreground",
+                  isMenuOpen
+                    ? "hidden"
+                    : "group-hover:hidden group-focus-within:hidden",
+                )}
+              >
+                {sortedRuns.length}
               </span>
             )}
           </button>
@@ -685,52 +1005,192 @@ export function ProjectSidebarSection({
               <ArchiveRestore className="size-3.5" />
             </button>
           ) : (
-            <>
+            <div
+              className={cn(
+                "mr-1 flex shrink-0 items-center gap-0.5",
+                isMenuOpen
+                  ? "flex"
+                  : "hidden group-hover:flex group-focus-within:flex",
+              )}
+            >
               <button
                 type="button"
                 data-open-project-rail={proj.slug}
-                className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-60 transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
                 title={t("打开同项目历史问答")}
                 aria-label={`${proj.name} ${t("打开同项目历史问答")}`}
-                onClick={() => onOpenProjectRail(proj.slug)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenProjectRail(proj.slug);
+                }}
               >
                 <PanelRightOpen className="size-3.5" />
               </button>
               <button
                 type="button"
-                className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground opacity-60 transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground group-hover:opacity-100 focus-visible:opacity-100"
-                title={t("查看项目运行")}
-                aria-label={`${proj.name} ${t("查看项目运行")}`}
-                onClick={() => onOpenProjectRuns(proj.slug)}
+                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
+                title={t("查看全部运行")}
+                aria-label={`${proj.name} ${t("查看全部运行")}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenProjectRuns(proj.slug);
+                }}
               >
                 <ArrowUpRight className="size-3.5" />
               </button>
-            </>
+              <button
+                ref={(el) => {
+                  triggerRefs.current[proj.slug] = el;
+                }}
+                type="button"
+                data-project-menu-trigger={proj.slug}
+                data-open={isMenuOpen ? "true" : "false"}
+                aria-haspopup="menu"
+                aria-expanded={isMenuOpen}
+                title={t("项目操作")}
+                aria-label={`${proj.name} ${t("项目操作")}`}
+                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openMenuAtTrigger(proj.slug);
+                }}
+              >
+                <MoreHorizontal className="size-3.5" />
+              </button>
+            </div>
           )}
 
-          <button
-            ref={(el) => {
-              triggerRefs.current[proj.slug] = el;
-            }}
-            type="button"
-            data-project-menu-trigger={proj.slug}
-            data-open={isMenuOpen ? "true" : "false"}
-            aria-haspopup="menu"
-            aria-expanded={isMenuOpen}
-            title={t("项目操作")}
-            aria-label={`${proj.name} ${t("项目操作")}`}
-            className={cn(
-              "mr-1 inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground focus-visible:opacity-100",
-              isMenuOpen ? "opacity-100 text-sidebar-foreground" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
-            )}
-            onClick={(e) => {
-              e.stopPropagation();
-              openMenuAtTrigger(proj.slug);
-            }}
-          >
-            <MoreHorizontal className="size-3.5" />
-          </button>
+          {archived && (
+            <button
+              ref={(el) => {
+                triggerRefs.current[proj.slug] = el;
+              }}
+              type="button"
+              data-project-menu-trigger={proj.slug}
+              data-open={isMenuOpen ? "true" : "false"}
+              aria-haspopup="menu"
+              aria-expanded={isMenuOpen}
+              title={t("项目操作")}
+              aria-label={`${proj.name} ${t("项目操作")}`}
+              className={cn(
+                "mr-1 inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground focus-visible:opacity-100",
+                isMenuOpen
+                  ? "opacity-100 text-sidebar-foreground"
+                  : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+              )}
+              onClick={(e) => {
+                e.stopPropagation();
+                openMenuAtTrigger(proj.slug);
+              }}
+            >
+              <MoreHorizontal className="size-3.5" />
+            </button>
+          )}
         </div>
+
+        {/* Flat expandable run sub-rows directly beneath active project header */}
+        {!archived && isExpanded && sortedRuns.length > 0 && (
+          <ul
+            data-project-run-list={proj.slug}
+            className="m-0 ml-3 flex min-w-0 list-none flex-col gap-0.5 border-l border-sidebar-border/60 py-0.5 pl-2"
+          >
+            {slicedRuns.visible.map(({ run, presentation }) => {
+              const isRunMenuOpen =
+                interaction.kind === "run_menu" && interaction.runId === run.run_id;
+              const rightSlotText = presentation.statusLabel
+                ? t(presentation.statusLabel)
+                : formatCompactRelativeTime(run.updated_at || run.created_at, nowMs);
+              return (
+                <li
+                  key={run.run_id}
+                  data-project-run-row={run.run_id}
+                  data-run-status={presentation.kind}
+                  className={cn(
+                    "group/run flex min-w-0 items-center rounded-md transition-colors",
+                    isRunMenuOpen ? "bg-sidebar-row-selected" : "hover:bg-sidebar-row-hover",
+                  )}
+                  onContextMenu={(e) => handleRunRowContextMenu(e, proj.slug, run.run_id)}
+                  onKeyDown={(e) => handleRunRowKeyDown(e, proj.slug, run.run_id)}
+                >
+                  <button
+                    ref={(el) => {
+                      runRowRefs.current[run.run_id] = el;
+                    }}
+                    type="button"
+                    data-sidebar-run-id={run.run_id}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-1.5 py-1 text-left text-xs text-sidebar-foreground/90 outline-none focus-visible:text-sidebar-foreground"
+                    title={`${run.title} (${run.run_id})`}
+                    onClick={() => handleOpenRunRow(run)}
+                  >
+                    <StatusDot
+                      tone={presentation.dotTone}
+                      pulse={presentation.pulse}
+                      className="size-1.5"
+                    />
+                    <span className="min-w-0 flex-1 truncate">{run.title}</span>
+                    {rightSlotText && (
+                      <span
+                        data-run-right-slot={presentation.statusLabel ? "status" : "time"}
+                        className={cn(
+                          "shrink-0 whitespace-nowrap font-mono text-3xs tabular-nums",
+                          presentation.statusTextClass,
+                          isRunMenuOpen ? "hidden" : "group-hover/run:hidden group-focus-within/run:hidden",
+                        )}
+                      >
+                        {rightSlotText}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    ref={(el) => {
+                      runTriggerRefs.current[run.run_id] = el;
+                    }}
+                    type="button"
+                    data-run-menu-trigger={run.run_id}
+                    data-open={isRunMenuOpen ? "true" : "false"}
+                    aria-haspopup="menu"
+                    aria-expanded={isRunMenuOpen}
+                    aria-label={`${run.title} ${t("运行操作")}`}
+                    title={t("运行操作")}
+                    className={cn(
+                      "mr-0.5 size-5 shrink-0 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground",
+                      isRunMenuOpen
+                        ? "inline-flex text-sidebar-foreground"
+                        : "hidden group-hover/run:inline-flex group-focus-within/run:inline-flex",
+                    )}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openRunMenuAtTrigger(proj.slug, run.run_id);
+                    }}
+                  >
+                    <MoreHorizontal className="size-3" />
+                  </button>
+                </li>
+              );
+            })}
+
+            {slicedRuns.canToggleMore && (
+              <li className="min-w-0">
+                <button
+                  type="button"
+                  data-project-runs-toggle={proj.slug}
+                  aria-expanded={showAllRuns}
+                  className="flex w-full cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-left text-3xs text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+                  onClick={() =>
+                    setShowAllRunsBySlug((prev) => ({ ...prev, [proj.slug]: !showAllRuns }))
+                  }
+                >
+                  <span className="truncate font-mono tabular-nums">
+                    {showAllRuns
+                      ? t("收起")
+                      : t("展开全部 ({count})", { count: slicedRuns.totalCount })}
+                  </span>
+                </button>
+              </li>
+            )}
+          </ul>
+        )}
 
         {inlineRowError && (
           <p role="alert" className="px-2.5 pt-0.5 text-3xs text-error">
@@ -742,21 +1202,28 @@ export function ProjectSidebarSection({
   };
 
   return (
-    <section className="flex flex-col gap-1" id="zeus-projects-section">
-      <div className="flex items-center justify-between gap-1.5 px-2.5 text-3xs font-semibold uppercase tracking-wider text-sidebar-muted-foreground">
-        <span>{t("项目")}</span>
-        {projects.length > 0 && (
-          <span className="font-mono text-3xs font-normal opacity-75">
-            {filteredProjects.hasQuery
-              ? `${filteredProjects.totalMatched}/${projects.length}`
-              : totalActiveCount}
-          </span>
-        )}
+    <section className="flex min-w-0 flex-col gap-1" id="zeus-projects-section">
+      <div className="flex min-w-0 items-center justify-between gap-1.5 px-2.5 text-3xs font-medium uppercase tracking-wider text-sidebar-muted-foreground">
+        <span className="truncate">{t("项目")}</span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {copiedNotice && (
+            <span className="font-mono text-3xs normal-case text-success-foreground">
+              {copiedNotice}
+            </span>
+          )}
+          {projects.length > 0 && (
+            <span className="font-mono text-3xs font-normal tabular-nums opacity-75">
+              {filteredProjects.hasQuery
+                ? `${filteredProjects.totalMatched}/${projects.length}`
+                : totalActiveCount}
+            </span>
+          )}
+        </div>
       </div>
 
       {projects.length > 0 && (
         <div className="px-1.5 pb-0.5">
-          <div className="flex h-7 items-center gap-1.5 rounded-lg border border-sidebar-border/80 bg-sidebar-row-hover/55 px-2 text-xs text-sidebar-foreground transition-colors focus-within:border-ring focus-within:bg-card">
+          <div className="flex h-7 min-w-0 items-center gap-1.5 rounded-lg border border-sidebar-border/80 bg-sidebar-row-hover/55 px-2 text-xs text-sidebar-foreground transition-colors focus-within:border-ring focus-within:bg-card">
             <Search
               className="size-3 shrink-0 text-sidebar-muted-foreground"
               aria-hidden="true"
@@ -838,19 +1305,19 @@ export function ProjectSidebarSection({
               </p>
             )
           ) : (
-            <ul className="m-0 flex list-none flex-col gap-0.5 p-0" id="zeus-active-project-list">
+            <ul className="m-0 flex min-w-0 list-none flex-col gap-1 p-0" id="zeus-active-project-list">
               {activeProjects.map((proj) => renderProjectRow(proj, false))}
             </ul>
           )}
 
           {archivedProjects.length > 0 && (
-            <div className="mt-1 flex flex-col gap-1" id="zeus-archived-projects-section">
+            <div className="mt-1 flex min-w-0 flex-col gap-1" id="zeus-archived-projects-section">
               <div className="flex items-center px-2">
                 <button
                   type="button"
                   id="zeus-archived-projects-toggle"
                   aria-expanded={showArchivedList}
-                  className="inline-flex min-w-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded px-0.5 py-0.5 text-3xs font-semibold uppercase tracking-wide text-sidebar-muted-foreground hover:text-sidebar-foreground"
+                  className="inline-flex min-w-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded px-0.5 py-0.5 text-3xs font-medium uppercase tracking-wide text-sidebar-muted-foreground hover:text-sidebar-foreground"
                   onClick={() => {
                     if (filteredProjects.hasQuery) {
                       setArchivedFilterOverride((prev) => !(prev ?? archivedProjects.length > 0));
@@ -865,7 +1332,7 @@ export function ProjectSidebarSection({
                     <ChevronRight className="size-3 shrink-0" />
                   )}
                   <span className="truncate">{t("已归档项目")}</span>
-                  <span className="shrink-0 font-mono text-3xs opacity-75">
+                  <span className="shrink-0 font-mono text-3xs tabular-nums opacity-75">
                     ({archivedProjects.length})
                   </span>
                 </button>
@@ -873,7 +1340,7 @@ export function ProjectSidebarSection({
 
               {showArchivedList && (
                 <ul
-                  className="m-0 flex list-none flex-col gap-0.5 p-0"
+                  className="m-0 flex min-w-0 list-none flex-col gap-0.5 p-0"
                   id="zeus-archived-project-list"
                 >
                   {archivedProjects.map((proj) => renderProjectRow(proj, true))}
@@ -899,7 +1366,7 @@ export function ProjectSidebarSection({
                 : { left: "-9999px", top: "-9999px" }
             }
             onKeyDown={handleMenuKeyDown}
-            className="fixed z-[var(--z-popover)] min-w-[196px] rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-popover outline-none"
+            className="fixed z-[var(--z-popover)] min-w-[204px] rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-popover outline-none"
           >
             <div className="flex items-center justify-between gap-2 px-2 py-1 text-3xs text-muted-foreground">
               <span className="truncate font-mono">@{menuProject.slug}</span>
@@ -912,72 +1379,72 @@ export function ProjectSidebarSection({
             </div>
             <Separator className="my-1" />
 
-            <button
-              type="button"
-              role="menuitem"
-              data-project-action="rename"
-              className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground"
-              onClick={() => beginRename(menuProject)}
-            >
-              <Pencil className="size-3.5 shrink-0 text-muted-foreground" />
-              <span>{t("重命名")}</span>
-            </button>
+            {buildProjectActionMenuItems(menuProject).map((item) => (
+              <div key={item.id}>
+                {item.separatorBefore && <Separator className="my-1" />}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-project-action={item.id}
+                  className={cn(
+                    "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs outline-none transition-colors",
+                    item.tone === "warning"
+                      ? "text-warning-foreground hover:bg-warning-surface focus-visible:bg-warning-surface"
+                      : item.tone === "primary"
+                        ? "text-primary hover:bg-accent focus-visible:bg-accent"
+                        : "text-popover-foreground hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground",
+                  )}
+                  onClick={() => handleProjectMenuAction(menuProject, item.id)}
+                >
+                  {renderProjectActionIcon(item.id)}
+                  <span>{t(item.label)}</span>
+                </button>
+              </div>
+            ))}
+          </div>,
+          document.body,
+        )}
 
-            {!menuProject.is_archived && (
-              <button
-                type="button"
-                role="menuitem"
-                data-project-action="open-rail"
-                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground"
-                onClick={() => {
-                  closeInteraction();
-                  onOpenProjectRail(menuProject.slug);
-                }}
-              >
-                <PanelRightOpen className="size-3.5 shrink-0 text-muted-foreground" />
-                <span>{t("打开同项目历史问答")}</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              role="menuitem"
-              data-project-action="open-runs"
-              className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground"
-              onClick={() => {
-                closeInteraction();
-                onOpenProjectRuns(menuProject.slug);
-              }}
-            >
-              <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" />
-              <span>{t("查看项目运行")}</span>
-            </button>
-
+      {menuRunContext &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            data-run-context-menu={menuRunContext.run.run_id}
+            aria-label={`${menuRunContext.run.title} ${t("运行操作")}`}
+            tabIndex={-1}
+            style={
+              menuPos
+                ? { left: `${menuPos.left}px`, top: `${menuPos.top}px` }
+                : { left: "-9999px", top: "-9999px" }
+            }
+            onKeyDown={handleMenuKeyDown}
+            className="fixed z-[var(--z-popover)] min-w-[204px] rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-popover outline-none"
+          >
+            <div className="flex items-center justify-between gap-2 px-2 py-1 text-3xs text-muted-foreground">
+              <span className="truncate font-mono">{menuRunContext.run.run_id}</span>
+              <span className="shrink-0 truncate opacity-75">@{menuRunContext.project.slug}</span>
+            </div>
             <Separator className="my-1" />
 
-            {menuProject.is_archived ? (
-              <button
-                type="button"
-                role="menuitem"
-                data-project-action="unarchive"
-                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-primary outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
-                onClick={() => void executeUnarchive(menuProject)}
-              >
-                <ArchiveRestore className="size-3.5 shrink-0" />
-                <span>{t("恢复项目")}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                role="menuitem"
-                data-project-action="archive"
-                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-warning-foreground outline-none transition-colors hover:bg-warning-surface focus-visible:bg-warning-surface"
-                onClick={() => requestArchive(menuProject)}
-              >
-                <Archive className="size-3.5 shrink-0 text-warning" />
-                <span>{t("归档项目")}</span>
-              </button>
-            )}
+            {buildRunActionMenuItems(menuRunContext.project).map((item) => (
+              <div key={item.id}>
+                {item.separatorBefore && <Separator className="my-1" />}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-run-action={item.id}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-popover-foreground outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground"
+                  onClick={() =>
+                    handleRunMenuAction(menuRunContext.project, menuRunContext.run, item.id)
+                  }
+                >
+                  {renderRunActionIcon(item.id)}
+                  <span>{t(item.label)}</span>
+                </button>
+              </div>
+            ))}
           </div>,
           document.body,
         )}

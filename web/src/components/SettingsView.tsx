@@ -4,6 +4,7 @@
  * font size scale, language) and Default Model / External Harness configuration.
  */
 import {
+  Bell,
   Check,
   Clock,
   Cpu,
@@ -18,6 +19,7 @@ import {
   Sparkles,
   Sun,
   Type,
+  Volume2,
   Wallet,
   Wrench,
 } from "lucide-react";
@@ -35,6 +37,7 @@ import {
 } from "../api/zeusClient";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/cn";
+import { playGentleNotificationChime } from "../lib/notificationAudio";
 import {
   resetAppearancePreferences,
   setSendShortcut,
@@ -176,6 +179,38 @@ export function SettingsView({
   const { locale, setLocale, t } = useI18n();
   const prefs = usePreferences();
   const sendShortcut = useSendShortcut();
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | "unsupported"
+  >(() =>
+    typeof Notification === "undefined" ? "unsupported" : Notification.permission,
+  );
+
+  const handleToggleDesktopNotifications = useCallback(async () => {
+    const nextEnabled = !prefs.desktopNotifications;
+    updatePreferences({ desktopNotifications: nextEnabled });
+    if (
+      nextEnabled &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "default"
+    ) {
+      try {
+        const result = await Notification.requestPermission();
+        setNotificationPermission(result);
+      } catch {
+        // Ignore restricted browser permission prompts.
+      }
+    }
+  }, [prefs.desktopNotifications]);
+
+  const handleRequestNotificationPermission = useCallback(async () => {
+    if (typeof Notification === "undefined") return;
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+    } catch {
+      // Ignore restricted browser permission prompts.
+    }
+  }, []);
   const [engine, setEngine] = useState<ZeusEngineStatusResponse | null>(null);
   const [catalog, setCatalog] = useState<ProviderStatus[]>([]);
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
@@ -694,6 +729,129 @@ export function SettingsView({
               <Kbd className="text-2xs">Esc</Kbd>
               <span>{t("历史态下还原草稿")}</span>
             </span>
+          </div>
+        </div>
+      </section>
+
+      {/* ── Background Completion Notifications & Audio Chime ── */}
+      <section
+        id="settings-notifications-section"
+        className="flex flex-col gap-4 border-t border-border/60 pt-5"
+      >
+        <div className="flex items-center gap-2">
+          <Bell className="size-4 text-muted-foreground" />
+          <h2 className="text-sm font-medium tracking-tight text-foreground">
+            {t("后台通知与提醒")}
+          </h2>
+        </div>
+
+        <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+          {t("仅在当前标签页处于后台或失焦状态，且后台委派/运行进入完工、失败或新出现待拍板事项时提醒，前台专注时绝不打扰。")}
+        </p>
+
+        <div className="flex flex-col divide-y divide-border/50 rounded-lg border border-border/70">
+          {/* Desktop Notification Toggle */}
+          <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-foreground">
+                  {t("桌面完工通知")}
+                </span>
+                <span className="font-mono text-2xs text-muted-foreground">
+                  {notificationPermission === "granted"
+                    ? t("已授权")
+                    : notificationPermission === "denied"
+                      ? t("浏览器已拦截")
+                      : notificationPermission === "default"
+                        ? t("待授权")
+                        : t("当前环境不支持")}
+                </span>
+              </div>
+              <p className="m-0 mt-0.5 text-xs text-muted-foreground">
+                {t("触发系统桌面通知，点击通知可直接聚焦窗口并跳转至对应线程或运行详情。")}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {prefs.desktopNotifications && notificationPermission === "default" && (
+                <button
+                  type="button"
+                  id="settings-request-notification-permission"
+                  className="cursor-pointer rounded-md px-2 py-1 text-2xs font-medium text-primary transition-colors hover:bg-secondary/60"
+                  onClick={() => void handleRequestNotificationPermission()}
+                >
+                  {t("授权通知")}
+                </button>
+              )}
+              <button
+                type="button"
+                id="settings-desktop-notifications-toggle"
+                role="switch"
+                aria-checked={prefs.desktopNotifications}
+                aria-label={t("桌面完工通知")}
+                className={cn(
+                  "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  prefs.desktopNotifications ? "bg-foreground" : "bg-muted-foreground/30",
+                )}
+                onClick={() => void handleToggleDesktopNotifications()}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "pointer-events-none inline-block size-3.5 rounded-full bg-background transition-transform",
+                    prefs.desktopNotifications ? "translate-x-4.5" : "translate-x-1",
+                  )}
+                />
+              </button>
+            </div>
+          </div>
+
+          {/* Gentle Sound Chime Toggle */}
+          <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <Volume2 className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="text-xs font-medium text-foreground">
+                  {t("提示音")}
+                </span>
+              </div>
+              <p className="m-0 mt-0.5 text-xs text-muted-foreground">
+                {t("后台任务完工或待人工拍板时播放轻柔 WebAudio 提示音（内置防刷屏冷却）。")}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                id="settings-notification-sound-preview"
+                className="cursor-pointer rounded-md px-2 py-1 text-2xs font-medium text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
+                onClick={() =>
+                  void playGentleNotificationChime("completion", { bypassCooldown: true })
+                }
+              >
+                {t("试听")}
+              </button>
+              <button
+                type="button"
+                id="settings-notification-sound-toggle"
+                role="switch"
+                aria-checked={prefs.notificationSound}
+                aria-label={t("提示音")}
+                className={cn(
+                  "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  prefs.notificationSound ? "bg-foreground" : "bg-muted-foreground/30",
+                )}
+                onClick={() =>
+                  updatePreferences({ notificationSound: !prefs.notificationSound })
+                }
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "pointer-events-none inline-block size-3.5 rounded-full bg-background transition-transform",
+                    prefs.notificationSound ? "translate-x-4.5" : "translate-x-1",
+                  )}
+                />
+              </button>
+            </div>
           </div>
         </div>
       </section>

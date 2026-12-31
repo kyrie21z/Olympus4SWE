@@ -861,6 +861,38 @@ export const EN: Record<string, string> = {
   "当前工作台暂无关联项目。发送包含 @项目 的对话或在左侧绑定项目后，可在此一键展开同项目历史上下文。":
     "No linked project context yet. Mention @project in chat or bind a project in the left sidebar to recall it here.",
   "打开左侧项目列表": "Open project list",
+  "折叠项目": "Collapse project",
+  "展开项目": "Expand project",
+  "折叠项目运行列表": "Collapse project runs",
+  "展开项目运行列表": "Expand project runs",
+  "新建项目对话": "New project conversation",
+  "复制 Run ID": "Copy Run ID",
+  "打开运行详情": "Open run detail",
+  "运行操作": "Run actions",
+  "已复制 Run ID": "Run ID copied",
+  "运行中": "Working",
+  "已完工": "Done",
+  "展开全部 ({count})": "Show all ({count})",
+  "后台通知与提醒": "Background Notifications",
+  "仅在当前标签页处于后台或失焦状态，且后台委派/运行进入完工、失败或新出现待拍板事项时提醒，前台专注时绝不打扰。":
+    "Notify only when this tab is hidden or unfocused and a background run/delegation completes, fails, or needs approval.",
+  "桌面完工通知": "Desktop notifications",
+  "触发系统桌面通知，点击通知可直接聚焦窗口并跳转至对应线程或运行详情。":
+    "Show system desktop notifications. Clicking focuses the window and opens the target thread or run.",
+  "已授权": "Granted",
+  "浏览器已拦截": "Blocked",
+  "待授权": "Permission needed",
+  "当前环境不支持": "Unsupported",
+  "授权通知": "Enable permission",
+  "提示音": "Notification chime",
+  "后台任务完工或待人工拍板时播放轻柔 WebAudio 提示音（内置防刷屏冷却）。":
+    "Play a gentle WebAudio chime on background completion or approval requests (rate-limited).",
+  "试听": "Test",
+  "需要人工拍板": "Approval needed",
+  "运行已完工": "Run completed",
+  "运行失败": "Run failed",
+  "后台委派已完成": "Delegation completed",
+  "后台委派失败": "Delegation failed",
 };
 
 export const ZH: Record<string, string> = {};

@@ -18,7 +18,6 @@ import { cn } from "../../lib/cn";
 import type { AppRoute } from "../../state/routes";
 import { OlympusMark } from "../OlympusMark";
 import { ProjectSidebarSection } from "../ProjectSidebarSection";
-import { UiBadge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { StatusDot } from "../ui/status-dot";
@@ -36,6 +35,7 @@ export interface ZeusSidebarProps {
   effectivePendingCount: number;
   hasDockPendingEscalations: boolean;
   projects: ZeusProjectView[];
+  unreadRunIds?: ReadonlySet<string>;
   threads: ZeusThreadSummary[];
   chaptersOpen: boolean;
   canHandoff: boolean;
@@ -51,6 +51,7 @@ export interface ZeusSidebarProps {
   onInsertProjectMention: (slug: string) => void;
   onOpenProjectRail: (slug: string) => void;
   onProjectUpdated: (project: ZeusProjectView) => void;
+  onMarkRunVisited?: (runId: string, updatedAt?: string) => void;
   onProjectInteractionActiveChange: (active: boolean) => void;
   onToggleChaptersOpen: () => void;
   onHandoffChapter: () => void;
@@ -73,6 +74,7 @@ export function ZeusSidebar({
   effectivePendingCount,
   hasDockPendingEscalations,
   projects,
+  unreadRunIds,
   threads,
   chaptersOpen,
   canHandoff,
@@ -88,6 +90,7 @@ export function ZeusSidebar({
   onInsertProjectMention,
   onOpenProjectRail,
   onProjectUpdated,
+  onMarkRunVisited,
   onProjectInteractionActiveChange,
   onToggleChaptersOpen,
   onHandoffChapter,
@@ -182,6 +185,7 @@ export function ZeusSidebar({
                   <StatusDot
                     tone={pendingCount > 0 ? "warn" : runningCount > 0 ? "live" : "ok"}
                     pulse={runningCount > 0}
+                    className="size-1.5"
                   />
                 </span>
               </button>
@@ -194,7 +198,7 @@ export function ZeusSidebar({
                 className={cn(
                   "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
                   effectivePendingCount > 0
-                    ? "bg-warning-surface font-medium text-warning-foreground hover:opacity-90"
+                    ? "font-medium text-sidebar-foreground hover:bg-sidebar-row-hover"
                     : "text-sidebar-foreground hover:bg-sidebar-row-hover",
                 )}
                 onClick={() => {
@@ -206,14 +210,15 @@ export function ZeusSidebar({
                   }
                 }}
               >
-                <span className="inline-flex items-center gap-2">
+                <span className="inline-flex min-w-0 items-center gap-2">
                   <Inbox className="size-3.5 shrink-0 text-primary/85" />
-                  <span>{t("待我拍板")}</span>
+                  <span className="truncate">{t("待我拍板")}</span>
                 </span>
                 {effectivePendingCount > 0 && (
-                  <UiBadge size="sm" variant="warning">
-                    {effectivePendingCount}
-                  </UiBadge>
+                  <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-2xs font-medium tabular-nums text-warning-foreground">
+                    <StatusDot tone="warn" className="size-1.5" />
+                    <span>{effectivePendingCount}</span>
+                  </span>
                 )}
               </button>
 
@@ -249,14 +254,15 @@ export function ZeusSidebar({
                   onNavigate({ kind: "runs" });
                 }}
               >
-                <span className="inline-flex items-center gap-2">
+                <span className="inline-flex min-w-0 items-center gap-2">
                   <Layers className="size-3.5 shrink-0 text-primary/85" />
-                  <span>{t("全部运行")}</span>
+                  <span className="truncate">{t("全部运行")}</span>
                 </span>
                 {runningCount > 0 && (
-                  <UiBadge size="sm" variant="info">
-                    {runningCount}
-                  </UiBadge>
+                  <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-2xs font-medium tabular-nums text-info-foreground">
+                    <StatusDot tone="live" pulse className="size-1.5" />
+                    <span>{runningCount}</span>
+                  </span>
                 )}
               </button>
             </nav>
@@ -264,6 +270,7 @@ export function ZeusSidebar({
             {/* Projects */}
             <ProjectSidebarSection
               projects={projects}
+              unreadRunIds={unreadRunIds}
               onMentionProject={(slug) => {
                 onDismissPeekOnSelect();
                 onInsertProjectMention(slug);
@@ -277,6 +284,11 @@ export function ZeusSidebar({
                 onDismissPeekOnSelect();
                 onNavigate({ kind: "runs", projectSlug: slug });
               }}
+              onOpenRun={(runId) => {
+                onDismissPeekOnSelect();
+                onNavigate({ kind: "run", runId, view: "topology" });
+              }}
+              onMarkRunVisited={onMarkRunVisited}
               onProjectUpdated={onProjectUpdated}
               onInteractionActiveChange={onProjectInteractionActiveChange}
             />

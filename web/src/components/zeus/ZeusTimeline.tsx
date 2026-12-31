@@ -60,6 +60,12 @@ import {
   nyxProvenanceForMessage,
 } from "./helpers";
 import type { LightboxAttachment, TimelineItem } from "./types";
+import { parseMessageCitations } from "../../lib/citation";
+import { MessageCitationChip } from "./AssistantCitationChip";
+import {
+  AssistantSelectionToolbar,
+  type TextSelectionPayload,
+} from "./AssistantSelectionToolbar";
 import { ZeusDelegationCard } from "./ZeusDelegationCard";
 import { MessageCopyButton } from "./ZeusMessageCopyButton";
 
@@ -104,6 +110,9 @@ export interface ZeusTimelineProps {
   onDiscussEscalationInChat: (escalation: EscalationView) => void;
   onRetryFailedTurn: () => void;
   onScrollToTimelineEnd: (behavior?: ScrollBehavior) => void;
+  onQuoteToComposer: (payload: TextSelectionPayload) => void;
+  onAskInSideChat: (payload: TextSelectionPayload) => void;
+  onFocusMessage: (messageId: string) => void;
 }
 
 export function ZeusTimeline({
@@ -142,6 +151,9 @@ export function ZeusTimeline({
   onDiscussEscalationInChat,
   onRetryFailedTurn,
   onScrollToTimelineEnd,
+  onQuoteToComposer,
+  onAskInSideChat,
+  onFocusMessage,
 }: ZeusTimelineProps) {
   const t = useT();
 
@@ -166,6 +178,11 @@ export function ZeusTimeline({
   return (
     /* ── Continuous Zeus Conversation Timeline ── */
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <AssistantSelectionToolbar
+        containerRef={timelineScrollRef}
+        onQuoteToComposer={onQuoteToComposer}
+        onAskInSideChat={onAskInSideChat}
+      />
       <div
         ref={timelineScrollRef}
         id="zeus-timeline"
@@ -306,6 +323,7 @@ export function ZeusTimeline({
 
                     if (isUser) {
                       const isHighlighted = highlightedMessageId === msg.message_id;
+                      const parsedUserMsg = parseMessageCitations(msg.content);
                       return (
                         <article
                           key={msg.message_id}
@@ -381,9 +399,25 @@ export function ZeusTimeline({
                                 ))}
                               </div>
                             )}
-                            {msg.content.trim() && (
+                            {parsedUserMsg.citations.length > 0 && (
+                              <div
+                                className={cn(
+                                  "flex flex-col gap-1.5",
+                                  parsedUserMsg.body.trim() && "mb-2",
+                                )}
+                              >
+                                {parsedUserMsg.citations.map((cite, idx) => (
+                                  <MessageCitationChip
+                                    key={`${msg.message_id}-cite-${idx}`}
+                                    citation={cite}
+                                    onFocusMessage={onFocusMessage}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                            {parsedUserMsg.body.trim() && (
                               <div className="whitespace-pre-wrap break-words">
-                                {msg.content}
+                                {parsedUserMsg.body}
                               </div>
                             )}
                           </div>

@@ -23,6 +23,11 @@ import {
   type ZeusThreadSummary,
 } from "../api/zeusClient";
 import { useI18n } from "../i18n";
+import {
+  createMessageCitation,
+  formatCitedMessage,
+  type MessageCitation,
+} from "../lib/citation";
 import { cn } from "../lib/cn";
 import {
   clearComposerDraft,
@@ -49,7 +54,9 @@ import { SettingsView } from "./SettingsView";
 import { ZeusLiveStagePanel } from "./ZeusLiveStagePanel";
 import { Button } from "./ui/button";
 import { chapterDisplayTitle } from "./zeus/helpers";
+import type { TextSelectionPayload } from "./zeus/AssistantSelectionToolbar";
 import type { NyxOpenRequest, ZeusShellProps } from "./zeus/types";
+import { useSideChat } from "./zeus/useSideChat";
 import { useZeusChaptersStream } from "./zeus/useZeusChaptersStream";
 import { useZeusCommandPalette } from "./zeus/useZeusCommandPalette";
 import { useZeusComposerAttachments } from "./zeus/useZeusComposerAttachments";
@@ -231,6 +238,79 @@ export function ZeusShell({
     setMoreMenuOpen,
     setShortcutsOpen,
   });
+
+  const [citations, setCitations] = useState<MessageCitation[]>([]);
+  const citationsRef = useRef<MessageCitation[]>(citations);
+  citationsRef.current = citations;
+
+  const sideChat = useSideChat({
+    projectSlug: projectRail.projectRailSlug ?? projectRail.recallProjectSlug,
+    runId: null,
+  });
+
+  // Global Alt+/ shortcut toggles Side Chat in the unified right drawer.
+  useEffect(() => {
+    if (activeMode !== "zeus") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        !event.isComposing &&
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        (event.key === "/" || event.code === "Slash")
+      ) {
+        event.preventDefault();
+        projectRail.handleToggleSideChat();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeMode, projectRail.handleToggleSideChat]);
+
+  const handleQuoteToComposer = useCallback((payload: TextSelectionPayload) => {
+    const nextCite = createMessageCitation(payload.messageId, payload.text, payload.role);
+    if (!nextCite.excerpt) return;
+    setCitations((prev) => {
+      if (
+        prev.some(
+          (item) =>
+            item.messageId === nextCite.messageId && item.excerpt === nextCite.excerpt,
+        )
+      ) {
+        return prev;
+      }
+      return [...prev, nextCite];
+    });
+    window.setTimeout(() => composerRef.current?.focus(), 0);
+  }, []);
+
+  const handleRemoveCitation = useCallback((id: string) => {
+    setCitations((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleAskInSideChat = useCallback(
+    (payload: TextSelectionPayload) => {
+      sideChat.seedQuote({ excerpt: payload.text, messageId: payload.messageId });
+      projectRail.handleOpenSideChat();
+    },
+    [projectRail.handleOpenSideChat, sideChat.seedQuote],
+  );
+
+  const handlePromoteSideChat = useCallback((promotedText: string) => {
+    const clean = promotedText.trim();
+    if (!clean) return;
+    setDraft((prev) => {
+      const existing = prev.trim();
+      return existing ? `${existing}\n\n${clean}` : clean;
+    });
+    window.setTimeout(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }, 0);
+  }, []);
 
   const trustFlow = useZeusTrustFlow({
     enabled: activeMode === "zeus",
@@ -443,7 +523,8 @@ export function ZeusShell({
     !attachments.hasFailedAttachments &&
     (Boolean(draft.trim()) ||
       attachments.readyComposerAttachments.length > 0 ||
-      pastedTexts.length > 0);
+      pastedTexts.length > 0 ||
+      citations.length > 0);
 
   async function submitMessage(rawText: string, intent?: "send" | "steer" | "queue") {
     const trimmedRaw = rawText.trim();
@@ -474,6 +555,7 @@ export function ZeusShell({
       if (stillOnOrigin) {
         setDraft("");
         setPastedTexts([]);
+        setCitations([]);
         setPreviewPastedText(null);
         setSlashDismissedQuery(null);
       }
@@ -516,7 +598,12 @@ export function ZeusShell({
       trimmedRaw === "/status"
         ? t("请汇总当前所有活跃项目、运行中委派任务和待处理升级的状态。")
         : rawText;
-    const text = composeMessageWithPastedTexts(expandedRaw, currentPastedTexts);
+    const composedBody = composeMessageWithPastedTexts(expandedRaw, currentPastedTexts);
+    const currentCitations = citationsRef.current;
+    const text =
+      currentCitations.length > 0
+        ? formatCitedMessage(currentCitations, composedBody)
+        : composedBody;
     if (!text && attachmentRefs.length === 0) return;
 
     historyCursorRef.current = null;
@@ -684,6 +771,7 @@ export function ZeusShell({
   const handleClearComposer = useCallback(() => {
     setDraft("");
     setPastedTexts([]);
+    setCitations([]);
     attachments.clearComposerAttachments();
     clearComposerDraft(draftStorageKey);
     historyCursorRef.current = null;
@@ -811,6 +899,7 @@ export function ZeusShell({
           recallProjectSlug={projectRail.recallProjectSlug}
           recallProjectTitle={projectRail.recallProjectTitle}
           isProjectRailOpen={projectRail.isProjectRailOpen}
+          isSideChatOpen={projectRail.isSideChatOpen}
           projectRailEmptyOpen={projectRail.projectRailEmptyOpen}
           onFocusEscalationDock={() => escalationDock.focusEscalationDock()}
           onToggleLiveStageExpanded={() => escalationDock.setLiveStageExpanded((prev) => !prev)}
@@ -829,6 +918,7 @@ export function ZeusShell({
             setShortcutsOpen(true);
           }}
           onNavigate={onNavigate}
+          onToggleSideChat={projectRail.handleToggleSideChat}
           onToggleProjectRailFromTopbar={projectRail.handleToggleProjectRailFromTopbar}
           onProjectRailEmptyOpenChange={projectRail.setProjectRailEmptyOpen}
           onToggleSidebarPin={sidebar.handleToggleSidebarPin}
@@ -915,6 +1005,9 @@ export function ZeusShell({
                   onDiscussEscalationInChat={escalationDock.handleDiscussEscalationInChat}
                   onRetryFailedTurn={handleRetryFailedTurn}
                   onScrollToTimelineEnd={scrollNav.scrollToTimelineEnd}
+                  onQuoteToComposer={handleQuoteToComposer}
+                  onAskInSideChat={handleAskInSideChat}
+                  onFocusMessage={(msgId) => scrollNav.handleFocusRailMessage(msgId)}
                 />
               )}
 
@@ -997,6 +1090,7 @@ export function ZeusShell({
                     isDraggingImages={attachments.isDraggingImages}
                     composerAttachments={attachments.composerAttachments}
                     pastedTexts={pastedTexts}
+                    citations={citations}
                     unicodeNotice={attachments.unicodeNotice}
                     attachmentNotice={attachments.attachmentNotice}
                     slashQuery={slashQuery}
@@ -1031,6 +1125,8 @@ export function ZeusShell({
                       setPreviewPastedText(item);
                     }}
                     onRemovePastedText={attachments.removePastedText}
+                    onRemoveCitation={handleRemoveCitation}
+                    onFocusCitedMessage={(msgId) => scrollNav.handleFocusRailMessage(msgId)}
                     onClearUnicodeNotice={() => attachments.setUnicodeNotice(null)}
                     onClearAttachmentNotice={() => attachments.setAttachmentNotice(null)}
                     onNavigateTimelineMessages={scrollNav.navigateTimelineMessages}
@@ -1089,11 +1185,19 @@ export function ZeusShell({
               )}
             </main>
 
-            {projectRail.projectRailSlug && (
+            {(projectRail.isDrawerOpen || projectRail.projectRailSlug !== null) && (
               <ProjectContextRail
                 projectSlug={projectRail.projectRailSlug}
-                expanded={projectRail.projectRailExpanded}
+                projects={projects}
+                activeTab={projectRail.rightPanelTab}
+                onTabChange={projectRail.handleSelectRightPanelTab}
+                expanded={projectRail.isDrawerOpen}
+                expandedWidth={projectRail.rightPanelExpandedWidth}
                 onToggleExpanded={projectRail.handleToggleProjectRailExpanded}
+                onToggleExpandedWidth={projectRail.handleToggleRightPanelWidth}
+                activeRunId={null}
+                sideChat={sideChat}
+                onPromoteSideChat={handlePromoteSideChat}
                 routingSource={projectRail.projectRailMeta?.source}
                 routingReason={projectRail.projectRailMeta?.reason}
                 autoPulled={projectRail.projectRailMeta?.autoPulled}

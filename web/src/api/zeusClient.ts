@@ -42,6 +42,11 @@ export type CreateZeusThreadRequest = Schemas["CreateZeusThreadRequest"];
 export type UpdateZeusThreadRequest = Schemas["UpdateZeusThreadRequest"];
 export type ZeusHandoffRequest = Schemas["ZeusHandoffRequest"];
 export type SendZeusMessageRequest = Schemas["SendZeusMessageRequest"];
+export type ZeusSideChatMessage = Schemas["ZeusSideChatMessage"];
+export type ZeusSideChatRequest = Schemas["ZeusSideChatRequest"];
+export type ZeusSideChatResponse = Schemas["ZeusSideChatResponse"];
+export type ProjectGitDiffFileView = Schemas["ProjectGitDiffFileView"];
+export type ProjectGitDiffResponse = Schemas["ProjectGitDiffResponse"];
 
 export type SymmetricOptionView = Schemas["SymmetricOptionView"];
 export type FourAgentAcceptanceItemPreview = Schemas["FourAgentAcceptanceItemPreview"];
@@ -549,4 +554,33 @@ export async function fetchVerificationArtifactText(artifactUrl: string): Promis
     throw new ApiError(message, res.status);
   }
   return res.text();
+}
+
+// ── Zeus Ephemeral Side Chat & Project Git Diff ─────────────────────────
+
+export async function runZeusSideChat(
+  body: ZeusSideChatRequest,
+  signal?: AbortSignal,
+): Promise<ZeusSideChatResponse> {
+  const res = await fetch("/api/zeus/side-chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...body,
+      locale: body.locale ?? activeLocale(),
+    }),
+    signal,
+  });
+  return parseResponse<ZeusSideChatResponse>(res, tr("Side Chat 追问失败"));
+}
+
+export async function getProjectGitDiff(
+  slug: string,
+  signal?: AbortSignal,
+): Promise<ProjectGitDiffResponse> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(slug)}/git/diff`, {
+    cache: "no-store",
+    signal,
+  });
+  return parseResponse<ProjectGitDiffResponse>(res, tr("加载项目 Git 变更失败"));
 }

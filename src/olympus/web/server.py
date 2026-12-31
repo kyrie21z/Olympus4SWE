@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -1830,6 +1831,63 @@ class _AriadneFastAPI(FastAPI):
         return schema
 
 
+_SHUTDOWN_SIGNAL_LOCK = threading.Lock()
+_SHUTDOWN_CALLBACKS: set[Callable[[], None]] = set()
+_ORIGINAL_SIGNAL_HANDLERS: dict[int, Any] = {}
+
+
+def _dispatch_registered_shutdown_signal(signum: int, frame: Any) -> None:
+    with _SHUTDOWN_SIGNAL_LOCK:
+        callbacks = list(_SHUTDOWN_CALLBACKS)
+        orig = _ORIGINAL_SIGNAL_HANDLERS.get(signum)
+    for cb in callbacks:
+        with contextlib.suppress(Exception):
+            cb()
+    if callable(orig):
+        orig(signum, frame)
+
+
+def _register_shutdown_callback(callback: Callable[[], None]) -> bool:
+    """Register a main-thread shutdown callback, installing shared signal wrappers once."""
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    with _SHUTDOWN_SIGNAL_LOCK:
+        was_empty = not _SHUTDOWN_CALLBACKS
+        _SHUTDOWN_CALLBACKS.add(callback)
+        if was_empty:
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None:
+                    continue
+                try:
+                    prev = signal.getsignal(sig)
+                except (ValueError, OSError):
+                    continue
+                if not callable(prev) or prev is _dispatch_registered_shutdown_signal:
+                    continue
+                try:
+                    signal.signal(sig, _dispatch_registered_shutdown_signal)
+                    _ORIGINAL_SIGNAL_HANDLERS[int(sig)] = prev
+                except (ValueError, OSError):
+                    continue
+    return True
+
+
+def _unregister_shutdown_callback(callback: Callable[[], None]) -> None:
+    """Unregister a shutdown callback and restore original handlers when the last exits."""
+    with _SHUTDOWN_SIGNAL_LOCK:
+        _SHUTDOWN_CALLBACKS.discard(callback)
+        if _SHUTDOWN_CALLBACKS:
+            return
+        originals = list(_ORIGINAL_SIGNAL_HANDLERS.items())
+        _ORIGINAL_SIGNAL_HANDLERS.clear()
+    if threading.current_thread() is threading.main_thread():
+        for signum, prev in originals:
+            with contextlib.suppress(ValueError, OSError):
+                if signal.getsignal(signum) is _dispatch_registered_shutdown_signal:
+                    signal.signal(signum, prev)
+
+
 def create_fastapi_app(
     app: AriadneApp,
     *,
@@ -1837,9 +1895,29 @@ def create_fastapi_app(
 ) -> FastAPI:
     """Create the ASGI application serving the Ariadne console over one service layer."""
     service = app
+    shutdown_event_ref: list[asyncio.Event | None] = [None]
+    shutdown_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
+
+    def _trigger_shutdown() -> None:
+        ev = shutdown_event_ref[0]
+        if ev is None:
+            return
+        loop = shutdown_loop_ref[0]
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(ev.set)
+                return
+        ev.set()
 
     @contextlib.asynccontextmanager
     async def _lifespan(_api: FastAPI) -> AsyncIterator[None]:
+        active_event = asyncio.Event()
+        shutdown_event_ref[0] = active_event
+        _api.state.shutdown_event = active_event
+        loop = asyncio.get_running_loop()
+        shutdown_loop_ref[0] = loop
+        registered_signal = _register_shutdown_callback(_trigger_shutdown)
+
         if reconcile_on_startup:
             summary = service.supervisor.reconcile_startup_state()
             failed_dbs = summary.get("failed_dbs") or []
@@ -1853,6 +1931,13 @@ def create_fastapi_app(
         try:
             yield
         finally:
+            active_event.set()
+            if shutdown_event_ref[0] is active_event:
+                shutdown_event_ref[0] = None
+            if shutdown_loop_ref[0] is loop:
+                shutdown_loop_ref[0] = None
+            if registered_signal:
+                _unregister_shutdown_callback(_trigger_shutdown)
             service.zeus_bridge.stop_idle_sweeper()
             service.shutdown_project_supervisors()
 
@@ -1863,6 +1948,8 @@ def create_fastapi_app(
         redirect_slashes=False,
         lifespan=_lifespan,
     )
+    api.state.shutdown_event = None
+    api.state.trigger_shutdown = _trigger_shutdown
 
     @api.exception_handler(RequestValidationError)
     async def _handle_request_validation(
@@ -2287,6 +2374,7 @@ def create_fastapi_app(
                 initial=initial,
                 after_seq=after_seq,
                 once=once == 1,
+                shutdown_event=api.state.shutdown_event,
             ),
             headers={
                 "Content-Type": "text/event-stream; charset=utf-8",
@@ -2316,6 +2404,7 @@ def create_fastapi_app(
                 request,
                 workspace_id=workspace_id,
                 once=once == 1,
+                shutdown_event=api.state.shutdown_event,
             ),
             headers={
                 "Content-Type": "text/event-stream; charset=utf-8",
@@ -2659,6 +2748,7 @@ def create_fastapi_app(
                 service,
                 request,
                 once=once == 1,
+                shutdown_event=api.state.shutdown_event,
             ),
             headers={
                 "Content-Type": "text/event-stream; charset=utf-8",
@@ -2840,6 +2930,27 @@ def create_fastapi_app(
     return api
 
 
+DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_S = 5
+
+
+async def _wait_poll_or_shutdown(
+    shutdown_event: asyncio.Event | None,
+    *,
+    interval: float = 0.5,
+) -> bool:
+    """Wait up to ``interval`` seconds, waking immediately when ``shutdown_event`` fires."""
+    if shutdown_event is None:
+        await asyncio.sleep(interval)
+        return False
+    if shutdown_event.is_set():
+        return True
+    try:
+        await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+    except TimeoutError:
+        return shutdown_event.is_set()
+    return True
+
+
 async def _sse_stream(
     service: AriadneApp,
     request: Request,
@@ -2848,10 +2959,11 @@ async def _sse_stream(
     initial: dict[str, Any],
     after_seq: int,
     once: bool,
+    shutdown_event: asyncio.Event | None = None,
 ) -> AsyncIterator[str]:
     """Async SSE frames matching the legacy wire contract exactly."""
     yield _sse_frame("state", initial)
-    if once:
+    if once or (shutdown_event is not None and shutdown_event.is_set()):
         return
 
     last_rev = int(initial["state_revision"])
@@ -2860,11 +2972,14 @@ async def _sse_stream(
     last_previews: dict[str, Any] = {}
     ticks = 0
     while True:
-        await asyncio.sleep(0.5)
+        if await _wait_poll_or_shutdown(shutdown_event, interval=0.5):
+            return
         if await request.is_disconnected():
             return
         ticks += 1
         nxt = await asyncio.to_thread(service.get_events_payload, run_id, after_seq=cur_seq)
+        if shutdown_event is not None and shutdown_event.is_set():
+            return
         if int(nxt["state_revision"]) != last_rev or nxt["events"]:
             last_rev = int(nxt["state_revision"])
             if nxt["events"]:
@@ -2888,6 +3003,7 @@ async def _board_sse_stream(
     *,
     workspace_id: str | None,
     once: bool,
+    shutdown_event: asyncio.Event | None = None,
 ) -> AsyncIterator[str]:
     """Board snapshot stream: 0.5s SQLite polls, aggregate-change emissions, 5s heartbeats."""
     last_token = await asyncio.to_thread(
@@ -2897,19 +3013,22 @@ async def _board_sse_stream(
         service.validated_board_payload, workspace_id=workspace_id
     )
     yield _sse_frame("board", initial)
-    if once:
+    if once or (shutdown_event is not None and shutdown_event.is_set()):
         return
 
     last_signature = json.dumps(initial, ensure_ascii=False, sort_keys=True)
     ticks = 0
     while True:
-        await asyncio.sleep(0.5)
+        if await _wait_poll_or_shutdown(shutdown_event, interval=0.5):
+            return
         if await request.is_disconnected():
             return
         ticks += 1
         token = await asyncio.to_thread(
             service.board_change_token, workspace_id=workspace_id
         )
+        if shutdown_event is not None and shutdown_event.is_set():
+            return
         if token == last_token:
             if ticks % 10 == 0:
                 yield ": heartbeat\n\n"
@@ -2918,6 +3037,8 @@ async def _board_sse_stream(
         nxt = await asyncio.to_thread(
             service.validated_board_payload, workspace_id=workspace_id
         )
+        if shutdown_event is not None and shutdown_event.is_set():
+            return
         signature = json.dumps(nxt, ensure_ascii=False, sort_keys=True)
         if signature != last_signature:
             last_signature = signature
@@ -2931,6 +3052,7 @@ async def _zeus_sse_stream(
     request: Request,
     *,
     once: bool,
+    shutdown_event: asyncio.Event | None = None,
 ) -> AsyncIterator[str]:
     """Zeus snapshot stream: 0.5s token checks, change-only emissions, 5s heartbeats."""
     last_token = await asyncio.to_thread(service.zeus_bridge.change_token)
@@ -2938,17 +3060,20 @@ async def _zeus_sse_stream(
         mode="json"
     )
     yield _sse_frame("zeus", initial)
-    if once:
+    if once or (shutdown_event is not None and shutdown_event.is_set()):
         return
 
     last_signature = json.dumps(initial, ensure_ascii=False, sort_keys=True)
     ticks = 0
     while True:
-        await asyncio.sleep(0.5)
+        if await _wait_poll_or_shutdown(shutdown_event, interval=0.5):
+            return
         if await request.is_disconnected():
             return
         ticks += 1
         token = await asyncio.to_thread(service.zeus_bridge.change_token)
+        if shutdown_event is not None and shutdown_event.is_set():
+            return
         if token == last_token:
             if ticks % 10 == 0:
                 yield ": heartbeat\n\n"
@@ -2957,6 +3082,8 @@ async def _zeus_sse_stream(
         nxt = (await asyncio.to_thread(service.zeus_bridge.build_stream_snapshot)).model_dump(
             mode="json"
         )
+        if shutdown_event is not None and shutdown_event.is_set():
+            return
         signature = json.dumps(nxt, ensure_ascii=False, sort_keys=True)
         if signature != last_signature:
             last_signature = signature
@@ -2973,6 +3100,7 @@ def serve_ariadne(
     port: int = 8765,
     seed_demo: bool = False,
     olympus_home: Path | str | None = None,
+    timeout_graceful_shutdown: int = DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_S,
 ) -> None:
     """Run the Ariadne console uvicorn server in the foreground."""
     from olympus.harness.cli_env import fix_path
@@ -2990,6 +3118,7 @@ def serve_ariadne(
         create_fastapi_app(app, reconcile_on_startup=True),
         host=host,
         port=port,
+        timeout_graceful_shutdown=timeout_graceful_shutdown,
     )
 
 

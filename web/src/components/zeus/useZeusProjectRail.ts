@@ -25,6 +25,16 @@ import {
   type ProjectRailMeta,
   type ProjectRailState,
 } from "../../lib/projectRailState";
+import {
+  INITIAL_RIGHT_PANEL_STATE,
+  closeRightPanel,
+  openRightPanelForTab,
+  setRightPanelTab,
+  toggleRightPanelSideChat,
+  toggleRightPanelWidth,
+  type RightPanelState,
+  type RightPanelTab,
+} from "../../lib/rightPanelState";
 
 export interface UseZeusProjectRailArgs {
   activeMode: "zeus" | "context" | "settings";
@@ -49,9 +59,13 @@ export function useZeusProjectRail({
     INITIAL_PROJECT_RAIL_STATE,
   );
   const projectRailStateRef = useRef<ProjectRailState>(INITIAL_PROJECT_RAIL_STATE);
+  const [rightPanelState, setRightPanelState] = useState<RightPanelState>(
+    INITIAL_RIGHT_PANEL_STATE,
+  );
+  const rightPanelStateRef = useRef<RightPanelState>(INITIAL_RIGHT_PANEL_STATE);
+
   const [projectRailEmptyOpen, setProjectRailEmptyOpen] = useState(false);
   const projectRailSlug = projectRailState.activeSlug;
-  const projectRailExpanded = projectRailState.expanded;
   const projectRailMeta = projectRailState.meta;
   const [projectRailRefresh, setProjectRailRefresh] = useState(0);
   const [autoPullDrawer, setAutoPullDrawer] = useState<boolean | null>(null);
@@ -61,6 +75,11 @@ export function useZeusProjectRail({
   const commitProjectRailState = useCallback((next: ProjectRailState) => {
     projectRailStateRef.current = next;
     setProjectRailState(next);
+  }, []);
+
+  const commitRightPanelState = useCallback((next: RightPanelState) => {
+    rightPanelStateRef.current = next;
+    setRightPanelState(next);
   }, []);
 
   useEffect(() => {
@@ -81,11 +100,15 @@ export function useZeusProjectRail({
 
   const openProjectRail = useCallback(
     (slug: string, meta?: ProjectRailMeta) => {
-      commitProjectRailState(openProjectRailState(projectRailStateRef.current, slug, meta));
+      const next = openProjectRailState(projectRailStateRef.current, slug, meta);
+      commitProjectRailState(next);
+      if (next.expanded) {
+        commitRightPanelState(openRightPanelForTab(rightPanelStateRef.current, "project_qa"));
+      }
       setProjectRailEmptyOpen(false);
       setProjectRailRefresh((n) => n + 1);
     },
-    [commitProjectRailState],
+    [commitProjectRailState, commitRightPanelState],
   );
 
   const markProjectAutoPullSeen = useCallback(
@@ -108,19 +131,23 @@ export function useZeusProjectRail({
     const current = projectRailStateRef.current;
     markProjectAutoPullSeen(current.activeSlug);
     commitProjectRailState(collapseProjectRailState(current));
-  }, [commitProjectRailState, markProjectAutoPullSeen]);
+    commitRightPanelState(closeRightPanel(rightPanelStateRef.current));
+  }, [commitProjectRailState, commitRightPanelState, markProjectAutoPullSeen]);
 
   const handleDismissProjectRail = useCallback(() => {
     const current = projectRailStateRef.current;
     markProjectAutoPullSeen(current.activeSlug);
     commitProjectRailState(dismissProjectRailState(current));
-  }, [commitProjectRailState, markProjectAutoPullSeen]);
+    commitRightPanelState(closeRightPanel(rightPanelStateRef.current));
+  }, [commitProjectRailState, commitRightPanelState, markProjectAutoPullSeen]);
 
   const handleToggleProjectRailExpanded = useCallback(() => {
     const current = projectRailStateRef.current;
-    if (current.expanded) {
+    const panel = rightPanelStateRef.current;
+    if (panel.open) {
       markProjectAutoPullSeen(current.activeSlug);
       commitProjectRailState(collapseProjectRailState(current));
+      commitRightPanelState(closeRightPanel(panel));
       return;
     }
     if (!current.activeSlug) return;
@@ -129,8 +156,44 @@ export function useZeusProjectRail({
       lastSlug: current.activeSlug,
       expanded: true,
     });
+    commitRightPanelState(openRightPanelForTab(panel, "project_qa"));
     setProjectRailRefresh((n) => n + 1);
-  }, [commitProjectRailState, markProjectAutoPullSeen]);
+  }, [commitProjectRailState, commitRightPanelState, markProjectAutoPullSeen]);
+
+  const handleSelectRightPanelTab = useCallback(
+    (tab: RightPanelTab) => {
+      commitRightPanelState(setRightPanelTab(rightPanelStateRef.current, tab));
+      if (tab === "project_qa" || tab === "diff") {
+        setProjectRailRefresh((n) => n + 1);
+      }
+    },
+    [commitRightPanelState],
+  );
+
+  const handleToggleSideChat = useCallback(() => {
+    setMoreMenuOpen(false);
+    setShortcutsOpen(false);
+    setProjectRailEmptyOpen(false);
+    const nextPanel = toggleRightPanelSideChat(rightPanelStateRef.current);
+    commitRightPanelState(nextPanel);
+    if (!nextPanel.open) {
+      const current = projectRailStateRef.current;
+      if (current.expanded) {
+        commitProjectRailState(collapseProjectRailState(current));
+      }
+    }
+  }, [commitProjectRailState, commitRightPanelState, setMoreMenuOpen, setShortcutsOpen]);
+
+  const handleOpenSideChat = useCallback(() => {
+    setMoreMenuOpen(false);
+    setShortcutsOpen(false);
+    setProjectRailEmptyOpen(false);
+    commitRightPanelState(openRightPanelForTab(rightPanelStateRef.current, "side_chat"));
+  }, [commitRightPanelState, setMoreMenuOpen, setShortcutsOpen]);
+
+  const handleToggleRightPanelWidth = useCallback(() => {
+    commitRightPanelState(toggleRightPanelWidth(rightPanelStateRef.current));
+  }, [commitRightPanelState]);
 
   const recallProjectSlug = useMemo(
     () =>
@@ -155,8 +218,12 @@ export function useZeusProjectRail({
     return projects.find((p) => p.slug === recallProjectSlug)?.name ?? recallProjectSlug;
   }, [projects, recallProjectSlug]);
 
+  const isDrawerOpen = activeMode === "zeus" && rightPanelState.open;
   const isProjectRailOpen =
-    activeMode === "zeus" && projectRailSlug !== null && projectRailExpanded;
+    isDrawerOpen &&
+    projectRailSlug !== null &&
+    rightPanelState.activeTab === "project_qa";
+  const isSideChatOpen = isDrawerOpen && rightPanelState.activeTab === "side_chat";
 
   useEffect(() => {
     if (recallProjectSlug !== null || activeMode !== "zeus") {
@@ -167,7 +234,31 @@ export function useZeusProjectRail({
   const handleToggleProjectRailFromTopbar = useCallback(() => {
     setMoreMenuOpen(false);
     setShortcutsOpen(false);
-    const result = toggleProjectRailFromTopbar(projectRailStateRef.current, {
+
+    const panel = rightPanelStateRef.current;
+    const current = projectRailStateRef.current;
+
+    // If drawer is open on another tab (Side Chat / Diff), switch directly to Project Q&A if a project exists
+    if (panel.open && panel.activeTab !== "project_qa") {
+      const targetSlug = resolveRecallProjectSlug({
+        currentRailSlug: current.activeSlug,
+        lastRailSlug: current.lastSlug,
+        activeTurnProjectSlug: activeTurn?.resolved_project_slug,
+        messages: allChronologicalMessages,
+        projects,
+      });
+      if (!targetSlug) {
+        setProjectRailEmptyOpen((prev) => !prev);
+        return;
+      }
+      setProjectRailEmptyOpen(false);
+      commitProjectRailState(openProjectRailState(current, targetSlug, { autoPulled: false }));
+      commitRightPanelState(openRightPanelForTab(panel, "project_qa"));
+      setProjectRailRefresh((n) => n + 1);
+      return;
+    }
+
+    const result = toggleProjectRailFromTopbar(current, {
       activeTurnProjectSlug: activeTurn?.resolved_project_slug,
       messages: allChronologicalMessages,
       projects,
@@ -180,14 +271,17 @@ export function useZeusProjectRail({
     if (result.outcome === "collapsed") {
       markProjectAutoPullSeen(result.targetSlug);
       commitProjectRailState(result.state);
+      commitRightPanelState(closeRightPanel(panel));
       return;
     }
     commitProjectRailState(result.state);
+    commitRightPanelState(openRightPanelForTab(panel, "project_qa"));
     setProjectRailRefresh((n) => n + 1);
   }, [
     activeTurn?.resolved_project_slug,
     allChronologicalMessages,
     commitProjectRailState,
+    commitRightPanelState,
     markProjectAutoPullSeen,
     projects,
     setMoreMenuOpen,
@@ -320,7 +414,9 @@ export function useZeusProjectRail({
 
   return {
     projectRailSlug,
-    projectRailExpanded,
+    projectRailExpanded: isDrawerOpen,
+    rightPanelTab: rightPanelState.activeTab,
+    rightPanelExpandedWidth: rightPanelState.expandedWidth,
     projectRailMeta,
     projectRailEmptyOpen,
     setProjectRailEmptyOpen,
@@ -329,11 +425,17 @@ export function useZeusProjectRail({
     setAutoPullDrawer,
     recallProjectSlug,
     recallProjectTitle,
+    isDrawerOpen,
     isProjectRailOpen,
+    isSideChatOpen,
     openProjectRail,
     handleCollapseProjectRail,
     handleDismissProjectRail,
     handleToggleProjectRailExpanded,
     handleToggleProjectRailFromTopbar,
+    handleSelectRightPanelTab,
+    handleToggleSideChat,
+    handleOpenSideChat,
+    handleToggleRightPanelWidth,
   };
 }

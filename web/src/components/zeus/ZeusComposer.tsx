@@ -14,6 +14,7 @@ import type { ClipboardEvent, DragEvent, MutableRefObject, RefObject } from "rea
 
 import type { ZeusProjectView, ZeusTurnStatus } from "../../api/zeusClient";
 import { useT } from "../../i18n";
+import type { MessageCitation } from "../../lib/citation";
 import { cn } from "../../lib/cn";
 import {
   formatPastedByteSize,
@@ -24,6 +25,7 @@ import type { SendShortcutMode } from "../../state/preferences";
 import { ModelSwitcherPopover } from "../ModelSwitcherPopover";
 import { Button } from "../ui/button";
 import { Kbd } from "../ui/kbd";
+import { ComposerCitationChip } from "./AssistantCitationChip";
 import {
   isCaretOnFirstLine,
   isCaretOnLastLine,
@@ -44,6 +46,7 @@ export interface ZeusComposerProps {
   isDraggingImages: boolean;
   composerAttachments: ComposerAttachmentItem[];
   pastedTexts: PastedTextItem[];
+  citations: readonly MessageCitation[];
   unicodeNotice: string | null;
   attachmentNotice: string | null;
   slashQuery: string | null;
@@ -75,6 +78,8 @@ export interface ZeusComposerProps {
   onRemoveComposerAttachment: (localId: string) => void;
   onPreviewPastedText: (item: PastedTextItem) => void;
   onRemovePastedText: (pasteId: string) => void;
+  onRemoveCitation: (id: string) => void;
+  onFocusCitedMessage?: (messageId: string) => void;
   onClearUnicodeNotice: () => void;
   onClearAttachmentNotice: () => void;
   onNavigateTimelineMessages: (direction: "prev" | "next") => boolean;
@@ -96,6 +101,7 @@ export function ZeusComposer({
   isDraggingImages,
   composerAttachments,
   pastedTexts,
+  citations,
   unicodeNotice,
   attachmentNotice,
   slashQuery,
@@ -127,6 +133,8 @@ export function ZeusComposer({
   onRemoveComposerAttachment,
   onPreviewPastedText,
   onRemovePastedText,
+  onRemoveCitation,
+  onFocusCitedMessage,
   onClearUnicodeNotice,
   onClearAttachmentNotice,
   onNavigateTimelineMessages,
@@ -250,12 +258,25 @@ export function ZeusComposer({
 
         {(composerAttachments.length > 0 ||
           pastedTexts.length > 0 ||
+          citations.length > 0 ||
           attachmentNotice ||
           unicodeNotice) && (
           <div
             id="zeus-composer-attachments"
             className="flex flex-col gap-2 border-b border-border/50 px-3 pt-2.5 pb-2"
           >
+            {citations.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                {citations.map((citation) => (
+                  <ComposerCitationChip
+                    key={citation.id}
+                    citation={citation}
+                    onRemove={onRemoveCitation}
+                    onFocusMessage={onFocusCitedMessage}
+                  />
+                ))}
+              </div>
+            )}
             {composerAttachments.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
                 {composerAttachments.map((item) => {

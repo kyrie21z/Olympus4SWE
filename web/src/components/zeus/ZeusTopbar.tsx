@@ -3,6 +3,7 @@ import {
   Download,
   Keyboard,
   Languages,
+  MessageSquareText,
   Moon,
   MoreHorizontal,
   PanelRight,
@@ -48,6 +49,7 @@ export interface ZeusTopbarProps {
   recallProjectSlug: string | null;
   recallProjectTitle: string | null;
   isProjectRailOpen: boolean;
+  isSideChatOpen: boolean;
   projectRailEmptyOpen: boolean;
   onFocusEscalationDock: () => void;
   onToggleLiveStageExpanded: () => void;
@@ -58,6 +60,7 @@ export interface ZeusTopbarProps {
   onSetTheme: (theme: Theme) => void;
   onOpenShortcuts: () => void;
   onNavigate: (route: AppRoute, options?: { replace?: boolean }) => void;
+  onToggleSideChat: () => void;
   onToggleProjectRailFromTopbar: () => void;
   onProjectRailEmptyOpenChange: (open: boolean) => void;
   onToggleSidebarPin: () => void;
@@ -86,6 +89,7 @@ export function ZeusTopbar({
   recallProjectSlug,
   recallProjectTitle,
   isProjectRailOpen,
+  isSideChatOpen,
   projectRailEmptyOpen,
   onFocusEscalationDock,
   onToggleLiveStageExpanded,
@@ -96,6 +100,7 @@ export function ZeusTopbar({
   onSetTheme,
   onOpenShortcuts,
   onNavigate,
+  onToggleSideChat,
   onToggleProjectRailFromTopbar,
   onProjectRailEmptyOpenChange,
   onToggleSidebarPin,
@@ -392,6 +397,25 @@ export function ZeusTopbar({
             </div>
           </PopoverPopup>
         </Popover>
+
+        {activeMode === "zeus" && (
+          <button
+            type="button"
+            data-testid="zeus-sidechat-topbar-toggle"
+            aria-expanded={isSideChatOpen}
+            aria-pressed={isSideChatOpen}
+            aria-controls={isSideChatOpen ? "zeus-project-context-rail" : undefined}
+            aria-label={t("Side Chat (Alt+/)")}
+            title={t("Side Chat (Alt+/)")}
+            onClick={onToggleSideChat}
+            className={cn(
+              "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+              isSideChatOpen && "bg-accent text-foreground",
+            )}
+          >
+            <MessageSquareText className="size-4" aria-hidden="true" />
+          </button>
+        )}
 
         {activeMode === "zeus" &&
           (recallProjectSlug !== null ? (

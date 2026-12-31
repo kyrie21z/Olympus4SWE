@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from olympus.core.contracts import (
     DelegationKind,
@@ -38,6 +38,16 @@ NyxDocKind = Literal["profile", "handoff", "project", "lesson"]
 NyxSearchSource = Literal["memory", "transcripts"]
 NyxSearchMode = Literal["fts5", "grep", "vector"]
 NyxProfileWriteMode = Literal["replace", "append"]
+ZeusSideChatRole = Literal["user", "assistant"]
+GitDiffFileStatus = Literal[
+    "modified",
+    "added",
+    "deleted",
+    "renamed",
+    "untracked",
+    "copied",
+    "unmerged",
+]
 
 
 # ---- Escalations ------------------------------------------------------------
@@ -597,6 +607,69 @@ class NyxOverridesResponse(StrictModel):
     overrides: list[NyxOverrideEntryView]
 
 
+# ---- Read-only Side Chat & Project Git Diff ---------------------------------
+
+
+class ZeusSideChatMessage(StrictModel):
+    role: ZeusSideChatRole
+    content: str = Field(..., min_length=1, max_length=16000)
+
+
+class ZeusSideChatRequest(StrictModel):
+    messages: list[ZeusSideChatMessage] = Field(..., min_length=1, max_length=24)
+    project_slug: str | None = Field(default=None, max_length=120)
+    run_id: str | None = Field(default=None, max_length=120)
+    quoted_excerpt: str | None = Field(default=None, max_length=4000)
+    quoted_message_id: str | None = Field(default=None, max_length=120)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    locale: UiLocale | None = None
+
+    @model_validator(mode="after")
+    def _validate_last_message_is_user(self) -> ZeusSideChatRequest:
+        if not self.messages or self.messages[-1].role != "user":
+            raise ValueError("The last side chat message must have role 'user'.")
+        if not self.messages[-1].content.strip():
+            raise ValueError("The last side chat message must be non-empty.")
+        return self
+
+
+class ZeusSideChatResponse(StrictModel):
+    ok: Literal[True] = True
+    reply: str
+    idempotency_key: str | None = None
+    model: str | None = None
+    project_slug: str | None = None
+    run_id: str | None = None
+
+
+class ProjectGitDiffFileView(StrictModel):
+    path: str
+    old_path: str | None = None
+    status: GitDiffFileStatus
+    staged: bool = False
+    unstaged: bool = False
+    additions: int = 0
+    deletions: int = 0
+    is_binary: bool = False
+    truncated: bool = False
+    diff: str = ""
+
+
+class ProjectGitDiffResponse(StrictModel):
+    ok: Literal[True] = True
+    project_slug: str
+    project_name: str
+    root_path: str
+    is_git_repo: bool
+    branch: str | None = None
+    clean: bool
+    total_files: int
+    total_additions: int
+    total_deletions: int
+    truncated: bool = False
+    files: list[ProjectGitDiffFileView] = Field(default_factory=list)
+
+
 __all__ = [
     "CancelZeusTurnRequest",
     "CreateZeusThreadRequest",
@@ -607,7 +680,10 @@ __all__ = [
     "EscalationView",
     "FourAgentProgressSnapshot",
     "FourAgentSpecPreview",
+    "GitDiffFileStatus",
     "PostApproveAction",
+    "ProjectGitDiffFileView",
+    "ProjectGitDiffResponse",
     "NyxContextStatusResponse",
     "NyxDocKind",
     "NyxDocListResponse",
@@ -652,6 +728,10 @@ __all__ = [
     "ZeusQueuedMessageView",
     "ZeusRuntimeConfig",
     "ZeusRuntimeConfigResponse",
+    "ZeusSideChatMessage",
+    "ZeusSideChatRequest",
+    "ZeusSideChatResponse",
+    "ZeusSideChatRole",
     "ZeusSteerAction",
     "ZeusSteerMode",
     "ZeusSteerResponse",

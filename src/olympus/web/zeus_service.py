@@ -45,6 +45,7 @@ from olympus.core.global_contracts import (
     EscalationStatus,
     FourAgentProgressSnapshot,
     build_default_blocked_options,
+    fence_untrusted_data,
 )
 from olympus.core.global_store import (
     EscalationConflictError,
@@ -54,6 +55,7 @@ from olympus.core.global_store import (
     ProjectNotFoundError,
     open_sqlite_readonly,
 )
+from olympus.core.locale import build_assistant_locale_hint
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.harness.driver import ActiveTurnHandle, DriverImage, format_prompt_with_images
 from olympus.memory.contracts import (
@@ -80,6 +82,7 @@ from olympus.session.zeus import (
     discover_hermes_orchestrator_run_ids_readonly,
 )
 from olympus.session.zeus_contracts import AsyncDelegationCompletionEvent
+from olympus.web.project_git_diff import collect_project_git_diff
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_completion_report import (
     build_completion_summary_prompts,
@@ -109,6 +112,7 @@ from olympus.web.zeus_schemas import (
     NyxSearchResponse,
     NyxVerifySummary,
     OverrideEscalationRequest,
+    ProjectGitDiffResponse,
     RenameProjectRequest,
     ResolveEscalationRequest,
     SendZeusMessageRequest,
@@ -140,6 +144,8 @@ from olympus.web.zeus_schemas import (
     ZeusQueuedMessageView,
     ZeusRuntimeConfig,
     ZeusRuntimeConfigResponse,
+    ZeusSideChatRequest,
+    ZeusSideChatResponse,
     ZeusSteerMode,
     ZeusSteerResponse,
     ZeusStreamSnapshot,
@@ -160,6 +166,8 @@ _FOUR_AGENT_PROBE_DELEGATION_STATUSES: frozenset[str] = frozenset(
     {"dispatched", "running", "awaiting_human", "paused", "pending", "queued"}
 )
 _CANCELLED_STOP_REASONS: frozenset[str] = frozenset({"cancelled", "pi_aborted"})
+_SIDE_CHAT_CACHE_MAX_ENTRIES = 64
+_SIDE_CHAT_CACHE_TTL_SECONDS = 600.0
 
 
 logger = logging.getLogger(__name__)
@@ -452,6 +460,8 @@ class ZeusWebBridge:
         self._lock = threading.Lock()
         self._thread_cond = threading.Condition(self._lock)
         self._runtime_config_lock = threading.Lock()
+        self._side_chat_cache_lock = threading.Lock()
+        self._side_chat_cache: dict[str, tuple[float, ZeusSideChatResponse]] = {}
         self._delegation_sync_locks: weakref.WeakValueDictionary[str, _WeakLock] = (
             weakref.WeakValueDictionary()
         )
@@ -2715,6 +2725,185 @@ class ZeusWebBridge:
             summary_excerpt=summary_excerpt,
             active_delegations=active_dels,
             total_count=msg_counts.get(project.project_id, len(messages)),
+        )
+
+    def _lookup_side_chat_cache(
+        self,
+        idempotency_key: str,
+    ) -> ZeusSideChatResponse | None:
+        now = time.monotonic()
+        with self._side_chat_cache_lock:
+            expired = [
+                k
+                for k, (ts, _) in self._side_chat_cache.items()
+                if now - ts > _SIDE_CHAT_CACHE_TTL_SECONDS
+            ]
+            for k in expired:
+                self._side_chat_cache.pop(k, None)
+            entry = self._side_chat_cache.get(idempotency_key)
+            return entry[1] if entry is not None else None
+
+    def _store_side_chat_cache(
+        self,
+        idempotency_key: str,
+        response: ZeusSideChatResponse,
+    ) -> None:
+        now = time.monotonic()
+        with self._side_chat_cache_lock:
+            expired = [
+                k
+                for k, (ts, _) in self._side_chat_cache.items()
+                if now - ts > _SIDE_CHAT_CACHE_TTL_SECONDS
+            ]
+            for k in expired:
+                self._side_chat_cache.pop(k, None)
+            self._side_chat_cache.pop(idempotency_key, None)
+            self._side_chat_cache[idempotency_key] = (now, response)
+            while len(self._side_chat_cache) > _SIDE_CHAT_CACHE_MAX_ENTRIES:
+                self._side_chat_cache.pop(next(iter(self._side_chat_cache)), None)
+
+    @staticmethod
+    def _build_side_chat_system_instructions(
+        *,
+        project: ProjectRecord | None,
+        requested_project_slug: str | None,
+        run_id: str | None,
+        run_summary: str | None,
+        quoted_excerpt: str | None,
+        quoted_message_id: str | None,
+        locale: str | None,
+    ) -> str:
+        sections: list[str] = [
+            (
+                "You are Zeus Side Chat, a strictly read-only, ephemeral thinking partner "
+                "for the Olympus Web Workbench.\n"
+                "Rules:\n"
+                "- Answer concisely and directly using the provided read-only context and "
+                "conversation.\n"
+                "- Tools, file writes, repository edits, delegations, and memory writes are "
+                "disabled in Side Chat; never claim to have edited files or dispatched tasks."
+            )
+        ]
+        locale_hint = build_assistant_locale_hint(locale) if locale else None
+        if locale_hint:
+            sections.append(locale_hint)
+
+        context_lines: list[str] = []
+        if project is not None:
+            context_lines.append(
+                f"Active project: {project.name} (slug={project.slug}, root={project.root_path})"
+            )
+        elif requested_project_slug:
+            context_lines.append(f"Referenced project slug: {requested_project_slug}")
+        if run_id:
+            if run_summary:
+                context_lines.append(f"Active run ({run_id}): {run_summary}")
+            else:
+                context_lines.append(f"Referenced run_id: {run_id}")
+        if context_lines:
+            sections.append("## Read-Only Workspace Context\n" + "\n".join(context_lines))
+
+        if quoted_excerpt and quoted_excerpt.strip():
+            header = "## Quoted Excerpt"
+            if quoted_message_id and quoted_message_id.strip():
+                header += f" (message_id={quoted_message_id.strip()})"
+            sections.append(
+                f"{header}\n{fence_untrusted_data('quoted_excerpt', quoted_excerpt.strip())}"
+            )
+        return "\n\n".join(sections)
+
+    def _read_run_brief_readonly(self, run_id: str) -> str | None:
+        if not Path(self.run_store.db_path).is_file():
+            return None
+        try:
+            snapshot = self.run_store.get_run(run_id)
+        except (NotFoundError, sqlite3.Error, OSError):
+            return None
+        parts: list[str] = []
+        title = str(snapshot.get("title") or "").strip()
+        if title:
+            parts.append(f"title={title}")
+        status = snapshot.get("status")
+        if status is not None:
+            status_val = status.value if hasattr(status, "value") else str(status)
+            parts.append(f"status={status_val}")
+        workflow_name = str(snapshot.get("workflow_name") or "").strip()
+        if workflow_name:
+            parts.append(f"workflow={workflow_name}")
+        spec = snapshot.get("spec")
+        if isinstance(spec, GoalSpec) and spec.goal.strip():
+            goal_text = spec.goal.strip()
+            if len(goal_text) > 400:
+                goal_text = goal_text[:397] + "..."
+            parts.append(f"goal={goal_text}")
+        return "; ".join(parts) if parts else None
+
+    def run_side_chat(self, payload: ZeusSideChatRequest) -> ZeusSideChatResponse:
+        """Execute a strictly read-only, ephemeral Zeus side-chat turn with zero persistence."""
+        if not payload.messages or payload.messages[-1].role != "user":
+            raise ValueError("The last side chat message must have role 'user'.")
+        if not payload.messages[-1].content.strip():
+            raise ValueError("The last side chat message must be non-empty.")
+
+        idem_key = (payload.idempotency_key or "").strip() or None
+        if idem_key is not None:
+            cached = self._lookup_side_chat_cache(idem_key)
+            if cached is not None:
+                return cached
+
+        requested_slug = (payload.project_slug or "").strip() or None
+        project: ProjectRecord | None = None
+        if requested_slug is not None:
+            with contextlib.suppress(GlobalStoreError, OSError):
+                project = self._readonly_store().find_project(requested_slug)
+
+        resolved_run_id = (payload.run_id or "").strip() or None
+        run_summary = (
+            self._read_run_brief_readonly(resolved_run_id)
+            if resolved_run_id is not None
+            else None
+        )
+
+        system_instructions = self._build_side_chat_system_instructions(
+            project=project,
+            requested_project_slug=requested_slug,
+            run_id=resolved_run_id,
+            run_summary=run_summary,
+            quoted_excerpt=payload.quoted_excerpt,
+            quoted_message_id=payload.quoted_message_id,
+            locale=payload.locale,
+        )
+
+        zeus = self._build_zeus_service(control_plane=True)
+        reply_text, model_name = zeus.run_readonly_side_chat(
+            messages=[(msg.role, msg.content) for msg in payload.messages],
+            system_instructions=system_instructions,
+            project=project,
+            timeout_seconds=self._completion_report_timeout_seconds,
+        )
+
+        response = ZeusSideChatResponse(
+            ok=True,
+            reply=reply_text,
+            idempotency_key=idem_key,
+            model=model_name,
+            project_slug=project.slug if project is not None else requested_slug,
+            run_id=resolved_run_id,
+        )
+        if idem_key is not None:
+            self._store_side_chat_cache(idem_key, response)
+        return response
+
+    def get_project_git_diff(self, slug: str) -> ProjectGitDiffResponse:
+        """Return a strictly read-only, bounded Git diff snapshot for a registered project."""
+        store = self._readonly_store()
+        project = store.find_project(slug)
+        if project is None:
+            raise NotFoundError(f"Project '{slug}' not found")
+        return collect_project_git_diff(
+            project_slug=project.slug,
+            project_name=project.name,
+            project_root_path=project.root_path,
         )
 
     def rename_project(

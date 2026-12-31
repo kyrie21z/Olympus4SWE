@@ -105,7 +105,7 @@ function InlineEvidenceMarkdown({ text }: { text: string }) {
         }
         if (tok.kind === "strong") {
           return (
-            <strong key={idx} className="font-semibold text-foreground">
+            <strong key={idx} className="font-medium text-foreground">
               {renderInlineCodeNodes(tok.value, `s-${idx}`)}
             </strong>
           );
@@ -706,7 +706,7 @@ export function VerificationEvidenceModal({
                             src={shot.url}
                             alt={shot.filename}
                             loading="lazy"
-                            className="h-full w-full object-cover"
+                            className="media-inner-outline h-full w-full object-cover"
                           />
                           <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded bg-card/90 px-1.5 py-0.5 text-3xs font-medium text-foreground">
                             <ZoomIn className="size-3" aria-hidden="true" />
@@ -950,7 +950,7 @@ export function VerificationEvidenceModal({
               <img
                 src={activeLightboxShot.url}
                 alt={activeLightboxShot.filename}
-                className="max-h-[72dvh] max-w-full rounded-md object-contain"
+                className="media-inner-outline max-h-[72dvh] max-w-full rounded-md object-contain"
               />
             </div>
           </div>

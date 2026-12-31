@@ -15,7 +15,7 @@ export function SheetBackdrop({ className, ...props }: SheetPrimitive.Backdrop.P
   return (
     <SheetPrimitive.Backdrop
       className={cn(
-        "fixed inset-0 z-[var(--z-sheet)] bg-[var(--backdrop-scrim)] backdrop-blur-[2px] transition-opacity duration-200 ease-[var(--ease-drawer)] data-ending-style:opacity-0 data-starting-style:opacity-0",
+        "fixed inset-0 z-[var(--z-sheet)] bg-[var(--backdrop-scrim)] backdrop-blur-[2px] transition-opacity duration-200 ease-[var(--ease-drawer)] motion-reduce:transition-none data-ending-style:opacity-0 data-starting-style:opacity-0",
         className,
       )}
       data-slot="sheet-backdrop"
@@ -44,7 +44,7 @@ export function SheetPopup({
       >
         <SheetPrimitive.Popup
           className={cn(
-            "relative flex h-full w-full flex-col bg-card text-card-foreground shadow-sheet outline-none transition-transform duration-200 ease-[var(--ease-drawer)]",
+            "relative flex h-full w-full flex-col bg-card text-card-foreground shadow-sheet outline-none transition-transform duration-200 ease-[var(--ease-drawer)] motion-reduce:transition-none",
             side === "right"
               ? "max-w-[540px] border-l border-border data-ending-style:translate-x-8 data-starting-style:translate-x-8"
               : "max-w-[300px] border-r border-border data-ending-style:-translate-x-8 data-starting-style:-translate-x-8",
@@ -63,7 +63,7 @@ export function SheetPopup({
 export function SheetTitle({ className, ...props }: SheetPrimitive.Title.Props) {
   return (
     <SheetPrimitive.Title
-      className={cn("font-semibold text-sm tracking-tight text-foreground", className)}
+      className={cn("font-medium text-sm tracking-tight text-balance text-foreground", className)}
       data-slot="sheet-title"
       {...props}
     />

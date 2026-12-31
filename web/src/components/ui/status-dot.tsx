@@ -18,7 +18,7 @@ const statusDotVariants = cva("inline-block size-2 shrink-0 rounded-full", {
       muted: "bg-muted-foreground/50",
     },
     pulse: {
-      true: "animate-status-pulse",
+      true: "animate-status-pulse motion-reduce:animate-none",
       false: "",
     },
   },

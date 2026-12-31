@@ -107,7 +107,7 @@ function ImageLightbox({
               type="button"
               onClick={onClose}
               aria-label={t("关闭图片预览")}
-              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground active:scale-[0.97]"
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-[color,background-color,scale] duration-150 hover:bg-secondary hover:text-foreground motion-safe:active:scale-[0.97]"
             >
               <X className="size-4" />
             </button>
@@ -118,7 +118,7 @@ function ImageLightbox({
             src={image.src}
             alt={image.alt}
             title={image.title}
-            className="max-h-[78vh] max-w-full rounded-md object-contain"
+            className="media-inner-outline max-h-[78vh] max-w-full rounded-md object-contain"
           />
         </div>
       </div>
@@ -186,7 +186,7 @@ function CopyableInlinePath({
     <span className="group/path inline-flex max-w-full items-center gap-0.5 align-baseline">
       <code
         className={cn(
-          "rounded-sm border border-border/70 bg-secondary/80 px-1 py-0.5 font-mono text-[0.86em] break-words text-foreground",
+          "rounded-sm border border-border/70 bg-secondary/80 px-1 py-0.5 font-mono text-[0.86em] break-words [overflow-wrap:anywhere] text-foreground",
           className,
         )}
       >
@@ -195,14 +195,15 @@ function CopyableInlinePath({
       <button
         type="button"
         data-copy-path={rawPath}
+        data-keep-visible={copied ? "true" : undefined}
         onClick={() => void handleCopy()}
         title={copied ? t("已复制路径") : t("复制路径")}
-        aria-label={copied ? t("已复制路径") : `${t("复制路径")}: ${rawPath}`}
+        aria-label={`${t("复制路径")}: ${rawPath}`}
         className={cn(
-          "inline-flex size-4.5 shrink-0 cursor-pointer items-center justify-center rounded-sm transition-opacity duration-150 active:scale-[0.95]",
+          "hover-reveal-opacity inline-flex size-4.5 shrink-0 cursor-pointer items-center justify-center rounded-sm transition-[opacity,scale] duration-150 motion-safe:active:scale-[0.95]",
           copied
             ? "text-success-foreground opacity-100"
-            : "text-muted-foreground opacity-0 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/path:opacity-100",
+            : "text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:opacity-100",
         )}
       >
         {copied ? (
@@ -233,24 +234,36 @@ function CodeBlock({
   const t = useT();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const attemptRef = useRef(0);
 
   useEffect(() => {
     return () => {
+      attemptRef.current += 1;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
     };
   }, []);
 
   const handleCopy = useCallback(async () => {
-    const ok = await copyTextToClipboard(rawCode);
-    if (!ok) return;
-    setCopied(true);
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
+    const attemptId = ++attemptRef.current;
+    let ok = false;
+    try {
+      ok = await copyTextToClipboard(rawCode);
+    } catch {
+      ok = false;
+    }
+    if (!ok || attemptId !== attemptRef.current) return;
+    setCopied(true);
     timerRef.current = window.setTimeout(() => {
-      setCopied(false);
+      if (attemptId === attemptRef.current) {
+        setCopied(false);
+      }
       timerRef.current = null;
     }, 1800);
   }, [rawCode]);
@@ -271,26 +284,38 @@ function CodeBlock({
         <button
           type="button"
           data-copy-code=""
+          data-copied={copied ? "true" : undefined}
           onClick={() => void handleCopy()}
-          aria-label={copied ? t("已复制") : t("复制代码")}
+          aria-label={t("复制代码")}
+          title={copied ? t("已复制") : t("复制代码")}
           className={cn(
-            "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-2xs font-medium transition-colors active:scale-[0.97]",
+            "inline-grid shrink-0 cursor-pointer place-items-center rounded-md px-1.5 py-0.5 text-2xs font-medium transition-[color,background-color,scale] duration-150 motion-safe:active:scale-[0.97]",
             copied
               ? "text-success-foreground"
               : "text-muted-foreground hover:bg-accent hover:text-foreground",
           )}
         >
-          {copied ? (
-            <>
-              <Check className="size-3" aria-hidden="true" />
-              <span>{t("已复制")}</span>
-            </>
-          ) : (
-            <>
-              <Copy className="size-3" aria-hidden="true" />
-              <span>{t("复制")}</span>
-            </>
-          )}
+          <span
+            aria-hidden={copied ? "true" : undefined}
+            className={cn(
+              "inline-flex items-center justify-center gap-1 [grid-area:1/1]",
+              copied && "invisible",
+            )}
+          >
+            <Copy className="size-3 shrink-0" aria-hidden="true" />
+            <span>{t("复制")}</span>
+          </span>
+          <span
+            aria-hidden={copied ? undefined : "true"}
+            aria-live="polite"
+            className={cn(
+              "inline-flex items-center justify-center gap-1 [grid-area:1/1]",
+              !copied && "invisible",
+            )}
+          >
+            <Check className="size-3 shrink-0" aria-hidden="true" />
+            <span>{t("已复制")}</span>
+          </span>
         </button>
       </div>
       <pre
@@ -323,7 +348,7 @@ function buildMarkdownComponents(
       return (
         <h1
           className={cn(
-            "border-b border-border/60 font-display font-semibold tracking-tight text-foreground",
+            "border-b border-border/60 font-display font-medium tracking-tight text-balance text-foreground",
             compact ? "mt-3 mb-1.5 pb-1 text-sm" : "mt-5 mb-2.5 pb-1.5 text-lg leading-snug",
           )}
         >
@@ -335,7 +360,7 @@ function buildMarkdownComponents(
       return (
         <h2
           className={cn(
-            "border-b border-border/50 font-display font-semibold tracking-tight text-foreground",
+            "border-b border-border/50 font-display font-medium tracking-tight text-balance text-foreground",
             compact ? "mt-2.5 mb-1.5 pb-0.5 text-xs" : "mt-4 mb-2 pb-1 text-base leading-snug",
           )}
         >
@@ -347,7 +372,7 @@ function buildMarkdownComponents(
       return (
         <h3
           className={cn(
-            "font-display font-semibold tracking-tight text-foreground",
+            "font-display font-medium tracking-tight text-balance text-foreground",
             compact ? "mt-2 mb-1 text-xs" : "mt-3.5 mb-1.5 text-[0.9375rem] leading-snug",
           )}
         >
@@ -359,7 +384,7 @@ function buildMarkdownComponents(
       return (
         <h4
           className={cn(
-            "font-semibold text-foreground",
+            "font-medium text-foreground",
             compact ? "mt-2 mb-1 text-2xs" : "mt-3 mb-1 text-sm leading-snug",
           )}
         >
@@ -369,14 +394,14 @@ function buildMarkdownComponents(
     },
     h5({ children }) {
       return (
-        <h5 className="mt-2.5 mb-1 text-xs font-semibold tracking-wide text-foreground/90">
+        <h5 className="mt-2.5 mb-1 text-xs font-medium tracking-wide text-foreground/90">
           {children}
         </h5>
       );
     },
     h6({ children }) {
       return (
-        <h6 className="mt-2.5 mb-1 text-xs font-semibold tracking-wide text-muted-foreground">
+        <h6 className="mt-2.5 mb-1 text-xs font-medium tracking-wide text-muted-foreground">
           {children}
         </h6>
       );
@@ -518,7 +543,7 @@ function buildMarkdownComponents(
             type="button"
             onClick={() => onPreviewImage({ src: safeSrc, alt: altText, title })}
             aria-label={`${openPreviewLabel}: ${label}`}
-            className="zeus-md-image-trigger group block w-full max-w-full cursor-zoom-in overflow-hidden rounded-lg border border-border/70 bg-secondary/35 p-0 text-left transition-colors hover:border-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring active:scale-[0.99]"
+            className="zeus-md-image-trigger group block w-full max-w-full cursor-zoom-in overflow-hidden rounded-lg border border-border/70 bg-secondary/35 p-0 text-left transition-[border-color,scale] duration-150 hover:border-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring motion-safe:active:scale-[0.99]"
           >
             <img
               src={safeSrc}
@@ -526,7 +551,7 @@ function buildMarkdownComponents(
               title={title}
               loading="lazy"
               className={cn(
-                "zeus-md-image block w-full max-w-full object-contain",
+                "zeus-md-image media-inner-outline block w-full max-w-full object-contain",
                 compact ? "max-h-56" : "max-h-80",
               )}
             />
@@ -540,7 +565,7 @@ function buildMarkdownComponents(
       );
     },
     strong({ children }) {
-      return <strong className="font-semibold text-foreground">{children}</strong>;
+      return <strong className="font-medium text-foreground">{children}</strong>;
     },
     em({ children }) {
       return <em className="italic text-foreground/95">{children}</em>;
@@ -621,7 +646,7 @@ function buildMarkdownComponents(
       return (
         <th
           style={pickTextAlign(style)}
-          className="whitespace-nowrap px-3 py-2 font-semibold text-foreground"
+          className="whitespace-nowrap px-3 py-2 font-medium text-foreground"
         >
           {children}
         </th>

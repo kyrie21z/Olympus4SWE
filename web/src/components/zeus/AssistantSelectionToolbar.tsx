@@ -198,6 +198,7 @@ export function AssistantSelectionToolbar({
   return createPortal(
     <div
       data-testid="zeus-selection-toolbar"
+      data-placement={selectionState.placement}
       role="toolbar"
       aria-label={t("选中文本引用操作")}
       style={{
@@ -210,37 +211,44 @@ export function AssistantSelectionToolbar({
             : "translate(-50%, 0)",
         zIndex: 60,
       }}
-      className="flex items-center gap-0.5 rounded-lg border border-border bg-card p-1 shadow-md"
     >
-      <button
-        type="button"
-        data-testid="zeus-selection-quote-btn"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={() => {
-          onQuoteToComposer(payload);
-          clearWindowSelection();
-          setSelectionState(null);
-        }}
-        className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-2xs font-medium text-foreground transition-colors hover:bg-accent active:scale-[0.97]"
+      <div
+        className={
+          selectionState.placement === "above"
+            ? "floating-popover-enter flex origin-bottom items-center gap-0.5 rounded-xl border border-border bg-card p-1 shadow-popover"
+            : "floating-popover-enter flex origin-top items-center gap-0.5 rounded-xl border border-border bg-card p-1 shadow-popover"
+        }
       >
-        <Quote className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <span>{t("引用到输入框")}</span>
-      </button>
-      <span className="h-3.5 w-px bg-border/70" aria-hidden="true" />
-      <button
-        type="button"
-        data-testid="zeus-selection-sidechat-btn"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={() => {
-          onAskInSideChat(payload);
-          clearWindowSelection();
-          setSelectionState(null);
-        }}
-        className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-2xs font-medium text-foreground transition-colors hover:bg-accent active:scale-[0.97]"
-      >
-        <MessageSquareText className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <span>{t("在 Side Chat 追问")}</span>
-      </button>
+        <button
+          type="button"
+          data-testid="zeus-selection-quote-btn"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            onQuoteToComposer(payload);
+            clearWindowSelection();
+            setSelectionState(null);
+          }}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-2xs font-medium text-foreground transition-[color,background-color,scale] duration-150 hover:bg-accent motion-safe:active:scale-[0.97]"
+        >
+          <Quote className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span>{t("引用到输入框")}</span>
+        </button>
+        <span className="h-3.5 w-px bg-border/70" aria-hidden="true" />
+        <button
+          type="button"
+          data-testid="zeus-selection-sidechat-btn"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            onAskInSideChat(payload);
+            clearWindowSelection();
+            setSelectionState(null);
+          }}
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-2xs font-medium text-foreground transition-[color,background-color,scale] duration-150 hover:bg-accent motion-safe:active:scale-[0.97]"
+        >
+          <MessageSquareText className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span>{t("在 Side Chat 追问")}</span>
+        </button>
+      </div>
     </div>,
     document.body,
   );

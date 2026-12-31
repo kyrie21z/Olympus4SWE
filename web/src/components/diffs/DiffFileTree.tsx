@@ -7,7 +7,7 @@ import {
   Folder,
   FolderOpen,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { ProjectGitDiffFileView } from "../../api/zeusClient";
 import { useT } from "../../i18n";
@@ -74,23 +74,47 @@ export function DiffFileTree({
     getCollapsedDirs(expansionKey),
   );
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const copyAttemptRef = useRef(0);
 
   useEffect(() => {
     setCollapsedDirs(getCollapsedDirs(expansionKey));
   }, [expansionKey]);
+
+  useEffect(() => {
+    return () => {
+      copyAttemptRef.current += 1;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleToggleDir = (dirPath: string) => {
     setCollapsedDirs(toggleCollapsedDir(expansionKey, dirPath));
   };
 
   const handleCopyPath = async (path: string) => {
-    const ok = await copyTextToClipboard(path);
-    if (ok) {
-      setCopiedPath(path);
-      window.setTimeout(() => {
-        setCopiedPath((cur) => (cur === path ? null : cur));
-      }, 1500);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
     }
+    const attemptId = ++copyAttemptRef.current;
+    let ok = false;
+    try {
+      ok = await copyTextToClipboard(path);
+    } catch {
+      ok = false;
+    }
+    if (!ok || attemptId !== copyAttemptRef.current) return;
+    setCopiedPath(path);
+    copyTimerRef.current = window.setTimeout(() => {
+      if (attemptId === copyAttemptRef.current) {
+        setCopiedPath((cur) => (cur === path ? null : cur));
+      }
+      copyTimerRef.current = null;
+    }, 1500);
   };
 
   const renderNodes = (
@@ -192,12 +216,13 @@ export function DiffFileTree({
           <button
             type="button"
             data-diff-copy-path={node.path}
+            data-keep-visible={isCopied ? "true" : undefined}
             onClick={() => void handleCopyPath(node.path)}
             aria-label={t("复制路径 {path}", { path: node.path })}
             title={isCopied ? t("已复制路径") : t("复制路径")}
             className={cn(
-              "inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground",
-              isCopied ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+              "hover-reveal-opacity hit-area-diff-copy inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-[opacity,color,background-color,scale] duration-150 hover:bg-muted hover:text-foreground motion-safe:active:scale-[0.95]",
+              isCopied && "opacity-100",
             )}
           >
             {isCopied ? (

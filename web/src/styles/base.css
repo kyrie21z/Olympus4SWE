@@ -115,3 +115,122 @@ body::-webkit-scrollbar-thumb:hover,
     scrollbar-color: var(--scrollbar-thumb-idle) var(--scrollbar-track);
   }
 }
+
+/* Suppress cross-surface transition smear during instant Light <-> Dark theme switches. */
+html[data-theme-switching="true"],
+html[data-theme-switching="true"] *,
+html[data-theme-switching="true"] *::before,
+html[data-theme-switching="true"] *::after {
+  transition: none !important;
+}
+
+/* Subtle inset 1px neutral outline preventing bright/dark screenshots from blending into the canvas. */
+.media-inner-outline {
+  outline: 1px solid var(--image-outline);
+  outline-offset: -1px;
+}
+
+/* Origin-anchored entrance for portal/overlay menus mounted dynamically (e.g., selection toolbar, slash menu). */
+@keyframes floating-popover-in {
+  from {
+    opacity: 0;
+    scale: 0.96;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .floating-popover-enter {
+    animation: floating-popover-in var(--motion-fast) both;
+  }
+}
+
+/*
+ * Touch-safe hover isolation (make-interfaces-feel-better / interactions.md):
+ * Secondary row actions stay visible & reachable on touch / coarse-pointer devices.
+ * On fine-pointer hovering devices, hide them at rest and reveal on row :hover or :focus-within.
+ */
+.hover-reveal-flex {
+  display: flex;
+}
+
+.hover-reveal-inline-flex {
+  display: inline-flex;
+}
+
+.hover-hide-on-action {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .group:not(:hover):not(:focus-within) .hover-reveal-flex:not([data-keep-visible="true"]) {
+    display: none;
+  }
+
+  .group\/run:not(:hover):not(:focus-within) .hover-reveal-inline-flex:not([data-keep-visible="true"]) {
+    display: none;
+  }
+
+  .group:not(:hover):not(:focus-within) .hover-hide-on-action:not([data-force-hidden="true"]),
+  .group\/run:not(:hover):not(:focus-within) .hover-hide-on-action:not([data-force-hidden="true"]) {
+    display: inline-block;
+  }
+
+  .group:not(:hover):not(:focus-within) .hover-reveal-opacity:not([data-keep-visible="true"]),
+  .group\/msg:not(:hover):not(:focus-within) .hover-reveal-opacity:not([data-keep-visible="true"]),
+  .group\/path:not(:hover):not(:focus-within) .hover-reveal-opacity:not([data-keep-visible="true"]) {
+    opacity: 0;
+  }
+}
+
+.hover-reveal-opacity:focus-visible {
+  opacity: 1;
+}
+
+/*
+ * Non-overlapping ::after hit-area extensions for compact 16-20px icon buttons.
+ * Insets are sized strictly within adjacent gaps so sibling controls never overlap
+ * and narrow rails (263px sidebar / 380px drawer) keep zero horizontal overflow.
+ */
+.hit-area-compact,
+.hit-area-row-action,
+.hit-area-chip-close,
+.hit-area-diff-copy {
+  position: relative;
+}
+
+.hit-area-compact::after,
+.hit-area-row-action::after,
+.hit-area-chip-close::after,
+.hit-area-diff-copy::after {
+  content: "";
+  position: absolute;
+}
+
+/* Three adjacent 20px buttons separated by 2px gap: extend vertically without sibling overlap. */
+.hit-area-compact::after {
+  inset-block: -6px;
+  inset-inline: -1px;
+}
+
+/* Single trailing 20px row action trigger (e.g. run overflow menu). */
+.hit-area-row-action::after {
+  inset-block: -5px;
+  inset-inline: -3px;
+}
+
+/* 16px close icon inside citation or pasted-text chip. */
+.hit-area-chip-close::after {
+  inset-block: -6px;
+  inset-inline-start: -2px;
+  inset-inline-end: -5px;
+}
+
+/* 20px copy-path button in DiffFileTree. */
+.hit-area-diff-copy::after {
+  inset-block: -4px;
+  inset-inline: -3px;
+}

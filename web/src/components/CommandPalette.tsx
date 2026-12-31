@@ -306,7 +306,7 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
           ) : (
             sections.map((section) => (
               <div key={section.key} className="mb-1.5 last:mb-0">
-                <div className="px-2.5 pb-1 pt-1.5 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <div className="px-2.5 pb-1 pt-1.5 text-3xs font-medium uppercase tracking-wider text-muted-foreground">
                   {section.label}
                 </div>
                 <div className="flex flex-col gap-0.5">

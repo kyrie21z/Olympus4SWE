@@ -969,7 +969,7 @@ export function EscalationRulingCard({
         </header>
       )}
 
-      <h3 className="esc-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-semibold leading-relaxed tracking-tight text-foreground">
+      <h3 className="esc-question min-w-0 break-words [overflow-wrap:anywhere] text-sm font-medium leading-relaxed tracking-tight text-balance text-foreground">
         <InlineCodeText text={cardHeadline} />
       </h3>
 
@@ -1244,10 +1244,10 @@ export function EscalationRulingCard({
                 disabled={isOptionDisabled}
                 aria-disabled={isOptionDisabled ? "true" : undefined}
                 className={cn(
-                  "esc-option-card group flex min-w-0 flex-col justify-between rounded-lg border p-3 text-left transition-[border-color,background-color,box-shadow,transform] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "esc-option-card group flex min-w-0 flex-col justify-between rounded-lg border p-3 text-left transition-[border-color,background-color,box-shadow,scale] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   isOptionDisabled
                     ? "cursor-not-allowed border-border/70 bg-muted/35 opacity-55"
-                    : "cursor-pointer active:scale-[0.99]",
+                    : "cursor-pointer motion-safe:active:scale-[0.99]",
                   !isOptionDisabled &&
                     (isSelected
                       ? "border-primary bg-primary/[0.05] ring-1 ring-primary shadow-2xs"
@@ -1282,7 +1282,7 @@ export function EscalationRulingCard({
                       >
                         {isSelected && <span className="size-1.5 rounded-full bg-primary-foreground" />}
                       </span>
-                      <strong className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[13px] font-semibold leading-snug text-foreground">
+                      <strong className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-[13px] font-medium leading-snug text-foreground">
                         <InlineCodeText text={optionLabel} />
                       </strong>
                     </span>
@@ -1376,7 +1376,7 @@ export function EscalationRulingCard({
           <div className="flex flex-col gap-2.5 pt-2 text-xs">
             {display.rawError && (
               <div>
-                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <div className="mb-1 text-3xs font-medium uppercase tracking-wider text-muted-foreground">
                   {t("原始报错")}
                 </div>
                 <pre className="esc-raw-error m-0 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/70 bg-muted/50 p-2.5 font-mono text-2xs leading-relaxed text-foreground/90">
@@ -1386,7 +1386,7 @@ export function EscalationRulingCard({
             )}
             {evidence.length > 0 && (
               <div>
-                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <div className="mb-1 text-3xs font-medium uppercase tracking-wider text-muted-foreground">
                   {t("Hermes 证据")}
                 </div>
                 <ul className="m-0 flex flex-col gap-1 pl-4 text-foreground/90">
@@ -1400,7 +1400,7 @@ export function EscalationRulingCard({
             )}
             {limitations.length > 0 && (
               <div>
-                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <div className="mb-1 text-3xs font-medium uppercase tracking-wider text-muted-foreground">
                   {t("已知局限")}
                 </div>
                 <ul className="m-0 flex flex-col gap-1 pl-4 text-foreground/90">
@@ -1414,7 +1414,7 @@ export function EscalationRulingCard({
             )}
             {escalation.residual_risk && (
               <div>
-                <div className="mb-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+                <div className="mb-1 text-3xs font-medium uppercase tracking-wider text-muted-foreground">
                   {t("残余风险")}
                 </div>
                 <p className="min-w-0 break-words [overflow-wrap:anywhere] text-foreground/90">

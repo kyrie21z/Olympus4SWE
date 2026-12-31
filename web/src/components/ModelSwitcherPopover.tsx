@@ -375,7 +375,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
               id="zeus-engine-pill"
               variant="ghost"
               size="compact"
-              className="group max-w-[190px] gap-1.5 rounded-md px-2 text-xs font-medium text-foreground hover:bg-accent active:scale-[0.97] sm:max-w-[250px]"
+              className="group max-w-[190px] gap-1.5 rounded-md px-2 text-xs font-medium text-foreground hover:bg-accent motion-safe:active:scale-[0.97] sm:max-w-[250px]"
               aria-expanded={modelOpen}
               aria-haspopup="dialog"
               title={t("切换对话模型与查看外部驱动")}
@@ -460,7 +460,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                 aria-label={t("自动选择")}
                 aria-pressed={isAutoSelected}
                 className={cn(
-                  "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors active:scale-[0.95]",
+                  "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-[color,background-color,scale] duration-150 motion-safe:active:scale-[0.95]",
                   isAutoSelected
                     ? "bg-accent text-foreground"
                     : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
@@ -490,7 +490,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                     aria-label={providerTooltip(entry)}
                     aria-pressed={isSelected}
                     className={cn(
-                      "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors active:scale-[0.95]",
+                      "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-[color,background-color,scale] duration-150 motion-safe:active:scale-[0.95]",
                       isSelected
                         ? "bg-accent text-foreground"
                         : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
@@ -529,7 +529,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                         aria-label={providerTooltip(entry)}
                         aria-pressed={isSelected}
                         className={cn(
-                          "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors active:scale-[0.95]",
+                          "relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-[color,background-color,scale] duration-150 motion-safe:active:scale-[0.95]",
                           isSelected
                             ? "bg-accent text-foreground opacity-90"
                             : "text-muted-foreground opacity-40 hover:bg-accent hover:opacity-80",
@@ -767,7 +767,7 @@ export function ModelSwitcherPopover({ onOpenSettings }: ModelSwitcherPopoverPro
                 id="zeus-thinking-pill"
                 variant="ghost"
                 size="compact"
-                className="gap-1 rounded-md px-1.5 text-xs font-normal text-muted-foreground hover:bg-accent hover:text-foreground active:scale-[0.97]"
+                className="gap-1 rounded-md px-1.5 text-xs font-normal text-muted-foreground hover:bg-accent hover:text-foreground motion-safe:active:scale-[0.97]"
                 aria-expanded={thinkingOpen}
                 aria-haspopup="menu"
                 title={t("切换思考档位")}

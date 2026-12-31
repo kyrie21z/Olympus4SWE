@@ -37,7 +37,7 @@ export function PopoverPopup({
       >
         <PopoverPrimitive.Popup
           className={cn(
-            "relative origin-(--transform-origin) rounded-xl border border-border bg-popover text-popover-foreground shadow-popover outline-none transition-[transform,opacity] duration-150 ease-[var(--ease-drawer)] data-ending-style:scale-95 data-ending-style:opacity-0 data-starting-style:scale-95 data-starting-style:opacity-0",
+            "relative origin-(--transform-origin) rounded-xl border border-border bg-popover text-popover-foreground shadow-popover outline-none transition-[scale,opacity] duration-150 ease-[var(--ease-drawer)] motion-reduce:transition-none motion-safe:data-ending-style:scale-95 data-ending-style:opacity-0 motion-safe:data-starting-style:scale-95 data-starting-style:opacity-0",
             className,
           )}
           data-slot="popover-popup"
@@ -53,7 +53,7 @@ export function PopoverPopup({
 export function PopoverTitle({ className, ...props }: PopoverPrimitive.Title.Props) {
   return (
     <PopoverPrimitive.Title
-      className={cn("font-semibold text-sm text-foreground", className)}
+      className={cn("font-medium text-sm text-balance text-foreground", className)}
       data-slot="popover-title"
       {...props}
     />
@@ -66,7 +66,7 @@ export function PopoverDescription({
 }: React.ComponentProps<"p">) {
   return (
     <p
-      className={cn("text-xs text-muted-foreground", className)}
+      className={cn("text-xs text-pretty text-muted-foreground", className)}
       data-slot="popover-description"
       {...props}
     />

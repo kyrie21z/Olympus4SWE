@@ -133,7 +133,7 @@ export function ShortcutsDialog({
               data-shortcut-group={group.id}
               className="flex flex-col gap-1.5"
             >
-              <h3 className="px-1 text-3xs font-semibold uppercase tracking-wider text-muted-foreground">
+              <h3 className="px-1 text-3xs font-medium uppercase tracking-wider text-muted-foreground">
                 {t(group.titleKey)}
               </h3>
               <div className="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/70 bg-card/70">

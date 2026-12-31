@@ -630,6 +630,7 @@ export function InspectorDock({ workbench, state }: { workbench: Workbench; stat
       id="dock"
       className="scroller border-l border-border/60 bg-background text-foreground"
       aria-label={t("任务检查器")}
+      inert={!state.dockOpen}
     >
       <header className="dock-head border-b border-border/60 bg-transparent px-4 py-3">
         <div className="min-w-0">

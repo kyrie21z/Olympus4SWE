@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  classifyRunCompletionUnreadAction,
   createBackgroundNotificationTracker,
   hasNewerResult,
   isDelegationAtRest,
@@ -496,5 +497,48 @@ describe("createUnreadRunsStore persistence across L1 <-> L2 view transitions", 
     assert.equal(storeBackInZeus.getUnreadRunIds().has("run-B"), false);
     assert.equal(storeBackInZeus.getUnreadRunIds().has("run-C"), true);
     assert.equal(storeBackInZeus.getVisitedRuns()["run-B"], "2026-12-30T12:09:00Z");
+  });
+
+  it("clears unread state when completing while the user stays in foreground on /runs/<runId>/topology", () => {
+    const session = makeMemoryStorage();
+    const local = makeMemoryStorage();
+    const store = createUnreadRunsStore({
+      sessionStorage: session,
+      localStorage: local,
+      nowIso: () => "2026-12-30T12:15:00Z",
+    });
+
+    // Foreground on /runs/run-A/topology when run-A finishes -> mark_read (no stale dot on L1 return).
+    assert.equal(
+      classifyRunCompletionUnreadAction({
+        eventRunId: "run-A",
+        activeRunId: "run-A",
+        isBackground: false,
+      }),
+      "mark_read",
+    );
+    store.markRunReadAndVisited("run-A", "2026-12-30T12:14:00Z");
+    assert.equal(store.getUnreadRunIds().has("run-A"), false);
+    assert.equal(store.getVisitedRuns()["run-A"], "2026-12-30T12:14:00Z");
+
+    // Foreground on /runs/run-A/topology when a different run (run-B) finishes -> mark_unread.
+    assert.equal(
+      classifyRunCompletionUnreadAction({
+        eventRunId: "run-B",
+        activeRunId: "run-A",
+        isBackground: false,
+      }),
+      "mark_unread",
+    );
+
+    // Tab unfocused/hidden while on /runs/run-A/topology -> still mark_unread.
+    assert.equal(
+      classifyRunCompletionUnreadAction({
+        eventRunId: "run-A",
+        activeRunId: "run-A",
+        isBackground: true,
+      }),
+      "mark_unread",
+    );
   });
 });

@@ -355,7 +355,7 @@ export function ZeusTimeline({
                           </div>
                           <div
                             className={cn(
-                              "max-w-[80%] rounded-2xl border border-border/45 bg-message px-4 py-2.5 text-sm leading-[1.7] text-message-foreground transition-all",
+                              "max-w-[80%] rounded-2xl border border-border/45 bg-message px-4 py-2.5 text-sm leading-[1.7] text-message-foreground transition-[background-color,border-color,box-shadow] duration-150",
                               isHighlighted && "bg-primary/[0.08] ring-2 ring-primary/65",
                             )}
                           >
@@ -382,14 +382,14 @@ export function ZeusTimeline({
                                         sizeBytes: att.size_bytes,
                                       })
                                     }
-                                    className="group relative cursor-zoom-in overflow-hidden rounded-xl border border-border/70 bg-background/60 transition-transform hover:scale-[1.01] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                    className="group relative cursor-zoom-in overflow-hidden rounded-lg border border-border/70 bg-background/60 motion-safe:transition-[scale] duration-150 motion-safe:hover:scale-[1.01] focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                                   >
                                     <img
                                       src={att.url}
                                       alt={att.name}
                                       loading="lazy"
                                       className={cn(
-                                        "block object-cover",
+                                        "media-inner-outline block object-cover",
                                         msg.attachments!.length === 1
                                           ? "max-h-52 max-w-[260px]"
                                           : "size-24 sm:size-28",
@@ -442,7 +442,7 @@ export function ZeusTimeline({
                         data-role={msg.role}
                         data-highlighted={isHighlighted ? "true" : undefined}
                         className={cn(
-                          "group/msg -mx-2 flex min-w-0 flex-col gap-2 rounded-xl px-2 py-1.5 transition-all",
+                          "group/msg -mx-2 flex min-w-0 flex-col gap-2 rounded-xl px-2 py-1.5 transition-[background-color,box-shadow] duration-150",
                           isHighlighted && "bg-primary/[0.07] ring-2 ring-primary/55",
                         )}
                       >
@@ -986,7 +986,7 @@ export function ZeusTimeline({
                             src={att.url}
                             alt={att.name}
                             loading="lazy"
-                            className="size-16 object-cover"
+                            className="media-inner-outline size-16 object-cover"
                           />
                         </button>
                       ))}
@@ -1061,7 +1061,7 @@ export function ZeusTimeline({
           title={t("回到底部")}
           onClick={() => onScrollToTimelineEnd("smooth")}
           className={cn(
-            "absolute z-20 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/90 bg-card/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-popover backdrop-blur-xs transition-[transform,background-color] duration-150 ease-[var(--ease-drawer)] hover:bg-accent active:scale-[0.97]",
+            "absolute z-20 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border/90 bg-card/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-popover backdrop-blur-xs transition-[scale,background-color] duration-150 ease-[var(--ease-drawer)] hover:bg-accent motion-safe:active:scale-[0.97]",
             hasVisibleDock
               ? "right-5 bottom-4 sm:right-6"
               : "bottom-3 left-1/2 -translate-x-1/2",

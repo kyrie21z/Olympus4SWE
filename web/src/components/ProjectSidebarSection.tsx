@@ -976,12 +976,8 @@ export function ProjectSidebarSection({
             <span className="min-w-0 flex-1 truncate font-medium">{proj.name}</span>
             {!archived && sortedRuns.length > 0 && (
               <span
-                className={cn(
-                  "shrink-0 font-mono text-3xs tabular-nums text-sidebar-muted-foreground",
-                  isMenuOpen
-                    ? "hidden"
-                    : "group-hover:hidden group-focus-within:hidden",
-                )}
+                data-force-hidden={isMenuOpen ? "true" : undefined}
+                className="hover-hide-on-action shrink-0 font-mono text-3xs tabular-nums text-sidebar-muted-foreground"
               >
                 {sortedRuns.length}
               </span>
@@ -1001,17 +997,13 @@ export function ProjectSidebarSection({
             </button>
           ) : (
             <div
-              className={cn(
-                "mr-1 flex shrink-0 items-center gap-0.5",
-                isMenuOpen
-                  ? "flex"
-                  : "hidden group-hover:flex group-focus-within:flex",
-              )}
+              data-keep-visible={isMenuOpen ? "true" : undefined}
+              className="hover-reveal-flex mr-1 shrink-0 items-center gap-0.5"
             >
               <button
                 type="button"
                 data-open-project-rail={proj.slug}
-                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
+                className="hit-area-compact inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
                 title={t("打开同项目历史问答")}
                 aria-label={`${proj.name} ${t("打开同项目历史问答")}`}
                 onClick={(e) => {
@@ -1023,7 +1015,7 @@ export function ProjectSidebarSection({
               </button>
               <button
                 type="button"
-                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
+                className="hit-area-compact inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
                 title={t("查看全部运行")}
                 aria-label={`${proj.name} ${t("查看全部运行")}`}
                 onClick={(e) => {
@@ -1044,7 +1036,7 @@ export function ProjectSidebarSection({
                 aria-expanded={isMenuOpen}
                 title={t("项目操作")}
                 aria-label={`${proj.name} ${t("项目操作")}`}
-                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
+                className="hit-area-compact inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground"
                 onClick={(e) => {
                   e.stopPropagation();
                   openMenuAtTrigger(proj.slug);
@@ -1063,15 +1055,14 @@ export function ProjectSidebarSection({
               type="button"
               data-project-menu-trigger={proj.slug}
               data-open={isMenuOpen ? "true" : "false"}
+              data-keep-visible={isMenuOpen ? "true" : undefined}
               aria-haspopup="menu"
               aria-expanded={isMenuOpen}
               title={t("项目操作")}
               aria-label={`${proj.name} ${t("项目操作")}`}
               className={cn(
-                "mr-1 inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground focus-visible:opacity-100",
-                isMenuOpen
-                  ? "opacity-100 text-sidebar-foreground"
-                  : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                "hover-reveal-opacity hit-area-row-action mr-1 inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded-md text-sidebar-muted-foreground transition-opacity hover:bg-sidebar-row-selected hover:text-sidebar-foreground focus-visible:opacity-100",
+                isMenuOpen && "opacity-100 text-sidebar-foreground",
               )}
               onClick={(e) => {
                 e.stopPropagation();
@@ -1126,10 +1117,10 @@ export function ProjectSidebarSection({
                     {rightSlotText && (
                       <span
                         data-run-right-slot={presentation.statusLabel ? "status" : "time"}
+                        data-force-hidden={isRunMenuOpen ? "true" : undefined}
                         className={cn(
-                          "shrink-0 whitespace-nowrap font-mono text-3xs tabular-nums",
+                          "hover-hide-on-action shrink-0 whitespace-nowrap font-mono text-3xs tabular-nums",
                           presentation.statusTextClass,
-                          isRunMenuOpen ? "hidden" : "group-hover/run:hidden group-focus-within/run:hidden",
                         )}
                       >
                         {rightSlotText}
@@ -1144,15 +1135,14 @@ export function ProjectSidebarSection({
                     type="button"
                     data-run-menu-trigger={run.run_id}
                     data-open={isRunMenuOpen ? "true" : "false"}
+                    data-keep-visible={isRunMenuOpen ? "true" : undefined}
                     aria-haspopup="menu"
                     aria-expanded={isRunMenuOpen}
                     aria-label={`${run.title} ${t("运行操作")}`}
                     title={t("运行操作")}
                     className={cn(
-                      "mr-0.5 size-5 shrink-0 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground",
-                      isRunMenuOpen
-                        ? "inline-flex text-sidebar-foreground"
-                        : "hidden group-hover/run:inline-flex group-focus-within/run:inline-flex",
+                      "hover-reveal-inline-flex hit-area-row-action mr-0.5 size-5 shrink-0 cursor-pointer items-center justify-center rounded text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-selected hover:text-sidebar-foreground",
+                      isRunMenuOpen && "text-sidebar-foreground",
                     )}
                     onClick={(e) => {
                       e.stopPropagation();

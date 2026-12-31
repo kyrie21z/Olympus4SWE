@@ -525,12 +525,12 @@ export function RunsIndexView({
               className="flex flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-border bg-card/50 px-6 py-14 text-center"
             >
               <Layers className="size-6 text-muted-foreground/60" />
-              <p className="text-sm font-medium text-foreground">
+              <p className="text-sm font-medium text-balance text-foreground">
                 {hasActiveFilters ? t("未找到匹配的运行记录") : t("当前筛选条件下暂无运行记录。")}
               </p>
               {hasActiveFilters && (
                 <>
-                  <p className="max-w-md text-xs text-muted-foreground">
+                  <p className="max-w-md text-xs text-pretty text-muted-foreground">
                     {searchQuery.trim()
                       ? t("没有运行匹配关键词「{query}」或当前筛选条件。", {
                           query: searchQuery.trim(),

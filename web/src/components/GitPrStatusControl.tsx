@@ -344,7 +344,8 @@ export function GitPrStatusControl({
   const triggerTone = status ? resolveTriggerTone(status) : "muted";
   const isDefaultBranch = Boolean(status?.is_default_branch);
   const mergeGuard = evaluateMergeGuard(activePr);
-  const primaryAction = formMode === null && status ? resolvePrimaryFooterAction(status) : null;
+  const primaryAction =
+    formMode === null && status ? resolvePrimaryFooterAction(status, activePr) : null;
   const checksPartition = checks ? partitionChecksVisibility(checks, showCompleted) : null;
   const allOpenPrs = status?.recent_open_prs ?? [];
   const hasFailedChecks = (activePr?.checks_summary?.failed ?? 0) > 0;
@@ -555,16 +556,6 @@ export function GitPrStatusControl({
                   </span>
                 </div>
               </div>
-              <a
-                href={activePr.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex shrink-0 items-center gap-1 text-2xs text-muted-foreground transition-colors hover:text-foreground"
-                title={t("在 GitHub 打开 PR")}
-              >
-                <span>GitHub</span>
-                <ExternalLink className="size-3" aria-hidden="true" />
-              </a>
             </div>
 
             {allOpenPrs.length > 1 && (

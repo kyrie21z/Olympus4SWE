@@ -242,8 +242,11 @@ export function partitionChecksVisibility(
   };
 }
 
-export function resolvePrimaryFooterAction(status: ProjectGitHubStatus): FooterPrimaryAction {
-  const pr = status.available ? status.current_pr : null;
+export function resolvePrimaryFooterAction(
+  status: ProjectGitHubStatus,
+  activePr?: PullRequestSummary | null,
+): FooterPrimaryAction {
+  const pr = status.available ? (activePr !== undefined ? activePr : status.current_pr) : null;
   if (pr && pr.state === "open") {
     const mergeGuard = evaluateMergeGuard(pr);
     if (mergeGuard.allowed) return "merge_pr";
@@ -254,7 +257,7 @@ export function resolvePrimaryFooterAction(status: ProjectGitHubStatus): FooterP
   }
   if (
     status.available &&
-    !pr &&
+    !status.current_pr &&
     status.branch &&
     !status.is_default_branch &&
     ((status.ahead ?? 0) > 0 || !status.has_upstream)

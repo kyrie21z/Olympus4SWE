@@ -439,18 +439,23 @@ def parse_github_remote_url(raw_url: str, *, remote_name: str = "origin") -> Git
     )
 
 
-def _validate_safe_ref(ref: str, *, field_name: str) -> str:
+def _is_safe_git_ref(ref: str) -> bool:
     cleaned = ref.strip()
-    if (
-        not cleaned
-        or cleaned.startswith("-")
-        or ".." in cleaned
-        or any(
+    return bool(
+        cleaned
+        and not cleaned.startswith("-")
+        and ".." not in cleaned
+        and not any(
             ch in cleaned
             for ch in ("\x00", "\n", "\r", "\t", " ", "~", "^", ":", "?", "*", "[", "\\")
         )
-        or not _SAFE_REF_RE.match(cleaned)
-    ):
+        and _SAFE_REF_RE.match(cleaned) is not None
+    )
+
+
+def _validate_safe_ref(ref: str, *, field_name: str) -> str:
+    cleaned = ref.strip()
+    if not _is_safe_git_ref(cleaned):
         raise GitHubActionGuardError(
             status_code=400,
             code="invalid_git_ref",
@@ -1001,7 +1006,7 @@ class GitHubProjectService:
                 if pr.head_ref == branch:
                     current_pr = pr
                     break
-            if current_pr is None and not is_default_branch:
+            if current_pr is None and not is_default_branch and _is_safe_git_ref(branch):
                 view_res = self._runner.run(
                     [
                         "gh",

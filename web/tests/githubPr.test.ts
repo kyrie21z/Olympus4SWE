@@ -193,6 +193,31 @@ test("resolvePrimaryFooterAction maintains single-CTA priority and inline confir
     "create_pr",
   );
 
+  // Switching activePr updates primary CTA to match the selected PR rather than status.current_pr
+  const failingPr = makePr({
+    number: 736,
+    checks_summary: { passed: 10, pending: 0, failed: 1, total: 11, state: "failed" },
+  });
+  const greenPr = makePr({
+    number: 732,
+    checks_summary: { passed: 11, pending: 0, failed: 0, total: 11, state: "passed" },
+  });
+  const statusWithFailingCurrent = makeStatus({
+    current_pr: failingPr,
+    recent_open_prs: [failingPr, greenPr],
+  });
+  assert.equal(resolvePrimaryFooterAction(statusWithFailingCurrent, failingPr), "rerun_failed");
+  assert.equal(resolvePrimaryFooterAction(statusWithFailingCurrent, greenPr), "merge_pr");
+
+  // Default branch with no current_pr viewing an open mergeable PR from recent_open_prs
+  const defaultBranchStatus = makeStatus({
+    branch: "main",
+    is_default_branch: true,
+    current_pr: null,
+    recent_open_prs: [greenPr],
+  });
+  assert.equal(resolvePrimaryFooterAction(defaultBranchStatus, greenPr), "merge_pr");
+
   assert.equal(isInlineConfirmArmed(EMPTY_INLINE_CONFIRM, "merge:735:squash", 1000), false);
   const armed = armInlineConfirm("merge:735:squash", 1000);
   assert.equal(isInlineConfirmArmed(armed, "merge:735:squash", 1000 + INLINE_CONFIRM_TTL_MS), true);

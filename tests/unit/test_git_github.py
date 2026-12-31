@@ -466,6 +466,28 @@ def test_command_injection_and_invalid_inputs_are_rejected(tmp_path: Path) -> No
     assert bad_msg.value.code == "invalid_control_character"
 
 
+@pytest.mark.parametrize("malicious_branch", ["--web", "--jq=.number", "-R", "feat/..bad"])
+def test_get_status_skips_gh_pr_view_for_flag_like_branch_name(
+    tmp_path: Path, malicious_branch: str
+) -> None:
+    runner = FakeCliRunner(
+        handler=_make_git_handler(
+            branch=malicious_branch,
+            default_branch="main",
+            gh_pr_list=[],
+        )
+    )
+    service = GitHubProjectService(runner=runner)
+    status = service.get_status(project_slug="olympus", repo_root=tmp_path)
+
+    assert status.is_git_repo is True
+    assert status.available is True
+    assert status.branch == malicious_branch
+    assert status.current_pr is None
+    pr_view_cmds = [cmd for cmd, _, _ in runner.calls if cmd[:3] == ["gh", "pr", "view"]]
+    assert pr_view_cmds == []
+
+
 def test_merge_pr_guardrails_block_draft_conflicts_and_failing_checks(tmp_path: Path) -> None:
     # 1. Draft PR is hard-blocked even with confirm_merge_override=True
     draft_runner = FakeCliRunner(

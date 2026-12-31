@@ -13,6 +13,8 @@ from olympus.core.contracts import ProjectIconSpec, utc_now
 from olympus.session.attachments import AttachmentTooLargeError
 
 MAX_PROJECT_ICON_BYTES = 512 * 1024  # 512 KiB
+MAX_SVG_DEPTH = 64
+MAX_SVG_ELEMENTS = 5000
 PROJECT_ICONS_DIRNAME = "project-icons"
 
 _SVG_NS = "http://www.w3.org/2000/svg"
@@ -22,6 +24,8 @@ _XML_DANGEROUS_DECL_RE = re.compile(
     r"<!\s*(?:doctype|entity|element|attlist|notation)\b|<\?\s*xml-stylesheet\b",
     re.IGNORECASE,
 )
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_URL_OPEN_RE = re.compile(r"url\s*\(", re.IGNORECASE)
 _CSS_URL_RE = re.compile(r"url\s*\(([^)]*)\)", re.IGNORECASE)
 _FRAGMENT_REF_RE = re.compile(r"^#[A-Za-z_][A-Za-z0-9_.:-]*$")
 
@@ -54,9 +58,11 @@ _FORBIDDEN_SVG_TAGS: frozenset[str] = frozenset(
         "select",
         "a",
         "animate",
+        "animatecolor",
         "set",
         "animatemotion",
         "animatetransform",
+        "discard",
         "handler",
         "listener",
         "feimage",
@@ -96,22 +102,54 @@ def _has_symlink_below(root: Path, target: Path) -> bool:
 
 
 def _validate_css_text(text: str, *, context: str) -> None:
-    compact = re.sub(r"[\x00-\x20]+", "", text).lower()
+    if "\\" in text:
+        raise ValueError(f"CSS escape sequences in SVG {context} are not allowed.")
+    stripped = _CSS_COMMENT_RE.sub("", text)
+    if "/*" in stripped or "*/" in stripped:
+        raise ValueError(f"Malformed CSS comment in SVG {context} is not allowed.")
+    compact = re.sub(r"[\x00-\x20]+", "", stripped).lower()
     for bad in (
         "@import",
+        "@namespace",
         "expression(",
+        "image-set(",
         "javascript:",
         "vbscript:",
         "behavior:",
         "-moz-binding",
         "data:",
+        "http://",
+        "https://",
+        "file:",
+        "//",
     ):
         if bad in compact:
             raise ValueError(f"Unsafe SVG {context} content is not allowed.")
-    for match in _CSS_URL_RE.finditer(text):
+    url_opens = _CSS_URL_OPEN_RE.findall(stripped)
+    url_matches = list(_CSS_URL_RE.finditer(stripped))
+    if len(url_opens) != len(url_matches):
+        raise ValueError(f"Malformed CSS url() in SVG {context} is not allowed.")
+    for match in url_matches:
         inner = match.group(1).strip().strip("'\"")
         if not _FRAGMENT_REF_RE.match(inner):
             raise ValueError(f"External URL references in SVG {context} are not allowed.")
+
+
+def _collect_element_text_iterative(root_elem: ET.Element) -> str:
+    parts: list[str] = []
+    stack: list[tuple[ET.Element, bool]] = [(root_elem, False)]
+    while stack:
+        elem, visited = stack.pop()
+        if visited:
+            if elem is not root_elem and elem.tail:
+                parts.append(elem.tail)
+            continue
+        if elem.text:
+            parts.append(elem.text)
+        stack.append((elem, True))
+        for child in reversed(list(elem)):
+            stack.append((child, False))
+    return "".join(parts)
 
 
 def sanitize_svg_bytes(raw: bytes) -> bytes:
@@ -133,14 +171,27 @@ def sanitize_svg_bytes(raw: bytes) -> bytes:
 
     try:
         root = ET.fromstring(text)
-    except ET.ParseError as exc:
+    except (ET.ParseError, RecursionError) as exc:
         raise ValueError("Invalid SVG XML document.") from exc
 
     root_ns, root_local = _split_xml_name(root.tag)
     if root_local.lower() != "svg" or root_ns not in ("", _SVG_NS):
         raise ValueError("SVG icon root element must be <svg>.")
 
-    for elem in root.iter():
+    stack: list[tuple[ET.Element, int]] = [(root, 1)]
+    element_count = 0
+    while stack:
+        elem, depth = stack.pop()
+        if depth > MAX_SVG_DEPTH:
+            raise ValueError(
+                f"SVG nesting depth exceeds maximum allowed limit ({MAX_SVG_DEPTH})."
+            )
+        element_count += 1
+        if element_count > MAX_SVG_ELEMENTS:
+            raise ValueError(
+                f"SVG element count exceeds maximum allowed limit ({MAX_SVG_ELEMENTS})."
+            )
+
         ns, local = _split_xml_name(elem.tag)
         local_lower = local.lower()
         if ns not in ("", _SVG_NS):
@@ -149,7 +200,7 @@ def sanitize_svg_bytes(raw: bytes) -> bytes:
             raise ValueError(f"Disallowed SVG element: <{local}>")
 
         if local_lower == "style":
-            style_content = "".join(elem.itertext())
+            style_content = _collect_element_text_iterative(elem)
             _validate_css_text(style_content, context="<style>")
 
         for attr_name, attr_val in list(elem.attrib.items()):
@@ -201,14 +252,19 @@ def sanitize_svg_bytes(raw: bytes) -> bytes:
                         f"External URL reference in SVG attribute '{attr_local}' is not allowed."
                     )
 
-    ET.register_namespace("", _SVG_NS)
-    if root_ns == "":
-        for elem in root.iter():
-            ns, local = _split_xml_name(elem.tag)
-            if ns == "":
-                elem.tag = f"{{{_SVG_NS}}}{local}"
+        if root_ns == "" and ns == "":
+            elem.tag = f"{{{_SVG_NS}}}{local}"
 
-    serialized = bytes(ET.tostring(root, encoding="utf-8", xml_declaration=False))
+        for child in reversed(list(elem)):
+            stack.append((child, depth + 1))
+
+    ET.register_namespace("", _SVG_NS)
+    try:
+        serialized = bytes(ET.tostring(root, encoding="utf-8", xml_declaration=False))
+    except RecursionError as exc:
+        raise ValueError(
+            f"SVG nesting depth exceeds maximum allowed limit ({MAX_SVG_DEPTH})."
+        ) from exc
     if len(serialized) > MAX_PROJECT_ICON_BYTES:
         raise AttachmentTooLargeError("Sanitized SVG icon exceeds maximum allowed size of 512 KB.")
     return serialized
@@ -264,8 +320,9 @@ def save_custom_project_icon(
 ) -> ProjectIconSpec:
     """Validate and atomically persist a custom project icon under <olympus_home>/project-icons/."""
     clean_bytes, ext, _mime = validate_and_prepare_project_icon(raw)
+    slug_hash = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:8]
     digest = hashlib.sha256(clean_bytes).hexdigest()[:12]
-    filename = f"{_safe_slug_prefix(slug)}-{digest}.{ext}"
+    filename = f"{_safe_slug_prefix(slug)}-{slug_hash}-{digest}.{ext}"
     icons_dir = _ensure_icons_dir(olympus_home)
     target = icons_dir / filename
     if _has_symlink_below(icons_dir, target):

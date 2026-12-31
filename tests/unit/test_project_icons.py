@@ -170,7 +170,18 @@ def test_legacy_projects_table_migrates_icon_json_idempotently(tmp_path: Path) -
         b'<svg xmlns="http://www.w3.org/2000/svg">'
         b'<rect style="background:url(https://evil.test/a.png)"/></svg>',
         b'<svg xmlns="http://www.w3.org/2000/svg">'
+        b'<rect style="background:\\75rl(https://evil.test/x)"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        b'<style>@/**/import "https://evil.test/x.css";</style></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        b'<style>@\\69mport "https://evil.test/x.css";</style></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        b'<style>rect { fill: /* unclosed comment</style></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
         b'<style>@import url("https://evil.test/x.css");</style></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        b'<animateColor attributeName="fill" values="red;blue"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><discard begin="0s"/></svg>',
         b'<svg xmlns="http://www.w3.org/2000/svg">'
         b'<rect fill="data:image/svg+xml;base64,PHN2Zz4="/></svg>',
         b'<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
@@ -338,3 +349,78 @@ def test_project_icon_serving_blocks_path_traversal_and_symlinks(tmp_path: Path)
     )
     client = _make_client(tmp_path, olympus_home, proj_root)
     assert client.get("/api/zeus/projects/alpha-app/icon").status_code == 404
+
+
+def test_svg_sanitizer_and_upload_reject_deep_nesting_and_excess_elements(
+    tmp_path: Path,
+) -> None:
+    deep_svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        + b"<g>" * 3000
+        + b"</g>" * 3000
+        + b"</svg>"
+    )
+    with pytest.raises(ValueError, match="depth"):
+        sanitize_svg_bytes(deep_svg)
+
+    huge_nodes_svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        + b'<rect width="1" height="1"/>' * 5001
+        + b"</svg>"
+    )
+    with pytest.raises(ValueError, match="element count"):
+        sanitize_svg_bytes(huge_nodes_svg)
+
+    olympus_home, proj_root = _seed_project(tmp_path)
+    client = _make_client(tmp_path, olympus_home, proj_root)
+    resp = client.post(
+        "/api/zeus/projects/alpha-app/icon/upload",
+        files={"file": ("deep.svg", deep_svg, "image/svg+xml")},
+    )
+    assert resp.status_code == 400
+
+
+def test_custom_project_icon_filenames_are_isolated_across_colliding_slugs(
+    tmp_path: Path,
+) -> None:
+    olympus_home, proj_root = _seed_project(tmp_path, slug="a.b", name="Project A.B")
+    gstore = GlobalStore(olympus_home / "global.db")
+    second_root = tmp_path / "a-b"
+    second_root.mkdir(parents=True, exist_ok=True)
+    second_state = olympus_home / "projects" / "a-b" / "state"
+    second_state.mkdir(parents=True, exist_ok=True)
+    second_ctx = olympus_home / "projects" / "a-b" / "context.md"
+    second_ctx.write_text("# Project A-B\n", encoding="utf-8")
+    gstore.create_project(
+        ProjectRecord(
+            slug="a-b",
+            name="Project A-B",
+            root_path=str(second_root.resolve()),
+            state_dir=str(second_state.resolve()),
+            context_path=str(second_ctx.resolve()),
+        )
+    )
+
+    client = _make_client(tmp_path, olympus_home, proj_root)
+    r1 = client.post(
+        "/api/zeus/projects/a.b/icon/upload",
+        files={"file": ("logo.png", _VALID_PNG, "image/png")},
+    )
+    r2 = client.post(
+        "/api/zeus/projects/a-b/icon/upload",
+        files={"file": ("logo.png", _VALID_PNG, "image/png")},
+    )
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+
+    p1 = gstore.find_project("a.b")
+    p2 = gstore.find_project("a-b")
+    assert p1 is not None and p2 is not None
+    assert p1.icon.filename is not None and p2.icon.filename is not None
+    assert p1.icon.filename != p2.icon.filename
+
+    # Resetting a.b must not delete a-b's icon file
+    assert client.delete("/api/zeus/projects/a.b/icon").status_code == 200
+    served = client.get("/api/zeus/projects/a-b/icon")
+    assert served.status_code == 200
+    assert served.content == _VALID_PNG

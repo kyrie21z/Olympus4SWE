@@ -25,6 +25,10 @@ export type SteerZeusThreadRequest = Schemas["SteerZeusThreadRequest"];
 export type ZeusSteerResponse = Schemas["ZeusSteerResponse"];
 export type CancelZeusTurnRequest = Schemas["CancelZeusTurnRequest"];
 export type ZeusProjectRunSummary = Schemas["ZeusProjectRunSummary"];
+export type ZeusProjectIconView = Schemas["ZeusProjectIconView"];
+export type UpdateProjectIconRequest = Schemas["UpdateProjectIconRequest"];
+export type ProjectIconPresetName = NonNullable<ZeusProjectIconView["preset_name"]>;
+export type ProjectIconColor = NonNullable<ZeusProjectIconView["preset_color"]>;
 export type ZeusProjectView = Schemas["ZeusProjectView"];
 export type ZeusProjectListResponse = Schemas["ZeusProjectListResponse"];
 export type ZeusProjectResponse = Schemas["ZeusProjectResponse"];
@@ -236,6 +240,38 @@ export async function unarchiveZeusProject(slug: string): Promise<ZeusProjectRes
     method: "POST",
   });
   return parseResponse<ZeusProjectResponse>(res, tr("恢复项目失败"));
+}
+
+export async function updateZeusProjectIcon(
+  slug: string,
+  body: UpdateProjectIconRequest,
+): Promise<ZeusProjectResponse> {
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}/icon`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("更新项目图标失败"));
+}
+
+export async function uploadZeusProjectIcon(
+  slug: string,
+  file: File,
+): Promise<ZeusProjectResponse> {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}/icon/upload`, {
+    method: "POST",
+    body: form,
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("上传项目图标失败"));
+}
+
+export async function deleteZeusProjectIcon(slug: string): Promise<ZeusProjectResponse> {
+  const res = await fetch(`/api/zeus/projects/${encodeURIComponent(slug)}/icon`, {
+    method: "DELETE",
+  });
+  return parseResponse<ZeusProjectResponse>(res, tr("恢复默认项目图标失败"));
 }
 
 export async function listZeusDigests(

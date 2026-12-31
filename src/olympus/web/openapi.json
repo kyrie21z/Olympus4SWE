@@ -12408,6 +12408,76 @@
         "title": "UpdateProjectAliasesRequest",
         "type": "object"
       },
+      "UpdateProjectIconRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "default",
+              "preset"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "preset_color": {
+            "anyOf": [
+              {
+                "enum": [
+                  "slate",
+                  "amber",
+                  "sky",
+                  "emerald",
+                  "violet",
+                  "rose",
+                  "teal",
+                  "copper"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Color"
+          },
+          "preset_name": {
+            "anyOf": [
+              {
+                "enum": [
+                  "folder-git",
+                  "terminal",
+                  "code",
+                  "cpu",
+                  "database",
+                  "globe",
+                  "layers",
+                  "rocket",
+                  "shield",
+                  "book-open",
+                  "flask",
+                  "sparkles",
+                  "wrench",
+                  "compass",
+                  "box",
+                  "activity",
+                  "file-text",
+                  "message-square"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Name"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "UpdateProjectIconRequest",
+        "type": "object"
+      },
       "UpdateZeusRuntimeConfigRequest": {
         "additionalProperties": false,
         "properties": {
@@ -14474,6 +14544,86 @@
         "title": "ZeusMessageView",
         "type": "object"
       },
+      "ZeusProjectIconView": {
+        "additionalProperties": false,
+        "properties": {
+          "custom_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Url"
+          },
+          "kind": {
+            "default": "default",
+            "enum": [
+              "default",
+              "preset",
+              "custom"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "preset_color": {
+            "anyOf": [
+              {
+                "enum": [
+                  "slate",
+                  "amber",
+                  "sky",
+                  "emerald",
+                  "violet",
+                  "rose",
+                  "teal",
+                  "copper"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Color"
+          },
+          "preset_name": {
+            "anyOf": [
+              {
+                "enum": [
+                  "folder-git",
+                  "terminal",
+                  "code",
+                  "cpu",
+                  "database",
+                  "globe",
+                  "layers",
+                  "rocket",
+                  "shield",
+                  "book-open",
+                  "flask",
+                  "sparkles",
+                  "wrench",
+                  "compass",
+                  "box",
+                  "activity",
+                  "file-text",
+                  "message-square"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Name"
+          }
+        },
+        "title": "ZeusProjectIconView",
+        "type": "object"
+      },
       "ZeusProjectListResponse": {
         "additionalProperties": false,
         "properties": {
@@ -14648,6 +14798,9 @@
             "default": "",
             "title": "Description",
             "type": "string"
+          },
+          "icon": {
+            "$ref": "#/components/schemas/ZeusProjectIconView"
           },
           "is_archived": {
             "title": "Is Archived",
@@ -18225,6 +18378,236 @@
           }
         },
         "summary": "Archive Zeus Project"
+      }
+    },
+    "/api/zeus/projects/{slug}/icon": {
+      "delete": {
+        "operationId": "delete_zeus_project_icon_api_zeus_projects__slug__icon_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Delete Zeus Project Icon"
+      },
+      "get": {
+        "operationId": "get_zeus_project_icon_api_zeus_projects__slug__icon_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          }
+        },
+        "summary": "Get Zeus Project Icon"
+      },
+      "patch": {
+        "operationId": "update_zeus_project_icon_api_zeus_projects__slug__icon_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProjectIconRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Update Zeus Project Icon"
+      }
+    },
+    "/api/zeus/projects/{slug}/icon/upload": {
+      "post": {
+        "operationId": "upload_zeus_project_icon_api_zeus_projects__slug__icon_upload_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "title": "Slug",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZeusProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          }
+        },
+        "summary": "Upload Zeus Project Icon"
       }
     },
     "/api/zeus/projects/{slug}/messages": {

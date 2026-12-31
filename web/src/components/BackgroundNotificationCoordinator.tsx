@@ -3,11 +3,16 @@
  * completion/failure/escalation transitions and delivers restrained Web
  * Notifications + subtle WebAudio chimes only while the tab is unfocused/hidden.
  *
+ * Mounted at top-level in App.tsx so background notifications stay active across
+ * L1 (Zeus) <-> L2 (Run Detail / Runs Index) routes without causing App re-renders
+ * on every SSE frame.
+ *
  * Adapted from pingdotgg/t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.)
  * apps/web/src/components/ThreadNotificationCoordinator.tsx.
  */
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import { useZeusStream } from "../api/useZeusStream";
 import type { ZeusDelegationView, ZeusStreamSnapshot } from "../api/zeusClient";
 import { useT } from "../i18n";
 import {
@@ -20,9 +25,33 @@ import { playGentleNotificationChime, unlockNotificationAudio } from "../lib/not
 import { usePreferences } from "../state/preferences";
 import type { AppRoute } from "../state/routes";
 
+interface ZeusFeedPayload {
+  readonly snapshot: ZeusStreamSnapshot | null;
+  readonly extraDelegations?: readonly ZeusDelegationView[];
+}
+
+let latestFeedPayload: ZeusFeedPayload = { snapshot: null };
+const feedListeners = new Set<(payload: ZeusFeedPayload) => void>();
+
+/**
+ * Push ZeusShell's live stream snapshot into the top-level BackgroundNotificationCoordinator
+ * without triggering React re-renders in App.tsx.
+ */
+export function publishZeusNotificationFeed(
+  snapshot: ZeusStreamSnapshot | null,
+  extraDelegations?: readonly ZeusDelegationView[],
+): void {
+  if (!snapshot) return;
+  latestFeedPayload = { snapshot, extraDelegations };
+  for (const listener of feedListeners) {
+    listener(latestFeedPayload);
+  }
+}
+
 export interface BackgroundNotificationCoordinatorProps {
-  snapshot: ZeusStreamSnapshot | null;
-  extraDelegations?: readonly ZeusDelegationView[];
+  /** True while ZeusShell owns the active SSE stream; false on L2 /runs routes. */
+  isZeusWorkspace: boolean;
+  sse: boolean;
   onNavigate: (route: AppRoute, options?: { replace?: boolean }) => void;
   onFocusEscalationDock?: () => void;
   onUnreadRunDetected?: (runId: string) => void;
@@ -30,8 +59,8 @@ export interface BackgroundNotificationCoordinatorProps {
 }
 
 export function BackgroundNotificationCoordinator({
-  snapshot,
-  extraDelegations,
+  isZeusWorkspace,
+  sse,
   onNavigate,
   onFocusEscalationDock,
   onUnreadRunDetected,
@@ -39,6 +68,7 @@ export function BackgroundNotificationCoordinator({
 }: BackgroundNotificationCoordinatorProps) {
   const t = useT();
   const prefs = usePreferences();
+  const [feed, setFeed] = useState<ZeusFeedPayload>(() => latestFeedPayload);
   const trackerRef = useRef(createBackgroundNotificationTracker());
   const openNotificationsRef = useRef<Set<Notification>>(new Set());
 
@@ -59,6 +89,30 @@ export function BackgroundNotificationCoordinator({
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+
+  // Receive snapshots pushed by ZeusShell without re-rendering App.tsx.
+  useEffect(() => {
+    const onFeed = (payload: ZeusFeedPayload) => setFeed(payload);
+    feedListeners.add(onFeed);
+    if (latestFeedPayload.snapshot) {
+      setFeed(latestFeedPayload);
+    }
+    return () => {
+      feedListeners.delete(onFeed);
+    };
+  }, []);
+
+  // Keep a single lightweight Zeus stream alive while viewing L2 (/runs or /runs/:id)
+  // so background completions and approval requests still notify.
+  useZeusStream(
+    {
+      apply: (snapshot) => {
+        latestFeedPayload = { snapshot, extraDelegations: undefined };
+        setFeed(latestFeedPayload);
+      },
+    },
+    { enabled: !isZeusWorkspace, sse },
+  );
 
   useEffect(() => {
     return unlockNotificationAudio();
@@ -96,6 +150,7 @@ export function BackgroundNotificationCoordinator({
   }, []);
 
   useEffect(() => {
+    const { snapshot, extraDelegations } = feed;
     if (!snapshot) return;
 
     const runs: TrackedRunSnapshot[] = [];
@@ -207,7 +262,7 @@ export function BackgroundNotificationCoordinator({
         // Ignore browser notification construction failures.
       }
     }
-  }, [snapshot, extraDelegations]);
+  }, [feed]);
 
   return null;
 }

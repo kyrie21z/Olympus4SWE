@@ -42,6 +42,7 @@ import { useZeusTrustFlow } from "../lib/useZeusTrustFlow";
 import { computeUnifiedActiveCount } from "../lib/verificationTrustFlow";
 import { isMacPlatform, usePreferences, useSendShortcut } from "../state/preferences";
 import { markRunReadAndVisited, useUnreadRunIds } from "../state/unreadRuns";
+import { publishZeusNotificationFeed } from "./BackgroundNotificationCoordinator";
 import { ComposerEscalationDock } from "./ComposerEscalationDock";
 import { NyxContextBoard } from "./NyxContextBoard";
 import { OlympusMark } from "./OlympusMark";
@@ -78,7 +79,6 @@ export function ZeusShell({
   onSetTheme,
   onNavigate,
   onOpenNyx,
-  onStreamSnapshotChange,
   pendingFocusEscalationDock,
   onConsumeFocusEscalationDock,
   onToast,
@@ -166,8 +166,8 @@ export function ZeusShell({
   } = stream;
 
   useEffect(() => {
-    onStreamSnapshotChange?.(snapshot, activeDetail?.delegations);
-  }, [snapshot, activeDetail?.delegations, onStreamSnapshotChange]);
+    publishZeusNotificationFeed(snapshot, activeDetail?.delegations);
+  }, [snapshot, activeDetail?.delegations]);
 
   const draftStorageKey = resolveDraftStorageKey(targetThreadId);
   currentDraftKeyRef.current = draftStorageKey;

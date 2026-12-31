@@ -4,7 +4,6 @@ import type {
   ZeusDelegationView,
   ZeusDigestView,
   ZeusMessageView,
-  ZeusStreamSnapshot,
 } from "../../api/zeusClient";
 import type { AppRoute } from "../../state/routes";
 import type { Theme } from "../../state/workbench";
@@ -27,10 +26,6 @@ export interface ZeusShellProps {
   onSetTheme: (theme: Theme) => void;
   onNavigate: (route: AppRoute, options?: { replace?: boolean }) => void;
   onOpenNyx: (req?: NyxOpenRequest) => void;
-  onStreamSnapshotChange?: (
-    snapshot: ZeusStreamSnapshot | null,
-    extraDelegations?: readonly ZeusDelegationView[],
-  ) => void;
   pendingFocusEscalationDock?: boolean;
   onConsumeFocusEscalationDock?: () => void;
   onToast?: (message: string) => void;

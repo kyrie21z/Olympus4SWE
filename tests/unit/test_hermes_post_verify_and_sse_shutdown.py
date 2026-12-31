@@ -618,4 +618,3 @@ def test_serve_ariadne_real_sigterm_exits_cleanly_with_active_sse(tmp_path: Path
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
-

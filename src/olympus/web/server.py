@@ -2774,6 +2774,21 @@ def create_fastapi_app(
 
     api.include_router(build_verification_router(service.olympus_home))
 
+    from olympus.web.git_pr import build_git_pr_router, make_project_root_resolver
+
+    api.include_router(
+        build_git_pr_router(
+            resolve_project_root=make_project_root_resolver(
+                olympus_home=service.olympus_home,
+                workspace_root=service.workspace_root,
+                list_workspaces=lambda: service.list_workspaces_payload(
+                    include_archived=True
+                ).get("workspaces", []),
+            ),
+            github_service=getattr(service, "github_service", None),
+        )
+    )
+
     @api.get("/static/{relpath:path}", include_in_schema=False)
     def static_asset(relpath: str) -> Response:
         return _serve_static(relpath)

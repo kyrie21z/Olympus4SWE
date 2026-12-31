@@ -20,6 +20,7 @@ import type { LiveStageSelection } from "../../lib/deliberationPlayback";
 import type { AppRoute } from "../../state/routes";
 import type { Theme } from "../../state/workbench";
 import { OlympusMark } from "../OlympusMark";
+import { GitPrStatusControl } from "../GitPrStatusControl";
 import { Button } from "../ui/button";
 import { Kbd } from "../ui/kbd";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -63,6 +64,7 @@ export interface ZeusTopbarProps {
   onToggleProjectRailFromTopbar: () => void;
   onProjectRailEmptyOpenChange: (open: boolean) => void;
   onToggleSidebarPin: () => void;
+  onToast?: (message: string) => void;
 }
 
 export function ZeusTopbar({
@@ -102,6 +104,7 @@ export function ZeusTopbar({
   onToggleProjectRailFromTopbar,
   onProjectRailEmptyOpenChange,
   onToggleSidebarPin,
+  onToast,
 }: ZeusTopbarProps) {
   const t = useT();
 
@@ -115,7 +118,7 @@ export function ZeusTopbar({
         sidebarPinned ? "pl-5" : "pl-12",
       )}
     >
-      <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
         {activeMode === "zeus" && (
           <>
             <div className="flex min-w-0 items-center gap-2">
@@ -149,7 +152,10 @@ export function ZeusTopbar({
                 "tabular-nums",
                 effectivePendingCount > 0
                   ? "gap-1.5 border-warning/40 bg-warning-surface text-xs font-medium text-warning-foreground hover:bg-warning-surface"
-                  : "gap-1.5 px-1.5 text-2xs font-normal text-muted-foreground/70 hover:bg-transparent hover:text-muted-foreground",
+                  : cn(
+                      "gap-1.5 px-1.5 text-2xs font-normal text-muted-foreground/70 hover:bg-transparent hover:text-muted-foreground",
+                      runningCount === 0 && "hidden sm:inline-flex",
+                    ),
               )}
             >
               {(effectivePendingCount > 0 || runningCount > 0) && (
@@ -214,6 +220,9 @@ export function ZeusTopbar({
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
+        {activeMode === "zeus" && recallProjectSlug !== null && (
+          <GitPrStatusControl projectSlug={recallProjectSlug} onToast={onToast} />
+        )}
         <Button
           type="button"
           id="zeus-command-palette-trigger"

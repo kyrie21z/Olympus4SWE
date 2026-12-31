@@ -84,6 +84,7 @@ export function ZeusShell({
   onSetTheme,
   onNavigate,
   onOpenNyx,
+  onToast,
 }: ZeusShellProps) {
   const { t } = useI18n();
   const prefs = usePreferences();
@@ -921,6 +922,7 @@ export function ZeusShell({
           onToggleProjectRailFromTopbar={projectRail.handleToggleProjectRailFromTopbar}
           onProjectRailEmptyOpenChange={projectRail.setProjectRailEmptyOpen}
           onToggleSidebarPin={sidebar.handleToggleSidebarPin}
+          onToast={onToast}
         />
 
         {/* ── Active Surface Body ── */}

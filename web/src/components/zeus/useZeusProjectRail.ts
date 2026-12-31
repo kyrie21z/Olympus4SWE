@@ -100,10 +100,13 @@ export function useZeusProjectRail({
 
   const openProjectRail = useCallback(
     (slug: string, meta?: ProjectRailMeta) => {
+      const panel = rightPanelStateRef.current;
       const next = openProjectRailState(projectRailStateRef.current, slug, meta);
       commitProjectRailState(next);
-      if (next.expanded) {
-        commitRightPanelState(openRightPanelForTab(rightPanelStateRef.current, "project_qa"));
+      const isActiveOtherTab =
+        Boolean(meta?.autoPulled) && panel.open && panel.activeTab !== "project_qa";
+      if (next.expanded && !isActiveOtherTab) {
+        commitRightPanelState(openRightPanelForTab(panel, "project_qa"));
       }
       setProjectRailEmptyOpen(false);
       setProjectRailRefresh((n) => n + 1);
@@ -162,12 +165,41 @@ export function useZeusProjectRail({
 
   const handleSelectRightPanelTab = useCallback(
     (tab: RightPanelTab) => {
+      const current = projectRailStateRef.current;
       commitRightPanelState(setRightPanelTab(rightPanelStateRef.current, tab));
-      if (tab === "project_qa" || tab === "diff") {
+      if (tab === "project_qa") {
+        const targetSlug = resolveRecallProjectSlug({
+          currentRailSlug: current.activeSlug,
+          lastRailSlug: current.lastSlug,
+          activeTurnProjectSlug: activeTurn?.resolved_project_slug,
+          messages: allChronologicalMessages,
+          projects,
+        });
+        if (targetSlug) {
+          commitProjectRailState(
+            openProjectRailState(current, targetSlug, {
+              source: current.meta?.source ?? "topbar_toggle",
+              autoPulled: false,
+            }),
+          );
+        }
         setProjectRailRefresh((n) => n + 1);
+      } else {
+        if (current.expanded) {
+          commitProjectRailState(collapseProjectRailState(current));
+        }
+        if (tab === "diff") {
+          setProjectRailRefresh((n) => n + 1);
+        }
       }
     },
-    [commitRightPanelState],
+    [
+      activeTurn?.resolved_project_slug,
+      allChronologicalMessages,
+      commitProjectRailState,
+      commitRightPanelState,
+      projects,
+    ],
   );
 
   const handleToggleSideChat = useCallback(() => {
@@ -237,6 +269,15 @@ export function useZeusProjectRail({
 
     const panel = rightPanelStateRef.current;
     const current = projectRailStateRef.current;
+
+    // If drawer is open on Project Q&A, always collapse cleanly on first click
+    if (panel.open && panel.activeTab === "project_qa") {
+      setProjectRailEmptyOpen(false);
+      markProjectAutoPullSeen(current.activeSlug);
+      commitProjectRailState(collapseProjectRailState(current));
+      commitRightPanelState(closeRightPanel(panel));
+      return;
+    }
 
     // If drawer is open on another tab (Side Chat / Diff), switch directly to Project Q&A if a project exists
     if (panel.open && panel.activeTab !== "project_qa") {

@@ -160,6 +160,7 @@ export function App({ workbench }: { workbench: Workbench }) {
           onSetTheme={(next) => workbench.setTheme(next)}
           onNavigate={navigate}
           onOpenNyx={openNyx}
+          onToast={(message) => workbench.toast(message)}
         />
       )}
 

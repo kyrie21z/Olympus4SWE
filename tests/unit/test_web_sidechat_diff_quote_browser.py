@@ -401,7 +401,17 @@ def test_sidechat_diff_tree_and_quote_citation_full_flow(tmp_path: Path, browser
         copy_btn = diff_tree.locator('[data-diff-copy-path]').first
         expect(copy_btn).to_be_visible()
 
-        # 4. Alt+/ shortcut toggles Side Chat
+        # 4. Alt+/ shortcut -> switch to Project Q&A tab -> topbar toggle closes drawer on 1st click
+        page.keyboard.press("Alt+Slash")
+        expect(page.locator('[data-testid="sidechat-pane"]')).to_be_visible()
+        page.locator('[data-testid="right-panel-tab-project-qa"]').click()
+        expect(page.locator("#zeus-project-context-rail")).to_have_attribute(
+            "data-active-tab", "project_qa"
+        )
+        page.locator("#zeus-project-rail-topbar-toggle").click()
+        expect(page.locator("#zeus-project-context-rail")).to_have_count(0)
+
+        # Alt+/ opens Side Chat again and closes symmetrically
         page.keyboard.press("Alt+Slash")
         expect(page.locator('[data-testid="sidechat-pane"]')).to_be_visible()
         page.keyboard.press("Alt+Slash")

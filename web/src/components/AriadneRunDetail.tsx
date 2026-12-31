@@ -17,6 +17,7 @@ import { DeliberationPanel } from "./DeliberationPanel";
 import { HitlDialog } from "./Dialogs";
 import { EventBrowser } from "./EventBrowser";
 import { ExecutionAnalysis } from "./ExecutionAnalysis";
+import { GitPrStatusControl } from "./GitPrStatusControl";
 import { HitlBanner } from "./HitlBanner";
 import { InspectorDock } from "./InspectorDock";
 import { ClarifyPanel, IntentCard } from "./IntentClarify";
@@ -147,11 +148,11 @@ export function AriadneRunDetail({
   }
 
   const runSummary = state.allRuns.find((item) => item.run_id === runId) ?? null;
-  const workspaceLabel =
-    runSummary?.workspace_name ||
-    (runSummary?.workspace_id
-      ? state.workspaces.find((ws) => ws.workspace_id === runSummary.workspace_id)?.name
-      : null);
+  const matchedWorkspace = runSummary?.workspace_id
+    ? state.workspaces.find((ws) => ws.workspace_id === runSummary.workspace_id) ?? null
+    : null;
+  const workspaceLabel = runSummary?.workspace_name || matchedWorkspace?.name || null;
+  const runProjectSlug = matchedWorkspace?.workspace_id ?? null;
 
   return (
     <div
@@ -205,6 +206,12 @@ export function AriadneRunDetail({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {runProjectSlug && (
+            <GitPrStatusControl
+              projectSlug={runProjectSlug}
+              onToast={(message) => workbench.toast(message)}
+            />
+          )}
           <Button
             type="button"
             id="nav-oracle-board"

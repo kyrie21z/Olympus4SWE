@@ -204,9 +204,35 @@
   --sidebar: #f4f4f5;
   --sidebar-foreground: #18181b;
   --sidebar-muted-foreground: #71717a;
-  --sidebar-border: #e4e4e7;
+  --sidebar-border: #d8d8dc;
   --sidebar-row-hover: #fafafa;
   --sidebar-row-selected: #ffffff;
+
+  /* ── Project Icon Semantic Palette (Light: 8 restrained low-saturation tones) ── */
+  --proj-icon-slate-bg: #e4e4e7;
+  --proj-icon-slate-fg: #3f3f46;
+  --proj-icon-slate-swatch: #52525b;
+  --proj-icon-amber-bg: #f6ead2;
+  --proj-icon-amber-fg: #8a4d12;
+  --proj-icon-amber-swatch: #b4691e;
+  --proj-icon-sky-bg: #e0eefb;
+  --proj-icon-sky-fg: #1d4ed8;
+  --proj-icon-sky-swatch: #2563eb;
+  --proj-icon-emerald-bg: #ddf3ea;
+  --proj-icon-emerald-fg: #047857;
+  --proj-icon-emerald-swatch: #059669;
+  --proj-icon-violet-bg: #ebe7fb;
+  --proj-icon-violet-fg: #5b21b6;
+  --proj-icon-violet-swatch: #6d28d9;
+  --proj-icon-rose-bg: #fae5e5;
+  --proj-icon-rose-fg: #b91c1c;
+  --proj-icon-rose-swatch: #dc2626;
+  --proj-icon-teal-bg: #ddf3f2;
+  --proj-icon-teal-fg: #0f766e;
+  --proj-icon-teal-swatch: #0d9488;
+  --proj-icon-copper-bg: #f4e7dc;
+  --proj-icon-copper-fg: #9a3412;
+  --proj-icon-copper-swatch: #c2410c;
 
   --message-surface: #f2f1ee;
   --message-foreground: #18181b;
@@ -382,9 +408,35 @@
   --sidebar: #0d0d10;
   --sidebar-foreground: #f4f4f5;
   --sidebar-muted-foreground: #a1a1aa;
-  --sidebar-border: rgba(255, 255, 255, 0.08);
+  --sidebar-border: rgba(255, 255, 255, 0.12);
   --sidebar-row-hover: rgba(255, 255, 255, 0.05);
   --sidebar-row-selected: rgba(255, 255, 255, 0.085);
+
+  /* ── Project Icon Semantic Palette (Dark: 8 restrained low-saturation tones) ── */
+  --proj-icon-slate-bg: rgba(161, 161, 170, 0.18);
+  --proj-icon-slate-fg: #d4d4d8;
+  --proj-icon-slate-swatch: #a1a1aa;
+  --proj-icon-amber-bg: rgba(217, 154, 76, 0.2);
+  --proj-icon-amber-fg: #f0c07c;
+  --proj-icon-amber-swatch: #d99a4c;
+  --proj-icon-sky-bg: rgba(96, 165, 250, 0.18);
+  --proj-icon-sky-fg: #93c5fd;
+  --proj-icon-sky-swatch: #60a5fa;
+  --proj-icon-emerald-bg: rgba(52, 211, 153, 0.18);
+  --proj-icon-emerald-fg: #6ee7b7;
+  --proj-icon-emerald-swatch: #34d399;
+  --proj-icon-violet-bg: rgba(167, 139, 250, 0.18);
+  --proj-icon-violet-fg: #c4b5fd;
+  --proj-icon-violet-swatch: #a78bfa;
+  --proj-icon-rose-bg: rgba(248, 113, 113, 0.18);
+  --proj-icon-rose-fg: #fca5a5;
+  --proj-icon-rose-swatch: #f87171;
+  --proj-icon-teal-bg: rgba(45, 212, 191, 0.18);
+  --proj-icon-teal-fg: #5eead4;
+  --proj-icon-teal-swatch: #2dd4bf;
+  --proj-icon-copper-bg: rgba(251, 146, 60, 0.18);
+  --proj-icon-copper-fg: #fdba74;
+  --proj-icon-copper-swatch: #fb923c;
 
   --message-surface: #18181d;
   --message-foreground: #f4f4f5;

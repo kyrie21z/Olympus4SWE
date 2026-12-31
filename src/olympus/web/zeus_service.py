@@ -23,11 +23,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 from olympus.core.contracts import (
     ApprovalTarget,
     DelegationRecord,
     GoalSpec,
+    ProjectIconSpec,
     ProjectRecord,
     RunStatus,
     UnresolvedBlockerInfo,
@@ -83,6 +85,11 @@ from olympus.session.zeus import (
 )
 from olympus.session.zeus_contracts import AsyncDelegationCompletionEvent
 from olympus.web.project_git_diff import collect_project_git_diff
+from olympus.web.project_icons import (
+    read_custom_project_icon,
+    remove_custom_project_icon_file,
+    save_custom_project_icon,
+)
 from olympus.web.supervisor import RunSupervisor
 from olympus.web.zeus_completion_report import (
     build_completion_summary_prompts,
@@ -121,6 +128,7 @@ from olympus.web.zeus_schemas import (
     UpdateNyxProjectRequest,
     UpdateProfileRequest,
     UpdateProjectAliasesRequest,
+    UpdateProjectIconRequest,
     UpdateZeusRuntimeConfigRequest,
     UpdateZeusThreadRequest,
     UpsertNyxLessonRequest,
@@ -136,6 +144,7 @@ from olympus.web.zeus_schemas import (
     ZeusEngineStatusResponse,
     ZeusHandoffRequest,
     ZeusMessageView,
+    ZeusProjectIconView,
     ZeusProjectListResponse,
     ZeusProjectMessagesResponse,
     ZeusProjectResponse,
@@ -1671,6 +1680,7 @@ class ZeusWebBridge:
             description=_extract_project_description(vault, project.slug),
             default_workspace_mode=project.default_workspace_mode,
             aliases=list(project.aliases),
+            icon=self._project_icon_view(project),
             message_count=(message_counts or {}).get(project.project_id, 0),
             is_archived=(project.status == "archived"),
             updated_at=_iso(project.updated_at) or "",
@@ -1680,6 +1690,23 @@ class ZeusWebBridge:
             latest_run_id=latest_run_id,
             recent_runs=recent_runs,
         )
+
+    @staticmethod
+    def _project_icon_view(project: ProjectRecord) -> ZeusProjectIconView:
+        icon = project.icon
+        if icon.kind == "preset":
+            return ZeusProjectIconView(
+                kind="preset",
+                preset_name=icon.preset_name,
+                preset_color=icon.preset_color or "slate",
+            )
+        if icon.kind == "custom" and icon.filename:
+            ver = f"?v={quote(icon.version, safe='')}" if icon.version else ""
+            return ZeusProjectIconView(
+                kind="custom",
+                custom_url=f"/api/zeus/projects/{quote(project.slug, safe='')}/icon{ver}",
+            )
+        return ZeusProjectIconView(kind="default")
 
     # ---- Zeus APIs ----------------------------------------------------------
 
@@ -3027,6 +3054,92 @@ class ZeusWebBridge:
                 message_counts=msg_counts,
             )
         )
+
+    def update_project_icon(
+        self,
+        slug: str,
+        req: UpdateProjectIconRequest,
+    ) -> ZeusProjectResponse:
+        store = self._writable_store()
+        project = store.find_project(slug)
+        if project is None:
+            raise NotFoundError(f"Project '{slug}' not found")
+        old_filename = project.icon.filename if project.icon.kind == "custom" else None
+        if req.kind == "default":
+            new_icon = ProjectIconSpec(kind="default")
+        else:
+            new_icon = ProjectIconSpec(
+                kind="preset",
+                preset_name=req.preset_name,
+                preset_color=req.preset_color or "slate",
+                updated_at=utc_now(),
+            )
+        updated = store.update_project_icon(project.project_id, new_icon)
+        if old_filename:
+            remove_custom_project_icon_file(self.olympus_home, old_filename)
+        vault = self._vault()
+        delegations = store.list_delegations()
+        escalations = store.list_escalations()
+        msg_counts = store.count_project_zeus_messages()
+        self._bump_version()
+        return ZeusProjectResponse(
+            project=self._project_project_view(
+                updated,
+                vault=vault,
+                delegations=delegations,
+                escalations=escalations,
+                message_counts=msg_counts,
+            )
+        )
+
+    def upload_project_icon(
+        self,
+        slug: str,
+        raw: bytes,
+    ) -> ZeusProjectResponse:
+        store = self._writable_store()
+        project = store.find_project(slug)
+        if project is None:
+            raise NotFoundError(f"Project '{slug}' not found")
+        old_filename = project.icon.filename if project.icon.kind == "custom" else None
+        new_icon = save_custom_project_icon(self.olympus_home, project.slug, raw)
+        try:
+            updated = store.update_project_icon(project.project_id, new_icon)
+        except Exception:
+            if new_icon.filename and new_icon.filename != old_filename:
+                remove_custom_project_icon_file(self.olympus_home, new_icon.filename)
+            raise
+        if old_filename and old_filename != new_icon.filename:
+            remove_custom_project_icon_file(self.olympus_home, old_filename)
+        vault = self._vault()
+        delegations = store.list_delegations()
+        escalations = store.list_escalations()
+        msg_counts = store.count_project_zeus_messages()
+        self._bump_version()
+        return ZeusProjectResponse(
+            project=self._project_project_view(
+                updated,
+                vault=vault,
+                delegations=delegations,
+                escalations=escalations,
+                message_counts=msg_counts,
+            )
+        )
+
+    def delete_project_icon(self, slug: str) -> ZeusProjectResponse:
+        return self.update_project_icon(slug, UpdateProjectIconRequest(kind="default"))
+
+    def read_project_icon(self, slug: str) -> tuple[bytes, str, dict[str, str]]:
+        store = self._readonly_store()
+        project = store.find_project(slug)
+        if project is None:
+            raise NotFoundError(f"Project '{slug}' not found")
+        if project.icon.kind != "custom" or not project.icon.filename:
+            raise NotFoundError(f"Project '{slug}' has no custom icon")
+        try:
+            return read_custom_project_icon(self.olympus_home, project.icon.filename)
+        except FileNotFoundError as exc:
+            raise NotFoundError(str(exc)) from exc
 
     def list_digests(
         self,

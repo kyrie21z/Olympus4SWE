@@ -55,6 +55,7 @@ from olympus.session.attachments import (
 )
 from olympus.stages.align import has_pending_resynthesis
 from olympus.web.demos import list_benchmark_presets, materialize_benchmark_demo, seed_demo_runs
+from olympus.web.project_icons import MAX_PROJECT_ICON_BYTES
 from olympus.web.projection import (
     FederatedWorkspaceIndex,
     build_board_payload,
@@ -118,6 +119,7 @@ from olympus.web.zeus_schemas import (
     UpdateNyxProjectRequest,
     UpdateProfileRequest,
     UpdateProjectAliasesRequest,
+    UpdateProjectIconRequest,
     UpdateZeusRuntimeConfigRequest,
     UpdateZeusThreadRequest,
     UpsertNyxLessonRequest,
@@ -2693,6 +2695,77 @@ def create_fastapi_app(
         payload: UpdateProjectAliasesRequest,
     ) -> ZeusProjectResponse:
         return service.zeus_bridge.update_project_aliases(slug, payload)
+
+    @api.patch(
+        "/api/zeus/projects/{slug}/icon",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def update_zeus_project_icon(
+        slug: str,
+        payload: UpdateProjectIconRequest,
+    ) -> ZeusProjectResponse:
+        return service.zeus_bridge.update_project_icon(slug, payload)
+
+    @api.post(
+        "/api/zeus/projects/{slug}/icon/upload",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    async def upload_zeus_project_icon(
+        slug: str,
+        request: Request,
+    ) -> ZeusProjectResponse:
+        _enforce_same_origin_upload(request)
+        content_type = request.headers.get("content-type", "")
+        is_multipart = "multipart/form-data" in content_type.lower()
+        max_wire_bytes = (
+            MAX_PROJECT_ICON_BYTES + MULTIPART_OVERHEAD_BYTES
+            if is_multipart
+            else MAX_PROJECT_ICON_BYTES
+        )
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw is not None:
+            with contextlib.suppress(ValueError):
+                if int(content_length_raw) > max_wire_bytes:
+                    raise AttachmentTooLargeError(
+                        "Project icon exceeds maximum allowed size of 512 KB."
+                    )
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_wire_bytes:
+                raise AttachmentTooLargeError(
+                    "Project icon exceeds maximum allowed size of 512 KB."
+                )
+        raw_body = bytes(buf)
+        if is_multipart:
+            file_bytes, _mp_filename = parse_multipart_first_file(raw_body, content_type)
+        else:
+            file_bytes = raw_body
+        return service.zeus_bridge.upload_project_icon(slug, file_bytes)
+
+    @api.get(
+        "/api/zeus/projects/{slug}/icon",
+        responses=read_responses,
+    )
+    def get_zeus_project_icon(slug: str) -> Response:
+        data, mime_type, headers = service.zeus_bridge.read_project_icon(slug)
+        return Response(
+            content=data,
+            media_type=mime_type,
+            headers=headers,
+        )
+
+    @api.delete(
+        "/api/zeus/projects/{slug}/icon",
+        response_model=ZeusProjectResponse,
+        responses=write_responses,
+    )
+    def delete_zeus_project_icon(slug: str) -> ZeusProjectResponse:
+        return service.zeus_bridge.delete_project_icon(slug)
 
     @api.get(
         "/api/zeus/digests",

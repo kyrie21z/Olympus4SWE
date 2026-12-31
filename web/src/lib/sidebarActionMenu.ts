@@ -9,6 +9,7 @@ export type ProjectMenuActionId =
   | "open-rail"
   | "open-runs"
   | "copy-path"
+  | "change-icon"
   | "rename"
   | "archive"
   | "unarchive";
@@ -40,7 +41,8 @@ export function buildProjectActionMenuItems(project: {
   if (project.root_path && project.root_path.trim().length > 0) {
     items.push({ id: "copy-path", label: "复制路径" });
   }
-  items.push({ id: "rename", label: "重命名", separatorBefore: true });
+  items.push({ id: "change-icon", label: "更改图标...", separatorBefore: true });
+  items.push({ id: "rename", label: "重命名" });
   if (project.is_archived) {
     items.push({ id: "unarchive", label: "恢复项目", tone: "primary" });
   } else {

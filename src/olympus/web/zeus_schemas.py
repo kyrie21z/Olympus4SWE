@@ -14,6 +14,9 @@ from pydantic import Field, model_validator
 from olympus.core.contracts import (
     DelegationKind,
     DelegationStatus,
+    ProjectIconColor,
+    ProjectIconKind,
+    ProjectIconPresetName,
     StrictModel,
     UnresolvedBlockerInfo,
     WorkspaceModeName,
@@ -271,6 +274,30 @@ class ZeusProjectRunSummary(StrictModel):
     delegation_id: str | None = None
 
 
+class ZeusProjectIconView(StrictModel):
+    kind: ProjectIconKind = "default"
+    preset_name: ProjectIconPresetName | None = None
+    preset_color: ProjectIconColor | None = None
+    custom_url: str | None = None
+
+
+class UpdateProjectIconRequest(StrictModel):
+    kind: Literal["default", "preset"]
+    preset_name: ProjectIconPresetName | None = None
+    preset_color: ProjectIconColor | None = None
+
+    @model_validator(mode="after")
+    def _validate_request(self) -> UpdateProjectIconRequest:
+        if self.kind == "preset":
+            if self.preset_name is None:
+                raise ValueError("preset_name is required when kind is 'preset'.")
+            if self.preset_color is None:
+                self.preset_color = "slate"
+        elif self.preset_name is not None or self.preset_color is not None:
+            raise ValueError("preset_name and preset_color must be omitted when kind is 'default'.")
+        return self
+
+
 class ZeusProjectView(StrictModel):
     project_id: str
     slug: str
@@ -279,6 +306,7 @@ class ZeusProjectView(StrictModel):
     description: str = ""
     default_workspace_mode: WorkspaceModeName
     aliases: list[str] = Field(default_factory=list)
+    icon: ZeusProjectIconView = Field(default_factory=ZeusProjectIconView)
     message_count: int = 0
     is_archived: bool
     updated_at: str
@@ -708,6 +736,7 @@ __all__ = [
     "UpdateNyxProjectRequest",
     "UpdateProfileRequest",
     "UpdateProjectAliasesRequest",
+    "UpdateProjectIconRequest",
     "UpdateZeusRuntimeConfigRequest",
     "UpdateZeusThreadRequest",
     "UpsertNyxLessonRequest",
@@ -720,6 +749,7 @@ __all__ = [
     "ZeusEngineStatusResponse",
     "ZeusHandoffRequest",
     "ZeusMessageView",
+    "ZeusProjectIconView",
     "ZeusProjectListResponse",
     "ZeusProjectMessagesResponse",
     "ZeusProjectResponse",

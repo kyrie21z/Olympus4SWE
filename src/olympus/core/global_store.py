@@ -14,6 +14,7 @@ from typing import Any, Literal
 from olympus.core.contracts import (
     DelegationRecord,
     DelegationStatus,
+    ProjectIconSpec,
     ProjectRecord,
     ProjectStatus,
     WorkspaceModeName,
@@ -83,6 +84,7 @@ CREATE TABLE IF NOT EXISTS projects (
     default_branch TEXT,
     default_workspace_mode TEXT NOT NULL DEFAULT 'brownfield',
     aliases_json TEXT NOT NULL DEFAULT '[]',
+    icon_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -474,11 +476,15 @@ class GlobalStore:
 
     @classmethod
     def _migrate_projects_columns(cls, conn: sqlite3.Connection) -> None:
-        """Idempotently add aliases_json to pre-existing projects tables."""
+        """Idempotently add additive columns to pre-existing projects tables."""
         cols = cls._table_columns(conn, "projects")
         if "aliases_json" not in cols:
             conn.execute(
                 "ALTER TABLE projects ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "icon_json" not in cols:
+            conn.execute(
+                "ALTER TABLE projects ADD COLUMN icon_json TEXT NOT NULL DEFAULT '{}'"
             )
 
     @classmethod
@@ -568,11 +574,37 @@ class GlobalStore:
             cleaned.append(item)
         return cleaned
 
+    @staticmethod
+    def _serialize_icon(icon: ProjectIconSpec) -> str:
+        if icon.kind == "default":
+            return "{}"
+        return icon.model_dump_json(exclude_none=True)
+
+    @staticmethod
+    def _parse_icon(raw_json: str | None) -> ProjectIconSpec:
+        if not raw_json:
+            return ProjectIconSpec()
+        try:
+            payload = json.loads(raw_json)
+        except ValueError:
+            return ProjectIconSpec()
+        if not isinstance(payload, dict) or not payload:
+            return ProjectIconSpec()
+        try:
+            return ProjectIconSpec.model_validate(payload)
+        except Exception:
+            return ProjectIconSpec()
+
     @classmethod
     def _project_from_row(cls, row: sqlite3.Row) -> ProjectRecord:
         keys = set(row.keys())
         raw_aliases = json.loads(str(row["aliases_json"] or "[]")) if "aliases_json" in keys else []
         aliases = cls._normalize_aliases(raw_aliases) if isinstance(raw_aliases, list) else []
+        icon = (
+            cls._parse_icon(str(row["icon_json"] or "{}"))
+            if "icon_json" in keys
+            else ProjectIconSpec()
+        )
         return ProjectRecord(
             project_id=str(row["project_id"]),
             slug=str(row["slug"]),
@@ -585,6 +617,7 @@ class GlobalStore:
             default_branch=row["default_branch"],
             default_workspace_mode=row["default_workspace_mode"],
             aliases=aliases,
+            icon=icon,
             created_at=datetime.fromisoformat(str(row["created_at"])),
             updated_at=datetime.fromisoformat(str(row["updated_at"])),
         )
@@ -726,8 +759,8 @@ class GlobalStore:
                     INSERT INTO projects (
                         project_id, slug, name, root_path, state_dir, context_path,
                         status, is_git_repo, default_branch, default_workspace_mode,
-                        aliases_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        aliases_json, icon_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.project_id,
@@ -741,6 +774,7 @@ class GlobalStore:
                         record.default_branch,
                         record.default_workspace_mode,
                         json.dumps(self._normalize_aliases(record.aliases), ensure_ascii=False),
+                        self._serialize_icon(record.icon),
                         record.created_at.isoformat(),
                         record.updated_at.isoformat(),
                     ),
@@ -837,6 +871,10 @@ class GlobalStore:
         """Replace a project's voice/spoken alias list."""
         return self.update_project(project_id, aliases=aliases)
 
+    def update_project_icon(self, project_id: str, icon: ProjectIconSpec) -> ProjectRecord:
+        """Persist a project's icon specification."""
+        return self.update_project(project_id, icon=icon)
+
     def update_project(
         self,
         project_id: str,
@@ -848,6 +886,7 @@ class GlobalStore:
         update_default_branch: bool = False,
         default_workspace_mode: WorkspaceModeName | None = None,
         aliases: Sequence[str] | None = None,
+        icon: ProjectIconSpec | None = None,
     ) -> ProjectRecord:
         """Update mutable project metadata fields."""
         now = utc_now().isoformat()
@@ -885,11 +924,21 @@ class GlobalStore:
                 if aliases is not None
                 else existing_aliases_json
             )
+            existing_icon_json = (
+                str(existing["icon_json"] or "{}")
+                if "icon_json" in set(existing.keys())
+                else "{}"
+            )
+            new_icon_json = (
+                self._serialize_icon(icon)
+                if icon is not None
+                else existing_icon_json
+            )
             conn.execute(
                 """
                 UPDATE projects
                 SET name = ?, status = ?, is_git_repo = ?, default_branch = ?,
-                    default_workspace_mode = ?, aliases_json = ?, updated_at = ?
+                    default_workspace_mode = ?, aliases_json = ?, icon_json = ?, updated_at = ?
                 WHERE project_id = ?
                 """,
                 (
@@ -899,6 +948,7 @@ class GlobalStore:
                     new_branch,
                     new_mode,
                     new_aliases_json,
+                    new_icon_json,
                     now,
                     project_id,
                 ),

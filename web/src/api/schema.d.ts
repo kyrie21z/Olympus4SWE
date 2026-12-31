@@ -755,6 +755,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/zeus/projects/{slug}/icon": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Zeus Project Icon */
+        get: operations["get_zeus_project_icon_api_zeus_projects__slug__icon_get"];
+        put?: never;
+        post?: never;
+        /** Delete Zeus Project Icon */
+        delete: operations["delete_zeus_project_icon_api_zeus_projects__slug__icon_delete"];
+        options?: never;
+        head?: never;
+        /** Update Zeus Project Icon */
+        patch: operations["update_zeus_project_icon_api_zeus_projects__slug__icon_patch"];
+        trace?: never;
+    };
+    "/api/zeus/projects/{slug}/icon/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upload Zeus Project Icon */
+        post: operations["upload_zeus_project_icon_api_zeus_projects__slug__icon_upload_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/zeus/projects/{slug}/messages": {
         parameters: {
             query?: never;
@@ -5729,6 +5765,18 @@ export interface components {
             /** Aliases */
             aliases?: string[];
         };
+        /** UpdateProjectIconRequest */
+        UpdateProjectIconRequest: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "default" | "preset";
+            /** Preset Color */
+            preset_color?: ("slate" | "amber" | "sky" | "emerald" | "violet" | "rose" | "teal" | "copper") | null;
+            /** Preset Name */
+            preset_name?: ("folder-git" | "terminal" | "code" | "cpu" | "database" | "globe" | "layers" | "rocket" | "shield" | "book-open" | "flask" | "sparkles" | "wrench" | "compass" | "box" | "activity" | "file-text" | "message-square") | null;
+        };
         /** UpdateZeusRuntimeConfigRequest */
         UpdateZeusRuntimeConfigRequest: {
             /** Auto Pull Project Drawer */
@@ -6516,6 +6564,21 @@ export interface components {
                 [key: string]: unknown;
             }[];
         };
+        /** ZeusProjectIconView */
+        ZeusProjectIconView: {
+            /** Custom Url */
+            custom_url?: string | null;
+            /**
+             * Kind
+             * @default default
+             * @enum {string}
+             */
+            kind: "default" | "preset" | "custom";
+            /** Preset Color */
+            preset_color?: ("slate" | "amber" | "sky" | "emerald" | "violet" | "rose" | "teal" | "copper") | null;
+            /** Preset Name */
+            preset_name?: ("folder-git" | "terminal" | "code" | "cpu" | "database" | "globe" | "layers" | "rocket" | "shield" | "book-open" | "flask" | "sparkles" | "wrench" | "compass" | "box" | "activity" | "file-text" | "message-square") | null;
+        };
         /** ZeusProjectListResponse */
         ZeusProjectListResponse: {
             /**
@@ -6616,6 +6679,7 @@ export interface components {
              * @default
              */
             description: string;
+            icon?: components["schemas"]["ZeusProjectIconView"];
             /** Is Archived */
             is_archived: boolean;
             /** Latest Run Id */
@@ -8808,6 +8872,197 @@ export interface operations {
                 "application/json": components["schemas"]["ArchiveProjectRequest"] | null;
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    get_zeus_project_icon_api_zeus_projects__slug__icon_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_zeus_project_icon_api_zeus_projects__slug__icon_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    update_zeus_project_icon_api_zeus_projects__slug__icon_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProjectIconRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZeusProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictResponse"];
+                };
+            };
+        };
+    };
+    upload_zeus_project_icon_api_zeus_projects__slug__icon_upload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

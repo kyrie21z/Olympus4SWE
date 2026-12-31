@@ -199,7 +199,15 @@ describe("sidebarActionMenu builders", () => {
     });
     assert.deepEqual(
       activeItems.map((i) => i.id),
-      ["mention-project", "open-rail", "open-runs", "copy-path", "rename", "archive"],
+      [
+        "mention-project",
+        "open-rail",
+        "open-runs",
+        "copy-path",
+        "change-icon",
+        "rename",
+        "archive",
+      ],
     );
 
     const archivedItems = buildProjectActionMenuItems({
@@ -208,7 +216,7 @@ describe("sidebarActionMenu builders", () => {
     });
     assert.deepEqual(
       archivedItems.map((i) => i.id),
-      ["open-runs", "copy-path", "rename", "unarchive"],
+      ["open-runs", "copy-path", "change-icon", "rename", "unarchive"],
     );
   });
 

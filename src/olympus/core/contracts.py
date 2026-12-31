@@ -1963,6 +1963,119 @@ class HermesTurnResult(StrictModel):
 
 WorkspaceModeName = Literal["brownfield", "greenfield", "spec_only"]
 ProjectStatus = Literal["active", "archived", "missing"]
+ProjectIconKind = Literal["default", "preset", "custom"]
+PROJECT_ICON_PRESET_NAMES: tuple[str, ...] = (
+    "folder-git",
+    "terminal",
+    "code",
+    "cpu",
+    "database",
+    "globe",
+    "layers",
+    "rocket",
+    "shield",
+    "book-open",
+    "flask",
+    "sparkles",
+    "wrench",
+    "compass",
+    "box",
+    "activity",
+    "file-text",
+    "message-square",
+)
+PROJECT_ICON_PRESET_COLORS: tuple[str, ...] = (
+    "slate",
+    "amber",
+    "sky",
+    "emerald",
+    "violet",
+    "rose",
+    "teal",
+    "copper",
+)
+ProjectIconPresetName = Literal[
+    "folder-git",
+    "terminal",
+    "code",
+    "cpu",
+    "database",
+    "globe",
+    "layers",
+    "rocket",
+    "shield",
+    "book-open",
+    "flask",
+    "sparkles",
+    "wrench",
+    "compass",
+    "box",
+    "activity",
+    "file-text",
+    "message-square",
+]
+ProjectIconColor = Literal[
+    "slate",
+    "amber",
+    "sky",
+    "emerald",
+    "violet",
+    "rose",
+    "teal",
+    "copper",
+]
+_SAFE_PROJECT_ICON_FILENAME_RE = re.compile(
+    r"^[a-z0-9][a-z0-9._-]{0,127}\.(?:png|jpg|jpeg|webp|svg)$"
+)
+_SAFE_PROJECT_ICON_VERSION_RE = re.compile(r"^[a-f0-9]{8,64}$")
+
+
+class ProjectIconSpec(StrictModel):
+    """Persisted visual icon configuration for a registered Olympus project."""
+
+    kind: ProjectIconKind = "default"
+    preset_name: ProjectIconPresetName | None = None
+    preset_color: ProjectIconColor | None = None
+    filename: str | None = None
+    version: str | None = None
+    updated_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _validate_icon_fields(self) -> Self:
+        if self.kind == "default":
+            if (
+                self.preset_name is not None
+                or self.preset_color is not None
+                or self.filename is not None
+                or self.version is not None
+            ):
+                raise ValueError(
+                    "Default project icon must not specify preset or custom icon fields."
+                )
+            return self
+        if self.kind == "preset":
+            if self.preset_name is None:
+                raise ValueError("Preset project icon requires preset_name.")
+            if self.preset_color is None:
+                self.preset_color = "slate"
+            if self.filename is not None or self.version is not None:
+                raise ValueError(
+                    "Preset project icon must not specify custom filename or version."
+                )
+            return self
+        if (
+            self.filename is None
+            or ".." in self.filename
+            or not _SAFE_PROJECT_ICON_FILENAME_RE.match(self.filename)
+        ):
+            raise ValueError("Custom project icon requires a safe basename filename.")
+        if self.preset_name is not None or self.preset_color is not None:
+            raise ValueError("Custom project icon must not specify preset fields.")
+        if self.version is not None and not _SAFE_PROJECT_ICON_VERSION_RE.match(self.version):
+            raise ValueError("Custom project icon version must be a lowercase hex digest.")
+        return self
+
+
 DelegationKind = Literal["project_hermes", "general_scratch"]
 DelegationStatus = Literal[
     "dispatched",
@@ -1989,6 +2102,7 @@ class ProjectRecord(StrictModel):
     default_branch: str | None = None
     default_workspace_mode: WorkspaceModeName = "brownfield"
     aliases: list[str] = Field(default_factory=list)
+    icon: ProjectIconSpec = Field(default_factory=ProjectIconSpec)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 

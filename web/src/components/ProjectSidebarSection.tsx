@@ -18,6 +18,7 @@ import {
   FolderGit2,
   MessageSquarePlus,
   MoreHorizontal,
+  Palette,
   PanelRightOpen,
   Pencil,
   Search,
@@ -63,6 +64,7 @@ import {
   writeExpandedProjects,
 } from "../lib/sidebarProjectTree";
 import { markRunReadAndVisited, useVisitedRuns } from "../state/unreadRuns";
+import { ProjectIconPicker } from "./ProjectIconPicker";
 import { Separator } from "./ui/separator";
 import { StatusDot } from "./ui/status-dot";
 
@@ -89,15 +91,38 @@ export interface ProjectSidebarSectionProps {
   onInteractionActiveChange?: (active: boolean) => void;
 }
 
-function projectTone(project: ZeusProjectView): "warn" | "live" | "ok" | "muted" {
-  if (project.is_archived) return "muted";
-  if ((project.active_run_count ?? 0) > 0 || project.active_delegation_count > 0) return "live";
-  if (project.pending_escalation_count > 0) return "warn";
-  return "muted";
-}
-
-function projectIsWorking(project: ZeusProjectView): boolean {
-  return !project.is_archived && ((project.active_run_count ?? 0) > 0 || project.active_delegation_count > 0);
+function resolveCollapsedProjectDot(
+  project: ZeusProjectView,
+  sortedRuns: readonly {
+    readonly presentation: {
+      readonly kind: string;
+      readonly dotTone: "live" | "warn" | "bad" | "ok" | "muted";
+      readonly pulse: boolean;
+    };
+  }[],
+): { tone: "live" | "warn" | "bad" | "ok"; pulse: boolean } | null {
+  if (project.is_archived) return null;
+  for (const item of sortedRuns) {
+    if (item.presentation.kind === "working") {
+      return { tone: "live", pulse: true };
+    }
+    if (item.presentation.kind === "approval") {
+      return { tone: "warn", pulse: false };
+    }
+    if (item.presentation.kind === "failed") {
+      return { tone: "bad", pulse: false };
+    }
+    if (item.presentation.kind === "unread") {
+      return { tone: "ok", pulse: false };
+    }
+  }
+  if ((project.active_run_count ?? 0) > 0 || project.active_delegation_count > 0) {
+    return { tone: "live", pulse: true };
+  }
+  if (project.pending_escalation_count > 0) {
+    return { tone: "warn", pulse: false };
+  }
+  return null;
 }
 
 function rootBasename(rootPath: string): string {
@@ -123,6 +148,7 @@ export function ProjectSidebarSection({
 }: ProjectSidebarSectionProps) {
   const t = useT();
   const [interaction, setInteraction] = useState<ProjectRowInteraction>({ kind: "idle" });
+  const [iconPickerSlug, setIconPickerSlug] = useState<string | null>(null);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [archivedFilterOverride, setArchivedFilterOverride] = useState<boolean | null>(null);
   const [projectQuery, setProjectQuery] = useState("");
@@ -227,9 +253,12 @@ export function ProjectSidebarSection({
 
   useEffect(() => {
     onInteractionActiveChange?.(
-      interaction.kind !== "idle" || busySlug !== null || filterFocused,
+      interaction.kind !== "idle" ||
+        iconPickerSlug !== null ||
+        busySlug !== null ||
+        filterFocused,
     );
-  }, [interaction.kind, busySlug, filterFocused, onInteractionActiveChange]);
+  }, [interaction.kind, iconPickerSlug, busySlug, filterFocused, onInteractionActiveChange]);
 
   useEffect(() => {
     return () => {
@@ -595,6 +624,10 @@ export function ProjectSidebarSection({
             if (ok) flashCopiedNotice(t("已复制路径"));
           });
           return;
+        case "change-icon":
+          closeInteraction();
+          setIconPickerSlug(project.slug);
+          return;
         case "rename":
           beginRename(project);
           return;
@@ -736,6 +769,8 @@ export function ProjectSidebarSection({
         return <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" />;
       case "copy-path":
         return <Copy className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "change-icon":
+        return <Palette className="size-3.5 shrink-0 text-muted-foreground" />;
       case "rename":
         return <Pencil className="size-3.5 shrink-0 text-muted-foreground" />;
       case "archive":
@@ -761,6 +796,7 @@ export function ProjectSidebarSection({
 
   const renderProjectRow = (proj: ZeusProjectView, archived: boolean) => {
     const isMenuOpen = interaction.kind === "menu" && interaction.slug === proj.slug;
+    const isIconPickerOpen = iconPickerSlug === proj.slug;
     const isRenaming = interaction.kind === "renaming" && interaction.slug === proj.slug;
     const isConfirmingArchive =
       interaction.kind === "confirm_archive" && interaction.slug === proj.slug;
@@ -902,12 +938,15 @@ export function ProjectSidebarSection({
       SIDEBAR_RUN_PREVIEW_COUNT,
     );
 
+    const collapsedDot =
+      !archived && !isExpanded ? resolveCollapsedProjectDot(proj, sortedRuns) : null;
+
     return (
       <li
         key={proj.project_id}
         data-project-group={proj.slug}
         data-expanded={isExpanded ? "true" : "false"}
-        className="flex min-w-0 flex-col"
+        className="flex min-w-0 flex-col gap-0.5"
       >
         <div
           data-project-row={proj.slug}
@@ -917,7 +956,7 @@ export function ProjectSidebarSection({
           onKeyDown={(e) => handleRowKeyDown(e, proj.slug)}
           className={cn(
             "group flex min-w-0 items-center gap-0.5 rounded-lg transition-colors",
-            isMenuOpen ? "bg-sidebar-row-selected" : "hover:bg-sidebar-row-hover",
+            isMenuOpen || isIconPickerOpen ? "bg-sidebar-row-selected" : "hover:bg-sidebar-row-hover",
             archived && "opacity-75 hover:opacity-100",
             isBusy && "pointer-events-none opacity-55",
           )}
@@ -943,16 +982,30 @@ export function ProjectSidebarSection({
             </button>
           )}
 
+          <ProjectIconPicker
+            project={proj}
+            open={isIconPickerOpen}
+            onOpenChange={(nextOpen) => {
+              if (nextOpen) {
+                setInteraction({ kind: "idle" });
+                setMenuPos(null);
+                setIconPickerSlug(proj.slug);
+              } else {
+                setIconPickerSlug((prev) => (prev === proj.slug ? null : prev));
+              }
+            }}
+            onProjectUpdated={onProjectUpdated}
+            archived={archived}
+            triggerClassName={archived ? "ml-2" : undefined}
+          />
+
           <button
             ref={(el) => {
               rowRefs.current[proj.slug] = el;
             }}
             type="button"
             data-project-slug={proj.slug}
-            className={cn(
-              "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 py-1.5 pr-1 text-left text-xs text-sidebar-foreground",
-              archived ? "pl-2.5" : "pl-0.5",
-            )}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 py-1.5 pl-1 pr-1.5 text-left text-sidebar-foreground"
             onClick={() => {
               if (archived) {
                 onOpenProjectRuns(proj.slug);
@@ -962,24 +1015,33 @@ export function ProjectSidebarSection({
             }}
             title={`@${proj.slug}`}
           >
-            <StatusDot
-              tone={projectTone(proj)}
-              pulse={projectIsWorking(proj)}
-              className="size-1.5"
-            />
-            <FolderGit2
-              className={cn(
-                "size-3.5 shrink-0",
-                archived ? "text-sidebar-muted-foreground" : "text-sidebar-muted-foreground/90",
-              )}
-            />
-            <span className="min-w-0 flex-1 truncate font-medium">{proj.name}</span>
-            {!archived && sortedRuns.length > 0 && (
+            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-sidebar-foreground">
+              {proj.name}
+            </span>
+            {!archived && (collapsedDot !== null || sortedRuns.length > 0) && (
               <span
                 data-force-hidden={isMenuOpen ? "true" : undefined}
-                className="hover-hide-on-action shrink-0 font-mono text-3xs tabular-nums text-sidebar-muted-foreground"
+                className="hover-hide-on-action shrink-0"
               >
-                {sortedRuns.length}
+                <span className="inline-flex items-center gap-1.5">
+                  {collapsedDot && (
+                    <span
+                      data-project-collapsed-dot={proj.slug}
+                      className="inline-flex items-center"
+                    >
+                      <StatusDot
+                        tone={collapsedDot.tone}
+                        pulse={collapsedDot.pulse}
+                        className="size-1.5"
+                      />
+                    </span>
+                  )}
+                  {sortedRuns.length > 0 && (
+                    <span className="font-mono text-3xs tabular-nums text-sidebar-muted-foreground">
+                      {sortedRuns.length}
+                    </span>
+                  )}
+                </span>
               </span>
             )}
           </button>
@@ -1078,7 +1140,7 @@ export function ProjectSidebarSection({
         {!archived && isExpanded && sortedRuns.length > 0 && (
           <ul
             data-project-run-list={proj.slug}
-            className="m-0 ml-3 flex min-w-0 list-none flex-col gap-0.5 border-l border-sidebar-border/60 py-0.5 pl-2"
+            className="m-0 ml-8 flex min-w-0 list-none flex-col gap-0.5 border-l border-sidebar-border py-0.5 pl-3"
           >
             {slicedRuns.visible.map(({ run, presentation }) => {
               const isRunMenuOpen =
@@ -1104,7 +1166,7 @@ export function ProjectSidebarSection({
                     }}
                     type="button"
                     data-sidebar-run-id={run.run_id}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-1.5 py-1 text-left text-xs text-sidebar-foreground/90 outline-none focus-visible:text-sidebar-foreground"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-1.5 py-1 text-left text-xs font-normal text-sidebar-foreground/75 outline-none transition-colors group-hover/run:text-sidebar-foreground focus-visible:text-sidebar-foreground"
                     title={`${run.title} (${run.run_id})`}
                     onClick={() => handleOpenRunRow(run)}
                   >
@@ -1119,7 +1181,10 @@ export function ProjectSidebarSection({
                         data-run-right-slot={presentation.statusLabel ? "status" : "time"}
                         data-force-hidden={isRunMenuOpen ? "true" : undefined}
                         className={cn(
-                          "hover-hide-on-action shrink-0 whitespace-nowrap font-mono text-3xs tabular-nums",
+                          "hover-hide-on-action shrink-0 whitespace-nowrap text-3xs",
+                          presentation.statusLabel
+                            ? "font-sans font-normal"
+                            : "font-mono tabular-nums",
                           presentation.statusTextClass,
                         )}
                       >
@@ -1166,7 +1231,7 @@ export function ProjectSidebarSection({
                     setShowAllRunsBySlug((prev) => ({ ...prev, [proj.slug]: !showAllRuns }))
                   }
                 >
-                  <span className="truncate font-mono tabular-nums">
+                  <span className="truncate font-sans tabular-nums">
                     {showAllRuns
                       ? t("收起")
                       : t("展开全部 ({count})", { count: slicedRuns.totalCount })}
@@ -1192,7 +1257,7 @@ export function ProjectSidebarSection({
         <span className="truncate">{t("项目")}</span>
         <div className="flex shrink-0 items-center gap-1.5">
           {copiedNotice && (
-            <span className="font-mono text-3xs normal-case text-success-foreground">
+            <span className="font-sans text-3xs normal-case text-success-foreground">
               {copiedNotice}
             </span>
           )}
@@ -1290,7 +1355,7 @@ export function ProjectSidebarSection({
               </p>
             )
           ) : (
-            <ul className="m-0 flex min-w-0 list-none flex-col gap-1 p-0" id="zeus-active-project-list">
+            <ul className="m-0 flex min-w-0 list-none flex-col gap-3 p-0" id="zeus-active-project-list">
               {activeProjects.map((proj) => renderProjectRow(proj, false))}
             </ul>
           )}

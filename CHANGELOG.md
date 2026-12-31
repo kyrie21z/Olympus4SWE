@@ -4,6 +4,42 @@ All notable changes to Olympus4SWE are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-30
+
+Official minor release consolidating post-`v0.6.2` (`4d25364d` → `c0a1868e`) L2 dynamic wave DAG refactoring, production Argus VisionQA runtime and deterministic forensics gating, Zeus read-only async completion auto-reporting with verified screenshots, Nyx 5-tier scoped context permissions, and pre-defense README/visual sync (`#726`, `#728`, `#730`, `#732`, `#733`).
+
+### Added
+
+- **Argus Production VisionQA & Deterministic Forensics Gate (`#728`).**
+  - Migrated the ~1.5k-LOC zero-new-dependency visual black-box runtime from evals into production `src/olympus/harness/vision_qa/` (`daemon.py`, `client.py`, `compositor.py`, `forensics.py`, `report.py`, `schemas.py`) and exposed the deterministic `olympus vision-qa` CLI subcommand family (`src/olympus/cli/vision_qa_cmd.py`).
+  - Hardened `os_bwrap` sandbox execution with `--no-sandbox`/`Popen` fallback and PID/PGID/socket/systemd-unit identity validation during unclosed session reaping.
+  - Wired atomic `sidecar_forensics.json` flushes into the deterministic verification gate (`discover_forensics_files`, `load_sidecar_forensics_bundles`), enforcing mandatory blocking on `pageerror`/`console_error`/`5xx`, preventing false positives on legitimate `4xx` responses, and failing closed to `unverified` when browser runtime dependencies are absent.
+- **Zeus Async Completion Auto-Report with Verified Screenshots (`#730`).**
+  - Added queued read-only Zeus completion reporting (`src/olympus/web/zeus_completion_report.py`, `enqueue_delegation_completion_report` in `src/olympus/web/zeus_service.py`) triggered on terminal async delegations and Council/escalation ruling resumes (`disable_tools=True`, `read_only=True`, hard anti-recursion, zero fake user bubbles, and deterministic fallback via `build_deterministic_completion_report` on LLM error).
+  - Embedded 1–4 representative `/api/projects/{slug}/verification-artifacts/...` screenshots with lightbox preview in L0 Markdown (`web/src/components/MarkdownContent.tsx`, `web/src/lib/markdownMedia.ts`), automatically staying clean plain text for backend-only deliveries.
+- **Nyx 5-Tier Scoped Context Hierarchy (`#732`).**
+  - Enforced deterministic `LessonLayerClass` filtering (`classify_lesson_layer`, `is_council_eligible_lesson`, `filter_council_rendered_brief`) in L1.5 Olympus Council to strip `coding_or_toolchain` lessons and preserve `100% WHAT / 0% HOW`.
+  - Added read-only scoped coding-pitfall injection (`WorkerNyxContextBundle`, `build_worker_nyx_context`) into L2 Hephaestus (`<=2` project coding lessons, `<=800` chars; zero global `profile.md`, cross-project, or archived bleed), while preserving 100% cold-start zero-Nyx isolation for L2.5 Argus.
+  - Hardened ASCII word boundaries for CJK-adjacent terms and preserved camelCase tokens in lesson classification/retrieval (`tests/unit/test_nyx_scoped_context_hierarchy.py`).
+- **Offline `v0.7.0` Release Visual Archive (`docs/releases/v0.7.0/`).**
+  - Added [`docs/releases/v0.7.0/README.md`](docs/releases/v0.7.0/README.md), zero-CDN interactive [`architecture-v07.html`](docs/releases/v0.7.0/architecture-v07.html), [`v06-to-v07-evolution.html`](docs/releases/v0.7.0/v06-to-v07-evolution.html), and archived live acceptance screenshots under `docs/assets/v0.7.0/`.
+
+### Changed
+
+- **L2 Dynamic Wave DAG Refactor (`#726`, closes `#725`).**
+  - Folded constant `Zeus`/`Hermes` side columns into a 38px clickable top context breadcrumb (`ContextBreadcrumbModel`), dedicating 100% canvas width to dynamic execution waves (`buildWaveExecutionPlan`, `WaveExecutionPlan`) and Argus verification/retry loops (`web/src/components/DynamicExecutionGraph.tsx`, `web/src/lib/waveExecutionGraph.ts`, `web/tests/waveExecutionGraph.test.ts`).
+- **Pre-Defense Final Delivery & README Sync (`#733`).**
+  - Standardized canonical English entity names across the four README highlight headings (`Olympus Council`, `Zeus & Hermes`, `Argus`, `Nyx`) and upgraded the L2 cockpit animation (`docs/assets/v0.6.0/feature-l2-cockpit.webp`) to the dynamic wave DAG.
+- **Package, frontend, runtime, and OpenAPI version metadata.**
+  - Updated `pyproject.toml`, `uv.lock`, `olympus.__version__`, `web/package.json`, `/healthz`, FastAPI OpenAPI (`src/olympus/web/openapi.json`), `web/src/api/schema.d.ts`, `src/olympus/web/static/*`, and `tests/unit/test_version_release.py` from `0.6.2` to `0.7.0`.
+
+### Verified Live Acceptance Highlights
+
+- **BlackNote v2 `F8 + F11` end-to-end live verification (live `:8765` on latest `main`):**
+  - Delivered **F8 (B&W Knowledge Card Export)** and **F11 (`Ctrl+K` Global Command Palette)** end-to-end with `200/200` unit tests passing, `0` third-party dependencies added, and `6/6` original notes intact with zero data loss.
+  - Argus production VisionQA verified **84 real PNG screenshots** across Light, Dark, and `390px` viewports with **`0` `sidecar_forensics.json` errors** (`0` `pageerror`/`console_error`/`5xx`).
+  - Read-only Zeus completion auto-report emitted **14s** after terminal state with **4 verified real screenshots** embedded inline and lightbox-ready.
+
 ## [0.6.2] - 2026-12-30
 
 Patch release consolidating post-`v0.6.1` (`32727a9b` → `96492413`) core monolith modularization, `/tmp` portability and non-`bwrap` security hardening, live dogfood bugfixes verified on `blacknote-v2`, and finalized pre-defense submission materials (`#699`, `#703`, `#705`, `#711`–`#715`, `#717`).

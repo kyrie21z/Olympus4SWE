@@ -1,7 +1,7 @@
 {
   "name": "ariadne-web",
   "private": true,
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "Ariadne console: React 19 + TypeScript SPA built into src/olympus/web/static/",
   "type": "module",
   "packageManager": "pnpm@12.21.0",

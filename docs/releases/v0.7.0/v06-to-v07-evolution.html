@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Olympus4SWE v0.6.x → v0.7.0 演进对照与 BlackNote F8+F11 端到端实证计分卡</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%3E%3Cstyle%3E.frame%7Bfill%3A%23f2e2c8%3Bfill-opacity%3A.78%3Bstroke%3A%23a8621b%7D.peak%7Bstroke%3A%238a4d12%7D.base%7Bstroke%3A%23a8621b%3Bopacity%3A.9%7D.core%7Bfill%3A%238a4d12%7D%40media(prefers-color-scheme%3Adark)%7B.frame%7Bfill%3A%23372a18%3Bfill-opacity%3A.9%3Bstroke%3A%23d99a4c%7D.peak%7Bstroke%3A%23eebc7b%7D.base%7Bstroke%3A%23d99a4c%7D.core%7Bfill%3A%23eebc7b%7D%7D%3C%2Fstyle%3E%3Cpath%20class%3D%22frame%22%20d%3D%22M12%202L22%2012L12%2022L2%2012Z%22%20stroke-width%3D%221.65%22%20stroke-linejoin%3D%22miter%22%2F%3E%3Cpath%20class%3D%22peak%22%20d%3D%22M7.5%2014.25L12%207.75L16.5%2014.25%22%20stroke-width%3D%221.75%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20class%3D%22base%22%20d%3D%22M9%2016.5H15%22%20stroke-width%3D%221.5%22%20stroke-linecap%3D%22round%22%2F%3E%3Cpath%20class%3D%22core%22%20d%3D%22M12%2011.2L13.45%2012.65L12%2014.1L10.55%2012.65Z%22%2F%3E%3C%2Fsvg%3E" />
+<style>
+  :root {
+    --bg: #f8f7f4;
+    --surface: #ffffff;
+    --surface-2: #f2f0ea;
+    --surface-3: #e8e4da;
+    --fg: #14181f;
+    --fg-muted: #4b5563;
+    --fg-subtle: #6b7280;
+    --line: #e2ddd3;
+    --line-strong: #cfc8ba;
+    --gold: #a16207;
+    --gold-bg: rgba(161, 98, 7, 0.10);
+    --gold-border: rgba(161, 98, 7, 0.30);
+    --brand-frame-fill: #f2e2c8;
+    --brand-frame-stroke: #a8621b;
+    --brand-peak-stroke: #8a4d12;
+    --brand-base-stroke: #a8621b;
+    --brand-core-fill: #8a4d12;
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.09);
+    --teal-border: rgba(15, 118, 110, 0.28);
+    --indigo: #4338ca;
+    --indigo-bg: rgba(67, 56, 202, 0.09);
+    --indigo-border: rgba(67, 56, 202, 0.28);
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.10);
+    --ok-border: rgba(21, 128, 61, 0.28);
+    --warn: #c2410c;
+    --warn-bg: rgba(194, 65, 12, 0.10);
+    --warn-border: rgba(194, 65, 12, 0.32);
+    --danger: #b91c1c;
+    --danger-bg: rgba(185, 28, 28, 0.09);
+    --danger-border: rgba(185, 28, 28, 0.28);
+    --radius: 14px;
+    --shadow: 0 1px 2px rgba(20, 24, 31, 0.05), 0 10px 26px rgba(20, 24, 31, 0.05);
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --surface-3: #20293c;
+      --fg: #edf0f5;
+      --fg-muted: #9aa5b8;
+      --fg-subtle: #78849a;
+      --line: #253045;
+      --line-strong: #364561;
+      --gold: #eab308;
+      --gold-bg: rgba(234, 179, 8, 0.12);
+      --gold-border: rgba(234, 179, 8, 0.34);
+      --brand-frame-fill: #372a18;
+      --brand-frame-stroke: #d99a4c;
+      --brand-peak-stroke: #eebc7b;
+      --brand-base-stroke: #d99a4c;
+      --brand-core-fill: #eebc7b;
+      --teal: #2dd4bf;
+      --teal-bg: rgba(45, 212, 191, 0.12);
+      --teal-border: rgba(45, 212, 191, 0.34);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.12);
+      --indigo-border: rgba(129, 140, 248, 0.34);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-border: rgba(52, 211, 153, 0.34);
+      --warn: #fb923c;
+      --warn-bg: rgba(251, 146, 60, 0.14);
+      --warn-border: rgba(251, 146, 60, 0.38);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.13);
+      --danger-border: rgba(248, 113, 113, 0.34);
+      --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #181f2e;
+    --surface-3: #20293c;
+    --fg: #edf0f5;
+    --fg-muted: #9aa5b8;
+    --fg-subtle: #78849a;
+    --line: #253045;
+    --line-strong: #364561;
+    --gold: #eab308;
+    --gold-bg: rgba(234, 179, 8, 0.12);
+    --gold-border: rgba(234, 179, 8, 0.34);
+    --brand-frame-fill: #372a18;
+    --brand-frame-stroke: #d99a4c;
+    --brand-peak-stroke: #eebc7b;
+    --brand-base-stroke: #d99a4c;
+    --brand-core-fill: #eebc7b;
+    --teal: #2dd4bf;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: rgba(45, 212, 191, 0.34);
+    --indigo: #818cf8;
+    --indigo-bg: rgba(129, 140, 248, 0.12);
+    --indigo-border: rgba(129, 140, 248, 0.34);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --ok-border: rgba(52, 211, 153, 0.34);
+    --warn: #fb923c;
+    --warn-bg: rgba(251, 146, 60, 0.14);
+    --warn-border: rgba(251, 146, 60, 0.38);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.13);
+    --danger-border: rgba(248, 113, 113, 0.34);
+    --shadow: 0 4px 24px rgba(0, 0, 0, 0.36);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--fg);
+    font-family: var(--sans); font-size: 14px; line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+  }
+  code, .mono { font-family: var(--mono); font-size: 0.9em; }
+  a { color: var(--teal); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar-inner {
+    max-width: 1240px; margin: 0 auto; padding: 11px 22px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
+  .brand-mark { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .brand-mark svg { display: block; width: 26px; height: 26px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg-muted);
+  }
+  .badge.gold { background: var(--gold-bg); border-color: var(--gold-border); color: var(--gold); }
+  .badge.teal { background: var(--teal-bg); border-color: var(--teal-border); color: var(--teal); }
+  .badge.indigo { background: var(--indigo-bg); border-color: var(--indigo-border); color: var(--indigo); }
+  .badge.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok); }
+  .badge.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn); }
+
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex; padding: 3px; border-radius: 10px;
+    background: var(--surface-2); border: 1px solid var(--line);
+  }
+  .seg button {
+    border: 0; background: transparent; color: var(--fg-muted);
+    font: inherit; font-size: 12px; font-weight: 600;
+    padding: 4px 10px; border-radius: 7px; cursor: pointer;
+  }
+  .seg button.active { background: var(--surface); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 28px 22px 64px; }
+
+  .hero {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 18px; padding: 26px 28px; box-shadow: var(--shadow);
+  }
+  .hero-kicker { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .hero h1 { margin: 8px 0 8px; font-size: 27px; line-height: 1.25; letter-spacing: -0.02em; }
+  .hero p { margin: 0; color: var(--fg-muted); max-width: 960px; font-size: 14.5px; }
+
+  .pillar-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px;
+    margin-top: 20px;
+  }
+  .pillar {
+    background: var(--surface-2); border: 1px solid var(--line);
+    border-radius: 12px; padding: 14px 16px;
+  }
+  .pillar .p-tag { font-size: 11px; font-weight: 700; color: var(--fg-subtle); text-transform: uppercase; letter-spacing: 0.04em; }
+  .pillar .p-title { font-size: 15px; font-weight: 800; margin: 4px 0 4px; }
+  .pillar .p-desc { font-size: 12.5px; color: var(--fg-muted); }
+
+  .section { margin-top: 28px; }
+  .section-head {
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+  }
+  .section-head h2 { margin: 0; font-size: 19px; letter-spacing: -0.015em; }
+  .section-head .sub { color: var(--fg-muted); font-size: 13px; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow);
+  }
+  .card.accent { border-color: var(--ok-border); }
+  .card h3 { margin: 0 0 8px; font-size: 15.5px; }
+  .card p { margin: 0 0 10px; color: var(--fg-muted); font-size: 13.5px; }
+
+  .metric-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+  .metric-pill {
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+  }
+  .metric-pill .ml { font-size: 11px; color: var(--fg-subtle); font-weight: 600; }
+  .metric-pill .mv { font-size: 17px; font-weight: 800; margin-top: 2px; }
+
+  .quote-strip {
+    margin-top: 12px; padding: 11px 14px; border-radius: 10px;
+    background: var(--surface-2); border-left: 3px solid var(--ok);
+    font-size: 12.5px; color: var(--fg-muted);
+  }
+
+  .bar-row { display: grid; grid-template-columns: 200px 1fr 88px; align-items: center; gap: 10px; margin: 10px 0; font-size: 12.5px; }
+  .bar-track { height: 11px; background: var(--surface-2); border-radius: 999px; overflow: hidden; border: 1px solid var(--line); }
+  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--teal), var(--ok)); }
+  .bar-fill.gold { background: linear-gradient(90deg, var(--gold), var(--warn)); }
+  .bar-fill.indigo { background: linear-gradient(90deg, var(--indigo), var(--teal)); }
+
+  .filter-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip {
+    border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg-muted);
+    border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 12px; font-weight: 600;
+    cursor: pointer;
+  }
+  .chip.active { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+
+  .table-wrap {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 14px; overflow-x: auto; box-shadow: var(--shadow);
+  }
+  table { width: 100%; border-collapse: collapse; min-width: 760px; }
+  th, td {
+    text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line);
+    vertical-align: top; font-size: 13px;
+  }
+  th { background: var(--surface-2); font-size: 12px; color: var(--fg-subtle); font-weight: 700; }
+  tr:last-child td { border-bottom: 0; }
+  tr.hidden { display: none; }
+
+  .shot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .shot-card {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 14px; overflow: hidden; box-shadow: var(--shadow);
+  }
+  .shot-card img {
+    display: block; width: 100%; height: auto;
+    border-bottom: 1px solid var(--line); background: var(--surface-2);
+  }
+  .shot-cap { padding: 12px 14px; }
+  .shot-cap strong { display: block; font-size: 13.5px; margin-bottom: 3px; }
+  .shot-cap span { font-size: 12px; color: var(--fg-muted); }
+
+  .ladder {
+    display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 10px;
+  }
+  .rung {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 12px; padding: 12px 12px; box-shadow: var(--shadow);
+  }
+  .rung.current { border-color: var(--gold-border); background: var(--gold-bg); }
+  .rung .rv { font-family: var(--mono); font-weight: 800; font-size: 13px; margin-bottom: 4px; }
+  .rung .rt { font-weight: 700; font-size: 12.5px; margin-bottom: 4px; }
+  .rung .rd { font-size: 11.5px; color: var(--fg-muted); line-height: 1.45; }
+
+  .footer {
+    margin-top: 36px; padding-top: 18px; border-top: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    color: var(--fg-subtle); font-size: 12.5px;
+  }
+
+  @media (max-width: 1080px) {
+    .ladder { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .pillar-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 820px) {
+    .grid-2, .grid-3, .shot-grid { grid-template-columns: 1fr; }
+    .bar-row { grid-template-columns: 140px 1fr 76px; }
+  }
+  @media (max-width: 560px) {
+    .pillar-grid, .ladder { grid-template-columns: 1fr; }
+    .hero { padding: 20px; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="26" height="26" fill="none" data-slot="olympus-mark">
+          <path d="M12 2L22 12L12 22L2 12Z" fill="var(--brand-frame-fill)" fill-opacity="0.86" stroke="var(--brand-frame-stroke)" stroke-width="1.65" stroke-linejoin="miter" />
+          <path d="M7.5 14.25L12 7.75L16.5 14.25" stroke="var(--brand-peak-stroke)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M9 16.5H15" stroke="var(--brand-base-stroke)" stroke-opacity="0.9" stroke-width="1.5" stroke-linecap="round" />
+          <path d="M12 11.2L13.45 12.65L12 14.1L10.55 12.65Z" fill="var(--brand-core-fill)" />
+        </svg>
+      </div>
+      <span>Olympus4SWE</span>
+      <span class="badge gold">v0.6.x → v0.7.0</span>
+      <span class="badge teal">Offline · Zero-CDN</span>
+    </div>
+    <div class="controls">
+      <a class="badge" href="architecture-v07.html">← v0.7.0 全景架构</a>
+      <div class="seg" role="group" aria-label="Theme">
+        <button type="button" data-theme-btn="system" class="active">跟随系统</button>
+        <button type="button" data-theme-btn="light">亮色</button>
+        <button type="button" data-theme-btn="dark">暗色</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <div class="hero-kicker">
+      <span class="badge gold">Release Evolution &amp; Empirical Proof</span>
+      <span class="badge ok">PR #726 · #728 · #730 · #732 · #733</span>
+      <span class="badge teal">BlackNote v2 F8 + F11 Live Verified</span>
+    </div>
+    <h1><code>v0.6.x → v0.7.0</code> 四维演进对照与实机合体计分卡</h1>
+    <p>
+      自 <code>v0.6.2</code>（<code>4d25364d</code>）以来，<code>v0.7.0</code> 围绕<strong>画布效率、真机黑盒验货、完工主动交付、上下文权限边界</strong>四个核心维度完成闭环升级，并在真实线上 <code>:8765</code> 工作台完成了 <code>blacknote-v2</code> F8（黑白知识卡片导出）与 F11（<code>Ctrl+K</code> 全局命令面板）端到端合体交付实证。
+    </p>
+    <div class="pillar-grid">
+      <div class="pillar">
+        <div class="p-tag">维度 1 · PR #726</div>
+        <div class="p-title" style="color:var(--teal);">L2 动态波次 DAG</div>
+        <div class="p-desc">常量 <code>Zeus/Hermes</code> 列折叠为 38px 顶栏面包屑，100% 画布宽度归还波次执行与 Argus 验货回路。</div>
+      </div>
+      <div class="pillar">
+        <div class="p-tag">维度 2 · PR #728</div>
+        <div class="p-title" style="color:var(--warn);">Argus 生产级 VisionQA</div>
+        <div class="p-desc">~1.5k 行零新增依赖迁入生产 harness；原子 <code>sidecar_forensics.json</code> 强拦 <code>pageerror/console/5xx</code>。</div>
+      </div>
+      <div class="pillar">
+        <div class="p-tag">维度 3 · PR #730</div>
+        <div class="p-title" style="color:var(--ok);">Zeus 完工带图汇报</div>
+        <div class="p-desc">终态自动排队唤醒只读 Zeus，14s 内直出交付摘要与 1–4 张真实 Argus 截图（支持灯箱预览）。</div>
+      </div>
+      <div class="pillar">
+        <div class="p-tag">维度 4 · PR #732</div>
+        <div class="p-title" style="color:var(--indigo);">Nyx 五层上下文权限</div>
+        <div class="p-desc">Council 守住 <code>100% WHAT / 0% HOW</code>；Hephaestus 只读直注 <code>&lt;=2</code> 条/<code>&lt;=800</code> 字符编码坑；Argus 零记忆。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div>
+        <h2>1. BlackNote v2 连续三代实机验收演进（<code>v0.6.0 → v0.6.2 → v0.7.0</code>）</h2>
+        <div class="sub">同一真实产品代码库持续叠代演进：功能累加、零第三方依赖、原数据零损、真机视觉门禁零报错</div>
+      </div>
+      <span class="badge ok">200/200 绿灯 · 84 PNG 零报错</span>
+    </div>
+
+    <div class="grid-3">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <h3 style="margin:0;"><code>v0.6.0</code> 双轮跨轮实证</h3>
+          <span class="badge">基线</span>
+        </div>
+        <p>首次跑通 Nyx R1→R2 跨轮经验注入，R2 首次实现零排版返工一次过验。</p>
+        <div class="metric-list">
+          <div class="metric-pill"><div class="ml">产品单测</div><div class="mv">144 / 144</div></div>
+          <div class="metric-pill"><div class="ml">跨轮耗时</div><div class="mv">26m → 17m</div></div>
+          <div class="metric-pill"><div class="ml">Argus 验货</div><div class="mv">13/13 PASS</div></div>
+          <div class="metric-pill"><div class="ml">压测吞吐</div><div class="mv">772.0 RPS</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <h3 style="margin:0;"><code>v0.6.2</code> F9 模块化验证</h3>
+          <span class="badge teal">承上启下</span>
+        </div>
+        <p>四大核心单体拆解后于线上实机交付 F9（亮暗双主题、长文目录 TOC 与代码高亮）。</p>
+        <div class="metric-list">
+          <div class="metric-pill"><div class="ml">产品单测</div><div class="mv">173 / 173</div></div>
+          <div class="metric-pill"><div class="ml">Worker 超时</div><div class="mv">0 次</div></div>
+          <div class="metric-pill"><div class="ml">旧收据串台</div><div class="mv">0 次</div></div>
+          <div class="metric-pill"><div class="ml">后端 5xx</div><div class="mv">0 次</div></div>
+        </div>
+      </div>
+
+      <div class="card accent">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <h3 style="margin:0;"><code>v0.7.0</code> F8 + F11 合体实测</h3>
+          <span class="badge ok">当前版本</span>
+        </div>
+        <p>最新 <code>main</code> 于 <code>:8765</code> 完整交付 F8（黑白知识卡片导出）与 F11（<code>Ctrl+K</code> 全局命令面板）。</p>
+        <div class="metric-list">
+          <div class="metric-pill"><div class="ml">产品单测</div><div class="mv" style="color:var(--ok);">200 / 200</div></div>
+          <div class="metric-pill"><div class="ml">VisionQA 截图</div><div class="mv" style="color:var(--warn);">84 PNG · 0 错</div></div>
+          <div class="metric-pill"><div class="ml">Zeus 自动汇报</div><div class="mv" style="color:var(--teal);">14s · 4 图</div></div>
+          <div class="metric-pill"><div class="ml">依赖 / 数据损</div><div class="mv" style="color:var(--ok);">0 依赖 · 6/6 无损</div></div>
+        </div>
+        <div class="quote-strip">
+          <strong>实机验证结论：</strong>亮色、暗色与 <code>390px</code> 窄屏共 84 张真实 PNG 经 Argus 生产级 VisionQA 实跑全绿，<code>sidecar_forensics.json</code> 零报错；任务终态 14 秒后 Zeus 主动在 L0 输出结构化汇报并直出 4 张真实验货截图。
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div>
+        <h2>2. <code>v0.7.0</code> 实机验收截图档案（<code>docs/assets/v0.7.0/</code>）</h2>
+        <div class="sub">全部来自 <code>blacknote-v2</code> F8 + F11 真实 <code>:8765</code> 端到端交付实拍（离线相对路径直读，零外网依赖）</div>
+      </div>
+    </div>
+    <div class="shot-grid">
+      <figure class="shot-card" style="margin:0;">
+        <img src="../../assets/v0.7.0/zeus-auto-report-light.png" alt="Zeus 异步完工自动带图汇报" />
+        <figcaption class="shot-cap">
+          <strong>Zeus 异步完工自动带图汇报（#730）</strong>
+          <span>终态后 14s 由只读 Zeus 排队直出交付摘要与 4 张真实 <code>/verification-artifacts/</code> 验货图，支持灯箱预览。</span>
+        </figcaption>
+      </figure>
+      <figure class="shot-card" style="margin:0;">
+        <img src="../../assets/v0.7.0/zeus-l2-wave-dag.png" alt="L2 动态波次 DAG 与 38px 顶栏面包屑" />
+        <figcaption class="shot-cap">
+          <strong>L2 动态波次 DAG 与 38px 顶栏面包屑（#726）</strong>
+          <span><code>Zeus ▸ Hermes</code> 收拢至 38px 可点击顶栏，100% 画布宽度呈现波次执行与 Argus 验货回路。</span>
+        </figcaption>
+      </figure>
+      <figure class="shot-card" style="margin:0;">
+        <img src="../../assets/v0.7.0/blacknote-f11-cmdk-light.png" alt="BlackNote v2 F11 全局命令面板（亮色）" />
+        <figcaption class="shot-cap">
+          <strong>BlackNote v2 F11 <code>Ctrl+K</code> 全局命令面板（亮色）</strong>
+          <span>零第三方依赖实现快速检索与快捷动作，亮色模式通过 Argus VisionQA 视觉与零取证报错门禁。</span>
+        </figcaption>
+      </figure>
+      <figure class="shot-card" style="margin:0;">
+        <img src="../../assets/v0.7.0/blacknote-f11-cmdk-dark.png" alt="BlackNote v2 F11 全局命令面板（暗色）" />
+        <figcaption class="shot-cap">
+          <strong>BlackNote v2 F11 <code>Ctrl+K</code> 全局命令面板（暗色）</strong>
+          <span>暗色模式与 390px 窄屏同步通过 84 张 PNG 实机黑盒验货，原 6 篇历史笔记零损保留。</span>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div>
+        <h2>3. <code>v0.6.x → v0.7.0</code> 工程演进对照矩阵</h2>
+        <div class="sub">按架构维度筛选查看每个变更的演进前后对比与落地证据</div>
+      </div>
+      <div class="filter-bar" role="group" aria-label="Diff Filter">
+        <button type="button" class="chip active" data-row-filter="all">全部维度</button>
+        <button type="button" class="chip" data-row-filter="wave">L2 波次图</button>
+        <button type="button" class="chip" data-row-filter="vision">Argus VisionQA</button>
+        <button type="button" class="chip" data-row-filter="report">Zeus 汇报</button>
+        <button type="button" class="chip" data-row-filter="nyx">Nyx 权限</button>
+        <button type="button" class="chip" data-row-filter="docs">交付与文档</button>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:16%">演进维度</th>
+            <th style="width:27%"><code>v0.6.x</code> 现状</th>
+            <th style="width:37%"><code>v0.7.0</code> 升级后</th>
+            <th style="width:20%">代码与测试证据</th>
+          </tr>
+        </thead>
+        <tbody id="diff-body">
+          <tr data-row-cat="wave">
+            <td><strong>L2 执行图画布效率</strong><br /><span class="badge teal">#726</span></td>
+            <td>固定常量 <code>Zeus</code> / <code>Hermes</code> 列长期占用左侧水平画布，波次较多时需频繁横滚。</td>
+            <td>折叠为 <strong>38px 可点击顶栏面包屑</strong>（<code>ContextBreadcrumbModel</code>），<strong>100% 画布宽度</strong>留给动态执行波次与 Argus 验货/重试回路。</td>
+            <td><code>waveExecutionGraph.ts</code><br /><code>DynamicExecutionGraph.tsx</code><br /><code>waveExecutionGraph.test.ts</code></td>
+          </tr>
+          <tr data-row-cat="vision">
+            <td><strong>Argus 视觉验货运行时</strong><br /><span class="badge warn">#728</span></td>
+            <td>VisionQA 运行时仅位于 <code>tests/evals/vision_qa/</code> 评测目录，生产 Argus 未接管统一 CLI 与沙盒回收。</td>
+            <td>~1.5k 行零新增依赖核心迁入生产 <code>src/olympus/harness/vision_qa/</code> 与 <code>olympus vision-qa</code> CLI；适配 <code>os_bwrap</code> <code>--no-sandbox</code>/<code>Popen</code> 回落与 PID/PGID 校验安全回收。</td>
+            <td><code>harness/vision_qa/*</code><br /><code>cli/vision_qa_cmd.py</code><br /><code>test_vision_qa_production.py</code></td>
+          </tr>
+          <tr data-row-cat="vision">
+            <td><strong>确定性取证门禁</strong><br /><span class="badge warn">#728</span></td>
+            <td>缺乏跨步原子刷盘的 sidecar 取证门禁，偶发运行时错误或漏装浏览器依赖难以及时阻断。</td>
+            <td><code>sidecar_forensics.json</code> 即时原子刷盘；强制拦截 <code>pageerror</code> / <code>console_error</code> / <code>5xx</code>，对合法 <code>4xx</code> 防误杀，缺浏览器库秒退 <code>unverified</code>。</td>
+            <td><code>forensics.py</code><br /><code>verification_runner.py</code><br /><code>test_web_vision_qa_browser.py</code></td>
+          </tr>
+          <tr data-row-cat="report">
+            <td><strong>异步完工结果触达</strong><br /><span class="badge ok">#730</span></td>
+            <td>异步派单或升级裁决恢复完工后，用户需主动切入 L2 详情或翻看验货目录查看截图与结果。</td>
+            <td>终态自动排队唤醒只读 Zeus（<code>disable_tools=True, read_only=True</code>，硬反递归、零假用户气泡、LLM 异常确定性兜底），直出摘要与 1–4 张真实截图 + 灯箱预览（纯后端纯文字）。</td>
+            <td><code>zeus_completion_report.py</code><br /><code>zeus_service.py</code><br /><code>MarkdownContent.tsx</code><br /><code>test_zeus_completion_report.py</code></td>
+          </tr>
+          <tr data-row-cat="nyx">
+            <td><strong>L1.5 Council 上下文纯度</strong><br /><span class="badge indigo">#732</span></td>
+            <td>Four-Agent Align 注入的项目活跃教训可能混入底层实现/工具链坑，干扰需求阶段抽象讨论。</td>
+            <td>确定性 <code>LessonLayerClass</code>（<code>classify_lesson_layer</code> + <code>filter_council_rendered_brief</code>）在注入前剔除 <code>coding_or_toolchain</code>，从上下文层守住 <code>100% WHAT / 0% HOW</code>。</td>
+            <td><code>memory/contracts.py</code><br /><code>memory/retrieval.py</code><br /><code>stages/four_agent_align.py</code></td>
+          </tr>
+          <tr data-row-cat="nyx">
+            <td><strong>L2 工兵与 L2.5 验货隔离</strong><br /><span class="badge indigo">#732</span></td>
+            <td>编码工兵缺少受控的历史编码坑直注渠道，同类工程细节易在不同回合重复踩坑。</td>
+            <td><code>build_worker_nyx_context()</code> 只读精准直注 <code>&lt;=2</code> 条（<code>&lt;=800</code> 字符）本项目编码坑（零全局 <code>profile.md</code>/跨项目/归档泄露）；L2.5 Argus 保持 100% 冷启动零 Nyx。</td>
+            <td><code>worker_orchestrator.py</code><br /><code>test_nyx_scoped_context_hierarchy.py</code></td>
+          </tr>
+          <tr data-row-cat="docs">
+            <td><strong>对外文档与视觉动图</strong><br /><span class="badge gold">#733</span></td>
+            <td>README 亮点标题中英混排，L2 驾驶舱动图为旧版固定侧栏布局。</td>
+            <td>README 四组核心亮点统一规范英文实体名（Olympus Council / Hermes / Argus / Nyx），<code>feature-l2-cockpit.webp</code> 升级为新版动态波次 DAG 动图。</td>
+            <td><code>README.md</code><br /><code>docs/releases/v0.7.0/*</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div>
+        <h2>4. 代码库与自动化门禁基座成长（<code>v0.6.0 → v0.7.0</code>）</h2>
+        <div class="sub">功能演进与模块化同步推进，前后端单测与架构不变量全面覆盖</div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="bar-row">
+        <div>Python 源码模块 (<code>src/olympus</code>)</div>
+        <div class="bar-track"><div class="bar-fill" style="width:92%;"></div></div>
+        <div class="mono"><strong>113 → 143</strong></div>
+      </div>
+      <div class="bar-row">
+        <div>后端单测模块 (<code>tests/unit</code>)</div>
+        <div class="bar-track"><div class="bar-fill indigo" style="width:88%;"></div></div>
+        <div class="mono"><strong>119 → 126</strong></div>
+      </div>
+      <div class="bar-row">
+        <div>前端 TS/TSX 模块 (<code>web/src</code>)</div>
+        <div class="bar-track"><div class="bar-fill" style="width:96%;"></div></div>
+        <div class="mono"><strong>176 → 200</strong></div>
+      </div>
+      <div class="bar-row">
+        <div>前端单测用例 (<code>pnpm test</code>)</div>
+        <div class="bar-track"><div class="bar-fill gold" style="width:94%;"></div></div>
+        <div class="mono"><strong>113 → 163</strong></div>
+      </div>
+      <div class="bar-row">
+        <div>CI 架构不变量强检</div>
+        <div class="bar-track"><div class="bar-fill" style="width:100%;"></div></div>
+        <div class="mono"><strong>16 → 17/17</strong></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <div>
+        <h2>5. <code>v0.1.0 → v0.7.0</code> 版本演进阶梯</h2>
+        <div class="sub">每个里程碑均有可复现的离线归档与真实工程实证</div>
+      </div>
+    </div>
+    <div class="ladder">
+      <div class="rung">
+        <div class="rv">v0.1.0</div>
+        <div class="rt">确定性控制面</div>
+        <div class="rd">Pydantic 契约、DAG 校验、预算账本与单项目执行底座。</div>
+      </div>
+      <div class="rung">
+        <div class="rv">v0.2.0</div>
+        <div class="rt">多体与纯外部驱动</div>
+        <div class="rd">Zeus + Hermes 联邦编排、Nyx 本地上下文与双层工作台。</div>
+      </div>
+      <div class="rung">
+        <div class="rv">v0.3.0</div>
+        <div class="rt">原生 CLI + MCP</div>
+        <div class="rd">Hermes 持久控制面与端到端真实项目验证闭环。</div>
+      </div>
+      <div class="rung">
+        <div class="rv">v0.4.0</div>
+        <div class="rt">Rail → Fence</div>
+        <div class="rd">双驱动对齐、2 轮止损、Test-Diff 门禁与 -9,269 净减法。</div>
+      </div>
+      <div class="rung">
+        <div class="rv">v0.5.0</div>
+        <div class="rt">单框多项目真并发</div>
+        <div class="rd">分片 SQLite 写锁、多库冷对账与多体圆桌剧场。</div>
+      </div>
+      <div class="rung">
+        <div class="rv">v0.6.x</div>
+        <div class="rt">跨轮闭环与模块化</div>
+        <div class="rd">Nyx 自动采集注入、Council B1 浮雕与四大核心拆解。</div>
+      </div>
+      <div class="rung current">
+        <div class="rv" style="color:var(--gold);">v0.7.0</div>
+        <div class="rt">波次·视觉门禁·五层权限</div>
+        <div class="rd">L2 动态波次 DAG、生产 VisionQA、Zeus 带图汇报与 Nyx 五层隔离。</div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div>Olympus4SWE <code>v0.7.0</code> · Offline Self-Contained Evolution Archive · Canonical OlympusMark SVG</div>
+    <div><a href="README.md">Release README</a> · <a href="architecture-v07.html">v0.7.0 全景架构页</a> · <a href="../v0.6.0/v05-to-v06-evolution.html">v0.5 → v0.6 历史演进</a></div>
+  </footer>
+</main>
+
+<script>
+(function () {
+  const root = document.documentElement;
+  const themeBtns = document.querySelectorAll('[data-theme-btn]');
+  function setTheme(mode) {
+    if (mode === 'system') root.removeAttribute('data-theme');
+    else root.setAttribute('data-theme', mode);
+    themeBtns.forEach(b => b.classList.toggle('active', b.dataset.themeBtn === mode));
+  }
+  themeBtns.forEach(btn => btn.addEventListener('click', () => setTheme(btn.dataset.themeBtn)));
+
+  const chips = document.querySelectorAll('[data-row-filter]');
+  const rows = document.querySelectorAll('#diff-body tr');
+  chips.forEach(chip => {
+    chip.addEventListener('click', () => {
+      const f = chip.dataset.rowFilter;
+      chips.forEach(c => c.classList.toggle('active', c === chip));
+      rows.forEach(row => {
+        row.classList.toggle('hidden', f !== 'all' && row.dataset.rowCat !== f);
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>

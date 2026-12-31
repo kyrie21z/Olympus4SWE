@@ -24,6 +24,7 @@ export type ZeusTurnStatusResponse = Schemas["ZeusTurnStatusResponse"];
 export type SteerZeusThreadRequest = Schemas["SteerZeusThreadRequest"];
 export type ZeusSteerResponse = Schemas["ZeusSteerResponse"];
 export type CancelZeusTurnRequest = Schemas["CancelZeusTurnRequest"];
+export type ZeusProjectRunSummary = Schemas["ZeusProjectRunSummary"];
 export type ZeusProjectView = Schemas["ZeusProjectView"];
 export type ZeusProjectListResponse = Schemas["ZeusProjectListResponse"];
 export type ZeusProjectResponse = Schemas["ZeusProjectResponse"];

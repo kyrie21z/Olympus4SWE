@@ -2341,3 +2341,77 @@ def test_orch_backing_run_with_terminal_workers_never_regresses_or_pollutes(
     r_await = zeus.refresh_delegation(awaiting_del.delegation_id, allow_llm_summary=False)
     assert r_await["delegation"]["status"] == "awaiting_human"
     assert gstore.get_delegation(awaiting_del.delegation_id).status == "awaiting_human"
+
+
+def test_project_view_exposes_recent_runs_and_stream_recent_delegations(tmp_path: Path) -> None:
+    """Issue #738: ZeusProjectView.recent_runs & ZeusStreamSnapshot.recent_delegations."""
+    olympus_home = tmp_path / "olympus-home"
+    repo_root = tmp_path / "proj-sidebar"
+    repo_root.mkdir(parents=True)
+    run_store = RunStore(olympus_home / "runs.db")
+    app = AriadneApp(store=run_store, workspace_root=repo_root, olympus_home=olympus_home)
+
+    gstore = GlobalStore(olympus_home / "global.db")
+    thread = gstore.get_or_create_zeus_thread(thread_id="zt-sidebar-1", title="Zeus", pinned=True)
+    proj = gstore.create_project(
+        ProjectRecord(
+            slug="sidebar-alpha",
+            name="Sidebar Alpha",
+            root_path=str(repo_root),
+            state_dir=str(repo_root / ".olympus"),
+            context_path=str(olympus_home / "context" / "projects" / "sidebar-alpha.md"),
+        )
+    )
+
+    token_before = app.zeus_bridge.change_token()
+    run_running = run_store.create_run(
+        title="Implement flat tree",
+        workspace_root=repo_root,
+        workflow_name="full_sdlc_tdd",
+    )
+    run_store.set_run_status(run_running, RunStatus.RUNNING, actor="hermes", stage="execute")
+    run_waiting = run_store.create_run(
+        title="Approve spec ruling",
+        workspace_root=repo_root,
+        workflow_name="full_sdlc_tdd",
+    )
+    run_store.set_run_status(
+        run_waiting, RunStatus.AWAITING_HUMAN, actor="council", stage="align"
+    )
+    token_after = app.zeus_bridge.change_token()
+    assert token_after != token_before
+
+    delegation = gstore.create_delegation(
+        DelegationRecord(
+            delegation_id="del-sidebar-1",
+            zeus_thread_id=thread.thread_id,
+            project_id=proj.project_id,
+            kind="project_hermes",
+            objective="Implement flat tree",
+            status="running",
+            dispatched_run_ids=[run_running],
+        )
+    )
+    gstore.create_escalation(
+        EscalationPacket(
+            escalation_id="esc-sidebar-1",
+            delegation_id=delegation.delegation_id,
+            zeus_thread_id=thread.thread_id,
+            run_id=run_waiting,
+            project_id=proj.project_id,
+            scope="user_inbox",
+            category="approval",
+            status="awaiting_user",
+            question_summary="Approve flat tree contract?",
+        )
+    )
+
+    snap = app.zeus_bridge.build_stream_snapshot()
+    proj_view = next(p for p in snap.projects if p.slug == "sidebar-alpha")
+    by_id = {r.run_id: r for r in proj_view.recent_runs}
+    assert set(by_id.keys()) == {run_running, run_waiting}
+    assert by_id[run_running].status == "running"
+    assert by_id[run_running].delegation_id == delegation.delegation_id
+    assert by_id[run_waiting].status == "awaiting_human"
+    assert by_id[run_waiting].has_pending_escalation is True
+    assert any(d.delegation_id == delegation.delegation_id for d in snap.recent_delegations)

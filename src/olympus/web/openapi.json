@@ -13691,6 +13691,61 @@
         "title": "ZeusProjectResponse",
         "type": "object"
       },
+      "ZeusProjectRunSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "default": "",
+            "title": "Created At",
+            "type": "string"
+          },
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegation Id"
+          },
+          "has_pending_escalation": {
+            "default": false,
+            "title": "Has Pending Escalation",
+            "type": "boolean"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "default": "",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "workflow_name": {
+            "default": "",
+            "title": "Workflow Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "title",
+          "status"
+        ],
+        "title": "ZeusProjectRunSummary",
+        "type": "object"
+      },
       "ZeusProjectView": {
         "additionalProperties": false,
         "properties": {
@@ -13757,6 +13812,13 @@
           "project_id": {
             "title": "Project Id",
             "type": "string"
+          },
+          "recent_runs": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusProjectRunSummary"
+            },
+            "title": "Recent Runs",
+            "type": "array"
           },
           "root_path": {
             "title": "Root Path",
@@ -13984,6 +14046,13 @@
               "$ref": "#/components/schemas/ZeusQueuedMessageView"
             },
             "title": "Queued Messages",
+            "type": "array"
+          },
+          "recent_delegations": {
+            "items": {
+              "$ref": "#/components/schemas/ZeusDelegationView"
+            },
+            "title": "Recent Delegations",
             "type": "array"
           },
           "recent_digests": {

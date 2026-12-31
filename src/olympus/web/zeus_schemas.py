@@ -250,6 +250,17 @@ class ZeusQueuedMessageView(StrictModel):
     created_at: str
 
 
+class ZeusProjectRunSummary(StrictModel):
+    run_id: str
+    title: str
+    status: str
+    workflow_name: str = ""
+    updated_at: str = ""
+    created_at: str = ""
+    has_pending_escalation: bool = False
+    delegation_id: str | None = None
+
+
 class ZeusProjectView(StrictModel):
     project_id: str
     slug: str
@@ -265,6 +276,7 @@ class ZeusProjectView(StrictModel):
     active_run_count: int = 0
     pending_escalation_count: int = 0
     latest_run_id: str | None = None
+    recent_runs: list[ZeusProjectRunSummary] = Field(default_factory=list)
 
 
 class ZeusDriverStatus(StrictModel):
@@ -445,6 +457,7 @@ class ZeusStreamSnapshot(StrictModel):
     active_turns: list[ZeusTurnStatus]
     queued_messages: list[ZeusQueuedMessageView] = Field(default_factory=list)
     pending_escalations: list[EscalationView]
+    recent_delegations: list[ZeusDelegationView] = Field(default_factory=list)
     recent_digests: list[ZeusDigestView] = Field(default_factory=list)
     pending_escalation_count: int
     running_delegation_count: int
@@ -634,6 +647,7 @@ __all__ = [
     "ZeusProjectListResponse",
     "ZeusProjectMessagesResponse",
     "ZeusProjectResponse",
+    "ZeusProjectRunSummary",
     "ZeusProjectView",
     "ZeusQueuedMessageView",
     "ZeusRuntimeConfig",

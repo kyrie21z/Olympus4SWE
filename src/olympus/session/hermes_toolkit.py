@@ -139,6 +139,7 @@ class HermesToolkit(_HermesOrchestratorToolsMixin):
         self.dispatched_runs: list[HermesDispatchedRun] = []
         self.dispatch_requests: list[HermesDispatchRequest] = []
         self.tool_trace: list[dict[str, Any]] = []
+        self._last_passed_verification: dict[str, Any] | None = None
         self._control_specs = self._build_control_specs()
 
     def _build_control_specs(self) -> dict[str, ToolSpec]:

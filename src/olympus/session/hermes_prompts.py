@@ -151,6 +151,14 @@ physical primitives) as the PRIMARY default execution path, paired with first-cl
    - After builders finish, run `run_local_fast_checks` first for fast remediation hints, then
      call `run_independent_verification` (fresh-context external verifier using the project's
      out-of-repo verification vault and Test-Diff audit gate).
+   - **Authoritative PASS Finality (No Post-PASS Inspect Workers)**: Once
+     `run_independent_verification` returns `verdict == "pass"`, its tool response (`receipt`,
+     `receipt_summary`, `receipt_path`, `artifact_paths`) is ALREADY the authoritative final
+     evidence. **NEVER** call `spawn_worker` after `verdict == "pass"` to inspect
+     `verification/receipts` (which are masked by `os_bwrap` tmpfs inside worker sandboxes) or
+     to double-check/re-verify an already-passed result—doing so wastes time and draws a
+     spurious extra Fix Wave on the L2 dynamic wave graph. Proceed directly to your final
+     delivery summary.
    - Heavy independent verification is deterministically capped at 2 rounds: if Round 2 still
      reports blocking findings, stop immediately and escalate to Zeus/user with evidence.
 5. **Safety & Escalation**:
@@ -621,7 +629,10 @@ def build_hermes_orchestrator_specs() -> dict[str, ToolSpec]:
                 "inspection tools (read/grep/find/ls) ONLY with NO bash/shell; for any "
                 "command-based probe (git status, node -v, pytest, npm run check), set "
                 "read_only=false (e.g. worker_role='ops', workspace_isolation='shared', "
-                "optionally write_scope=[] with read-only instructions). Enforces "
+                "optionally write_scope=[] with read-only instructions). Do NOT spawn "
+                "workers to inspect out-of-repo verification/receipts (masked by os_bwrap "
+                "tmpfs inside worker sandboxes) or to re-verify after "
+                "run_independent_verification already returned verdict='pass'. Enforces "
                 "deterministic concurrency, recursion, write-scope mutual exclusion, "
                 "orchestrator-managed timeouts, and monotonic budget guardrails."
             ),
@@ -895,7 +906,11 @@ def build_hermes_orchestrator_specs() -> dict[str, ToolSpec]:
             description=(
                 "Launch a fresh-context external Independent Verifier against the workspace "
                 "using the out-of-repo LaunchCard, AcceptanceSpec, and Holdout Suite. "
-                "Deterministically capped at 2 rounds with automatic stop-loss escalation."
+                "Deterministically capped at 2 rounds with automatic stop-loss escalation. "
+                "When verdict='pass', the returned payload (receipt, receipt_summary, "
+                "receipt_path, artifact_paths) is already authoritative final evidence—"
+                "do NOT spawn another worker to inspect verification/receipts or re-verify; "
+                "proceed directly to the final delivery summary."
             ),
             parameters={
                 "type": "object",

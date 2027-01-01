@@ -14,6 +14,7 @@ from olympus.core.store import RunStore
 from olympus.harness import antigravity as agy_mod
 from olympus.harness.antigravity import (
     AntigravityDriver,
+    _effective_acp_timeout,
     antigravity_acp_available,
     antigravity_capabilities,
     resolve_antigravity_model_and_thinking,
@@ -247,6 +248,30 @@ for raw in sys.stdin:
                 "result": {
                     "stopReason": "end_turn",
                     "usage": {"inputTokens": 20, "outputTokens": 5},
+                },
+            })
+            continue
+        if prompt_text == "mutate_workspace":
+            # Simulate host-side MCP integrate_worker mutating the workspace during the turn.
+            Path("integrated_worker_output.py").write_text("VALUE = 42\n", encoding="utf-8")
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-mutate",
+                        "content": {"type": "text", "text": "integrated"},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 10, "outputTokens": 4},
                 },
             })
             continue
@@ -751,3 +776,113 @@ def test_acp_max_steps_handles_missing_message_id_and_pure_tool_loops(
     assert stopped.completed is False
     assert stopped.stop_reason == "max_steps_exceeded"
     assert stopped.steps_taken > 2
+
+
+def test_acp_read_only_mcp_orchestrator_skips_diff_gate_but_enforces_others(
+    acp_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agy_mod, "probe_bwrap_tmpfs", lambda: None)
+    driver = AntigravityDriver()
+    mcp_spec = McpServerSpec(name="olympus_hermes", url="http://127.0.0.1:18888/mcp")
+
+    # 1. Read-only MCP orchestrator (read_only=True, write_scope=[], mcp_servers=[...]):
+    # host-side MCP integrate_worker mutating the workspace must NOT fail DiffGate.
+    mcp_root = acp_agy.parent / "mcp_ro"
+    mcp_root.mkdir()
+    ok = driver.run_turn(
+        _req(
+            mcp_root,
+            "mutate_workspace",
+            read_only=True,
+            write_scope=[],
+            mcp_servers=[mcp_spec],
+        )
+    )
+    assert ok.completed is True
+    assert ok.stop_reason == "final_response"
+    assert (mcp_root / "workspace" / "integrated_worker_output.py").exists()
+
+    # 2. Non-MCP read-only turn (read_only=True, write_scope=[], mcp_servers=[]):
+    # DiffGate must still reject unexpected workspace mutations.
+    plain_ro_root = acp_agy.parent / "plain_ro"
+    plain_ro_root.mkdir()
+    rejected_ro = driver.run_turn(
+        _req(
+            plain_ro_root,
+            "mutate_workspace",
+            read_only=True,
+            write_scope=[],
+            mcp_servers=[],
+        )
+    )
+    assert rejected_ro.completed is False
+    assert "integrated_worker_output.py" in rejected_ro.stop_reason
+
+    # 3. Direct writable worker (read_only=False) even with MCP servers attached:
+    # DiffGate must remain enforced against write_scope.
+    writable_root = acp_agy.parent / "writable_mcp"
+    writable_root.mkdir()
+    rejected_writable = driver.run_turn(
+        _req(
+            writable_root,
+            "mutate_workspace",
+            read_only=False,
+            write_scope=["allowed_only.py"],
+            mcp_servers=[mcp_spec],
+        )
+    )
+    assert rejected_writable.completed is False
+    assert "integrated_worker_output.py" in rejected_writable.stop_reason
+
+
+def test_effective_acp_timeout_extends_for_mcp_and_preserves_short_timeouts(
+    acp_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    short_mcp = McpServerSpec(
+        name="short_mcp",
+        url="http://127.0.0.1:18888/mcp",
+        timeout_seconds=100,
+    )
+    long_mcp = McpServerSpec(
+        name="olympus_hermes",
+        url="http://127.0.0.1:18888/mcp",
+        timeout_seconds=930,
+    )
+
+    # Empty mcp_servers preserves base_timeout verbatim.
+    assert _effective_acp_timeout(600.0, []) == 600.0
+    assert _effective_acp_timeout(0.5, []) == 0.5
+
+    # Short test timeouts (< 60.0s) are preserved even when mcp_servers are present.
+    assert _effective_acp_timeout(0.5, [long_mcp]) == 0.5
+    assert _effective_acp_timeout(59.9, [long_mcp]) == 59.9
+
+    # MCP-backed orchestrator turns with base_timeout >= 60.0 extend to >= 2400.0
+    # and scale with max(spec.timeout_seconds) * 6.0.
+    assert _effective_acp_timeout(60.0, [short_mcp]) == 2400.0
+    assert _effective_acp_timeout(600.0, [short_mcp]) == 2400.0
+    assert _effective_acp_timeout(600.0, [short_mcp, long_mcp]) == 930.0 * 6.0
+    assert _effective_acp_timeout(7200.0, [long_mcp]) == 7200.0
+
+    # Verify _run_acp_turn wires the extended timeout into threading.Timer.
+    monkeypatch.setattr(agy_mod, "probe_bwrap_tmpfs", lambda: None)
+    observed_intervals: list[float] = []
+    real_timer = agy_mod.threading.Timer
+
+    def _capture_timer(
+        interval: float,
+        function: object,
+        args: object = None,
+        kwargs: object = None,
+    ) -> object:
+        observed_intervals.append(interval)
+        return real_timer(interval, function, args=args, kwargs=kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(agy_mod.threading, "Timer", _capture_timer)
+
+    driver = AntigravityDriver(print_timeout=600.0)
+    res_mcp = driver.run_turn(_req(acp_agy.parent, "hello", mcp_servers=[long_mcp]))
+    assert res_mcp.completed is True
+    res_plain = driver.run_turn(_req(acp_agy.parent, "hello", mcp_servers=[]))
+    assert res_plain.completed is True
+    assert observed_intervals == [930.0 * 6.0, 600.0]

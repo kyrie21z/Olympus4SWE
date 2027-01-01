@@ -69,6 +69,7 @@ from olympus.harness.benchmark_guard import (
 )
 from olympus.harness.diff_gate import (
     detect_escaping_symlinks,
+    evaluate_sandbox_changes,
     extract_test_diff_audit,
     run_diff_gate,
 )
@@ -2134,6 +2135,307 @@ class WorkerOrchestrator:
                     paths.append(cleaned)
         return paths
 
+    def _holdout_forbidden_abs_paths(self) -> tuple[str, ...]:
+        """Return absolute holdout vault paths that symlinks must never target."""
+        if self.holdout_vault.root.is_dir():
+            return collect_mask_targets(self.holdout_vault.root)
+        resolved = str(self.holdout_vault.root.expanduser().resolve())
+        lexical = str(self.holdout_vault.root.expanduser())
+        return (resolved,) if lexical == resolved else (resolved, lexical)
+
+    @staticmethod
+    def _is_pr_remediation_stop_loss_locked(state: _PrRemediationState) -> bool:
+        """Return True once remediation rounds are exhausted without a ``passed`` verdict."""
+        return (
+            len(state.remediated_shas) >= MAX_PR_REMEDIATION_ROUNDS
+            and state.last_status != "passed"
+        )
+
+    def _assert_branch_worktree_symlinks_clean(
+        self,
+        branch_wt: Path,
+        *,
+        extra_paths: Sequence[str] = (),
+    ) -> None:
+        """Fail closed if any changed, untracked, or tracked symlink escapes ``branch_wt``."""
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add(paths: Sequence[str]) -> None:
+            for item in paths:
+                if item and item not in seen:
+                    seen.add(item)
+                    candidates.append(item)
+
+        _add(extra_paths)
+        _, branch_changed = self._resolve_branch_diff_context(branch_wt)
+        _add(branch_changed)
+        _add(self._git_dirty_paths(branch_wt))
+
+        ls_res = self._run_git_cmd(
+            ["-c", "core.quotepath=false", "ls-files", "-s"],
+            cwd=branch_wt,
+        )
+        if ls_res.returncode == 0:
+            for raw_line in ls_res.stdout.splitlines():
+                if not raw_line.startswith("120000 ") or "\t" not in raw_line:
+                    continue
+                _, rel_path = raw_line.split("\t", 1)
+                if rel_path and rel_path not in seen:
+                    seen.add(rel_path)
+                    candidates.append(rel_path)
+
+        if not candidates:
+            return
+        symlink_violations = detect_escaping_symlinks(
+            branch_wt,
+            candidates,
+            forbidden_abs_paths=self._holdout_forbidden_abs_paths(),
+        )
+        if symlink_violations:
+            offending = ", ".join(
+                f"{v.path} -> {v.matched_pattern}" for v in symlink_violations
+            )
+            raise WorkerGuardrailError(
+                "Refusing operation on branch worktree with escaping/holdout-targeting "
+                f"symlink(s): {offending}"
+            )
+
+    def _assert_committed_symlinks_clean(
+        self,
+        repo_path: Path,
+        commit_sha: str,
+        symlink_entries: Sequence[tuple[str, str]],
+        *,
+        workspace_roots: Sequence[Path],
+        forbidden_abs_paths: Sequence[str],
+    ) -> None:
+        """Reject any committed git symlink blob escaping workspace roots or targeting vault."""
+        if not symlink_entries:
+            return
+        resolved_roots = [root.resolve() for root in workspace_roots]
+        masked_resolved = [Path(p).expanduser().resolve() for p in forbidden_abs_paths if p]
+        offending: list[str] = []
+
+        for rel_path, blob_sha in symlink_entries:
+            blob_res = self._run_git_cmd(["cat-file", "-p", blob_sha], cwd=repo_path)
+            if blob_res.returncode != 0:
+                raise WorkerGuardrailError(
+                    f"Failed to inspect committed symlink '{rel_path}' in commit "
+                    f"{commit_sha[:12]}: {(blob_res.stderr or blob_res.stdout).strip()[:200]}"
+                )
+            raw_target = blob_res.stdout
+            for ws_root, ws_resolved in zip(workspace_roots, resolved_roots, strict=True):
+                candidate = ws_root / rel_path
+                try:
+                    target_path = Path(raw_target)
+                    if not target_path.is_absolute():
+                        target_path = candidate.parent / target_path
+                    resolved_target = target_path.resolve()
+                except OSError as exc:
+                    offending.append(f"{rel_path} -> unresolvable symlink ({exc})")
+                    break
+
+                matched_masked = next(
+                    (
+                        str(masked)
+                        for masked in masked_resolved
+                        if resolved_target == masked or masked in resolved_target.parents
+                    ),
+                    None,
+                )
+                if matched_masked is not None:
+                    offending.append(f"{rel_path} -> {matched_masked}")
+                    break
+                if resolved_target != ws_resolved and ws_resolved not in resolved_target.parents:
+                    offending.append(f"{rel_path} -> {resolved_target}")
+                    break
+
+        if offending:
+            raise WorkerGuardrailError(
+                f"Diff Gate rejected commit {commit_sha[:12]} with escaping/holdout-targeting "
+                f"symlink(s): {', '.join(offending)}"
+            )
+
+    def _validate_worker_commits_diff_gate(
+        self,
+        *,
+        sandbox_path: Path,
+        branch_wt: Path,
+        branch_head: str,
+        worker_head: str,
+        detected_default: str | None,
+        allowed_write_scope: Sequence[str],
+        forbidden_globs: Sequence[str],
+        strict_scope: bool,
+        forbidden_abs_paths: Sequence[str],
+    ) -> None:
+        """Validate worker-authored commits in ``branch_head..worker_head`` via DiffGate."""
+        upstream_excludes: list[str] = []
+        upstream_candidates: list[str] = []
+        if detected_default:
+            upstream_candidates.extend([f"origin/{detected_default}", detected_default])
+        for fallback in ("origin/main", "main", "origin/master", "master"):
+            if fallback not in upstream_candidates:
+                upstream_candidates.append(fallback)
+        for ref in upstream_candidates:
+            chk = self._run_git_cmd(
+                ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                cwd=sandbox_path,
+            )
+            if chk.returncode == 0 and chk.stdout.strip():
+                upstream_excludes.append(f"^{chk.stdout.strip()}")
+
+        rev_args = [
+            "rev-list",
+            "--reverse",
+            "--parents",
+            worker_head,
+            f"^{branch_head}",
+            *upstream_excludes,
+        ]
+        rev_res = self._run_git_cmd(rev_args, cwd=sandbox_path)
+        if rev_res.returncode != 0:
+            raise WorkerGuardrailError(
+                f"Failed to enumerate worker commits ({branch_head[:12]}..{worker_head[:12]}): "
+                f"{(rev_res.stderr or rev_res.stdout).strip()[:300]}"
+            )
+
+        for raw_line in rev_res.stdout.splitlines():
+            tokens = raw_line.strip().split()
+            if not tokens:
+                continue
+            commit_sha = tokens[0]
+            parents = tokens[1:]
+
+            if not parents:
+                tree_res = self._run_git_cmd(
+                    ["-c", "core.quotepath=false", "ls-tree", "-r", commit_sha],
+                    cwd=sandbox_path,
+                )
+                if tree_res.returncode != 0:
+                    raise WorkerGuardrailError(
+                        f"Failed to inspect root commit {commit_sha[:12]}: "
+                        f"{(tree_res.stderr or tree_res.stdout).strip()[:300]}"
+                    )
+                root_paths: list[str] = []
+                root_symlinks: list[tuple[str, str]] = []
+                for entry in tree_res.stdout.splitlines():
+                    if "\t" not in entry:
+                        continue
+                    meta, rel_path = entry.split("\t", 1)
+                    parts = meta.split()
+                    if len(parts) < 3 or not rel_path:
+                        continue
+                    mode, _, obj_sha = parts[0], parts[1], parts[2]
+                    root_paths.append(rel_path)
+                    if mode == "120000":
+                        root_symlinks.append((rel_path, obj_sha))
+                self._assert_committed_symlinks_clean(
+                    sandbox_path,
+                    commit_sha,
+                    root_symlinks,
+                    workspace_roots=(sandbox_path, branch_wt),
+                    forbidden_abs_paths=forbidden_abs_paths,
+                )
+                gate = evaluate_sandbox_changes(
+                    root_paths,
+                    allowed_write_scope=allowed_write_scope,
+                    forbidden_globs=forbidden_globs,
+                    strict_scope=strict_scope,
+                )
+                if gate.rejected:
+                    raise WorkerGuardrailError(gate.rejection_message())
+                continue
+
+            p1 = parents[0]
+            other_parents = parents[1:]
+            diff_res = self._run_git_cmd(
+                [
+                    "-c",
+                    "core.quotepath=false",
+                    "diff-tree",
+                    "--no-commit-id",
+                    "-r",
+                    "--raw",
+                    "--no-renames",
+                    p1,
+                    commit_sha,
+                ],
+                cwd=sandbox_path,
+            )
+            if diff_res.returncode != 0:
+                raise WorkerGuardrailError(
+                    f"Failed to inspect commit diff {p1[:12]}..{commit_sha[:12]}: "
+                    f"{(diff_res.stderr or diff_res.stdout).strip()[:300]}"
+                )
+
+            diff_p1_paths: list[str] = []
+            seen_p1: set[str] = set()
+            symlink_entries: list[tuple[str, str]] = []
+            for entry in diff_res.stdout.splitlines():
+                if "\t" not in entry:
+                    continue
+                meta, rel_path = entry.split("\t", 1)
+                parts = meta.lstrip(":").split()
+                if len(parts) < 5 or not rel_path:
+                    continue
+                new_mode, new_sha, status = parts[1], parts[3], parts[4]
+                if rel_path not in seen_p1:
+                    seen_p1.add(rel_path)
+                    diff_p1_paths.append(rel_path)
+                if new_mode == "120000" and not status.startswith("D"):
+                    symlink_entries.append((rel_path, new_sha))
+
+            self._assert_committed_symlinks_clean(
+                sandbox_path,
+                commit_sha,
+                symlink_entries,
+                workspace_roots=(sandbox_path, branch_wt),
+                forbidden_abs_paths=forbidden_abs_paths,
+            )
+
+            if not other_parents:
+                paths_to_validate = diff_p1_paths
+            else:
+                other_diff_sets: list[set[str]] = []
+                for other_p in other_parents:
+                    other_res = self._run_git_cmd(
+                        [
+                            "-c",
+                            "core.quotepath=false",
+                            "diff",
+                            "--name-only",
+                            "--no-renames",
+                            other_p,
+                            commit_sha,
+                        ],
+                        cwd=sandbox_path,
+                    )
+                    if other_res.returncode != 0:
+                        raise WorkerGuardrailError(
+                            f"Failed to inspect merge diff {other_p[:12]}..{commit_sha[:12]}: "
+                            f"{(other_res.stderr or other_res.stdout).strip()[:300]}"
+                        )
+                    other_diff_sets.append(
+                        {ln for ln in other_res.stdout.splitlines() if ln}
+                    )
+                # Exclude pure upstream-only files identical to any merged parent P2..Pk;
+                # validate conflict resolutions and any worker-authored edits introduced in C.
+                paths_to_validate = [
+                    rel for rel in diff_p1_paths if all(rel in s for s in other_diff_sets)
+                ]
+
+            if paths_to_validate:
+                gate = evaluate_sandbox_changes(
+                    paths_to_validate,
+                    allowed_write_scope=allowed_write_scope,
+                    forbidden_globs=forbidden_globs,
+                    strict_scope=strict_scope,
+                )
+                if gate.rejected:
+                    raise WorkerGuardrailError(gate.rejection_message())
+
     def deliver_worker_branch(
         self,
         thread_id: str,
@@ -2191,6 +2493,27 @@ class WorkerOrchestrator:
                 f"Refusing to deliver directly onto default branch '{safe_branch}'. "
                 "Specify a non-default feature branch name."
             )
+
+        # Hydrate persisted PR remediation state and enforce 2-round stop-loss BEFORE
+        # mutating or committing to the isolated branch worktree.
+        self._hydrate_verification_state(thread_id)
+        if push:
+            with self._lock:
+                pre_tracked_pr = self._thread_branch_prs.get((thread_id, safe_branch))
+                pre_rem_state = (
+                    self._pr_remediation_states.get((thread_id, pre_tracked_pr))
+                    if pre_tracked_pr is not None
+                    else None
+                )
+                if pre_rem_state is not None and self._is_pr_remediation_stop_loss_locked(
+                    pre_rem_state
+                ):
+                    raise WorkerGuardrailError(
+                        f"PR #{pre_rem_state.pr_number} on branch '{safe_branch}' reached the "
+                        f"deterministic {MAX_PR_REMEDIATION_ROUNDS}-round remediation stop-loss "
+                        f"(last_status={pre_rem_state.last_status}). Refusing to push; escalate "
+                        "to Zeus/user with PR URL and diagnostics."
+                    )
 
         dedup_worker_ids: list[str] = []
         seen_wids: set[str] = set()
@@ -2281,11 +2604,7 @@ class WorkerOrchestrator:
             pre_head_res = self._run_git_cmd(["rev-parse", "HEAD"], cwd=branch_wt)
             pre_branch_head = pre_head_res.stdout.strip() if pre_head_res.returncode == 0 else ""
 
-            forbidden_abs = (
-                collect_mask_targets(self.holdout_vault.root)
-                if self.holdout_vault.root.is_dir()
-                else ()
-            )
+            forbidden_abs = self._holdout_forbidden_abs_paths()
 
             for record, sandbox, baseline in resolved_workers:
                 eff_scope = (
@@ -2334,6 +2653,47 @@ class WorkerOrchestrator:
                             f"Worker '{record.worker_id}' commit {worker_head[:12]} cannot be "
                             f"fast-forwarded onto branch '{safe_branch}' (HEAD {branch_head[:12]})."
                         )
+
+                    # Enforce DiffGate + committed-symlink checks on every worker commit BEFORE
+                    # fast-forwarding branch_wt.
+                    self._validate_worker_commits_diff_gate(
+                        sandbox_path=sandbox.workspace_path,
+                        branch_wt=branch_wt,
+                        branch_head=branch_head,
+                        worker_head=worker_head,
+                        detected_default=detected_default,
+                        allowed_write_scope=eff_scope,
+                        forbidden_globs=eff_forbidden,
+                        strict_scope=eff_strict,
+                        forbidden_abs_paths=forbidden_abs,
+                    )
+
+                    # Also validate any leftover uncommitted dirty edits BEFORE mutating branch_wt.
+                    dirty_paths = self._git_dirty_paths(sandbox.workspace_path)
+                    if dirty_paths:
+                        dirty_symlink_violations = detect_escaping_symlinks(
+                            sandbox.workspace_path,
+                            dirty_paths,
+                            forbidden_abs_paths=forbidden_abs,
+                        )
+                        if dirty_symlink_violations:
+                            offending = ", ".join(
+                                f"{v.path} -> {v.matched_pattern}"
+                                for v in dirty_symlink_violations
+                            )
+                            raise WorkerGuardrailError(
+                                f"Diff Gate rejected worker '{record.worker_id}' uncommitted "
+                                f"escaping/holdout-targeting symlink(s): {offending}"
+                            )
+                        dirty_gate = evaluate_sandbox_changes(
+                            dirty_paths,
+                            allowed_write_scope=eff_scope,
+                            forbidden_globs=eff_forbidden,
+                            strict_scope=eff_strict,
+                        )
+                        if dirty_gate.rejected:
+                            raise WorkerGuardrailError(dirty_gate.rejection_message())
+
                     diff_names = self._run_git_cmd(
                         ["diff", "--name-only", branch_head, worker_head],
                         cwd=branch_wt,
@@ -2351,7 +2711,6 @@ class WorkerOrchestrator:
                             f"{(ff_res.stderr or ff_res.stdout).strip()[:300]}"
                         )
 
-                    dirty_paths = self._git_dirty_paths(sandbox.workspace_path)
                     if dirty_paths:
                         post_commit_handle = SandboxHandle(
                             repo_root=self.workspace_root,
@@ -2404,6 +2763,8 @@ class WorkerOrchestrator:
                             )
                         _add_changed(gate.changed_paths)
 
+            self._assert_branch_worktree_symlinks_clean(branch_wt, extra_paths=changed_files)
+
             committed = False
             wt_status = self._run_git_cmd(["status", "--porcelain"], cwd=branch_wt)
             if wt_status.returncode == 0 and wt_status.stdout.strip():
@@ -2449,7 +2810,7 @@ class WorkerOrchestrator:
                 if diff_after.returncode == 0:
                     _add_changed([ln.strip() for ln in diff_after.stdout.splitlines()])
 
-        # Enforce deterministic 2-round PR remediation stop-loss BEFORE pushing.
+        # Re-check deterministic 2-round PR remediation stop-loss under lock BEFORE pushing.
         tracked_pr: int | None = None
         rem_state: _PrRemediationState | None = None
         with self._lock:
@@ -2459,8 +2820,7 @@ class WorkerOrchestrator:
             if (
                 push
                 and rem_state is not None
-                and rem_state.last_status in ("conflicting", "failed")
-                and len(rem_state.remediated_shas) >= MAX_PR_REMEDIATION_ROUNDS
+                and self._is_pr_remediation_stop_loss_locked(rem_state)
             ):
                 raise WorkerGuardrailError(
                     f"PR #{rem_state.pr_number} on branch '{safe_branch}' reached the "
@@ -2609,6 +2969,8 @@ class WorkerOrchestrator:
         if self._closed:
             raise WorkerGuardrailError("WorkerOrchestrator has been shut down.")
 
+        self._hydrate_verification_state(thread_id)
+
         try:
             watch_res = self._github_service.watch_pr_ci(
                 self.project_slug,
@@ -2657,19 +3019,26 @@ class WorkerOrchestrator:
             ):
                 state.remediated_shas.append(watch_res.head_sha)
 
-            state.last_status = watch_res.status
+            # Never let an intermediate timeout clear an unresolved failure/conflict or a
+            # previously passed verdict; only ``passed`` clears stop-loss.
+            if watch_res.status in ("passed", "conflicting", "failed"):
+                state.last_status = watch_res.status
+            elif watch_res.status == "timeout" and state.last_status not in (
+                "conflicting",
+                "failed",
+                "passed",
+            ):
+                state.last_status = "timeout"
             state.last_watched_head_sha = watch_res.head_sha
             remediation_round = len(state.remediated_shas)
+            stop_loss_locked = self._is_pr_remediation_stop_loss_locked(state)
 
         is_actionable_failure = watch_res.status in ("conflicting", "failed")
-        remediation_allowed = (
-            is_actionable_failure and remediation_round < MAX_PR_REMEDIATION_ROUNDS
-        )
-        escalation_required = (
-            is_actionable_failure and remediation_round >= MAX_PR_REMEDIATION_ROUNDS
-        )
+        remediation_allowed = is_actionable_failure and not stop_loss_locked
+        escalation_required = stop_loss_locked
 
-        target_branch_hint = resolved_branch or watch_res.head_ref or "<branch_name>"
+        persisted_branch_name = resolved_branch or watch_res.head_ref
+        target_branch_hint = persisted_branch_name or "<branch_name>"
         base_branch_hint = watch_res.base_ref or "main"
         if watch_res.status == "passed":
             recommended_action = (
@@ -2719,7 +3088,8 @@ class WorkerOrchestrator:
             payload={
                 "thread_id": thread_id,
                 "pr_number": pr_number,
-                "branch_name": target_branch_hint,
+                "pr_url": watch_res.pr_url,
+                "branch_name": persisted_branch_name,
                 "head_sha": watch_res.head_sha,
                 "status": watch_res.status,
                 "remediation_round": remediation_round,
@@ -2798,6 +3168,118 @@ class WorkerOrchestrator:
                         vhash = payload.get("vault_manifest_hash")
                         if isinstance(wid, str) and isinstance(vhash, str) and wid and vhash:
                             self._worker_vault_baselines[wid] = vhash
+                    elif ev_type == "hermes.branch_delivered":
+                        evt_tid = payload.get("thread_id")
+                        if isinstance(evt_tid, str) and evt_tid and evt_tid != thread_id:
+                            continue
+                        raw_branch = payload.get("branch_name")
+                        bname = raw_branch.strip() if isinstance(raw_branch, str) else ""
+                        raw_pr = payload.get("pr_number")
+                        pr_num: int | None = (
+                            int(raw_pr)
+                            if isinstance(raw_pr, int)
+                            and not isinstance(raw_pr, bool)
+                            and raw_pr > 0
+                            else None
+                        )
+                        if pr_num is None and bname:
+                            pr_num = self._thread_branch_prs.get((thread_id, bname))
+                        if pr_num is None:
+                            continue
+                        if bname:
+                            self._thread_branch_prs[(thread_id, bname)] = pr_num
+                        raw_sha = payload.get("head_sha")
+                        hsha = raw_sha.strip() if isinstance(raw_sha, str) else ""
+                        raw_url = payload.get("pr_url")
+                        purl = raw_url.strip() if isinstance(raw_url, str) else ""
+                        pushed_flag = bool(payload.get("pushed"))
+                        rem = self._pr_remediation_states.get((thread_id, pr_num))
+                        if rem is None:
+                            self._pr_remediation_states[(thread_id, pr_num)] = (
+                                _PrRemediationState(
+                                    pr_number=pr_num,
+                                    branch_name=bname,
+                                    pr_url=purl,
+                                    initial_head_sha=hsha,
+                                )
+                            )
+                        else:
+                            if bname:
+                                rem.branch_name = bname
+                            if purl:
+                                rem.pr_url = purl
+                            if not rem.initial_head_sha and hsha:
+                                rem.initial_head_sha = hsha
+                            if (
+                                pushed_flag
+                                and rem.last_status in ("conflicting", "failed")
+                                and hsha
+                                and hsha != rem.initial_head_sha
+                                and hsha not in rem.remediated_shas
+                            ):
+                                rem.remediated_shas.append(hsha)
+                    elif ev_type == "hermes.pr_ci_watched":
+                        evt_tid = payload.get("thread_id")
+                        if isinstance(evt_tid, str) and evt_tid and evt_tid != thread_id:
+                            continue
+                        raw_pr = payload.get("pr_number")
+                        if not (
+                            isinstance(raw_pr, int)
+                            and not isinstance(raw_pr, bool)
+                            and raw_pr > 0
+                        ):
+                            continue
+                        pr_num = int(raw_pr)
+                        raw_branch = payload.get("branch_name")
+                        bname = (
+                            raw_branch.strip()
+                            if isinstance(raw_branch, str)
+                            and raw_branch.strip()
+                            and raw_branch.strip() != "<branch_name>"
+                            else ""
+                        )
+                        raw_sha = payload.get("head_sha")
+                        hsha = raw_sha.strip() if isinstance(raw_sha, str) else ""
+                        raw_url = payload.get("pr_url")
+                        purl = raw_url.strip() if isinstance(raw_url, str) else ""
+                        raw_status = payload.get("status")
+                        status = raw_status.strip() if isinstance(raw_status, str) else ""
+                        rem = self._pr_remediation_states.get((thread_id, pr_num))
+                        if rem is None:
+                            rem = _PrRemediationState(
+                                pr_number=pr_num,
+                                branch_name=bname,
+                                pr_url=purl,
+                                initial_head_sha=hsha,
+                            )
+                            self._pr_remediation_states[(thread_id, pr_num)] = rem
+                        else:
+                            if bname and not rem.branch_name:
+                                rem.branch_name = bname
+                            if purl:
+                                rem.pr_url = purl
+                            if not rem.initial_head_sha and hsha:
+                                rem.initial_head_sha = hsha
+                        if rem.branch_name:
+                            self._thread_branch_prs[(thread_id, rem.branch_name)] = pr_num
+                        if (
+                            status in ("conflicting", "failed")
+                            and hsha
+                            and rem.initial_head_sha
+                            and hsha != rem.initial_head_sha
+                            and hsha not in rem.remediated_shas
+                        ):
+                            rem.remediated_shas.append(hsha)
+                        if status in ("passed", "conflicting", "failed"):
+                            rem.last_status = status
+                        elif status == "timeout" and rem.last_status not in (
+                            "conflicting",
+                            "failed",
+                            "passed",
+                        ):
+                            rem.last_status = "timeout"
+                        if hsha:
+                            rem.last_watched_head_sha = hsha
 
             if max_round > 0:
                 self._thread_verification_rounds[thread_id] = max_round
@@ -2855,6 +3337,8 @@ class WorkerOrchestrator:
         worker_id: str | None = None,
         sandbox: SandboxHandle | None = None,
         baseline: SandboxBaseline | None = None,
+        branch_worktree: Path | None = None,
+        branch_changed_paths: Sequence[str] = (),
     ) -> None:
         """Fail closed before fast checks or verification if vault tampered or symlinks escape."""
         self._hydrate_verification_state(thread_id)
@@ -2871,11 +3355,7 @@ class WorkerOrchestrator:
                         raise WorkerGuardrailError(detail)
         if sandbox is not None and baseline is not None:
             changed = collect_sandbox_changes(sandbox, baseline)
-            forbidden_abs = (
-                collect_mask_targets(self.holdout_vault.root)
-                if self.holdout_vault.root.is_dir()
-                else ()
-            )
+            forbidden_abs = self._holdout_forbidden_abs_paths()
             symlink_violations = detect_escaping_symlinks(
                 sandbox.workspace_path,
                 changed,
@@ -2889,6 +3369,11 @@ class WorkerOrchestrator:
                     "Refusing verification on candidate worktree with escaping/holdout-targeting "
                     f"symlink(s): {offending}"
                 )
+        if branch_worktree is not None:
+            self._assert_branch_worktree_symlinks_clean(
+                branch_worktree,
+                extra_paths=branch_changed_paths,
+            )
 
     def _resolve_acceptance_spec(
         self, thread_id: str, spec_hash: str | None
@@ -3186,6 +3671,7 @@ class WorkerOrchestrator:
             worker_id=worker_id,
             sandbox=sandbox,
             baseline=baseline,
+            branch_worktree=target_ws if branch_name else None,
         )
 
         card = self.holdout_vault.load_launch_card()
@@ -3271,6 +3757,8 @@ class WorkerOrchestrator:
             worker_id=worker_id,
             sandbox=sandbox,
             baseline=baseline,
+            branch_worktree=target_ws if branch_name else None,
+            branch_changed_paths=changed_files if branch_name else (),
         )
 
         spec = self._resolve_acceptance_spec(thread_id, acceptance_spec_hash)

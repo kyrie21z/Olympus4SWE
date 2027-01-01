@@ -42,8 +42,8 @@ from olympus.session.worker_orchestrator import (
 )
 
 
-def _git(args: list[str], cwd: Path) -> str:
-    env = {
+def _git_env() -> dict[str, str]:
+    return {
         **os.environ,
         "GIT_AUTHOR_NAME": "Test Bot",
         "GIT_AUTHOR_EMAIL": "bot@test.local",
@@ -51,12 +51,15 @@ def _git(args: list[str], cwd: Path) -> str:
         "GIT_COMMITTER_EMAIL": "bot@test.local",
         "GIT_TERMINAL_PROMPT": "0",
     }
+
+
+def _git(args: list[str], cwd: Path) -> str:
     res = subprocess.run(
         ["git", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
-        env=env,
+        env=_git_env(),
         check=True,
     )
     return res.stdout.strip()
@@ -67,6 +70,8 @@ def _init_repo_with_bare_origin(tmp_path: Path) -> tuple[Path, Path]:
     repo = tmp_path / "workspace"
     subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    _git(["config", "user.name", "Test Bot"], cwd=repo)
+    _git(["config", "user.email", "bot@test.local"], cwd=repo)
     _git(["remote", "add", "origin", str(bare)], cwd=repo)
     (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
     (repo / "shared.txt").write_text("line1\n", encoding="utf-8")
@@ -322,9 +327,20 @@ def test_deliver_worker_branch_fast_forwards_real_conflict_merge_commit(tmp_path
             cwd=str(req.workspace_path),
             capture_output=True,
             text=True,
+            env=_git_env(),
             check=False,
         )
         assert merge_res.returncode != 0  # Real merge conflict occurred!
+        assert "CONFLICT" in (merge_res.stdout + merge_res.stderr)
+        merge_head_chk = subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", "MERGE_HEAD"],
+            cwd=str(req.workspace_path),
+            capture_output=True,
+            text=True,
+            env=_git_env(),
+            check=False,
+        )
+        assert merge_head_chk.returncode == 0
         (req.workspace_path / "shared.txt").write_text(
             "main line\nfeature line\n", encoding="utf-8"
         )
@@ -755,3 +771,458 @@ def test_hermes_toolkit_exposes_and_executes_pr_delivery_and_watch_tools(tmp_pat
         assert "spec_only" in err_out
     finally:
         orch.shutdown()
+
+
+def test_deliver_worker_branch_enforces_diff_gate_on_committed_and_dirty_changes(
+    tmp_path: Path,
+) -> None:
+    """F1: has_commits=True enforces DiffGate on commits, merge commits, symlinks, & dirty edits."""
+    repo, _ = _init_repo_with_bare_origin(tmp_path)
+    vault_secret = tmp_path / "state" / "verification_vault" / "secret.txt"
+    vault_secret.parent.mkdir(parents=True, exist_ok=True)
+    vault_secret.write_text("holdout-secret\n", encoding="utf-8")
+
+    def _run(req: DriverTurnRequest) -> TurnOutcome:
+        if "seed-branch" in req.user_prompt:
+            (req.workspace_path / "shared.txt").write_text("branch v1\n", encoding="utf-8")
+            return _ok_outcome("seeded")
+        if "commit-forbidden" in req.user_prompt:
+            (req.workspace_path / "secrets.env").write_text("API_KEY=123\n", encoding="utf-8")
+            _git(["add", "secrets.env"], cwd=req.workspace_path)
+            _git(["commit", "-m", "sneak forbidden"], cwd=req.workspace_path)
+            return _ok_outcome("committed forbidden")
+        if "commit-out-of-scope" in req.user_prompt:
+            (req.workspace_path / "other.py").write_text("X = 1\n", encoding="utf-8")
+            _git(["add", "other.py"], cwd=req.workspace_path)
+            _git(["commit", "-m", "out of scope"], cwd=req.workspace_path)
+            return _ok_outcome("committed out of scope")
+        if "commit-symlink" in req.user_prompt:
+            os.symlink(str(vault_secret), req.workspace_path / "shared_link")
+            _git(["add", "shared_link"], cwd=req.workspace_path)
+            _git(["commit", "-m", "commit escaping symlink"], cwd=req.workspace_path)
+            return _ok_outcome("committed symlink")
+        if "commit-plus-dirty-oob" in req.user_prompt:
+            (req.workspace_path / "shared.txt").write_text("branch v2\n", encoding="utf-8")
+            _git(["add", "shared.txt"], cwd=req.workspace_path)
+            _git(["commit", "-m", "valid commit"], cwd=req.workspace_path)
+            (req.workspace_path / "dirty_oob.py").write_text("LEAK = 1\n", encoding="utf-8")
+            return _ok_outcome("commit plus dirty oob")
+        if "merge-clean-strict" in req.user_prompt:
+            _git(["fetch", "origin"], cwd=req.workspace_path)
+            merge_res = subprocess.run(
+                ["git", "merge", "origin/main"],
+                cwd=str(req.workspace_path),
+                capture_output=True,
+                text=True,
+                env=_git_env(),
+                check=False,
+            )
+            assert merge_res.returncode != 0
+            assert "CONFLICT" in (merge_res.stdout + merge_res.stderr)
+            (req.workspace_path / "shared.txt").write_text(
+                "main v2\nbranch v1\n", encoding="utf-8"
+            )
+            _git(["add", "shared.txt"], cwd=req.workspace_path)
+            _git(["commit", "-m", "resolve conflict cleanly"], cwd=req.workspace_path)
+            return _ok_outcome("clean merge")
+        raise AssertionError(f"Unexpected prompt: {req.user_prompt}")
+
+    driver = _ScriptedDriver(_run)
+    gh = _StubGitHubService()
+    orch = _make_orchestrator(tmp_path, repo, driver, gh)
+    try:
+        # Seed feat/f1-gate branch at v1
+        w0 = orch.spawn_worker(
+            WorkerSpec(title="seed", prompt="seed-branch", write_scope=["shared.txt"]),
+            thread_id="thr-f1",
+        )
+        orch.check_workers(thread_id="thr-f1", worker_ids=[w0.worker_id], wait=True, wait_for="all")
+        d0 = orch.deliver_worker_branch(
+            "thr-f1",
+            branch_name="feat/f1-gate",
+            commit_message="feat: seed",
+            worker_ids=[w0.worker_id],
+            push=True,
+        )
+        branch_wt = Path(d0["branch_worktree_path"])
+        head_after_seed = d0["head_sha"]
+
+        # 1. Committed forbidden file is rejected BEFORE mutating branch_wt
+        w_forb = orch.spawn_worker(
+            WorkerSpec(
+                title="forb",
+                prompt="commit-forbidden",
+                base_ref="feat/f1-gate",
+                write_scope=["shared.txt"],
+            ),
+            thread_id="thr-f1",
+        )
+        orch.check_workers(
+            thread_id="thr-f1", worker_ids=[w_forb.worker_id], wait=True, wait_for="all"
+        )
+        with pytest.raises(WorkerGuardrailError, match="Diff Gate rejected"):
+            orch.deliver_worker_branch(
+                "thr-f1",
+                branch_name="feat/f1-gate",
+                worker_ids=[w_forb.worker_id],
+                forbidden_globs=["*.env"],
+                push=False,
+            )
+        assert _git(["rev-parse", "HEAD"], cwd=branch_wt) == head_after_seed
+
+        # 2. Committed out-of-scope file is rejected under strict_scope=True
+        w_oob = orch.spawn_worker(
+            WorkerSpec(
+                title="oob",
+                prompt="commit-out-of-scope",
+                base_ref="feat/f1-gate",
+                write_scope=["shared.txt"],
+            ),
+            thread_id="thr-f1",
+        )
+        orch.check_workers(
+            thread_id="thr-f1", worker_ids=[w_oob.worker_id], wait=True, wait_for="all"
+        )
+        with pytest.raises(WorkerGuardrailError, match="Diff Gate rejected"):
+            orch.deliver_worker_branch(
+                "thr-f1",
+                branch_name="feat/f1-gate",
+                worker_ids=[w_oob.worker_id],
+                strict_scope=True,
+                push=False,
+            )
+        assert _git(["rev-parse", "HEAD"], cwd=branch_wt) == head_after_seed
+
+        # 3. Committed escaping symlink targeting holdout vault is rejected
+        w_sym = orch.spawn_worker(
+            WorkerSpec(
+                title="sym",
+                prompt="commit-symlink",
+                base_ref="feat/f1-gate",
+                write_scope=["shared_link"],
+            ),
+            thread_id="thr-f1",
+        )
+        orch.check_workers(
+            thread_id="thr-f1", worker_ids=[w_sym.worker_id], wait=True, wait_for="all"
+        )
+        with pytest.raises(WorkerGuardrailError, match="symlink"):
+            orch.deliver_worker_branch(
+                "thr-f1",
+                branch_name="feat/f1-gate",
+                worker_ids=[w_sym.worker_id],
+                strict_scope=True,
+                push=False,
+            )
+        assert _git(["rev-parse", "HEAD"], cwd=branch_wt) == head_after_seed
+
+        # 4. Valid commit + leftover uncommitted out-of-scope dirty file is rejected BEFORE merge
+        w_dirty = orch.spawn_worker(
+            WorkerSpec(
+                title="dirty",
+                prompt="commit-plus-dirty-oob",
+                base_ref="feat/f1-gate",
+                write_scope=["shared.txt"],
+            ),
+            thread_id="thr-f1",
+        )
+        orch.check_workers(
+            thread_id="thr-f1", worker_ids=[w_dirty.worker_id], wait=True, wait_for="all"
+        )
+        with pytest.raises(WorkerGuardrailError, match="Diff Gate rejected"):
+            orch.deliver_worker_branch(
+                "thr-f1",
+                branch_name="feat/f1-gate",
+                worker_ids=[w_dirty.worker_id],
+                strict_scope=True,
+                push=False,
+            )
+        assert _git(["rev-parse", "HEAD"], cwd=branch_wt) == head_after_seed
+
+        # 5. Valid 2-parent merge commit with upstream-only file outside scope succeeds under strict
+        (repo / "shared.txt").write_text("main v2\n", encoding="utf-8")
+        (repo / "upstream_only.txt").write_text("from main\n", encoding="utf-8")
+        _git(["add", "shared.txt", "upstream_only.txt"], cwd=repo)
+        _git(["commit", "-m", "main advances with conflict and upstream file"], cwd=repo)
+        _git(["push", "origin", "main"], cwd=repo)
+
+        w_merge = orch.spawn_worker(
+            WorkerSpec(
+                title="merge",
+                prompt="merge-clean-strict",
+                base_ref="feat/f1-gate",
+                write_scope=["shared.txt"],
+            ),
+            thread_id="thr-f1",
+        )
+        orch.check_workers(
+            thread_id="thr-f1", worker_ids=[w_merge.worker_id], wait=True, wait_for="all"
+        )
+        d_merge = orch.deliver_worker_branch(
+            "thr-f1",
+            branch_name="feat/f1-gate",
+            worker_ids=[w_merge.worker_id],
+            strict_scope=True,
+            push=True,
+        )
+        assert d_merge["pushed"] is True
+        parents_line = _git(["rev-list", "--parents", "-n", "1", "HEAD"], cwd=branch_wt)
+        assert len(parents_line.split()) == 3
+        assert (branch_wt / "upstream_only.txt").read_text(encoding="utf-8") == "from main\n"
+    finally:
+        orch.shutdown()
+
+
+def test_branch_verification_blocks_escaping_holdout_symlink(tmp_path: Path) -> None:
+    """F2: Escaping holdout symlink inside pr_sandboxes/<slug> fails fast-checks & verification."""
+    repo, _ = _init_repo_with_bare_origin(tmp_path)
+    verifier_invoked = [False]
+
+    def _run(req: DriverTurnRequest) -> TurnOutcome:
+        if req.actor.startswith("hermes_verifier"):
+            verifier_invoked[0] = True
+            return _ok_outcome("{}")
+        (req.workspace_path / "feature.txt").write_text("ok\n", encoding="utf-8")
+        return _ok_outcome("done")
+
+    driver = _ScriptedDriver(_run)
+    gh = _StubGitHubService()
+    orch = _make_orchestrator(tmp_path, repo, driver, gh)
+    try:
+        orch.holdout_vault.ensure_layout()
+        w = orch.spawn_worker(
+            WorkerSpec(title="feat", prompt="build", write_scope=["feature.txt"]),
+            thread_id="thr-f2",
+        )
+        orch.check_workers(thread_id="thr-f2", worker_ids=[w.worker_id], wait=True, wait_for="all")
+        delivered = orch.deliver_worker_branch(
+            "thr-f2",
+            branch_name="feat/symlink-verify",
+            commit_message="feat: base",
+            worker_ids=[w.worker_id],
+            push=False,
+        )
+        branch_wt = Path(delivered["branch_worktree_path"])
+
+        # Plant an escaping symlink inside pr_sandboxes/<slug> pointing to holdout_vault.root
+        os.symlink(str(orch.holdout_vault.root), branch_wt / "vault_leak")
+
+        with pytest.raises(WorkerGuardrailError, match="symlink"):
+            orch.run_local_fast_checks(
+                "thr-f2",
+                branch_name="feat/symlink-verify",
+                extra_checks=[FastCheckSpec(name="noop", command="true")],
+            )
+
+        with pytest.raises(WorkerGuardrailError, match="symlink"):
+            orch.run_independent_verification(
+                "thr-f2",
+                branch_name="feat/symlink-verify",
+                risk_tier="light",
+            )
+        assert verifier_invoked[0] is False
+    finally:
+        orch.shutdown()
+
+
+def test_pr_remediation_stop_loss_atomic_timeout_locked_and_sqlite_hydrated(
+    tmp_path: Path,
+) -> None:
+    """F3a/F3b/F3c: Stop-loss blocks pre-mutation, survives timeout, and hydrates from SQLite."""
+    repo, bare = _init_repo_with_bare_origin(tmp_path)
+    step = [0]
+
+    def _run(req: DriverTurnRequest) -> TurnOutcome:
+        step[0] += 1
+        (req.workspace_path / "app.py").write_text(f"VERSION = {step[0]}\n", encoding="utf-8")
+        return _ok_outcome(f"v{step[0]}")
+
+    driver = _ScriptedDriver(_run)
+    gh = _StubGitHubService()
+    orch = _make_orchestrator(tmp_path, repo, driver, gh)
+    try:
+        # Initial PR (sha0)
+        w0 = orch.spawn_worker(
+            WorkerSpec(title="v0", prompt="v0", write_scope=["app.py"]),
+            thread_id="thr-f3",
+        )
+        orch.check_workers(thread_id="thr-f3", worker_ids=[w0.worker_id], wait=True, wait_for="all")
+        d0 = orch.deliver_worker_branch(
+            "thr-f3",
+            branch_name="feat/f3-stoploss",
+            commit_message="feat: v0",
+            worker_ids=[w0.worker_id],
+            push=True,
+            create_pr=True,
+            pr_title="feat: f3 stoploss",
+        )
+        branch_wt = Path(d0["branch_worktree_path"])
+        sha0 = d0["head_sha"]
+
+        gh.watch_queue.append(
+            PullRequestWatchResult(
+                pr_number=101,
+                pr_url=d0["pr_url"],
+                head_ref="feat/f3-stoploss",
+                base_ref="main",
+                head_sha=sha0,
+                status="failed",
+                checks_summary=PullRequestChecksSummary(failed=1, total=1, state="failed"),
+                summary="failed 0",
+            )
+        )
+        orch.watch_pr_ci("thr-f3", pr_number=101)
+
+        # Round 1
+        w1 = orch.spawn_worker(
+            WorkerSpec(
+                title="v1", prompt="v1", base_ref="feat/f3-stoploss", write_scope=["app.py"]
+            ),
+            thread_id="thr-f3",
+        )
+        orch.check_workers(thread_id="thr-f3", worker_ids=[w1.worker_id], wait=True, wait_for="all")
+        d1 = orch.deliver_worker_branch(
+            "thr-f3",
+            branch_name="feat/f3-stoploss",
+            commit_message="fix: round 1",
+            worker_ids=[w1.worker_id],
+            push=True,
+        )
+        assert d1["remediation_round"] == 1
+        gh.watch_queue.append(
+            PullRequestWatchResult(
+                pr_number=101,
+                pr_url=d0["pr_url"],
+                head_ref="feat/f3-stoploss",
+                base_ref="main",
+                head_sha=d1["head_sha"],
+                status="failed",
+                checks_summary=PullRequestChecksSummary(failed=1, total=1, state="failed"),
+                summary="failed 1",
+            )
+        )
+        orch.watch_pr_ci("thr-f3", pr_number=101)
+
+        # Round 2
+        w2 = orch.spawn_worker(
+            WorkerSpec(
+                title="v2", prompt="v2", base_ref="feat/f3-stoploss", write_scope=["app.py"]
+            ),
+            thread_id="thr-f3",
+        )
+        orch.check_workers(thread_id="thr-f3", worker_ids=[w2.worker_id], wait=True, wait_for="all")
+        d2 = orch.deliver_worker_branch(
+            "thr-f3",
+            branch_name="feat/f3-stoploss",
+            commit_message="fix: round 2",
+            worker_ids=[w2.worker_id],
+            push=True,
+        )
+        sha2 = d2["head_sha"]
+        assert d2["remediation_round"] == 2
+        gh.watch_queue.append(
+            PullRequestWatchResult(
+                pr_number=101,
+                pr_url=d0["pr_url"],
+                head_ref="feat/f3-stoploss",
+                base_ref="main",
+                head_sha=sha2,
+                status="failed",
+                checks_summary=PullRequestChecksSummary(failed=1, total=1, state="failed"),
+                summary="failed 2",
+            )
+        )
+        w_res2 = orch.watch_pr_ci("thr-f3", pr_number=101)
+        assert w_res2["remediation_round"] == 2
+        assert w_res2["escalation_required"] is True
+
+        # F3b: Intermediate timeout after 2 remediation rounds must NOT unlock stop-loss!
+        gh.watch_queue.append(
+            PullRequestWatchResult(
+                pr_number=101,
+                pr_url=d0["pr_url"],
+                head_ref="feat/f3-stoploss",
+                base_ref="main",
+                head_sha=sha2,
+                status="timeout",
+                checks_summary=PullRequestChecksSummary(pending=1, total=1, state="pending"),
+                summary="timed out waiting for checks",
+            )
+        )
+        w_timeout = orch.watch_pr_ci("thr-f3", pr_number=101)
+        assert w_timeout["status"] == "timeout"
+        assert w_timeout["remediation_round"] == 2
+        assert w_timeout["remediation_allowed"] is False
+        assert w_timeout["escalation_required"] is True
+
+        # F3a: Round 3 push MUST fail BEFORE mutating branch_wt (HEAD & working tree untouched!)
+        w3 = orch.spawn_worker(
+            WorkerSpec(
+                title="v3", prompt="v3", base_ref="feat/f3-stoploss", write_scope=["app.py"]
+            ),
+            thread_id="thr-f3",
+        )
+        orch.check_workers(thread_id="thr-f3", worker_ids=[w3.worker_id], wait=True, wait_for="all")
+        app_before = (branch_wt / "app.py").read_text(encoding="utf-8")
+        with pytest.raises(WorkerGuardrailError, match="stop-loss"):
+            orch.deliver_worker_branch(
+                "thr-f3",
+                branch_name="feat/f3-stoploss",
+                commit_message="fix: round 3 forbidden",
+                worker_ids=[w3.worker_id],
+                push=True,
+            )
+        assert _git(["rev-parse", "HEAD"], cwd=branch_wt) == sha2
+        assert _git(["status", "--porcelain"], cwd=branch_wt) == ""
+        assert (branch_wt / "app.py").read_text(encoding="utf-8") == app_before
+        assert _git(["rev-parse", "refs/heads/feat/f3-stoploss"], cwd=bare) == sha2
+    finally:
+        orch.shutdown()
+
+    # F3c: Fresh WorkerOrchestrator instance on the SAME RunStore hydrates stop-loss from SQLite!
+    orch2 = _make_orchestrator(tmp_path, repo, driver, gh)
+    try:
+        # Watch on fresh orchestrator preserves remediation_round==2 and escalation_required==True
+        gh.watch_queue.append(
+            PullRequestWatchResult(
+                pr_number=101,
+                pr_url="https://github.com/kyrie21z/Olympus4SWE/pull/101",
+                head_ref="feat/f3-stoploss",
+                base_ref="main",
+                head_sha=sha2,
+                status="timeout",
+                checks_summary=PullRequestChecksSummary(pending=1, total=1, state="pending"),
+                summary="still pending after restart",
+            )
+        )
+        w_restarted = orch2.watch_pr_ci("thr-f3", pr_number=101)
+        assert w_restarted["remediation_round"] == 2
+        assert w_restarted["remediation_allowed"] is False
+        assert w_restarted["escalation_required"] is True
+
+        # And a fresh orchestrator with zero prior watch calls also blocks deliver_worker_branch!
+        orch3 = _make_orchestrator(tmp_path, repo, driver, gh)
+        try:
+            w4 = orch3.spawn_worker(
+                WorkerSpec(
+                    title="v4", prompt="v4", base_ref="feat/f3-stoploss", write_scope=["app.py"]
+                ),
+                thread_id="thr-f3",
+            )
+            orch3.check_workers(
+                thread_id="thr-f3", worker_ids=[w4.worker_id], wait=True, wait_for="all"
+            )
+            with pytest.raises(WorkerGuardrailError, match="stop-loss"):
+                orch3.deliver_worker_branch(
+                    "thr-f3",
+                    branch_name="feat/f3-stoploss",
+                    commit_message="fix: round 3 after restart",
+                    worker_ids=[w4.worker_id],
+                    push=True,
+                )
+            assert _git(["rev-parse", "HEAD"], cwd=branch_wt) == sha2
+            assert _git(["status", "--porcelain"], cwd=branch_wt) == ""
+        finally:
+            orch3.shutdown()
+    finally:
+        orch2.shutdown()

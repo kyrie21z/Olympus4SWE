@@ -12,11 +12,11 @@
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="docs/ARCHITECTURE.md">技术架构</a> ·
-  <a href="docs/releases/v0.7.0/README.md">发布归档</a>
+  <a href="docs/releases/v1.0.0/README.md">发布归档</a>
 </p>
 
 <p align="center">
-  <img src="docs/assets/v0.6.0/hero-workbench.png" width="100%" alt="Olympus4SWE 多项目软件工程工作台全景" />
+  <img src="docs/assets/v1.0.0/hero-workbench.png" width="100%" alt="Olympus4SWE 多项目软件工程工作台全景" />
 </p>
 
 ---
@@ -34,7 +34,7 @@
 ### 2. 案例项目：BlackNote（独立公开仓）
 
 - **公开仓库**：[`https://github.com/kyrie21z/blacknote`](https://github.com/kyrie21z/blacknote)（对应课程群文件 `<过程记录表>` → `<TW团队项目>` `B3` 行 `TW GIT URL2 (SE PRJ)`）
-- **项目简介**：**BlackNote** 是由 Olympus4SWE 跨 `v0.2.0 → v0.7.0` 端到端持续演进构建的极简黑白 CS / AI 技术笔记社区。系统基于 **Node.js 24 零外部依赖全栈**（`node:http` + 内置 `node:sqlite` / FTS5 + `node:test` + 原生 ESM 前端），落地了 65 篇技术笔记与 FLIP 共享元素动效、纸白/墨黑双主题、多图轮播与离线 LaTeX / Mermaid / GFM 渲染、投票 Poll 与 Community Notes 跨视角勘误、FTS5 高级检索 DSL 与 `Ctrl+K` 命令面板、**F16 禅模式与排版记忆**、**F14 版本历史与行级 Diff 回滚**；全程走 GitHub 标准 `Issue → PR → CI` 规范流程（含并发 PR 冲突探测与自动解冲突返修），达成 **`288/288` 自动化测试全绿**与多轮 Argus VisionQA 零报错取证。
+- **项目简介**：**BlackNote** 是由 Olympus4SWE 跨 `v0.2.0 → v1.0.0` 端到端持续演进构建的极简黑白 CS / AI 技术笔记社区。系统基于 **Node.js 24 零外部依赖全栈**（`node:http` + 内置 `node:sqlite` / FTS5 + `node:test` + 原生 ESM 前端），落地了 65 篇技术笔记与 FLIP 共享元素动效、纸白/墨黑双主题、多图轮播与离线 LaTeX / Mermaid / GFM 渲染、投票 Poll 与 Community Notes 跨视角勘误、FTS5 高级检索 DSL 与 `Ctrl+K` 命令面板、**F16 禅模式与排版记忆**、**F14 版本历史与行级 Diff 回滚**；全程走 GitHub 标准 `Issue → PR → CI` 规范流程（含并发 PR 冲突探测与自动解冲突返修），达成 **`288/288` 自动化测试全绿**与多轮 Argus VisionQA 零报错取证。
 
 ### 3. 辅助材料、工程笔记与贡献分配表
 
@@ -47,7 +47,7 @@
   4. [04-减少注意力消耗不靠隐藏信息：分开运行状态提示与交付结果核验](送审/工程笔记/04-减少注意力消耗不靠隐藏信息：分开运行状态提示与交付结果核验.md)
   5. [05-将 Computer Use 裁剪为纯视觉黑盒验收：交互与日志分离的取证实践](送审/工程笔记/05-将Computer-Use裁剪为纯视觉黑盒验收：交互与日志分离的取证实践.md)
   6. [06-为什么把记忆做成上下文系统：纯本地真源、每轮前置召回与盲审隔离](送审/工程笔记/06-为什么把记忆做成上下文系统：纯本地真源、每轮前置召回与盲审隔离.md)
-- **v0.7.0 归档与离线架构页**：[v0.7.0 发布归档](docs/releases/v0.7.0/README.md) · [v0.7.0 架构全览 (离线 HTML)](docs/releases/v0.7.0/architecture-v07.html) · [v0.6 → v0.7 演进对比 (离线 HTML)](docs/releases/v0.7.0/v06-to-v07-evolution.html)
+- **v1.0.0 发布归档与离线架构页**：[v1.0.0 发布归档](docs/releases/v1.0.0/README.md) · [v0.7.0 架构全览 (离线 HTML)](docs/releases/v0.7.0/architecture-v07.html) · [v0.6 → v0.7 演进对比 (离线 HTML)](docs/releases/v0.7.0/v06-to-v07-evolution.html)
 
 ---
 
@@ -87,7 +87,7 @@
       <h3>冷启动独立验货与交付<br />（Argus）</h3>
       <p>写代码与验货彼此隔离：独立进程冷启动真实服务，结合 VisionQA 纯视觉核验验收标准、隐蔽边界与冷重启持久化。</p>
       <p>完工后自动向主控区带图汇报并附上打勾清单与截图画廊；连续两轮未过自动止损，交由人类拍板。</p>
-      <p><a href="docs/releases/v0.7.0/README.md">查看 v0.7.0 实机验收报告 →</a></p>
+      <p><a href="docs/releases/v1.0.0/README.md">查看 v1.0.0 发布说明与实机验收 →</a></p>
     </td>
     <td width="66%" valign="middle">
       <img src="docs/assets/v0.6.0/feature-verify-evidence.webp" width="100%" alt="独立验货完整证据包与真实截图画廊动图" />
@@ -131,7 +131,7 @@ uv run olympus serve
 | 主题 | 文档与实证入口 |
 | :--- | :--- |
 | **系统架构与离线交互页** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [v0.7.0 架构全览 (HTML)](docs/releases/v0.7.0/architecture-v07.html) · [v0.6 → v0.7 演进对比 (HTML)](docs/releases/v0.7.0/v06-to-v07-evolution.html) · [v0.6.0 历史架构 (HTML)](docs/releases/v0.6.0/architecture-v06.html) · [架构全景图](docs/assets/v0.6.0/architecture-v06-overview.png) |
-| **v0.7.0 发布归档与实机验收** | [docs/releases/v0.7.0/README.md](docs/releases/v0.7.0/README.md) · [Zeus 自动带图汇报实拍](docs/assets/v0.7.0/zeus-auto-report-light.png) · [L2 动态波次 DAG 实拍](docs/assets/v0.7.0/zeus-l2-wave-dag.png) · [v0.6.0 历史归档](docs/releases/v0.6.0/README.md) · [CHANGELOG.md](CHANGELOG.md) |
+| **v1.0.0 发布归档与实机验收** | [docs/releases/v1.0.0/README.md](docs/releases/v1.0.0/README.md) · [v1.0.0 工作台全景图](docs/assets/v1.0.0/hero-workbench.png) · [v0.7.0 发布归档与实机验收](docs/releases/v0.7.0/README.md) · [v0.6.0 历史归档](docs/releases/v0.6.0/README.md) · [CHANGELOG.md](CHANGELOG.md) |
 | **技术手册与 CLI 参考** | [docs/GUIDE.md](docs/GUIDE.md) |
 | **界面设计系统与视觉不变量** | [DESIGN.md](DESIGN.md) |
 | **开发规范、术语表与协议** | [AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GLOSSARY.md](GLOSSARY.md) · MIT [LICENSE](LICENSE) |

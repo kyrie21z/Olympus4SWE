@@ -4,6 +4,33 @@ All notable changes to Olympus4SWE are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2027-01-01
+
+First major release of Olympus4SWE consolidating all `v0.7.0 → v1.0.0` engineering milestones (`9fc67bd2` → `HEAD`): isolated PR branch delivery with deterministic `watch_pr_ci` and 2-round stop-loss, `Nyx × KyMem` three-channel hybrid recall with pre-turn deterministic injection and 0% Argus blind-audit isolation, Web workbench sidebar/PR-popover/drawer upgrades, live `BlackNote` 6-PR CI-green delivery proof, and complete course submission and plain-language engineering notes (`#740`–`#765`).
+
+### Added
+
+- **Isolated PR Branch Delivery, `watch_pr_ci`, and 2-Round Stop-Loss (`#759`).**
+  - Added isolated worker branch delivery (`deliver_worker_branch`) and deterministic CI polling (`watch_pr_ci`) in `src/olympus/harness/git_github.py` and `src/olympus/session/worker_orchestrator.py` / `hermes_orchestrator_tools.py`.
+  - Persisted PR delivery and repair round counters in SQLite so hydrated runs enforce a strict 2-round automatic repair stop-loss before escalating to the user, with hardened `DiffGate` and symlink boundary checks.
+- **`Nyx × KyMem` Three-Channel Hybrid Recall & Deterministic Pre-Turn Injection (`#761`).**
+  - Fused deterministic `signature` matching, bilingual 2-gram `BM25` (`src/olympus/memory/hybrid_channels.py`), and optional local BGE UDS semantic recall via RRF (`src/olympus/memory/fusion.py`) and lifecycle decay (`src/olympus/memory/lifecycle.py`), keeping local Markdown + SQLite as the sole source of truth.
+  - Wired deterministic pre-turn context injection (`src/olympus/memory/preturn.py`) across `Zeus`, `Olympus Council`, `Hermes`, and `Hephaestus` while enforcing strict `0%` blind-audit rejection on `Argus` verification turns.
+  - Added the 24-query offline benchmark (`tests/evals/nyx_hybrid_recall_benchmark.py`): Recall@1 improved from `85.7%` to `100.0%`, false positives dropped from `1` to `0`, and Warm P95 latency measured `23.03 ms`.
+- **Workbench Multi-Project Sidebar, PR/CI Popover & Right Multi-Tab Drawer (`#740`, `#742`, `#743`, `#747`).**
+  - Refactored the left sidebar into a flat project-run hierarchy with custom project icons and background completion notifications (`#740`, `#747`).
+  - Added a lazy-loaded GitHub PR/CI status popover with controlled actions (`#742`) and a unified right multi-tab drawer combining Side Chat, Diff Tree, and quote citation (`#743`).
+- **`v1.0.0` Brand Assets, Release Archive & Course Submission Package (`#755`, `#763`, `#765`).**
+  - Added the `Zeus × Hermes` top banner (`docs/assets/olympus-hero-banner.png`, `#755`), `v1.0.0` workbench hero capture (`docs/assets/v1.0.0/hero-workbench.png`), and release documentation (`docs/releases/v1.0.0/README.md`).
+  - Finalized the `送审/` package with the 14-slide native-notes PPT/PDF, two 1080p demo videos, team contribution table, and 6 plain-language cross-project engineering notes including Note 06 on the local context system (`#763`, `#765`).
+
+### Changed & Fixed
+
+- **External Driver Hardening (`#749`, `#751`, `#753`, `#757`).**
+  - Defaulted read-only ACP turns to clean mode with host customizations disabled (`#749`), skipped `DiffGate` and extended timeouts for MCP ACP orchestrator turns (`#751`), propagated per-turn `timeout_seconds` to `AntigravityDriver` (`#753`), and removed duplicate `DiffGate` runs on `Argus` while surfacing `stop_reason` (`#757`).
+- **Workbench Stability & UI Polish (`#741`, `#745`).**
+  - Prevented redundant post-PASS inspect workers and added graceful SSE shutdown (`#741`); refined web micro-interactions, surface layering, hit areas, and typography (`#745`).
+
 ## [0.7.0] - 2026-12-30
 
 Official minor release consolidating post-`v0.6.2` (`4d25364d` → `c0a1868e`) L2 dynamic wave DAG refactoring, production Argus VisionQA runtime and deterministic forensics gating, Zeus read-only async completion auto-reporting with verified screenshots, Nyx 5-tier scoped context permissions, and pre-defense README/visual sync (`#726`, `#728`, `#730`, `#732`, `#733`).

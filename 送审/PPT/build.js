@@ -136,7 +136,7 @@ const NOTES = {
   11: `- 定位：不炫黑盒向量库，用「双轨事实源 + 分层权限」守住每层上下文
 - 双轨：Markdown 提炼层（可读可改）+ SQLite 原始底账 + 本地可重建 FTS5
 - 权限矩阵：L0 Zeus 唯一写全局；L1/L1.5 隔断他项与底层 HOW；L2 按需直注 ≤2 坑；Argus 清零盲审、红转绿单向沉淀
-- 混合召回：v0.7.0 已落地 Nyx × KyMem 三通道混合召回与 Pre-Turn 确定性注入（24-query 评测 R@1 85.7% → 100.0%，Argus 盲审严格 0% 注入）
+- 混合召回：v1.0.0 已落地 Nyx × KyMem 三通道混合召回与 Pre-Turn 确定性注入（24-query 评测 R@1 85.7% → 100.0%，Argus 盲审严格 0% 注入）
 - 实测收口：BlackNote 跨轮召回后 13/13 一次过，耗时 -35%（右侧实机循环演示）`,
 
   12: `- 主题：最难的克制——为了更稳，我们亲手删掉了什么
@@ -253,7 +253,7 @@ function addFooter(s, num) {
     w: 0.22,
     h: 0.22,
   });
-  s.addText("Olympus4SWE · v0.7.0 课程预答辩", {
+  s.addText("Olympus4SWE · v1.0.0 课程预答辩", {
     x: MX + 0.3,
     y: 7.02,
     w: 6.0,
@@ -435,7 +435,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   const eyeDashGap = 0.14;
   addHLine(s, CX - eyeW / 2 - eyeDashGap - eyeDashW, 2.085, eyeDashW, COVER_GOLD_RULE, 0.012);
   addHLine(s, CX + eyeW / 2 + eyeDashGap, 2.085, eyeDashW, COVER_GOLD_RULE, 0.012);
-  s.addText("课程预答辩 · v0.7.0", {
+  s.addText("课程预答辩 · v1.0.0", {
     x: CX - 1.3,
     y: 1.93,
     w: 2.6,

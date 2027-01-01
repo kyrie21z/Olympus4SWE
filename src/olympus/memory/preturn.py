@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -16,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from olympus.core.global_store import GlobalStore, GlobalStoreError
 from olympus.core.provisioning_rules import (
     ProvisioningValidationError,
     validate_project_slug,
@@ -387,7 +389,7 @@ class PreTurnSessionStateStore:
 # ---- XML Sanitization & Budget-Capped Rendering ---------------------------
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_RECALL_XML_TAG_RE = re.compile(r"</?\s*nyx_recall_context(?:\s[^>]*)?>", re.IGNORECASE)
+_RECALL_XML_TAG_RE = re.compile(r"</?\s*nyx_recall_context\b[^>]*>?", re.IGNORECASE)
 _MULTI_WS_RE = re.compile(r"\s+")
 
 
@@ -479,7 +481,7 @@ def render_preturn_recall_xml(
         header = f"- [{tag}] `{cite}` {title}"
 
         if len(header) > remaining:
-            clipped_header, _ = _truncate_text(header, remaining)
+            clipped_header, _ = _truncate_text(sanitize_recall_text(header), remaining)
             lines.append(clipped_header)
             used += sep + len(clipped_header)
             included_hits.append(hit.model_copy(update={"snippet": ""}))
@@ -501,6 +503,7 @@ def render_preturn_recall_xml(
             else:
                 truncated = True
 
+        item_line = sanitize_recall_text(item_line)
         lines.append(item_line)
         used += sep + len(item_line)
         included_hits.append(hit.model_copy(update={"snippet": final_snippet}))
@@ -513,6 +516,19 @@ def render_preturn_recall_xml(
 
 
 # ---- Role Filtering & Optional Local Embedder Channel ---------------------
+
+
+def _load_archived_project_slugs(vault: NyxVault) -> frozenset[str]:
+    """Read-only lookup of archived project slugs from ``global.db`` (fail-open)."""
+    global_db = vault.olympus_home / "global.db"
+    if not global_db.is_file() or global_db.is_symlink():
+        return frozenset()
+    try:
+        global_store = GlobalStore(global_db, read_only=True)
+        projects = global_store.list_projects(include_archived=True)
+        return frozenset(p.slug for p in projects if p.status == "archived")
+    except (GlobalStoreError, OSError, sqlite3.Error, ValueError):
+        return frozenset()
 
 
 def _doc_allowed_for_role(doc: HybridCorpusDoc, policy: RoleRecallPolicy) -> bool:
@@ -700,6 +716,23 @@ def run_preturn_recall(
         )
 
     # Pipeline Channel 3 (optional local BGE UDS) BEFORE local corpus/BM25 work.
+    archived_slugs = _load_archived_project_slugs(vault)
+    if scope != "zeus" and normalized_slug is not None and normalized_slug in archived_slugs:
+        normalized_slug = None
+
+    effective_excluded: set[str] = set()
+    if excluded_project_slugs is not None:
+        for slug in excluded_project_slugs:
+            cleaned_slug = str(slug).strip()
+            if cleaned_slug:
+                effective_excluded.add(cleaned_slug)
+    if scope != "zeus":
+        effective_excluded.update(archived_slugs)
+    elif excluded_project_slugs is None:
+        effective_excluded.update(s for s in archived_slugs if s != normalized_slug)
+
+    effective_global_only = normalized_slug is None and scope != "zeus"
+
     resolved_sock = resolve_bge_socket_path(
         vault,
         explicit_socket_path=(
@@ -721,8 +754,8 @@ def run_preturn_recall(
             allowed_kinds=policy.allowed_kinds,
             project_slug=normalized_slug,
             include_global=policy.include_global,
-            global_only=False,
-            excluded_project_slugs=excluded_project_slugs,
+            global_only=effective_global_only,
+            excluded_project_slugs=effective_excluded or None,
             read_only=read_only,
             use_cache=True,
         )

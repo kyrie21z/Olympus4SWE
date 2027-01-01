@@ -2557,6 +2557,9 @@ _FIRST_SENTENCE_SPLIT_RE = re.compile(r"[。！？.!?](?:\s|$)")
 
 _COUNCIL_LESSONS_HEADING = "### Project Active Lessons"
 _COUNCIL_BRIEF_LESSON_LINE_RE = re.compile(r"^\s*-\s*\[(L-[A-Za-z0-9-]+)\]\s*(.*)$")
+_COUNCIL_XML_LESSON_LINE_RE = re.compile(
+    r"^\s*-\s*\[[^\]]*\]\s*`lesson:(L-[A-Za-z0-9-]+)`\s*(.*)$"
+)
 _COUNCIL_BRIEF_PRESERVE_MARKER_RE = re.compile(
     r"\[(?:override|ruling|user[_-]ruling|product[_-]redline|architecture[_-]redline)\]",
     re.IGNORECASE,
@@ -2623,6 +2626,11 @@ def filter_council_rendered_brief(brief: str) -> tuple[str, list[str]]:
     section_lines: list[str] = []
     section_removed_any = False
 
+    in_xml_recall = False
+    xml_open_line = ""
+    xml_lines: list[str] = []
+    xml_removed_any = False
+
     def _flush_lessons_section() -> None:
         nonlocal in_lessons, section_heading, section_lines, section_removed_any
         if not in_lessons:
@@ -2636,10 +2644,57 @@ def filter_council_rendered_brief(brief: str) -> tuple[str, list[str]]:
         section_lines = []
         section_removed_any = False
 
+    def _flush_xml_section(*, close_line: str = "") -> None:
+        nonlocal in_xml_recall, xml_open_line, xml_lines, xml_removed_any
+        if not in_xml_recall:
+            return
+        has_content = any(line.strip() for line in xml_lines)
+        if has_content or not xml_removed_any:
+            out_lines.append(xml_open_line)
+            out_lines.extend(xml_lines)
+            if close_line:
+                out_lines.append(close_line)
+        in_xml_recall = False
+        xml_open_line = ""
+        xml_lines = []
+        xml_removed_any = False
+
     for line in lines:
-        if line.strip().startswith("### "):
+        stripped_line = line.strip()
+        lowered_line = stripped_line.lower()
+
+        if in_xml_recall:
+            if lowered_line == "</nyx_recall_context>":
+                _flush_xml_section(close_line=line)
+                continue
+            xml_match = _COUNCIL_XML_LESSON_LINE_RE.match(line)
+            if xml_match is not None:
+                lesson_id = xml_match.group(1)
+                rest = xml_match.group(2)
+                if _COUNCIL_PRESERVE_TEXT_RE.search(
+                    rest
+                ) or _COUNCIL_BRIEF_PRESERVE_MARKER_RE.search(rest):
+                    xml_lines.append(line)
+                elif _CODING_TOOLCHAIN_TEXT_RE.search(rest):
+                    removed_ids.append(lesson_id)
+                    xml_removed_any = True
+                else:
+                    xml_lines.append(line)
+            else:
+                xml_lines.append(line)
+            continue
+
+        if lowered_line.startswith("<nyx_recall_context") and stripped_line.endswith(">"):
             _flush_lessons_section()
-            if line.strip() == _COUNCIL_LESSONS_HEADING:
+            in_xml_recall = True
+            xml_open_line = line
+            xml_lines = []
+            xml_removed_any = False
+            continue
+
+        if stripped_line.startswith("### "):
+            _flush_lessons_section()
+            if stripped_line == _COUNCIL_LESSONS_HEADING:
                 in_lessons = True
                 section_heading = line
                 section_lines = []
@@ -2668,6 +2723,7 @@ def filter_council_rendered_brief(brief: str) -> tuple[str, list[str]]:
             out_lines.append(line)
 
     _flush_lessons_section()
+    _flush_xml_section()
 
     if not removed_ids:
         return stripped, []

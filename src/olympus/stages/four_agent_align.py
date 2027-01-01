@@ -334,6 +334,30 @@ def _extract_run_nyx_preturn_context(
     return None, None
 
 
+def _truncate_preturn_xml(clean_xml: str, budget: int) -> str:
+    """Truncate ``<nyx_recall_context>`` XML on line boundaries, always preserving closure."""
+    if len(clean_xml) <= budget:
+        return clean_xml
+    closing_tag = "</nyx_recall_context>"
+    if budget < len(closing_tag) + 40:
+        return ""
+    xml_lines = clean_xml.splitlines()
+    kept_lines: list[str] = []
+    used = 0
+    for line in xml_lines:
+        if line.strip() == closing_tag:
+            break
+        projected = used + len(line) + (1 if kept_lines else 0) + len(closing_tag) + 1
+        if projected > budget:
+            break
+        kept_lines.append(line)
+        used += len(line) + (1 if len(kept_lines) > 1 else 0)
+    if len(kept_lines) <= 1:
+        return ""
+    kept_lines.append(closing_tag)
+    return "\n".join(kept_lines)
+
+
 def _merge_align_brief_and_preturn_xml(
     brief: str,
     preturn_xml: str,
@@ -346,32 +370,17 @@ def _merge_align_brief_and_preturn_xml(
     if not clean_xml:
         return clean_brief[:max_chars].rstrip() if len(clean_brief) > max_chars else clean_brief
     if not clean_brief:
-        return clean_xml[:max_chars].rstrip() if len(clean_xml) > max_chars else clean_xml
+        return _truncate_preturn_xml(clean_xml, max_chars)
 
     combined = f"{clean_brief}\n\n{clean_xml}"
     if len(combined) <= max_chars:
         return combined
 
     remaining = max_chars - len(clean_brief) - 2
-    closing_tag = "</nyx_recall_context>"
-    if remaining < len(closing_tag) + 40:
+    clipped_xml = _truncate_preturn_xml(clean_xml, remaining)
+    if not clipped_xml:
         return clean_brief[:max_chars].rstrip()
-
-    xml_lines = clean_xml.splitlines()
-    kept_lines: list[str] = []
-    used = 0
-    for line in xml_lines:
-        if line.strip() == closing_tag:
-            break
-        projected = used + len(line) + (1 if kept_lines else 0) + len(closing_tag) + 1
-        if projected > remaining:
-            break
-        kept_lines.append(line)
-        used += len(line) + (1 if len(kept_lines) > 1 else 0)
-    if len(kept_lines) <= 1:
-        return clean_brief[:max_chars].rstrip()
-    kept_lines.append(closing_tag)
-    return f"{clean_brief}\n\n" + "\n".join(kept_lines)
+    return f"{clean_brief}\n\n{clipped_xml}"
 
 
 def _build_shared_prefix(

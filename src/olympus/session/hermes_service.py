@@ -22,6 +22,7 @@ from olympus.core.contracts import (
     RunStatus,
 )
 from olympus.core.global_context import GlobalContextError
+from olympus.core.global_store import GlobalStore, GlobalStoreError
 from olympus.core.host_exec_policy import redact_secrets
 from olympus.core.locale import build_assistant_locale_hint, normalize_locale
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
@@ -140,9 +141,21 @@ class HermesService:
             if vault.context_dir.is_symlink():
                 self.last_preturn_recall = None
                 return None
-            raw_slug = self.config.project_slug or (
-                orchestrator.project_slug if orchestrator is not None else None
-            )
+            raw_slug = self.config.project_slug
+            if raw_slug is None:
+                global_db = olympus_home / "global.db"
+                if global_db.is_file() and not global_db.is_symlink():
+                    if thread.workspace_root:
+                        with contextlib.suppress(
+                            GlobalStoreError, OSError, sqlite3.Error, ValueError
+                        ):
+                            proj = GlobalStore(global_db, read_only=True).get_project_by_root(
+                                thread.workspace_root
+                            )
+                            if proj is not None and proj.status != "archived":
+                                raw_slug = proj.slug
+                elif orchestrator is not None:
+                    raw_slug = orchestrator.project_slug
             resolved_slug = (
                 raw_slug.strip() if isinstance(raw_slug, str) and raw_slug.strip() else None
             )

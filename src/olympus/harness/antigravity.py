@@ -67,6 +67,7 @@ class _AgyProbeResult:
     headless: bool
     acp: bool
     has_effort: bool
+    has_include_default_customizations: bool = False
 
 
 _ACP_SUBCOMMAND_RE = re.compile(r"(?m)^\s*acp\b")
@@ -123,6 +124,7 @@ def _probe_details(path: str, mtime_ns: int, size: int) -> _AgyProbeResult:
     )
     has_effort = "--effort" in help_text
     acp = False
+    has_include_default_customizations = False
     if _ACP_SUBCOMMAND_RE.search(help_text):
         acp_res = run_probe_command([path, "acp", "--help"], timeout_seconds=10.0)
         if (
@@ -132,7 +134,15 @@ def _probe_details(path: str, mtime_ns: int, size: int) -> _AgyProbeResult:
             and "--stdio" in acp_res.combined_output
         ):
             acp = True
-    return _AgyProbeResult(headless=headless, acp=acp, has_effort=has_effort)
+            has_include_default_customizations = (
+                "--include-default-customizations" in acp_res.combined_output
+            )
+    return _AgyProbeResult(
+        headless=headless,
+        acp=acp,
+        has_effort=has_effort,
+        has_include_default_customizations=has_include_default_customizations,
+    )
 
 
 def _probe(path: str, mtime_ns: int, size: int) -> bool:
@@ -633,6 +643,7 @@ class AntigravityDriver:
                 turn,
                 request,
                 binary_path=binary_path,
+                details=details,
                 base_model=base_model,
                 effective_thinking=effective_thinking,
                 on_handle=on_handle,
@@ -652,6 +663,7 @@ class AntigravityDriver:
         request: DriverTurnRequest,
         *,
         binary_path: str,
+        details: _AgyProbeResult | None = None,
         base_model: str | None,
         effective_thinking: str | None,
         on_handle: Callable[[ActiveTurnHandle], None] | None,
@@ -660,6 +672,8 @@ class AntigravityDriver:
         sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
         baseline = None if skip_diff_gate else snapshot_sandbox_state(sandbox)
         command = [binary_path, "acp", "--stdio"]
+        if details is not None and details.has_include_default_customizations:
+            command.append("--include-default-customizations=false")
         if not request.read_only and not request.disable_tools:
             command.append("--dangerously-skip-permissions")
         command = _wrap_command_with_isolation(
@@ -924,7 +938,12 @@ class AntigravityDriver:
                                                 f"server returned {actual_val!r}"
                                             )
 
-                        # 3. Enforce read-only / plan mode when requested.
+                        # 3. Enforce permission-gated default mode for read_only / disable_tools
+                        # turns. Never use ACP "plan" mode here: `agy acp` injects interactive
+                        # `/plan` workflow directives that stall waiting for human approval
+                        # instead of completing read-only or MCP-orchestrated turns. Isolation
+                        # is enforced by omitting `--dangerously-skip-permissions`, fail-closed
+                        # `_select_permission_option()`, `os_bwrap --ro-bind`, and `DiffGate`.
                         if (
                             (request.read_only or request.disable_tools)
                             and not handle.reason
@@ -932,7 +951,7 @@ class AntigravityDriver:
                         ):
                             mode_resp = call_rpc(
                                 "session/set_config_option",
-                                {"sessionId": sid, "configId": "mode", "value": "plan"},
+                                {"sessionId": sid, "configId": "mode", "value": "default"},
                             )
                             if not mode_resp or "error" in mode_resp:
                                 err_obj = (mode_resp or {}).get("error", {})
@@ -942,7 +961,10 @@ class AntigravityDriver:
                                         if isinstance(err_obj, dict)
                                         else err_obj
                                     )
-                                    or "failed to set ACP plan mode for read_only turn"
+                                    or (
+                                        "failed to set ACP default permission-gated mode "
+                                        "for read_only/disable_tools turn"
+                                    )
                                 )
 
                         # 4. Run prompt turn.

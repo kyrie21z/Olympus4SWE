@@ -570,15 +570,70 @@ def test_acp_read_only_and_disable_tools_permission_boundaries(
         )
     )
     assert out.completed is True
-    assert ":plan" in out.final_content
+    assert ":default" in out.final_content
+    assert ":plan" not in out.final_content
     log = _read_acp_log(acp_agy)
     # --dangerously-skip-permissions must NOT be passed in read_only/disable_tools mode.
     argv = log[0]["argv"]
     assert "--dangerously-skip-permissions" not in argv  # type: ignore[operator]
+    mode_calls = [
+        m["params"]
+        for m in log
+        if m.get("method") == "session/set_config_option"
+        and isinstance(m.get("params"), dict)
+        and m["params"].get("configId") == "mode"
+    ]
+    assert mode_calls == [
+        {"sessionId": "acp-session-001", "configId": "mode", "value": "default"}
+    ]
+    assert all(call.get("value") != "plan" for call in mode_calls)
     reply1 = next(m["perm_reply_1"] for m in log if "perm_reply_1" in m)
     reply2 = next(m["perm_reply_2"] for m in log if "perm_reply_2" in m)
     assert reply1["result"]["outcome"]["optionId"] == "reject_opt"  # type: ignore[index]
     assert reply2["result"]["outcome"]["optionId"] == "allow_opt"  # type: ignore[index]
+
+
+def test_acp_disables_default_customizations_only_when_flag_is_advertised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agy_mod, "probe_bwrap_tmpfs", lambda: None)
+
+    def _make_fake_agy(subdir: Path, *, advertise_flag: bool) -> Path:
+        subdir.mkdir(parents=True, exist_ok=True)
+        flag_line = (
+            '    print("  --include-default-customizations   Include host ~/.gemini rules")\n'
+            if advertise_flag
+            else ""
+        )
+        source = _FAKE_ACP.replace(
+            '    print("  --stdio   Use stdio JSON-RPC transport")\n',
+            '    print("  --stdio   Use stdio JSON-RPC transport")\n' + flag_line,
+        )
+        script = subdir / "agy_acp.py"
+        script.write_text(f"#!{sys.executable}\n" + source, encoding="utf-8")
+        if os.name == "nt":
+            binary = subdir / "agy_acp.cmd"
+            binary.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+        else:
+            script.chmod(0o755)
+            binary = script
+        return binary
+
+    with_flag = _make_fake_agy(tmp_path / "with_flag", advertise_flag=True)
+    monkeypatch.setenv("OLYMPUS_AGY_BIN", str(with_flag))
+    agy_mod._probe_details.cache_clear()
+    out_with = AntigravityDriver().run_turn(_req(with_flag.parent, "hello"))
+    assert out_with.completed is True
+    argv_with = _read_acp_log(with_flag)[0]["argv"]
+    assert "--include-default-customizations=false" in argv_with  # type: ignore[operator]
+
+    without_flag = _make_fake_agy(tmp_path / "without_flag", advertise_flag=False)
+    monkeypatch.setenv("OLYMPUS_AGY_BIN", str(without_flag))
+    agy_mod._probe_details.cache_clear()
+    out_without = AntigravityDriver().run_turn(_req(without_flag.parent, "hello"))
+    assert out_without.completed is True
+    argv_without = _read_acp_log(without_flag)[0]["argv"]
+    assert "--include-default-customizations=false" not in argv_without  # type: ignore[operator]
 
 
 def test_bwrap_command_wrapping_for_masked_paths_and_read_only(

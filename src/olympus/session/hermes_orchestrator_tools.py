@@ -468,6 +468,149 @@ class _HermesOrchestratorToolsMixin:
         )
         return receipt.model_dump_json(indent=2)
 
+    def _exec_deliver_worker_branch(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("deliver_worker_branch", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("deliver_worker_branch", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("deliver_worker_branch")
+        if orchestrator is None or self.thread_id is None:
+            err = "Error: worker orchestration is not enabled for deliver_worker_branch."
+            self._record_trace("deliver_worker_branch", arguments, ok=False, summary=err)
+            return err
+        if self._freshness_check is not None:
+            self._freshness_check()
+
+        if self.default_workspace_mode == "spec_only":
+            err = (
+                "Error: workspace_mode is locked to 'spec_only'; "
+                "delivering branch edits is forbidden."
+            )
+            self._record_trace("deliver_worker_branch", arguments, ok=False, summary=err)
+            return err
+
+        branch_name = str(arguments.get("branch_name") or "").strip()
+        if not branch_name:
+            err = "Error: deliver_worker_branch requires a non-empty 'branch_name'."
+            self._record_trace("deliver_worker_branch", arguments, ok=False, summary=err)
+            return err
+
+        raw_worker_ids = arguments.get("worker_ids") or ()
+        worker_ids = [str(w).strip() for w in raw_worker_ids if str(w).strip()]
+        allowed_scope = arguments.get("allowed_write_scope")
+        forbidden_globs = arguments.get("forbidden_globs")
+        strict_scope = bool(arguments.get("strict_scope", False))
+
+        try:
+            result = orchestrator.deliver_worker_branch(
+                self.thread_id,
+                branch_name=branch_name,
+                commit_message=(
+                    str(arguments["commit_message"]).strip()
+                    if arguments.get("commit_message") is not None
+                    else None
+                ),
+                worker_ids=worker_ids,
+                base_ref=(
+                    str(arguments["base_ref"]).strip()
+                    if arguments.get("base_ref") is not None
+                    else None
+                ),
+                push=bool(arguments.get("push", True)),
+                create_pr=bool(arguments.get("create_pr", False)),
+                pr_title=(
+                    str(arguments["pr_title"]).strip()
+                    if arguments.get("pr_title") is not None
+                    else None
+                ),
+                pr_body=(
+                    str(arguments["pr_body"])
+                    if arguments.get("pr_body") is not None
+                    else None
+                ),
+                pr_base=(
+                    str(arguments["pr_base"]).strip()
+                    if arguments.get("pr_base") is not None
+                    else None
+                ),
+                pr_draft=bool(arguments.get("pr_draft", False)),
+                allowed_write_scope=allowed_scope if isinstance(allowed_scope, list) else None,
+                forbidden_globs=forbidden_globs if isinstance(forbidden_globs, list) else (),
+                strict_scope=strict_scope,
+            )
+        except (WorkerGuardrailError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("deliver_worker_branch", arguments, ok=False, summary=err)
+            return err
+
+        pr_note = f" PR #{result['pr_number']}" if result.get("pr_number") else ""
+        self._record_trace(
+            "deliver_worker_branch",
+            arguments,
+            ok=True,
+            summary=(
+                f"delivered {result['branch_name']} ({str(result.get('head_sha', ''))[:8]}"
+                f"{pr_note}, pushed={result.get('pushed')})"
+            ),
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    def _exec_watch_pr_ci(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("watch_pr_ci", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("watch_pr_ci", arguments, ok=False, summary=err)
+            return err
+        orchestrator = self._require_orchestrator("watch_pr_ci")
+        if orchestrator is None or self.thread_id is None:
+            err = "Error: worker orchestration is not enabled for watch_pr_ci."
+            self._record_trace("watch_pr_ci", arguments, ok=False, summary=err)
+            return err
+        if self._freshness_check is not None:
+            self._freshness_check()
+
+        raw_pr_number = arguments.get("pr_number")
+        if (
+            not isinstance(raw_pr_number, int)
+            or isinstance(raw_pr_number, bool)
+            or raw_pr_number < 1
+        ):
+            err = "Error: watch_pr_ci requires a positive integer 'pr_number'."
+            self._record_trace("watch_pr_ci", arguments, ok=False, summary=err)
+            return err
+
+        try:
+            result = orchestrator.watch_pr_ci(
+                self.thread_id,
+                pr_number=raw_pr_number,
+                branch_name=(
+                    str(arguments["branch_name"]).strip()
+                    if arguments.get("branch_name") is not None
+                    else None
+                ),
+                poll_interval_s=float(arguments.get("poll_interval_s", 10.0)),
+                timeout_s=float(arguments.get("timeout_s", 600.0)),
+                wait_for_checks_grace_s=float(arguments.get("wait_for_checks_grace_s", 20.0)),
+                max_log_chars=int(arguments.get("max_log_chars", 3000)),
+            )
+        except (WorkerGuardrailError, ValueError, OSError) as exc:
+            err = f"Error: {exc}"
+            self._record_trace("watch_pr_ci", arguments, ok=False, summary=err)
+            return err
+
+        status = str(result.get("status") or "unknown")
+        self._record_trace(
+            "watch_pr_ci",
+            arguments,
+            ok=(status == "passed"),
+            summary=(
+                f"PR #{raw_pr_number} status={status} "
+                f"round={result.get('remediation_round')}/{result.get('max_remediation_rounds')}"
+            ),
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
     def _exec_prepare_acceptance_spec(self, arguments: dict[str, Any]) -> str:
         orchestrator = self._require_orchestrator("prepare_acceptance_spec")
         if orchestrator is None or self.thread_id is None:
@@ -525,6 +668,11 @@ class _HermesOrchestratorToolsMixin:
                     if arguments.get("worker_id")
                     else None
                 ),
+                branch_name=(
+                    str(arguments["branch_name"]).strip()
+                    if arguments.get("branch_name")
+                    else None
+                ),
                 extra_checks=extra_specs,
             )
         except (WorkerGuardrailError, ValueError, OSError) as exc:
@@ -552,6 +700,11 @@ class _HermesOrchestratorToolsMixin:
                 "worker_id": (
                     str(arguments["worker_id"]).strip()
                     if arguments.get("worker_id")
+                    else None
+                ),
+                "branch_name": (
+                    str(arguments["branch_name"]).strip()
+                    if arguments.get("branch_name")
                     else None
                 ),
                 "risk_tier": arguments.get("risk_tier"),

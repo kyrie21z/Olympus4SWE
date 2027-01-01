@@ -121,7 +121,10 @@ def cmd_search(
         typer.Option(
             "--mode",
             "-m",
-            help="Retrieval mode(s) to fuse via RRF: fts5, grep, vector (repeatable).",
+            help=(
+                "Retrieval mode(s) to fuse via RRF: fts5, grep, vector, "
+                "signature, bm25, bge_uds (repeatable)."
+            ),
         ),
     ] = None,
     regex: Annotated[
@@ -154,15 +157,16 @@ def cmd_search(
             )
         parsed_kinds = tuple(cast(MemoryDocumentKind, k) for k in cleaned)
 
-    valid_modes = {"fts5", "grep", "vector"}
-    parsed_modes: tuple[RetrievalMode, ...] = ("fts5", "grep", "vector")
+    valid_modes = {"fts5", "grep", "vector", "signature", "bm25", "bge_uds"}
+    parsed_modes: tuple[RetrievalMode, ...] | None = None
     if mode:
         cleaned_modes = [m.strip().lower() for m in mode if m.strip()]
         invalid_modes = [m for m in cleaned_modes if m not in valid_modes]
         if invalid_modes:
             _fail(
                 ValueError(
-                    f"Unsupported --mode values: {invalid_modes}; use fts5/grep/vector."
+                    f"Unsupported --mode values: {invalid_modes}; "
+                    "use fts5/grep/vector/signature/bm25/bge_uds."
                 )
             )
         parsed_modes = tuple(cast(RetrievalMode, m) for m in cleaned_modes)

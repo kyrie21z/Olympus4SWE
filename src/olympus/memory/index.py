@@ -389,7 +389,7 @@ def _passes_filters(
 ) -> bool:
     if allowed_kinds is not None and kind not in allowed_kinds:
         return False
-    if not include_retired and status != "active":
+    if not include_retired and status in ("retired", "archived"):
         return False
     if global_only:
         return doc_project_slug is None
@@ -655,7 +655,7 @@ class NyxIndex:
         where_clauses = ["nyx_fts MATCH ?"]
         params: list[object] = [fts_expr]
         if not include_retired:
-            where_clauses.append("d.status = 'active'")
+            where_clauses.append("d.status NOT IN ('retired', 'archived')")
         if allowed_kinds is not None:
             sorted_kinds = sorted(allowed_kinds)
             placeholders = ", ".join("?" for _ in sorted_kinds)
@@ -872,7 +872,9 @@ class NyxIndex:
         project_slugs = self.vault.list_project_slugs()
         all_lessons = self.vault.list_lessons(status=None)
         active_lessons = sum(1 for item in all_lessons if item.status == "active")
-        retired_lessons = sum(1 for item in all_lessons if item.status == "retired")
+        retired_lessons = sum(
+            1 for item in all_lessons if item.status in ("retired", "archived")
+        )
 
         index_exists = self.db_path.is_file() and not self.db_path.is_symlink()
         backend = "unbuilt"

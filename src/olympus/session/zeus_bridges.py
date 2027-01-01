@@ -383,6 +383,7 @@ class ProjectHermesBridgeRunner:
                 nyx_skills_dir=nyx_skills_dir,
                 project_slug=project.slug,
                 olympus_home=self._config.olympus_home,
+                preturn_recall_config=self._config.preturn_recall_config,
             ),
             run_dispatcher=dispatcher,
             execution_tracker=executor,

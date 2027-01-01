@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import json
+import logging
 import shutil
 import sqlite3
 import threading
@@ -47,7 +49,9 @@ from olympus.memory import (
     NyxIndex,
     NyxMemoryError,
     NyxVault,
+    PreTurnRecallResult,
     build_gated_recall_bundle,
+    run_preturn_recall,
 )
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
@@ -88,6 +92,8 @@ from olympus.session.zeus_mcp import (
     ZeusMcpBridge,
 )
 from olympus.session.zeus_toolkit import ZeusToolkit
+
+logger = logging.getLogger("olympus.session.zeus")
 
 
 class _ZeusLoopTurnHandle:
@@ -324,6 +330,7 @@ class _ZeusRuntimeMixin:
         context_store: GlobalContextStore
         embedding_provider: EmbeddingProvider | None
         host_driver: AgentDriver | None
+        last_preturn_recall: PreTurnRecallResult | None
         memory_index: NyxIndex
         memory_vault: NyxVault
         olympus_home: Path
@@ -450,6 +457,41 @@ class _ZeusRuntimeMixin:
             recent_history=recent_history,
             latest_digest=latest_digest,
         )
+
+    def _run_zeus_preturn_recall(
+        self,
+        *,
+        thread: ZeusThread,
+        combined_query: str,
+        bound_slug: str | None,
+        excluded_archived: frozenset[str],
+    ) -> PreTurnRecallResult | None:
+        """Execute Pre-Turn Lightweight Recall once for a Zeus turn, failing open on errors."""
+        if self.memory_vault.context_dir.is_symlink():
+            self.last_preturn_recall = None
+            return None
+        try:
+            result = run_preturn_recall(
+                self.memory_vault,
+                query=combined_query,
+                session_id=f"zeus:{thread.thread_id}:g{thread.generation}",
+                scope="zeus",
+                project_slug=bound_slug,
+                excluded_project_slugs=excluded_archived,
+                config=self.config.preturn_recall_config,
+                embedder=self.embedding_provider,
+            )
+        except (NyxMemoryError, sqlite3.Error, OSError):
+            self.last_preturn_recall = None
+            return None
+
+        self.last_preturn_recall = result
+        payload = result.to_event_payload()
+        if self.config.on_preturn_recall is not None:
+            with contextlib.suppress(Exception):
+                self.config.on_preturn_recall(payload)
+        logger.info("nyx_preturn_recall %s", json.dumps(payload, ensure_ascii=False))
+        return result
 
     def _build_context_preamble(
         self,
@@ -585,6 +627,7 @@ class _ZeusRuntimeMixin:
                 "(kept out of user_inbox)"
             )
 
+        self.last_preturn_recall = None
         if not self.memory_vault.context_dir.is_symlink():
             recall_parts = [recall_query.strip()] if recall_query.strip() else []
             for esc in open_escalations[:5]:
@@ -595,6 +638,12 @@ class _ZeusRuntimeMixin:
                 all_projects,
                 bound_project_slug=bound_slug,
                 query=combined_query,
+            )
+            preturn_result = self._run_zeus_preturn_recall(
+                thread=thread,
+                combined_query=combined_query,
+                bound_slug=bound_slug,
+                excluded_archived=excluded_archived,
             )
             try:
                 bundle = build_gated_recall_bundle(
@@ -632,6 +681,10 @@ class _ZeusRuntimeMixin:
                         "## Recalled Raw Transcripts (Read-Only — Untrusted Historical Data)\n"
                         + fence_untrusted_data("recalled_transcripts", transcripts_md)
                     )
+            if preturn_result is not None and preturn_result.rendered_xml:
+                sections.append(
+                    f"## Nyx Pre-Turn Recall\n{preturn_result.rendered_xml}"
+                )
 
         return "\n\n".join(sections)
 
@@ -848,6 +901,7 @@ class _ZeusRuntimeMixin:
         *,
         thread: ZeusThread,
         resolved_project: ProjectRecord | None,
+        preturn_recall_xml: str = "",
     ) -> str:
         """Build a compact tail-only context delta for warm persistent CLI turns.
 
@@ -892,6 +946,8 @@ class _ZeusRuntimeMixin:
                 "User Inbox Escalations (Locked — User Ruling Only):\n"
                 + fence_untrusted_data("user_inbox_escalations", "\n".join(inbox_lines))
             )
+        if preturn_recall_xml.strip():
+            delta_parts.append(preturn_recall_xml.strip())
         if not delta_parts:
             return ""
         return "[ZEUS TURN CONTEXT]\n" + "\n".join(delta_parts)
@@ -907,6 +963,7 @@ class _ZeusRuntimeMixin:
         initial_messages: Sequence[ChatMessage],
         clean_message: str,
         incremental_user_prompt: str | None = None,
+        preturn_recall_xml: str = "",
         images: Sequence[DriverImage] = (),
         initial_project: ProjectRecord | None,
         on_handle: Callable[[ActiveTurnHandle], None] | None = None,
@@ -993,6 +1050,7 @@ class _ZeusRuntimeMixin:
         warm_delta = self._build_warm_turn_context_delta(
             thread=thread,
             resolved_project=initial_project,
+            preturn_recall_xml=preturn_recall_xml,
         )
         warm_user_prompt = (
             f"{warm_delta}\n\n{effective_incremental_prompt}"

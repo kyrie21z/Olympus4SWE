@@ -55,6 +55,7 @@ from olympus.core.four_agent_bridge import (
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.harness.driver import AgentDriver
 from olympus.harness.structured import run_structured_turn
+from olympus.memory.contracts import ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS
 from olympus.memory.retrieval import filter_council_rendered_brief
 from olympus.stages.common import format_workspace_inventory
 from olympus.tools.aci import WorkspaceToolkit
@@ -282,7 +283,7 @@ def target_language_directive(raw_goal: str, extra: str = "") -> str:
     )
 
 
-_NYX_ALIGN_BRIEF_MAX_CHARS = 2_000
+_NYX_ALIGN_BRIEF_MAX_CHARS = ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS
 
 
 def _extract_run_nyx_align_context(
@@ -307,6 +308,79 @@ def _extract_run_nyx_align_context(
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else None
         return brief, meta
     return None, None
+
+
+def _extract_run_nyx_preturn_context(
+    events: Sequence[RunEvent],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read optional Pre-Turn Recall XML and telemetry persisted in ``session.started`` metadata."""
+    for ev in reversed(events):
+        if ev.event_type != "session.started":
+            continue
+        payload = ev.payload
+        if not isinstance(payload, dict):
+            continue
+        metadata = payload.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        raw_ctx = metadata.get("nyx_align_context")
+        if not isinstance(raw_ctx, dict):
+            continue
+        raw_xml = raw_ctx.get("preturn_xml")
+        xml = str(raw_xml).strip() if isinstance(raw_xml, str) and raw_xml.strip() else None
+        raw_event = raw_ctx.get("preturn_event")
+        event = dict(raw_event) if isinstance(raw_event, dict) else None
+        return xml, event
+    return None, None
+
+
+def _truncate_preturn_xml(clean_xml: str, budget: int) -> str:
+    """Truncate ``<nyx_recall_context>`` XML on line boundaries, always preserving closure."""
+    if len(clean_xml) <= budget:
+        return clean_xml
+    closing_tag = "</nyx_recall_context>"
+    if budget < len(closing_tag) + 40:
+        return ""
+    xml_lines = clean_xml.splitlines()
+    kept_lines: list[str] = []
+    used = 0
+    for line in xml_lines:
+        if line.strip() == closing_tag:
+            break
+        projected = used + len(line) + (1 if kept_lines else 0) + len(closing_tag) + 1
+        if projected > budget:
+            break
+        kept_lines.append(line)
+        used += len(line) + (1 if len(kept_lines) > 1 else 0)
+    if len(kept_lines) <= 1:
+        return ""
+    kept_lines.append(closing_tag)
+    return "\n".join(kept_lines)
+
+
+def _merge_align_brief_and_preturn_xml(
+    brief: str,
+    preturn_xml: str,
+    *,
+    max_chars: int = _NYX_ALIGN_BRIEF_MAX_CHARS,
+) -> str:
+    """Combine Align Nyx brief and Pre-Turn Recall XML within ``max_chars``."""
+    clean_brief = brief.strip()
+    clean_xml = preturn_xml.strip()
+    if not clean_xml:
+        return clean_brief[:max_chars].rstrip() if len(clean_brief) > max_chars else clean_brief
+    if not clean_brief:
+        return _truncate_preturn_xml(clean_xml, max_chars)
+
+    combined = f"{clean_brief}\n\n{clean_xml}"
+    if len(combined) <= max_chars:
+        return combined
+
+    remaining = max_chars - len(clean_brief) - 2
+    clipped_xml = _truncate_preturn_xml(clean_xml, remaining)
+    if not clipped_xml:
+        return clean_brief[:max_chars].rstrip()
+    return f"{clean_brief}\n\n{clipped_xml}"
 
 
 def _build_shared_prefix(
@@ -803,6 +877,9 @@ def run_four_agent_round(
 
     resolved_nyx_brief = nyx_context_brief
     resolved_nyx_meta = dict(nyx_context_meta) if nyx_context_meta is not None else None
+    persisted_preturn_xml, persisted_preturn_event = _extract_run_nyx_preturn_context(
+        initial_events
+    )
     if resolved_nyx_brief is None:
         persisted_brief, persisted_meta = _extract_run_nyx_align_context(initial_events)
         resolved_nyx_brief = persisted_brief
@@ -810,8 +887,17 @@ def run_four_agent_round(
             resolved_nyx_meta = persisted_meta
     effective_nyx_brief = (resolved_nyx_brief or "").strip()
     effective_nyx_brief, removed_lesson_ids = filter_council_rendered_brief(effective_nyx_brief)
-    if len(effective_nyx_brief) > _NYX_ALIGN_BRIEF_MAX_CHARS:
-        effective_nyx_brief = effective_nyx_brief[:_NYX_ALIGN_BRIEF_MAX_CHARS].rstrip()
+    filtered_preturn_xml = ""
+    if persisted_preturn_xml:
+        filtered_preturn_xml, removed_preturn_ids = filter_council_rendered_brief(
+            persisted_preturn_xml
+        )
+        removed_lesson_ids = [*removed_lesson_ids, *removed_preturn_ids]
+    effective_nyx_brief = _merge_align_brief_and_preturn_xml(
+        effective_nyx_brief,
+        filtered_preturn_xml,
+        max_chars=_NYX_ALIGN_BRIEF_MAX_CHARS,
+    )
     nyx_context_injected = bool(effective_nyx_brief)
     nyx_context_chars = len(effective_nyx_brief)
     removed_lesson_id_set = set(removed_lesson_ids)
@@ -845,6 +931,15 @@ def run_four_agent_round(
         prev_rounds=prev_rounds,
         nyx_context_brief=effective_nyx_brief or None,
     )
+
+    if persisted_preturn_event is not None:
+        store.append_event(
+            run_id=run_id,
+            stage="align",
+            event_type="nyx_preturn_recall",
+            actor="align:captain",
+            payload=persisted_preturn_event,
+        )
 
     store.append_event(
         run_id=run_id,

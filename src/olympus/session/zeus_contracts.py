@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import shlex
+import sqlite3
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -44,7 +46,10 @@ from olympus.harness.driver import (
 from olympus.memory import (
     NyxMemoryError,
     NyxVault,
+    PreTurnRecallConfig,
     build_align_nyx_context,
+    filter_council_rendered_brief,
+    run_preturn_recall,
 )
 from olympus.providers.base import LLMProvider, ToolSpec, canonical_tool_specs
 from olympus.session.mcp_bridge import (
@@ -292,6 +297,8 @@ class ZeusConfig:
     use_external_host_driver: bool = True
     extra_run_stores: tuple[RunStore, ...] = ()
     on_tool_event: Callable[[dict[str, Any]], None] | None = None
+    preturn_recall_config: PreTurnRecallConfig | None = None
+    on_preturn_recall: Callable[[dict[str, Any]], None] | None = None
 
 
 def _query_explicitly_mentions_project(query: str, project: ProjectRecord) -> bool:
@@ -359,14 +366,44 @@ def _build_align_nyx_metadata(
         )
     except (NyxMemoryError, GlobalContextError, OSError):
         return {}
-    if not bundle.rendered_brief:
+
+    preturn_xml = ""
+    preturn_event: dict[str, Any] | None = None
+    if not vault.context_dir.is_symlink():
+        query_hash = hashlib.sha256(
+            (query or "").encode("utf-8", errors="replace")
+        ).hexdigest()[:12]
+        try:
+            preturn_result = run_preturn_recall(
+                vault,
+                query=query,
+                session_id=f"council:{project_slug}:{query_hash}",
+                scope="council",
+                project_slug=project_slug,
+                read_only=True,
+            )
+            preturn_event = preturn_result.to_event_payload()
+            if preturn_result.rendered_xml:
+                filtered_xml, _ = filter_council_rendered_brief(
+                    preturn_result.rendered_xml
+                )
+                preturn_xml = filtered_xml.strip()
+        except (NyxMemoryError, GlobalContextError, sqlite3.Error, OSError):
+            preturn_xml = ""
+            preturn_event = None
+
+    if not bundle.rendered_brief and not preturn_xml:
         return {}
-    return {
-        "nyx_align_context": {
-            "brief": bundle.rendered_brief,
-            "meta": bundle.to_meta(),
-        }
+
+    align_payload: dict[str, Any] = {
+        "brief": bundle.rendered_brief,
+        "meta": bundle.to_meta(),
     }
+    if preturn_xml:
+        align_payload["preturn_xml"] = preturn_xml
+    if preturn_event is not None:
+        align_payload["preturn_event"] = preturn_event
+    return {"nyx_align_context": align_payload}
 
 
 def _provider_session_overrides(provider: LLMProvider) -> dict[str, Any]:
@@ -1075,10 +1112,20 @@ def build_zeus_tool_specs() -> dict[str, ToolSpec]:
                     },
                     "modes": {
                         "type": "array",
-                        "items": {"type": "string", "enum": ["fts5", "grep", "vector"]},
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "fts5",
+                                "grep",
+                                "vector",
+                                "signature",
+                                "bm25",
+                                "bge_uds",
+                            ],
+                        },
                         "description": (
-                            "Retrieval paths to fuse via RRF (default "
-                            "['fts5', 'grep', 'vector'])."
+                            "Retrieval paths to fuse via RRF (omit for default "
+                            "upgraded 3-channel hybrid search)."
                         ),
                     },
                     "project_slug": {

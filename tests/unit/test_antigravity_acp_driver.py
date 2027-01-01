@@ -275,6 +275,34 @@ for raw in sys.stdin:
                 },
             })
             continue
+        if prompt_text == "mutate_runtime_artifact":
+            # Simulate a gitignored SQLite runtime sidecar appearing during verification.
+            Path("data").mkdir(parents=True, exist_ok=True)
+            Path("data/blacknote.db-shm").write_bytes(b"\x00\x01shm")
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-runtime",
+                        "content": {
+                            "type": "text",
+                            "text": '{"verdict": "pass", "summary": "verified"}',
+                        },
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 12, "outputTokens": 8},
+                },
+            })
+            continue
         if prompt_text == "perm_check":
             # Standard ACP v1 RequestPermissionParams shape (title + rawInput, no name/args).
             send({
@@ -1109,3 +1137,126 @@ def test_worker_orchestrator_forwards_timeout_seconds_to_driver_turns(
     )
     assert len(verifier_driver.requests) == 1
     assert verifier_driver.requests[0].timeout_seconds == 1200.0
+    assert verifier_driver.requests[0].skip_diff_gate is True
+
+
+def test_acp_skip_diff_gate_preserves_final_content_on_runtime_artifact(
+    acp_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agy_mod, "probe_bwrap_tmpfs", lambda: None)
+    driver = AntigravityDriver()
+    expected_json = '{"verdict": "pass", "summary": "verified"}'
+
+    # 1. With skip_diff_gate=True, a gitignored runtime file (e.g. SQLite -shm)
+    # mutated during the turn must NOT trigger DiffGate or wipe final_content.
+    allowed_root = acp_agy.parent / "skip_diff_gate_true"
+    allowed_ws = allowed_root / "workspace"
+    allowed_ws.mkdir(parents=True)
+    (allowed_ws / ".gitignore").write_text("data/*.db-shm\n", encoding="utf-8")
+    ok = driver.run_turn(
+        _req(
+            allowed_root,
+            "mutate_runtime_artifact",
+            read_only=False,
+            write_scope=[],
+            skip_diff_gate=True,
+        )
+    )
+    assert ok.completed is True
+    assert ok.stop_reason == "final_response"
+    assert ok.final_content == expected_json
+    assert (allowed_ws / "data" / "blacknote.db-shm").exists()
+
+    # 2. With skip_diff_gate=False (default), DiffGate still rejects the workspace
+    # mutation and clears final_content.
+    rejected_root = acp_agy.parent / "skip_diff_gate_false"
+    rejected_ws = rejected_root / "workspace"
+    rejected_ws.mkdir(parents=True)
+    (rejected_ws / ".gitignore").write_text("data/*.db-shm\n", encoding="utf-8")
+    rejected = driver.run_turn(
+        _req(
+            rejected_root,
+            "mutate_runtime_artifact",
+            read_only=False,
+            write_scope=[],
+            skip_diff_gate=False,
+        )
+    )
+    assert rejected.completed is False
+    assert rejected.final_content == ""
+    assert "data/blacknote.db-shm" in rejected.stop_reason
+
+
+def test_run_independent_verification_sets_skip_diff_gate_and_surfaces_stop_reason(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.store import RunStore
+    from olympus.core.verification_contracts import VerificationReceipt
+    from olympus.harness.driver import (
+        DriverRegistry,
+        ExecutionDriversConfig,
+        TurnOutcome,
+    )
+    from olympus.session.worker_orchestrator import (
+        WorkerOrchestrator,
+        WorkerOrchestratorConfig,
+    )
+
+    class _FailingVerifierDriver:
+        name = "verifier_ext"
+
+        def __init__(self) -> None:
+            self.requests: list[DriverTurnRequest] = []
+
+        def run_turn(
+            self,
+            request: DriverTurnRequest,
+            *,
+            on_event: object = None,
+            on_text_delta: object = None,
+            on_handle: object = None,
+        ) -> TurnOutcome:
+            self.requests.append(request)
+            return TurnOutcome(
+                completed=False,
+                stop_reason="provider_error: timeout",
+                final_content="",
+                steps_taken=1,
+                driver_name=self.name,
+            )
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+    store = RunStore(tmp_path / "runs.db")
+    verifier_driver = _FailingVerifierDriver()
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=ws,
+        state_dir=tmp_path / "state",
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="verifier_ext",
+            worker_driver="verifier_ext",
+            reviewer_driver="verifier_ext",
+        ),
+        driver_registry=DriverRegistry(factories={"verifier_ext": lambda: verifier_driver}),
+        project_slug="verifier-stop-reason",
+        olympus_home=tmp_path / "olympus_home",
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+
+    result = orch.run_independent_verification(
+        "hermes-stop-reason-thread",
+        risk_tier="light",
+    )
+    assert len(verifier_driver.requests) == 1
+    assert verifier_driver.requests[0].skip_diff_gate is True
+    receipt = VerificationReceipt.model_validate(result["receipt"])
+    assert receipt.verdict != "pass"
+    matching = [
+        f
+        for f in receipt.blocking_findings
+        if f.title == "Independent verifier driver did not complete"
+    ]
+    assert len(matching) == 1
+    assert "provider_error: timeout" in matching[0].description

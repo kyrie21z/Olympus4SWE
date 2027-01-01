@@ -696,7 +696,11 @@ class AntigravityDriver:
         # --dangerously-skip-permissions, mode="default", and fail-closed
         # permission gating. Skip host-workspace DiffGate so worker-integrated
         # edits are not falsely rejected against write_scope=[].
-        skip_diff_gate = bool(request.host_exec_mode or (request.read_only and request.mcp_servers))
+        skip_diff_gate = bool(
+            request.host_exec_mode
+            or request.skip_diff_gate
+            or (request.read_only and request.mcp_servers)
+        )
         sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
         baseline = None if skip_diff_gate else snapshot_sandbox_state(sandbox)
         command = [binary_path, "acp", "--stdio"]
@@ -1172,7 +1176,7 @@ class AntigravityDriver:
         conversation_id = _resolve_conversation_arg(request)
         if conversation_id:
             command.extend(["--conversation", conversation_id])
-        skip_diff_gate = bool(request.host_exec_mode)
+        skip_diff_gate = bool(request.host_exec_mode or request.skip_diff_gate)
         sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
         baseline = None if skip_diff_gate else snapshot_sandbox_state(sandbox)
         command = _wrap_command_with_isolation(

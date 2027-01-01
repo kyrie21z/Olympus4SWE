@@ -2727,9 +2727,37 @@ class WorkerOrchestrator:
                 ),
                 masked_host_paths=[],
                 strip_olympus_home=False,
+                # _snapshot_verifier_workspace + _check_and_restore_verifier_workspace_mutations
+                # is the authoritative git-aware verifier workspace mutation gate (ignoring
+                # gitignored runtime artifacts like SQLite -shm/-wal while deterministically
+                # reverting and reporting real repo edits).
+                skip_diff_gate=True,
             )
             outcome = verifier_driver.run_turn(turn_request)
             raw_output = outcome.final_content or ""
+            if not raw_output and not outcome.completed and outcome.stop_reason:
+                det_findings.append(
+                    VerificationFinding(
+                        severity="blocking",
+                        title="Independent verifier driver did not complete",
+                        description=(
+                            "External verifier stopped without output "
+                            f"(stop_reason={outcome.stop_reason})."
+                        ),
+                        repro_steps=[
+                            (
+                                f"Inspect verifier trace at "
+                                f"'{artifacts_dir / 'verifier_trace.jsonl'}' "
+                                f"for actor '{verifier_actor}'."
+                            ),
+                            f"Review external verifier stop_reason: {outcome.stop_reason}.",
+                        ],
+                        remediation_hint=(
+                            "Resolve the external verifier driver error or timeout indicated by "
+                            "stop_reason and re-run independent verification."
+                        ),
+                    )
+                )
             self.store.settle_llm_call(
                 run_id,
                 actor=verifier_actor,

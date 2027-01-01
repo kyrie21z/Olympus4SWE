@@ -392,6 +392,7 @@ class DriverTurnRequest(StrictModel):
     extra_extensions: list[Path] = Field(default_factory=list)
     extra_env: dict[str, str] = Field(default_factory=dict)
     host_exec_mode: bool = False
+    skip_diff_gate: bool = False
     images: list[DriverImage] = Field(default_factory=list)
 
 

@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -45,6 +45,15 @@ _SSH_REMOTE_RE = re.compile(
 )
 _ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(?P<run_id>\d+)(?:/|$)")
 _PR_URL_NUMBER_RE = re.compile(r"/pull/(?P<number>\d+)(?:/|$)")
+_MERGE_TREE_CONFLICT_IN_RE = re.compile(
+    r"^CONFLICT\s*\([^)]*\):\s*.*?\bin\s+(?P<path>.+?)\s*$"
+)
+_MERGE_TREE_MODIFY_DELETE_RE = re.compile(
+    r"^CONFLICT\s*\(modify/delete\):\s*(?P<path>.+?)\s+deleted\s+in\b"
+)
+_MERGE_TREE_STAGE_LINE_RE = re.compile(
+    r"^[0-7]{6}\s+[0-9a-f]{40,64}\s+[123]\t(?P<path>.+)$"
+)
 
 _AUTH_ERROR_MARKERS = (
     "not logged into any github hosts",
@@ -100,6 +109,7 @@ GitHubActionKind = Literal[
     "rerun_failed_checks",
 ]
 MergeMethod = Literal["squash", "merge", "rebase"]
+PullRequestWatchStatus = Literal["passed", "failed", "conflicting", "timeout"]
 
 
 class PullRequestChecksSummary(StrictModel):
@@ -220,6 +230,48 @@ class GitHubActionResponse(StrictModel):
     pr_url: str | None = None
     stdout: str = ""
     status: ProjectGitHubStatus | None = None
+
+
+class PullRequestFailureLog(StrictModel):
+    """Bounded failure log excerpt extracted from a failed GitHub Actions run or check."""
+
+    run_id: str | None = None
+    job_name: str | None = None
+    workflow: str | None = None
+    conclusion: str | None = None
+    log_excerpt: str
+
+
+class PullRequestConflictInfo(StrictModel):
+    """Read-only merge conflict diagnostics computed via ``git merge-tree --write-tree``."""
+
+    base_ref: str
+    head_ref: str
+    mergeable: str | None = None
+    merge_state_status: str | None = None
+    conflicting_files: list[str] = Field(default_factory=list)
+    summary: str
+
+
+class PullRequestWatchResult(StrictModel):
+    """Deterministic terminal outcome of polling a pull request's mergeability and CI checks."""
+
+    pr_number: int
+    pr_url: str = ""
+    head_ref: str = ""
+    base_ref: str = ""
+    head_sha: str = ""
+    status: PullRequestWatchStatus
+    mergeable: str | None = None
+    merge_state_status: str | None = None
+    checks_summary: PullRequestChecksSummary
+    failed_checks: list[PullRequestCheckItem] = Field(default_factory=list)
+    failure_logs: list[PullRequestFailureLog] = Field(default_factory=list)
+    conflict_info: PullRequestConflictInfo | None = None
+    polls: int = 1
+    elapsed_seconds: float = 0.0
+    timed_out: bool = False
+    summary: str = ""
 
 
 class GitHubActionGuardError(Exception):
@@ -700,6 +752,32 @@ def normalize_pull_request(raw: Mapping[str, Any]) -> PullRequestSummary:
     )
 
 
+def _parse_merge_tree_conflicts(output: str) -> list[str]:
+    """Extract unique conflicting file paths from ``git merge-tree --write-tree`` output."""
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_path: str) -> None:
+        cleaned = raw_path.strip().strip('"').strip("'")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            paths.append(cleaned)
+
+    for line in output.splitlines():
+        md_match = _MERGE_TREE_MODIFY_DELETE_RE.match(line)
+        if md_match is not None:
+            _add(md_match.group("path"))
+            continue
+        in_match = _MERGE_TREE_CONFLICT_IN_RE.match(line)
+        if in_match is not None:
+            _add(in_match.group("path"))
+            continue
+        stage_match = _MERGE_TREE_STAGE_LINE_RE.match(line)
+        if stage_match is not None:
+            _add(stage_match.group("path"))
+    return paths
+
+
 @dataclass
 class _CacheEntry:
     expires_at: float
@@ -823,6 +901,31 @@ class GitHubProjectService:
                 if verify.ok:
                     default_branch = candidate
                     break
+
+        if not has_upstream and branch and default_branch:
+            remote_default_ref = f"refs/remotes/origin/{default_branch}"
+            verify_remote = self._runner.run(
+                ["git", "rev-parse", "--verify", "--quiet", remote_default_ref],
+                cwd=repo_root,
+                env=git_env,
+            )
+            if verify_remote.ok:
+                counts = self._runner.run(
+                    [
+                        "git",
+                        "rev-list",
+                        "--left-right",
+                        "--count",
+                        f"HEAD...origin/{default_branch}",
+                    ],
+                    cwd=repo_root,
+                    env=git_env,
+                )
+                if counts.ok:
+                    parts = counts.stdout.strip().split()
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        ahead = int(parts[0])
+                        behind = int(parts[1])
 
         repo_info: GitHubRepoInfo | None = None
         origin_url = self._runner.run(
@@ -1774,6 +1877,485 @@ class GitHubProjectService:
             stdout="\n".join(outputs)[:500],
         )
 
+    def find_open_pr_for_branch(
+        self,
+        repo_root: Path,
+        branch_name: str,
+    ) -> PullRequestSummary | None:
+        """Return the open PR targeting ``branch_name`` as head branch, if any."""
+        safe_branch = _validate_safe_ref(branch_name, field_name="branch_name")
+        is_git_repo, _, _, _, _, _, _, repo_info = self._inspect_local_git(repo_root)
+        if not is_git_repo or repo_info is None or not self._runner.is_available("gh"):
+            return None
+
+        argv = [
+            "gh",
+            "pr",
+            "list",
+            "--repo",
+            repo_info.full_name,
+            "--head",
+            safe_branch,
+            "--state",
+            "open",
+            "--limit",
+            "5",
+            "--json",
+            (
+                "number,title,url,state,isDraft,baseRefName,headRefName,"
+                "headRefOid,mergeable,updatedAt,statusCheckRollup"
+            ),
+        ]
+        res = self._runner.run(argv, cwd=repo_root, env=self._gh_env())
+        if not res.ok or not res.stdout.strip():
+            return None
+        try:
+            loaded = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(loaded, list):
+            return None
+
+        fallback: PullRequestSummary | None = None
+        for entry in loaded:
+            if not isinstance(entry, Mapping) or "number" not in entry:
+                continue
+            pr = normalize_pull_request(entry)
+            if pr.head_ref == safe_branch:
+                return pr
+            if fallback is None:
+                fallback = pr
+        return fallback
+
+    def _inspect_pr_conflicts(
+        self,
+        repo_root: Path,
+        *,
+        base_ref: str,
+        head_ref: str,
+        mergeable: str | None,
+        merge_state_status: str | None,
+    ) -> PullRequestConflictInfo:
+        """Compute conflicting files via read-only ``git merge-tree --write-tree``."""
+        git_env = self._git_env()
+        conflicting_files: list[str] = []
+        if base_ref and head_ref and _is_safe_git_ref(base_ref) and _is_safe_git_ref(head_ref):
+            # Best-effort fetch to refresh origin/<base> and origin/<head> without mutating WT.
+            self._runner.run(
+                ["git", "fetch", "origin"],
+                cwd=repo_root,
+                env=git_env,
+                timeout_seconds=DEFAULT_WRITE_TIMEOUT_SECONDS,
+            )
+            merge_tree = self._runner.run(
+                [
+                    "git",
+                    "merge-tree",
+                    "--write-tree",
+                    f"origin/{base_ref}",
+                    f"origin/{head_ref}",
+                ],
+                cwd=repo_root,
+                env=git_env,
+                timeout_seconds=DEFAULT_READ_TIMEOUT_SECONDS,
+            )
+            combined_output = "\n".join(
+                part for part in (merge_tree.stdout, merge_tree.stderr) if part
+            )
+            conflicting_files = _parse_merge_tree_conflicts(combined_output)
+
+        if conflicting_files:
+            files_preview = ", ".join(conflicting_files[:10])
+            extra = (
+                f" (+{len(conflicting_files) - 10} more)"
+                if len(conflicting_files) > 10
+                else ""
+            )
+            summary = (
+                f"PR branch '{head_ref}' conflicts with '{base_ref}' on "
+                f"{len(conflicting_files)} file(s): {files_preview}{extra}."
+            )
+        else:
+            summary = (
+                f"PR branch '{head_ref}' is not cleanly mergeable into '{base_ref}' "
+                f"(mergeable={mergeable or 'UNKNOWN'}, "
+                f"mergeStateStatus={merge_state_status or 'UNKNOWN'})."
+            )
+        return PullRequestConflictInfo(
+            base_ref=base_ref,
+            head_ref=head_ref,
+            mergeable=mergeable,
+            merge_state_status=merge_state_status,
+            conflicting_files=conflicting_files,
+            summary=summary,
+        )
+
+    def _collect_failed_run_logs(
+        self,
+        repo_root: Path,
+        *,
+        repo_full_name: str,
+        failed_checks: Sequence[PullRequestCheckItem],
+        max_log_chars: int,
+        gh_env: Mapping[str, str],
+    ) -> list[PullRequestFailureLog]:
+        """Extract deduplicated bounded failure logs from failed GitHub Actions runs."""
+        logs: list[PullRequestFailureLog] = []
+        seen_runs: set[str] = set()
+        non_action_checks: list[PullRequestCheckItem] = []
+
+        for check in failed_checks:
+            match = _ACTIONS_RUN_ID_RE.search(check.url) if check.url else None
+            if match is None:
+                non_action_checks.append(check)
+                continue
+            run_id = match.group("run_id")
+            if run_id in seen_runs:
+                continue
+            seen_runs.add(run_id)
+            run_res = self._runner.run(
+                [
+                    "gh",
+                    "run",
+                    "view",
+                    run_id,
+                    "--repo",
+                    repo_full_name,
+                    "--log-failed",
+                ],
+                cwd=repo_root,
+                env=gh_env,
+                timeout_seconds=DEFAULT_WRITE_TIMEOUT_SECONDS,
+            )
+            raw_log = (run_res.stdout or run_res.stderr or "").strip()
+            if not raw_log:
+                raw_log = (
+                    f"No failed log output returned for run {run_id} "
+                    f"(exit_code={run_res.returncode})."
+                )
+            excerpt = raw_log[-max_log_chars:] if len(raw_log) > max_log_chars else raw_log
+            logs.append(
+                PullRequestFailureLog(
+                    run_id=run_id,
+                    job_name=check.name,
+                    workflow=check.workflow,
+                    conclusion=check.conclusion,
+                    log_excerpt=excerpt,
+                )
+            )
+
+        if not logs:
+            for check in non_action_checks:
+                raw_detail = (
+                    check.description
+                    or f"Check '{check.name}' failed ({check.conclusion or check.status})."
+                ).strip()
+                excerpt = (
+                    raw_detail[-max_log_chars:]
+                    if len(raw_detail) > max_log_chars
+                    else raw_detail
+                )
+                logs.append(
+                    PullRequestFailureLog(
+                        run_id=None,
+                        job_name=check.name,
+                        workflow=check.workflow,
+                        conclusion=check.conclusion,
+                        log_excerpt=excerpt,
+                    )
+                )
+        return logs
+
+    def watch_pr_ci(
+        self,
+        project_slug: str,
+        repo_root: Path,
+        pr_number: int,
+        *,
+        poll_interval_s: float = 10.0,
+        timeout_s: float = 600.0,
+        wait_for_checks_grace_s: float = 20.0,
+        max_log_chars: int = 3000,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> PullRequestWatchResult:
+        """Deterministically poll PR mergeability and CI checks until a terminal state."""
+        if pr_number < 1:
+            raise GitHubActionGuardError(
+                status_code=400,
+                code="invalid_pr_number",
+                detail="PR number must be a positive integer",
+            )
+
+        is_git_repo, _, _, _, _, _, _, repo_info = self._inspect_local_git(repo_root)
+        if not is_git_repo:
+            raise GitHubActionGuardError(
+                status_code=400,
+                code="not_a_git_repo",
+                detail="当前项目目录不是 Git 仓库",
+            )
+        if repo_info is None:
+            raise GitHubActionGuardError(
+                status_code=400,
+                code="no_github_remote",
+                detail="未检测到 GitHub 远程仓库",
+            )
+        if not self._runner.is_available("gh"):
+            raise GitHubActionGuardError(
+                status_code=400,
+                code="gh_not_installed",
+                detail="未安装 GitHub CLI (gh)",
+            )
+
+        effective_poll = max(0.0, float(poll_interval_s))
+        effective_timeout = max(0.0, float(timeout_s))
+        effective_grace = max(0.0, float(wait_for_checks_grace_s))
+        effective_log_chars = max(100, int(max_log_chars))
+        gh_env = self._gh_env()
+        started = monotonic_fn()
+        polls = 0
+
+        pr_url = ""
+        head_ref = ""
+        base_ref = ""
+        head_sha = ""
+        mergeable: str | None = None
+        merge_state_status: str | None = None
+        checks_summary = PullRequestChecksSummary()
+        failed_checks: list[PullRequestCheckItem] = []
+
+        while True:
+            polls += 1
+            view_res = self._runner.run(
+                [
+                    "gh",
+                    "pr",
+                    "view",
+                    str(pr_number),
+                    "--repo",
+                    repo_info.full_name,
+                    "--json",
+                    (
+                        "number,title,url,state,isDraft,baseRefName,headRefName,"
+                        "headRefOid,mergeable,mergeStateStatus,updatedAt,statusCheckRollup"
+                    ),
+                ],
+                cwd=repo_root,
+                env=gh_env,
+            )
+            if not view_res.ok or not view_res.stdout.strip():
+                if view_res.missing_binary:
+                    raise GitHubActionGuardError(
+                        status_code=400,
+                        code="gh_not_installed",
+                        detail="未安装 GitHub CLI (gh)",
+                    )
+                if _is_auth_error(view_res.stderr):
+                    raise GitHubActionGuardError(
+                        status_code=400,
+                        code="gh_not_authenticated",
+                        detail="GitHub CLI 尚未登录",
+                    )
+                raise GitHubActionGuardError(
+                    status_code=400,
+                    code="gh_pr_view_failed",
+                    detail=(view_res.stderr.strip() or f"无法读取 PR #{pr_number}")[:300],
+                )
+
+            try:
+                pr_data = json.loads(view_res.stdout)
+            except json.JSONDecodeError as exc:
+                raise GitHubActionGuardError(
+                    status_code=400,
+                    code="gh_pr_view_invalid_json",
+                    detail=f"PR #{pr_number} 返回了无效 JSON",
+                ) from exc
+
+            if not isinstance(pr_data, Mapping):
+                raise GitHubActionGuardError(
+                    status_code=400,
+                    code="gh_pr_view_invalid_json",
+                    detail=f"PR #{pr_number} 返回格式异常",
+                )
+
+            pr_url = str(pr_data.get("url") or "").strip()
+            base_ref = str(pr_data.get("baseRefName") or "").strip()
+            head_ref = str(pr_data.get("headRefName") or "").strip()
+            head_sha = str(pr_data.get("headRefOid") or "").strip()
+            raw_mergeable = str(pr_data.get("mergeable") or "").strip().upper()
+            mergeable = raw_mergeable or None
+            raw_merge_state = str(pr_data.get("mergeStateStatus") or "").strip().upper()
+            merge_state_status = raw_merge_state or None
+
+            checks_resp = self.get_pr_checks(
+                project_slug=project_slug,
+                repo_root=repo_root,
+                pr_number=pr_number,
+                refresh=True,
+            )
+            if checks_resp.available:
+                checks_summary = checks_resp.summary
+                failed_checks = list(checks_resp.attention)
+            else:
+                rollup = pr_data.get("statusCheckRollup")
+                if isinstance(rollup, list):
+                    attention, _, _, rollup_summary = group_checks(rollup)
+                    checks_summary = rollup_summary
+                    failed_checks = list(attention)
+                else:
+                    checks_summary = PullRequestChecksSummary()
+                    failed_checks = []
+
+            elapsed = max(0.0, monotonic_fn() - started)
+
+            # 1. Terminal conflicting state
+            if mergeable == "CONFLICTING" or merge_state_status == "DIRTY":
+                conflict_info = self._inspect_pr_conflicts(
+                    repo_root,
+                    base_ref=base_ref,
+                    head_ref=head_ref,
+                    mergeable=mergeable,
+                    merge_state_status=merge_state_status,
+                )
+                return PullRequestWatchResult(
+                    pr_number=pr_number,
+                    pr_url=pr_url,
+                    head_ref=head_ref,
+                    base_ref=base_ref,
+                    head_sha=head_sha,
+                    status="conflicting",
+                    mergeable=mergeable,
+                    merge_state_status=merge_state_status,
+                    checks_summary=checks_summary,
+                    failed_checks=failed_checks,
+                    conflict_info=conflict_info,
+                    polls=polls,
+                    elapsed_seconds=elapsed,
+                    timed_out=False,
+                    summary=conflict_info.summary,
+                )
+
+            # 2. Terminal failed CI checks state (only once no checks remain pending)
+            if checks_summary.failed > 0 and checks_summary.pending == 0:
+                failure_logs = self._collect_failed_run_logs(
+                    repo_root,
+                    repo_full_name=repo_info.full_name,
+                    failed_checks=failed_checks,
+                    max_log_chars=effective_log_chars,
+                    gh_env=gh_env,
+                )
+                failed_names = ", ".join(c.name for c in failed_checks[:6])
+                summary = (
+                    f"PR #{pr_number} CI failed ({checks_summary.failed} failed, "
+                    f"{checks_summary.passed} passed): {failed_names}."
+                )
+                return PullRequestWatchResult(
+                    pr_number=pr_number,
+                    pr_url=pr_url,
+                    head_ref=head_ref,
+                    base_ref=base_ref,
+                    head_sha=head_sha,
+                    status="failed",
+                    mergeable=mergeable,
+                    merge_state_status=merge_state_status,
+                    checks_summary=checks_summary,
+                    failed_checks=failed_checks,
+                    failure_logs=failure_logs,
+                    polls=polls,
+                    elapsed_seconds=elapsed,
+                    timed_out=False,
+                    summary=summary,
+                )
+
+            # 3. Terminal passed state
+            if (
+                checks_summary.passed > 0
+                and checks_summary.pending == 0
+                and checks_summary.failed == 0
+                and mergeable != "CONFLICTING"
+                and merge_state_status != "DIRTY"
+                and (mergeable != "UNKNOWN" or elapsed >= effective_grace)
+            ):
+                if mergeable == "UNKNOWN":
+                    summary = (
+                        f"PR #{pr_number} passed all {checks_summary.passed} CI check(s) "
+                        "(mergeable remained UNKNOWN past grace window)."
+                    )
+                else:
+                    summary = (
+                        f"PR #{pr_number} is {mergeable or 'MERGEABLE'} and passed all "
+                        f"{checks_summary.passed} CI check(s)."
+                    )
+                return PullRequestWatchResult(
+                    pr_number=pr_number,
+                    pr_url=pr_url,
+                    head_ref=head_ref,
+                    base_ref=base_ref,
+                    head_sha=head_sha,
+                    status="passed",
+                    mergeable=mergeable,
+                    merge_state_status=merge_state_status,
+                    checks_summary=checks_summary,
+                    failed_checks=[],
+                    polls=polls,
+                    elapsed_seconds=elapsed,
+                    timed_out=False,
+                    summary=summary,
+                )
+
+            # 3b. Repos with no CI workflows: past grace window and explicitly MERGEABLE
+            if (
+                checks_summary.total == 0
+                and elapsed >= effective_grace
+                and mergeable == "MERGEABLE"
+                and merge_state_status != "DIRTY"
+            ):
+                return PullRequestWatchResult(
+                    pr_number=pr_number,
+                    pr_url=pr_url,
+                    head_ref=head_ref,
+                    base_ref=base_ref,
+                    head_sha=head_sha,
+                    status="passed",
+                    mergeable=mergeable,
+                    merge_state_status=merge_state_status,
+                    checks_summary=checks_summary,
+                    failed_checks=[],
+                    polls=polls,
+                    elapsed_seconds=elapsed,
+                    timed_out=False,
+                    summary=(
+                        f"PR #{pr_number} is MERGEABLE with no CI checks reported after "
+                        f"{effective_grace:.0f}s grace window."
+                    ),
+                )
+
+            # 4. Timeout check before sleeping again
+            remaining = effective_timeout - elapsed
+            if remaining <= 0:
+                return PullRequestWatchResult(
+                    pr_number=pr_number,
+                    pr_url=pr_url,
+                    head_ref=head_ref,
+                    base_ref=base_ref,
+                    head_sha=head_sha,
+                    status="timeout",
+                    mergeable=mergeable,
+                    merge_state_status=merge_state_status,
+                    checks_summary=checks_summary,
+                    failed_checks=failed_checks,
+                    polls=polls,
+                    elapsed_seconds=elapsed,
+                    timed_out=True,
+                    summary=(
+                        f"Timed out after {elapsed:.1f}s waiting for PR #{pr_number} "
+                        f"(mergeable={mergeable or 'UNKNOWN'}, pending={checks_summary.pending}, "
+                        f"failed={checks_summary.failed}, total={checks_summary.total})."
+                    ),
+                )
+
+            sleep_fn(max(0.0, min(effective_poll, remaining)))
+
 
 __all__ = [
     "CheckBucket",
@@ -1796,9 +2378,13 @@ __all__ = [
     "PullRequestCheckItem",
     "PullRequestChecksResponse",
     "PullRequestChecksSummary",
+    "PullRequestConflictInfo",
+    "PullRequestFailureLog",
     "PullRequestMergeable",
     "PullRequestState",
     "PullRequestSummary",
+    "PullRequestWatchResult",
+    "PullRequestWatchStatus",
     "SubprocessCliRunner",
     "build_gh_env",
     "group_checks",

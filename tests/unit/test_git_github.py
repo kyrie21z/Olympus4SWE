@@ -17,6 +17,10 @@ from olympus.harness.git_github import (
     GitHubActionGuardError,
     GitHubActionRequest,
     GitHubProjectService,
+    PullRequestConflictInfo,
+    PullRequestFailureLog,
+    PullRequestSummary,
+    PullRequestWatchResult,
     build_gh_env,
     group_checks,
     parse_github_remote_url,
@@ -682,3 +686,385 @@ def test_fastapi_github_endpoints_contract(tmp_path: Path) -> None:
     assert action_data["commit_sha"] == "abc1234"
     assert action_data["duration_ms"] >= 0
     assert action_data["status"]["branch"] == "feat/github-pr-ci-integration"
+
+
+# ---------------------------------------------------------------------------
+# 6. Fallback ahead/behind, find_open_pr_for_branch, and watch_pr_ci tests
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_local_git_fallback_ahead_behind_without_upstream(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def _extra(cmd: list[str], cwd: Path, env: Mapping[str, str] | None) -> CliResult | None:
+        del cwd, env
+        if (
+            cmd[:4] == ["git", "rev-parse", "--verify", "--quiet"]
+            and cmd[-1] == "refs/remotes/origin/main"
+        ):
+            return CliResult(ok=True, returncode=0, stdout="deadbeef\n", stderr="")
+        if cmd[:4] == ["git", "rev-list", "--left-right", "--count"]:
+            assert cmd[4] == "HEAD...origin/main"
+            return CliResult(ok=True, returncode=0, stdout="3\t2\n", stderr="")
+        return None
+
+    runner = FakeCliRunner(
+        handler=_make_git_handler(
+            branch="feat/no-upstream",
+            default_branch="main",
+            has_upstream=False,
+            extra_handler=_extra,
+        )
+    )
+    svc = GitHubProjectService(runner=runner)
+    status = svc.get_status(project_slug="olympus4swe", repo_root=repo, refresh=True)
+    assert status.has_upstream is False
+    assert status.ahead == 3
+    assert status.behind == 2
+
+
+def test_find_open_pr_for_branch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    pr_a = _sample_pr_json(number=801, head_ref="feat/alpha")
+    pr_b = _sample_pr_json(number=802, head_ref="feat/beta")
+
+    def _extra(cmd: list[str], cwd: Path, env: Mapping[str, str] | None) -> CliResult | None:
+        del cwd, env
+        if cmd[:3] == ["gh", "pr", "list"] and "--head" in cmd:
+            head_idx = cmd.index("--head") + 1
+            head = cmd[head_idx]
+            if head == "feat/beta":
+                return CliResult(ok=True, returncode=0, stdout=json.dumps([pr_a, pr_b]), stderr="")
+            return CliResult(ok=True, returncode=0, stdout="[]", stderr="")
+        return None
+
+    runner = FakeCliRunner(handler=_make_git_handler(extra_handler=_extra))
+    svc = GitHubProjectService(runner=runner)
+
+    found = svc.find_open_pr_for_branch(repo, "feat/beta")
+    assert found is not None
+    assert found.number == 802
+    assert found.head_ref == "feat/beta"
+
+    missing = svc.find_open_pr_for_branch(repo, "feat/none")
+    assert missing is None
+
+
+def test_watch_pr_ci_polls_pending_and_unknown_grace_to_passed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def _monotonic() -> float:
+        return now[0]
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    # Poll 1: UNKNOWN mergeable + 0 checks (within grace window)
+    # Poll 2: MERGEABLE + 1 pending check
+    # Poll 3: MERGEABLE + all checks passed
+    poll_idx = [0]
+
+    def _extra(cmd: list[str], cwd: Path, env: Mapping[str, str] | None) -> CliResult | None:
+        del cwd, env
+        if cmd[:3] == ["gh", "pr", "view"]:
+            poll_idx[0] += 1
+            idx = poll_idx[0]
+            if idx == 1:
+                pr = _sample_pr_json(number=758, mergeable="UNKNOWN", rollup=[])
+                pr["mergeStateStatus"] = "UNKNOWN"
+            elif idx == 2:
+                pr = _sample_pr_json(number=758, mergeable="MERGEABLE", rollup=[])
+                pr["mergeStateStatus"] = "BLOCKED"
+            else:
+                pr = _sample_pr_json(number=758, mergeable="MERGEABLE")
+                pr["mergeStateStatus"] = "CLEAN"
+            return CliResult(ok=True, returncode=0, stdout=json.dumps(pr), stderr="")
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            idx = poll_idx[0]
+            if idx == 1:
+                checks: list[dict[str, Any]] = []
+            elif idx == 2:
+                checks = [{"name": "pytest", "bucket": "pending", "state": "IN_PROGRESS"}]
+            else:
+                checks = [
+                    {"name": "ruff", "bucket": "pass", "state": "SUCCESS"},
+                    {"name": "pytest", "bucket": "pass", "state": "SUCCESS"},
+                ]
+            return CliResult(ok=True, returncode=0, stdout=json.dumps(checks), stderr="")
+        return None
+
+    svc = GitHubProjectService(
+        runner=FakeCliRunner(handler=_make_git_handler(extra_handler=_extra))
+    )
+    result = svc.watch_pr_ci(
+        "olympus4swe",
+        repo,
+        758,
+        poll_interval_s=5.0,
+        timeout_s=60.0,
+        wait_for_checks_grace_s=15.0,
+        sleep_fn=_sleep,
+        monotonic_fn=_monotonic,
+    )
+    assert isinstance(result, PullRequestWatchResult)
+    assert result.status == "passed"
+    assert result.polls == 3
+    assert result.timed_out is False
+    assert result.checks_summary.passed == 2
+    assert sleeps == [5.0, 5.0]
+
+
+def test_watch_pr_ci_no_checks_repo_passes_after_grace_window(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    now = [0.0]
+
+    def _monotonic() -> float:
+        return now[0]
+
+    def _sleep(sec: float) -> None:
+        now[0] += sec
+
+    def _extra(cmd: list[str], cwd: Path, env: Mapping[str, str] | None) -> CliResult | None:
+        del cwd, env
+        if cmd[:3] == ["gh", "pr", "view"]:
+            pr = _sample_pr_json(number=759, mergeable="MERGEABLE", rollup=[])
+            pr["mergeStateStatus"] = "CLEAN"
+            return CliResult(ok=True, returncode=0, stdout=json.dumps(pr), stderr="")
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            return CliResult(ok=True, returncode=0, stdout="[]", stderr="")
+        return None
+
+    svc = GitHubProjectService(
+        runner=FakeCliRunner(handler=_make_git_handler(extra_handler=_extra))
+    )
+    result = svc.watch_pr_ci(
+        "olympus4swe",
+        repo,
+        759,
+        poll_interval_s=10.0,
+        timeout_s=60.0,
+        wait_for_checks_grace_s=20.0,
+        sleep_fn=_sleep,
+        monotonic_fn=_monotonic,
+    )
+    assert result.status == "passed"
+    assert result.polls == 3
+    assert "no ci checks" in result.summary.lower()
+
+
+def test_watch_pr_ci_failed_extracts_dedup_tail_logs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_view_calls: list[str] = []
+    long_log = "PREFIX_" + ("x" * 600) + "TAIL_ASSERTION_ERROR_LINE"
+
+    def _extra(cmd: list[str], cwd: Path, env: Mapping[str, str] | None) -> CliResult | None:
+        del cwd, env
+        if cmd[:3] == ["gh", "pr", "view"]:
+            pr = _sample_pr_json(number=760, mergeable="MERGEABLE")
+            pr["mergeStateStatus"] = "UNSTABLE"
+            return CliResult(ok=True, returncode=0, stdout=json.dumps(pr), stderr="")
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            checks = [
+                {
+                    "name": "unit-tests-1",
+                    "workflow": "CI",
+                    "bucket": "fail",
+                    "state": "FAILURE",
+                    "link": "https://github.com/kyrie21z/Olympus4SWE/actions/runs/99100/job/1",
+                },
+                {
+                    "name": "unit-tests-2",
+                    "workflow": "CI",
+                    "bucket": "fail",
+                    "state": "FAILURE",
+                    "link": "https://github.com/kyrie21z/Olympus4SWE/actions/runs/99100/job/2",
+                },
+                {
+                    "name": "mypy",
+                    "workflow": "CI",
+                    "bucket": "pass",
+                    "state": "SUCCESS",
+                },
+            ]
+            return CliResult(ok=False, returncode=1, stdout=json.dumps(checks), stderr="")
+        if cmd[:3] == ["gh", "run", "view"]:
+            run_view_calls.append(cmd[3])
+            assert "--log-failed" in cmd
+            return CliResult(ok=True, returncode=0, stdout=long_log, stderr="")
+        return None
+
+    svc = GitHubProjectService(
+        runner=FakeCliRunner(handler=_make_git_handler(extra_handler=_extra))
+    )
+    result = svc.watch_pr_ci(
+        "olympus4swe",
+        repo,
+        760,
+        max_log_chars=120,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: 0.0,
+    )
+    assert result.status == "failed"
+    assert len(result.failed_checks) == 2
+    # Deduplicated by Actions run_id 99100
+    assert run_view_calls == ["99100"]
+    assert len(result.failure_logs) == 1
+    log_entry = result.failure_logs[0]
+    assert isinstance(log_entry, PullRequestFailureLog)
+    assert log_entry.run_id == "99100"
+    assert len(log_entry.log_excerpt) == 120
+    assert log_entry.log_excerpt.endswith("TAIL_ASSERTION_ERROR_LINE")
+    assert "PREFIX_" not in log_entry.log_excerpt
+
+
+def test_watch_pr_ci_conflicting_uses_real_git_merge_tree_without_mutating_wt(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    bare = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@local",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@local",
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+    }
+    subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=repo, check=True)
+    (repo / "shared.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "shared.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True)
+
+    # Create conflicting feature branch and push
+    subprocess.run(["git", "checkout", "-b", "feat/conflict"], cwd=repo, check=True)
+    (repo / "shared.txt").write_text("feature side\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "feat edit"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "feat/conflict"], cwd=repo, check=True)
+
+    # Advance main with conflicting edit and push
+    subprocess.run(["git", "checkout", "main"], cwd=repo, check=True)
+    (repo / "shared.txt").write_text("main side\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "main edit"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=repo, check=True)
+
+    # Keep an untracked note in repo to prove watch_pr_ci does NOT mutate working tree
+    (repo / "untracked.tmp").write_text("keep-me\n", encoding="utf-8")
+    head_before = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    from olympus.harness.git_github import SubprocessCliRunner
+
+    real_runner = SubprocessCliRunner()
+
+    def _hybrid(cmd: list[str], cwd: Path, cmd_env: Mapping[str, str] | None) -> CliResult:
+        if cmd[0] == "git" and cmd[:3] == ["git", "remote", "get-url"]:
+            return CliResult(
+                ok=True,
+                returncode=0,
+                stdout="https://github.com/kyrie21z/Olympus4SWE.git\n",
+                stderr="",
+            )
+        if cmd[0] == "git":
+            return real_runner.run(cmd, cwd=cwd, env=cmd_env)
+        if cmd[:3] == ["gh", "pr", "view"]:
+            pr = _sample_pr_json(
+                number=761,
+                head_ref="feat/conflict",
+                base_ref="main",
+                mergeable="CONFLICTING",
+            )
+            pr["mergeStateStatus"] = "DIRTY"
+            return CliResult(ok=True, returncode=0, stdout=json.dumps(pr), stderr="")
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            return CliResult(ok=True, returncode=0, stdout="[]", stderr="")
+        return CliResult(ok=False, returncode=1, stdout="", stderr="unexpected")
+
+    svc = GitHubProjectService(runner=FakeCliRunner(handler=_hybrid))
+    result = svc.watch_pr_ci(
+        "olympus4swe",
+        repo,
+        761,
+        sleep_fn=lambda _: None,
+        monotonic_fn=lambda: 0.0,
+    )
+    assert result.status == "conflicting"
+    assert isinstance(result.conflict_info, PullRequestConflictInfo)
+    assert "shared.txt" in result.conflict_info.conflicting_files
+    # Verify working tree untouched
+    assert (repo / "shared.txt").read_text(encoding="utf-8") == "main side\n"
+    assert (repo / "untracked.tmp").read_text(encoding="utf-8") == "keep-me\n"
+    head_after = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert head_after == head_before
+
+
+def test_watch_pr_ci_timeout_caps_sleep_to_remaining(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def _monotonic() -> float:
+        return now[0]
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    def _extra(cmd: list[str], cwd: Path, env: Mapping[str, str] | None) -> CliResult | None:
+        del cwd, env
+        if cmd[:3] == ["gh", "pr", "view"]:
+            pr = _sample_pr_json(number=762, mergeable="MERGEABLE")
+            pr["mergeStateStatus"] = "BLOCKED"
+            return CliResult(ok=True, returncode=0, stdout=json.dumps(pr), stderr="")
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            checks = [{"name": "ci", "bucket": "pending", "state": "IN_PROGRESS"}]
+            return CliResult(ok=True, returncode=0, stdout=json.dumps(checks), stderr="")
+        return None
+
+    svc = GitHubProjectService(
+        runner=FakeCliRunner(handler=_make_git_handler(extra_handler=_extra))
+    )
+    result = svc.watch_pr_ci(
+        "olympus4swe",
+        repo,
+        762,
+        poll_interval_s=10.0,
+        timeout_s=25.0,
+        sleep_fn=_sleep,
+        monotonic_fn=_monotonic,
+    )
+    assert result.status == "timeout"
+    assert result.timed_out is True
+    assert sleeps == [10.0, 10.0, 5.0]
+    assert result.elapsed_seconds == 25.0
+
+
+def test_pull_request_summary_openapi_fields_unchanged() -> None:
+    assert set(PullRequestSummary.model_fields.keys()) == {
+        "number",
+        "title",
+        "url",
+        "state",
+        "is_draft",
+        "base_ref",
+        "head_ref",
+        "head_sha",
+        "mergeable",
+        "updated_at",
+        "checks_summary",
+    }

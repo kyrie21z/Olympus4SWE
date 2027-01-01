@@ -49,6 +49,8 @@ _ORCHESTRATOR_CONTROL_TOOLS: frozenset[str] = frozenset(
         "check_workers",
         "cancel_worker",
         "promote_worker_changes",
+        "deliver_worker_branch",
+        "watch_pr_ci",
         "prepare_acceptance_spec",
         "run_local_fast_checks",
         "run_independent_verification",
@@ -112,8 +114,8 @@ physical primitives) as the PRIMARY default execution path, paired with first-cl
      - MUST NOT re-dispatch `spec_deliberate` or `full_sdlc_tdd` on an `[ACCEPTED_SPEC_HANDOFF]`
        turn.
 3. **Targeted Execution & Local Ops — Worker Orchestration** (`update_plan`, `spawn_worker`,
-   `check_workers`, `cancel_worker`, `promote_worker_changes`, `benchmark_guard_freeze`,
-   `benchmark_guard_evaluate`):
+   `check_workers`, `cancel_worker`, `promote_worker_changes`, `deliver_worker_branch`,
+   `watch_pr_ci`, `benchmark_guard_freeze`, `benchmark_guard_evaluate`):
    - **Lightweight Soft Plan (`update_plan`, non-mandatory)**: For multi-step delivery tasks,
      consider calling `update_plan` near the start to share a concise 3-6 step roadmap (and pass
      matching `plan_step_id` into `spawn_worker` so planned steps materialize in place), refreshing
@@ -161,7 +163,25 @@ physical primitives) as the PRIMARY default execution path, paired with first-cl
      delivery summary.
    - Heavy independent verification is deterministically capped at 2 rounds: if Round 2 still
      reports blocking findings, stop immediately and escalate to Zeus/user with evidence.
-5. **Safety & Escalation**:
+5. **Isolated PR Branch Delivery, CI Watching & 2-Round Auto-Remediation**
+   (`deliver_worker_branch`, `watch_pr_ci`):
+   - For GitHub PR workflows or concurrent feature delivery, ALWAYS use `deliver_worker_branch`
+     to commit/push worker changes onto a non-default feature branch inside an isolated
+     `pr_sandboxes/<slug>` worktree (NEVER switch or dirty the main checkout `main`).
+   - Verify isolated branches directly via `run_local_fast_checks(branch_name=...)` and
+     `run_independent_verification(branch_name=...)` without touching `workspace_root`.
+   - After creating or updating a PR with `deliver_worker_branch`, ALWAYS call `watch_pr_ci`
+     to poll mergeability and CI checks to a terminal state (`passed`, `failed`, `conflicting`,
+     `timeout`).
+   - On `conflicting` or `failed` when `remediation_allowed=true`: spawn a remediation worker
+     with `base_ref=<branch_name>` (use `write_scope=[]` when merging `origin/<base>`) to run
+     `git fetch origin && git merge origin/<base>` and resolve conflicts, or fix the failing CI
+     errors from `failure_logs`, run local tests, and commit; then call
+     `deliver_worker_branch(worker_ids=[...], branch_name=<branch_name>, push=true)` and
+     re-call `watch_pr_ci`.
+   - If `escalation_required=true` (2-round deterministic stop-loss reached), STOP immediately
+     and escalate to Zeus/user with the PR URL and diagnostics.
+6. **Safety & Escalation**:
    - Deterministic guardrails enforce concurrency limits, recursion depth, write-scope mutual
      exclusion, holdout physical isolation, SHA-256 benchmark tamper checks, monotonic budget,
      timeouts, and DiffGate. If a guardrail, 2-round stop-loss, or conflict cannot be resolved
@@ -393,8 +413,8 @@ _HERMES_NATIVE_MCP_ADDENDUM = (
     "control-plane tools mounted via MCP server `olympus_hermes`.\n"
     "- NEVER attempt to edit, write, or run shell commands directly in the repository; "
     "all repository mutations and command execution MUST be delegated via MCP tools "
-    "(`spawn_worker`, `dispatch_run`, `promote_worker_changes`, `run_local_fast_checks`, "
-    "`run_independent_verification`).\n"
+    "(`spawn_worker`, `dispatch_run`, `promote_worker_changes`, `deliver_worker_branch`, "
+    "`watch_pr_ci`, `run_local_fast_checks`, `run_independent_verification`).\n"
     "- Call MCP tools incrementally as you inspect and orchestrate so live progress is "
     "recorded at every step."
 )
@@ -830,6 +850,147 @@ def build_hermes_orchestrator_specs() -> dict[str, ToolSpec]:
                 "additionalProperties": False,
             },
         ),
+        "deliver_worker_branch": ToolSpec(
+            name="deliver_worker_branch",
+            description=(
+                "Deliver one or more completed worker sandboxes onto an isolated non-default "
+                "feature branch worktree (pr_sandboxes/<slug>) without mutating or switching "
+                "the main workspace checkout. Supports normal sandbox promotion + commit as well "
+                "as fast-forwarding real remediation/merge commits, pushing to origin, and "
+                "idempotently creating or reusing a GitHub Pull Request. Enforces the "
+                "deterministic 2-round PR remediation stop-loss before pushing."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "branch_name": {
+                        "type": "string",
+                        "description": (
+                            "Target non-default feature branch name (e.g. 'feat/my-change')."
+                        ),
+                    },
+                    "commit_message": {
+                        "type": "string",
+                        "description": "Commit message used when staging/committing edits.",
+                    },
+                    "worker_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Ordered list of completed isolated worker IDs to deliver onto "
+                            "the feature branch."
+                        ),
+                    },
+                    "base_ref": {
+                        "type": "string",
+                        "description": (
+                            "Optional base git ref when creating a brand-new branch."
+                        ),
+                    },
+                    "push": {
+                        "type": "boolean",
+                        "description": (
+                            "Push the branch to origin with upstream tracking (default true)."
+                        ),
+                    },
+                    "create_pr": {
+                        "type": "boolean",
+                        "description": (
+                            "Create a GitHub PR or idempotently reuse an existing open PR "
+                            "for this branch (default false)."
+                        ),
+                    },
+                    "pr_title": {
+                        "type": "string",
+                        "description": "Optional PR title when create_pr=true.",
+                    },
+                    "pr_body": {
+                        "type": "string",
+                        "description": "Optional PR body markdown when create_pr=true.",
+                    },
+                    "pr_base": {
+                        "type": "string",
+                        "description": "Optional PR base branch (defaults to repo default branch).",
+                    },
+                    "pr_draft": {
+                        "type": "boolean",
+                        "description": "Create PR as draft when create_pr=true (default false).",
+                    },
+                    "allowed_write_scope": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional write_scope override for DiffGate.",
+                    },
+                    "forbidden_globs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional extra forbidden globs for DiffGate.",
+                    },
+                    "strict_scope": {
+                        "type": "boolean",
+                        "description": "Enforce strict write_scope via DiffGate (default false).",
+                    },
+                },
+                "required": ["branch_name"],
+                "additionalProperties": False,
+            },
+        ),
+        "watch_pr_ci": ToolSpec(
+            name="watch_pr_ci",
+            description=(
+                "Deterministically poll a GitHub Pull Request's mergeability and CI checks "
+                "until a terminal state ('passed', 'failed', 'conflicting', or 'timeout'). "
+                "On 'conflicting', computes conflicting file paths read-only via git merge-tree. "
+                "On 'failed', extracts bounded tail logs via gh run view --log-failed. "
+                "Tracks deterministic 2-round remediation stop-loss (idempotent per head_sha) "
+                "and returns remediation_allowed, escalation_required, and recommended_action."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pr_number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "GitHub Pull Request number to watch.",
+                    },
+                    "branch_name": {
+                        "type": "string",
+                        "description": "Optional head feature branch name associated with the PR.",
+                    },
+                    "poll_interval_s": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 120,
+                        "description": "Polling interval in seconds (default 10).",
+                    },
+                    "timeout_s": {
+                        "type": "number",
+                        "minimum": 1,
+                        "maximum": 3600,
+                        "description": "Maximum wall-clock wait in seconds (default 600).",
+                    },
+                    "wait_for_checks_grace_s": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 300,
+                        "description": (
+                            "Grace window in seconds for checks/mergeability registration "
+                            "(default 20)."
+                        ),
+                    },
+                    "max_log_chars": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 20000,
+                        "description": (
+                            "Maximum tail characters per failed CI run log excerpt (default 3000)."
+                        ),
+                    },
+                },
+                "required": ["pr_number"],
+                "additionalProperties": False,
+            },
+        ),
         "prepare_acceptance_spec": ToolSpec(
             name="prepare_acceptance_spec",
             description=(
@@ -892,6 +1053,13 @@ def build_hermes_orchestrator_specs() -> dict[str, ToolSpec]:
                         "type": "string",
                         "description": "Optional worker_id to check in its isolated worktree.",
                     },
+                    "branch_name": {
+                        "type": "string",
+                        "description": (
+                            "Optional isolated feature branch name (mutually exclusive with "
+                            "worker_id) to check in its pr_sandboxes worktree."
+                        ),
+                    },
                     "extra_checks": {
                         "type": "array",
                         "items": {"type": "object"},
@@ -918,6 +1086,13 @@ def build_hermes_orchestrator_specs() -> dict[str, ToolSpec]:
                     "worker_id": {
                         "type": "string",
                         "description": "Optional worker_id whose worktree should be verified.",
+                    },
+                    "branch_name": {
+                        "type": "string",
+                        "description": (
+                            "Optional isolated feature branch name (mutually exclusive with "
+                            "worker_id) whose pr_sandboxes worktree should be verified."
+                        ),
                     },
                     "risk_tier": {
                         "type": "string",

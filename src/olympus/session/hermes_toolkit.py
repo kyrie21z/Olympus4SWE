@@ -259,6 +259,10 @@ class HermesToolkit(_HermesOrchestratorToolsMixin):
             return self._exec_cancel_worker(arguments)
         if name == "promote_worker_changes":
             return self._exec_promote_worker_changes(arguments)
+        if name == "deliver_worker_branch":
+            return self._exec_deliver_worker_branch(arguments)
+        if name == "watch_pr_ci":
+            return self._exec_watch_pr_ci(arguments)
         if name == "prepare_acceptance_spec":
             return self._exec_prepare_acceptance_spec(arguments)
         if name == "run_local_fast_checks":
@@ -310,6 +314,15 @@ class HermesToolkit(_HermesOrchestratorToolsMixin):
             if isinstance(minimum, int) and value < minimum:
                 return f"argument '{key}' must be >= {minimum}."
             if isinstance(maximum, int) and value > maximum:
+                return f"argument '{key}' must be <= {maximum}."
+        elif expected_type == "number":
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return f"argument '{key}' must be a number."
+            minimum = prop_schema.get("minimum")
+            maximum = prop_schema.get("maximum")
+            if isinstance(minimum, (int, float)) and value < minimum:
+                return f"argument '{key}' must be >= {minimum}."
+            if isinstance(maximum, (int, float)) and value > maximum:
                 return f"argument '{key}' must be <= {maximum}."
         elif expected_type == "boolean":
             if not isinstance(value, bool):

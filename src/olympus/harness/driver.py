@@ -377,6 +377,7 @@ class DriverTurnRequest(StrictModel):
     write_scope: list[str] = Field(default_factory=list)
     forbidden_globs: list[str] = Field(default_factory=list)
     max_steps: int | None = Field(default=None, ge=1)
+    timeout_seconds: float | None = Field(default=None, gt=0)
     trace_path: Path | None = None
     model: str | None = None
     pi_provider: str | None = None

@@ -1,11 +1,9 @@
 <p align="center">
-  <img src="web/src/assets/favicon.svg" width="56" height="56" alt="Olympus4SWE" />
+  <img src="docs/assets/olympus-hero-banner.png" width="100%" alt="Olympus4SWE — Relieve Attention × Build Trust · 一款让你敢撒手的工程系统" />
 </p>
 
-<h1 align="center">Olympus4SWE</h1>
-
 <p align="center">
-  <strong>保护人类注意力，凭独立验货交付，让经验跨轮自动生效。</strong><br />
+  <strong>保护人类注意力，凭独立验货交付，让经验跨轮自动生效——真正让你敢撒手的工程系统。</strong><br />
   面向多项目的开源软件工程工作台：统一调度 <code>pi</code> 与 <code>antigravity</code> 等外部编码代理，隔离并发开发、独立复验并复用跨轮经验。
 </p>
 

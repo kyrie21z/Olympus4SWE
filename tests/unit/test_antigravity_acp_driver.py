@@ -886,3 +886,226 @@ def test_effective_acp_timeout_extends_for_mcp_and_preserves_short_timeouts(
     res_plain = driver.run_turn(_req(acp_agy.parent, "hello", mcp_servers=[]))
     assert res_plain.completed is True
     assert observed_intervals == [930.0 * 6.0, 600.0]
+
+
+def test_effective_acp_timeout_honors_requested_timeout_and_preserves_guards(
+    acp_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import ValidationError
+
+    short_mcp = McpServerSpec(
+        name="short_mcp",
+        url="http://127.0.0.1:18888/mcp",
+        timeout_seconds=100,
+    )
+    long_mcp = McpServerSpec(
+        name="olympus_hermes",
+        url="http://127.0.0.1:18888/mcp",
+        timeout_seconds=930,
+    )
+
+    # Explicit requested_timeout overrides normal base_timeout (>= 60s) in both directions.
+    assert _effective_acp_timeout(600.0, [], requested_timeout=1200.0) == 1200.0
+    assert _effective_acp_timeout(600.0, [], requested_timeout=300.0) == 300.0
+
+    # Short test print_timeout (< 60s) is never extended, though narrower requests still apply.
+    assert _effective_acp_timeout(0.5, [], requested_timeout=1200.0) == 0.5
+    assert _effective_acp_timeout(0.5, [], requested_timeout=0.2) == 0.2
+    assert _effective_acp_timeout(0.5, [long_mcp], requested_timeout=1200.0) == 0.5
+
+    # MCP floor is preserved when requested_timeout is set alongside mcp_servers.
+    assert _effective_acp_timeout(600.0, [short_mcp], requested_timeout=1200.0) == 2400.0
+    assert _effective_acp_timeout(600.0, [long_mcp], requested_timeout=1200.0) == 930.0 * 6.0
+    assert _effective_acp_timeout(600.0, [short_mcp], requested_timeout=3600.0) == 3600.0
+
+    # DriverTurnRequest validates positive timeout_seconds.
+    with pytest.raises(ValidationError):
+        _req(acp_agy.parent, "bad", timeout_seconds=0)
+    with pytest.raises(ValidationError):
+        _req(acp_agy.parent, "bad", timeout_seconds=-5.0)
+
+    # Verify _run_acp_turn wires request.timeout_seconds into threading.Timer.
+    monkeypatch.setattr(agy_mod, "probe_bwrap_tmpfs", lambda: None)
+    observed_intervals: list[float] = []
+    real_timer = agy_mod.threading.Timer
+
+    def _capture_timer(
+        interval: float,
+        function: object,
+        args: object = None,
+        kwargs: object = None,
+    ) -> object:
+        observed_intervals.append(interval)
+        return real_timer(interval, function, args=args, kwargs=kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(agy_mod.threading, "Timer", _capture_timer)
+
+    res_extended = AntigravityDriver(print_timeout=600.0).run_turn(
+        _req(acp_agy.parent, "hello", timeout_seconds=1200.0)
+    )
+    assert res_extended.completed is True
+
+    res_short_base = AntigravityDriver(print_timeout=0.5).run_turn(
+        _req(acp_agy.parent, "hello", timeout_seconds=1200.0)
+    )
+    assert res_short_base.completed is True
+    assert observed_intervals == [1200.0, 0.5]
+
+
+def test_headless_turn_honors_requested_timeout_and_preserves_short_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_headless = (
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "if len(sys.argv) >= 2 and sys.argv[1] == '--help':\n"
+        "    print('Usage: agy --input-format --output-format --print-timeout "
+        "--disable-slash-commands')\n"
+        "    sys.exit(0)\n"
+        "log = Path(__file__).with_name('headless_argv.jsonl')\n"
+        "with log.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'event': 'result', "
+        "'result': {'status': 'SUCCESS', 'num_turns': 1, 'response': 'ok'}}), flush=True)\n"
+    )
+    script = tmp_path / "agy_headless.py"
+    script.write_text(fake_headless, encoding="utf-8")
+    if os.name == "nt":
+        binary = tmp_path / "agy_headless.cmd"
+        binary.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+    else:
+        script.chmod(0o755)
+        binary = script
+
+    monkeypatch.setenv("OLYMPUS_AGY_BIN", str(binary))
+    agy_mod._probe_details.cache_clear()
+    monkeypatch.setattr(agy_mod, "probe_bwrap_tmpfs", lambda: None)
+
+    observed_intervals: list[float] = []
+    real_timer = agy_mod.threading.Timer
+
+    def _capture_timer(
+        interval: float,
+        function: object,
+        args: object = None,
+        kwargs: object = None,
+    ) -> object:
+        observed_intervals.append(interval)
+        return real_timer(interval, function, args=args, kwargs=kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(agy_mod.threading, "Timer", _capture_timer)
+
+    res_extended = AntigravityDriver(print_timeout=600.0).run_turn(
+        _req(tmp_path, "hello", timeout_seconds=1200.0)
+    )
+    assert res_extended.completed is True
+
+    res_short = AntigravityDriver(print_timeout=0.5).run_turn(
+        _req(tmp_path, "hello", timeout_seconds=1200.0)
+    )
+    assert res_short.completed is True
+
+    assert observed_intervals == [1200.0, 0.5]
+    argv_log = [
+        json.loads(line)
+        for line in (tmp_path / "headless_argv.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert argv_log[0][argv_log[0].index("--print-timeout") + 1] == "1200s"
+    assert argv_log[1][argv_log[1].index("--print-timeout") + 1] == "0.5s"
+
+
+def test_worker_orchestrator_forwards_timeout_seconds_to_driver_turns(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.contracts import WorkerSpec
+    from olympus.harness.driver import DriverRegistry, ExecutionDriversConfig, TurnOutcome
+    from olympus.session.worker_orchestrator import (
+        WorkerOrchestrator,
+        WorkerOrchestratorConfig,
+    )
+
+    class _RecordingDriver:
+        def __init__(self, name: str, content: str) -> None:
+            self.name = name
+            self.content = content
+            self.requests: list[DriverTurnRequest] = []
+
+        def run_turn(
+            self,
+            request: DriverTurnRequest,
+            *,
+            on_event: object = None,
+            on_text_delta: object = None,
+            on_handle: object = None,
+        ) -> TurnOutcome:
+            self.requests.append(request)
+            return TurnOutcome(
+                completed=True,
+                stop_reason="completed",
+                final_content=self.content,
+                steps_taken=1,
+                driver_name=self.name,
+            )
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+    store = RunStore(tmp_path / "runs.db")
+    builder_driver = _RecordingDriver("builder_ext", "done")
+    verifier_payload = json.dumps(
+        {
+            "verdict": "pass",
+            "summary": "All checks passed.",
+            "criteria_results": [],
+            "defects": [],
+            "evidence_paths": [],
+        }
+    )
+    verifier_driver = _RecordingDriver("verifier_ext", verifier_payload)
+    orch = WorkerOrchestrator(
+        store=store,
+        workspace_root=ws,
+        state_dir=tmp_path / "state",
+        execution_drivers=ExecutionDriversConfig(
+            stage_driver="builder_ext",
+            worker_driver="builder_ext",
+            reviewer_driver="verifier_ext",
+        ),
+        driver_registry=DriverRegistry(
+            factories={
+                "builder_ext": lambda: builder_driver,
+                "verifier_ext": lambda: verifier_driver,
+            }
+        ),
+        project_slug="timeout-prop",
+        olympus_home=tmp_path / "olympus_home",
+        config=WorkerOrchestratorConfig(use_bwrap_probe=False),
+    )
+
+    thread_id = "hermes-timeout-thread"
+    orch.spawn_worker(
+        WorkerSpec(
+            title="Timeout worker",
+            prompt="Inspect app.py",
+            worker_role="builder",
+            read_only=True,
+            driver="builder_ext",
+            workspace_isolation="shared",
+            timeout_s=900,
+        ),
+        thread_id=thread_id,
+    )
+    settled = orch.check_workers(thread_id=thread_id, wait=True, wait_for="all")
+    assert len(settled) == 1
+    assert len(builder_driver.requests) == 1
+    assert builder_driver.requests[0].timeout_seconds == 900.0
+
+    orch.run_independent_verification(
+        thread_id,
+        risk_tier="light",
+        timeout_s=1200,
+    )
+    assert len(verifier_driver.requests) == 1
+    assert verifier_driver.requests[0].timeout_seconds == 1200.0

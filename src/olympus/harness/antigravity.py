@@ -376,16 +376,23 @@ def _build_acp_mcp_servers(
 def _effective_acp_timeout(
     base_timeout: float,
     mcp_servers: Sequence[McpServerSpec],
+    requested_timeout: float | None = None,
 ) -> float:
-    """Extend ACP wall-clock turn timeout for MCP-backed orchestrator turns.
+    """Resolve ACP wall-clock turn timeout from driver default, per-turn request, and MCP floor.
 
-    Short test timeouts (``< 60.0`` seconds) are preserved verbatim so fast
+    Short test timeouts (``base_timeout < 60.0``) are never extended so fast
     timeout unit tests keep exercising the timeout path without delay.
     """
-    if mcp_servers and base_timeout >= 60.0:
+    effective = float(base_timeout)
+    if requested_timeout is not None and 0 < requested_timeout < float("inf"):
+        if base_timeout < 60.0:
+            effective = min(effective, float(requested_timeout))
+        else:
+            effective = float(requested_timeout)
+    if mcp_servers and effective >= 60.0:
         max_mcp_timeout = max((float(spec.timeout_seconds) for spec in mcp_servers), default=0.0)
-        return max(base_timeout, max_mcp_timeout * 6.0, 2400.0)
-    return base_timeout
+        return max(effective, max_mcp_timeout * 6.0, 2400.0)
+    return effective
 
 
 class _Handle:
@@ -746,7 +753,11 @@ class AntigravityDriver:
             handle = _Handle(proc, on_cancel_rpc=cancel_acp_session)
             reader = threading.Thread(target=turn.drain_stderr, args=(proc.stderr,), daemon=True)
             reader.start()
-            effective_timeout = _effective_acp_timeout(self.timeout, request.mcp_servers)
+            effective_timeout = _effective_acp_timeout(
+                self.timeout,
+                request.mcp_servers,
+                requested_timeout=request.timeout_seconds,
+            )
             timer = threading.Timer(
                 effective_timeout,
                 handle.stop,
@@ -1124,6 +1135,15 @@ class AntigravityDriver:
         if request.read_only or request.disable_tools or request.mcp_servers:
             return turn.finish("unsupported_isolation")
 
+        effective_timeout = (
+            float(request.timeout_seconds)
+            if (
+                request.timeout_seconds is not None
+                and 0 < request.timeout_seconds < float("inf")
+                and self.timeout >= 60.0
+            )
+            else self.timeout
+        )
         command = [
             binary_path,
             "--input-format",
@@ -1132,7 +1152,7 @@ class AntigravityDriver:
             "stream-json",
             "--disable-slash-commands",
             "--print-timeout",
-            f"{self.timeout:g}s",
+            f"{effective_timeout:g}s",
         ]
         if request.model:
             command.extend(["--model", request.model])
@@ -1181,7 +1201,7 @@ class AntigravityDriver:
             reader = threading.Thread(target=turn.drain_stderr, args=(proc.stderr,), daemon=True)
             reader.start()
             timer = threading.Timer(
-                self.timeout, handle.stop, args=("timeout",), kwargs={"only_running": True}
+                effective_timeout, handle.stop, args=("timeout",), kwargs={"only_running": True}
             )
             timer.start()
             try:

@@ -4,11 +4,11 @@
  *
  * Visual Communication Standard (10m Presentation Deck):
  *   - Palette: Warm Editorial Stone (60% open canvas #FBF9F4 | 30% ink & hairlines #2B2926/#6A655D/#DDD4C5 | 10% single accent #A8621B)
- *   - Semantic Accents: #1F6E58 (Argus Green, verified/pass only) | #B83B2A (Single-point isolation & T4b interception on P8/P9)
+ *   - Semantic Accents: #1F6E58 (Argus Green, verified/pass only) | #B83B2A (Single-point isolation & T4b interception on P8/P10)
  *   - Anti-Card-Disease: Whitespace grouping (inter-group >= 2x intra-group) + 1px hairlines instead of equal rounded card grids
  *   - Single Focal Point per slide (3-second Squint Test) & varied composition rhythm across consecutive slides
  *   - Fonts: Microsoft YaHei (CJK) + Segoe UI (Latin / Numbers), 100% Windows native, bound via eafont.py
- *   - Animated Demos: 4 two-pass palette GIF loops embedded natively on P5 / P6 / P9 / P10 (exact ANMF timing, loop=0)
+ *   - Animated Demos: 4 two-pass palette GIF loops embedded natively on P5 / P6 / P10 / P11 (exact ANMF timing, loop=0)
  *
  * Usage:
  *   NODE_PATH=/path/to/node_modules node build.js [output.pptx]
@@ -44,6 +44,7 @@ const PAL = {
 
 const FONT_ZH = "Microsoft YaHei";
 const FONT_EN = "Segoe UI";
+const FONT_SERIF = "Georgia";
 
 const SLIDE_W = 13.333;
 const SLIDE_H = 7.5;
@@ -119,33 +120,34 @@ const NOTES = {
 [指左图] 所以我们做了渐进式披露。左边是 L0 主界面，平时只留一个安静的 Zeus 对话框，后台多项目并行不刷屏，只在需要拍板或交付总结时出现；左上角浮层只给极简运行进度，右上角是同项目历史会话召回。
 [指右图] 一旦你想深挖或审计，随时可以点开右边的白盒详情，或者下钻进 L2——执行轨迹、工具调用、Token 账本和事件流全都透明可查。平时不打扰，想查随时能看到底。`,
 
-  8: `接下来看我们的验证体系是如何让工程师敢于放手的——核心是三道防线。
-[指顶轨] 第一道，开工前就把需求冻结成 AcceptanceSpec 验货单并锁死哈希，杜绝写完代码再倒推标准。
-[指中线与右区] 第二道，写代码的 Hephaestus 不能自评，交货时先过测试防作弊检查，再切到空白会话和只读沙盒，由 Argus 对照验货单独立真跑——起真实服务、开浏览器并结合 VisionQA，把截图和日志落盘。
-[指最右] 第三道，我们连 Argus 也不盲信，最后由确定性代码核对磁盘实证：标了通过却找不到对应截图或日志，直接降级为未验证；两轮不过就自动停下来交人拍板。`,
+  8: `验证体系让人敢放手，靠的是三道防线。
+[指顶轨] 第一道，开工前冻结 AcceptanceSpec 验货单并锁哈希，杜绝事后倒推标准。
+[指中线与右区] 第二道，写代码的 Hephaestus 严禁自评，先过测试防作弊检查，再切空白会话和只读沙盒，由 Argus 按单起真服务、开浏览器并结合 VisionQA 独立实跑，把截图和日志落盘。
+[指最右] 第三道，连 Argus 也不盲信，由确定性代码逐条核对磁盘实证：缺截图或日志直接降级未验证；默认两轮不过自动止损交人拍板。
+但 DOM 断言测不出错位和遮挡，所以我们把纯视觉黑盒验收 VisionQA 接进了 Argus。`,
 
-  9: `[指右侧动图] 机制讲完，直接看实际跑出来的证据包。右边就是 Argus 产出的逐条验收清单和 27 张真机截图，点开就能核查。
-开工前锁死的那 11 条验货单，在这里逐条一一对齐、11/11 全部通过，每条都绑着真实截图和日志，代码核验无误后直接在 L0 亮绿灯。测试防作弊拦截和 2 轮自动止损也都经过了正反对照实测。`,
+  9: `[指左图] 单测和 DOM 全绿不代表界面好用，可全靠人肉点页面又太耗注意力。VisionQA 替人扫清页面点测，把注意力留给高阶审美。
+[指右上方两条] 它在隔离浏览器里不读 DOM，只看像素标尺像真人一样点鼠标并录屏，专抓错位、遮挡和点不动；后台同步抓控制台报错和接口 5xx，缺截图实证自动降级未通过。
+[指右下方] 现已接入 Argus 实跑 84 张图零异常，并自动带图回传 Zeus 交付卡。`,
 
-  10: `- 定位：不炫黑盒向量库，用「双轨事实源 + 分层权限」守住每层上下文
+  10: `[指右侧动图] 刚才 84 张图是视觉交互巡检，这页看整套业务的全量验收证据包——右边就是 Argus 产出的逐条清单和 27 张真机截图，点开即可核查。
+[指左侧三条] 开工前锁死的 11 条验收全部通过、0 红牌，2 条优化黄牌建议也如实摆在台面上，不藏问题。测试防作弊拦截和达上限自动止损也都经过正反对照实测，超限强制转交 Zeus 裁决，绝不死循环烧钱。`,
+
+  11: `- 定位：不炫黑盒向量库，用「双轨事实源 + 分层权限」守住每层上下文
 - 双轨：Markdown 提炼层（可读可改）+ SQLite 原始底账 + 本地可重建 FTS5
 - 权限矩阵：L0 Zeus 唯一写全局；L1/L1.5 隔断他项与底层 HOW；L2 按需直注 ≤2 坑；Argus 清零盲审、红转绿单向沉淀
+- 混合召回：v0.7.0 已落地 Nyx × KyMem 三通道混合召回与 Pre-Turn 确定性注入（24-query 评测 R@1 85.7% → 100.0%，Argus 盲审严格 0% 注入）
 - 实测收口：BlackNote 跨轮召回后 13/13 一次过，耗时 -35%（右侧实机循环演示）`,
 
-  11: `- 主题：最难的克制——为了更稳，我们亲手删掉了什么
+  12: `- 主题：最难的克制——为了更稳，我们亲手删掉了什么
 - 左「0 行」：第一性原理定边界（Attention Relief × Build Trust），不造 Coding Agent 轮子，架构单测锁死接入 pi / opencode
 - 右「-9,269 行」：踩出来的独立判断力；AI 单看都对、叠起来成僵硬铁轨，拆 Rail 留 Fence，把自由度还给强模型
 - 一句收束：少做一点，系统反而更稳`,
 
-  12: `- 方法：Living Dogfooding——每加一项新能力，直接拿零依赖 BlackNote v2 真刀真枪迭代一个真实特性
-- 左图：线上 :3001 真实产物（图文封面、瀑布流、楼中楼、收藏夹、知识卡片导出）
-- 右侧 3 个最新指标：F1–F9 & F11 连续 10 轮收官（含 F8 PNG 导出与 F11 Ctrl+K 命令面板）；200/200 测试全绿、原 6 篇数据零损；772 RPS、P95 < 5 ms
+  13: `- 方法：Living Dogfooding——每加一项新能力，直接拿零依赖 BlackNote 真刀真枪迭代一个真实特性
+- 左图：线上实拍 65 篇满屏瀑布流（极简黑白技术图、三流推荐、Thread 长线程、投票 Poll、私信与命令面板）
+- 右侧 3 个最新指标：65 篇全功能社区落地（含 F16 禅模式与 F14 版本历史 Diff）；288/288 自动化测试全绿、公开仓走标准 Issue → PR → CI 流程（含并发 PR + GitHub Actions CI 自动解冲突返修）；772 RPS、P95 < 5 ms、多轮 Argus VisionQA 零报错
 - 价值：同步暴露隐藏缺陷，滚雪球沉淀真实交付`,
-
-  13: `- 痛点：单测全绿不等于能点、不遮挡、不溢出；人肉点 UI 扛不住高频迭代
-- 做法：裁剪 Computer-Use 为纯视觉点击（右 100px 标尺输入 → 左红点准星录屏取证）
-- 实绩：3 天稳稳合入 119 个 PR，零 DOM 耦合，8 支完整实录
-- 升格：已正式接入 Argus 生产验货链路（PR #728：os_bwrap 沙盒出图 + sidecar_forensics.json 防幻觉门禁）`,
 
   14: `- 回扣主线：Relieve Attention × Build Trust——释放稀缺注意力，让人回到定需求、磨体验、做拍板
 - 双支柱：架构与前端降噪 × 工程级 Build Trust
@@ -251,7 +253,7 @@ function addFooter(s, num) {
     w: 0.22,
     h: 0.22,
   });
-  s.addText("Olympus4SWE · v0.6.2 课程预答辩", {
+  s.addText("Olympus4SWE · v0.7.0 课程预答辩", {
     x: MX + 0.3,
     y: 7.02,
     w: 6.0,
@@ -366,119 +368,239 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 }
 
 // ============================================================================
-// P1 · 封面 — Pure Still Editorial Canvas (Zero Pills / Zero Boxes)
+// P1 · 封面 — Zeus × Hermes Bronze Astrolabe Halo Edition (Native Editable)
 // ============================================================================
 {
   const s = newSlide(1);
+  const coverBg = getAssetMeta("cover-zeus-hermes.png");
   const mark = getAssetMeta("olympus-mark.png");
 
-  addHLine(s, MX, 0.56, CW, PAL.amber, 0.028);
+  // Full-bleed 16:9 copperplate artwork seamlessly matched to #FBF9F4 master canvas
+  s.addImage({
+    data: coverBg.dataUri,
+    altText: "Zeus and Hermes Bronze Astrolabe Cover Artwork",
+    x: 0,
+    y: 0,
+    w: SLIDE_W,
+    h: SLIDE_H,
+  });
 
-  s.addText("课程预答辩  ·  v0.6.2", {
-    x: MX,
-    y: 1.48,
-    w: CW,
-    h: 0.36,
+  // Top & bottom ultra-fine warm bronze master hairlines
+  const COVER_LINE = "DDCAB0";
+  const COVER_GOLD = "9C6521";
+  const COVER_GOLD_RULE = "CFA56F";
+  const COVER_INK = "241F1A";
+  const COVER_SUB_INK = "363029";
+  const COVER_MUTED = "665E54";
+  const COVER_FOOTER = "776E62";
+  const COVER_CAPTION = "9A9083";
+
+  addHLine(s, 0.48, 0.25, SLIDE_W - 0.96, COVER_LINE, 0.012);
+  addHLine(s, 0.48, 7.24, SLIDE_W - 0.96, COVER_LINE, 0.012);
+
+  // Whisper-quiet engraving captions strictly beneath Zeus (cx=1.868) & Hermes (cx=11.458)
+  s.addText("ZEUS", {
+    x: 1.868 - 0.9,
+    y: 5.84,
+    w: 1.8,
+    h: 0.24,
+    fontFace: FONT_SERIF,
+    fontSize: 10,
+    charSpacing: 4.5,
+    color: COVER_CAPTION,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+  });
+  s.addText("HERMES", {
+    x: 11.458 - 0.9,
+    y: 5.84,
+    w: 1.8,
+    h: 0.24,
+    fontFace: FONT_SERIF,
+    fontSize: 10,
+    charSpacing: 4.5,
+    color: COVER_CAPTION,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+  });
+
+  // Center pure-ivory safe stage (strictly inside x=[3.48 .. 9.85] in, zero halo overlap)
+  const CX = SLIDE_W / 2;
+
+  // Eyebrow with subtle bronze flanking dashes
+  const eyeW = 1.80;
+  const eyeDashW = 0.26;
+  const eyeDashGap = 0.14;
+  addHLine(s, CX - eyeW / 2 - eyeDashGap - eyeDashW, 2.085, eyeDashW, COVER_GOLD_RULE, 0.012);
+  addHLine(s, CX + eyeW / 2 + eyeDashGap, 2.085, eyeDashW, COVER_GOLD_RULE, 0.012);
+  s.addText("课程预答辩 · v0.7.0", {
+    x: CX - 1.3,
+    y: 1.93,
+    w: 2.6,
+    h: 0.31,
     fontFace: FONT_ZH,
-    fontSize: 14.5,
-    bold: true,
-    color: PAL.amber,
+    fontSize: 11.5,
+    charSpacing: 2.0,
+    color: "8A541C",
     align: "center",
     valign: "middle",
     margin: 0,
     lang: "zh-CN",
   });
 
-  const logoSize = 1.06;
-  const wordW = 6.35;
-  const groupW = logoSize + 0.26 + wordW;
-  const startX = (SLIDE_W - groupW) / 2;
+  // Brand emblem centered directly above title
+  const markSize = 0.50;
   s.addImage({
     data: mark.dataUri,
     altText: "OlympusMark",
-    x: startX,
-    y: 2.24,
-    w: logoSize,
-    h: logoSize,
+    x: CX - markSize / 2,
+    y: 2.40,
+    w: markSize,
+    h: markSize,
   });
+
+  // Classical Roman serif wordmark (Windows 100% native Georgia Bold)
   s.addText("Olympus4SWE", {
-    x: startX + logoSize + 0.26,
-    y: 2.2,
-    w: wordW,
-    h: 1.12,
-    fontFace: FONT_EN,
-    fontSize: 50,
+    x: CX - 2.9,
+    y: 2.99,
+    w: 5.8,
+    h: 0.86,
+    fontFace: FONT_SERIF,
+    fontSize: 47,
     bold: true,
-    color: PAL.text,
+    charSpacing: 0.8,
+    color: COVER_INK,
+    align: "center",
     valign: "middle",
     margin: 0,
   });
 
+  // Core positioning (boss-approved tagline, clean breathing room below title)
+  s.addText("一款让你敢撒手的工程系统", {
+    x: CX - 2.5,
+    y: 4.02,
+    w: 5.0,
+    h: 0.40,
+    fontFace: FONT_ZH,
+    fontSize: 19.5,
+    bold: false,
+    charSpacing: 2.2,
+    color: "2F2A24",
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // Main slogan in Georgia Bold amber-gold with short fine gold rules on both sides
+  const sloganRuleHalf = 2.34;
+  const sloganRuleW = 0.36;
+  addHLine(s, CX - sloganRuleHalf - sloganRuleW, 4.825, sloganRuleW, COVER_GOLD_RULE, 0.014);
+  addHLine(s, CX + sloganRuleHalf, 4.825, sloganRuleW, COVER_GOLD_RULE, 0.014);
   s.addText(
     [
       {
         text: "Relieve Attention",
-        options: { fontFace: FONT_EN, fontSize: 30, bold: true, color: PAL.text },
+        options: {
+          fontFace: FONT_SERIF,
+          fontSize: 19,
+          bold: true,
+          charSpacing: 0.6,
+          color: COVER_GOLD,
+        },
       },
       {
         text: "  ×  ",
-        options: { fontFace: FONT_EN, fontSize: 28, bold: true, color: PAL.amber },
+        options: {
+          fontFace: FONT_SERIF,
+          fontSize: 18,
+          bold: false,
+          charSpacing: 0,
+          color: "BA8B4F",
+        },
       },
       {
         text: "Build Trust",
-        options: { fontFace: FONT_EN, fontSize: 30, bold: true, color: PAL.text },
+        options: {
+          fontFace: FONT_SERIF,
+          fontSize: 19,
+          bold: true,
+          charSpacing: 0.6,
+          color: COVER_GOLD,
+        },
       },
     ],
     {
-      x: MX,
-      y: 3.58,
-      w: CW,
-      h: 0.64,
+      x: CX - 2.45,
+      y: 4.62,
+      w: 4.9,
+      h: 0.40,
       align: "center",
       valign: "middle",
       margin: 0,
     }
   );
 
-  addHLine(s, (SLIDE_W - 1.8) / 2, 4.44, 1.8, PAL.amber, 0.032);
+  // Subtitle
+  s.addText("层级架构降噪 × 独立实证验货 · 释放工程师的稀缺注意力", {
+    x: CX - 2.75,
+    y: 5.10,
+    w: 5.5,
+    h: 0.32,
+    fontFace: FONT_ZH,
+    fontSize: 12,
+    charSpacing: 0.5,
+    color: COVER_MUTED,
+    align: "center",
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
 
+  // Minimal bottom team & date row
   s.addText(
     [
       {
-        text: "层级架构降噪 × 确定性工程背书",
-        options: { fontFace: FONT_ZH, fontSize: 16.5, bold: true, color: PAL.amberDeep },
+        text: "汇报团队：张琰翔 · 何承泽 · 章家齐 · 罗愉博 · 张翔 · 胡钰杰",
+        options: {
+          fontFace: FONT_ZH,
+          fontSize: 11,
+          charSpacing: 0.4,
+          color: COVER_FOOTER,
+        },
       },
       {
-        text: "  ·  释放工程师的稀缺注意力",
-        options: { fontFace: FONT_ZH, fontSize: 16, color: PAL.muted },
+        text: "   |   ",
+        options: {
+          fontFace: FONT_ZH,
+          fontSize: 11,
+          charSpacing: 0,
+          color: "C7A77E",
+        },
+      },
+      {
+        text: "2026-12-31",
+        options: {
+          fontFace: FONT_EN,
+          fontSize: 11,
+          charSpacing: 0.6,
+          color: "8A7F72",
+        },
       },
     ],
     {
-      x: MX,
-      y: 4.74,
-      w: CW,
-      h: 0.44,
+      x: CX - 3.6,
+      y: 6.84,
+      w: 7.2,
+      h: 0.30,
       align: "center",
       valign: "middle",
       margin: 0,
       lang: "zh-CN",
     }
   );
-
-  addHLine(s, MX + 1.8, 5.76, CW - 3.6, PAL.hairline, 0.012);
-  s.addText("汇报团队：张琰翔 · 何承泽 · 章家齐 · 罗愉博 · 张翔 · 胡钰杰      2026-12-31", {
-    x: MX,
-    y: 5.96,
-    w: CW,
-    h: 0.44,
-    fontFace: FONT_ZH,
-    fontSize: 14.5,
-    color: PAL.muted,
-    align: "center",
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
 }
 
 // ============================================================================
@@ -729,8 +851,8 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   // Far-left minimal level labels
   const levelLabels = [
     { y: 1.94, h: 0.72, title: "L0 · 主控顶层", sub: "唯一塔尖入口", col: PAL.amberDeep },
-    { y: 3.16, h: 0.68, title: "L1 · 项目分枝", sub: "Hermes 决策路由", col: PAL.text },
-    { y: 4.58, h: 0.76, title: "L2 · 受控执行", sub: "干活 ⊥ 验货", col: PAL.text },
+    { y: 3.16, h: 0.68, title: "L1 · 项目分枝", sub: "Hermes 信使路由", col: PAL.text },
+    { y: 4.58, h: 0.76, title: "L2 · 受控执行", sub: "编码与验货分离", col: PAL.text },
     { y: 6.22, h: 0.52, title: "跨轮演进底座", sub: "", col: PAL.green },
   ];
   levelLabels.forEach((lv) => {
@@ -813,13 +935,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     fill: { color: "FFF9EF" },
     line: { color: PAL.amber, pt: 1.9 },
   });
-  s.addText("Zeus · 全局主控入口", {
-    x: zeusX + 0.1,
+  s.addText("Zeus · 众神之主 · 全局主控入口", {
+    x: zeusX + 0.08,
     y: l0Y + 0.08,
-    w: zeusW - 0.2,
+    w: zeusW - 0.16,
     h: 0.34,
     fontFace: FONT_ZH,
-    fontSize: 13.5,
+    fontSize: 12.6,
     bold: true,
     color: PAL.text,
     align: "center",
@@ -827,13 +949,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     margin: 0,
     lang: "zh-CN",
   });
-  s.addText("单对话统管 N 项目 · 跨项目派发与裁决", {
+  s.addText("唯一入口 · 单对话统管 N 项目与跨项目裁决", {
     x: zeusX + 0.08,
     y: l0Y + 0.43,
     w: zeusW - 0.16,
     h: 0.26,
     fontFace: FONT_ZH,
-    fontSize: 9.5,
+    fontSize: 9.3,
     bold: true,
     color: PAL.amberDeep,
     align: "center",
@@ -922,20 +1044,20 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       w: hephW - 0.04,
       h: 0.28,
       fontFace: FONT_EN,
-      fontSize: 9.0,
+      fontSize: 8.8,
       bold: true,
       color: PAL.text,
       align: "center",
       valign: "middle",
       margin: 0,
     });
-    s.addText("并发 worktree 编排", {
+    s.addText("工匠神 · 沙盒编码", {
       x: hephX + 0.03,
       y: l2Y + 0.4,
       w: hephW - 0.06,
       h: 0.24,
       fontFace: FONT_ZH,
-      fontSize: 8.1,
+      fontSize: 8.0,
       bold: true,
       color: PAL.amberDeep,
       align: "center",
@@ -973,13 +1095,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       fill: { color: PAL.greenSoft },
       line: { color: PAL.green, pt: 1.25 },
     });
-    s.addText("Argus 验货", {
-      x: argusX + 0.04,
+    s.addText("Argus 独立验货", {
+      x: argusX + 0.03,
       y: l2Y + 0.1,
-      w: argusW - 0.08,
-      h: 0.3,
+      w: argusW - 0.06,
+      h: 0.28,
       fontFace: FONT_ZH,
-      fontSize: 10.5,
+      fontSize: 9.4,
       bold: true,
       color: PAL.green,
       align: "center",
@@ -987,13 +1109,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       margin: 0,
       lang: "zh-CN",
     });
-    s.addText("冷启动盲审 · VisionQA", {
+    s.addText("百眼巨人 · 真机盲审", {
       x: argusX + 0.02,
-      y: l2Y + 0.42,
+      y: l2Y + 0.4,
       w: argusW - 0.04,
       h: 0.26,
       fontFace: FONT_ZH,
-      fontSize: 7.0,
+      fontSize: 7.3,
       bold: true,
       color: PAL.text,
       align: "center",
@@ -1001,13 +1123,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       margin: 0,
       lang: "zh-CN",
     });
-    s.addText("Test-Diff · 证据包", {
+    s.addText("VisionQA · 证据包", {
       x: argusX + 0.03,
-      y: l2Y + 0.72,
+      y: l2Y + 0.7,
       w: argusW - 0.06,
       h: 0.24,
       fontFace: FONT_ZH,
-      fontSize: 8.1,
+      fontSize: 7.8,
       color: PAL.green,
       align: "center",
       valign: "middle",
@@ -1028,13 +1150,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     fill: { color: "FFFFFF" },
     line: { color: PAL.muted, pt: 1.05 },
   });
-  s.addText("Hermes · 项目 A (BlackNote)", {
-    x: hAX + 0.08,
+  s.addText("Hermes（信使神）· 项目 A · BlackNote", {
+    x: hAX + 0.06,
     y: l1Y + 0.08,
-    w: hAW - 0.16,
+    w: hAW - 0.12,
     h: 0.3,
     fontFace: FONT_ZH,
-    fontSize: 10.8,
+    fontSize: 10.4,
     bold: true,
     color: PAL.text,
     align: "center",
@@ -1042,7 +1164,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     margin: 0,
     lang: "zh-CN",
   });
-  s.addText("自由编排（多工作流 / Skill / 并发 Worker）· 分片 SQLite", {
+  s.addText("项目路由与动态编排（多工作流 / Skill / 并发 Worker）", {
     x: hAX + 0.04,
     y: l1Y + 0.4,
     w: hAW - 0.08,
@@ -1112,22 +1234,22 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     x: aCouncilX + 0.04,
     y: l2Y + 0.1,
     w: aCouncilW - 0.08,
-    h: 0.3,
+    h: 0.28,
     fontFace: FONT_EN,
-    fontSize: 10.5,
+    fontSize: 10.2,
     bold: true,
     color: PAL.amberDeep,
     align: "center",
     valign: "middle",
     margin: 0,
   });
-  s.addText("按需触发", {
-    x: aCouncilX + 0.04,
-    y: l2Y + 0.42,
-    w: aCouncilW - 0.08,
+  s.addText("众神议会 · 按需", {
+    x: aCouncilX + 0.02,
+    y: l2Y + 0.4,
+    w: aCouncilW - 0.04,
     h: 0.26,
     fontFace: FONT_ZH,
-    fontSize: 8.8,
+    fontSize: 7.6,
     bold: true,
     color: PAL.amberDeep,
     align: "center",
@@ -1135,13 +1257,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     margin: 0,
     lang: "zh-CN",
   });
-  s.addText("四席对齐锁规格", {
+  s.addText("四席需求辩论", {
     x: aCouncilX + 0.03,
-    y: l2Y + 0.72,
+    y: l2Y + 0.7,
     w: aCouncilW - 0.06,
     h: 0.24,
     fontFace: FONT_ZH,
-    fontSize: 8.1,
+    fontSize: 7.8,
     color: PAL.muted,
     align: "center",
     valign: "middle",
@@ -1170,13 +1292,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     fill: { color: "FFFFFF" },
     line: { color: PAL.muted, pt: 1.05 },
   });
-  s.addText("Hermes · 项目 B (Atlas API)", {
+  s.addText("Hermes（信使神）· 项目 B · Atlas", {
     x: hBX + 0.04,
     y: l1Y + 0.08,
     w: hBW - 0.08,
     h: 0.3,
     fontFace: FONT_ZH,
-    fontSize: 10.2,
+    fontSize: 9.6,
     bold: true,
     color: PAL.text,
     align: "center",
@@ -1184,13 +1306,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     margin: 0,
     lang: "zh-CN",
   });
-  s.addText("自由编排（多工作流 / Skill / 并发 Worker）· 分片 SQLite", {
+  s.addText("项目路由与动态编排（多工作流 / Skill / 并发）", {
     x: hBX + 0.02,
     y: l1Y + 0.4,
     w: hBW - 0.04,
     h: 0.26,
     fontFace: FONT_ZH,
-    fontSize: 6.9,
+    fontSize: 7.0,
     color: PAL.muted,
     align: "center",
     valign: "middle",
@@ -1285,7 +1407,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   });
 
   // L2 Centered Red Firewall Conclusion Line
-  s.addText("红线物理分权（os_bwrap 沙盒隔离）：写代码的人绝不自评，2 轮不过自动止损交人拍板", {
+  s.addText("红线物理分权（系统只读沙盒隔离）：写代码的人绝不自评，2 轮不过自动止损交人拍板", {
     x: treeX,
     y: 5.64,
     w: treeW,
@@ -1316,12 +1438,12 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   s.addText(
     [
       {
-        text: "Nyx 跨轮演进底座   ",
-        options: { fontFace: FONT_ZH, fontSize: 11.2, bold: true, color: PAL.green },
+        text: "Nyx（黑夜幕后之神 · 跨轮记忆底座）  ",
+        options: { fontFace: FONT_ZH, fontSize: 10.6, bold: true, color: PAL.green },
       },
       {
-        text: "纯本地 Markdown · 按项目隔离 · 仅 Argus 真实踩坑后记教训 · 下轮自动注入 Hermes / Council",
-        options: { fontFace: FONT_ZH, fontSize: 9.0, color: PAL.text },
+        text: "纯本地 Markdown · 按项目隔离 · 仅沉淀真实踩坑教训 · 按层自动注入",
+        options: { fontFace: FONT_ZH, fontSize: 8.8, color: PAL.text },
       },
     ],
     {
@@ -1499,7 +1621,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     fill: { color: PAL.green },
     line: { type: "none" },
   });
-  s.addText("支柱 2 · 心理放松", {
+  s.addText("支柱 2 · 安心放手", {
     x: axisX + 0.3,
     y: legY + 0.57,
     w: axisW - 0.38,
@@ -1992,7 +2114,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     s,
     5,
     "04 · HIGHLIGHT 1B · REAL CASE STUDY",
-    "真实案例：BlackNote 通知中心，9 轮交叉制衡只留 3 道拍板题"
+    "BlackNote（技术笔记社区）通知中心：9 轮交叉制衡只留 3 题"
   );
 
   const leftW = 4.22; // ~35.2% of CW
@@ -2073,7 +2195,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 
   const st3X = MX + 0.18;
   const st3W = leftW - 0.30; // 3.92
-  s.addText("Step 3 · 三席交叉辩论", {
+  s.addText("Step 3 · 关键交锋节选（共 9 轮）", {
     x: st3X,
     y: st3Y + 0.08,
     w: st3W,
@@ -2203,7 +2325,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   addCleanMedia(s, "loop-council-theater.gif", rightX, 1.44, rightW, 5.36, {
     isLoop: true,
     hAlign: "right",
-    caption: "B1 四席铜版圆章议事席：侧栏冒泡辩论，主框保持干净（12.4s）",
+    caption: "四席圆桌议事席：侧栏顺序冒泡辩论，主框保持干净（12.4s）",
     captionSize: 12.5,
     captionColor: PAL.text,
     pad: 0.04,
@@ -2236,11 +2358,11 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   s.addText(
     [
       {
-        text: "Hermes 按需动态选路",
+        text: "Hermes（信使路由）按需动态选路",
         options: { fontFace: FONT_ZH, fontSize: 12.5, bold: true, color: PAL.amberDeep },
       },
       {
-        text: "   ·   9 条核心成熟工作流 + ",
+        text: "   ·   12 条内置成熟工作流 + ",
         options: { fontFace: FONT_ZH, fontSize: 12.5, color: PAL.muted },
       },
       {
@@ -2263,62 +2385,71 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     }
   );
 
-  // Bottom: 4 frameless hairline columns (ZERO AI card walls!)
+  // Bottom: 4 frameless hairline columns (4 × 3 = 12 workflows, 1:1 with src/olympus/graph/workflows/*.yaml)
   const wfGroups = [
     {
       title: "对齐与设计",
       accent: PAL.amber,
+      width: 3.32,
       items: [
-        ["spec_deliberate", "四席对齐"],
-        ["blueprint", "架构蓝图"],
+        ["spec_deliberate", "四席需求对齐"],
+        ["product_blueprint", "产品架构蓝图"],
+        ["deliberative_blueprint", "议事架构蓝图"],
       ],
     },
     {
       title: "工程主力",
       accent: PAL.amberDeep,
+      width: 2.72,
       items: [
-        ["craft", "全功能交付"],
-        ["bugfix", "定点修补"],
-        ["fast_patch", "快修"],
+        ["pstack_craft", "全功能交付"],
+        ["pstack_bugfix", "定点修补"],
+        ["repo_fast_patch", "极速小修"],
       ],
     },
     {
       title: "探索与调优",
       accent: PAL.green,
+      width: 2.8,
       items: [
-        ["arena", "双方案赛马"],
-        ["hillclimb", "冻结基准爬坡"],
+        ["pstack_arena", "双方案赛马"],
+        ["pstack_hillclimb", "基准爬坡"],
+        ["direct_agent", "直连探索"],
       ],
     },
     {
       title: "全链路排查",
       accent: PAL.muted,
+      width: 3.133,
       items: [
         ["full_sdlc_tdd", "完整 TDD"],
+        ["full_sdlc_tdd_review", "审评版 TDD"],
         ["investigate", "只读归因"],
       ],
     },
   ];
 
-  const colW = CW / 4; // 2.993 in
   const rowTop = 5.6;
+  let colCursor = MX;
   wfGroups.forEach((g, idx) => {
-    const cx = MX + idx * colW;
+    const cx = colCursor;
+    const cw = g.width;
+    colCursor += cw;
     if (idx > 0) {
-      addVLine(s, cx, rowTop + 0.04, 1.16, PAL.hairline, 0.012);
+      addVLine(s, cx, rowTop + 0.04, 1.18, PAL.hairline, 0.012);
     }
-    const padL = idx === 0 ? 0 : 0.2;
-    const innerW = colW - padL - 0.14;
+    const padL = idx === 0 ? 0 : 0.16;
+    const innerW = cw - padL - 0.1;
 
     // Tiny accent tick + category title
     addHLine(s, cx + padL, rowTop, 0.42, g.accent, 0.032);
     s.addText(g.title, {
       x: cx + padL,
-      y: rowTop + 0.08,
+      y: rowTop + 0.07,
       w: innerW,
-      h: 0.3,
+      h: 0.28,
       fontFace: FONT_ZH,
-      fontSize: 14,
+      fontSize: 13.5,
       bold: true,
       color: PAL.text,
       valign: "middle",
@@ -2327,18 +2458,18 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     });
 
     // Workflow items stacked cleanly with crisp typographic contrast
-    const itemStartY = rowTop + 0.41;
-    const itemStep = g.items.length === 3 ? 0.255 : 0.33;
+    const itemStartY = rowTop + 0.39;
+    const itemStep = 0.275;
     g.items.forEach(([wfName, desc], r) => {
       s.addText(
         [
           {
             text: wfName,
-            options: { fontFace: FONT_EN, fontSize: 12, bold: true, color: PAL.amberDeep },
+            options: { fontFace: FONT_EN, fontSize: 10.6, bold: true, color: PAL.amberDeep },
           },
           {
             text: `  ${desc}`,
-            options: { fontFace: FONT_ZH, fontSize: 12, color: PAL.muted },
+            options: { fontFace: FONT_ZH, fontSize: 10.6, color: PAL.muted },
           },
         ],
         {
@@ -2376,7 +2507,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
         options: { fontFace: FONT_ZH, fontSize: 14.5, bold: true, color: PAL.amberDeep },
       },
       {
-        text: "顶栏脉冲确认活着 · 零胶囊绿灯收据确认放心，底层编排全收进详情页",
+        text: "顶栏脉冲确认活着 · 极简绿灯交付收据确认放心，底层编排全收进详情页",
         options: { fontFace: FONT_ZH, fontSize: 14.2, color: PAL.text },
       },
     ],
@@ -2421,7 +2552,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 
   addCleanMedia(s, "l0-workbench-v06.png", MX, 2.22, heroW, 4.62, {
     hAlign: "left",
-    caption: "L0 极简主台：无边界顶栏脉冲 · 零胶囊绿灯收据",
+    caption: "L0 极简主台：无边界顶栏脉冲 · 极简绿灯交付收据",
     captionBold: true,
     captionColor: PAL.text,
     captionAlign: "left",
@@ -2620,30 +2751,39 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   });
   s.addText("编码域", {
     x: x2 + 0.14,
-    y: boxY + 0.24,
+    y: boxY + 0.16,
     w: w2 - 0.28,
-    h: 0.24,
+    h: 0.22,
     fontFace: FONT_ZH,
-    fontSize: 10.5,
+    fontSize: 10.2,
     bold: true,
     color: PAL.muted,
     valign: "middle",
     margin: 0,
     lang: "zh-CN",
   });
-  s.addText("Hephaestus · 编码施工", {
-    x: x2 + 0.14,
-    y: boxY + 0.52,
-    w: w2 - 0.28,
-    h: 0.36,
-    fontFace: FONT_ZH,
-    fontSize: 11.6,
-    bold: true,
-    color: PAL.text,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
+  s.addText(
+    [
+      {
+        text: "Hephaestus\n",
+        options: { fontFace: FONT_EN, fontSize: 12.2, bold: true, color: PAL.text },
+      },
+      {
+        text: "（工匠神 · 编码施工）",
+        options: { fontFace: FONT_ZH, fontSize: 10.0, bold: true, color: PAL.amberDeep },
+      },
+    ],
+    {
+      x: x2 + 0.12,
+      y: boxY + 0.4,
+      w: w2 - 0.24,
+      h: 0.56,
+      valign: "middle",
+      lineSpacingMultiple: 1.12,
+      margin: 0,
+      lang: "zh-CN",
+    }
+  );
   addHLine(s, x2 + 0.14, boxY + 1.00, w2 - 0.28, PAL.hairline, 0.012);
   s.addText(
     [
@@ -2773,32 +2913,41 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     fill: { color: PAL.greenSoft },
     line: { color: PAL.green, pt: 1.5 },
   });
-  s.addText("独立验货域", {
+  s.addText("独立验货域 · 防线 2", {
     x: x3 + 0.15,
-    y: boxY + 0.24,
+    y: boxY + 0.16,
     w: w3 - 0.3,
-    h: 0.24,
+    h: 0.22,
     fontFace: FONT_ZH,
-    fontSize: 10.5,
+    fontSize: 10.2,
     bold: true,
     color: PAL.green,
     valign: "middle",
     margin: 0,
     lang: "zh-CN",
   });
-  s.addText("防线 2 · Argus 独立验货", {
-    x: x3 + 0.15,
-    y: boxY + 0.52,
-    w: w3 - 0.3,
-    h: 0.36,
-    fontFace: FONT_ZH,
-    fontSize: 12.6,
-    bold: true,
-    color: PAL.green,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
+  s.addText(
+    [
+      {
+        text: "Argus\n",
+        options: { fontFace: FONT_EN, fontSize: 12.6, bold: true, color: PAL.green },
+      },
+      {
+        text: "（百眼巨人 · 独立验货）",
+        options: { fontFace: FONT_ZH, fontSize: 10.4, bold: true, color: PAL.green },
+      },
+    ],
+    {
+      x: x3 + 0.13,
+      y: boxY + 0.4,
+      w: w3 - 0.26,
+      h: 0.56,
+      valign: "middle",
+      lineSpacingMultiple: 1.12,
+      margin: 0,
+      lang: "zh-CN",
+    }
+  );
   addHLine(s, x3 + 0.15, boxY + 1.00, w3 - 0.3, PAL.green, 0.012);
 
   const argusSteps = [
@@ -2953,7 +3102,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     fill: { color: PAL.bg },
     line: { color: PAL.red, pt: 0.9, dashType: "dash" },
   });
-  s.addText("不通过打回返工 · 连续 2 轮不过自动止损交人拍板", {
+  s.addText("不通过打回返工 · 默认 2 轮不过自动止损交人拍板", {
     x: loopLabelX + 0.08,
     y: loopY - 0.19,
     w: loopLabelW - 0.16,
@@ -2970,14 +3119,141 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 }
 
 // ============================================================================
-// P9 · Highlight 3B · 实机验货证据包动图 + 防作弊实测 — Left Hard Proof | Right ~66% GIF Hero
+// P9 · Highlight 3B · VisionQA 纯视觉黑盒验收 — Left Hero Composite (~59.5%) | Right 3 Plain Anchors (~37%)
 // ============================================================================
 {
   const s = newSlide(9);
   addHeader(
     s,
     9,
-    "08 · HIGHLIGHT 3B · VERIFICATION EVIDENCE",
+    "08 · HIGHLIGHT 3B · VISIONQA BLACK-BOX VERIFICATION",
+    "VisionQA 纯视觉黑盒验收：单测全绿不等于界面好用，替人扫清页面点测"
+  );
+
+  const leftW = 7.12; // ~59.5% of CW (11.973)
+  const gap = 0.44;
+  const rightX = MX + leftW + gap; // 8.24
+  const rightW = CW - leftW - gap; // 4.413 (~36.9%)
+
+  // Left Single Focal Visual: 1440x900 native composite with 2.5x crosshair + 100px pixel ruler magnifier
+  const media = addCleanMedia(s, "visionqa-crosshair-focus.png", MX, 1.56, leftW, 5.06, {
+    hAlign: "left",
+    caption: "真实黑盒录屏 · 100px 像素标尺与点击准星 click(106, 121)",
+    captionBold: true,
+    captionColor: PAL.text,
+    captionSize: 13.2,
+    captionAlign: "left",
+    pad: 0.04,
+  });
+
+  // Right 3 Minimal Human-Language Anchors (top & bottom aligned with left image, Argus Green primary accent)
+  const topY = media.iy; // ~1.72
+  const barH = 1.08;
+
+  // 1. 纯像素黑盒操作
+  addVLine(s, rightX, topY, barH, PAL.green, 0.055);
+  s.addText("纯像素黑盒操作", {
+    x: rightX + 0.18,
+    y: topY - 0.02,
+    w: rightW - 0.18,
+    h: 0.38,
+    fontFace: FONT_ZH,
+    fontSize: 17.5,
+    bold: true,
+    color: PAL.text,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("隔离浏览器不读 DOM，按像素标尺点测录屏\n像真人一样操作，专抓错位、遮挡与点不动", {
+    x: rightX + 0.18,
+    y: topY + 0.44,
+    w: rightW - 0.18,
+    h: 0.66,
+    fontFace: FONT_ZH,
+    fontSize: 13.6,
+    color: PAL.muted,
+    lineSpacingMultiple: 1.38,
+    valign: "top",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // 2. 后台自动抓报错
+  const y2 = topY + 1.66;
+  addHLine(s, rightX, y2 - 0.29, rightW, PAL.hairline, 0.012);
+  addVLine(s, rightX, y2, barH, PAL.green, 0.055);
+  s.addText("后台自动抓报错", {
+    x: rightX + 0.18,
+    y: y2 - 0.02,
+    w: rightW - 0.18,
+    h: 0.38,
+    fontFace: FONT_ZH,
+    fontSize: 17.5,
+    bold: true,
+    color: PAL.text,
+    valign: "middle",
+    margin: 0,
+    lang: "zh-CN",
+  });
+  s.addText("同步捕获控制台报错与接口 5xx\n缺截图实证自动降级未通过", {
+    x: rightX + 0.18,
+    y: y2 + 0.44,
+    w: rightW - 0.18,
+    h: 0.66,
+    fontFace: FONT_ZH,
+    fontSize: 13.8,
+    color: PAL.muted,
+    lineSpacingMultiple: 1.38,
+    valign: "top",
+    margin: 0,
+    lang: "zh-CN",
+  });
+
+  // 3. 84 张 · 接入 Argus 实跑零异常 (aligned with P10 11/11 big-number visual weight)
+  const y3 = topY + 3.32; // bottom y3 + barH = media.iy + media.ih (~6.12)
+  addHLine(s, rightX, y3 - 0.29, rightW, PAL.hairline, 0.012);
+  addVLine(s, rightX, y3, barH, PAL.green, 0.055);
+  s.addText(
+    [
+      { text: "84", options: { fontFace: FONT_EN, fontSize: 24, bold: true, color: PAL.green } },
+      { text: " 张", options: { fontFace: FONT_ZH, fontSize: 16, bold: true, color: PAL.green } },
+      { text: " · 接入 Argus 实跑零异常", options: { fontFace: FONT_ZH, fontSize: 14.0, bold: true, color: PAL.text } },
+    ],
+    {
+      x: rightX + 0.18,
+      y: y3 - 0.04,
+      w: rightW - 0.18,
+      h: 0.44,
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    }
+  );
+  s.addText("真实项目端到端巡检零报错\n自动带图回传 Zeus 交付卡", {
+    x: rightX + 0.18,
+    y: y3 + 0.46,
+    w: rightW - 0.18,
+    h: 0.64,
+    fontFace: FONT_ZH,
+    fontSize: 13.8,
+    color: PAL.muted,
+    lineSpacingMultiple: 1.38,
+    valign: "top",
+    margin: 0,
+    lang: "zh-CN",
+  });
+}
+
+// ============================================================================
+// P10 · Highlight 3C · 实机验货证据包动图 + 防作弊实测 — Left Hard Proof | Right ~66% GIF Hero
+// ============================================================================
+{
+  const s = newSlide(10);
+  addHeader(
+    s,
+    10,
+    "09 · HIGHLIGHT 3C · VERIFICATION EVIDENCE",
     "独立验货真证据：逐条挂实机截图，防偷改测试实测"
   );
 
@@ -3003,13 +3279,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       lang: "zh-CN",
     }
   );
-  s.addText("27 张真机截图 · 6 份脱敏日志\n代码核验后 L0 直出绿灯", {
+  s.addText("27 张真机截图 · 6 份脱敏日志\n0 红牌放行，2 条黄牌建议如实透出", {
     x: MX + 0.18,
     y: 2.34,
     w: leftW - 0.18,
-    h: 0.54,
+    h: 0.56,
     fontFace: FONT_ZH,
-    fontSize: 12.6,
+    fontSize: 12.8,
     color: PAL.muted,
     lineSpacingMultiple: 1.36,
     valign: "top",
@@ -3052,12 +3328,12 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     }
   );
 
-  // 3. 2 轮止损 · 连续不过自动升级交人
+  // 3. 上限止损 · 连续不过自动升级交人
   addHLine(s, MX, 4.96, leftW, PAL.hairline, 0.012);
   addVLine(s, MX, 5.28, 1.00, PAL.amberDeep, 0.055);
   s.addText(
     [
-      { text: "2 轮止损", options: { fontFace: FONT_ZH, fontSize: 20, bold: true, color: PAL.amberDeep } },
+      { text: "上限止损", options: { fontFace: FONT_ZH, fontSize: 20, bold: true, color: PAL.amberDeep } },
       { text: " · 连续不过自动升级交人", options: { fontFace: FONT_ZH, fontSize: 13.5, bold: true, color: PAL.text } },
     ],
     {
@@ -3070,13 +3346,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       lang: "zh-CN",
     }
   );
-  s.addText("触发阈值强制叫停转交 Zeus 裁决\n绝不死循环烧钱", {
+  s.addText("达轮次上限强制叫停转交 Zeus 裁决\n绝不死循环烧钱", {
     x: MX + 0.18,
     y: 5.78,
     w: leftW - 0.18,
-    h: 0.54,
+    h: 0.56,
     fontFace: FONT_ZH,
-    fontSize: 12.6,
+    fontSize: 12.8,
     color: PAL.muted,
     lineSpacingMultiple: 1.36,
     valign: "top",
@@ -3096,15 +3372,15 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 }
 
 // ============================================================================
-// P10 · Bonus 1 · Nyx 分层上下文系统 — Minimal Hairline Matrix LEFT | Live GIF RIGHT
+// P11 · Bonus 1 · Nyx 分层上下文系统 — Minimal Hairline Matrix LEFT | Live GIF RIGHT
 // ============================================================================
 {
-  const s = newSlide(10);
+  const s = newSlide(11);
   addHeader(
     s,
-    10,
-    "09 · BONUS 1 · SCOPED CONTEXT HIERARCHY",
-    "Nyx：不炫黑盒记忆，用分层权限守护每层上下文"
+    11,
+    "10 · BONUS 1 · SCOPED CONTEXT HIERARCHY",
+    "Nyx（黑夜幕后之神）：用分层权限守护每层上下文"
   );
 
   const leftW = 6.32;
@@ -3225,10 +3501,10 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       isoCol: PAL.muted,
     },
     {
-      tier: "L1.5 Council",
+      tier: "对齐层 · Council",
       tierCol: PAL.text,
       see: "产品品味 + 用户裁决偏好",
-      iso: "屏蔽底层编码坑（守住 0% HOW）",
+      iso: "屏蔽底层代码细节 · 只谈产品规则",
       isoCol: PAL.muted,
     },
     {
@@ -3242,7 +3518,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       tier: "L2 Argus",
       tierCol: PAL.green,
       see: "仅冻结考卷 + 只读沙盒",
-      iso: "清零历史盲审 · 红转绿单向沉淀",
+      iso: "清零历史盲审 · 只沉淀真实教训",
       isoCol: PAL.green,
     },
   ];
@@ -3256,12 +3532,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
       y: ry,
       w: c1W - 0.08,
       h: rowH,
-      fontFace: FONT_EN,
-      fontSize: 11.2,
+      fontFace: FONT_ZH,
+      fontSize: 10.8,
       bold: true,
       color: r.tierCol,
       valign: "middle",
       margin: 0,
+      lang: "zh-CN",
     });
     s.addText(r.see, {
       x: c2X,
@@ -3297,20 +3574,20 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   s.addText(
     [
       {
-        text: "BlackNote 跨轮实测：召回上轮偏好与教训后 ",
-        options: { fontFace: FONT_ZH, fontSize: 11.4, color: PAL.muted },
+        text: "BlackNote 跨轮复用历史踩坑教训前后实测：验收 ",
+        options: { fontFace: FONT_ZH, fontSize: 11.0, color: PAL.muted },
       },
       {
         text: "13/13 一次过",
-        options: { fontFace: FONT_ZH, fontSize: 11.4, bold: true, color: PAL.green },
+        options: { fontFace: FONT_ZH, fontSize: 11.0, bold: true, color: PAL.green },
       },
       {
         text: "，耗时 ",
-        options: { fontFace: FONT_ZH, fontSize: 11.4, color: PAL.muted },
+        options: { fontFace: FONT_ZH, fontSize: 11.0, color: PAL.muted },
       },
       {
         text: "-35%",
-        options: { fontFace: FONT_EN, fontSize: 11.4, bold: true, color: PAL.amberDeep },
+        options: { fontFace: FONT_EN, fontSize: 11.0, bold: true, color: PAL.amberDeep },
       },
     ],
     {
@@ -3336,14 +3613,14 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 }
 
 // ============================================================================
-// P11 · Bonus 2 · 工程反思 — Clean Two-Column Typographic Contrast
+// P12 · Bonus 2 · 工程反思 — Clean Two-Column Typographic Contrast
 // ============================================================================
 {
-  const s = newSlide(11);
+  const s = newSlide(12);
   addHeader(
     s,
-    11,
-    "10 · BONUS 2 · ENGINEERING REFLECTION",
+    12,
+    "11 · BONUS 2 · ENGINEERING REFLECTION",
     "最难的克制：为了更稳，我们亲手删掉了什么"
   );
 
@@ -3396,7 +3673,7 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     lang: "zh-CN",
   });
   s.addText(
-    "目标不是再造 Coding Agent（直接接入 pi / opencode），而是造 Attention Relief × Build Trust 系统。\n架构单测机械锁死 0 行内置编码循环。",
+    "目标不是再造 Coding Agent（直接接入 Pi Agent / OpenCode），而是造 Attention Relief × Build Trust 系统。\n架构单测机械锁死 0 行内置编码循环。",
     {
       x: MX,
       y: 4.44,
@@ -3479,25 +3756,26 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 }
 
 // ============================================================================
-// P12 · Bonus 3 · 活体实战靶场 BlackNote v2 — Visual LEFT + Latest Proof Numbers RIGHT
+// P13 · Bonus 3 · 活体实战靶场 BlackNote — Visual LEFT + Latest Proof Numbers RIGHT
 // ============================================================================
 {
-  const s = newSlide(12);
+  const s = newSlide(13);
   addHeader(
     s,
-    12,
-    "11 · BONUS 3 · LIVING DOGFOOD BENCHMARK",
-    "BlackNote v2：以真产品作活体靶场，拉高产量与稳健度"
+    13,
+    "12 · BONUS 3 · LIVING DOGFOOD BENCHMARK",
+    "BlackNote：以真产品作活体靶场，拉高产量与稳健度"
   );
 
-  const leftW = 6.2;
-  const gap = 0.65;
+  const leftW = 6.32;
+  const gap = 0.48;
   const rightX = MX + leftW + gap;
-  const rightW = CW - leftW - gap; // 5.123
+  const rightW = CW - leftW - gap; // 5.173
 
-  addCleanMedia(s, "blacknote-v2-live-v06.png", MX, 1.44, leftW, 5.36, {
+  addCleanMedia(s, "blacknote-live-v07.png", MX, 1.44, leftW, 5.36, {
     hAlign: "left",
-    caption: "线上实拍（:3001）：极简黑白社区 · 7 真图封面 · 0 报错",
+    caption: "线上实拍：极简黑白 CS·AI 社区 · 65 篇笔记 · 39 张黑白技术图 · 0 报错",
+    captionSize: 12.2,
     captionBold: true,
     captionColor: PAL.text,
     captionAlign: "left",
@@ -3507,9 +3785,9 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
   // Right bare editorial proof column (ZERO cards!)
   s.addText("Living Dogfooding", {
     x: rightX,
-    y: 1.46,
+    y: 1.44,
     w: rightW,
-    h: 0.32,
+    h: 0.3,
     fontFace: FONT_EN,
     fontSize: 14,
     bold: true,
@@ -3518,14 +3796,14 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     margin: 0,
   });
   s.addText(
-    "每加一项新能力，直接拿零第三方依赖的 BlackNote v2 真刀真枪迭代一个特性，同步暴露缺陷、沉淀真实交付。",
+    "每加一项新能力，直接拿零第三方依赖的 BlackNote 真刀真枪迭代一个特性，同步暴露缺陷、沉淀真实交付。",
     {
       x: rightX,
-      y: 1.8,
+      y: 1.76,
       w: rightW,
-      h: 0.56,
+      h: 0.58,
       fontFace: FONT_ZH,
-      fontSize: 12.2,
+      fontSize: 13.0,
       color: PAL.muted,
       lineSpacingMultiple: 1.3,
       valign: "top",
@@ -3536,185 +3814,73 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
 
   const proofNums = [
     {
-      val: "F1–F9 & F11",
-      lbl: "全量旗舰特性连续 10 轮收官",
-      sub: "含最新 F8 PNG 导出与 F11 Ctrl+K 命令面板",
+      val: "65 篇",
+      lbl: " · 全功能社区",
+      sub: "FLIP 动效、三流推荐、Thread/Quote、SSE 私信与 FTS5，\n支持投票 Poll、Community Notes 及本地 LaTeX/Mermaid",
       col: PAL.amberDeep,
     },
     {
-      val: "200 / 200",
-      lbl: "自动化测试全绿",
-      sub: "持续多轮演进 · 零回归 · 原 6 篇数据零损",
+      val: "288 / 288",
+      lbl: "  自动化测试全绿",
+      sub: "全程由 Olympus4SWE 驱动演进，公开仓走并发 PR + GitHub Actions CI 自动解冲突返修",
       col: PAL.green,
     },
     {
       val: "772 RPS",
-      lbl: "500 篇真图高压压测",
-      sub: "P95 < 5 ms · 多轮 Argus 独立验货 0 报错",
+      lbl: " · P95 < 5 ms",
+      sub: "零第三方依赖单体架构，多轮 Argus VisionQA 独立验货零报错",
       col: PAL.amberDeep,
     },
   ];
 
   proofNums.forEach((p, i) => {
-    const py = 2.5 + i * 1.42;
+    const py = 2.46 + i * 1.48;
     addHLine(s, rightX, py, rightW, PAL.hairline, 0.014);
-    s.addText(p.val, {
-      x: rightX,
-      y: py + 0.16,
-      w: rightW,
-      h: 0.54,
-      fontFace: FONT_EN,
-      fontSize: 33,
-      bold: true,
-      color: p.col,
-      valign: "middle",
-      margin: 0,
-    });
-    s.addText(p.lbl, {
+    s.addText(
+      [
+        {
+          text: p.val,
+          options: {
+            fontFace: /[\u4e00-\u9fff]/.test(p.val) ? FONT_ZH : FONT_EN,
+            fontSize: 30,
+            bold: true,
+            color: p.col,
+          },
+        },
+        {
+          text: p.lbl,
+          options: {
+            fontFace: FONT_ZH,
+            fontSize: 15.8,
+            bold: true,
+            color: PAL.text,
+          },
+        },
+      ],
+      {
+        x: rightX,
+        y: py + 0.14,
+        w: rightW,
+        h: 0.52,
+        valign: "middle",
+        margin: 0,
+        lang: "zh-CN",
+      }
+    );
+    s.addText(p.sub, {
       x: rightX,
       y: py + 0.72,
       w: rightW,
-      h: 0.32,
-      fontFace: FONT_ZH,
-      fontSize: 15.2,
-      bold: true,
-      color: PAL.text,
-      valign: "middle",
-      margin: 0,
-      lang: "zh-CN",
-    });
-    s.addText(p.sub, {
-      x: rightX,
-      y: py + 1.04,
-      w: rightW,
-      h: 0.28,
+      h: 0.62,
       fontFace: FONT_ZH,
       fontSize: 13.0,
       color: PAL.muted,
-      valign: "middle",
+      lineSpacingMultiple: 1.32,
+      valign: "top",
       margin: 0,
       lang: "zh-CN",
     });
   });
-}
-
-// ============================================================================
-// P13 · Bonus 4 · VisionQA — Throughput Hero + Asymmetric Dual Visuals + Integration Strip
-// ============================================================================
-{
-  const s = newSlide(13);
-  addHeader(
-    s,
-    13,
-    "12 · BONUS 4 · PURE-VISION BLACK-BOX QA",
-    "只看屏幕点鼠标：VisionQA 撑起高频黑盒 UI 验收"
-  );
-
-  // Top open editorial hero strip
-  const metricW = 4.38;
-  s.addText(
-    [
-      { text: "3 天", options: { fontFace: FONT_ZH, fontSize: 34, bold: true, color: PAL.amberDeep } },
-      { text: "  合入  ", options: { fontFace: FONT_ZH, fontSize: 18, bold: true, color: PAL.muted } },
-      { text: "119", options: { fontFace: FONT_EN, fontSize: 40, bold: true, color: PAL.amberDeep } },
-      { text: " 个 PR", options: { fontFace: FONT_ZH, fontSize: 18, bold: true, color: PAL.amberDeep } },
-    ],
-    {
-      x: MX,
-      y: 1.38,
-      w: metricW,
-      h: 0.8,
-      valign: "middle",
-      margin: 0,
-      lang: "zh-CN",
-    }
-  );
-
-  addVLine(s, MX + metricW + 0.16, 1.46, 0.64, PAL.hairline, 0.016);
-
-  const rx = MX + metricW + 0.44;
-  const rw = CW - metricW - 0.44;
-  s.addText("裁剪 Computer-Use 为「纯视觉点击 + 标尺取证」，反而更稳", {
-    x: rx,
-    y: 1.42,
-    w: rw,
-    h: 0.36,
-    fontFace: FONT_ZH,
-    fontSize: 16.5,
-    bold: true,
-    color: PAL.text,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
-  s.addText("零 DOM 耦合 · 8 支完整实录自动录屏 · 省去大量人工手点 UI 注意力", {
-    x: rx,
-    y: 1.8,
-    w: rw,
-    h: 0.34,
-    fontFace: FONT_ZH,
-    fontSize: 14.2,
-    color: PAL.green,
-    bold: true,
-    valign: "middle",
-    margin: 0,
-    lang: "zh-CN",
-  });
-
-  // Asymmetric Dual Evidence Showcase (balanced above the integration strip)
-  const imgGap = 0.36;
-  const heroW = 6.56;
-  const subW = CW - heroW - imgGap; // 5.053
-
-  addCleanMedia(s, "visionqa-crosshair.png", MX, 2.28, heroW, 3.88, {
-    hAlign: "left",
-    caption: "主证据：红点准星纯鼠标点击 click(106, 121) + 自动录屏取证",
-    captionBold: true,
-    captionColor: PAL.text,
-    captionAlign: "left",
-    pad: 0.04,
-  });
-
-  addCleanMedia(s, "visionqa-ruler.png", MX + heroW + imgGap, 2.52, subW, 3.4, {
-    hAlign: "right",
-    caption: "视觉输入：100px 坐标标尺截屏",
-    captionColor: PAL.muted,
-    captionSize: 12.2,
-    pad: 0.04,
-  });
-
-  // Concise upgrade strip at bottom (matches P14 editorial grammar)
-  s.addShape(SH.RECTANGLE, {
-    x: MX,
-    y: 6.3,
-    w: CW,
-    h: 0.48,
-    fill: { color: PAL.surface },
-    line: { type: "none" },
-  });
-  addVLine(s, MX, 6.3, 0.48, PAL.green, 0.055);
-  s.addText(
-    [
-      {
-        text: "已正式接入 Argus 生产验货链路",
-        options: { fontFace: FONT_ZH, fontSize: 13.5, bold: true, color: PAL.green },
-      },
-      {
-        text: "  （PR #728：os_bwrap 沙盒出图 + sidecar_forensics.json 防幻觉门禁）",
-        options: { fontFace: FONT_ZH, fontSize: 13.0, color: PAL.text },
-      },
-    ],
-    {
-      x: MX + 0.22,
-      y: 6.3,
-      w: CW - 0.34,
-      h: 0.48,
-      align: "center",
-      valign: "middle",
-      margin: 0,
-      lang: "zh-CN",
-    }
-  );
 }
 
 // ============================================================================
@@ -3837,13 +4003,13 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     data: mark.dataUri,
     altText: "OlympusMark",
     x: qStartX,
-    y: 5.0,
+    y: 4.66,
     w: qMark,
     h: qMark,
   });
   s.addText("Thank You & Q&A", {
     x: qStartX + qMark + 0.24,
-    y: 4.98,
+    y: 4.64,
     w: qTextW,
     h: 0.72,
     fontFace: FONT_EN,
@@ -3853,19 +4019,83 @@ function addCleanMedia(s, filename, fx, fy, fw, fh, opts = {}) {
     valign: "middle",
     margin: 0,
   });
-  s.addText("欢迎各位老师批评指正、随时提问  ·  全套代码、工程笔记与验收实录均已归档仓库", {
+  s.addText("欢迎各位老师批评指正、随时提问  ·  同包配套：源码 / 演示视频 / 工程笔记", {
     x: MX,
-    y: 5.92,
+    y: 5.44,
     w: CW,
-    h: 0.4,
+    h: 0.36,
     fontFace: FONT_ZH,
-    fontSize: 15,
-    color: PAL.amberDeep,
+    fontSize: 14.5,
+    color: PAL.muted,
     align: "center",
     valign: "middle",
     margin: 0,
     lang: "zh-CN",
   });
+  s.addText(
+    [
+      {
+        text: "GitHub 仓库：",
+        options: { fontFace: FONT_ZH, fontSize: 13.8, bold: true, color: PAL.text },
+      },
+      {
+        text: "https://github.com/kyrie21z/Olympus4SWE",
+        options: {
+          fontFace: FONT_EN,
+          fontSize: 13.8,
+          bold: true,
+          color: PAL.amberDeep,
+          underline: true,
+          hyperlink: {
+            url: "https://github.com/kyrie21z/Olympus4SWE",
+            tooltip: "打开 Olympus4SWE GitHub 仓库",
+          },
+        },
+      },
+    ],
+    {
+      x: MX,
+      y: 5.88,
+      w: CW,
+      h: 0.36,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    }
+  );
+  s.addText(
+    [
+      {
+        text: "案例项目 BlackNote：",
+        options: { fontFace: FONT_ZH, fontSize: 13.8, bold: true, color: PAL.text },
+      },
+      {
+        text: "https://github.com/kyrie21z/blacknote",
+        options: {
+          fontFace: FONT_EN,
+          fontSize: 13.8,
+          bold: true,
+          color: PAL.amberDeep,
+          underline: true,
+          hyperlink: {
+            url: "https://github.com/kyrie21z/blacknote",
+            tooltip: "打开 BlackNote 案例项目 GitHub 仓库",
+          },
+        },
+      },
+    ],
+    {
+      x: MX,
+      y: 6.26,
+      w: CW,
+      h: 0.36,
+      align: "center",
+      valign: "middle",
+      margin: 0,
+      lang: "zh-CN",
+    }
+  );
 }
 
 // ---------- Emit ----------

@@ -79,6 +79,8 @@ def render_lesson_markdown(record: LessonRecord) -> str:
         frontmatter["retired_at"] = record.retired_at
     if record.retired_reason is not None:
         frontmatter["retired_reason"] = record.retired_reason
+    if record.deprecated_reason is not None:
+        frontmatter["deprecated_reason"] = record.deprecated_reason
     if record.superseded_by is not None:
         frontmatter["superseded_by"] = record.superseded_by
 
@@ -165,6 +167,12 @@ def parse_lesson_markdown(text: str, *, expected_id: str | None = None) -> Lesso
 
     raw_retired_at = meta.get("retired_at")
     parsed_retired_at = str(raw_retired_at) if raw_retired_at is not None else None
+    raw_retired_reason = meta.get("retired_reason")
+    raw_deprecated_reason = meta.get("deprecated_reason") or meta.get("deprecation_reason")
+    parsed_retired_reason = str(raw_retired_reason) if raw_retired_reason is not None else None
+    parsed_deprecated_reason = (
+        str(raw_deprecated_reason) if raw_deprecated_reason is not None else None
+    )
 
     try:
         return LessonRecord(
@@ -181,7 +189,8 @@ def parse_lesson_markdown(text: str, *, expected_id: str | None = None) -> Lesso
             created_at=str(meta.get("created_at") or today_iso_date()),
             updated_at=str(meta.get("updated_at") or today_iso_date()),
             retired_at=parsed_retired_at,
-            retired_reason=meta.get("retired_reason"),
+            retired_reason=parsed_retired_reason,
+            deprecated_reason=parsed_deprecated_reason,
             superseded_by=meta.get("superseded_by"),
             body=notes_body,
         )
@@ -532,8 +541,12 @@ class NyxVault:
                 )
             except NyxMemoryError:
                 continue
-            if status is not None and record.status != status:
-                continue
+            if status is not None:
+                if status == "archived":
+                    if record.status not in ("archived", "retired"):
+                        continue
+                elif record.status != status:
+                    continue
             if global_only:
                 if record.scope != "global":
                     continue
@@ -718,7 +731,7 @@ class NyxVault:
         self.lessons_dir.mkdir(parents=True, exist_ok=True)
         all_lessons = self.list_lessons(status=None)
         active = [item for item in all_lessons if item.status == "active"]
-        retired = [item for item in all_lessons if item.status == "retired"]
+        retired = [item for item in all_lessons if item.status in ("retired", "archived")]
 
         lines = [
             "# Nyx Lessons Index",

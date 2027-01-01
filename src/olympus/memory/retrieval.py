@@ -15,8 +15,9 @@ from collections import Counter
 from collections.abc import Collection, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import httpx
 
@@ -27,6 +28,8 @@ from olympus.core.provisioning_rules import (
     validate_project_slug,
 )
 from olympus.memory.contracts import (
+    _CODING_TOOLCHAIN_TEXT_RE,
+    _COUNCIL_PRESERVE_TEXT_RE,
     ALIGN_NYX_CONTEXT_DEFAULT_MAX_CHARS,
     ALIGN_NYX_DEFAULT_MAX_LESSONS,
     ALIGN_NYX_PROFILE_DEFAULT_MAX_CHARS,
@@ -34,8 +37,8 @@ from olympus.memory.contracts import (
     WORKER_NYX_DEFAULT_MAX_CHARS,
     WORKER_NYX_DEFAULT_MAX_LESSONS,
     AlignNyxContextBundle,
-    LessonLayerClass,
     LessonRecord,
+    LifecycleStatus,
     MemoryDocumentKind,
     MemorySearchHit,
     NyxMemoryError,
@@ -44,7 +47,27 @@ from olympus.memory.contracts import (
     RetrievalMode,
     RetrievalSource,
     WorkerNyxContextBundle,
+    classify_lesson_layer,
+    is_council_eligible_lesson,
     redact_secrets,
+)
+from olympus.memory.fusion import (
+    DEFAULT_MMR_DUP_THRESHOLD,
+    DEFAULT_MMR_LAMBDA,
+    DEFAULT_STALE_DECAY,
+    DEFAULT_VECTOR_SOLO_MIN_SCORE,
+    ChannelCandidate,
+    fuse_rrf,
+    select_mmr,
+)
+from olympus.memory.hybrid_channels import (
+    HybridCorpusDoc,
+    finish_bge_uds_query,
+    load_hybrid_corpus,
+    resolve_bge_socket_path,
+    search_bm25,
+    search_signatures,
+    start_bge_uds_query,
 )
 from olympus.memory.index import (
     STOPWORDS,
@@ -57,14 +80,35 @@ from olympus.memory.index import (
     _unique_query_tokens,
     tokenize_for_index,
 )
+from olympus.memory.lifecycle import (
+    DEFAULT_LIFECYCLE_FILENAME,
+    DEFAULT_STALE_AFTER_DAYS,
+    load_lifecycle_stats,
+    parse_frontmatter_lifecycle,
+    resolve_entry_lifecycle,
+    strip_frontmatter,
+)
 from olympus.memory.vault import NyxVault
 
 RRF_K = 60.0
+DEFAULT_HYBRID_MODES: tuple[RetrievalMode, ...] = (
+    "fts5",
+    "grep",
+    "vector",
+    "signature",
+    "bm25",
+    "bge_uds",
+)
 _MODE_WEIGHTS: dict[RetrievalMode, float] = {
+    "signature": 1.6,
+    "bge_uds": 1.0,
+    "vector": 1.0,
+    "bm25": 0.85,
     "fts5": 1.0,
     "grep": 0.35,
-    "vector": 1.0,
 }
+_KYMEM_MODE_SET: frozenset[str] = frozenset({"signature", "bm25", "bge_uds"})
+_MEMORY_VALID_KINDS: frozenset[str] = frozenset({"profile", "project", "lesson"})
 _GREP_EXACT_RRF_WEIGHT = 1.15
 _VECTOR_SIMILARITY_FLOOR = 0.15
 _L1_VECTOR_GATE_FLOOR = 0.60
@@ -1561,12 +1605,89 @@ class _TranscriptIndex:
 # ---- Deterministic 3-Way Hybrid RRF Fusion --------------------------------
 
 
+def _doc_snippet_from_corpus(doc: HybridCorpusDoc) -> str:
+    if doc.kind == "lesson" and (doc.trigger or doc.rule):
+        if doc.trigger and doc.rule:
+            return _compact_snippet(f"When: {doc.trigger} -> {doc.rule}")
+        return _compact_snippet(doc.rule or doc.trigger)
+    return _compact_snippet(doc.body or doc.title)
+
+
+def _resolve_memory_doc_lifecycle_map(
+    vault: NyxVault,
+    *,
+    memory_docs: Sequence[_SearchableDoc],
+    corpus_docs: Sequence[HybridCorpusDoc],
+    stale_after_days: int,
+    now: datetime | None,
+) -> dict[str, LifecycleStatus]:
+    lifecycle_records = load_lifecycle_stats(vault.index_dir / DEFAULT_LIFECYCLE_FILENAME)
+    status_map: dict[str, LifecycleStatus] = {}
+
+    for doc in corpus_docs:
+        rec = lifecycle_records.get(doc.doc_id) or lifecycle_records.get(doc.entry_id)
+        resolved, _source, _unused = resolve_entry_lifecycle(
+            fm_status=doc.fm_status,
+            superseded_by=doc.superseded_by,
+            deprecated_reason=doc.deprecated_reason,
+            updated_at=doc.updated_at,
+            mtime_epoch=doc.mtime_epoch,
+            record=rec,
+            stale_after_days=stale_after_days,
+            now=now,
+        )
+        status_map[doc.doc_id] = resolved
+        status_map[doc.entry_id] = resolved
+
+    for sdoc in memory_docs:
+        if sdoc.doc_id in status_map:
+            continue
+        entry_id = sdoc.doc_id.split(":", 1)[1] if ":" in sdoc.doc_id else sdoc.doc_id
+        rec = lifecycle_records.get(sdoc.doc_id) or lifecycle_records.get(entry_id)
+        fm_status = ""
+        superseded_by = ""
+        deprecated_reason = ""
+        updated_at = ""
+        mtime_epoch = 0.0
+        doc_path = Path(sdoc.path)
+        if doc_path.is_file() and not doc_path.is_symlink():
+            try:
+                st = doc_path.stat()
+                mtime_epoch = float(st.st_mtime)
+                fm_raw, _ = strip_frontmatter(
+                    doc_path.read_text(encoding="utf-8", errors="replace")[:2048]
+                )
+                fm = parse_frontmatter_lifecycle(fm_raw)
+                fm_status = fm["status"]
+                superseded_by = fm["superseded_by"]
+                deprecated_reason = fm["deprecated_reason"]
+                updated_at = fm["updated_at"]
+            except OSError:
+                pass
+        if not fm_status and sdoc.status in ("active", "stale", "archived", "retired"):
+            fm_status = sdoc.status
+        resolved, _source, _unused = resolve_entry_lifecycle(
+            fm_status=fm_status,
+            superseded_by=superseded_by,
+            deprecated_reason=deprecated_reason,
+            updated_at=updated_at,
+            mtime_epoch=mtime_epoch,
+            record=rec,
+            stale_after_days=stale_after_days,
+            now=now,
+        )
+        status_map[sdoc.doc_id] = resolved
+        status_map[entry_id] = resolved
+
+    return status_map
+
+
 def hybrid_search(
     vault: NyxVault,
     query: str,
     *,
     sources: tuple[RetrievalSource, ...] = ("memory",),
-    modes: tuple[RetrievalMode, ...] = ("fts5", "grep", "vector"),
+    modes: tuple[RetrievalMode, ...] | None = None,
     kinds: tuple[MemoryDocumentKind, ...] | None = None,
     project_slug: str | None = None,
     include_global: bool = True,
@@ -1578,15 +1699,28 @@ def hybrid_search(
     excluded_project_slugs: Iterable[str] | None = None,
     embedder: EmbeddingProvider | None = None,
     index: NyxIndex | None = None,
+    bge_socket_path: str | Path | None = None,
+    bge_hot_timeout_s: float = 0.25,
+    stale_decay: float = DEFAULT_STALE_DECAY,
+    stale_after_days: int = DEFAULT_STALE_AFTER_DAYS,
+    min_rrf_score: float = 0.0,
+    vector_solo_min_score: float = DEFAULT_VECTOR_SOLO_MIN_SCORE,
+    mmr_lambda: float = DEFAULT_MMR_LAMBDA,
+    mmr_dup_threshold: float = DEFAULT_MMR_DUP_THRESHOLD,
+    use_mmr: bool | None = None,
+    now: datetime | None = None,
 ) -> list[MemorySearchHit]:
-    """Run 3-way hybrid retrieval (FTS5 + grep + optional vector) fused via deterministic RRF."""
+    """Run hybrid retrieval (FTS5 + grep + vector + signature + CJK BM25 + BGE UDS) via RRF."""
     cleaned = query.strip()
-    if not cleaned or not sources or not modes:
+    effective_modes: tuple[RetrievalMode, ...] = (
+        DEFAULT_HYBRID_MODES if modes is None else modes
+    )
+    if not cleaned or not sources or not effective_modes:
         return []
 
     # Fail-closed regex AST validation upfront even if the vault is currently empty.
     compiled_regex: re.Pattern[str] | None = (
-        _compile_safe_regex(cleaned) if (regex and "grep" in modes) else None
+        _compile_safe_regex(cleaned) if (regex and "grep" in effective_modes) else None
     )
 
     normalized_slug: str | None = None
@@ -1605,206 +1739,484 @@ def hybrid_search(
     allowed_kinds: frozenset[str] | None = frozenset(kinds) if kinds is not None else None
     per_path_limit = max(12, limit * 3)
 
-    memory_docs: list[_SearchableDoc] = []
-    if "memory" in sources:
-        memory_kinds: frozenset[str] | None = (
-            allowed_kinds - {"transcript"} if allowed_kinds is not None else None
+    want_signature = "signature" in effective_modes and "memory" in sources
+    want_bm25 = "bm25" in effective_modes and "memory" in sources
+    want_bge_uds = "bge_uds" in effective_modes and "memory" in sources
+    has_kymem_channels = want_signature or want_bm25 or want_bge_uds
+
+    # Start pipelined BGE UDS query early so daemon latency overlaps local corpus & lexical work.
+    pending_bge = None
+    if want_bge_uds:
+        resolved_sock = resolve_bge_socket_path(vault, explicit_socket_path=bge_socket_path)
+        pending_bge = start_bge_uds_query(
+            resolved_sock,
+            cleaned,
+            project_slug=normalized_slug,
+            top_k=per_path_limit,
+            timeout_s=bge_hot_timeout_s,
         )
-        if memory_kinds is None or memory_kinds:
-            memory_docs = _collect_memory_searchable_docs(
-                vault,
-                allowed_kinds=memory_kinds,
-                project_slug=normalized_slug,
-                include_global=include_global,
-                global_only=global_only,
-                include_retired=include_retired,
-                excluded_project_slugs=normalized_excluded,
+
+    memory_docs: list[_SearchableDoc] = []
+    corpus_docs: list[HybridCorpusDoc] = []
+    lifecycle_status_by_key: dict[str, LifecycleStatus] = {}
+    candidates_by_channel: dict[str, list[ChannelCandidate]] = {}
+
+    try:
+        memory_kinds: frozenset[str] | None = None
+        if "memory" in sources:
+            memory_kinds = (
+                (allowed_kinds - {"transcript"}) & _MEMORY_VALID_KINDS
+                if allowed_kinds is not None
+                else _MEMORY_VALID_KINDS
             )
-
-    want_transcripts = "transcripts" in sources and (
-        allowed_kinds is None or "transcript" in allowed_kinds
-    )
-    tr_index: _TranscriptIndex | None = None
-    tr_index_ready = False
-    transcript_docs: list[_SearchableDoc] = []
-    if want_transcripts:
-        tr_index = _TranscriptIndex(vault)
-        tr_index_ready = tr_index.ensure_fresh(read_only=read_only)
-        if not tr_index_ready:
-            transcript_docs = collect_transcript_documents(
-                vault,
-                project_slug=normalized_slug,
-                include_global=include_global,
-                global_only=global_only,
-                excluded_project_slugs=normalized_excluded,
-            )
-
-    if not memory_docs and not transcript_docs and not tr_index_ready:
-        return []
-
-    ranked_lists: list[tuple[RetrievalMode, list[MemorySearchHit]]] = []
-
-    # Path A: Keyword FTS5 / BM25
-    if "fts5" in modes:
-        fts_hits: list[MemorySearchHit] = []
-        if memory_docs:
-            nyx_index = index or NyxIndex(vault)
-            mem_kind_tuple = (
-                tuple(k for k in kinds if k != "transcript") if kinds is not None else None
-            )
-            if mem_kind_tuple is None or mem_kind_tuple:
-                raw_mem_hits = nyx_index.search(
-                    cleaned,
-                    kinds=mem_kind_tuple,
+            if memory_kinds:
+                memory_docs = _collect_memory_searchable_docs(
+                    vault,
+                    allowed_kinds=memory_kinds,
                     project_slug=normalized_slug,
                     include_global=include_global,
+                    global_only=global_only,
                     include_retired=include_retired,
-                    limit=per_path_limit,
-                    read_only=read_only,
+                    excluded_project_slugs=normalized_excluded,
+                )
+                if has_kymem_channels:
+                    corpus_docs = load_hybrid_corpus(
+                        vault,
+                        allowed_kinds=memory_kinds,
+                        project_slug=normalized_slug,
+                        include_global=include_global,
+                        global_only=global_only,
+                        excluded_project_slugs=normalized_excluded,
+                        read_only=read_only,
+                        use_cache=True,
+                    )
+
+        want_transcripts = "transcripts" in sources and (
+            allowed_kinds is None or "transcript" in allowed_kinds
+        )
+        tr_index: _TranscriptIndex | None = None
+        tr_index_ready = False
+        transcript_docs: list[_SearchableDoc] = []
+        if want_transcripts:
+            tr_index = _TranscriptIndex(vault)
+            tr_index_ready = tr_index.ensure_fresh(read_only=read_only)
+            if not tr_index_ready:
+                transcript_docs = collect_transcript_documents(
+                    vault,
+                    project_slug=normalized_slug,
+                    include_global=include_global,
                     global_only=global_only,
                     excluded_project_slugs=normalized_excluded,
                 )
-                fts_hits.extend(
-                    h.model_copy(update={"source": "memory", "matched_by": ["fts5"]})
-                    for h in raw_mem_hits
-                )
-        if want_transcripts:
-            if tr_index is not None and tr_index_ready:
-                fts_hits.extend(
-                    tr_index.search_fts5(
-                        cleaned,
-                        project_slug=normalized_slug,
-                        include_global=include_global,
-                        global_only=global_only,
-                        limit=per_path_limit,
-                        excluded_project_slugs=normalized_excluded,
-                    )
-                )
-            elif transcript_docs:
-                fts_hits.extend(
-                    _bm25_search_transcripts(
-                        transcript_docs,
-                        cleaned,
-                        project_slug=normalized_slug,
-                        include_global=include_global,
-                        global_only=global_only,
-                        limit=per_path_limit,
-                        excluded_project_slugs=normalized_excluded,
-                    )
-                )
-        fts_hits.sort(key=lambda h: (-h.score, h.doc_id))
-        if fts_hits:
-            ranked_lists.append(("fts5", fts_hits[:per_path_limit]))
 
-    # Lazily fetch scoped transcript candidates; keep regex full-scan decoupled from vector batch
-    grep_transcript_docs: list[_SearchableDoc] = transcript_docs
-    vector_transcript_docs: list[_SearchableDoc] = transcript_docs
-    want_grep = "grep" in modes
-    want_vector = "vector" in modes and embedder is not None
-    if want_transcripts and tr_index is not None and tr_index_ready:
-        candidate_cap = max(240, per_path_limit * 10)
-        if want_grep and regex:
-            grep_transcript_docs = tr_index.fetch_candidates(
-                cleaned,
-                regex=True,
-                project_slug=normalized_slug,
-                include_global=include_global,
-                global_only=global_only,
-                limit=candidate_cap,
-                excluded_project_slugs=normalized_excluded,
+        if not (memory_docs or corpus_docs or transcript_docs or tr_index_ready):
+            return []
+
+        if memory_docs or corpus_docs:
+            lifecycle_status_by_key = _resolve_memory_doc_lifecycle_map(
+                vault,
+                memory_docs=memory_docs,
+                corpus_docs=corpus_docs,
+                stale_after_days=stale_after_days,
+                now=now,
             )
-            if want_vector:
-                vector_transcript_docs = tr_index.fetch_candidates(
+
+        searchable_corpus = (
+            corpus_docs
+            if include_retired
+            else [
+                doc
+                for doc in corpus_docs
+                if lifecycle_status_by_key.get(doc.doc_id, "active") != "archived"
+            ]
+        )
+        corpus_by_id = {doc.doc_id: doc for doc in searchable_corpus}
+        corpus_by_entry_id = {doc.entry_id: doc for doc in searchable_corpus}
+
+        # Channel 1: Verbatim Signatures + Exact IDs
+        if want_signature and searchable_corpus:
+            sig_hits = search_signatures(cleaned, searchable_corpus, limit=per_path_limit)
+            if sig_hits:
+                candidates_by_channel["signature"] = [
+                    ChannelCandidate(
+                        doc_id=doc.doc_id,
+                        entry_id=doc.entry_id,
+                        kind=doc.kind,
+                        title=doc.title,
+                        path=str(doc.path),
+                        channel="signature",
+                        rank=rank,
+                        raw_score=sh.score,
+                        citation=doc.citation,
+                        project_slug=doc.project_slug,
+                        high_confidence=True,
+                        exact_id=sh.exact_id,
+                        allow_refresh=sh.allow_refresh,
+                        text_for_mmr=doc.mmr_text,
+                        mmr_tokens=doc.token_set,
+                        snippet=_doc_snippet_from_corpus(doc),
+                        trigger=doc.trigger,
+                        rule=doc.rule,
+                        tags=doc.tags,
+                        source="memory",
+                        status=lifecycle_status_by_key.get(doc.doc_id, "active"),
+                    )
+                    for rank, sh in enumerate(sig_hits, start=1)
+                    if (doc := corpus_by_id.get(sh.doc_id)) is not None
+                ]
+
+        # Channel 2: CJK 2-gram + Code Identifier BM25
+        if want_bm25 and searchable_corpus:
+            bm25_hits = search_bm25(
+                cleaned,
+                searchable_corpus,
+                project_slug=normalized_slug,
+                limit=per_path_limit,
+                require_min_match=True,
+            )
+            if bm25_hits:
+                candidates_by_channel["bm25"] = [
+                    ChannelCandidate(
+                        doc_id=doc.doc_id,
+                        entry_id=doc.entry_id,
+                        kind=doc.kind,
+                        title=doc.title,
+                        path=str(doc.path),
+                        channel="bm25",
+                        rank=rank,
+                        raw_score=bh.score,
+                        citation=doc.citation,
+                        project_slug=doc.project_slug,
+                        high_confidence=False,
+                        exact_id=False,
+                        allow_refresh=False,
+                        text_for_mmr=doc.mmr_text,
+                        mmr_tokens=doc.token_set,
+                        snippet=_doc_snippet_from_corpus(doc),
+                        trigger=doc.trigger,
+                        rule=doc.rule,
+                        tags=doc.tags,
+                        source="memory",
+                        status=lifecycle_status_by_key.get(doc.doc_id, "active"),
+                    )
+                    for rank, bh in enumerate(bm25_hits, start=1)
+                    if (doc := corpus_by_id.get(bh.doc_id)) is not None
+                ]
+
+        # Path A: Keyword FTS5 / BM25
+        if "fts5" in effective_modes:
+            fts_hits: list[MemorySearchHit] = []
+            if memory_docs:
+                nyx_index = index or NyxIndex(vault)
+                mem_kind_tuple = (
+                    tuple(k for k in kinds if k != "transcript") if kinds is not None else None
+                )
+                if mem_kind_tuple is None or mem_kind_tuple:
+                    raw_mem_hits = nyx_index.search(
+                        cleaned,
+                        kinds=mem_kind_tuple,
+                        project_slug=normalized_slug,
+                        include_global=include_global,
+                        include_retired=include_retired,
+                        limit=per_path_limit,
+                        read_only=read_only,
+                        global_only=global_only,
+                        excluded_project_slugs=normalized_excluded,
+                    )
+                    fts_hits.extend(
+                        h.model_copy(update={"source": "memory", "matched_by": ["fts5"]})
+                        for h in raw_mem_hits
+                    )
+            if want_transcripts:
+                if tr_index is not None and tr_index_ready:
+                    fts_hits.extend(
+                        tr_index.search_fts5(
+                            cleaned,
+                            project_slug=normalized_slug,
+                            include_global=include_global,
+                            global_only=global_only,
+                            limit=per_path_limit,
+                            excluded_project_slugs=normalized_excluded,
+                        )
+                    )
+                elif transcript_docs:
+                    fts_hits.extend(
+                        _bm25_search_transcripts(
+                            transcript_docs,
+                            cleaned,
+                            project_slug=normalized_slug,
+                            include_global=include_global,
+                            global_only=global_only,
+                            limit=per_path_limit,
+                            excluded_project_slugs=normalized_excluded,
+                        )
+                    )
+            fts_hits.sort(key=lambda h: (-h.score, h.doc_id))
+            if fts_hits:
+                candidates_by_channel["fts5"] = [
+                    _hit_to_channel_candidate(
+                        h, channel="fts5", rank=rank, corpus_by_id=corpus_by_id
+                    )
+                    for rank, h in enumerate(fts_hits[:per_path_limit], start=1)
+                ]
+
+        # Lazily fetch scoped transcript candidates; keep regex full-scan decoupled from vector
+        grep_transcript_docs: list[_SearchableDoc] = transcript_docs
+        vector_transcript_docs: list[_SearchableDoc] = transcript_docs
+        want_grep = "grep" in effective_modes
+        want_vector = "vector" in effective_modes and embedder is not None
+        if want_transcripts and tr_index is not None and tr_index_ready:
+            candidate_cap = max(240, per_path_limit * 10)
+            if want_grep and regex:
+                grep_transcript_docs = tr_index.fetch_candidates(
+                    cleaned,
+                    regex=True,
+                    project_slug=normalized_slug,
+                    include_global=include_global,
+                    global_only=global_only,
+                    limit=candidate_cap,
+                    excluded_project_slugs=normalized_excluded,
+                )
+                if want_vector:
+                    vector_transcript_docs = tr_index.fetch_candidates(
+                        cleaned,
+                        regex=False,
+                        project_slug=normalized_slug,
+                        include_global=include_global,
+                        global_only=global_only,
+                        limit=candidate_cap,
+                        include_recent_for_vector=True,
+                        excluded_project_slugs=normalized_excluded,
+                    )
+            elif want_grep or want_vector:
+                shared_candidates = tr_index.fetch_candidates(
                     cleaned,
                     regex=False,
                     project_slug=normalized_slug,
                     include_global=include_global,
                     global_only=global_only,
                     limit=candidate_cap,
-                    include_recent_for_vector=True,
+                    include_recent_for_vector=want_vector,
                     excluded_project_slugs=normalized_excluded,
                 )
-        elif want_grep or want_vector:
-            shared_candidates = tr_index.fetch_candidates(
+                grep_transcript_docs = shared_candidates
+                vector_transcript_docs = shared_candidates
+
+        grep_docs = [*memory_docs, *grep_transcript_docs]
+        vector_docs = [*memory_docs, *vector_transcript_docs]
+
+        # Path B: Direct Grep / Regex
+        grep_exact_ids: set[str] = set()
+        if want_grep and grep_docs:
+            grep_hits = _grep_search_docs(
+                grep_docs,
                 cleaned,
-                regex=False,
-                project_slug=normalized_slug,
-                include_global=include_global,
-                global_only=global_only,
-                limit=candidate_cap,
-                include_recent_for_vector=want_vector,
-                excluded_project_slugs=normalized_excluded,
+                regex=regex,
+                limit=per_path_limit,
+                compiled_regex=compiled_regex,
             )
-            grep_transcript_docs = shared_candidates
-            vector_transcript_docs = shared_candidates
+            if grep_hits:
+                for gh in grep_hits:
+                    if gh.score >= 2.5:
+                        grep_exact_ids.add(gh.doc_id)
+                candidates_by_channel["grep"] = [
+                    _hit_to_channel_candidate(
+                        h, channel="grep", rank=rank, corpus_by_id=corpus_by_id
+                    )
+                    for rank, h in enumerate(grep_hits, start=1)
+                ]
 
-    grep_docs = [*memory_docs, *grep_transcript_docs]
-    vector_docs = [*memory_docs, *vector_transcript_docs]
+        # Path C: Optional Local SQLite Float32 Vector RAG
+        if want_vector and embedder is not None and vector_docs:
+            vec_hits = _vector_search_docs(
+                vault,
+                vector_docs,
+                cleaned,
+                embedder=embedder,
+                read_only=read_only,
+                limit=per_path_limit,
+            )
+            if vec_hits:
+                candidates_by_channel["vector"] = [
+                    _hit_to_channel_candidate(
+                        h,
+                        channel="vector",
+                        rank=rank,
+                        corpus_by_id=corpus_by_id,
+                        high_confidence=h.score >= 0.75,
+                    )
+                    for rank, h in enumerate(vec_hits, start=1)
+                ]
+    finally:
+        bge_resp, _bge_reason = finish_bge_uds_query(pending_bge)
 
-    # Path B: Direct Grep / Regex
-    if want_grep and grep_docs:
-        grep_hits = _grep_search_docs(
-            grep_docs,
-            cleaned,
-            regex=regex,
-            limit=per_path_limit,
-            compiled_regex=compiled_regex,
-        )
-        if grep_hits:
-            ranked_lists.append(("grep", grep_hits))
+    # Channel 3: Optional Local BGE UDS semantic hits
+    if bge_resp is not None and searchable_corpus:
+        raw_hits = bge_resp.get("hits", [])
+        bge_cands: list[ChannelCandidate] = []
+        if isinstance(raw_hits, list):
+            for rank, raw_hit in enumerate(raw_hits, start=1):
+                if not isinstance(raw_hit, dict):
+                    continue
+                raw_doc_id = str(raw_hit.get("doc_id") or raw_hit.get("key") or "").strip()
+                raw_entry_id = str(raw_hit.get("entry_id") or raw_hit.get("id") or "").strip()
+                doc = corpus_by_id.get(raw_doc_id) or corpus_by_entry_id.get(raw_entry_id)
+                if doc is None:
+                    continue
+                try:
+                    raw_score = float(raw_hit.get("score") or 0.0)
+                except (TypeError, ValueError):
+                    raw_score = 0.0
+                high_conf = bool(raw_hit.get("high_confidence", False)) or raw_score >= 0.75
+                bge_cands.append(
+                    ChannelCandidate(
+                        doc_id=doc.doc_id,
+                        entry_id=doc.entry_id,
+                        kind=doc.kind,
+                        title=doc.title,
+                        path=str(doc.path),
+                        channel="bge_uds",
+                        rank=rank,
+                        raw_score=raw_score,
+                        citation=doc.citation,
+                        project_slug=doc.project_slug,
+                        high_confidence=high_conf,
+                        exact_id=False,
+                        allow_refresh=high_conf,
+                        text_for_mmr=doc.mmr_text,
+                        mmr_tokens=doc.token_set,
+                        snippet=_doc_snippet_from_corpus(doc),
+                        trigger=doc.trigger,
+                        rule=doc.rule,
+                        tags=doc.tags,
+                        source="memory",
+                        status=lifecycle_status_by_key.get(doc.doc_id, "active"),
+                    )
+                )
+        if bge_cands:
+            candidates_by_channel["bge_uds"] = bge_cands
 
-    # Path C: Optional Local SQLite Float32 Vector RAG
-    if want_vector and embedder is not None and vector_docs:
-        vec_hits = _vector_search_docs(
-            vault,
-            vector_docs,
-            cleaned,
-            embedder=embedder,
-            read_only=read_only,
-            limit=per_path_limit,
-        )
-        if vec_hits:
-            ranked_lists.append(("vector", vec_hits))
-
-    if not ranked_lists:
+    if not candidates_by_channel:
         return []
 
-    # Reciprocal Rank Fusion
-    rrf_scores: dict[str, float] = {}
-    best_hit: dict[str, MemorySearchHit] = {}
-    matched_modes: dict[str, list[RetrievalMode]] = {}
+    # Preserve exact-grep RRF boost when grep produced a strong phrase match.
+    weights: dict[str, float] = {
+        "signature": 1.6,
+        "bge_uds": 1.0,
+        "vector": 1.0,
+        "bm25": 0.85,
+        "fts5": 0.65 if has_kymem_channels else 1.0,
+        "grep": 0.35,
+    }
+    if grep_exact_ids and "grep" in candidates_by_channel:
+        exact_grep_cands = [
+            c for c in candidates_by_channel["grep"] if c.doc_id in grep_exact_ids
+        ]
+        other_grep_cands = [
+            c for c in candidates_by_channel["grep"] if c.doc_id not in grep_exact_ids
+        ]
+        if exact_grep_cands:
+            candidates_by_channel["grep"] = other_grep_cands
+            candidates_by_channel["grep_exact"] = exact_grep_cands
+            weights["grep_exact"] = _GREP_EXACT_RRF_WEIGHT
 
-    for mode, hits in ranked_lists:
-        for rank, hit in enumerate(hits, start=1):
-            if mode == "grep" and hit.score >= 2.5:
-                weight = _GREP_EXACT_RRF_WEIGHT
-            else:
-                weight = _MODE_WEIGHTS.get(mode, 1.0)
-            rrf_scores[hit.doc_id] = rrf_scores.get(hit.doc_id, 0.0) + weight / (RRF_K + rank)
-            modes_for_doc = matched_modes.setdefault(hit.doc_id, [])
-            if mode not in modes_for_doc:
-                modes_for_doc.append(mode)
-            # Prefer grep's centered match snippet when grep matched; else keep first seen
-            if hit.doc_id not in best_hit or mode == "grep":
-                best_hit[hit.doc_id] = hit
+    effective_vector_solo_min = (
+        vector_solo_min_score
+        if (has_kymem_channels or "bge_uds" in candidates_by_channel)
+        else 0.0
+    )
 
-    fused: list[MemorySearchHit] = []
-    for doc_id, base_score in rrf_scores.items():
-        hit = best_hit[doc_id]
-        total_score = base_score
-        if normalized_slug is not None and hit.project_slug == normalized_slug:
-            total_score += 0.004
-        fused.append(
-            hit.model_copy(
-                update={
-                    "score": round(total_score, 6),
-                    "matched_by": list(matched_modes[doc_id]),
-                }
+    fused_candidates = fuse_rrf(
+        candidates_by_channel,
+        k=int(RRF_K),
+        weights=weights,
+        min_score=min_rrf_score,
+        vector_solo_min_raw=effective_vector_solo_min,
+        lifecycle_status_by_key=lifecycle_status_by_key,
+        stale_decay=stale_decay,
+        include_archived=include_retired,
+        project_slug=normalized_slug,
+        project_boost=0.004,
+    )
+
+    should_mmr = has_kymem_channels if use_mmr is None else use_mmr
+    if should_mmr:
+        selected = select_mmr(
+            fused_candidates,
+            limit=max(1, limit),
+            lambda_param=mmr_lambda,
+            dup_threshold=mmr_dup_threshold,
+        )
+    else:
+        selected = fused_candidates[: max(1, limit)]
+
+    results: list[MemorySearchHit] = []
+    for cand in selected:
+        normalized_modes: list[RetrievalMode] = []
+        for ch in cand.channels:
+            mapped_ch: RetrievalMode = "grep" if ch == "grep_exact" else cast(RetrievalMode, ch)
+            if mapped_ch not in normalized_modes:
+                normalized_modes.append(mapped_ch)
+        results.append(
+            MemorySearchHit(
+                doc_id=cand.doc_id,
+                kind=cast(MemoryDocumentKind, cand.kind),
+                source=cast(RetrievalSource, cand.source),
+                title=cand.title,
+                path=cand.path,
+                project_slug=cand.project_slug,
+                status=cand.status,
+                score=cand.rrf_score,
+                snippet=cand.snippet,
+                trigger=cand.trigger,
+                rule=cand.rule,
+                tags=list(cand.tags),
+                citation=cand.citation,
+                matched_by=normalized_modes,
+                lifecycle_status=cand.lifecycle_status,
+                exact_id=cand.exact_id,
+                high_confidence=cand.high_confidence,
+                pre_decay_score=cand.pre_decay_score,
             )
         )
+    return results
 
-    fused.sort(key=lambda h: (-h.score, h.doc_id))
-    return fused[: max(1, limit)]
+
+def _hit_to_channel_candidate(
+    hit: MemorySearchHit,
+    *,
+    channel: str,
+    rank: int,
+    corpus_by_id: dict[str, HybridCorpusDoc],
+    high_confidence: bool = False,
+) -> ChannelCandidate:
+    entry_id = hit.doc_id.split(":", 1)[1] if ":" in hit.doc_id else hit.doc_id
+    corpus_doc = corpus_by_id.get(hit.doc_id)
+    return ChannelCandidate(
+        doc_id=hit.doc_id,
+        entry_id=entry_id,
+        kind=hit.kind,
+        title=hit.title,
+        path=hit.path,
+        channel=channel,
+        rank=rank,
+        raw_score=hit.score,
+        citation=hit.citation,
+        project_slug=hit.project_slug,
+        high_confidence=high_confidence,
+        exact_id=False,
+        allow_refresh=high_confidence,
+        text_for_mmr=(
+            corpus_doc.mmr_text if corpus_doc is not None else f"{hit.title} {hit.snippet}"
+        ),
+        mmr_tokens=corpus_doc.token_set if corpus_doc is not None else None,
+        snippet=hit.snippet,
+        trigger=hit.trigger,
+        rule=hit.rule,
+        tags=tuple(hit.tags),
+        source=hit.source,
+        status=hit.status,
+    )
 
 
 # ---- L0 / L1 / L2 Retrieval Gating ("When to Retrieve?") ------------------
@@ -2143,112 +2555,12 @@ def build_gated_recall_bundle(
 
 _FIRST_SENTENCE_SPLIT_RE = re.compile(r"[。！？.!?](?:\s|$)")
 
-_COUNCIL_PRESERVE_TAGS: frozenset[str] = frozenset(
-    {
-        "override",
-        "ruling",
-        "user_ruling",
-        "user-ruling",
-        "product",
-        "ux",
-        "ui",
-        "requirement",
-        "requirements",
-        "spec",
-        "goalspec",
-        "goal-spec",
-        "business",
-        "business-rule",
-        "business_rule",
-        "domain",
-        "policy",
-        "redline",
-        "product-redline",
-        "architecture-redline",
-        "preference",
-        "user_preference",
-        "user-preference",
-        "workflow-policy",
-    }
-)
-
-_COUNCIL_PRESERVE_TEXT_RE = re.compile(
-    r"(?:"
-    r"(?<![a-z0-9_])(?:user\s+override|user\s+ruling|human\s+ruling|"
-    r"product\s+redline|architecture\s+redline)(?![a-z0-9_])"
-    r"|用户裁决|产品红线|架构红线"
-    r")",
-    re.IGNORECASE,
-)
-
+_COUNCIL_LESSONS_HEADING = "### Project Active Lessons"
+_COUNCIL_BRIEF_LESSON_LINE_RE = re.compile(r"^\s*-\s*\[(L-[A-Za-z0-9-]+)\]\s*(.*)$")
 _COUNCIL_BRIEF_PRESERVE_MARKER_RE = re.compile(
     r"\[(?:override|ruling|user[_-]ruling|product[_-]redline|architecture[_-]redline)\]",
     re.IGNORECASE,
 )
-
-_CODING_TOOLCHAIN_TAGS: frozenset[str] = frozenset(
-    {
-        "coding",
-        "code",
-        "toolchain",
-        "harness",
-        "git",
-        "worktree",
-        "diff_gate",
-        "diff-gate",
-        "sqlite",
-        "build",
-        "build-script",
-        "build_script",
-        "test-runner",
-        "test_runner",
-        "pytest",
-        "ruff",
-        "mypy",
-        "pnpm",
-        "npm",
-        "vite",
-        "eslint",
-        "tsc",
-        "sandbox",
-        "bwrap",
-        "shell",
-        "cli",
-        "ci",
-        "docker",
-        "uv",
-        "pip",
-        "argus",
-        "red-to-green",
-        "red_to_green",
-        "implementation",
-        "impl",
-        "refactor",
-        "lint",
-        "typecheck",
-        "packaging",
-        "env",
-        "runtime",
-    }
-)
-
-_CODING_TOOLCHAIN_TEXT_RE = re.compile(
-    r"(?:"
-    r"(?<![a-z0-9_])(?:"
-    r"pytest|ruff|mypy|pnpm|npm|vite|eslint|tsc|uv\s+run|"
-    r"git\s+worktree|worktree|diff_gate|diff-gate|bwrap|bubblewrap|"
-    r"sqlite3?|wal\s+mode|pragma|subprocess|traceback|"
-    r"dockerfile|makefile|pyproject\.toml|package\.json|tsconfig\.json|"
-    r"test[- ]runner|build[- ]script|sandbox|harness|symlink|monkeypatch|"
-    r"circular\s+import|import\s+cycle"
-    r")(?![a-z0-9_])"
-    r"|工具链|构建脚本|测试运行器|沙盒隔离|工作树|单元测试|类型检查|导入循环|编译报错|打包脚本"
-    r")",
-    re.IGNORECASE,
-)
-
-_COUNCIL_LESSONS_HEADING = "### Project Active Lessons"
-_COUNCIL_BRIEF_LESSON_LINE_RE = re.compile(r"^\s*-\s*\[(L-[A-Za-z0-9-]+)\]\s*(.*)$")
 
 _WORKER_GENERIC_FILLER_TOKENS: frozenset[str] = _STOPWORDS | frozenset(
     {
@@ -2290,38 +2602,6 @@ _WORKER_GENERIC_FILLER_TOKENS: frozenset[str] = _STOPWORDS | frozenset(
         "yml",
     }
 )
-
-
-def classify_lesson_layer(record: LessonRecord) -> LessonLayerClass:
-    """Deterministically classify a lesson into product/ruling, coding/toolchain, or general.
-
-    Explicit user rulings, overrides, and product/architecture redlines take highest
-    precedence so they are never stripped from Olympus Council even when mentioning
-    technical terms.
-    """
-    normalized_tags = {tag.strip().lower() for tag in record.tags if tag.strip()}
-    combined_text = f"{record.title}\n{record.trigger}\n{record.rule}"
-
-    if (
-        normalized_tags & _COUNCIL_PRESERVE_TAGS
-        or any(ref.strip().lower().startswith("override:") for ref in record.grounding_refs)
-        or _COUNCIL_PRESERVE_TEXT_RE.search(combined_text)
-    ):
-        return "product_or_ruling"
-
-    if (
-        normalized_tags & _CODING_TOOLCHAIN_TAGS
-        or record.source == "argus_red_to_green"
-        or _CODING_TOOLCHAIN_TEXT_RE.search(combined_text)
-    ):
-        return "coding_or_toolchain"
-
-    return "general"
-
-
-def is_council_eligible_lesson(record: LessonRecord) -> bool:
-    """Return True when a lesson is safe to inject into L1.5 Olympus Council (100% WHAT)."""
-    return classify_lesson_layer(record) != "coding_or_toolchain"
 
 
 def filter_council_rendered_brief(brief: str) -> tuple[str, list[str]]:

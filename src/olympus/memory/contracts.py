@@ -16,7 +16,8 @@ from olympus.core.provisioning_rules import (
     validate_project_slug,
 )
 
-LessonStatus = Literal["active", "retired"]
+LessonStatus = Literal["active", "stale", "archived", "retired"]
+LifecycleStatus = Literal["active", "stale", "archived"]
 LessonScope = Literal["global", "project"]
 LessonLayerClass = Literal["product_or_ruling", "coding_or_toolchain", "general"]
 LessonSource = Literal[
@@ -29,7 +30,16 @@ LessonSource = Literal[
 ]
 MemoryDocumentKind = Literal["profile", "project", "lesson", "transcript"]
 RetrievalSource = Literal["memory", "transcripts"]
-RetrievalMode = Literal["fts5", "grep", "vector"]
+RetrievalMode = Literal["fts5", "grep", "vector", "signature", "bm25", "bge_uds"]
+PreTurnRecallScope = Literal["zeus", "council", "hermes", "worker", "verifier", "argus"]
+PreTurnRecallMode = Literal[
+    "hybrid_3ch",
+    "offline_2ch",
+    "skipped_trivial",
+    "skipped_duplicate",
+    "skipped_empty",
+    "denied_role",
+]
 RetrievalGateReason = Literal[
     "open_escalations",
     "retrospective_cue",
@@ -202,6 +212,7 @@ class LessonRecord(StrictModel):
     updated_at: str = Field(default_factory=today_iso_date)
     retired_at: str | None = None
     retired_reason: str | None = None
+    deprecated_reason: str | None = None
     superseded_by: str | None = None
     body: str = ""
 
@@ -292,6 +303,138 @@ class LessonRecord(StrictModel):
         return f"lesson:{self.lesson_id}"
 
 
+_COUNCIL_PRESERVE_TAGS: frozenset[str] = frozenset(
+    {
+        "override",
+        "ruling",
+        "user_ruling",
+        "user-ruling",
+        "product",
+        "ux",
+        "ui",
+        "requirement",
+        "requirements",
+        "spec",
+        "goalspec",
+        "goal-spec",
+        "business",
+        "business-rule",
+        "business_rule",
+        "domain",
+        "policy",
+        "redline",
+        "product-redline",
+        "architecture-redline",
+        "preference",
+        "user_preference",
+        "user-preference",
+        "workflow-policy",
+    }
+)
+
+_COUNCIL_PRESERVE_TEXT_RE = re.compile(
+    r"(?:"
+    r"(?<![a-z0-9_])(?:user\s+override|user\s+ruling|human\s+ruling|"
+    r"product\s+redline|architecture\s+redline)(?![a-z0-9_])"
+    r"|用户裁决|产品红线|架构红线"
+    r")",
+    re.IGNORECASE,
+)
+
+_CODING_TOOLCHAIN_TAGS: frozenset[str] = frozenset(
+    {
+        "coding",
+        "code",
+        "toolchain",
+        "harness",
+        "git",
+        "worktree",
+        "diff_gate",
+        "diff-gate",
+        "sqlite",
+        "build",
+        "build-script",
+        "build_script",
+        "test-runner",
+        "test_runner",
+        "pytest",
+        "ruff",
+        "mypy",
+        "pnpm",
+        "npm",
+        "vite",
+        "eslint",
+        "tsc",
+        "sandbox",
+        "bwrap",
+        "shell",
+        "cli",
+        "ci",
+        "docker",
+        "uv",
+        "pip",
+        "argus",
+        "red-to-green",
+        "red_to_green",
+        "implementation",
+        "impl",
+        "refactor",
+        "lint",
+        "typecheck",
+        "packaging",
+        "env",
+        "runtime",
+    }
+)
+
+_CODING_TOOLCHAIN_TEXT_RE = re.compile(
+    r"(?:"
+    r"(?<![a-z0-9_])(?:"
+    r"pytest|ruff|mypy|pnpm|npm|vite|eslint|tsc|uv\s+run|"
+    r"git\s+worktree|worktree|diff_gate|diff-gate|bwrap|bubblewrap|"
+    r"sqlite3?|wal\s+mode|pragma|subprocess|traceback|"
+    r"dockerfile|makefile|pyproject\.toml|package\.json|tsconfig\.json|"
+    r"test[- ]runner|build[- ]script|sandbox|harness|symlink|monkeypatch|"
+    r"circular\s+import|import\s+cycle"
+    r")(?![a-z0-9_])"
+    r"|工具链|构建脚本|测试运行器|沙盒隔离|工作树|单元测试|类型检查|导入循环|编译报错|打包脚本"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def classify_lesson_layer(record: LessonRecord) -> LessonLayerClass:
+    """Deterministically classify a lesson into product/ruling, coding/toolchain, or general.
+
+    Explicit user rulings, overrides, and product/architecture redlines take highest
+    precedence so they are never stripped from Olympus Council even when mentioning
+    technical terms.
+    """
+    normalized_tags = {tag.strip().lower() for tag in record.tags if tag.strip()}
+    combined_text = f"{record.title}\n{record.trigger}\n{record.rule}"
+
+    if (
+        normalized_tags & _COUNCIL_PRESERVE_TAGS
+        or any(ref.strip().lower().startswith("override:") for ref in record.grounding_refs)
+        or _COUNCIL_PRESERVE_TEXT_RE.search(combined_text)
+    ):
+        return "product_or_ruling"
+
+    if (
+        normalized_tags & _CODING_TOOLCHAIN_TAGS
+        or record.source == "argus_red_to_green"
+        or _CODING_TOOLCHAIN_TEXT_RE.search(combined_text)
+    ):
+        return "coding_or_toolchain"
+
+    return "general"
+
+
+def is_council_eligible_lesson(record: LessonRecord) -> bool:
+    """Return True when a lesson is safe to inject into L1.5 Olympus Council (100% WHAT)."""
+    return classify_lesson_layer(record) != "coding_or_toolchain"
+
+
 class MemorySearchHit(StrictModel):
     """Single ranked hit returned by Nyx local search/recall."""
 
@@ -309,6 +452,102 @@ class MemorySearchHit(StrictModel):
     tags: list[str] = Field(default_factory=list)
     citation: str = ""
     matched_by: list[RetrievalMode] = Field(default_factory=list)
+    lifecycle_status: LifecycleStatus = "active"
+    exact_id: bool = False
+    high_confidence: bool = False
+    pre_decay_score: float | None = None
+
+
+class LifecycleRecord(StrictModel):
+    """Persisted local hit telemetry for one Nyx knowledge entry."""
+
+    entry_id: str
+    kind: str
+    hits: int = Field(default=0, ge=0)
+    first_seen_at: str = ""
+    last_hit_at: str = ""
+    consecutive_unused_days: int = Field(default=0, ge=0)
+    status: LifecycleStatus = "active"
+    deprecated_reason: str = ""
+
+
+class PreTurnRecallConfig(StrictModel):
+    """Configuration contract for deterministic Pre-Turn Lightweight Recall."""
+
+    top_k: int = Field(default=3, ge=1, le=20)
+    max_results: int = Field(default=4, ge=1, le=20)
+    max_chars: int = Field(default=1_100, ge=120, le=16_000)
+    per_item_max_chars: int = Field(default=350, ge=60, le=4_000)
+    refresh_interval_turns: int = Field(default=8, ge=1, le=1_000)
+    stale_decay: float = Field(default=0.65, gt=0.0, le=1.0)
+    stale_after_days: int = Field(default=45, ge=1, le=3_650)
+    rrf_k: int = Field(default=60, ge=1, le=1_000)
+    vector_solo_min_score: float = Field(default=0.60, ge=0.0, le=1.0)
+    min_rrf_score: float = Field(default=0.012, ge=0.0, le=1.0)
+    mmr_lambda: float = Field(default=0.7, ge=0.0, le=1.0)
+    mmr_dup_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    bge_socket_path: str | None = None
+    bge_hot_timeout_s: float = Field(default=0.25, gt=0.0, le=10.0)
+    record_telemetry: bool = True
+
+
+class PreTurnRecallHit(StrictModel):
+    """Single selected hit injected by Pre-Turn Lightweight Recall."""
+
+    doc_id: str
+    entry_id: str
+    kind: str
+    title: str
+    path: str
+    citation: str = ""
+    project_slug: str | None = None
+    lifecycle_status: LifecycleStatus = "active"
+    score: float
+    channels: list[str] = Field(default_factory=list)
+    high_confidence: bool = False
+    exact_id: bool = False
+    refreshed: bool = False
+    snippet: str = ""
+
+
+class PreTurnRecallResult(StrictModel):
+    """Deterministic result of one Pre-Turn Lightweight Recall execution."""
+
+    session_id: str
+    scope: PreTurnRecallScope
+    project_slug: str | None = None
+    query: str = ""
+    mode: PreTurnRecallMode
+    hits: list[PreTurnRecallHit] = Field(default_factory=list)
+    dedup_skipped: int = Field(default=0, ge=0)
+    refreshed_count: int = Field(default=0, ge=0)
+    bge_used: bool = False
+    bge_fallback_reason: str | None = None
+    latency_ms: float = Field(default=0.0, ge=0.0)
+    rendered_xml: str = ""
+    total_chars: int = Field(default=0, ge=0)
+    truncated: bool = False
+
+    def to_event_payload(self) -> dict[str, Any]:
+        """Return compact structured telemetry payload for observability logs."""
+        channels = sorted({ch for hit in self.hits for ch in hit.channels})
+        return {
+            "session_id": self.session_id,
+            "scope": self.scope,
+            "project_slug": self.project_slug,
+            "mode": self.mode,
+            "hit_count": len(self.hits),
+            "hit_ids": [hit.entry_id for hit in self.hits],
+            "hit_doc_ids": [hit.doc_id for hit in self.hits],
+            "channels": channels,
+            "dedup_skipped": self.dedup_skipped,
+            "refreshed_count": self.refreshed_count,
+            "bge_used": self.bge_used,
+            "bge_fallback_reason": self.bge_fallback_reason,
+            "latency_ms": self.latency_ms,
+            "total_chars": self.total_chars,
+            "truncated": self.truncated,
+        }
 
 
 class RetrievalGateDecision(StrictModel):

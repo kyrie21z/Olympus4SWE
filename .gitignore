@@ -18,6 +18,8 @@ tests/evals/reports/vision_qa/
 送审/演示视频/*/demo_script.json
 送审/演示视频/*.mp4
 !送审/演示视频/olympus4swe_v060_promo.mp4
+!送审/演示视频/olympus4swe_v070_promo.mp4
+!送审/演示视频/blacknote_showcase.mp4
 送审/演示视频/*.webm
 送审/演示视频/*.mov
 送审/演示视频/*.mkv

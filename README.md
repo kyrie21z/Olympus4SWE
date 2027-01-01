@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="#送审">送审</a> ·
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="docs/ARCHITECTURE.md">技术架构</a> ·
@@ -17,6 +18,35 @@
 <p align="center">
   <img src="docs/assets/v0.6.0/hero-workbench.png" width="100%" alt="Olympus4SWE 多项目软件工程工作台全景" />
 </p>
+
+---
+
+## 送审
+
+> 本章节对应《软件工程与项目实践》课程送审要求（小组 **`B3`**），汇集预答辩 PPT、平台与案例终版演示视频、独立案例项目公开仓及全部辅助材料索引；完整清单与群文件提交核对项见 [送审/README.md](送审/README.md)。
+
+### 1. 预答辩 PPT 与演示视频
+
+- **预答辩 PPT（讲稿已写入每页原生备注）**：[Olympus4SWE-预答辩-12分钟.pptx](送审/PPT/Olympus4SWE-预答辩-12分钟.pptx)（14 页，`P1–P10` 核心主线 + `P11–P14` 延伸要点，总控 `11:50`） · [同源零跑版 PDF](送审/PPT/Olympus4SWE-预答辩-12分钟.pdf) · [排练提词稿](送审/PPT/SPEECH_SCRIPT.md)
+- **平台终版演示视频（1080p）**：[olympus4swe_v070_promo.mp4](送审/演示视频/olympus4swe_v070_promo.mp4)（`1m 08s`，串联 Zeus 静默多项目并发 → Olympus Council 四角色议事剧场 → Hermes 动态编排与隔离 PR/CI 交付 → Argus 独立验货 + VisionQA 取证 → Nyx × KyMem 混合召回）
+- **案例实机演示视频（1080p）**：[blacknote_showcase.mp4](送审/演示视频/blacknote_showcase.mp4)（`1m 04s`，展示 BlackNote 65 篇瀑布流、FLIP 动效、F16 禅模式与 F14 版本历史 Diff、LaTeX/Mermaid/Poll、FTS5 与 `288/288` CI 全绿交付） · [演示视频与实录总索引](送审/演示视频/README.md)
+
+### 2. 案例项目：BlackNote（独立公开仓）
+
+- **公开仓库**：[`https://github.com/kyrie21z/blacknote`](https://github.com/kyrie21z/blacknote)（对应课程群文件 `<过程记录表>` → `<TW团队项目>` `B3` 行 `TW GIT URL2 (SE PRJ)`）
+- **项目简介**：**BlackNote** 是由 Olympus4SWE 跨 `v0.2.0 → v0.7.0` 端到端持续演进构建的极简黑白 CS / AI 技术笔记社区。系统基于 **Node.js 24 零外部依赖全栈**（`node:http` + 内置 `node:sqlite` / FTS5 + `node:test` + 原生 ESM 前端），落地了 65 篇技术笔记与 FLIP 共享元素动效、纸白/墨黑双主题、多图轮播与离线 LaTeX / Mermaid / GFM 渲染、投票 Poll 与 Community Notes 跨视角勘误、FTS5 高级检索 DSL 与 `Ctrl+K` 命令面板、**F16 禅模式与排版记忆**、**F14 版本历史与行级 Diff 回滚**；全程走 GitHub 标准 `Issue → PR → CI` 规范流程（含并发 PR 冲突探测与自动解冲突返修），达成 **`288/288` 自动化测试全绿**与多轮 Argus VisionQA 零报错取证。
+
+### 3. 辅助材料、工程笔记与贡献分配表
+
+- **送审总索引与提交核对清单**：[送审/README.md](送审/README.md)
+- **团队贡献分配表**：[送审/贡献分配表.csv](送审/贡献分配表.csv)（严格四字段 `成员,角色,贡献内容,贡献百分比`，UTF-8 无 BOM，6 位成员合计 `100%`）
+- **5 篇跨项目可迁移工程笔记**：
+  1. [01-重读第一性原理：区分目标与组件，只做 Harness 的 Harness](送审/工程笔记/01-重读第一性原理：区分目标与组件，只做Harness的Harness.md)
+  2. [02-强模型吞 Workflow：从静态铁轨退为物理护栏](送审/工程笔记/02-强模型吞Workflow：从静态铁轨退为物理护栏.md)
+  3. [03-零信任防退化：物理分权盲审、机械不变量与防泄漏评测](送审/工程笔记/03-零信任防退化：物理分权盲审、机械不变量与防泄漏评测.md)
+  4. [04-消减注意力不靠藏信息：分离存活心跳与免检信任](送审/工程笔记/04-消减注意力不靠藏信息：分离存活心跳与免检信任.md)
+  5. [05-把 Computer-Use 裁剪为纯视觉黑盒验收：VisionQA 双平面取证实践](送审/工程笔记/05-把Computer-Use裁剪为纯视觉黑盒验收：VisionQA双平面取证实践.md)
+- **v0.7.0 归档与离线架构页**：[v0.7.0 发布归档](docs/releases/v0.7.0/README.md) · [v0.7.0 架构全览 (离线 HTML)](docs/releases/v0.7.0/architecture-v07.html) · [v0.6 → v0.7 演进对比 (离线 HTML)](docs/releases/v0.7.0/v06-to-v07-evolution.html)
 
 ---
 

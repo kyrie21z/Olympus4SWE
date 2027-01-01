@@ -373,6 +373,21 @@ def _build_acp_mcp_servers(
     return entries
 
 
+def _effective_acp_timeout(
+    base_timeout: float,
+    mcp_servers: Sequence[McpServerSpec],
+) -> float:
+    """Extend ACP wall-clock turn timeout for MCP-backed orchestrator turns.
+
+    Short test timeouts (``< 60.0`` seconds) are preserved verbatim so fast
+    timeout unit tests keep exercising the timeout path without delay.
+    """
+    if mcp_servers and base_timeout >= 60.0:
+        max_mcp_timeout = max((float(spec.timeout_seconds) for spec in mcp_servers), default=0.0)
+        return max(base_timeout, max_mcp_timeout * 6.0, 2400.0)
+    return base_timeout
+
+
 class _Handle:
     supports_steer = False
 
@@ -668,7 +683,13 @@ class AntigravityDriver:
         effective_thinking: str | None,
         on_handle: Callable[[ActiveTurnHandle], None] | None,
     ) -> TurnOutcome:
-        skip_diff_gate = bool(request.host_exec_mode)
+        # Read-only MCP orchestrators (e.g. Hermes) delegate workspace writes to
+        # host-side Olympus MCP tools (such as integrate_worker) while their own
+        # ACP subprocess remains isolated by os_bwrap --ro-bind, omitting
+        # --dangerously-skip-permissions, mode="default", and fail-closed
+        # permission gating. Skip host-workspace DiffGate so worker-integrated
+        # edits are not falsely rejected against write_scope=[].
+        skip_diff_gate = bool(request.host_exec_mode or (request.read_only and request.mcp_servers))
         sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
         baseline = None if skip_diff_gate else snapshot_sandbox_state(sandbox)
         command = [binary_path, "acp", "--stdio"]
@@ -725,8 +746,12 @@ class AntigravityDriver:
             handle = _Handle(proc, on_cancel_rpc=cancel_acp_session)
             reader = threading.Thread(target=turn.drain_stderr, args=(proc.stderr,), daemon=True)
             reader.start()
+            effective_timeout = _effective_acp_timeout(self.timeout, request.mcp_servers)
             timer = threading.Timer(
-                self.timeout, handle.stop, args=("timeout",), kwargs={"only_running": True}
+                effective_timeout,
+                handle.stop,
+                args=("timeout",),
+                kwargs={"only_running": True},
             )
             timer.start()
 

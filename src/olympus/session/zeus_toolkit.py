@@ -32,6 +32,7 @@ from olympus.core.global_store import (
 )
 from olympus.core.provisioning_rules import ProvisioningValidationError
 from olympus.memory import (
+    DEFAULT_HYBRID_MODES,
     NyxMemoryError,
     RetrievalMode,
     RetrievalSource,
@@ -892,21 +893,26 @@ class ZeusToolkit:
         else:
             parsed_sources = ("memory", "transcripts")
 
-        valid_modes = {"fts5", "grep", "vector"}
+        valid_modes = {"fts5", "grep", "vector", "signature", "bm25", "bge_uds"}
         raw_modes = args.get("modes")
+        parsed_modes: tuple[RetrievalMode, ...] | None
         if isinstance(raw_modes, list) and raw_modes:
-            parsed_modes = tuple(
+            matched_modes = tuple(
                 cast(RetrievalMode, str(m).strip().lower())
                 for m in raw_modes
                 if str(m).strip().lower() in valid_modes
             )
-            if not parsed_modes:
+            if not matched_modes:
                 return {
                     "ok": False,
-                    "error": "modes must contain 'fts5', 'grep', and/or 'vector'.",
+                    "error": (
+                        "modes must contain 'fts5', 'grep', 'vector', "
+                        "'signature', 'bm25', and/or 'bge_uds'."
+                    ),
                 }
+            parsed_modes = matched_modes
         else:
-            parsed_modes = ("fts5", "grep", "vector")
+            parsed_modes = None
 
         raw_proj = str(args.get("project_slug") or "").strip()
         resolved_proj: str | None = None
@@ -974,7 +980,7 @@ class ZeusToolkit:
             "ok": True,
             "query": query,
             "sources": list(parsed_sources),
-            "modes": list(parsed_modes),
+            "modes": list(parsed_modes if parsed_modes is not None else DEFAULT_HYBRID_MODES),
             "hit_count": len(serialized_hits),
             "hits": serialized_hits,
             "summary": f"Recalled {len(serialized_hits)} hit(s) for {query!r}",

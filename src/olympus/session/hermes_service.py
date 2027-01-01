@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
+import sqlite3
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -19,6 +21,7 @@ from olympus.core.contracts import (
     RunMode,
     RunStatus,
 )
+from olympus.core.global_context import GlobalContextError
 from olympus.core.host_exec_policy import redact_secrets
 from olympus.core.locale import build_assistant_locale_hint, normalize_locale
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
@@ -26,6 +29,12 @@ from olympus.harness.driver import (
     ActiveTurnHandle,
     AgentDriver,
     ExecutionDriversConfig,
+)
+from olympus.memory import (
+    NyxMemoryError,
+    NyxVault,
+    PreTurnRecallResult,
+    run_preturn_recall,
 )
 from olympus.providers.base import LLMProvider
 from olympus.providers.types import ChatMessage
@@ -70,6 +79,8 @@ from olympus.session.skills import (
 )
 from olympus.session.worker_orchestrator import WorkerOrchestrator
 
+logger = logging.getLogger("olympus.session.hermes")
+
 
 class HermesService:
     """Workspace-scoped Hermes Project Chief-of-Staff orchestration service.
@@ -95,6 +106,91 @@ class HermesService:
         self._execution_tracker = execution_tracker
         self._worker_orchestrator = worker_orchestrator
         self._owns_worker_orchestrator = False
+        self.last_preturn_recall: PreTurnRecallResult | None = None
+
+    def _resolve_preturn_olympus_home(self) -> Path | None:
+        """Resolve an explicitly configured OLYMPUS_HOME for Hermes pre-turn recall.
+
+        Never scans global ``~/.olympus`` implicitly so isolated unit tests stay hermetic.
+        """
+        if self.config.olympus_home is not None:
+            return self.config.olympus_home
+        if (
+            self.config.nyx_skills_dir is not None
+            and len(self.config.nyx_skills_dir.parents) >= 3
+        ):
+            return self.config.nyx_skills_dir.parents[2]
+        return None
+
+    def _run_hermes_preturn_recall(
+        self,
+        *,
+        thread: HermesThread,
+        query: str,
+        orchestrator: WorkerOrchestrator | None = None,
+        toolkit: HermesToolkit | None = None,
+    ) -> PreTurnRecallResult | None:
+        """Run Pre-Turn Lightweight Recall once for a Hermes turn and emit telemetry."""
+        olympus_home = self._resolve_preturn_olympus_home()
+        if olympus_home is None:
+            self.last_preturn_recall = None
+            return None
+        try:
+            vault = NyxVault(olympus_home)
+            if vault.context_dir.is_symlink():
+                self.last_preturn_recall = None
+                return None
+            raw_slug = self.config.project_slug or (
+                orchestrator.project_slug if orchestrator is not None else None
+            )
+            resolved_slug = (
+                raw_slug.strip() if isinstance(raw_slug, str) and raw_slug.strip() else None
+            )
+            result = run_preturn_recall(
+                vault,
+                query=query,
+                session_id=f"hermes:{thread.thread_id}",
+                scope="hermes",
+                project_slug=resolved_slug,
+                config=self.config.preturn_recall_config,
+            )
+        except (NyxMemoryError, GlobalContextError, sqlite3.Error, OSError):
+            self.last_preturn_recall = None
+            return None
+
+        self.last_preturn_recall = result
+        payload = result.to_event_payload()
+        logger.info("nyx_preturn_recall %s", json.dumps(payload, ensure_ascii=False))
+
+        target_run_id: str | None = None
+        if toolkit is not None:
+            for card in reversed(toolkit.dispatched_runs):
+                if card.run_id:
+                    target_run_id = card.run_id
+                    break
+        if target_run_id is None and orchestrator is not None:
+            with contextlib.suppress(Exception):
+                target_run_id = orchestrator._find_persisted_run_id(thread.thread_id)
+        if target_run_id is None:
+            with contextlib.suppress(Exception):
+                recent_runs = self.store.list_runs(
+                    limit=1,
+                    workspace_root=thread.workspace_root,
+                )
+                if recent_runs:
+                    candidate_id = str(recent_runs[0].get("run_id") or "").strip()
+                    if candidate_id:
+                        target_run_id = candidate_id
+        if target_run_id is not None:
+            with contextlib.suppress(Exception):
+                self.store.append_event(
+                    run_id=target_run_id,
+                    stage="hermes",
+                    event_type="nyx_preturn_recall",
+                    actor="hermes",
+                    payload=payload,
+                )
+        return result
 
     def _resolve_worker_orchestrator(
         self, workspace_root: Path | None
@@ -366,6 +462,7 @@ class HermesService:
         orchestrator_active: bool | None = None,
         include_deprecated: bool | None = None,
         route_hint: Mapping[str, Any] | None = None,
+        preturn_recall_xml: str = "",
     ) -> str:
         sections: list[str] = []
         ws_lines = [
@@ -517,6 +614,9 @@ class HermesService:
                 '"evidence":["path:line ..."]}[/ESCALATION]'
             )
 
+        if preturn_recall_xml.strip():
+            sections.append(f"## Nyx Pre-Turn Recall\n{preturn_recall_xml.strip()}")
+
         return "\n\n".join(sections)
 
     @staticmethod
@@ -542,6 +642,7 @@ class HermesService:
         include_deprecated: bool | None = None,
         route_hint: Mapping[str, Any] | None = None,
         locale: str | None = None,
+        preturn_recall_xml: str = "",
     ) -> list[ChatMessage]:
         effective_orchestrator_active = (
             self._worker_orchestrator is not None
@@ -561,6 +662,7 @@ class HermesService:
             orchestrator_active=effective_orchestrator_active,
             include_deprecated=effective_include_deprecated,
             route_hint=route_hint,
+            preturn_recall_xml=preturn_recall_xml,
         )
         # Group cleaned history into complete (user, assistant) turn pairs so Q&A pairs are
         # never split or orphaned when sliced by history_limit, and enforce one unified
@@ -967,6 +1069,13 @@ class HermesService:
             explicit_opt_in_workflows=explicit_opt_in,
             locale=effective_locale,
         )
+        preturn_result = self._run_hermes_preturn_recall(
+            thread=thread,
+            query=clean_message,
+            orchestrator=orchestrator,
+            toolkit=toolkit,
+        )
+        preturn_xml = preturn_result.rendered_xml if preturn_result is not None else ""
         initial_messages = self._build_turn_messages(
             thread=thread,
             history=prior_history,
@@ -977,10 +1086,14 @@ class HermesService:
             include_deprecated=include_deprecated,
             route_hint=route_hint,
             locale=explicit_locale,
+            preturn_recall_xml=preturn_xml,
         )
         native_driver_info = self._resolve_native_driver()
         if native_driver_info is not None:
             native_driver, native_driver_opts = native_driver_info
+            warm_user_prompt = (
+                f"{preturn_xml}\n\n{clean_message}" if preturn_xml else clean_message
+            )
             loop_result = self._run_hermes_driver_turn(
                 driver=native_driver,
                 driver_opts=native_driver_opts,
@@ -989,7 +1102,7 @@ class HermesService:
                 thread=thread,
                 effective_ws_root=effective_ws_root,
                 initial_messages=initial_messages,
-                incremental_user_prompt=clean_message,
+                incremental_user_prompt=warm_user_prompt,
                 max_steps=self.config.max_steps,
                 on_handle=on_handle,
                 cancel_event=cancel_event,

@@ -17,6 +17,7 @@ from olympus.core.contracts import (
     StrictModel,
 )
 from olympus.harness.driver import ExecutionDriversConfig
+from olympus.memory.contracts import PreTurnRecallConfig
 from olympus.providers.base import ToolSpec
 from olympus.session.stall_guard import DEFAULT_SAFETY_MAX_STEPS
 from olympus.session.worker_orchestrator import WorkerOrchestratorConfig
@@ -384,6 +385,7 @@ class HermesConfig:
     include_legacy_workflows: bool | None = None
     project_slug: str | None = None
     olympus_home: Path | None = None
+    preturn_recall_config: PreTurnRecallConfig | None = None
     native_session_persistence: bool = True
     on_tool_event: Callable[[dict[str, Any]], None] | None = None
 

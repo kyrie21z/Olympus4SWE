@@ -56,6 +56,7 @@ from olympus.memory import (
     EmbeddingProvider,
     NyxIndex,
     NyxVault,
+    PreTurnRecallResult,
 )
 from olympus.memory.contracts import redact_secrets
 from olympus.providers.base import LLMProvider
@@ -186,6 +187,7 @@ class ZeusService(_ZeusEscalationMixin, _ZeusRuntimeMixin):
         self.memory_vault = NyxVault(self.olympus_home, context_store=self.context_store)
         self.memory_index = NyxIndex(self.memory_vault)
         self.embedding_provider = embedding_provider
+        self.last_preturn_recall: PreTurnRecallResult | None = None
         self.project_bridge: ProjectHermesBridge = (
             project_bridge
             or build_default_project_hermes_bridge(
@@ -356,6 +358,11 @@ class ZeusService(_ZeusEscalationMixin, _ZeusRuntimeMixin):
         resolved_host = self._resolve_host_driver()
         if resolved_host is not None:
             host_driver, host_driver_opts = resolved_host
+            preturn_recall_xml = (
+                self.last_preturn_recall.rendered_xml
+                if self.last_preturn_recall is not None
+                else ""
+            )
             outcome = self._run_zeus_driver_turn(
                 driver=host_driver,
                 driver_opts=host_driver_opts,
@@ -365,6 +372,7 @@ class ZeusService(_ZeusEscalationMixin, _ZeusRuntimeMixin):
                 initial_messages=initial_messages,
                 clean_message=clean_message,
                 incremental_user_prompt=prompt_user_text,
+                preturn_recall_xml=preturn_recall_xml,
                 images=driver_images,
                 initial_project=initial_project,
                 on_handle=on_handle,

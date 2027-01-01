@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -117,11 +118,17 @@ from olympus.harness.worktree import (
     snapshot_sandbox_state,
     sync_workspace_dirty_state_to_sandbox,
 )
-from olympus.memory.contracts import NyxMemoryError, WorkerNyxContextBundle
+from olympus.memory.contracts import (
+    WORKER_NYX_DEFAULT_MAX_CHARS,
+    NyxMemoryError,
+    PreTurnRecallResult,
+    WorkerNyxContextBundle,
+)
 from olympus.memory.harvester import (
     capture_verified_delivery,
     is_passing_verification_verdict,
 )
+from olympus.memory.preturn import render_preturn_recall_xml, run_preturn_recall
 from olympus.memory.retrieval import build_worker_nyx_context
 from olympus.memory.vault import NyxVault
 from olympus.providers.base import LLMProvider
@@ -883,6 +890,102 @@ class WorkerOrchestrator:
             with suppress(Exception):
                 self._on_worker_event(event_type, dict(payload))
 
+    def _resolve_worker_nyx_with_preturn(
+        self,
+        spec: WorkerSpec,
+        *,
+        normalized_scope: Sequence[str],
+        run_id: str | None = None,
+        worker_id: str | None = None,
+    ) -> tuple[WorkerNyxContextBundle | None, PreTurnRecallResult | None]:
+        """Resolve read-only scoped lessons + pre-turn recall for non-verifier workers."""
+        if spec.worker_role == "verifier":
+            return None, None
+        try:
+            vault = NyxVault(self.holdout_vault.olympus_home)
+            if vault.context_dir.is_symlink() or not vault.lessons_dir.is_dir():
+                return None, None
+            base_bundle: WorkerNyxContextBundle | None = None
+            try:
+                candidate = build_worker_nyx_context(
+                    vault,
+                    project_slug=self.project_slug,
+                    task_prompt=spec.prompt,
+                    task_title=spec.title,
+                    write_scope=normalized_scope,
+                    skill_refs=spec.skill_refs,
+                )
+                if candidate.rendered_brief:
+                    base_bundle = candidate
+            except (NyxMemoryError, GlobalContextError, OSError):
+                base_bundle = None
+
+            query_parts = [
+                part.strip()
+                for part in (spec.title, spec.prompt)
+                if part and part.strip()
+            ]
+            combined_worker_query = "\n".join(query_parts)
+
+            preturn_result: PreTurnRecallResult | None = None
+            try:
+                session_token = spec.plan_step_id or worker_id or "worker"
+                preturn_result = run_preturn_recall(
+                    vault,
+                    query=combined_worker_query,
+                    session_id=f"worker:{run_id or 'adhoc'}:{session_token}",
+                    scope="worker",
+                    project_slug=self.project_slug or None,
+                    read_only=True,
+                )
+            except (NyxMemoryError, GlobalContextError, sqlite3.Error, OSError):
+                preturn_result = None
+        except (NyxMemoryError, GlobalContextError, OSError):
+            return None, None
+
+        base_brief = base_bundle.rendered_brief.strip() if base_bundle is not None else ""
+        base_lesson_ids = list(base_bundle.lesson_ids) if base_bundle is not None else []
+        base_lesson_lines = list(base_bundle.lesson_lines) if base_bundle is not None else []
+        seen_ids = set(base_lesson_ids)
+
+        extra_hits = (
+            [hit for hit in preturn_result.hits if hit.entry_id not in seen_ids]
+            if preturn_result is not None
+            else []
+        )
+        if not extra_hits:
+            return base_bundle, preturn_result
+
+        remaining_chars = (
+            WORKER_NYX_DEFAULT_MAX_CHARS - len(base_brief) - (2 if base_brief else 0)
+        )
+        if remaining_chars < 120:
+            return base_bundle, preturn_result
+
+        extra_xml, final_extra_hits, extra_truncated = render_preturn_recall_xml(
+            extra_hits,
+            scope="worker",
+            max_chars=remaining_chars,
+            per_item_max_chars=min(240, max(80, remaining_chars - 60)),
+        )
+        if not extra_xml or not final_extra_hits:
+            return base_bundle, preturn_result
+
+        merged_brief = f"{base_brief}\n\n{extra_xml}" if base_brief else extra_xml
+        merged_ids = [*base_lesson_ids, *(hit.entry_id for hit in final_extra_hits)]
+        merged_bundle = WorkerNyxContextBundle(
+            project_slug=self.project_slug or "",
+            lesson_ids=merged_ids,
+            lesson_lines=base_lesson_lines,
+            rendered_brief=merged_brief,
+            total_chars=len(merged_brief),
+            truncated=bool(
+                (base_bundle.truncated if base_bundle is not None else False)
+                or extra_truncated
+            ),
+        )
+        return merged_bundle, preturn_result
+
     def _resolve_worker_nyx_context(
         self,
         spec: WorkerSpec,
@@ -892,21 +995,11 @@ class WorkerOrchestrator:
         """Resolve read-only, project-scoped coding lessons for non-verifier workers."""
         if spec.worker_role == "verifier":
             return None
-        try:
-            vault = NyxVault(self.holdout_vault.olympus_home)
-            if not vault.lessons_dir.is_dir():
-                return None
-            bundle = build_worker_nyx_context(
-                vault,
-                project_slug=self.project_slug,
-                task_prompt=spec.prompt,
-                task_title=spec.title,
-                write_scope=normalized_scope,
-                skill_refs=spec.skill_refs,
-            )
-        except (NyxMemoryError, GlobalContextError, OSError):
-            return None
-        return bundle if bundle.rendered_brief else None
+        bundle, _ = self._resolve_worker_nyx_with_preturn(
+            spec,
+            normalized_scope=normalized_scope,
+        )
+        return bundle
 
     def _build_worker_system_prompt(
         self,
@@ -1224,10 +1317,28 @@ class WorkerOrchestrator:
                 worker_id=worker_id,
                 worker_role=spec.worker_role,
             )
-            worker_nyx_bundle = self._resolve_worker_nyx_context(
-                spec,
-                normalized_scope=normalized_scope,
-            )
+            worker_nyx_bundle: WorkerNyxContextBundle | None = None
+            worker_preturn_result: PreTurnRecallResult | None = None
+            if spec.worker_role != "verifier":
+                worker_nyx_bundle, worker_preturn_result = (
+                    self._resolve_worker_nyx_with_preturn(
+                        spec,
+                        normalized_scope=normalized_scope,
+                        run_id=target_run_id,
+                        worker_id=worker_id,
+                    )
+                )
+                if worker_preturn_result is not None:
+                    self._emit_event(
+                        target_run_id,
+                        event_type="nyx_preturn_recall",
+                        actor=f"worker:{spec.worker_role}",
+                        payload={
+                            **worker_preturn_result.to_event_payload(),
+                            "worker_id": worker_id,
+                            "worker_role": spec.worker_role,
+                        },
+                    )
             self._emit_event(
                 target_run_id,
                 event_type="hermes.worker_spawned",

@@ -29,7 +29,7 @@
 
 - **预答辩 PPT（讲稿已写入每页原生备注）**：[Olympus4SWE-预答辩-12分钟.pptx](送审/PPT/Olympus4SWE-预答辩-12分钟.pptx)（14 页，`P1–P10` 核心主线 + `P11–P14` 延伸要点，总控 `11:50`） · [同源零跑版 PDF](送审/PPT/Olympus4SWE-预答辩-12分钟.pdf) · [排练提词稿](送审/PPT/SPEECH_SCRIPT.md)
 - **平台终版演示视频（1080p）**：[olympus4swe_v070_promo.mp4](送审/演示视频/olympus4swe_v070_promo.mp4)（`1m 08s`，串联 Zeus 静默多项目并发 → Olympus Council 四角色议事剧场 → Hermes 动态编排与隔离 PR/CI 交付 → Argus 独立验货 + VisionQA 取证 → Nyx × KyMem 混合召回）
-- **案例实机演示视频（1080p）**：[blacknote_showcase.mp4](送审/演示视频/blacknote_showcase.mp4)（`1m 04s`，展示 BlackNote 65 篇瀑布流、FLIP 动效、F16 禅模式与 F14 版本历史 Diff、LaTeX/Mermaid/Poll、FTS5 与 `288/288` CI 全绿交付） · [演示视频与实录总索引](送审/演示视频/README.md)
+- **案例实机演示视频（1080p）**：[blacknote_showcase.mp4](送审/演示视频/blacknote_showcase.mp4)（`1m 04s`，展示 BlackNote 65 篇瀑布流、FLIP 动效、F16 禅模式与 F14 版本历史 Diff、LaTeX/Mermaid/Poll、FTS5 与 `288/288` CI 全绿交付） · [演示视频说明](送审/演示视频/README.md)
 
 ### 2. 案例项目：BlackNote（独立公开仓）
 
@@ -39,7 +39,7 @@
 ### 3. 辅助材料、工程笔记与贡献分配表
 
 - **送审总索引与提交核对清单**：[送审/README.md](送审/README.md)
-- **团队贡献分配表**：[送审/贡献分配表.csv](送审/贡献分配表.csv)（严格四字段 `成员,角色,贡献内容,贡献百分比`，UTF-8 无 BOM，6 位成员合计 `100%`）
+- **团队贡献分配表**：[送审/贡献分配表.csv](送审/贡献分配表.csv)（严格四字段 `成员,角色,贡献内容,贡献百分比`，UTF-8 with BOM / LF，6 位成员合计 `100%`）
 - **6 篇跨项目可迁移工程笔记**：
   1. [01-区分目标与组件：放弃自研编码循环，专注上层编排与验证](送审/工程笔记/01-区分目标与组件：放弃自研编码循环，专注上层编排与验证.md)
   2. [02-模型变强后精简工作流：从写死固定流程改为保留硬约束](送审/工程笔记/02-模型变强后精简工作流：从写死固定流程改为保留硬约束.md)
